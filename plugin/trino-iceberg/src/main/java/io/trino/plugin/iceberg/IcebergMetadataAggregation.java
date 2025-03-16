@@ -284,7 +284,7 @@ final class IcebergMetadataAggregation
     {
         return switch (type.typeId()) {
             case BOOLEAN, INTEGER, LONG, FLOAT, DOUBLE, DATE, TIME, TIMESTAMP, TIMESTAMP_NANO, DECIMAL -> true;
-            case STRING, UUID, FIXED, BINARY, STRUCT, LIST, MAP, VARIANT, UNKNOWN, GEOMETRY, GEOGRAPHY -> false;
+            case STRING, UUID, FIXED, BINARY, STRUCT, LIST, MAP, VARIANT, UNKNOWN, GEOMETRY, GEOGRAPHY, FILE, VECTOR -> false;
         };
     }
 
@@ -635,7 +635,7 @@ final class IcebergMetadataAggregation
                 case LONG, DOUBLE, TIME, TIMESTAMP, TIMESTAMP_NANO -> bound.remaining() == Long.BYTES;
                 // The scale of a decimal never changes, so a bound written for a smaller precision holds the same value
                 case DECIMAL -> bound.hasRemaining();
-                case STRING, UUID, FIXED, BINARY, STRUCT, LIST, MAP, VARIANT, UNKNOWN, GEOMETRY, GEOGRAPHY -> false;
+                case STRING, UUID, FIXED, BINARY, STRUCT, LIST, MAP, VARIANT, UNKNOWN, GEOMETRY, GEOGRAPHY, FILE, VECTOR -> false;
             };
         }
     }
