@@ -234,7 +234,7 @@ public class LocalDynamicFilterConsumer
     private Map<DynamicFilterId, Domain> convertTupleDomain(TupleDomain<DynamicFilterId> result)
     {
         if (result.isNone()) {
-            // One of the join build symbols has no non-null values, therefore no filters can match predicate
+            // The build side has no rows that any filter can match
             return buildChannels.keySet().stream()
                     .collect(toImmutableMap(identity(), filterId -> Domain.none(filterBuildTypes.get(filterId))));
         }
