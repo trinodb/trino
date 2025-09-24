@@ -440,6 +440,23 @@ public class TestMemoryConnectorTest
     }
 
     @Test
+    public void testIsNotDistinctFromMultipleKeysWithOnlyNulls()
+    {
+        assertUpdate("DROP TABLE IF EXISTS probe_only_nulls");
+        assertUpdate("CREATE TABLE probe_only_nulls (h BIGINT, k1 VARCHAR, k2 VARCHAR)");
+        assertUpdate("INSERT INTO probe_only_nulls VALUES (1, 'a', NULL), (1, 'a', 'x'), (2, 'b', NULL), (0, NULL, NULL)", 4);
+
+        assertUpdate("DROP TABLE IF EXISTS build_only_nulls");
+        assertUpdate("CREATE TABLE build_only_nulls (h BIGINT, k1 VARCHAR, k2 VARCHAR)");
+        assertUpdate("INSERT INTO build_only_nulls VALUES (1, 'a', NULL)", 1);
+
+        // k2 has only nulls on the build side, which must not empty the dynamic filters of the other join keys
+        Session session = noJoinReordering(BROADCAST);
+        assertDynamicFiltering("SELECT * FROM probe_only_nulls p JOIN build_only_nulls b ON p.k1 IS NOT DISTINCT FROM b.k1 AND p.k2 IS NOT DISTINCT FROM b.k2", session, 1, 1, 1);
+        assertDynamicFiltering("SELECT * FROM probe_only_nulls p JOIN build_only_nulls b ON p.h = b.h AND p.k2 IS NOT DISTINCT FROM b.k2", session, 1, 1, 1);
+    }
+
+    @Test
     public void testCrossJoinLargeBuildSideDynamicFiltering()
     {
         // Every probe-side row is filtered out by the min/max range extracted from the large build-side combined with the o.custkey > 1000 filter

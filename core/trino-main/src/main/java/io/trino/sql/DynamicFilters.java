@@ -314,15 +314,19 @@ public final class DynamicFilters
                 return domain;
             }
             if (domain.isNone()) {
-                // Dynamic filter collection skips nulls
-                // In case of IS NOT DISTINCT FROM, an empty Domain should still allow null
-                if (nullAllowed) {
-                    return Domain.onlyNull(domain.getType());
-                }
                 return domain;
             }
+            if (domain.isOnlyNull()) {
+                if (nullAllowed) {
+                    return domain;
+                }
+                return Domain.none(domain.getType());
+            }
             if (operator == EQUAL) {
-                return nullAllowed ? Domain.create(domain.getValues(), true) : domain;
+                if (nullAllowed) {
+                    return domain;
+                }
+                return Domain.create(domain.getValues(), false);
             }
             Range span;
             if (domain.getValues() instanceof FloatingPointValueSet floatingPoint) {
