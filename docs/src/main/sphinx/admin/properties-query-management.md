@@ -25,6 +25,46 @@ stages of a query. You can use the following execution policies:
   dependencies typically prevent full processing and cause longer queue times
   which increases the query wall time overall.
 
+## `query-manager.required-workers`
+
+- **Type:** {ref}`prop-type-integer`
+- **Default value:** `1`
+- **Session property:** `required_workers_count`
+
+Sets the minimum number of active worker nodes that must be available before
+the coordinator starts executing a query. Until this threshold is met, or the
+maximum wait time configured by `query-manager.required-workers-max-wait`
+expires, queries that are subject to this requirement remain in the
+`WAITING_FOR_RESOURCES` state. If `node-scheduler.include-coordinator` is set to
+`true`, the coordinator counts toward this threshold.
+
+This property is useful when workers scale to zero during idle periods. Setting
+this value higher than `1` ensures queries are not scheduled on an undersized
+cluster while workers are starting up.
+
+The following statements are exempt, and only wait for at least one active node:
+
+- Queries that read no tables, such as `SELECT 1`, or only read system tables,
+  such as `system.runtime.nodes`.
+- `SHOW` and `EXPLAIN` statements. `EXPLAIN ANALYZE` is not exempt.
+- Data definition and session statements, such as `CREATE TABLE` and
+  `SET SESSION`. `CREATE TABLE AS SELECT` is not exempt.
+
+## `query-manager.required-workers-max-wait`
+
+- **Type:** {ref}`prop-type-duration`
+- **Default value:** `5m`
+- **Session property:** `required_workers_max_wait_time`
+
+Sets the maximum time the coordinator waits for the number of active worker
+nodes to reach the threshold defined by `query-manager.required-workers`.
+If the timeout expires before enough workers are available, the query fails
+with an `Insufficient active worker nodes` error.
+
+For autoscaling environments, set this value high enough to cover the time
+required for worker pods or instances to start and register with the
+coordinator.
+
 ## `query.determine-partition-count-for-write-enabled`
 
 - **Type:** {ref}`prop-type-boolean`
@@ -217,6 +257,18 @@ Limits how many threads can process query and stage state change callbacks
 concurrently for a single query. By default, a query's callbacks run one at a
 time.
 
+## `query.stage-count-warning-threshold`
+
+- **Type:** {ref}`prop-type-integer`
+- **Default value:** `50`
+- **Minimum value:** `1`
+
+The number of stages a query can generate before the coordinator emits a
+`TOO_MANY_STAGES` warning. Unlike `query.max-stage-count`, exceeding this
+threshold does not cause the query to fail. The warning includes a
+suggestion to use `distinct_aggregations_strategy = 'single_step'` or
+create temporary tables for re-used CTEs.
+
 ## `query.max-history`
 
 - **Type:** {ref}`prop-type-integer`
@@ -302,6 +354,28 @@ information. The URL must contain a query id placeholder `${QUERY_ID}`.
 For example `https://example.com/query/${QUERY_ID}`.
 
 The `${QUERY_ID}` gets replaced with the actual query's id.
+
+## `query.dispatcher-query-pool-size`
+
+- **Type:** {ref}`prop-type-integer`
+- **Default value:** (The larger of 50 and Node CPUs * 10)
+- **Minimum value:** `1`
+
+The maximum number of queries that the coordinator dispatches concurrently.
+Additional queries wait until capacity is available. This limit prevents the
+coordinator from hanging when too many queries are submitted at once.
+
+## `query.reported-rule-stats-limit`
+
+- **Type:** {ref}`prop-type-integer`
+- **Default value:** `10`
+- **Minimum value:** `1`
+
+The maximum number of optimizer and rule statistics entries included in each
+query completion event. Entries are ranked by total time spent during planning,
+and only the top entries up to this limit are reported. The resulting statistics
+are available through the query info API and delivered to
+{doc}`event listeners </develop/event-listener>`.
 
 ## `retry-policy`
 

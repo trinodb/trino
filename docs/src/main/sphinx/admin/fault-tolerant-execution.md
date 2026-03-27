@@ -377,6 +377,15 @@ fault-tolerant execution:
     per query, before pausing scheduling for other tasks from this query.
   - `50`
   - Only `TASK`
+* - `max-tasks-waiting-for-execution-per-query`
+  - Number of tasks waiting to be scheduled per query at which the coordinator
+    starts pausing split enumeration for the query. Enumeration can continue
+    for some stages, such as stages that already have running tasks, so the
+    number of waiting tasks can exceed this value. May be overridden for the
+    current session with the `max_tasks_waiting_for_execution_per_query`
+    [session property](session-properties-definition).
+  - `10`
+  - Only `TASK`
 :::
 
 (fte-exchange-manager)=
