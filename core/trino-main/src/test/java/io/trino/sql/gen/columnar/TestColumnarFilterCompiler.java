@@ -20,6 +20,7 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ValueBlock;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
@@ -307,6 +308,14 @@ public class TestColumnarFilterCompiler
         assertThat(compiler.getFilterTemplateCache().getHitRate()).isEqualTo(0.5);
         assertThat(first.toString()).startsWith("ColumnarFilter{").contains("42");
         assertThat(second.toString()).contains("77").doesNotContain("42");
+    }
+
+    @Test
+    public void testBlockSubtypesAssumedByGeneratedFilters()
+    {
+        // generated loops treat any block that is neither a value block nor a dictionary as RLE
+        assertThat(Block.class.getPermittedSubclasses())
+                .containsExactlyInAnyOrder(ValueBlock.class, DictionaryBlock.class, RunLengthEncodedBlock.class);
     }
 
     private static int filterGreaterThan(ColumnarFilterCompiler compiler, Map<Symbol, Integer> layout, long value)
