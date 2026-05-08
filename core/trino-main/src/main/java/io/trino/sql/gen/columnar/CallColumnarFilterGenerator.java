@@ -62,6 +62,7 @@ import static io.airlift.bytecode.expression.BytecodeExpressions.lessThan;
 import static io.airlift.bytecode.instruction.Constant.loadBoolean;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.DEFAULT_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.sql.gen.BytecodeUtils.invoke;
@@ -347,9 +348,16 @@ public class CallColumnarFilterGenerator
     private static ScalarFunctionImplementation getScalarFunctionImplementation(FunctionManager functionManager, ResolvedFunction resolvedFunction, List<Expression> arguments)
     {
         ImmutableList.Builder<InvocationConvention.InvocationArgumentConvention> builder = ImmutableList.builderWithExpectedSize(arguments.size());
-        for (Expression argumentExpression : arguments) {
+        FunctionNullability functionNullability = resolvedFunction.functionNullability();
+        for (int i = 0; i < arguments.size(); i++) {
+            Expression argumentExpression = arguments.get(i);
             if (argumentExpression instanceof Reference) {
-                builder.add(VALUE_BLOCK_POSITION);
+                if (functionNullability.getArgumentNullable().get(i)) {
+                    builder.add(VALUE_BLOCK_POSITION);
+                }
+                else {
+                    builder.add(VALUE_BLOCK_POSITION_NOT_NULL);
+                }
             }
             else if (argumentExpression instanceof Constant) {
                 builder.add(NEVER_NULL);
