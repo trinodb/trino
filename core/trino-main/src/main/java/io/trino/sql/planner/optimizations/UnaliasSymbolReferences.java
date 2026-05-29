@@ -155,7 +155,31 @@ public class UnaliasSymbolReferences
         return new NodeAndMappings(updateDynamicFilterIds(result.getRoot(), visitor.getDynamicFilterIdMap()), symbolMapper(result.getMappings()).map(fields));
     }
 
-    private PlanNode updateDynamicFilterIds(PlanNode resultNode, Map<DynamicFilterId, DynamicFilterId> dynamicFilterIdMap)
+    /**
+     * Rewrites every occurrence, reference or definition, of the mapped symbols in a plan that is free of
+     * group references, and replaces every other symbol the plan defines with a new one, so the result
+     * shares no symbols with other plans but the mapped targets and the plan's free symbols. The
+     * returned plan produces the original output symbols. It is used to rebind the correlation
+     * symbols of a correlated subquery onto another relation's symbols.
+     */
+    public static PlanNode rebind(PlanNode plan, Map<Symbol, Symbol> mapping, SymbolAllocator symbolAllocator, PlanNodeIdAllocator idAllocator)
+    {
+        requireNonNull(plan, "plan is null");
+        requireNonNull(mapping, "mapping is null");
+
+        Visitor visitor = new Visitor(symbols -> symbolReallocator(symbols, symbolAllocator), idAllocator);
+        PlanAndMappings result = plan.accept(visitor, new UnaliasContext(mapping));
+        PlanNode root = updateDynamicFilterIds(result.getRoot(), visitor.getDynamicFilterIdMap());
+
+        SymbolMapper mapper = symbolMapper(result.getMappings());
+        Assignments.Builder outputs = Assignments.builder();
+        for (Symbol output : plan.getOutputSymbols()) {
+            outputs.put(output, mapper.map(output).toSymbolReference());
+        }
+        return new ProjectNode(idAllocator.getNextId(), root, outputs.build());
+    }
+
+    private static PlanNode updateDynamicFilterIds(PlanNode resultNode, Map<DynamicFilterId, DynamicFilterId> dynamicFilterIdMap)
     {
         if (!dynamicFilterIdMap.isEmpty()) {
             resultNode = rewriteWith(new DynamicFilterVisitor(dynamicFilterIdMap), resultNode);

@@ -13,11 +13,13 @@
  */
 package io.trino.sql.query;
 
+import io.trino.Session;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import static io.trino.SystemSessionProperties.USE_LEGACY_DECORRELATOR;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -75,12 +77,37 @@ public class TestLateral
     public void testLeftJoinLateralSelectingOuterColumn()
     {
         // the subquery's copy of t.b must be null for the input row without a match
-        assertThat(assertions.query(
+        String query =
                 """
                 SELECT t.a, l.k, l.b
                 FROM (VALUES (1, 10), (2, 20)) t(a, b)
                 LEFT JOIN LATERAL (SELECT k, t.b FROM (SELECT k FROM (VALUES 1, 1) w(k) WHERE k = t.a GROUP BY k)) l(k, b) ON true
-                """))
+                """;
+        assertThat(assertions.query(query))
+                .matches("VALUES (1, 1, 10), (2, NULL, NULL)");
+        assertThat(assertions.query(legacyDecorrelator(), query))
                 .failure().hasMessageContaining("Given correlated subquery is not supported");
+    }
+
+    @Test
+    public void testLeftJoinLateralWithDistinctAndProjection()
+    {
+        String query =
+                """
+                SELECT x, e, p
+                FROM (VALUES 1, 2, 3) t(x)
+                LEFT JOIN LATERAL (SELECT e, true p FROM (SELECT DISTINCT ARRAY[y] e FROM (VALUES 1, 2, 2, 3) u(y) WHERE u.y > t.x)) ON true
+                """;
+        assertThat(assertions.query(query))
+                .matches("VALUES (1, ARRAY[2], true), (1, ARRAY[3], true), (2, ARRAY[3], true), (3, NULL, NULL)");
+        assertThat(assertions.query(legacyDecorrelator(), query))
+                .matches("VALUES (1, ARRAY[2], true), (1, ARRAY[3], true), (2, ARRAY[3], true), (3, NULL, NULL)");
+    }
+
+    private Session legacyDecorrelator()
+    {
+        return Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(USE_LEGACY_DECORRELATOR, "true")
+                .build();
     }
 }
