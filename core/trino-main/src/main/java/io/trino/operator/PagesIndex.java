@@ -419,11 +419,6 @@ public class PagesIndex
         return decodePosition(pageAddress);
     }
 
-    public void sort(List<Integer> sortChannels, List<SortOrder> sortOrders)
-    {
-        sort(createPagesIndexComparator(sortChannels, sortOrders), 0, getPositionCount());
-    }
-
     public void sort(PagesIndexOrdering pagesIndexOrdering)
     {
         sort(pagesIndexOrdering, 0, getPositionCount());
@@ -434,6 +429,43 @@ public class PagesIndex
         requireNonNull(pagesIndexOrdering, "pagesIndexOrdering is null");
         modificationCount++;
         pagesIndexOrdering.sort(this, startPosition, endPosition);
+    }
+
+    public void sort(List<Integer> sortChannels, List<SortOrder> sortOrders, LocalMemoryContext memoryContext)
+    {
+        sort(createPagesIndexComparator(sortChannels, sortOrders), memoryContext);
+    }
+
+    public void sort(PagesIndexOrdering pagesIndexOrdering, LocalMemoryContext memoryContext)
+    {
+        sort(pagesIndexOrdering, 0, getPositionCount(), memoryContext);
+    }
+
+    /**
+     * Sorts the given range of positions. Attempts to reserve transient working memory for sort
+     * key prefixes in {@code memoryContext}, falling back to comparator-only sorting if there is
+     * no room.
+     */
+    public void sort(PagesIndexOrdering pagesIndexOrdering, int startPosition, int endPosition, LocalMemoryContext memoryContext)
+    {
+        requireNonNull(pagesIndexOrdering, "pagesIndexOrdering is null");
+        modificationCount++;
+        pagesIndexOrdering.sort(this, startPosition, endPosition, memoryContext);
+    }
+
+    /**
+     * Sorts each contiguous presorted group defined by {@code groupHashStrategy}, reserving and
+     * reusing a single sort key prefix buffer sized to the largest group.
+     */
+    public void sortPresortedGroups(PagesIndexOrdering pagesIndexOrdering, PagesHashStrategy groupHashStrategy, LocalMemoryContext memoryContext)
+    {
+        requireNonNull(pagesIndexOrdering, "pagesIndexOrdering is null");
+        requireNonNull(groupHashStrategy, "groupHashStrategy is null");
+        if (getPositionCount() <= 1) {
+            return;
+        }
+        modificationCount++;
+        pagesIndexOrdering.sortPresortedGroups(this, groupHashStrategy, memoryContext);
     }
 
     public boolean positionIdenticalToPosition(PagesHashStrategy partitionHashStrategy, int leftPosition, int rightPosition)
