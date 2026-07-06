@@ -57,6 +57,7 @@ import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.connector.SortOrder.DESC_NULLS_FIRST;
 import static io.trino.spi.connector.SortOrder.DESC_NULLS_LAST;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FLAT;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION;
@@ -98,6 +99,12 @@ public abstract class AbstractTestType
     private final MethodHandle flatFlatIdenticalOperator;
     private final MethodHandle flatBlockPositionIdenticalOperator;
     private final MethodHandle blockPositionFlatIdenticalOperator;
+    private final MethodHandle sortKeyPrefixUnorderedFirstOperator;
+    private final MethodHandle sortKeyPrefixUnorderedLastOperator;
+    private final MethodHandle stackSortKeyPrefixUnorderedFirstOperator;
+    private final MethodHandle stackSortKeyPrefixUnorderedLastOperator;
+    private final boolean sortKeyPrefixExact;
+    private final long sortKeyPrefixUnusedBitsMask;
 
     protected final BlockTypeOperators blockTypeOperators;
     private final BlockPositionEqual equalOperator;
@@ -157,6 +164,23 @@ public abstract class AbstractTestType
             xxHash64Operator = null;
             identicalOperator = null;
         }
+        if (typeOperators.isSortKeyPrefixSupported(type)) {
+            sortKeyPrefixUnorderedFirstOperator = typeOperators.getSortKeyPrefixOperator(type, ASC_NULLS_FIRST, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL));
+            sortKeyPrefixUnorderedLastOperator = typeOperators.getSortKeyPrefixOperator(type, ASC_NULLS_LAST, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL));
+            stackSortKeyPrefixUnorderedFirstOperator = typeOperators.getSortKeyPrefixOperator(type, ASC_NULLS_FIRST, simpleConvention(FAIL_ON_NULL, NEVER_NULL));
+            stackSortKeyPrefixUnorderedLastOperator = typeOperators.getSortKeyPrefixOperator(type, ASC_NULLS_LAST, simpleConvention(FAIL_ON_NULL, NEVER_NULL));
+            sortKeyPrefixExact = typeOperators.isSortKeyPrefixExact(type);
+            int prefixBits = typeOperators.getSortKeyPrefixBits(type);
+            sortKeyPrefixUnusedBitsMask = prefixBits == Long.SIZE ? 0L : (1L << (Long.SIZE - prefixBits)) - 1;
+        }
+        else {
+            sortKeyPrefixUnorderedFirstOperator = null;
+            sortKeyPrefixUnorderedLastOperator = null;
+            stackSortKeyPrefixUnorderedFirstOperator = null;
+            stackSortKeyPrefixUnorderedLastOperator = null;
+            sortKeyPrefixExact = false;
+            sortKeyPrefixUnusedBitsMask = 0L;
+        }
         this.objectValueType = requireNonNull(objectValueType, "objectValueType is null");
         this.testBlock = requireNonNull(testBlock, "testBlock is null");
 
@@ -205,6 +229,61 @@ public abstract class AbstractTestType
         for (Entry<Integer, Object> entry : expectedStackValues.entrySet()) {
             assertPositionEquals(testBlockWithNulls, entry.getKey() * 2, entry.getValue(), expectedObjectValues.get(entry.getKey()));
             assertPositionEquals(testBlockWithNulls, (entry.getKey() * 2) + 1, null, null);
+        }
+    }
+
+    @Test
+    public void testSortKeyPrefixContract()
+            throws Throwable
+    {
+        if (sortKeyPrefixUnorderedFirstOperator == null) {
+            return;
+        }
+        assertPairwiseSortKeyPrefix(
+                sortKeyPrefixUnorderedLastOperator,
+                typeOperators.getComparisonUnorderedLastOperator(type, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL, BLOCK_POSITION_NOT_NULL)));
+        assertPairwiseSortKeyPrefix(
+                sortKeyPrefixUnorderedFirstOperator,
+                typeOperators.getComparisonUnorderedFirstOperator(type, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL, BLOCK_POSITION_NOT_NULL)));
+    }
+
+    private void assertPairwiseSortKeyPrefix(MethodHandle prefixOperator, MethodHandle comparisonOperator)
+            throws Throwable
+    {
+        int positionCount = testBlock.getPositionCount();
+        long[] keys = new long[positionCount];
+        for (int i = 0; i < positionCount; i++) {
+            if (!testBlock.isNull(i)) {
+                keys[i] = (long) prefixOperator.invokeExact((Block) testBlock, i);
+                assertThat(keys[i] & sortKeyPrefixUnusedBitsMask).isZero();
+            }
+        }
+        for (int left = 0; left < positionCount; left++) {
+            if (testBlock.isNull(left)) {
+                continue;
+            }
+            for (int right = 0; right < positionCount; right++) {
+                if (testBlock.isNull(right)) {
+                    continue;
+                }
+                int keyComparison = Long.compareUnsigned(keys[left], keys[right]);
+                int valueComparison = Long.signum((long) comparisonOperator.invokeExact((Block) testBlock, left, (Block) testBlock, right));
+                if (keyComparison != 0) {
+                    assertThat(keyComparison)
+                            .as("positions %s and %s", left, right)
+                            .isEqualTo(valueComparison);
+                }
+                if (valueComparison == 0) {
+                    assertThat(keys[left])
+                            .as("equal positions %s and %s must have equal keys", left, right)
+                            .isEqualTo(keys[right]);
+                }
+                if (sortKeyPrefixExact && keyComparison == 0) {
+                    assertThat(valueComparison)
+                            .as("exact equal keys at positions %s and %s must compare equal", left, right)
+                            .isZero();
+                }
+            }
         }
     }
 
@@ -478,6 +557,19 @@ public abstract class AbstractTestType
             assertThat(blockTypeOperators.generateBlockPositionOrdering(type, ASC_NULLS_LAST).order(block, position, greaterValue, 0) < 0).isTrue();
             assertThat(blockTypeOperators.generateBlockPositionOrdering(type, DESC_NULLS_FIRST).order(block, position, greaterValue, 0) > 0).isTrue();
             assertThat(blockTypeOperators.generateBlockPositionOrdering(type, DESC_NULLS_LAST).order(block, position, greaterValue, 0) > 0).isTrue();
+            if (sortKeyPrefixUnorderedFirstOperator != null) {
+                assertSortKeyPrefixOrder(sortKeyPrefixUnorderedFirstOperator, block, position, greaterValue);
+                assertSortKeyPrefixOrder(sortKeyPrefixUnorderedLastOperator, block, position, greaterValue);
+            }
+        }
+
+        if (sortKeyPrefixUnorderedFirstOperator != null) {
+            assertSortKeyPrefixValue(sortKeyPrefixUnorderedFirstOperator, stackSortKeyPrefixUnorderedFirstOperator, block, position, expectedBlock, expectedStackValue);
+            assertSortKeyPrefixValue(sortKeyPrefixUnorderedLastOperator, stackSortKeyPrefixUnorderedLastOperator, block, position, expectedBlock, expectedStackValue);
+        }
+        else {
+            assertThatThrownBy(() -> typeOperators.getSortKeyPrefixOperator(type, ASC_NULLS_LAST, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL)))
+                    .isInstanceOf(UnsupportedOperationException.class);
         }
 
         if (type.getJavaType() == boolean.class) {
@@ -533,6 +625,36 @@ public abstract class AbstractTestType
             else {
                 assertThat(readBlockMethod.invoke(block, position)).isEqualTo(expectedStackValue);
             }
+        }
+    }
+
+    private void assertSortKeyPrefixValue(
+            MethodHandle blockOperator,
+            MethodHandle stackOperator,
+            Block block,
+            int position,
+            Block expectedBlock,
+            Object expectedStackValue)
+            throws Throwable
+    {
+        long key = (long) blockOperator.invokeExact(block, position);
+        assertThat(key & sortKeyPrefixUnusedBitsMask).isZero();
+        assertThat(key).isEqualTo((long) blockOperator.invokeExact(expectedBlock, 0));
+        assertThat(key).isEqualTo((long) stackOperator.invoke(expectedStackValue));
+    }
+
+    private void assertSortKeyPrefixOrder(MethodHandle operator, Block block, int position, Block greaterValue)
+            throws Throwable
+    {
+        long key = (long) operator.invokeExact(block, position);
+        long greaterKey = (long) operator.invokeExact(greaterValue, 0);
+        assertThat(greaterKey & sortKeyPrefixUnusedBitsMask).isZero();
+        int comparison = Long.compareUnsigned(key, greaterKey);
+        if (sortKeyPrefixExact) {
+            assertThat(comparison).isLessThan(0);
+        }
+        else {
+            assertThat(comparison).isLessThanOrEqualTo(0);
         }
     }
 

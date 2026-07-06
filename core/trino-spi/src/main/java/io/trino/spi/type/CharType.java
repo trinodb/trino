@@ -21,6 +21,8 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.BlockBuilderStatus;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.block.VariableWidthBlockBuilder;
+import io.trino.spi.function.BlockIndex;
+import io.trino.spi.function.BlockPosition;
 import io.trino.spi.function.ScalarOperator;
 
 import java.util.Arrays;
@@ -30,6 +32,7 @@ import java.util.Optional;
 import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.airlift.slice.SliceUtf8.fromCodePoints;
 import static io.trino.spi.function.OperatorType.COMPARISON_UNORDERED_LAST;
+import static io.trino.spi.function.OperatorType.SORT_KEY_PREFIX_UNORDERED_LAST;
 import static io.trino.spi.type.Chars.compareChars;
 import static io.trino.spi.type.Chars.padSpaces;
 import static io.trino.spi.type.Chars.trimTrailingSpaces;
@@ -52,6 +55,9 @@ public final class CharType
             .addOperators(DEFAULT_COMPARABLE_OPERATORS)
             .addOperators(CharType.class, lookup())
             .build();
+
+    // char comparison semantics pad the shorter value with spaces
+    private static final long SPACE_PAD_WORD = 0x2020_2020_2020_2020L;
 
     public static final int MAX_LENGTH = 65_536;
 
@@ -271,6 +277,18 @@ public final class CharType
     public int hashCode()
     {
         return (length * 31) + getClass().hashCode();
+    }
+
+    @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_LAST)
+    private static long sortKeyPrefixOperator(Slice value)
+    {
+        return sortKeyPrefix(value, 0, value.length(), SPACE_PAD_WORD);
+    }
+
+    @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_LAST)
+    private static long sortKeyPrefixOperator(@BlockPosition VariableWidthBlock block, @BlockIndex int position)
+    {
+        return sortKeyPrefix(block.getRawSlice(), block.getRawSliceOffset(position), block.getSliceLength(position), SPACE_PAD_WORD);
     }
 
     @ScalarOperator(COMPARISON_UNORDERED_LAST)

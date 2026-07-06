@@ -39,6 +39,7 @@ import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.function.OperatorType.LESS_THAN;
 import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
 import static io.trino.spi.function.OperatorType.READ_VALUE;
+import static io.trino.spi.function.OperatorType.SORT_KEY_PREFIX_UNORDERED_LAST;
 import static io.trino.spi.function.OperatorType.XX_HASH_64;
 import static io.trino.spi.type.DateTimeEncoding.isValidMillisUtc;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
@@ -325,6 +326,18 @@ final class LongTimestampWithTimeZoneType
     private static long xxHash64(long epochMillis, int picosOfMilli)
     {
         return XxHash64.hash(epochMillis) ^ XxHash64.hash(picosOfMilli);
+    }
+
+    @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_LAST)
+    private static long sortKeyPrefixOperator(LongTimestampWithTimeZone value)
+    {
+        return value.getEpochMillis() ^ Long.MIN_VALUE;
+    }
+
+    @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_LAST)
+    private static long sortKeyPrefixOperator(@BlockPosition Fixed12Block block, @BlockIndex int position)
+    {
+        return getEpochMillis(block, position) ^ Long.MIN_VALUE;
     }
 
     @ScalarOperator(COMPARISON_UNORDERED_LAST)
