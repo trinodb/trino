@@ -60,7 +60,7 @@ public class TopNRankingOperator
         private final boolean generateRanking;
         private boolean closed;
         private final FlatHashStrategyCompiler hashStrategyCompiler;
-        private final PageWithPositionComparator comparator;
+        private final PageOrdering ordering;
         private final BlockTypeOperators blockTypeOperators;
         private final Optional<DataSize> maxPartialMemory;
 
@@ -78,7 +78,7 @@ public class TopNRankingOperator
                 int expectedPositions,
                 Optional<DataSize> maxPartialMemory,
                 FlatHashStrategyCompiler hashStrategyCompiler,
-                PageWithPositionComparator comparator,
+                PageOrdering ordering,
                 BlockTypeOperators blockTypeOperators)
         {
             this.operatorId = operatorId;
@@ -96,7 +96,7 @@ public class TopNRankingOperator
             this.generateRanking = !partial;
             this.expectedPositions = expectedPositions;
             this.hashStrategyCompiler = requireNonNull(hashStrategyCompiler, "hashStrategyCompiler is null");
-            this.comparator = requireNonNull(comparator, "comparator is null");
+            this.ordering = requireNonNull(ordering, "ordering is null");
             this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
             this.maxPartialMemory = requireNonNull(maxPartialMemory, "maxPartialMemory is null");
         }
@@ -119,7 +119,7 @@ public class TopNRankingOperator
                     expectedPositions,
                     maxPartialMemory,
                     hashStrategyCompiler,
-                    comparator,
+                    ordering,
                     blockTypeOperators);
         }
 
@@ -146,7 +146,7 @@ public class TopNRankingOperator
                     expectedPositions,
                     maxPartialMemory,
                     hashStrategyCompiler,
-                    comparator,
+                    ordering,
                     blockTypeOperators);
         }
     }
@@ -177,7 +177,7 @@ public class TopNRankingOperator
             int expectedPositions,
             Optional<DataSize> maxPartialMemory,
             FlatHashStrategyCompiler hashStrategyCompiler,
-            PageWithPositionComparator comparator,
+            PageOrdering ordering,
             BlockTypeOperators blockTypeOperators)
     {
         requireNonNull(maxPartialMemory, "maxPartialMemory is null");
@@ -207,7 +207,7 @@ public class TopNRankingOperator
                 sortChannels,
                 maxRankingPerPartition,
                 generateRanking,
-                comparator,
+                ordering,
                 blockTypeOperators,
                 groupByChannels,
                 getGroupByHashSupplier(
@@ -244,7 +244,7 @@ public class TopNRankingOperator
             List<Integer> sortChannels,
             int maxRankingPerPartition,
             boolean generateRanking,
-            PageWithPositionComparator comparator,
+            PageOrdering ordering,
             BlockTypeOperators blockTypeOperators,
             int[] groupByChannels,
             Supplier<GroupByHash> groupByHashSupplier)
@@ -252,7 +252,7 @@ public class TopNRankingOperator
         if (rankingType == RankingType.ROW_NUMBER) {
             return () -> new GroupedTopNRowNumberBuilder(
                     sourceTypes,
-                    comparator,
+                    ordering,
                     maxRankingPerPartition,
                     generateRanking,
                     groupByChannels,
@@ -265,7 +265,7 @@ public class TopNRankingOperator
             PageWithPositionEqualsAndHash equalsAndHash = new SimplePageWithPositionEqualsAndHash(sortTypes, sortChannels, blockTypeOperators);
             return () -> new GroupedTopNRankBuilder(
                     sourceTypes,
-                    comparator,
+                    ordering.getComparator(),
                     equalsAndHash,
                     maxRankingPerPartition,
                     generateRanking,

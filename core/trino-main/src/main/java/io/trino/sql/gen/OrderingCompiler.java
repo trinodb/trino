@@ -31,7 +31,10 @@ import io.airlift.bytecode.instruction.LabelNode;
 import io.airlift.log.Logger;
 import io.trino.cache.CacheStatsMBean;
 import io.trino.cache.NonEvictableLoadingCache;
+import io.trino.operator.InterpretedPageSortKeyPrefixFiller;
 import io.trino.operator.InterpretedSortKeyPrefixFiller;
+import io.trino.operator.PageOrdering;
+import io.trino.operator.PageSortKeyPrefixFiller;
 import io.trino.operator.PageWithPositionComparator;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndexComparator;
@@ -49,6 +52,7 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import jakarta.annotation.Nullable;
 import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
@@ -101,6 +105,12 @@ public class OrderingCompiler
                     .maximumSize(1000),
             CacheLoader.from(key -> internalCompilePageWithPositionComparator(key.getSortTypes(), key.getSortChannels(), key.getSortOrders())));
 
+    private final NonEvictableLoadingCache<PagesIndexComparatorCacheKey, PageOrdering> pageOrderings = buildNonEvictableCache(
+            CacheBuilder.newBuilder()
+                    .recordStats()
+                    .maximumSize(1000),
+            CacheLoader.from(key -> internalCompilePageOrdering(key.getSortTypes(), key.getSortChannels(), key.getSortOrders())));
+
     private final TypeOperators typeOperators;
 
     @Inject
@@ -121,6 +131,13 @@ public class OrderingCompiler
     public CacheStatsMBean getPageWithPositionsComparatorsStats()
     {
         return new CacheStatsMBean(pageWithPositionComparators);
+    }
+
+    @Managed
+    @Nested
+    public CacheStatsMBean getPageOrderingsStats()
+    {
+        return new CacheStatsMBean(pageOrderings);
     }
 
     public PagesIndexOrdering compilePagesIndexOrdering(List<Type> sortTypes, List<Integer> sortChannels, List<SortOrder> sortOrders)
@@ -221,6 +238,85 @@ public class OrderingCompiler
         return typeOperators.getSortKeyPrefixOperator(sortType, sortOrder, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL));
     }
 
+    /**
+     * Compiles a {@link PageOrdering} combining a {@link PageWithPositionComparator} with
+     * composite sort key prefix fillers for the leading sort channels that support prefixes.
+     */
+    public PageOrdering compilePageOrdering(List<Type> sortTypes, List<Integer> sortChannels, List<SortOrder> sortOrders)
+    {
+        requireNonNull(sortTypes, "sortTypes is null");
+        requireNonNull(sortChannels, "sortChannels is null");
+        requireNonNull(sortOrders, "sortOrders is null");
+        checkArgument(sortTypes.size() == sortChannels.size(), "sortTypes and sortChannels must be the same size");
+        checkArgument(sortTypes.size() == sortOrders.size(), "sortTypes and sortOrders must be the same size");
+
+        return pageOrderings.getUnchecked(new PagesIndexComparatorCacheKey(sortTypes, sortChannels, sortOrders));
+    }
+
+    private PageOrdering internalCompilePageOrdering(List<Type> sortTypes, List<Integer> sortChannels, List<SortOrder> sortOrders)
+    {
+        PageWithPositionComparator comparator = compilePageWithPositionComparator(sortTypes, sortChannels, sortOrders);
+        SortKeyPrefixLayoutPlan plan = planSortKeyPrefixLayouts(sortTypes, sortChannels, sortOrders);
+        ImmutableList.Builder<PageSortKeyPrefixFiller> fillers = ImmutableList.builderWithExpectedSize(plan.layouts().size());
+        for (int i = 0; i < plan.layouts().size(); i++) {
+            fillers.add(pageSortKeyPrefixFiller(sortTypes.get(i), plan.layouts().get(i)));
+        }
+        boolean decidesTies = plan.decidesTies() && plan.layouts().stream().noneMatch(SortKeyPrefixLayout::collideNullsWithValues);
+        return new PageOrdering(comparator, fillers.build(), decidesTies);
+    }
+
+    private PageSortKeyPrefixFiller pageSortKeyPrefixFiller(Type sortType, SortKeyPrefixLayout layout)
+    {
+        MethodHandle operator = getSortKeyPrefixOperator(sortType, layout.sortOrder());
+        try {
+            return compilePageSortKeyPrefixFiller(operator, layout).getConstructor().newInstance();
+        }
+        catch (Throwable e) {
+            log.error(e, "Error compiling page sort key prefix filler for channel %s with order %s", layout.sortChannel(), layout.sortOrder());
+            return new InterpretedPageSortKeyPrefixFiller(operator, layout);
+        }
+    }
+
+    private Class<? extends PageSortKeyPrefixFiller> compilePageSortKeyPrefixFiller(MethodHandle operator, SortKeyPrefixLayout layout)
+    {
+        CallSiteBinder callSiteBinder = new CallSiteBinder();
+
+        ClassDefinition classDefinition = new ClassDefinition(
+                a(PUBLIC, FINAL),
+                makeClassName("PageSortKeyPrefixFiller"),
+                type(Object.class),
+                type(PageSortKeyPrefixFiller.class));
+        classDefinition.declareDefaultConstructor(a(PUBLIC));
+
+        Parameter page = arg("page", Page.class);
+        Parameter prefixes = arg("prefixes", long[].class);
+        MethodDefinition method = classDefinition.declareMethod(a(PUBLIC), "fill", type(void.class), page, prefixes);
+        Scope scope = method.getScope();
+        BytecodeBlock body = method.getBody();
+
+        Variable block = scope.declareVariable(Block.class, "block");
+        body.append(block.set(page.invoke("getBlock", Block.class, constantInt(layout.sortChannel()))));
+        Variable positionCount = scope.declareVariable(int.class, "positionCount");
+        body.append(positionCount.set(page.invoke("getPositionCount", int.class)));
+
+        Variable position = scope.declareVariable(int.class, "position");
+        Variable encodedSubKey = scope.declareVariable(long.class, "encodedSubKey");
+
+        BytecodeBlock loopBody = new BytecodeBlock()
+                .append(emitEncodedSubKey(callSiteBinder, operator, layout, block, position, encodedSubKey, null))
+                .append(prefixes.setElement(position, bitwiseOr(prefixes.getElement(position), encodedSubKey)));
+
+        body.append(new ForLoop()
+                .initialize(position.set(constantInt(0)))
+                .condition(lessThan(position, positionCount))
+                .update(position.increment())
+                .body(loopBody));
+
+        body.ret();
+
+        return defineHiddenClass(classDefinition, PageSortKeyPrefixFiller.class, callSiteBinder.getClassData());
+    }
+
     private SortKeyPrefixFiller sortKeyPrefixFiller(Type sortType, SortKeyPrefixLayout layout)
     {
         MethodHandle operator = getSortKeyPrefixOperator(sortType, layout.sortOrder());
@@ -293,7 +389,7 @@ public class OrderingCompiler
             Variable block,
             Variable blockPosition,
             Variable encodedSubKey,
-            Variable collidingNulls)
+            @Nullable Variable collidingNulls)
     {
         BytecodeExpression encoded = invoke(callSiteBinder.bind(operator), "sortKeyPrefix", block, blockPosition);
         if (layout.descending()) {
