@@ -1090,7 +1090,7 @@ public class LocalExecutionPlanner
                     1000,
                     maxPartialTopNMemorySize,
                     hashStrategyCompiler,
-                    orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrder),
+                    orderingCompiler.compilePageOrdering(sortTypes, sortChannels, sortOrder),
                     blockTypeOperators);
 
             return new PhysicalOperation(operatorFactory, makeLayout(node), source);
@@ -1858,7 +1858,7 @@ public class LocalExecutionPlanner
                     node.getId(),
                     source.getTypes(),
                     (int) node.getCount(),
-                    orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrders));
+                    orderingCompiler.compilePageOrdering(sortTypes, sortChannels, sortOrders));
 
             return new PhysicalOperation(operator, source.getLayout(), source);
         }

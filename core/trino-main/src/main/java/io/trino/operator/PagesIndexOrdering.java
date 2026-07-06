@@ -217,7 +217,7 @@ public class PagesIndexOrdering
         return new SortKeyPrefixes(keys, startPosition, decidesTies);
     }
 
-    private static boolean sampleCardinalityTooLow(long[] keys, int sampleSize)
+    static boolean sampleCardinalityTooLow(long[] keys, int sampleSize)
     {
         int minDistinctKeys = (int) Math.ceil(sampleSize * MIN_PREFIX_CARDINALITY_RATIO);
         LongOpenHashSet distinctKeys = new LongOpenHashSet(minDistinctKeys);

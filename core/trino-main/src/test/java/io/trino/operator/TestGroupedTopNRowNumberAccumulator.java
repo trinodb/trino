@@ -29,30 +29,36 @@ public class TestGroupedTopNRowNumberAccumulator
     @Test
     public void testSingleGroupTopN1()
     {
+        testSingleGroupTopN1(false);
+        testSingleGroupTopN1(true);
+    }
+
+    private void testSingleGroupTopN1(boolean usePrefixes)
+    {
         int topN = 1;
         List<Long> evicted = new LongArrayList();
-        GroupedTopNRowNumberAccumulator accumulator = new GroupedTopNRowNumberAccumulator(Long::compare, topN, evicted::add);
+        GroupedTopNRowNumberAccumulator accumulator = new GroupedTopNRowNumberAccumulator(Long::compare, topN, evicted::add, usePrefixes);
         accumulator.verifyIntegrity();
 
         TestingRowReference rowReference = new TestingRowReference();
 
         // Add one row to fill the group
         rowReference.setRowId(0);
-        assertThat(accumulator.add(0, rowReference)).isTrue();
+        assertThat(accumulator.add(0, rowReference, coarsePrefix(0))).isTrue();
         accumulator.verifyIntegrity();
         assertThat(rowReference.isRowIdExtracted()).isTrue();
         assertThat(evicted).isEmpty();
 
         // Add a row which should be ignored because it is not in the topN and group is full
         rowReference.setRowId(1);
-        assertThat(accumulator.add(0, rowReference)).isFalse();
+        assertThat(accumulator.add(0, rowReference, coarsePrefix(1))).isFalse();
         accumulator.verifyIntegrity();
         assertThat(rowReference.isRowIdExtracted()).isFalse();
         assertThat(evicted).isEmpty();
 
         // Add a row which should replace the existing buffered row
         rowReference.setRowId(-1);
-        assertThat(accumulator.add(0, rowReference)).isTrue();
+        assertThat(accumulator.add(0, rowReference, coarsePrefix(-1))).isTrue();
         accumulator.verifyIntegrity();
         assertThat(rowReference.isRowIdExtracted()).isTrue();
         assertThat(evicted).isEqualTo(Arrays.asList(0L));
@@ -66,44 +72,50 @@ public class TestGroupedTopNRowNumberAccumulator
     @Test
     public void testSingleGroupTopN2()
     {
+        testSingleGroupTopN2(false);
+        testSingleGroupTopN2(true);
+    }
+
+    private void testSingleGroupTopN2(boolean usePrefixes)
+    {
         int topN = 2;
         List<Long> evicted = new LongArrayList();
-        GroupedTopNRowNumberAccumulator accumulator = new GroupedTopNRowNumberAccumulator(Long::compare, topN, evicted::add);
+        GroupedTopNRowNumberAccumulator accumulator = new GroupedTopNRowNumberAccumulator(Long::compare, topN, evicted::add, usePrefixes);
         accumulator.verifyIntegrity();
 
         TestingRowReference rowReference = new TestingRowReference();
 
         // Add one row to the group
         rowReference.setRowId(0);
-        assertThat(accumulator.add(0, rowReference)).isTrue();
+        assertThat(accumulator.add(0, rowReference, coarsePrefix(0))).isTrue();
         accumulator.verifyIntegrity();
         assertThat(rowReference.isRowIdExtracted()).isTrue();
         assertThat(evicted).isEmpty();
 
         // Add another row to fill the group
         rowReference.setRowId(1);
-        assertThat(accumulator.add(0, rowReference)).isTrue();
+        assertThat(accumulator.add(0, rowReference, coarsePrefix(1))).isTrue();
         accumulator.verifyIntegrity();
         assertThat(rowReference.isRowIdExtracted()).isTrue();
         assertThat(evicted).isEmpty();
 
         // Add a row which should be ignored because it is not in the topN and group is full
         rowReference.setRowId(2);
-        assertThat(accumulator.add(0, rowReference)).isFalse();
+        assertThat(accumulator.add(0, rowReference, coarsePrefix(2))).isFalse();
         accumulator.verifyIntegrity();
         assertThat(rowReference.isRowIdExtracted()).isFalse();
         assertThat(evicted).isEmpty();
 
         // Add a row which should replace the leaf of the heap
         rowReference.setRowId(-2);
-        assertThat(accumulator.add(0, rowReference)).isTrue();
+        assertThat(accumulator.add(0, rowReference, coarsePrefix(-2))).isTrue();
         accumulator.verifyIntegrity();
         assertThat(rowReference.isRowIdExtracted()).isTrue();
         assertThat(evicted).isEqualTo(Arrays.asList(1L));
 
         // Add a row which should replace the root of the heap
         rowReference.setRowId(-1);
-        assertThat(accumulator.add(0, rowReference)).isTrue();
+        assertThat(accumulator.add(0, rowReference, coarsePrefix(-1))).isTrue();
         accumulator.verifyIntegrity();
         assertThat(rowReference.isRowIdExtracted()).isTrue();
         assertThat(evicted).isEqualTo(Arrays.asList(1L, 0L));
@@ -120,13 +132,13 @@ public class TestGroupedTopNRowNumberAccumulator
     {
         int topN = 2;
         List<Long> evicted = new LongArrayList();
-        GroupedTopNRowNumberAccumulator accumulator = new GroupedTopNRowNumberAccumulator(Long::compare, topN, evicted::add);
+        GroupedTopNRowNumberAccumulator accumulator = new GroupedTopNRowNumberAccumulator(Long::compare, topN, evicted::add, false);
         accumulator.verifyIntegrity();
 
         // Add 1 row to partially fill the top N of 2 before draining
         TestingRowReference rowReference = new TestingRowReference();
         rowReference.setRowId(0);
-        assertThat(accumulator.add(0, rowReference)).isTrue();
+        assertThat(accumulator.add(0, rowReference, 0)).isTrue();
         accumulator.verifyIntegrity();
         assertThat(rowReference.isRowIdExtracted()).isTrue();
         assertThat(evicted).isEmpty();
@@ -142,16 +154,16 @@ public class TestGroupedTopNRowNumberAccumulator
     {
         int topN = 4;
         List<Long> evicted = new LongArrayList();
-        GroupedTopNRowNumberAccumulator accumulator = new GroupedTopNRowNumberAccumulator(Long::compare, topN, evicted::add);
+        GroupedTopNRowNumberAccumulator accumulator = new GroupedTopNRowNumberAccumulator(Long::compare, topN, evicted::add, false);
         accumulator.verifyIntegrity();
 
         // Add 2 rows to partially fill the top N of 4 before draining
         TestingRowReference rowReference = new TestingRowReference();
         rowReference.setRowId(0);
-        assertThat(accumulator.add(0, rowReference)).isTrue();
+        assertThat(accumulator.add(0, rowReference, 0)).isTrue();
         accumulator.verifyIntegrity();
         rowReference.setRowId(1);
-        assertThat(accumulator.add(0, rowReference)).isTrue();
+        assertThat(accumulator.add(0, rowReference, 0)).isTrue();
         accumulator.verifyIntegrity();
         assertThat(rowReference.isRowIdExtracted()).isTrue();
         assertThat(evicted).isEmpty();
@@ -166,10 +178,16 @@ public class TestGroupedTopNRowNumberAccumulator
     @Test
     public void testMultipleGroups()
     {
+        testMultipleGroups(false);
+        testMultipleGroups(true);
+    }
+
+    private void testMultipleGroups(boolean usePrefixes)
+    {
         int groupCount = 10;
         int topN = 100;
         Set<Long> evicted = new LongArraySet();
-        GroupedTopNRowNumberAccumulator accumulator = new GroupedTopNRowNumberAccumulator(Long::compare, topN, evicted::add);
+        GroupedTopNRowNumberAccumulator accumulator = new GroupedTopNRowNumberAccumulator(Long::compare, topN, evicted::add, usePrefixes);
         accumulator.verifyIntegrity();
 
         // Fill every group with monotonically increasing elements
@@ -179,7 +197,7 @@ public class TestGroupedTopNRowNumberAccumulator
         for (int i = bulkInsertionCount; i < bulkInsertionCount * 2; i++) {
             rowReference.setRowId(i);
             int groupId = i % groupCount;
-            assertThat(accumulator.add(groupId, rowReference)).isTrue();
+            assertThat(accumulator.add(groupId, rowReference, coarsePrefix(i))).isTrue();
             accumulator.verifyIntegrity();
             assertThat(rowReference.isRowIdExtracted()).isTrue();
             assertThat(evicted).isEmpty();
@@ -190,7 +208,7 @@ public class TestGroupedTopNRowNumberAccumulator
         for (int i = bulkInsertionCount * 2; i < bulkInsertionCount * 3; i++) {
             rowReference.setRowId(i);
             int groupId = i % groupCount;
-            assertThat(accumulator.add(groupId, rowReference)).isFalse();
+            assertThat(accumulator.add(groupId, rowReference, coarsePrefix(i))).isFalse();
             accumulator.verifyIntegrity();
             assertThat(rowReference.isRowIdExtracted()).isFalse();
             assertThat(evicted).isEmpty();
@@ -200,7 +218,7 @@ public class TestGroupedTopNRowNumberAccumulator
         for (int i = bulkInsertionCount - 1; i >= 0; i--) {
             rowReference.setRowId(i);
             int groupId = i % groupCount;
-            assertThat(accumulator.add(groupId, rowReference)).isTrue();
+            assertThat(accumulator.add(groupId, rowReference, coarsePrefix(i))).isTrue();
             accumulator.verifyIntegrity();
             assertThat(rowReference.isRowIdExtracted()).isTrue();
         }
@@ -224,18 +242,79 @@ public class TestGroupedTopNRowNumberAccumulator
     {
         int topN = 1;
         List<Long> evicted = new LongArrayList();
-        GroupedTopNRowNumberAccumulator accumulator = new GroupedTopNRowNumberAccumulator(Long::compare, topN, evicted::add);
+        GroupedTopNRowNumberAccumulator accumulator = new GroupedTopNRowNumberAccumulator(Long::compare, topN, evicted::add, false);
         accumulator.verifyIntegrity();
 
         TestingRowReference rowReference = new TestingRowReference();
         rowReference.setRowId(0);
         // Adding groupId 1 implies that groupId 0 also exists, but has no data yet.
-        accumulator.add(1, rowReference);
+        accumulator.add(1, rowReference, 0);
         accumulator.verifyIntegrity();
 
         LongBigArray rowIdOutput = new LongBigArray();
         assertThat(accumulator.drainTo(0, rowIdOutput)).isEqualTo(0);
         accumulator.verifyIntegrity();
+    }
+
+    @Test
+    public void testDisableSortKeyPrefixesMidStream()
+    {
+        int topN = 4;
+        List<Long> evicted = new LongArrayList();
+        GroupedTopNRowNumberAccumulator accumulator = new GroupedTopNRowNumberAccumulator(Long::compare, topN, evicted::add, true);
+        TestingRowReference rowReference = new TestingRowReference();
+
+        for (long i = 10; i < 20; i++) {
+            rowReference.setRowId(i);
+            accumulator.add(0, rowReference, coarsePrefix(i));
+        }
+        long sizeWithPrefixes = accumulator.sizeOf();
+
+        accumulator.disableSortKeyPrefixes();
+        assertThat(accumulator.sizeOf()).isLessThan(sizeWithPrefixes);
+        accumulator.verifyIntegrity();
+
+        for (long i = 0; i < 10; i++) {
+            rowReference.setRowId(i);
+            accumulator.add(0, rowReference, 0);
+            accumulator.verifyIntegrity();
+        }
+
+        LongBigArray rowIdOutput = new LongBigArray();
+        assertThat(accumulator.drainTo(0, rowIdOutput)).isEqualTo(topN);
+        for (int i = 0; i < topN; i++) {
+            assertThat(rowIdOutput.get(i)).isEqualTo(i);
+        }
+    }
+
+    @Test
+    public void testSortKeyPrefixDecidesTiesSkipsComparator()
+    {
+        int topN = 3;
+        List<Long> evicted = new LongArrayList();
+        RowIdComparisonStrategy throwingStrategy = (_, _) -> {
+            throw new AssertionError("Comparator must not be called when sortKeyPrefixDecidesTies is true");
+        };
+        GroupedTopNRowNumberAccumulator accumulator = new GroupedTopNRowNumberAccumulator(throwingStrategy, topN, evicted::add, true, true);
+        TestingRowReference rowReference = new TestingRowReference();
+
+        for (long i = 0; i < 20; i++) {
+            rowReference.setRowId(i);
+            accumulator.add(0, rowReference, (i % 4) ^ Long.MIN_VALUE);
+            accumulator.verifyIntegrity();
+        }
+
+        LongBigArray rowIdOutput = new LongBigArray();
+        assertThat(accumulator.drainTo(0, rowIdOutput)).isEqualTo(topN);
+        for (int i = 0; i < topN; i++) {
+            assertThat(rowIdOutput.get(i) % 4).isEqualTo(0);
+        }
+    }
+
+    private static long coarsePrefix(long rowId)
+    {
+        // Deliberately coarse order-preserving prefix so adjacent row IDs collide on prefix and exercise comparator tie-breaking
+        return (rowId >> 2) ^ Long.MIN_VALUE;
     }
 
     private static class TestingRowReference

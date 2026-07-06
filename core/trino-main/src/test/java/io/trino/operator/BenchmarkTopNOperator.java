@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import io.airlift.units.DataSize;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.connector.SortOrder;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.OrderingCompiler;
@@ -96,15 +97,13 @@ public class BenchmarkTopNOperator
             List<Type> sortTypes = sortChannels.stream()
                     .map(types::get)
                     .collect(toImmutableList());
+            List<SortOrder> sortOrders = ImmutableList.of(DESC_NULLS_LAST, ASC_NULLS_FIRST);
             operatorFactory = TopNOperator.createOperatorFactory(
                     0,
                     new PlanNodeId("test"),
                     types,
                     Integer.valueOf(topN),
-                    orderingCompiler.compilePageWithPositionComparator(
-                            sortTypes,
-                            sortChannels,
-                            ImmutableList.of(DESC_NULLS_LAST, ASC_NULLS_FIRST)));
+                    orderingCompiler.compilePageOrdering(sortTypes, sortChannels, sortOrders));
         }
 
         @TearDown

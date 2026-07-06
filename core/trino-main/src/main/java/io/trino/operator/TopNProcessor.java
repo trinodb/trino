@@ -40,7 +40,7 @@ public class TopNProcessor
             AggregatedMemoryContext aggregatedMemoryContext,
             List<Type> types,
             int n,
-            PageWithPositionComparator comparator)
+            PageOrdering ordering)
     {
         requireNonNull(aggregatedMemoryContext, "aggregatedMemoryContext is null");
         checkArgument(n > 0, "n must be > 0, found: %s", n);
@@ -48,7 +48,7 @@ public class TopNProcessor
 
         topNBuilder = new GroupedTopNRowNumberBuilder(
                 types,
-                comparator,
+                ordering,
                 n,
                 false,
                 new int[0],
