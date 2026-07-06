@@ -26,6 +26,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.SizeOf.instanceSize;
+import static java.lang.Long.compareUnsigned;
 import static java.lang.Math.abs;
 import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
@@ -40,17 +41,17 @@ import static java.util.Objects.requireNonNull;
  * (Group1, RowID4)+->+(Group,RowID):HeapNode+-+
  *                    +----------------------+ |
  *                                             |
- *                    +--------------------+   |  +---------------+    +---------------+
- *                    |GroupIdToHeapBuffer |   |  |HeapNodeBuffer |    |PeerGroupBuffer|
- *                    +--------------------+   |  +---------------+    +---------------+
- *           Group1+->+RootNodeIndex1+----------->+PeerGroupIndex1+--->+RowID1         |
- *                    |RootNodeIndex2      |   |  |PeerGroupCount1|    |NextPeerIndex1+--+
- *                    |...                 |   |  |LeftChild1   +----+ |RowID2         | |
- *                    +--------------------+   |  |RightChild1    |  | |NextPeerIndex2 | |
+ *                    +--------------------+   |  +---------------+    +---------------+    +--------------+
+ *                    |GroupIdToHeapBuffer |   |  |HeapNodeBuffer |    |PeerGroupBuffer|    |PrefixBuffer* |
+ *                    +--------------------+   |  +---------------+    +---------------+    +--------------+
+ *           Group1+->+RootNodeIndex1+----------->+PeerGroupIndex1+--->+RowID1         |    |Prefix1       |
+ *                    |RootNodeIndex2      |   |  |PeerGroupCount1|    |NextPeerIndex1+--+  |Prefix2       |
+ *                    |...                 |   |  |LeftChild1   +----+ |RowID2         | |  |...           |
+ *                    +--------------------+   |  |RightChild1    |  | |NextPeerIndex2 | |  +--------------+
  *                    |ValueCount1         |   +->+PeerGroupIndex2+<-+ |RowID3   <-------+
- *                    |HeapSize1           |      |PeerGroupCount2|    |NextPeerIndex3 |
- *                    |ValueCount2         |      |LeftChild2     |    |...            |
- *                    |HeapSize2           |      |RightChild2    |    +---------------+
+ *                    |HeapSize1           |      |PeerGroupCount2|    |NextPeerIndex3 |    (* allocated only when
+ *                    |ValueCount2         |      |LeftChild2     |    |...            |       sort key prefixes
+ *                    |HeapSize2           |      |RightChild2    |    +---------------+       are enabled)
  *                    |...                 |      |...            |
  *                    +--------------------+      +---------------+
  * }</pre>
@@ -62,7 +63,7 @@ public class GroupedTopNRankAccumulator
     private static final long NULL_GROUP_ID = -1;
 
     private final GroupIdToHeapBuffer groupIdToHeapBuffer = new GroupIdToHeapBuffer();
-    private final HeapNodeBuffer heapNodeBuffer = new HeapNodeBuffer();
+    private final HeapNodeBuffer heapNodeBuffer;
     private final PeerGroupBuffer peerGroupBuffer = new PeerGroupBuffer();
     private final HeapTraversal heapTraversal = new HeapTraversal();
 
@@ -72,14 +73,42 @@ public class GroupedTopNRankAccumulator
     private final RowIdComparisonHashStrategy strategy;
     private final int topN;
     private final LongConsumer rowIdEvictionListener;
+    private boolean usePrefixes;
+    private boolean sortKeyPrefixDecidesTies;
 
-    public GroupedTopNRankAccumulator(RowIdComparisonHashStrategy strategy, int topN, LongConsumer rowIdEvictionListener)
+    public GroupedTopNRankAccumulator(RowIdComparisonHashStrategy strategy, int topN, LongConsumer rowIdEvictionListener, boolean usePrefixes)
+    {
+        this(strategy, topN, rowIdEvictionListener, usePrefixes, false);
+    }
+
+    public GroupedTopNRankAccumulator(
+            RowIdComparisonHashStrategy strategy,
+            int topN,
+            LongConsumer rowIdEvictionListener,
+            boolean usePrefixes,
+            boolean sortKeyPrefixDecidesTies)
     {
         this.strategy = requireNonNull(strategy, "strategy is null");
         this.peerGroupLookup = new TopNPeerGroupLookup(10_000, strategy, NULL_GROUP_ID, UNKNOWN_INDEX);
         checkArgument(topN > 0, "topN must be greater than zero");
         this.topN = topN;
         this.rowIdEvictionListener = requireNonNull(rowIdEvictionListener, "rowIdEvictionListener is null");
+        checkArgument(!sortKeyPrefixDecidesTies || usePrefixes, "sortKeyPrefixDecidesTies requires usePrefixes");
+        this.usePrefixes = usePrefixes;
+        this.sortKeyPrefixDecidesTies = sortKeyPrefixDecidesTies;
+        this.heapNodeBuffer = new HeapNodeBuffer(usePrefixes);
+    }
+
+    /**
+     * Stops using sort key prefixes and releases the prefix buffer. Safe to call at any time
+     * because the prefix order never contradicts the full comparator, so the heap invariant under
+     * the comparator alone already holds.
+     */
+    public void disableSortKeyPrefixes()
+    {
+        usePrefixes = false;
+        sortKeyPrefixDecidesTies = false;
+        heapNodeBuffer.disablePrefixes();
     }
 
     public long sizeOf()
@@ -92,7 +121,7 @@ public class GroupedTopNRankAccumulator
                 + peerGroupLookup.sizeOf();
     }
 
-    public int findFirstPositionToAdd(Page newPage, int groupCount, int[] groupIds, PageWithPositionComparator comparator, RowReferencePageManager pageManager)
+    public int findFirstPositionToAdd(Page newPage, int groupCount, int[] groupIds, PageWithPositionComparator comparator, RowReferencePageManager pageManager, @Nullable long[] prefixes)
     {
         int currentGroups = groupIdToHeapBuffer.getTotalGroups();
         groupIdToHeapBuffer.allocateGroupIfNeeded(groupCount);
@@ -105,6 +134,15 @@ public class GroupedTopNRankAccumulator
             long heapRootNodeIndex = groupIdToHeapBuffer.getHeapRootNodeIndex(groupId);
             if (heapRootNodeIndex == UNKNOWN_INDEX) {
                 return position;
+            }
+            if (usePrefixes && prefixes != null) {
+                int prefixComparison = compareUnsigned(prefixes[position], heapNodeBuffer.getPrefix(heapRootNodeIndex));
+                if (prefixComparison != 0 || sortKeyPrefixDecidesTies) {
+                    if (prefixComparison <= 0) {
+                        return position;
+                    }
+                    continue;
+                }
             }
             long rightPageRowId = peekRootRowIdByHeapNodeIndex(heapRootNodeIndex);
             Page rightPage = pageManager.getPage(rightPageRowId);
@@ -124,7 +162,7 @@ public class GroupedTopNRankAccumulator
      *
      * @return true if this row was incorporated, false otherwise
      */
-    public boolean add(int groupId, RowReference rowReference)
+    public boolean add(int groupId, RowReference rowReference, long prefix)
     {
         // Insert to any existing peer groups first (heap nodes contain distinct values)
         long peerHeapNodeIndex = peerGroupLookup.get(groupId, rowReference);
@@ -141,19 +179,29 @@ public class GroupedTopNRankAccumulator
         if (groupIdToHeapBuffer.getHeapValueCount(groupId) < topN) {
             // Always safe to insert if total number of values is still less than topN
             long newPeerGroupIndex = peerGroupBuffer.allocateNewNode(rowReference.allocateRowId(), UNKNOWN_INDEX);
-            heapInsert(groupId, newPeerGroupIndex, 1);
+            heapInsert(groupId, newPeerGroupIndex, 1, prefix);
             return true;
         }
         long heapRootNodeIndex = groupIdToHeapBuffer.getHeapRootNodeIndex(groupId);
-        if (rowReference.compareTo(strategy, peekRootRowIdByHeapNodeIndex(heapRootNodeIndex)) < 0) {
+        int comparison;
+        if (usePrefixes) {
+            comparison = compareUnsigned(prefix, heapNodeBuffer.getPrefix(heapRootNodeIndex));
+            if (comparison == 0 && !sortKeyPrefixDecidesTies) {
+                comparison = rowReference.compareTo(strategy, peekRootRowIdByHeapNodeIndex(heapRootNodeIndex));
+            }
+        }
+        else {
+            comparison = rowReference.compareTo(strategy, peekRootRowIdByHeapNodeIndex(heapRootNodeIndex));
+        }
+        if (comparison < 0) {
             // Given that total number of values >= topN, we can only consider values that are less than the root (otherwise topN would be violated)
             long newPeerGroupIndex = peerGroupBuffer.allocateNewNode(rowReference.allocateRowId(), UNKNOWN_INDEX);
             // Rank will increase by +1 after insertion, so only need to pop if root rank is already == topN.
             if (calculateRootRank(groupId, heapRootNodeIndex) < topN) {
-                heapInsert(groupId, newPeerGroupIndex, 1);
+                heapInsert(groupId, newPeerGroupIndex, 1, prefix);
             }
             else {
-                heapPopAndInsert(groupId, newPeerGroupIndex, 1, rowIdEvictionListener);
+                heapPopAndInsert(groupId, newPeerGroupIndex, 1, prefix, rowIdEvictionListener);
             }
             return true;
         }
@@ -255,6 +303,17 @@ public class GroupedTopNRankAccumulator
         return peerGroupBuffer.getRowId(heapNodeBuffer.getPeerGroupIndex(heapRootNodeIndex));
     }
 
+    private int compare(long leftPrefix, long leftRowId, long rightPrefix, long rightRowId)
+    {
+        if (usePrefixes) {
+            int comparison = compareUnsigned(leftPrefix, rightPrefix);
+            if (comparison != 0 || sortKeyPrefixDecidesTies) {
+                return comparison;
+            }
+        }
+        return strategy.compare(leftRowId, rightRowId);
+    }
+
     private long getChildIndex(long heapNodeIndex, HeapTraversal.Child child)
     {
         return child == HeapTraversal.Child.LEFT
@@ -285,6 +344,7 @@ public class GroupedTopNRankAccumulator
         long lastHeapNodeIndex = heapDetachLastInsertionLeaf(groupId);
         long lastPeerGroupIndex = heapNodeBuffer.getPeerGroupIndex(lastHeapNodeIndex);
         long lastPeerGroupCount = heapNodeBuffer.getPeerGroupCount(lastHeapNodeIndex);
+        long lastPrefix = heapNodeBuffer.getPrefix(lastHeapNodeIndex);
 
         if (lastHeapNodeIndex == heapRootNodeIndex) {
             // The root is the last node remaining
@@ -292,7 +352,7 @@ public class GroupedTopNRankAccumulator
         }
         else {
             // Pop the root and insert the last peer group back into the heap to ensure a balanced tree
-            heapPopAndInsert(groupId, lastPeerGroupIndex, lastPeerGroupCount, contextEvictionListener);
+            heapPopAndInsert(groupId, lastPeerGroupIndex, lastPeerGroupCount, lastPrefix, contextEvictionListener);
         }
 
         // peerGroupLookup entry will be updated by definition of inserting the last peer group into a new node
@@ -348,14 +408,14 @@ public class GroupedTopNRankAccumulator
      * Insertions always fill the left child before the right, and fill up an entire heap level before moving to the
      * next level.
      */
-    private void heapInsert(int groupId, long newPeerGroupIndex, long newPeerGroupCount)
+    private void heapInsert(int groupId, long newPeerGroupIndex, long newPeerGroupCount, long newPrefix)
     {
         long newCanonicalRowId = peerGroupBuffer.getRowId(newPeerGroupIndex);
 
         long heapRootNodeIndex = groupIdToHeapBuffer.getHeapRootNodeIndex(groupId);
         if (heapRootNodeIndex == UNKNOWN_INDEX) {
             // Heap is currently empty, so this will be the first node
-            heapRootNodeIndex = heapNodeBuffer.allocateNewNode(newPeerGroupIndex, newPeerGroupCount);
+            heapRootNodeIndex = heapNodeBuffer.allocateNewNode(newPeerGroupIndex, newPeerGroupCount, newPrefix);
             verify(peerGroupLookup.put(groupId, newCanonicalRowId, heapRootNodeIndex) == UNKNOWN_INDEX);
             groupIdToHeapBuffer.setHeapRootNodeIndex(groupId, heapRootNodeIndex);
             groupIdToHeapBuffer.setHeapValueCount(groupId, newPeerGroupCount);
@@ -374,19 +434,22 @@ public class GroupedTopNRankAccumulator
         while (!heapTraversal.isTarget()) {
             long peerGroupIndex = heapNodeBuffer.getPeerGroupIndex(currentHeapNodeIndex);
             long currentCanonicalRowId = peerGroupBuffer.getRowId(peerGroupIndex);
+            long currentPrefix = heapNodeBuffer.getPrefix(currentHeapNodeIndex);
             // We can short-circuit the check if a parent has already been swapped because the new row to insert must
             // be greater than all of it's children.
-            if (swapped || strategy.compare(newCanonicalRowId, currentCanonicalRowId) > 0) {
+            if (swapped || compare(newPrefix, newCanonicalRowId, currentPrefix, currentCanonicalRowId) > 0) {
                 long peerGroupCount = heapNodeBuffer.getPeerGroupCount(currentHeapNodeIndex);
 
                 // Swap the peer groups
                 heapNodeBuffer.setPeerGroupIndex(currentHeapNodeIndex, newPeerGroupIndex);
                 heapNodeBuffer.setPeerGroupCount(currentHeapNodeIndex, newPeerGroupCount);
+                heapNodeBuffer.setPrefix(currentHeapNodeIndex, newPrefix);
                 peerGroupLookup.put(groupId, newCanonicalRowId, currentHeapNodeIndex);
 
                 newPeerGroupIndex = peerGroupIndex;
                 newPeerGroupCount = peerGroupCount;
                 newCanonicalRowId = currentCanonicalRowId;
+                newPrefix = currentPrefix;
                 swapped = true;
             }
 
@@ -398,7 +461,7 @@ public class GroupedTopNRankAccumulator
         verify(previousHeapNodeIndex != UNKNOWN_INDEX && childPosition != null, "heap must have at least one node before starting traversal");
         verify(currentHeapNodeIndex == UNKNOWN_INDEX, "New child shouldn't exist yet");
 
-        long newHeapNodeIndex = heapNodeBuffer.allocateNewNode(newPeerGroupIndex, newPeerGroupCount);
+        long newHeapNodeIndex = heapNodeBuffer.allocateNewNode(newPeerGroupIndex, newPeerGroupCount, newPrefix);
         peerGroupLookup.put(groupId, newCanonicalRowId, newHeapNodeIndex);
 
         //  Link the new child to the parent
@@ -413,7 +476,7 @@ public class GroupedTopNRankAccumulator
      *
      * @param contextEvictionListener optional callback for the root node that gets popped off
      */
-    private void heapPopAndInsert(int groupId, long newPeerGroupIndex, long newPeerGroupCount, @Nullable LongConsumer contextEvictionListener)
+    private void heapPopAndInsert(int groupId, long newPeerGroupIndex, long newPeerGroupCount, long newPrefix, @Nullable LongConsumer contextEvictionListener)
     {
         long heapRootNodeIndex = groupIdToHeapBuffer.getHeapRootNodeIndex(groupId);
         checkState(heapRootNodeIndex != UNKNOWN_INDEX, "popAndInsert() requires at least a root node");
@@ -434,19 +497,22 @@ public class GroupedTopNRankAccumulator
             }
             long maxChildPeerGroupIndex = heapNodeBuffer.getPeerGroupIndex(maxChildNodeIndex);
             long maxChildCanonicalRowId = peerGroupBuffer.getRowId(maxChildPeerGroupIndex);
+            long maxChildPrefix = heapNodeBuffer.getPrefix(maxChildNodeIndex);
 
             long rightChildNodeIndex = heapNodeBuffer.getRightChildHeapIndex(currentNodeIndex);
             if (rightChildNodeIndex != UNKNOWN_INDEX) {
                 long rightChildPeerGroupIndex = heapNodeBuffer.getPeerGroupIndex(rightChildNodeIndex);
                 long rightChildCanonicalRowId = peerGroupBuffer.getRowId(rightChildPeerGroupIndex);
-                if (strategy.compare(rightChildCanonicalRowId, maxChildCanonicalRowId) > 0) {
+                long rightChildPrefix = heapNodeBuffer.getPrefix(rightChildNodeIndex);
+                if (compare(rightChildPrefix, rightChildCanonicalRowId, maxChildPrefix, maxChildCanonicalRowId) > 0) {
                     maxChildNodeIndex = rightChildNodeIndex;
                     maxChildPeerGroupIndex = rightChildPeerGroupIndex;
                     maxChildCanonicalRowId = rightChildCanonicalRowId;
+                    maxChildPrefix = rightChildPrefix;
                 }
             }
 
-            if (strategy.compare(newCanonicalRowId, maxChildCanonicalRowId) >= 0) {
+            if (compare(newPrefix, newCanonicalRowId, maxChildPrefix, maxChildCanonicalRowId) >= 0) {
                 // New row is greater than or equal to both children, so the heap invariant is satisfied by inserting the
                 // new row at this position
                 break;
@@ -455,6 +521,7 @@ public class GroupedTopNRankAccumulator
             // Swap the max child row value into the current node
             heapNodeBuffer.setPeerGroupIndex(currentNodeIndex, maxChildPeerGroupIndex);
             heapNodeBuffer.setPeerGroupCount(currentNodeIndex, heapNodeBuffer.getPeerGroupCount(maxChildNodeIndex));
+            heapNodeBuffer.setPrefix(currentNodeIndex, maxChildPrefix);
             peerGroupLookup.put(groupId, maxChildCanonicalRowId, currentNodeIndex);
 
             // Max child now has an unfilled vacancy, so continue processing with that as the current node
@@ -463,6 +530,7 @@ public class GroupedTopNRankAccumulator
 
         heapNodeBuffer.setPeerGroupIndex(currentNodeIndex, newPeerGroupIndex);
         heapNodeBuffer.setPeerGroupCount(currentNodeIndex, newPeerGroupCount);
+        heapNodeBuffer.setPrefix(currentNodeIndex, newPrefix);
         peerGroupLookup.put(groupId, newCanonicalRowId, currentNodeIndex);
     }
 
@@ -550,12 +618,13 @@ public class GroupedTopNRankAccumulator
         while (peerGroupIndex != UNKNOWN_INDEX);
         verify(actualPeerGroupCount == peerGroupCount, "Recorded peer group count does not match actual");
 
+        long prefix = heapNodeBuffer.getPrefix(heapNodeIndex);
         if (leftChildHeapIndex != UNKNOWN_INDEX) {
-            verify(strategy.compare(rowId, peerGroupBuffer.getRowId(heapNodeBuffer.getPeerGroupIndex(leftChildHeapIndex))) > 0, "Max heap invariant violated");
+            verify(compare(prefix, rowId, heapNodeBuffer.getPrefix(leftChildHeapIndex), peerGroupBuffer.getRowId(heapNodeBuffer.getPeerGroupIndex(leftChildHeapIndex))) > 0, "Max heap invariant violated");
         }
         if (rightChildHeapIndex != UNKNOWN_INDEX) {
             verify(leftChildHeapIndex != UNKNOWN_INDEX, "Left should always be inserted before right");
-            verify(strategy.compare(rowId, peerGroupBuffer.getRowId(heapNodeBuffer.getPeerGroupIndex(rightChildHeapIndex))) > 0, "Max heap invariant violated");
+            verify(compare(prefix, rowId, heapNodeBuffer.getPrefix(rightChildHeapIndex), peerGroupBuffer.getRowId(heapNodeBuffer.getPeerGroupIndex(rightChildHeapIndex))) > 0, "Max heap invariant violated");
         }
 
         IntegrityStats leftIntegrityStats = verifyHeapIntegrity(groupId, leftChildHeapIndex);
@@ -717,17 +786,29 @@ public class GroupedTopNRankAccumulator
          *  ...
          */
         private final LongBigArray buffer = new LongBigArray();
+        @Nullable
+        private LongBigArray prefixBuffer;
 
         private final LongBigArrayFIFOQueue emptySlots = new LongBigArrayFIFOQueue();
 
         private long capacity;
+
+        public HeapNodeBuffer(boolean usePrefixes)
+        {
+            this.prefixBuffer = usePrefixes ? new LongBigArray() : null;
+        }
+
+        public void disablePrefixes()
+        {
+            prefixBuffer = null;
+        }
 
         /**
          * Allocates storage for a new heap node.
          *
          * @return index referencing the node
          */
-        public long allocateNewNode(long peerGroupIndex, long peerGroupCount)
+        public long allocateNewNode(long peerGroupIndex, long peerGroupCount, long prefix)
         {
             long newHeapIndex;
             if (!emptySlots.isEmpty()) {
@@ -737,10 +818,14 @@ public class GroupedTopNRankAccumulator
                 newHeapIndex = capacity;
                 capacity++;
                 buffer.ensureCapacity(capacity * POSITIONS_PER_ENTRY);
+                if (prefixBuffer != null) {
+                    prefixBuffer.ensureCapacity(capacity);
+                }
             }
 
             setPeerGroupIndex(newHeapIndex, peerGroupIndex);
             setPeerGroupCount(newHeapIndex, peerGroupCount);
+            setPrefix(newHeapIndex, prefix);
             setLeftChildHeapIndex(newHeapIndex, UNKNOWN_INDEX);
             setRightChildHeapIndex(newHeapIndex, UNKNOWN_INDEX);
 
@@ -777,6 +862,18 @@ public class GroupedTopNRankAccumulator
             buffer.set(index * POSITIONS_PER_ENTRY + PEER_GROUP_COUNT_OFFSET, peerGroupCount);
         }
 
+        public long getPrefix(long index)
+        {
+            return prefixBuffer == null ? 0 : prefixBuffer.get(index);
+        }
+
+        public void setPrefix(long index, long prefix)
+        {
+            if (prefixBuffer != null) {
+                prefixBuffer.set(index, prefix);
+            }
+        }
+
         public void incrementPeerGroupCount(long index)
         {
             buffer.increment(index * POSITIONS_PER_ENTRY + PEER_GROUP_COUNT_OFFSET);
@@ -804,7 +901,7 @@ public class GroupedTopNRankAccumulator
 
         public long sizeOf()
         {
-            return INSTANCE_SIZE + buffer.sizeOf() + emptySlots.sizeOf();
+            return INSTANCE_SIZE + buffer.sizeOf() + (prefixBuffer == null ? 0L : prefixBuffer.sizeOf()) + emptySlots.sizeOf();
         }
     }
 
