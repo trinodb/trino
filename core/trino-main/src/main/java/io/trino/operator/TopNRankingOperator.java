@@ -265,7 +265,7 @@ public class TopNRankingOperator
             PageWithPositionEqualsAndHash equalsAndHash = new SimplePageWithPositionEqualsAndHash(sortTypes, sortChannels, blockTypeOperators);
             return () -> new GroupedTopNRankBuilder(
                     sourceTypes,
-                    ordering.getComparator(),
+                    ordering,
                     equalsAndHash,
                     maxRankingPerPartition,
                     generateRanking,
