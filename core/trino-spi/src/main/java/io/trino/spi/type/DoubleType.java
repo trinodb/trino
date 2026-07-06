@@ -42,8 +42,9 @@ import static io.trino.spi.function.OperatorType.IDENTICAL;
 import static io.trino.spi.function.OperatorType.LESS_THAN;
 import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
 import static io.trino.spi.function.OperatorType.READ_VALUE;
+import static io.trino.spi.function.OperatorType.SORT_KEY_PREFIX_UNORDERED_FIRST;
+import static io.trino.spi.function.OperatorType.SORT_KEY_PREFIX_UNORDERED_LAST;
 import static io.trino.spi.function.OperatorType.XX_HASH_64;
-import static io.trino.spi.type.TypeOperatorDeclaration.extractOperatorDeclaration;
 import static java.lang.Double.doubleToLongBits;
 import static java.lang.Double.longBitsToDouble;
 import static java.lang.invoke.MethodHandles.lookup;
@@ -53,7 +54,10 @@ public final class DoubleType
         implements FixedWidthType
 {
     public static final String NAME = "double";
-    private static final TypeOperatorDeclaration TYPE_OPERATOR_DECLARATION = extractOperatorDeclaration(DoubleType.class, lookup(), double.class);
+    private static final TypeOperatorDeclaration TYPE_OPERATOR_DECLARATION = TypeOperatorDeclaration.builder(double.class)
+            .addOperators(DoubleType.class, lookup())
+            .sortKeyPrefixExact(true)
+            .build();
     private static final VarHandle DOUBLE_HANDLE = MethodHandles.byteArrayViewVarHandle(double[].class, ByteOrder.LITTLE_ENDIAN);
 
     public static final DoubleType DOUBLE = new DoubleType();
@@ -251,6 +255,35 @@ public final class DoubleType
             return true;
         }
         return left == right;
+    }
+
+    @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_LAST)
+    private static long sortKeyPrefixUnorderedLastOperator(double value)
+    {
+        if (Double.isNaN(value)) {
+            // above every non-NaN key; no non-NaN double encodes to this key
+            return -1;
+        }
+        return sortKeyPrefix(value);
+    }
+
+    @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_FIRST)
+    private static long sortKeyPrefixUnorderedFirstOperator(double value)
+    {
+        if (Double.isNaN(value)) {
+            // below every non-NaN key; no non-NaN double encodes to this key
+            return 0;
+        }
+        return sortKeyPrefix(value);
+    }
+
+    private static long sortKeyPrefix(double value)
+    {
+        long bits = doubleToLongBits(normalizeZero(value));
+        if (bits < 0) {
+            return ~bits;
+        }
+        return bits ^ Long.MIN_VALUE;
     }
 
     @ScalarOperator(COMPARISON_UNORDERED_LAST)

@@ -38,8 +38,9 @@ import static io.trino.spi.function.OperatorType.IDENTICAL;
 import static io.trino.spi.function.OperatorType.LESS_THAN;
 import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
 import static io.trino.spi.function.OperatorType.READ_VALUE;
+import static io.trino.spi.function.OperatorType.SORT_KEY_PREFIX_UNORDERED_FIRST;
+import static io.trino.spi.function.OperatorType.SORT_KEY_PREFIX_UNORDERED_LAST;
 import static io.trino.spi.function.OperatorType.XX_HASH_64;
-import static io.trino.spi.type.TypeOperatorDeclaration.extractOperatorDeclaration;
 import static java.lang.Float.floatToIntBits;
 import static java.lang.Float.intBitsToFloat;
 import static java.lang.Math.toIntExact;
@@ -51,7 +52,11 @@ public final class RealType
         extends AbstractIntType
 {
     public static final String NAME = "real";
-    private static final TypeOperatorDeclaration TYPE_OPERATOR_DECLARATION = extractOperatorDeclaration(RealType.class, lookup(), long.class);
+    private static final TypeOperatorDeclaration TYPE_OPERATOR_DECLARATION = TypeOperatorDeclaration.builder(long.class)
+            .addOperators(RealType.class, lookup())
+            .sortKeyPrefixExact(true)
+            .sortKeyPrefixBits(32)
+            .build();
     private static final VarHandle INT_HANDLE = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
 
     public static final RealType REAL = new RealType();
@@ -208,6 +213,41 @@ public final class RealType
             return true;
         }
         return leftFloat == rightFloat;
+    }
+
+    @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_LAST)
+    private static long sortKeyPrefixUnorderedLastOperator(long value)
+    {
+        float floatValue = intBitsToFloat((int) value);
+        if (Float.isNaN(floatValue)) {
+            // above every non-NaN key; no non-NaN float encodes to this key
+            return 0xFFFF_FFFF_0000_0000L;
+        }
+        return sortKeyPrefix(floatValue);
+    }
+
+    @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_FIRST)
+    private static long sortKeyPrefixUnorderedFirstOperator(long value)
+    {
+        float floatValue = intBitsToFloat((int) value);
+        if (Float.isNaN(floatValue)) {
+            // below every non-NaN key; no non-NaN float encodes to this key
+            return 0;
+        }
+        return sortKeyPrefix(floatValue);
+    }
+
+    @SuppressWarnings("FloatingPointEquality")
+    private static long sortKeyPrefix(float value)
+    {
+        int bits = floatToIntBits(value == 0 ? 0.0f : value);
+        if (bits < 0) {
+            bits = ~bits;
+        }
+        else {
+            bits ^= Integer.MIN_VALUE;
+        }
+        return (bits & 0xFFFF_FFFFL) << 32;
     }
 
     @ScalarOperator(COMPARISON_UNORDERED_LAST)

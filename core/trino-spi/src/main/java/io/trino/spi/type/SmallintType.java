@@ -43,8 +43,8 @@ import static io.trino.spi.function.OperatorType.HASH_CODE;
 import static io.trino.spi.function.OperatorType.LESS_THAN;
 import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
 import static io.trino.spi.function.OperatorType.READ_VALUE;
+import static io.trino.spi.function.OperatorType.SORT_KEY_PREFIX_UNORDERED_LAST;
 import static io.trino.spi.function.OperatorType.XX_HASH_64;
-import static io.trino.spi.type.TypeOperatorDeclaration.extractOperatorDeclaration;
 import static java.lang.String.format;
 import static java.lang.invoke.MethodHandles.lookup;
 
@@ -53,7 +53,11 @@ public final class SmallintType
         implements FixedWidthType
 {
     public static final String NAME = "smallint";
-    private static final TypeOperatorDeclaration TYPE_OPERATOR_DECLARATION = extractOperatorDeclaration(SmallintType.class, lookup(), long.class);
+    private static final TypeOperatorDeclaration TYPE_OPERATOR_DECLARATION = TypeOperatorDeclaration.builder(long.class)
+            .addOperators(SmallintType.class, lookup())
+            .sortKeyPrefixExact(true)
+            .sortKeyPrefixBits(16)
+            .build();
     private static final VarHandle SHORT_HANDLE = MethodHandles.byteArrayViewVarHandle(short[].class, ByteOrder.LITTLE_ENDIAN);
 
     public static final SmallintType SMALLINT = new SmallintType();
@@ -252,6 +256,12 @@ public final class SmallintType
     private static long xxHash64Operator(long value)
     {
         return XxHash64.hash((short) value);
+    }
+
+    @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_LAST)
+    private static long sortKeyPrefixOperator(long value)
+    {
+        return ((value ^ 0x8000) & 0xFFFF) << 48;
     }
 
     @ScalarOperator(COMPARISON_UNORDERED_LAST)

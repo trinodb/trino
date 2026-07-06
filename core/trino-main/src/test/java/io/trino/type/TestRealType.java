@@ -17,9 +17,17 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.IntArrayBlockBuilder;
 import io.trino.spi.block.ValueBlock;
+import io.trino.spi.type.TypeOperators;
 import io.trino.type.BlockTypeOperators.BlockPositionHashCode;
 import org.junit.jupiter.api.Test;
 
+import java.lang.invoke.MethodHandle;
+
+import static io.trino.spi.connector.SortOrder.ASC_NULLS_FIRST;
+import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
+import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.type.RealType.REAL;
 import static java.lang.Float.floatToIntBits;
 import static java.lang.Float.floatToRawIntBits;
@@ -107,6 +115,59 @@ public class TestRealType
         assertThat(type.getNextValue(real(Float.NEGATIVE_INFINITY))).contains(real(-Float.MAX_VALUE));
         assertThat(type.getNextValue(real(Float.POSITIVE_INFINITY))).isEmpty();
         assertThat(type.getNextValue(real(Float.NaN))).isEmpty();
+    }
+
+    @Test
+    public void testSortKeyPrefix()
+            throws Throwable
+    {
+        TypeOperators typeOperators = new TypeOperators();
+        MethodHandle unorderedLast = typeOperators.getSortKeyPrefixOperator(REAL, ASC_NULLS_LAST, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL));
+        MethodHandle unorderedFirst = typeOperators.getSortKeyPrefixOperator(REAL, ASC_NULLS_FIRST, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL));
+
+        BlockBuilder blockBuilder = new IntArrayBlockBuilder(null, 13);
+        REAL.writeInt(blockBuilder, floatToRawIntBits(Float.NEGATIVE_INFINITY));
+        REAL.writeInt(blockBuilder, floatToRawIntBits(-Float.MAX_VALUE));
+        REAL.writeInt(blockBuilder, floatToRawIntBits(-1.0f));
+        REAL.writeInt(blockBuilder, floatToRawIntBits(-Float.MIN_VALUE));
+        REAL.writeInt(blockBuilder, floatToRawIntBits(-0.0f));
+        REAL.writeInt(blockBuilder, floatToRawIntBits(0.0f));
+        REAL.writeInt(blockBuilder, floatToRawIntBits(Float.MIN_VALUE));
+        REAL.writeInt(blockBuilder, floatToRawIntBits(1.0f));
+        REAL.writeInt(blockBuilder, floatToRawIntBits(Float.MAX_VALUE));
+        REAL.writeInt(blockBuilder, floatToRawIntBits(Float.POSITIVE_INFINITY));
+        // distinct NaN bit patterns
+        REAL.writeInt(blockBuilder, floatToIntBits(Float.NaN));
+        REAL.writeInt(blockBuilder, -0x400000);
+        REAL.writeInt(blockBuilder, 0x7FC00001);
+        Block block = blockBuilder.build();
+
+        // low 32 bits must be zero for every key including NaN
+        for (int i = 0; i < block.getPositionCount(); i++) {
+            assertThat(((long) unorderedLast.invokeExact(block, i)) & 0xFFFF_FFFFL).isZero();
+            assertThat(((long) unorderedFirst.invokeExact(block, i)) & 0xFFFF_FFFFL).isZero();
+        }
+
+        // -0.0f and 0.0f compare equal and must produce equal keys
+        assertThat((long) unorderedLast.invokeExact(block, 4)).isEqualTo((long) unorderedLast.invokeExact(block, 5));
+        assertThat((long) unorderedFirst.invokeExact(block, 4)).isEqualTo((long) unorderedFirst.invokeExact(block, 5));
+
+        for (int i = 0; i < 9; i++) {
+            if (i == 4) {
+                continue;
+            }
+            assertThat(Long.compareUnsigned((long) unorderedLast.invokeExact(block, i), (long) unorderedLast.invokeExact(block, i + 1))).isLessThan(0);
+            assertThat(Long.compareUnsigned((long) unorderedFirst.invokeExact(block, i), (long) unorderedFirst.invokeExact(block, i + 1))).isLessThan(0);
+        }
+
+        long nanLast = (long) unorderedLast.invokeExact(block, 10);
+        long nanFirst = (long) unorderedFirst.invokeExact(block, 10);
+        assertThat(Long.compareUnsigned((long) unorderedLast.invokeExact(block, 9), nanLast)).isLessThan(0);
+        assertThat(Long.compareUnsigned(nanFirst, (long) unorderedFirst.invokeExact(block, 0))).isLessThan(0);
+        for (int i = 11; i < 13; i++) {
+            assertThat((long) unorderedLast.invokeExact(block, i)).isEqualTo(nanLast);
+            assertThat((long) unorderedFirst.invokeExact(block, i)).isEqualTo(nanFirst);
+        }
     }
 
     private static long real(float value)
