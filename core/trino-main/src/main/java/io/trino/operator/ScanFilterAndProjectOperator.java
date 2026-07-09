@@ -27,6 +27,7 @@ import io.trino.operator.WorkProcessor.ProcessState;
 import io.trino.operator.WorkProcessor.TransformationState;
 import io.trino.operator.project.PageProcessor;
 import io.trino.operator.project.PageProcessorMetrics;
+import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.Page;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorPageSource;
@@ -66,6 +67,7 @@ public class ScanFilterAndProjectOperator
 {
     private final PageSourceProvider pageSourceProvider;
     private final SplitToPages splitToPages;
+    // getOutputPages and getMaskedOutputPages both read from this stream; the driver calls only one of them
     private final WorkProcessor<SourcePage> sourcePages;
     private final PageProcessorMetrics pageProcessorMetrics = new PageProcessorMetrics();
 
@@ -74,6 +76,8 @@ public class ScanFilterAndProjectOperator
     // the consumer may decode channels after the page is emitted, so its size is accounted on the next page or on close
     @Nullable
     private SourcePage unaccountedPage;
+    @Nullable
+    private MaskedPage unaccountedMaskedPage;
 
     private long processedPositions;
     private long processedBytes;
@@ -167,6 +171,18 @@ public class ScanFilterAndProjectOperator
     public WorkProcessor<Page> getOutputPages()
     {
         return splitToPages.toPages(sourcePages);
+    }
+
+    @Override
+    public boolean producesMaskedOutput()
+    {
+        return true;
+    }
+
+    @Override
+    public WorkProcessor<MaskedPage> getMaskedOutputPages()
+    {
+        return splitToPages.toMaskedPages(sourcePages);
     }
 
     @Override
@@ -273,6 +289,24 @@ public class ScanFilterAndProjectOperator
                     .yielding(yieldSignal::isSet);
         }
 
+        WorkProcessor<MaskedPage> toMaskedPages(WorkProcessor<SourcePage> sourcePages)
+        {
+            ConnectorSession connectorSession = session.toConnectorSession();
+            return sourcePages.flatMap(page -> {
+                if (page.getPositionCount() == 0) {
+                    return WorkProcessor.of();
+                }
+                SelectedPositions selectedPositions = pageProcessor.evaluateFilter(connectorSession, pageProcessorMetrics, page);
+                if (selectedPositions.isEmpty()) {
+                    return WorkProcessor.of();
+                }
+                // the masked page is read by the consumer outside this processor, so it reports to the operator memory directly
+                MaskedPage maskedPage = pageProcessor.applyMask(connectorSession, page, selectedPositions, memoryContext, pageProcessorMetrics);
+                unaccountedMaskedPage = maskedPage;
+                return WorkProcessor.of(maskedPage);
+            });
+        }
+
         WorkProcessor<Page> toPages(WorkProcessor<SourcePage> sourcePages)
         {
             ConnectorSession connectorSession = session.toConnectorSession();
@@ -290,10 +324,15 @@ public class ScanFilterAndProjectOperator
 
     private void accountProcessedBytes()
     {
-        if (unaccountedPage != null) {
-            processedBytes += unaccountedPage.getSizeInBytes();
-            unaccountedPage = null;
+        if (unaccountedMaskedPage != null) {
+            // includes bytes the consumer loaded before narrowing the mask
+            processedBytes += unaccountedMaskedPage.getSourceSizeInBytes();
         }
+        else if (unaccountedPage != null) {
+            processedBytes += unaccountedPage.getSizeInBytes();
+        }
+        unaccountedPage = null;
+        unaccountedMaskedPage = null;
     }
 
     private class ConnectorPageSourceToPages

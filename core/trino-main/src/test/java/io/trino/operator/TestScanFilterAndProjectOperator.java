@@ -61,8 +61,10 @@ import org.junit.jupiter.api.parallel.Execution;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
@@ -70,6 +72,7 @@ import static io.airlift.testing.Closeables.closeAllRuntimeException;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.operator.PageAssertions.assertPageEquals;
@@ -326,6 +329,80 @@ public class TestScanFilterAndProjectOperator
     }
 
     @Test
+    public void testMaskedOutputLazyLoad()
+            throws Exception
+    {
+        Block inputBlock = BlockAssertions.createLongSequenceBlock(0, 100);
+        // If column 1 is loaded, test will fail
+        TestingSourcePage input = new TestingSourcePage(100, inputBlock, null);
+        DriverContext driverContext = newDriverContext();
+
+        ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory factory = createLazyLoadFactory(input);
+
+        try (SourceOperator operator = factory.createOperator(driverContext)) {
+            operator.addSplit(new Split(TEST_CATALOG_HANDLE, TestingSplit.createLocalSplit()));
+            operator.noMoreSplits();
+
+            // source-pages validation is on by default; masked output must remain available under it
+            assertThat(operator.producesMaskedOutput()).isTrue();
+
+            MaterializedResult expected = toMaterializedResult(ImmutableList.of(BIGINT), ImmutableList.of(new Page(inputBlock)));
+            MaterializedResult actual = toMaterializedResult(ImmutableList.of(BIGINT), toMaskedPages(operator));
+
+            assertThat(actual).containsExactlyElementsOf(expected);
+
+            // input bytes account only decoded channels; column 1 is never loaded
+            assertThat(operator.getOperatorContext().getInputDataSize())
+                    .isEqualTo(inputBlock.getSizeInBytes());
+        }
+    }
+
+    @Test
+    public void testMaskedOutputFilterOnEmptyPageWithoutChannels()
+            throws Exception
+    {
+        Reference col0 = new Reference(BIGINT, "$col_0");
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0);
+        Expression filter = call(
+                new TestingFunctionResolution(runner).resolveOperator(EQUAL, ImmutableList.of(BIGINT, BIGINT)),
+                col0,
+                new Constant(BIGINT, 10L));
+        // non-columnar filter loads its input channels eagerly
+        Function<DynamicFilter, PageProcessor> pageProcessor = expressionCompiler.compilePageProcessor(
+                getCharVarcharCoercion(TEST_SESSION),
+                false,
+                false,
+                Optional.of(filter),
+                Optional.empty(),
+                ImmutableList.of(col0),
+                layout,
+                Optional.empty(),
+                OptionalInt.empty());
+
+        ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory factory = new ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                new PlanNodeId("0"),
+                (_, _) -> (_, _, _, _, _, _, _) -> new SinglePagePageSource(SourcePage.create(0)),
+                pageProcessor,
+                TEST_TABLE_HANDLE,
+                Optional.empty(),
+                ImmutableList.of(),
+                DynamicFilter.EMPTY,
+                ImmutableList.of(BIGINT),
+                DataSize.ofBytes(0),
+                0,
+                newSimpleAggregatedMemoryContext());
+
+        try (SourceOperator operator = factory.createOperator(newDriverContext())) {
+            operator.addSplit(new Split(TEST_CATALOG_HANDLE, TestingSplit.createLocalSplit()));
+            operator.noMoreSplits();
+
+            assertThat(toMaskedPages(operator)).isEmpty();
+        }
+    }
+
+    @Test
     public void testRecordCursorSource()
             throws Exception
     {
@@ -361,6 +438,34 @@ public class TestScanFilterAndProjectOperator
 
             assertThat(actual).containsExactlyElementsOf(expected);
         }
+    }
+
+    private static List<Page> toMaskedPages(SourceOperator operator)
+    {
+        ImmutableList.Builder<Page> outputPages = ImmutableList.builder();
+
+        int nullPages = 0;
+        while (!operator.isFinished()) {
+            MaskedPage maskedPage = operator.getMaskedOutput();
+            if (maskedPage == null) {
+                assertThat(nullPages < 1_000_000)
+                        .describedAs("Too many null pages; infinite loop?")
+                        .isTrue();
+                nullPages++;
+                continue;
+            }
+            nullPages = 0;
+            // masked pages are valid only until the next output request, so materialize fully now
+            WorkProcessor<Page> materialized = maskedPage.materialize();
+            while (materialized.process()) {
+                if (materialized.isFinished()) {
+                    break;
+                }
+                outputPages.add(materialized.getResult());
+            }
+        }
+
+        return outputPages.build();
     }
 
     private static List<Page> toPages(Operator operator)
