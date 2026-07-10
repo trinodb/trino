@@ -399,5 +399,17 @@ public final class TransformConnectorPageSource
                 }
             }
         }
+
+        @Override
+        public void selectRegion(int offset, int length)
+        {
+            sourcePage.selectRegion(offset, length);
+            for (int i = 0; i < blocks.length; i++) {
+                Block block = blocks[i];
+                if (block != null) {
+                    blocks[i] = block.getRegion(offset, length);
+                }
+            }
+        }
     }
 }
