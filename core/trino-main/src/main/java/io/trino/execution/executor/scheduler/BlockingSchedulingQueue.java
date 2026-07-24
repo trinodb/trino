@@ -112,6 +112,49 @@ final class BlockingSchedulingQueue<G, T>
         post(new Update<>(UpdateKind.FINISH, group, task, deltaWeight));
     }
 
+    public long weightOf(G group, T task)
+    {
+        return withLock(lockedRoot -> {
+            if (!lockedRoot.containsGroup(groupPath(group))) {
+                // The group may have been removed (and the task cancelled) concurrently.
+                return 0L;
+            }
+            return lockedRoot.weightOf(leafPath(group, task));
+        });
+    }
+
+    /// The group's own virtual runtime — how far fair order has deferred it. A missing group (removed
+    /// concurrently, or a producer that never scheduled a split) sorts last.
+    public long groupWeightOf(G group)
+    {
+        return withLock(lockedRoot -> {
+            if (!lockedRoot.containsGroup(groupPath(group))) {
+                return Long.MIN_VALUE;
+            }
+            return lockedRoot.weightOf(groupPath(group));
+        });
+    }
+
+    public void boost(G group, long rank)
+    {
+        withLock(lockedRoot -> {
+            if (lockedRoot.containsGroup(groupPath(group))) {
+                lockedRoot.setBoost(groupPath(group), rank);
+            }
+            return null;
+        });
+    }
+
+    public void unboost(G group)
+    {
+        withLock(lockedRoot -> {
+            if (lockedRoot.containsGroup(groupPath(group))) {
+                lockedRoot.clearBoost(groupPath(group));
+            }
+            return null;
+        });
+    }
+
     /// Hand free slots to runnable tasks.
     public void dispatch()
     {
