@@ -31,6 +31,8 @@ import static java.util.Objects.requireNonNull;
 /// Task updates are posted to a lock-free list and applied by whichever thread holds the queue
 /// lock, so posting an update never waits for the lock. After each batch of updates, the lock
 /// holder hands free slots to runnable tasks in fair order.
+///
+/// The queue is a [SchedulingNode] tree: a group is a depth-1 node and a task a leaf beneath it.
 @ThreadSafe
 final class BlockingSchedulingQueue<G, T>
 {
@@ -42,7 +44,7 @@ final class BlockingSchedulingQueue<G, T>
     private final Lock lock = new ReentrantLock();
 
     @GuardedBy("lock")
-    private final SchedulingQueue<G, T> queue = new SchedulingQueue<>();
+    private final SchedulingNode<T> root = new SchedulingNode<>();
 
     private final ConcurrentLinkedQueue<Update<G, T>> updates = new ConcurrentLinkedQueue<>();
     private final Update<G, T> dispatchRequest = new Update<>(UpdateKind.DISPATCH, null, null, 0);
@@ -57,30 +59,30 @@ final class BlockingSchedulingQueue<G, T>
 
     public void startGroup(G group)
     {
-        withLock(lockedQueue -> {
-            lockedQueue.startGroup(group);
+        withLock(lockedRoot -> {
+            lockedRoot.startGroup(List.of(group));
             return null;
         });
     }
 
     public Set<T> finishGroup(G group)
     {
-        return withLock(lockedQueue -> lockedQueue.finishGroup(group));
+        return withLock(lockedRoot -> lockedRoot.finishGroup(List.of(group)));
     }
 
     public Set<T> getTasks(G group)
     {
-        return withLock(lockedQueue -> {
-            if (!lockedQueue.containsGroup(group)) {
+        return withLock(lockedRoot -> {
+            if (!lockedRoot.containsGroup(List.of(group))) {
                 return ImmutableSet.of();
             }
-            return lockedQueue.getTasks(group);
+            return lockedRoot.getTasks(List.of(group));
         });
     }
 
     public Set<T> finishAll()
     {
-        return withLock(SchedulingQueue::finishAll);
+        return withLock(SchedulingNode::finishAll);
     }
 
     /// Make the task runnable. A task whose group is gone is passed to [Dispatcher#reject].
@@ -110,7 +112,7 @@ final class BlockingSchedulingQueue<G, T>
     @Override
     public String toString()
     {
-        return withLock(SchedulingQueue::toString);
+        return withLock(SchedulingNode::toString);
     }
 
     private void post(Update<G, T> update)
@@ -121,7 +123,7 @@ final class BlockingSchedulingQueue<G, T>
 
     /// Pending updates are applied first, so the action sees every update posted before the call.
     /// A pending update for a group the action removes is rejected when it is applied.
-    private <R> R withLock(Function<SchedulingQueue<G, T>, R> action)
+    private <R> R withLock(Function<SchedulingNode<T>, R> action)
     {
         Handoff<T> handoff = new Handoff<>();
         lock.lock();
@@ -130,7 +132,7 @@ final class BlockingSchedulingQueue<G, T>
                 applyBatchLocked(handoff);
             }
             try {
-                return action.apply(queue);
+                return action.apply(root);
             }
             finally {
                 // tasks the action removes are not handed a slot
@@ -186,24 +188,24 @@ final class BlockingSchedulingQueue<G, T>
     {
         switch (update.kind()) {
             case ENQUEUE -> {
-                if (queue.containsGroup(update.group())) {
-                    queue.enqueue(update.group(), update.task(), update.deltaWeight());
+                if (root.containsGroup(List.of(update.group()))) {
+                    root.enqueue(List.of(update.group(), update.task()), update.deltaWeight());
                 }
                 else {
                     handoff.reject(update.task());
                 }
             }
             case BLOCK -> {
-                if (queue.containsGroup(update.group())) {
-                    queue.block(update.group(), update.task(), update.deltaWeight());
+                if (root.containsGroup(List.of(update.group()))) {
+                    root.block(List.of(update.group(), update.task()), update.deltaWeight());
                 }
                 else {
                     handoff.reject(update.task());
                 }
             }
             case FINISH -> {
-                if (queue.containsGroup(update.group())) {
-                    queue.finish(update.group(), update.task(), update.deltaWeight());
+                if (root.containsGroup(List.of(update.group()))) {
+                    root.finish(List.of(update.group(), update.task()), update.deltaWeight());
                 }
             }
             case DISPATCH -> {}
@@ -214,8 +216,8 @@ final class BlockingSchedulingQueue<G, T>
     @GuardedBy("lock")
     private void dispatchLocked(Handoff<T> handoff)
     {
-        while (queue.peek() != null && dispatcher.tryReserve()) {
-            handoff.start(queue.dequeue(expectedWeight));
+        while (root.peek() != null && dispatcher.tryReserve()) {
+            handoff.start(root.dequeue(expectedWeight));
         }
     }
 
