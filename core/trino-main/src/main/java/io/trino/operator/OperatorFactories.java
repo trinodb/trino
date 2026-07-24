@@ -46,6 +46,23 @@ public final class OperatorFactories
             Optional<List<Integer>> probeOutputChannelsOptional,
             NullSafeHashCompiler hashCompiler)
     {
+        return join(joinType, operatorId, planNodeId, lookupSourceFactory, hasFilter, probeTypes, probeJoinChannel, probeOutputChannelsOptional, hashCompiler, OptionalInt.empty());
+    }
+
+    /// @param buildPipeline the pipeline running the build side, so a blocked probe can donate
+    ///         priority to it; [OptionalInt#empty()] when it is not known
+    public static OperatorFactory join(
+            JoinOperatorType joinType,
+            int operatorId,
+            PlanNodeId planNodeId,
+            JoinBridgeManager<? extends PartitionedLookupSourceFactory> lookupSourceFactory,
+            boolean hasFilter,
+            List<Type> probeTypes,
+            List<Integer> probeJoinChannel,
+            Optional<List<Integer>> probeOutputChannelsOptional,
+            NullSafeHashCompiler hashCompiler,
+            OptionalInt buildPipeline)
+    {
         List<Integer> probeOutputChannels = probeOutputChannelsOptional.orElseGet(() -> rangeList(probeTypes.size()));
         List<Type> probeOutputChannelTypes = probeOutputChannels.stream()
                 .map(probeTypes::get)
@@ -63,7 +80,8 @@ public final class OperatorFactories
                 probeOutputChannelTypes,
                 lookupSourceFactory.getBuildOutputTypes(),
                 joinType,
-                new JoinProbe.JoinProbeFactory(probeOutputChannels, probeJoinChannel, hasFilter, hashGenerator)));
+                new JoinProbe.JoinProbeFactory(probeOutputChannels, probeJoinChannel, hasFilter, hashGenerator),
+                buildPipeline));
     }
 
     public static OperatorFactory spillingJoin(
