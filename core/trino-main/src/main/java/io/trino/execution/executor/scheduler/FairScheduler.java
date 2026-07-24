@@ -79,7 +79,7 @@ public final class FairScheduler
         this.ticker = requireNonNull(ticker, "ticker is null");
 
         concurrencyControl = new Reservation<>(maxConcurrentTasks);
-        queue = new BlockingSchedulingQueue<>(new SlotDispatcher(), QUANTUM_NANOS);
+        queue = new BlockingSchedulingQueue<>(new SlotDispatcher(), QUANTUM_NANOS, Group::path);
 
         executor = new ThreadPoolExecutor(0, Integer.MAX_VALUE, 60L, TimeUnit.SECONDS, new StaggeredExitSynchronousQueue(10, TimeUnit.MILLISECONDS), threadFactory);
         executorMBean = new ThreadPoolExecutorMBean(executor);
@@ -137,6 +137,24 @@ public final class FairScheduler
             checkArgument(!closed, "Already closed");
 
             Group group = new Group(name);
+            queue.startGroup(group);
+
+            return group;
+        }
+        finally {
+            lifecycleLock.readLock().unlock();
+        }
+    }
+
+    /// Create a group nested under `parent`. Fairness is enforced at every level: children of
+    /// `parent` share `parent`'s slice, and tasks within this group share this group's.
+    public Group createGroup(Group parent, String name)
+    {
+        lifecycleLock.readLock().lock();
+        try {
+            checkArgument(!closed, "Already closed");
+
+            Group group = new Group(parent, name);
             queue.startGroup(group);
 
             return group;

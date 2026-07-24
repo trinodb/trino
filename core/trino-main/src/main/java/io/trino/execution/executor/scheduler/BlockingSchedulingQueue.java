@@ -32,7 +32,8 @@ import static java.util.Objects.requireNonNull;
 /// lock, so posting an update never waits for the lock. After each batch of updates, the lock
 /// holder hands free slots to runnable tasks in fair order.
 ///
-/// The queue is a [SchedulingNode] tree: a group is a depth-1 node and a task a leaf beneath it.
+/// The queue is a [SchedulingNode] tree. Groups nest to any depth: a group's position in the tree
+/// is its path, and a task is a leaf below its innermost group.
 @ThreadSafe
 final class BlockingSchedulingQueue<G, T>
 {
@@ -50,33 +51,41 @@ final class BlockingSchedulingQueue<G, T>
     private final Update<G, T> dispatchRequest = new Update<>(UpdateKind.DISPATCH, null, null, 0);
     private final Dispatcher<T> dispatcher;
     private final long expectedWeight;
+    // the chain of groups from the top-level ancestor down to the group
+    private final Function<G, List<?>> groupPath;
 
-    public BlockingSchedulingQueue(Dispatcher<T> dispatcher, long expectedWeight)
+    public BlockingSchedulingQueue(Dispatcher<T> dispatcher, long expectedWeight, Function<G, List<?>> groupPath)
     {
         this.dispatcher = requireNonNull(dispatcher, "dispatcher is null");
         this.expectedWeight = expectedWeight;
+        this.groupPath = requireNonNull(groupPath, "groupPath is null");
     }
 
     public void startGroup(G group)
     {
         withLock(lockedRoot -> {
-            lockedRoot.startGroup(List.of(group));
+            lockedRoot.startGroup(groupPath(group));
             return null;
         });
     }
 
     public Set<T> finishGroup(G group)
     {
-        return withLock(lockedRoot -> lockedRoot.finishGroup(List.of(group)));
+        return withLock(lockedRoot -> {
+            if (!lockedRoot.containsGroup(groupPath(group))) {
+                return ImmutableSet.of();
+            }
+            return lockedRoot.finishGroup(groupPath(group));
+        });
     }
 
     public Set<T> getTasks(G group)
     {
         return withLock(lockedRoot -> {
-            if (!lockedRoot.containsGroup(List.of(group))) {
+            if (!lockedRoot.containsGroup(groupPath(group))) {
                 return ImmutableSet.of();
             }
-            return lockedRoot.getTasks(List.of(group));
+            return lockedRoot.getTasks(groupPath(group));
         });
     }
 
@@ -188,24 +197,24 @@ final class BlockingSchedulingQueue<G, T>
     {
         switch (update.kind()) {
             case ENQUEUE -> {
-                if (root.containsGroup(List.of(update.group()))) {
-                    root.enqueue(List.of(update.group(), update.task()), update.deltaWeight());
+                if (root.containsGroup(groupPath(update.group()))) {
+                    root.enqueue(leafPath(update.group(), update.task()), update.deltaWeight());
                 }
                 else {
                     handoff.reject(update.task());
                 }
             }
             case BLOCK -> {
-                if (root.containsGroup(List.of(update.group()))) {
-                    root.block(List.of(update.group(), update.task()), update.deltaWeight());
+                if (root.containsGroup(groupPath(update.group()))) {
+                    root.block(leafPath(update.group(), update.task()), update.deltaWeight());
                 }
                 else {
                     handoff.reject(update.task());
                 }
             }
             case FINISH -> {
-                if (root.containsGroup(List.of(update.group()))) {
-                    root.finish(List.of(update.group(), update.task()), update.deltaWeight());
+                if (root.containsGroup(groupPath(update.group()))) {
+                    root.finish(leafPath(update.group(), update.task()), update.deltaWeight());
                 }
             }
             case DISPATCH -> {}
@@ -245,6 +254,18 @@ final class BlockingSchedulingQueue<G, T>
                 }
             }
         }
+    }
+
+    private List<Object> groupPath(G group)
+    {
+        return new ArrayList<>(groupPath.apply(group));
+    }
+
+    private List<Object> leafPath(G group, T task)
+    {
+        List<Object> path = groupPath(group);
+        path.add(task);
+        return path;
     }
 
     /// Tasks to start or reject once the queue lock is released.
