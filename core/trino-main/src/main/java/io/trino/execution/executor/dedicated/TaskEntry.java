@@ -45,6 +45,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
+import java.util.function.Function;
 import java.util.function.LongConsumer;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
@@ -64,6 +65,7 @@ class TaskEntry
     private final Runnable targetConcurrencyIncreased;
     // Notified when the pending leaf split queue becomes non-empty.
     private final Consumer<TaskEntry> leafSplitsQueued;
+    private final Function<TaskId, Optional<Group>> producerTaskGroup;
     private final AtomicInteger nextSplitId = new AtomicInteger();
     private final LeafSplitMemoryEstimate leafMemoryEstimate;
     // Leaf splits blocked on their output or on another operator.
@@ -99,7 +101,8 @@ class TaskEntry
             SplitBlockedListener splitBlockedListener,
             Runnable targetConcurrencyIncreased,
             Consumer<TaskEntry> leafSplitsQueued,
-            TaskMemory taskMemory)
+            TaskMemory taskMemory,
+            Function<TaskId, Optional<Group>> producerTaskGroup)
     {
         this.taskId = requireNonNull(taskId, "taskId is null");
         this.scheduler = requireNonNull(scheduler, "scheduler is null");
@@ -110,9 +113,18 @@ class TaskEntry
         this.targetConcurrencyIncreased = requireNonNull(targetConcurrencyIncreased, "targetConcurrencyIncreased is null");
         this.leafSplitsQueued = requireNonNull(leafSplitsQueued, "leafSplitsQueued is null");
         this.leafMemoryEstimate = new LeafSplitMemoryEstimate(taskMemory);
+        this.producerTaskGroup = requireNonNull(producerTaskGroup, "producerTaskGroup is null");
 
         this.group = scheduler.createGroup(taskId.toString());
         this.concurrency = new SplitConcurrencyController(initialConcurrency, concurrencyAdjustmentInterval);
+    }
+
+    /// The scheduling group a consumer donates to when it depends on this task's output over an
+    /// exchange, or empty once the task is being torn down (its group subtree is gone). Boosting the
+    /// task group pulls every pipeline feeding this task's output ahead of fair order.
+    public synchronized Optional<Group> donationGroup()
+    {
+        return destroyed ? Optional.empty() : Optional.of(group);
     }
 
     public TaskId taskId()
@@ -350,7 +362,7 @@ class TaskEntry
         return scheduler.submit(
                 pipelineGroup(split.getPipelineId()),
                 splitId,
-                new VersionEmbedderBridge(versionEmbedder, new SplitProcessor(taskId, splitId, split, tracer, reason -> splitBlockedListener.splitBlocked(this, leaf, reason), quantumProcessed, this::pipelineGroupForDonation)));
+                new VersionEmbedderBridge(versionEmbedder, new SplitProcessor(taskId, splitId, split, tracer, reason -> splitBlockedListener.splitBlocked(this, leaf, reason), quantumProcessed, this::pipelineGroupForDonation, producerTaskGroup)));
     }
 
     private synchronized Group pipelineGroup(int pipelineId)
