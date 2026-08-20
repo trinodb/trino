@@ -52,6 +52,8 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
@@ -65,7 +67,9 @@ public class RedshiftUnloadSplitSource
 {
     private static final Logger log = Logger.get(RedshiftUnloadSplitSource.class);
     private static final JsonMapper JSON_MAPPER = new JsonMapperProvider().get();
+    private static final long CANCEL_RETRY_INTERVAL_MILLIS = 100;
 
+    private final ExecutorService executor;
     private final JdbcClient jdbcClient;
     private final QueryBuilder queryBuilder;
     private final RemoteQueryModifier queryModifier;
@@ -73,6 +77,8 @@ public class RedshiftUnloadSplitSource
     private final String unloadOutputPath;
     private final TrinoFileSystem fileSystem;
     private final CompletableFuture<Void> resultSetFuture;
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicReference<PreparedStatement> activeStatement = new AtomicReference<>();
 
     private List<FileInfo> unloadedFilePaths = ImmutableList.of();
     private boolean finished;
@@ -89,7 +95,7 @@ public class RedshiftUnloadSplitSource
             Optional<String> unloadAuthorization,
             TrinoFileSystem fileSystem)
     {
-        requireNonNull(executor, "executor is null");
+        this.executor = requireNonNull(executor, "executor is null");
         requireNonNull(session, "session is null");
         this.jdbcClient = requireNonNull(jdbcClient, "jdbcClient is null");
         requireNonNull(jdbcTableHandle, "jdbcTableHandle is null");
@@ -106,12 +112,21 @@ public class RedshiftUnloadSplitSource
             try (Connection connection = jdbcClient.getConnection(session)) {
                 String redshiftSelectSql = buildRedshiftSelectSql(session, connection, jdbcTableHandle, columns);
                 try (PreparedStatement statement = buildRedshiftUnloadSql(session, connection, columns, redshiftSelectSql, unloadOutputPath)) {
-                    // Exclusively set readOnly to false to avoid query failing with "ERROR: transaction is read-only".
-                    connection.setReadOnly(false);
-                    log.debug("Executing: %s", statement);
-                    long start = System.nanoTime();
-                    statement.execute(); // Return value of `statement.execute()` is not useful to determine whether UNLOAD command produced any result as it always return false.
-                    log.info("Redshift UNLOAD command for %s query took %s", queryFragmentId, nanosSince(start));
+                    activeStatement.set(statement);
+                    try {
+                        if (closed.get()) {
+                            return;
+                        }
+                        // Exclusively set readOnly to false to avoid query failing with "ERROR: transaction is read-only".
+                        connection.setReadOnly(false);
+                        log.debug("Executing: %s", statement);
+                        long start = System.nanoTime();
+                        statement.execute(); // Return value of `statement.execute()` is not useful to determine whether UNLOAD command produced any result as it always return false.
+                        log.info("Redshift UNLOAD command for %s query took %s", queryFragmentId, nanosSince(start));
+                    }
+                    finally {
+                        activeStatement.set(null);
+                    }
                 }
             }
             catch (SQLException e) {
@@ -140,6 +155,29 @@ public class RedshiftUnloadSplitSource
     @Override
     public void close()
     {
+        if (closed.compareAndSet(false, true) && activeStatement.get() != null) {
+            executor.execute(() -> {
+                // The driver ignores cancel() until it starts executing the statement, so a single attempt can be lost
+                // when the statement is about to be executed. Keep trying until the statement is no longer active.
+                PreparedStatement statement = activeStatement.get();
+                while (statement != null) {
+                    try {
+                        statement.cancel();
+                    }
+                    catch (SQLException e) {
+                        log.debug(e, "Failed to cancel Redshift UNLOAD statement");
+                    }
+                    try {
+                        Thread.sleep(CANCEL_RETRY_INTERVAL_MILLIS);
+                    }
+                    catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    statement = activeStatement.get();
+                }
+            });
+        }
         resultSetFuture.cancel(true);
     }
 
