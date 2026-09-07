@@ -18,6 +18,28 @@ The authentication mechanism to allow user access to the Web UI. See
 
 This property controls whether or not the [](/admin/web-interface) is available.
 
+## `web-ui.query-editor.enabled`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `false`
+
+Enable SQL query execution from the Web UI query editor using the configured
+Web UI authentication mechanism. Requires `web-ui.enabled` to be `true`.
+Requests over HTTP are rejected when
+`http-server.authentication.allow-insecure-over-http` is `false`. With the
+`FIXED` or `INSECURE` authentication type, you must also set
+`web-ui.query-editor.insecure-authentication.enabled` to `true`.
+
+## `web-ui.query-editor.insecure-authentication.enabled`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `false`
+
+Allow the Web UI query editor when `web-ui.authentication.type` is `FIXED` or
+`INSECURE`. Without it, the coordinator fails at startup if
+`web-ui.query-editor.enabled` is `true` with one of these types. With `FIXED`,
+all queries from the editor run as `web-ui.user` without authentication.
+
 ## `web-ui.shared-secret`
 
 - **Type:** {ref}`prop-type-string`

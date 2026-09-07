@@ -14,9 +14,8 @@
 package io.trino.server.ui;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Test;
-
-import java.util.Map;
 
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
@@ -30,22 +29,38 @@ public class TestWebUiConfig
         assertRecordedDefaults(recordDefaults(WebUiConfig.class)
                 .setEnabled(true)
                 .setPreviewEnabled(true)
-                .setLegacyEnabled(false));
+                .setLegacyEnabled(false)
+                .setQueryEditorEnabled(false)
+                .setQueryEditorInsecureAuthenticationEnabled(false));
     }
 
     @Test
     public void testExplicitPropertyMappings()
     {
-        Map<String, String> properties = ImmutableMap.of(
-                "web-ui.enabled", "false",
-                "web-ui.preview.enabled", "false",
-                "web-ui.legacy.enabled", "true");
+        // The query editor requires the Web UI, so its properties are mapped separately from web-ui.enabled=false
+        assertFullMapping(
+                ImmutableMap.of(
+                        "web-ui.enabled", "false",
+                        "web-ui.preview.enabled", "false",
+                        "web-ui.legacy.enabled", "true"),
+                new WebUiConfig()
+                        .setEnabled(false)
+                        .setPreviewEnabled(false)
+                        .setLegacyEnabled(true),
+                ImmutableSet.of(
+                        "web-ui.query-editor.enabled",
+                        "web-ui.query-editor.insecure-authentication.enabled"));
 
-        WebUiConfig expected = new WebUiConfig()
-                .setEnabled(false)
-                .setPreviewEnabled(false)
-                .setLegacyEnabled(true);
-
-        assertFullMapping(properties, expected);
+        assertFullMapping(
+                ImmutableMap.of(
+                        "web-ui.query-editor.enabled", "true",
+                        "web-ui.query-editor.insecure-authentication.enabled", "true"),
+                new WebUiConfig()
+                        .setQueryEditorEnabled(true)
+                        .setQueryEditorInsecureAuthenticationEnabled(true),
+                ImmutableSet.of(
+                        "web-ui.enabled",
+                        "web-ui.preview.enabled",
+                        "web-ui.legacy.enabled"));
     }
 }
