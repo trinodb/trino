@@ -22,6 +22,7 @@ import io.trino.sql.ir.Expression;
 import io.trino.sql.planner.DomainTranslator.ExtractionResult;
 
 import java.util.Map;
+import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
@@ -49,12 +50,13 @@ final class ExtractionResultVerifier
             return;
         }
 
-        for (Map<String, Object> bindings : rows.rows(SymbolsExtractor.extractUnique(predicate), ImmutableList.of(predicate))) {
-            verifyRow(predicate, result, bindings);
+        Set<Symbol> symbols = SymbolsExtractor.extractUnique(predicate);
+        for (Map<String, Object> bindings : rows.rows(symbols, ImmutableList.of(predicate))) {
+            verifyRow(predicate, result, symbols, bindings);
         }
     }
 
-    private void verifyRow(Expression predicate, ExtractionResult result, Map<String, Object> bindings)
+    private void verifyRow(Expression predicate, ExtractionResult result, Set<Symbol> symbols, Map<String, Object> bindings)
     {
         Object value = rows.evaluate(predicate, bindings);
         boolean contained = containsRow(result.tupleDomain(), bindings);
@@ -87,7 +89,7 @@ final class ExtractionResultVerifier
                 predicate,
                 result.tupleDomain(),
                 result.remainingExpression(),
-                bindings);
+                TestingRows.formatRow(symbols, bindings));
     }
 
     private static boolean containsRow(TupleDomain<Symbol> tupleDomain, Map<String, Object> bindings)
