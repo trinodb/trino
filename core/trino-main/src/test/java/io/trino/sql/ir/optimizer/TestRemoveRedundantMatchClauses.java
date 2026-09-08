@@ -51,6 +51,8 @@ public class TestRemoveRedundantMatchClauses
     private static final ResolvedFunction RANDOM = FUNCTIONS.resolveFunction("random", ImmutableList.of());
     private static final ResolvedFunction DIVIDE_BIGINT = FUNCTIONS.resolveOperator(DIVIDE, ImmutableList.of(BIGINT, BIGINT));
 
+    private static final RewriteVerifier VERIFIER = new RewriteVerifier(FUNCTIONS.getPlannerContext());
+
     @Test
     void test()
     {
@@ -261,7 +263,7 @@ public class TestRemoveRedundantMatchClauses
 
     private Optional<Expression> optimize(Expression expression)
     {
-        return new RemoveRedundantMatchClauses(FUNCTIONS.getPlannerContext()).apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of());
+        return VERIFIER.verify(expression, new RemoveRedundantMatchClauses(FUNCTIONS.getPlannerContext()).apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of()));
     }
 
     private static MatchClause equalityClause(Expression value, Expression result)

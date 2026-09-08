@@ -47,6 +47,7 @@ public class TestFlattenConcat
     private static final Reference B = new Reference(VARCHAR, "b");
     private static final Reference C = new Reference(VARCHAR, "c");
     private static final Reference D = new Reference(VARCHAR, "d");
+    private static final RewriteVerifier VERIFIER = new RewriteVerifier(PLANNER_CONTEXT);
 
     @Test
     void testArgumentPositions()
@@ -135,6 +136,6 @@ public class TestFlattenConcat
 
     private static Optional<Expression> optimize(Expression expression)
     {
-        return new FlattenConcat(PLANNER_CONTEXT).apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of());
+        return VERIFIER.verify(expression, new FlattenConcat(PLANNER_CONTEXT).apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of()));
     }
 }

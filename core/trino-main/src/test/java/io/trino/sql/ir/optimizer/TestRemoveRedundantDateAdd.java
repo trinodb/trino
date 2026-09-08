@@ -45,6 +45,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class TestRemoveRedundantDateAdd
 {
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution(createTestTransactionManager(), PLANNER_CONTEXT);
+    private static final RewriteVerifier VERIFIER = new RewriteVerifier(PLANNER_CONTEXT);
 
     @Test
     void testRemoveNoopDateAdd()
@@ -150,6 +151,6 @@ public class TestRemoveRedundantDateAdd
 
     private static Optional<Expression> optimize(Expression expression)
     {
-        return new RemoveRedundantDateAdd().apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of());
+        return VERIFIER.verify(expression, new RemoveRedundantDateAdd().apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of()));
     }
 }
