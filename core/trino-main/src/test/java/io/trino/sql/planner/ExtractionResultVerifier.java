@@ -21,6 +21,7 @@ import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.planner.DomainTranslator.ExtractionResult;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -51,16 +52,20 @@ final class ExtractionResultVerifier
         }
 
         Set<Symbol> symbols = SymbolsExtractor.extractUnique(predicate);
-        for (Map<String, Object> bindings : rows.rows(symbols, ImmutableList.of(predicate))) {
-            verifyRow(predicate, result, symbols, bindings);
+        List<Map<String, Object>> generated = rows.rows(symbols, ImmutableList.of(predicate, result.remainingExpression()));
+        // Check each expression against the compiled engine before judging the translation by them, so
+        // that an engine defect is never reported as the translation being wrong.
+        List<Object> values = rows.evaluateAll(predicate, "the predicate", symbols, generated);
+        List<Object> remainingValues = rows.evaluateAll(result.remainingExpression(), "the remaining expression", symbols, generated);
+
+        for (int row = 0; row < generated.size(); row++) {
+            verifyRow(predicate, result, symbols, generated.get(row), values.get(row), remainingValues.get(row));
         }
     }
 
-    private void verifyRow(Expression predicate, ExtractionResult result, Set<Symbol> symbols, Map<String, Object> bindings)
+    private void verifyRow(Expression predicate, ExtractionResult result, Set<Symbol> symbols, Map<String, Object> bindings, Object value, Object remainingValue)
     {
-        Object value = rows.evaluate(predicate, bindings);
         boolean contained = containsRow(result.tupleDomain(), bindings);
-        Object remainingValue = rows.evaluate(result.remainingExpression(), bindings);
         boolean passes = contained && TRUE.equals(remainingValue);
 
         String problem;

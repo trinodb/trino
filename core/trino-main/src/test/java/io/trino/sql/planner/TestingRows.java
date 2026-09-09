@@ -19,7 +19,13 @@ import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.Session;
+import io.trino.memory.context.LocalMemoryContext;
+import io.trino.operator.project.PageProcessor;
+import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.IntervalField;
 import io.trino.spi.type.TimeWithTimeZoneType;
@@ -27,10 +33,17 @@ import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 import io.trino.sql.PlannerContext;
+import io.trino.sql.gen.ExpressionCompiler;
+import io.trino.sql.gen.PageFunctionCompiler;
+import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.Lambda;
+import io.trino.sql.ir.Let;
+import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.optimizer.IrExpressionEvaluator;
+import io.trino.sql.planner.iterative.rule.LambdaCaptureDesugaringRewriter;
 import io.trino.type.IntervalDayTimeType;
 import io.trino.type.IntervalYearMonthType;
 import io.trino.type.LongInterval;
@@ -39,18 +52,23 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.slice.SliceUtf8.lengthOfCodePoint;
 import static io.airlift.slice.SliceUtf8.setCodePointAt;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.Chars.truncateToLengthAndTrimSpaces;
@@ -62,6 +80,7 @@ import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.Varchars.truncateToLength;
@@ -72,6 +91,7 @@ import static java.lang.Math.toIntExact;
 import static java.util.Comparator.comparing;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.joining;
+import static org.assertj.core.api.Fail.fail;
 
 /// Generates rows to evaluate expressions on, for tests that verify a rewrite against the original
 /// expression rather than against a frozen expected output.
@@ -118,11 +138,16 @@ public final class TestingRows
 
     private final Session session;
     private final IrExpressionEvaluator evaluator;
+    private final ExpressionCompiler compiler;
 
     public TestingRows(PlannerContext plannerContext, Session session)
     {
         this.session = requireNonNull(session, "session is null");
-        this.evaluator = new IrExpressionEvaluator(requireNonNull(plannerContext, "plannerContext is null"));
+        requireNonNull(plannerContext, "plannerContext is null");
+        this.evaluator = new IrExpressionEvaluator(plannerContext);
+        this.compiler = new ExpressionCompiler(
+                new PageFunctionCompiler(plannerContext.getFunctionManager(), plannerContext.getMetadata(), plannerContext.getTypeManager(), 0),
+                new ColumnarFilterCompiler(plannerContext, 0));
     }
 
     /// True when `symbols` uses one name for more than one type. The expression they come from is then
@@ -201,7 +226,7 @@ public final class TestingRows
     }
 
     /// The value of a native value as [Type#getObjectValue] returns it.
-    public static Object objectValue(Type type, Object value)
+    private static Object objectValue(Type type, Object value)
     {
         return type.getObjectValue(writeNativeValue(type, value), 0);
     }
@@ -216,6 +241,154 @@ public final class TestingRows
         catch (TrinoException _) {
             return EVALUATION_FAILED;
         }
+    }
+
+    /// Evaluates `expression` for every row, and returns the interpreted value of each, in the order
+    /// of `rows`. Along the way the interpreter is checked against the engine that evaluates the
+    /// expression in a query, and a disagreement between them fails the test, naming `role` so that
+    /// the failure says which expression the engines disagree on.
+    ///
+    /// [IrExpressionEvaluator] is what a verifier judges a rewrite by, so a defect in it shows up as
+    /// a rewrite that looks wrong. Compiled evaluation is an independent second opinion, and it has
+    /// to be taken on both sides of a rewrite: the rewritten expression is a shape the original never
+    /// had, so it reaches code in either engine that the original does not, and an engine defect
+    /// there would otherwise be reported as the rule being wrong.
+    ///
+    /// Agreement is not correctness, though: a defect that both engines share goes unnoticed here.
+    public List<Object> evaluateAll(Expression expression, String role, Collection<Symbol> symbols, List<Map<String, Object>> rows)
+    {
+        List<Object> interpreted = new ArrayList<>();
+        for (Map<String, Object> bindings : rows) {
+            interpreted.add(evaluate(expression, bindings));
+        }
+
+        List<Object> compiled = compiled(expression, symbols, rows);
+        for (int row = 0; row < rows.size(); row++) {
+            Object interpretedValue = interpreted.get(row);
+            Object compiledValue = compiled.get(row);
+            if (interpretedValue == EVALUATION_FAILED || compiledValue == EVALUATION_FAILED) {
+                // The engines are free to differ on which work they do, so on what fails: the
+                // compiled `LIKE` skips building its pattern for a null value, where the
+                // interpreter builds it eagerly and reports an invalid escape.
+                continue;
+            }
+            if (!valuesEqual(expression.type(), interpretedValue, compiledValue)) {
+                fail("the interpreter and the compiled evaluation disagree on %s, so one of the two engines is wrong about that expression on its own; this is an engine defect, not a defect of the rewrite%n  expression:           %s%n  row:                  %s%n  interpreted result:   %s%n  compiled result:      %s",
+                        role,
+                        expression,
+                        formatRow(symbols, rows.get(row)),
+                        formatValue(expression.type(), interpretedValue),
+                        formatValue(expression.type(), compiledValue));
+            }
+        }
+
+        return interpreted;
+    }
+
+    /// Compares two native values of `type`. Values of a type backed by a block, such as a row or an
+    /// array, are not comparable as they are, so they are compared through their object values.
+    public static boolean valuesEqual(Type type, Object left, Object right)
+    {
+        if (Objects.equals(left, right)) {
+            return true;
+        }
+        if (left == null || right == null) {
+            return false;
+        }
+        return Objects.equals(objectValue(type, left), objectValue(type, right));
+    }
+
+    /// The value of `expression` for every row as the compiled engine evaluates it.
+    private List<Object> compiled(Expression expression, Collection<Symbol> symbols, List<Map<String, Object>> rows)
+    {
+        List<Symbol> channels = symbols.stream()
+                .sorted(comparing(Symbol::name))
+                .collect(toImmutableList());
+        ImmutableMap.Builder<Symbol, Integer> layout = ImmutableMap.builder();
+        for (int channel = 0; channel < channels.size(); channel++) {
+            layout.put(channels.get(channel), channel);
+        }
+
+        // Compile the desugared form, which is the shape execution compiles: PlanOptimizers runs
+        // DesugarLambdaExpressions first, and the compiler's lambda pre-pass only accepts a lambda
+        // whose free variables are its own parameters, so a captured symbol has to reach it as a Bind
+        // value. The interpreter is given the literal test IR instead, because that is the shape the
+        // rule under test produced; desugaring preserves semantics, so comparing the two is still
+        // sound, and the compiled side is if anything the more representative of the two.
+        Expression desugared = LambdaCaptureDesugaringRewriter.rewrite(expression, new SymbolAllocator(mentionedSymbols(expression, symbols)));
+        checkState(
+                symbols.containsAll(SymbolsExtractor.extractUnique(desugared)),
+                "desugaring introduced a free symbol outside the layout: %s",
+                desugared);
+
+        PageProcessor processor = compiler.compilePageProcessor(session, Optional.empty(), ImmutableList.of(desugared), layout.buildOrThrow()).get();
+
+        try {
+            return project(processor, channels, expression.type(), rows);
+        }
+        catch (TrinoException _) {
+            // a row that fails takes the whole page down with it, so evaluate the rows one by one to
+            // tell the row that fails from the rows that would have produced a value
+            List<Object> values = new ArrayList<>();
+            for (Map<String, Object> row : rows) {
+                try {
+                    values.add(getOnlyElement(project(processor, channels, expression.type(), ImmutableList.of(row))));
+                }
+                catch (TrinoException _) {
+                    values.add(EVALUATION_FAILED);
+                }
+            }
+            return values;
+        }
+    }
+
+    /// Every symbol the expression mentions, the ones bound by a lambda or a `Let` included, together
+    /// with `symbols`. A [SymbolAllocator] seeded with these cannot name a capture symbol after a name
+    /// already in use, which would quietly change what the expression reads instead of failing. A name
+    /// bound again with another type is included once, as only the names matter.
+    private static Collection<Symbol> mentionedSymbols(Expression expression, Collection<Symbol> symbols)
+    {
+        Map<String, Symbol> mentioned = new HashMap<>();
+        symbols.forEach(symbol -> mentioned.put(symbol.name(), symbol));
+        preOrder(expression).forEach(node -> {
+            switch (node) {
+                case Reference reference -> mentioned.putIfAbsent(reference.name(), Symbol.from(reference));
+                case Lambda lambda -> lambda.arguments().forEach(argument -> mentioned.putIfAbsent(argument.name(), argument));
+                case Let let -> mentioned.putIfAbsent(let.name().name(), let.name());
+                default -> {}
+            }
+        });
+        return ImmutableList.copyOf(mentioned.values());
+    }
+
+    /// Runs `rows` through `processor` as a single page, one channel per symbol, and reads the
+    /// projected value of every row back.
+    private List<Object> project(PageProcessor processor, List<Symbol> channels, Type type, List<Map<String, Object>> rows)
+    {
+        Block[] blocks = new Block[channels.size()];
+        for (int channel = 0; channel < channels.size(); channel++) {
+            Symbol symbol = channels.get(channel);
+            BlockBuilder builder = symbol.type().createBlockBuilder(null, rows.size());
+            for (Map<String, Object> row : rows) {
+                writeNativeValue(symbol.type(), builder, row.get(symbol.name()));
+            }
+            blocks[channel] = builder.build();
+        }
+
+        LocalMemoryContext memoryContext = newSimpleAggregatedMemoryContext().newLocalMemoryContext(TestingRows.class.getSimpleName());
+        Iterator<Optional<Page>> output = processor.process(session.toConnectorSession(), memoryContext, SourcePage.create(new Page(rows.size(), blocks)));
+
+        List<Object> values = new ArrayList<>();
+        while (output.hasNext()) {
+            output.next().ifPresent(page -> {
+                Block block = page.getBlock(0);
+                for (int position = 0; position < block.getPositionCount(); position++) {
+                    values.add(readNativeValue(type, block, position));
+                }
+            });
+        }
+        checkState(values.size() == rows.size(), "compiled evaluation produced %s values for %s rows", values.size(), rows.size());
+        return values;
     }
 
     private List<Object> values(Type type, List<Constant> literals)
