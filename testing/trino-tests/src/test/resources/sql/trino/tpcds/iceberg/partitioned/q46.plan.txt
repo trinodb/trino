@@ -9,7 +9,7 @@ local exchange (GATHER, SINGLE, [])
                                 dynamic filter (c_customer_sk::EQUAL, c_current_addr_sk::EQUAL)
                                     scan customer
                             local exchange (GATHER, SINGLE, [])
-                                remote exchange (REPARTITION, HASH, [ca_address_sk_11])
+                                remote exchange (REPARTITION, HASH, [ca_address_sk_16])
                                     scan customer_address
                     local exchange (GATHER, SINGLE, [])
                         remote exchange (REPARTITION, HASH, [ss_customer_sk])

@@ -96,7 +96,8 @@ public class TestIcebergUtil
                         tuple("nested", Optional.of(UTC_KEY)),
                         tuple("local_ts", Optional.empty()),
                         tuple("$path", Optional.empty()),
-                        tuple("$file_modified_time", Optional.of(UTC_KEY)));
+                        tuple("$file_modified_time", Optional.of(UTC_KEY)),
+                        tuple("$spec_id", Optional.empty()));
     }
 
     @Test
