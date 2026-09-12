@@ -15,7 +15,7 @@ package io.trino.execution;
 
 import io.trino.Session;
 import io.trino.plugin.tpch.TpchPlugin;
-import io.trino.server.LegacyDynamicFilterService.DynamicFiltersStats;
+import io.trino.server.DynamicFilterService.DynamicFiltersStats;
 import io.trino.spi.predicate.Domain;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
