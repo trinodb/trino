@@ -324,6 +324,69 @@ public class TestEventDrivenTaskSource
         assertThat(splits.get(PLAN_NODE_3)).isEmpty();
     }
 
+    @Test
+    @Timeout(TIMEOUT)
+    public void testWiringReadsNoExchangeBeforeItsSourceHandles()
+            throws Exception
+    {
+        List<PlanNodeId> wiringStarted = new ArrayList<>();
+        List<PlanNodeId> assigned = new ArrayList<>();
+        SplitAssigner assigner = new SplitAssigner()
+        {
+            @Override
+            public AssignmentResult startWiring(PlanNodeId planNodeId)
+            {
+                wiringStarted.add(planNodeId);
+                return AssignmentResult.builder().build();
+            }
+
+            @Override
+            public AssignmentResult assign(PlanNodeId planNodeId, ListMultimap<Integer, Split> splits, boolean noMoreSplits)
+            {
+                assigned.add(planNodeId);
+                return AssignmentResult.builder().build();
+            }
+
+            @Override
+            public AssignmentResult finish()
+            {
+                return AssignmentResult.builder().build();
+            }
+        };
+        // the source stage is still running, so its exchange has no source handles yet
+        ExchangeSourceHandleSource pendingHandles = new ExchangeSourceHandleSource()
+        {
+            @Override
+            public CompletableFuture<ExchangeSourceHandleBatch> getNextBatch()
+            {
+                return new CompletableFuture<>();
+            }
+
+            @Override
+            public void close() {}
+        };
+        try (EventDrivenTaskSource taskSource = new EventDrivenTaskSource(
+                new QueryId("query"),
+                new TableExecuteContextManager(),
+                ImmutableMap.of(FRAGMENT_1, new TestingExchange(pendingHandles)),
+                ImmutableSetMultimap.of(PLAN_NODE_1, FRAGMENT_1),
+                ImmutableMap::of,
+                assigner,
+                executor,
+                1,
+                1,
+                new FaultTolerantPartitioningScheme(1, Optional.empty(), Optional.empty(), Optional.empty()),
+                (_, _, _) -> {},
+                true)) {
+            taskSource.process().orElseThrow().get(10, SECONDS);
+            assertThat(wiringStarted).containsExactly(PLAN_NODE_1);
+
+            // no exchange split can be assigned to an attempt until the exchange exposes its source handles
+            assertThat(taskSource.process().orElseThrow()).isNotDone();
+            assertThat(assigned).isEmpty();
+        }
+    }
+
     private void testStageTaskSourceSuccess(
             ListMultimap<PlanFragmentId, ExchangeSourceHandle> sourceHandles,
             Map<PlanFragmentId, PlanNodeId> remoteSources,

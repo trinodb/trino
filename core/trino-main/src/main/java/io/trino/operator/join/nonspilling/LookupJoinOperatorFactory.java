@@ -18,13 +18,17 @@ import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.operator.JoinOperatorType;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
+import io.trino.operator.RuntimeConstraintRequest;
+import io.trino.operator.RuntimeConstraintWiringContext;
 import io.trino.operator.WorkProcessor;
 import io.trino.operator.WorkProcessorOperator;
 import io.trino.operator.WorkProcessorOperatorFactory;
 import io.trino.operator.join.JoinBridgeManager;
 import io.trino.operator.join.JoinOperatorFactory;
 import io.trino.operator.join.JoinType;
+import io.trino.operator.join.LookupJoinRuntimeConstraints;
 import io.trino.operator.join.LookupOuterOperator.LookupOuterOperatorFactory;
+import io.trino.operator.join.RuntimeConstraintComparison;
 import io.trino.operator.join.nonspilling.JoinProbe.JoinProbeFactory;
 import io.trino.spi.Page;
 import io.trino.spi.type.Type;
@@ -32,6 +36,7 @@ import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -51,6 +56,9 @@ public class LookupJoinOperatorFactory
     private final boolean waitForBuild;
     private final boolean finishOnEmptyBuild;
     private final JoinProbeFactory joinProbeFactory;
+    private final List<Integer> probeJoinChannels;
+    private final List<RuntimeConstraintComparison> runtimeConstraintComparisons;
+    private final List<Integer> probeOutputChannels;
     private final Optional<OperatorFactory> outerOperatorFactory;
     private final JoinBridgeManager<? extends PartitionedLookupSourceFactory> joinBridgeManager;
 
@@ -65,7 +73,24 @@ public class LookupJoinOperatorFactory
             List<Type> buildOutputTypes,
             JoinOperatorType joinOperatorType,
             boolean finishOnEmptyBuild,
-            JoinProbeFactory joinProbeFactory)
+            JoinProbeFactory joinProbeFactory,
+            List<Integer> probeJoinChannels)
+    {
+        this(operatorId, planNodeId, lookupSourceFactoryManager, probeTypes, probeOutputTypes, buildOutputTypes, joinOperatorType, finishOnEmptyBuild, joinProbeFactory, probeJoinChannels, ImmutableList.of());
+    }
+
+    public LookupJoinOperatorFactory(
+            int operatorId,
+            PlanNodeId planNodeId,
+            JoinBridgeManager<? extends PartitionedLookupSourceFactory> lookupSourceFactoryManager,
+            List<Type> probeTypes,
+            List<Type> probeOutputTypes,
+            List<Type> buildOutputTypes,
+            JoinOperatorType joinOperatorType,
+            boolean finishOnEmptyBuild,
+            JoinProbeFactory joinProbeFactory,
+            List<Integer> probeJoinChannels,
+            List<RuntimeConstraintComparison> runtimeConstraintComparisons)
     {
         this.operatorId = operatorId;
         this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
@@ -76,6 +101,9 @@ public class LookupJoinOperatorFactory
         this.waitForBuild = joinOperatorType.isWaitForBuild();
         this.finishOnEmptyBuild = finishOnEmptyBuild;
         this.joinProbeFactory = requireNonNull(joinProbeFactory, "joinProbeFactory is null");
+        this.probeJoinChannels = ImmutableList.copyOf(requireNonNull(probeJoinChannels, "probeJoinChannels is null"));
+        this.runtimeConstraintComparisons = ImmutableList.copyOf(requireNonNull(runtimeConstraintComparisons, "runtimeConstraintComparisons is null"));
+        this.probeOutputChannels = ImmutableList.copyOf(joinProbeFactory.getOutputChannels());
 
         this.joinBridgeManager = lookupSourceFactoryManager;
         joinBridgeManager.incrementProbeFactoryCount();
@@ -107,6 +135,9 @@ public class LookupJoinOperatorFactory
         waitForBuild = other.waitForBuild;
         finishOnEmptyBuild = other.finishOnEmptyBuild;
         joinProbeFactory = other.joinProbeFactory;
+        probeJoinChannels = other.probeJoinChannels;
+        runtimeConstraintComparisons = other.runtimeConstraintComparisons;
+        probeOutputChannels = other.probeOutputChannels;
         outerOperatorFactory = other.outerOperatorFactory;
         joinBridgeManager = other.joinBridgeManager;
 
@@ -157,6 +188,21 @@ public class LookupJoinOperatorFactory
                 operatorContext,
                 sourcePages,
                 sourcePagesFinished);
+    }
+
+    @Override
+    public List<RuntimeConstraintRequest> getInputRuntimeConstraints()
+    {
+        return LookupJoinRuntimeConstraints.probeRequests(joinType, planNodeId, probeTypes, probeJoinChannels, runtimeConstraintComparisons);
+    }
+
+    @Override
+    public void propagateRuntimeConstraint(
+            RuntimeConstraintRequest request,
+            Consumer<RuntimeConstraintRequest> input,
+            RuntimeConstraintWiringContext context)
+    {
+        LookupJoinRuntimeConstraints.propagate(getOperatorType(), joinType, joinBridgeManager, probeOutputChannels, probeJoinChannels, buildOutputTypes, request, input, context);
     }
 
     @Override

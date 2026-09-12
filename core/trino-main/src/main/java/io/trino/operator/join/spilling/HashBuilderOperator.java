@@ -30,16 +30,22 @@ import io.trino.operator.Operator;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
 import io.trino.operator.PagesIndex;
+import io.trino.operator.RuntimeConstraintCollectionLimits;
+import io.trino.operator.RuntimeConstraintRequest;
+import io.trino.operator.RuntimeConstraintWiringContext;
 import io.trino.operator.SpillMetrics;
+import io.trino.operator.join.HashBuildRuntimeConstraintSource;
 import io.trino.operator.join.JoinBridgeManager;
 import io.trino.operator.join.LookupSourceSupplier;
 import io.trino.spi.Page;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
+import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.SingleStreamSpiller;
 import io.trino.spiller.SingleStreamSpillerFactory;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.runtimeconstraint.DistributedCompletionPolicy;
 import jakarta.annotation.Nullable;
 
 import java.io.IOException;
@@ -49,6 +55,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Queue;
+import java.util.function.Consumer;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -87,6 +94,7 @@ public class HashBuilderOperator
         private final boolean spillEnabled;
         private final SingleStreamSpillerFactory singleStreamSpillerFactory;
         private final HashArraySizeSupplier hashArraySizeSupplier;
+        private final HashBuildRuntimeConstraintSource runtimeConstraintSource;
 
         private int partitionIndex;
 
@@ -107,6 +115,62 @@ public class HashBuilderOperator
                 SingleStreamSpillerFactory singleStreamSpillerFactory,
                 HashArraySizeSupplier hashArraySizeSupplier)
         {
+            this(operatorId,
+                    planNodeId,
+                    lookupSourceFactoryManager,
+                    outputChannels,
+                    hashChannels,
+                    filterFunctionFactory,
+                    sortChannel,
+                    searchFunctionFactories,
+                    expectedPositions,
+                    pagesIndexFactory,
+                    spillEnabled,
+                    singleStreamSpillerFactory,
+                    hashArraySizeSupplier,
+                    HashBuildRuntimeConstraintSource.DEFAULT_LIMITS,
+                    new TypeOperators(),
+                    DistributedCompletionPolicy.UNION_ALL_PARTITIONS);
+        }
+
+        public HashBuilderOperatorFactory(
+                int operatorId,
+                PlanNodeId planNodeId,
+                JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager,
+                List<Integer> outputChannels,
+                List<Integer> hashChannels,
+                Optional<JoinFilterFunctionFactory> filterFunctionFactory,
+                OptionalInt sortChannel,
+                List<JoinFilterFunctionFactory> searchFunctionFactories,
+                int expectedPositions,
+                PagesIndex.Factory pagesIndexFactory,
+                boolean spillEnabled,
+                SingleStreamSpillerFactory singleStreamSpillerFactory,
+                HashArraySizeSupplier hashArraySizeSupplier,
+                RuntimeConstraintCollectionLimits runtimeConstraintLimits,
+                TypeOperators typeOperators)
+        {
+            this(operatorId, planNodeId, lookupSourceFactoryManager, outputChannels, hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, expectedPositions, pagesIndexFactory, spillEnabled, singleStreamSpillerFactory, hashArraySizeSupplier, runtimeConstraintLimits, typeOperators, DistributedCompletionPolicy.UNION_ALL_PARTITIONS);
+        }
+
+        public HashBuilderOperatorFactory(
+                int operatorId,
+                PlanNodeId planNodeId,
+                JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager,
+                List<Integer> outputChannels,
+                List<Integer> hashChannels,
+                Optional<JoinFilterFunctionFactory> filterFunctionFactory,
+                OptionalInt sortChannel,
+                List<JoinFilterFunctionFactory> searchFunctionFactories,
+                int expectedPositions,
+                PagesIndex.Factory pagesIndexFactory,
+                boolean spillEnabled,
+                SingleStreamSpillerFactory singleStreamSpillerFactory,
+                HashArraySizeSupplier hashArraySizeSupplier,
+                RuntimeConstraintCollectionLimits runtimeConstraintLimits,
+                TypeOperators typeOperators,
+                DistributedCompletionPolicy runtimeConstraintCompletionPolicy)
+        {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
             requireNonNull(sortChannel, "sortChannel cannot be null");
@@ -125,6 +189,16 @@ public class HashBuilderOperator
             this.hashArraySizeSupplier = requireNonNull(hashArraySizeSupplier, "hashArraySizeSupplier is null");
 
             this.expectedPositions = expectedPositions;
+            this.runtimeConstraintSource = new HashBuildRuntimeConstraintSource(
+                    planNodeId,
+                    lookupSourceFactoryManager,
+                    () -> lookupSourceFactoryManager.getJoinBridge().getTypes(),
+                    this.outputChannels,
+                    this.hashChannels,
+                    filterFunctionFactory,
+                    runtimeConstraintLimits,
+                    typeOperators,
+                    runtimeConstraintCompletionPolicy);
         }
 
         @Override
@@ -136,6 +210,7 @@ public class HashBuilderOperator
             PartitionedLookupSourceFactory lookupSourceFactory = this.lookupSourceFactoryManager.getJoinBridge();
             verify(partitionIndex < lookupSourceFactory.partitions());
             partitionIndex++;
+            Operator runtimeConstraintCollector = runtimeConstraintSource.createCollector(driverContext, operatorContext);
             return new HashBuilderOperator(
                     operatorContext,
                     lookupSourceFactory,
@@ -150,6 +225,7 @@ public class HashBuilderOperator
                     spillEnabled,
                     singleStreamSpillerFactory,
                     hashArraySizeSupplier,
+                    runtimeConstraintCollector,
                     DEFAULT_GRANULARITY);
         }
 
@@ -157,6 +233,31 @@ public class HashBuilderOperator
         public void noMoreOperators()
         {
             closed = true;
+            runtimeConstraintSource.noMoreOperators(partitionIndex);
+        }
+
+        @Override
+        public void completeRuntimeConstraintWiring(RuntimeConstraintWiringContext context)
+        {
+            runtimeConstraintSource.completeWiring(context);
+        }
+
+        @Override
+        public void propagateRuntimeConstraint(RuntimeConstraintRequest request, Consumer<RuntimeConstraintRequest> input, RuntimeConstraintWiringContext context)
+        {
+            runtimeConstraintSource.propagate(this, request, input, context);
+        }
+
+        @Override
+        public void registerRuntimeConstraintInput(Consumer<List<RuntimeConstraintRequest>> requests, RuntimeConstraintWiringContext context)
+        {
+            runtimeConstraintSource.registerInput(requests, context);
+        }
+
+        @Override
+        public List<RuntimeConstraintRequest> getInputRuntimeConstraints(RuntimeConstraintWiringContext context)
+        {
+            return runtimeConstraintSource.getInputRuntimeConstraints(context);
         }
 
         @Override
@@ -241,6 +342,8 @@ public class HashBuilderOperator
     private OptionalLong lookupSourceChecksum = OptionalLong.empty();
 
     private Optional<Runnable> finishMemoryRevoke = Optional.empty();
+    @Nullable
+    private final Operator runtimeConstraintCollector;
 
     public HashBuilderOperator(
             OperatorContext operatorContext,
@@ -256,6 +359,26 @@ public class HashBuilderOperator
             boolean spillEnabled,
             SingleStreamSpillerFactory singleStreamSpillerFactory,
             HashArraySizeSupplier hashArraySizeSupplier,
+            long memorySyncGranularity)
+    {
+        this(operatorContext, lookupSourceFactory, partitionIndex, outputChannels, hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, expectedPositions, pagesIndexFactory, spillEnabled, singleStreamSpillerFactory, hashArraySizeSupplier, null, memorySyncGranularity);
+    }
+
+    private HashBuilderOperator(
+            OperatorContext operatorContext,
+            PartitionedLookupSourceFactory lookupSourceFactory,
+            int partitionIndex,
+            List<Integer> outputChannels,
+            List<Integer> hashChannels,
+            Optional<JoinFilterFunctionFactory> filterFunctionFactory,
+            OptionalInt sortChannel,
+            List<JoinFilterFunctionFactory> searchFunctionFactories,
+            int expectedPositions,
+            PagesIndex.Factory pagesIndexFactory,
+            boolean spillEnabled,
+            SingleStreamSpillerFactory singleStreamSpillerFactory,
+            HashArraySizeSupplier hashArraySizeSupplier,
+            Operator runtimeConstraintCollector,
             long memorySyncGranularity)
     {
         requireNonNull(pagesIndexFactory, "pagesIndexFactory is null");
@@ -278,6 +401,7 @@ public class HashBuilderOperator
         this.spillEnabled = spillEnabled;
         this.singleStreamSpillerFactory = requireNonNull(singleStreamSpillerFactory, "singleStreamSpillerFactory is null");
         this.hashArraySizeSupplier = requireNonNull(hashArraySizeSupplier, "hashArraySizeSupplier is null");
+        this.runtimeConstraintCollector = runtimeConstraintCollector;
     }
 
     @Override
@@ -329,6 +453,11 @@ public class HashBuilderOperator
         if (lookupSourceFactoryDestroyed.isDone()) {
             close();
             return;
+        }
+
+        if (runtimeConstraintCollector != null) {
+            runtimeConstraintCollector.addInput(page);
+            runtimeConstraintCollector.getOutput();
         }
 
         if (state == State.SPILLING_INPUT) {
@@ -448,6 +577,9 @@ public class HashBuilderOperator
     @Override
     public void finish()
     {
+        if (runtimeConstraintCollector != null) {
+            runtimeConstraintCollector.finish();
+        }
         if (lookupSourceFactoryDestroyed.isDone()) {
             close();
             return;
@@ -712,6 +844,16 @@ public class HashBuilderOperator
             spiller.ifPresent(closer::register);
             closer.register(() -> localUserMemoryContext.setBytes(0));
             closer.register(() -> localRevocableMemoryContext.setBytes(0));
+            if (runtimeConstraintCollector != null) {
+                closer.register(() -> {
+                    try {
+                        runtimeConstraintCollector.close();
+                    }
+                    catch (Exception e) {
+                        throw new IOException(e);
+                    }
+                });
+            }
         }
         catch (IOException e) {
             throw new RuntimeException(e);

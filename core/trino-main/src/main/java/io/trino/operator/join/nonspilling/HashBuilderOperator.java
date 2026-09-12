@@ -24,16 +24,23 @@ import io.trino.operator.Operator;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
 import io.trino.operator.PagesIndex;
+import io.trino.operator.RuntimeConstraintCollectionLimits;
+import io.trino.operator.RuntimeConstraintRequest;
+import io.trino.operator.RuntimeConstraintWiringContext;
+import io.trino.operator.join.HashBuildRuntimeConstraintSource;
 import io.trino.operator.join.JoinBridgeManager;
 import io.trino.operator.join.LookupSourceSupplier;
 import io.trino.spi.Page;
+import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.runtimeconstraint.DistributedCompletionPolicy;
 import jakarta.annotation.Nullable;
 
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.function.Consumer;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -64,6 +71,7 @@ public class HashBuilderOperator
 
         private final int expectedPositions;
         private final HashArraySizeSupplier hashArraySizeSupplier;
+        private final HashBuildRuntimeConstraintSource runtimeConstraintSource;
 
         private int partitionIndex;
 
@@ -82,6 +90,56 @@ public class HashBuilderOperator
                 PagesIndex.Factory pagesIndexFactory,
                 HashArraySizeSupplier hashArraySizeSupplier)
         {
+            this(operatorId,
+                    planNodeId,
+                    lookupSourceFactoryManager,
+                    outputChannels,
+                    hashChannels,
+                    filterFunctionFactory,
+                    sortChannel,
+                    searchFunctionFactories,
+                    expectedPositions,
+                    pagesIndexFactory,
+                    hashArraySizeSupplier,
+                    HashBuildRuntimeConstraintSource.DEFAULT_LIMITS,
+                    new TypeOperators(),
+                    DistributedCompletionPolicy.UNION_ALL_PARTITIONS);
+        }
+
+        public HashBuilderOperatorFactory(
+                int operatorId,
+                PlanNodeId planNodeId,
+                JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager,
+                List<Integer> outputChannels,
+                List<Integer> hashChannels,
+                Optional<JoinFilterFunctionFactory> filterFunctionFactory,
+                OptionalInt sortChannel,
+                List<JoinFilterFunctionFactory> searchFunctionFactories,
+                int expectedPositions,
+                PagesIndex.Factory pagesIndexFactory,
+                HashArraySizeSupplier hashArraySizeSupplier,
+                RuntimeConstraintCollectionLimits runtimeConstraintLimits,
+                TypeOperators typeOperators)
+        {
+            this(operatorId, planNodeId, lookupSourceFactoryManager, outputChannels, hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, expectedPositions, pagesIndexFactory, hashArraySizeSupplier, runtimeConstraintLimits, typeOperators, DistributedCompletionPolicy.UNION_ALL_PARTITIONS);
+        }
+
+        public HashBuilderOperatorFactory(
+                int operatorId,
+                PlanNodeId planNodeId,
+                JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager,
+                List<Integer> outputChannels,
+                List<Integer> hashChannels,
+                Optional<JoinFilterFunctionFactory> filterFunctionFactory,
+                OptionalInt sortChannel,
+                List<JoinFilterFunctionFactory> searchFunctionFactories,
+                int expectedPositions,
+                PagesIndex.Factory pagesIndexFactory,
+                HashArraySizeSupplier hashArraySizeSupplier,
+                RuntimeConstraintCollectionLimits runtimeConstraintLimits,
+                TypeOperators typeOperators,
+                DistributedCompletionPolicy runtimeConstraintCompletionPolicy)
+        {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
             requireNonNull(sortChannel, "sortChannel cannot be null");
@@ -98,6 +156,16 @@ public class HashBuilderOperator
             this.hashArraySizeSupplier = requireNonNull(hashArraySizeSupplier, "hashArraySizeSupplier is null");
 
             this.expectedPositions = expectedPositions;
+            this.runtimeConstraintSource = new HashBuildRuntimeConstraintSource(
+                    planNodeId,
+                    lookupSourceFactoryManager,
+                    () -> lookupSourceFactoryManager.getJoinBridge().getTypes(),
+                    this.outputChannels,
+                    this.hashChannels,
+                    filterFunctionFactory,
+                    runtimeConstraintLimits,
+                    typeOperators,
+                    runtimeConstraintCompletionPolicy);
         }
 
         @Override
@@ -109,6 +177,7 @@ public class HashBuilderOperator
             PartitionedLookupSourceFactory lookupSourceFactory = this.lookupSourceFactoryManager.getJoinBridge();
             verify(partitionIndex < lookupSourceFactory.partitions());
             partitionIndex++;
+            Operator runtimeConstraintCollector = runtimeConstraintSource.createCollector(driverContext, operatorContext);
             return new HashBuilderOperator(
                     operatorContext,
                     lookupSourceFactory,
@@ -120,13 +189,39 @@ public class HashBuilderOperator
                     searchFunctionFactories,
                     expectedPositions,
                     pagesIndexFactory,
-                    hashArraySizeSupplier);
+                    hashArraySizeSupplier,
+                    runtimeConstraintCollector);
         }
 
         @Override
         public void noMoreOperators()
         {
             closed = true;
+            runtimeConstraintSource.noMoreOperators(partitionIndex);
+        }
+
+        @Override
+        public void completeRuntimeConstraintWiring(RuntimeConstraintWiringContext context)
+        {
+            runtimeConstraintSource.completeWiring(context);
+        }
+
+        @Override
+        public void propagateRuntimeConstraint(RuntimeConstraintRequest request, Consumer<RuntimeConstraintRequest> input, RuntimeConstraintWiringContext context)
+        {
+            runtimeConstraintSource.propagate(this, request, input, context);
+        }
+
+        @Override
+        public void registerRuntimeConstraintInput(Consumer<List<RuntimeConstraintRequest>> requests, RuntimeConstraintWiringContext context)
+        {
+            runtimeConstraintSource.registerInput(requests, context);
+        }
+
+        @Override
+        public List<RuntimeConstraintRequest> getInputRuntimeConstraints(RuntimeConstraintWiringContext context)
+        {
+            return runtimeConstraintSource.getInputRuntimeConstraints(context);
         }
 
         @Override
@@ -167,6 +262,8 @@ public class HashBuilderOperator
     private final OptionalInt sortChannel;
     private final List<JoinFilterFunctionFactory> searchFunctionFactories;
     private final HashArraySizeSupplier hashArraySizeSupplier;
+    @Nullable
+    private final Operator runtimeConstraintCollector;
 
     private State state = State.CONSUMING_INPUT;
     @Nullable
@@ -188,7 +285,24 @@ public class HashBuilderOperator
             PagesIndex.Factory pagesIndexFactory,
             HashArraySizeSupplier hashArraySizeSupplier)
     {
-        this(operatorContext, lookupSourceFactory, partitionIndex, outputChannels, hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, expectedPositions, pagesIndexFactory, hashArraySizeSupplier, DEFAULT_GRANULARITY);
+        this(operatorContext, lookupSourceFactory, partitionIndex, outputChannels, hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, expectedPositions, pagesIndexFactory, hashArraySizeSupplier, null, DEFAULT_GRANULARITY);
+    }
+
+    private HashBuilderOperator(
+            OperatorContext operatorContext,
+            PartitionedLookupSourceFactory lookupSourceFactory,
+            int partitionIndex,
+            List<Integer> outputChannels,
+            List<Integer> hashChannels,
+            Optional<JoinFilterFunctionFactory> filterFunctionFactory,
+            OptionalInt sortChannel,
+            List<JoinFilterFunctionFactory> searchFunctionFactories,
+            int expectedPositions,
+            PagesIndex.Factory pagesIndexFactory,
+            HashArraySizeSupplier hashArraySizeSupplier,
+            Operator runtimeConstraintCollector)
+    {
+        this(operatorContext, lookupSourceFactory, partitionIndex, outputChannels, hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, expectedPositions, pagesIndexFactory, hashArraySizeSupplier, runtimeConstraintCollector, DEFAULT_GRANULARITY);
     }
 
     @VisibleForTesting
@@ -204,6 +318,24 @@ public class HashBuilderOperator
             int expectedPositions,
             PagesIndex.Factory pagesIndexFactory,
             HashArraySizeSupplier hashArraySizeSupplier,
+            long memorySyncThreshold)
+    {
+        this(operatorContext, lookupSourceFactory, partitionIndex, outputChannels, hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, expectedPositions, pagesIndexFactory, hashArraySizeSupplier, null, memorySyncThreshold);
+    }
+
+    private HashBuilderOperator(
+            OperatorContext operatorContext,
+            PartitionedLookupSourceFactory lookupSourceFactory,
+            int partitionIndex,
+            List<Integer> outputChannels,
+            List<Integer> hashChannels,
+            Optional<JoinFilterFunctionFactory> filterFunctionFactory,
+            OptionalInt sortChannel,
+            List<JoinFilterFunctionFactory> searchFunctionFactories,
+            int expectedPositions,
+            PagesIndex.Factory pagesIndexFactory,
+            HashArraySizeSupplier hashArraySizeSupplier,
+            Operator runtimeConstraintCollector,
             long memorySyncThreshold)
     {
         requireNonNull(pagesIndexFactory, "pagesIndexFactory is null");
@@ -223,6 +355,7 @@ public class HashBuilderOperator
         this.hashChannels = hashChannels;
 
         this.hashArraySizeSupplier = requireNonNull(hashArraySizeSupplier, "hashArraySizeSupplier is null");
+        this.runtimeConstraintCollector = runtimeConstraintCollector;
     }
 
     @Override
@@ -266,6 +399,10 @@ public class HashBuilderOperator
         }
 
         checkState(state == State.CONSUMING_INPUT);
+        if (runtimeConstraintCollector != null) {
+            runtimeConstraintCollector.addInput(page);
+            runtimeConstraintCollector.getOutput();
+        }
         updateIndex(page);
     }
 
@@ -316,6 +453,9 @@ public class HashBuilderOperator
 
     private void finishInput()
     {
+        if (runtimeConstraintCollector != null) {
+            runtimeConstraintCollector.finish();
+        }
         checkState(state == State.CONSUMING_INPUT);
         if (lookupSourceFactoryDestroyed.isDone()) {
             close();
@@ -383,6 +523,14 @@ public class HashBuilderOperator
         lookupSourceSupplier = null;
         index = null;
         localUserMemoryContext.setBytes(0);
+        if (runtimeConstraintCollector != null) {
+            try {
+                runtimeConstraintCollector.close();
+            }
+            catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        }
         state = State.CLOSED;
     }
 

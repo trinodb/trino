@@ -21,14 +21,18 @@ import io.trino.operator.JoinOperatorType;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
+import io.trino.operator.RuntimeConstraintRequest;
+import io.trino.operator.RuntimeConstraintWiringContext;
 import io.trino.operator.WorkProcessor;
 import io.trino.operator.WorkProcessorOperator;
 import io.trino.operator.WorkProcessorOperatorFactory;
 import io.trino.operator.join.JoinBridgeManager;
 import io.trino.operator.join.JoinOperatorFactory;
 import io.trino.operator.join.JoinType;
+import io.trino.operator.join.LookupJoinRuntimeConstraints;
 import io.trino.operator.join.LookupOuterOperator.LookupOuterOperatorFactory;
 import io.trino.operator.join.LookupSourceFactory;
+import io.trino.operator.join.RuntimeConstraintComparison;
 import io.trino.operator.join.spilling.JoinProbe.JoinProbeFactory;
 import io.trino.spi.Page;
 import io.trino.spi.type.Type;
@@ -38,6 +42,7 @@ import io.trino.sql.planner.plan.PlanNodeId;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.function.Consumer;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -64,6 +69,9 @@ public class LookupJoinOperatorFactory
     private final OptionalInt totalOperatorsCount;
     private final HashGenerator probeHashGenerator;
     private final PartitioningSpillerFactory partitioningSpillerFactory;
+    private final List<Integer> probeJoinChannels;
+    private final List<Integer> probeOutputChannels;
+    private final List<RuntimeConstraintComparison> runtimeConstraintComparisons;
 
     private boolean closed;
 
@@ -81,6 +89,25 @@ public class LookupJoinOperatorFactory
             OptionalInt totalOperatorsCount,
             List<Integer> probeJoinChannels,
             PartitioningSpillerFactory partitioningSpillerFactory)
+    {
+        this(operatorId, planNodeId, lookupSourceFactoryManager, probeTypes, probeOutputTypes, buildOutputTypes, joinOperatorType, finishOnEmptyBuild, joinProbeFactory, hashCompiler, totalOperatorsCount, probeJoinChannels, partitioningSpillerFactory, ImmutableList.of());
+    }
+
+    public LookupJoinOperatorFactory(
+            int operatorId,
+            PlanNodeId planNodeId,
+            JoinBridgeManager<? extends LookupSourceFactory> lookupSourceFactoryManager,
+            List<Type> probeTypes,
+            List<Type> probeOutputTypes,
+            List<Type> buildOutputTypes,
+            JoinOperatorType joinOperatorType,
+            boolean finishOnEmptyBuild,
+            JoinProbeFactory joinProbeFactory,
+            NullSafeHashCompiler hashCompiler,
+            OptionalInt totalOperatorsCount,
+            List<Integer> probeJoinChannels,
+            PartitioningSpillerFactory partitioningSpillerFactory,
+            List<RuntimeConstraintComparison> runtimeConstraintComparisons)
     {
         this.operatorId = operatorId;
         this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
@@ -109,6 +136,9 @@ public class LookupJoinOperatorFactory
         this.totalOperatorsCount = requireNonNull(totalOperatorsCount, "totalOperatorsCount is null");
 
         requireNonNull(probeJoinChannels, "probeJoinChannels is null");
+        this.probeJoinChannels = ImmutableList.copyOf(probeJoinChannels);
+        this.runtimeConstraintComparisons = ImmutableList.copyOf(requireNonNull(runtimeConstraintComparisons, "runtimeConstraintComparisons is null"));
+        this.probeOutputChannels = ImmutableList.copyOf(joinProbeFactory.getOutputChannels());
         List<Type> hashTypes = probeJoinChannels.stream()
                 .map(probeTypes::get)
                 .collect(toImmutableList());
@@ -136,6 +166,9 @@ public class LookupJoinOperatorFactory
         totalOperatorsCount = other.totalOperatorsCount;
         probeHashGenerator = other.probeHashGenerator;
         partitioningSpillerFactory = other.partitioningSpillerFactory;
+        probeJoinChannels = other.probeJoinChannels;
+        probeOutputChannels = other.probeOutputChannels;
+        runtimeConstraintComparisons = other.runtimeConstraintComparisons;
 
         closed = false;
         joinBridgeManager.incrementProbeFactoryCount();
@@ -188,6 +221,21 @@ public class LookupJoinOperatorFactory
                 operatorContext,
                 sourcePages,
                 sourcePagesFinished);
+    }
+
+    @Override
+    public List<RuntimeConstraintRequest> getInputRuntimeConstraints()
+    {
+        return LookupJoinRuntimeConstraints.probeRequests(joinType, planNodeId, probeTypes, probeJoinChannels, runtimeConstraintComparisons);
+    }
+
+    @Override
+    public void propagateRuntimeConstraint(
+            RuntimeConstraintRequest request,
+            Consumer<RuntimeConstraintRequest> input,
+            RuntimeConstraintWiringContext context)
+    {
+        LookupJoinRuntimeConstraints.propagate(getOperatorType(), joinType, joinBridgeManager, probeOutputChannels, probeJoinChannels, buildOutputTypes, request, input, context);
     }
 
     @Override
