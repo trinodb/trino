@@ -628,14 +628,18 @@ Trino additionally accepts `FF10`, `FF11`, and `FF12` to match Trino's maximum
 `TIME(p)` / `TIMESTAMP(p)` precision of 12 — these widths are a Trino
 extension and may not be portable across other SQL/JSON implementations.
 
-`like_regex()` accepts the standard SQL/XQuery flags (`i`, `m`, `s`, `x`).
+The `like_regex` predicate uses the engine selected by
+{doc}`/admin/properties-regexp-function`. It accepts the SQL/XQuery flags
+`i`, `m`, `s`, and `x`, subject to the engine's limitations.
 
 #### Limitations
 
 - `\s`, `\d`, and `\w` match only ASCII characters, not the full Unicode
   character classes defined by XQuery.
 - The XML name-class escapes `\i`, `\I`, `\c`, and `\C` are not supported.
-- The `x` extended-mode flag may not be supported in all configurations.
+- RE2J rejects the `x` extended-mode flag. In multiline mode (`m`), RE2J
+  matches `^$` at the end of a string ending in a newline. Joni and
+  Regulator do not.
 
 (json-path-modes)=
 ### JSON path modes

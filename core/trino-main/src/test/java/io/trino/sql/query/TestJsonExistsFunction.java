@@ -13,6 +13,8 @@
  */
 package io.trino.sql.query;
 
+import org.junit.jupiter.api.Test;
+
 import static io.trino.sql.analyzer.RegexLibrary.JONI;
 
 public class TestJsonExistsFunction
@@ -21,5 +23,11 @@ public class TestJsonExistsFunction
     public TestJsonExistsFunction()
     {
         super(JONI);
+    }
+
+    @Test
+    public void testMultilineBeginLineOperations()
+    {
+        assertMultilineBeginLineOperations();
     }
 }

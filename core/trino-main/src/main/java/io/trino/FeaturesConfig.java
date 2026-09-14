@@ -223,15 +223,14 @@ public class FeaturesConfig
         return this;
     }
 
-    @Deprecated
     public RegexLibrary getRegexLibrary()
     {
         return regexLibrary;
     }
 
-    @Deprecated
-    @Config("deprecated.regex-library")
-    @LegacyConfig("regex-library")
+    @Config("regex-library")
+    @LegacyConfig("deprecated.regex-library")
+    @ConfigDescription("Regular expression library to use")
     public FeaturesConfig setRegexLibrary(RegexLibrary regexLibrary)
     {
         this.regexLibrary = regexLibrary;
