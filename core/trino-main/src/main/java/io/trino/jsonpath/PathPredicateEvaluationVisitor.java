@@ -30,7 +30,6 @@ import io.trino.jsonpath.ir.IrNegationPredicate;
 import io.trino.jsonpath.ir.IrPathNode;
 import io.trino.jsonpath.ir.IrPredicate;
 import io.trino.jsonpath.ir.IrStartsWithPredicate;
-import io.trino.operator.scalar.JoniRegexpFunctions;
 import io.trino.operator.scalar.StringFunctions;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.CharType;
@@ -395,7 +394,7 @@ class PathPredicateEvaluationVisitor
             if (value == null) {
                 return null;
             }
-            if (JoniRegexpFunctions.regexpLike(value, node.regex())) {
+            if (node.matches(value)) {
                 found = true;
             }
         }
