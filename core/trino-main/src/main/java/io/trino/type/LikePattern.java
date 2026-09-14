@@ -13,6 +13,7 @@
  */
 package io.trino.type;
 
+import io.airlift.slice.Slice;
 import io.trino.likematcher.LikeMatcher;
 
 import java.util.Objects;
@@ -58,9 +59,14 @@ public class LikePattern
         return escape;
     }
 
-    public LikeMatcher getMatcher()
+    public boolean matches(Slice value)
     {
-        return matcher;
+        return matches(value, 0, value.length());
+    }
+
+    boolean matches(Slice value, int offset, int length)
+    {
+        return matcher.match(value.byteArray(), value.byteArrayOffset() + offset, length);
     }
 
     @Override
