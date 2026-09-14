@@ -41,22 +41,30 @@ import io.trino.spi.type.TypeOperators;
 import io.trino.spi.type.TypeTemplate;
 import io.trino.spi.type.TypeTemplates;
 import io.trino.type.BlockTypeOperators;
+import io.trino.type.LikeLibrary;
+import io.trino.type.LikePatternFunctions;
+import io.trino.type.RegulatorLikePatternFunctions;
 import io.trino.type.UnknownType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.lang.invoke.MethodHandles;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.metadata.InternalFunctionBundle.extractFunctions;
 import static io.trino.metadata.OperatorNameUtil.unmangleOperator;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
+import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.function.OperatorType.CAST;
 import static io.trino.spi.function.TypeVariableConstraint.typeVariable;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -66,6 +74,8 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypeDescriptors;
 import static io.trino.sql.analyzer.TypeDescriptorTranslator.parseTypeTemplate;
 import static io.trino.testing.InterfaceTestUtils.assertAllMethodsOverridden;
+import static io.trino.type.LikeFunctions.LIKE_PATTERN_FUNCTION_NAME;
+import static io.trino.type.LikePatternType.LIKE_PATTERN;
 import static java.util.Collections.nCopies;
 import static java.util.stream.Collectors.toList;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -135,6 +145,41 @@ public class TestGlobalFunctionCatalog
                     .forEach(template -> assertThat(template.render())
                             .isEqualTo(TypeTemplates.toTypeDescriptor(template).toString()));
         }
+    }
+
+    @ParameterizedTest
+    @EnumSource(LikeLibrary.class)
+    public void testLikePatternFunctionRegistration(LikeLibrary likeLibrary)
+    {
+        TypeOperators typeOperators = new TypeOperators();
+        FunctionBundle functions = SystemFunctionBundle.create(
+                new FeaturesConfig().setLikeLibrary(likeLibrary),
+                typeOperators,
+                new BlockTypeOperators(typeOperators),
+                NodeVersion.UNKNOWN);
+        FunctionMetadata function = getOnlyElement(functions.getFunctions().stream()
+                .filter(metadata -> metadata.getCanonicalName().equals(LIKE_PATTERN_FUNCTION_NAME))
+                .filter(metadata -> metadata.getSignature().getArgumentTypes().size() == 1)
+                .toList());
+        BoundSignature boundSignature = new BoundSignature(builtinFunctionName(LIKE_PATTERN_FUNCTION_NAME), LIKE_PATTERN, List.of(VARCHAR));
+        FunctionDependencies noDependencies = new InternalFunctionDependencies(
+                (_, _) -> { throw new UnsupportedOperationException(); },
+                Map.of(),
+                List.of());
+
+        Class<?> implementationClass = MethodHandles.lookup()
+                .revealDirect(functions.getScalarFunctionImplementation(
+                                function.getFunctionId(),
+                                boundSignature,
+                                noDependencies,
+                                simpleConvention(FAIL_ON_NULL, NEVER_NULL))
+                        .getMethodHandle())
+                .getDeclaringClass();
+
+        assertThat(implementationClass).isEqualTo(switch (likeLibrary) {
+            case TRINO -> LikePatternFunctions.class;
+            case REGULATOR -> RegulatorLikePatternFunctions.class;
+        });
     }
 
     private static boolean isGround(TypeTemplate template)
