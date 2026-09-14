@@ -18,6 +18,7 @@ import io.airlift.joni.Matcher;
 import io.airlift.joni.Option;
 import io.airlift.joni.Regex;
 import io.airlift.joni.Syntax;
+import io.airlift.regulator.TrinoLikePattern;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.likematcher.LikeMatcher;
@@ -124,8 +125,10 @@ public class BenchmarkLike
         private BenchmarkCase benchmarkCase;
 
         private Slice data;
+        private Slice regulatorPattern;
         private byte[] bytes;
         private JoniRegexp joniPattern;
+        private TrinoLikePattern regulatorMatcher;
         private LikeMatcher optimizedMatcher;
         private LikeMatcher nonOptimizedMatcher;
 
@@ -135,6 +138,8 @@ public class BenchmarkLike
             optimizedMatcher = LikeMatcher.compile(benchmarkCase.pattern(), Optional.empty(), true);
             nonOptimizedMatcher = LikeMatcher.compile(benchmarkCase.pattern(), Optional.empty(), false);
             joniPattern = compileJoni(benchmarkCase.pattern(), '0', false);
+            regulatorPattern = Slices.utf8Slice(benchmarkCase.pattern());
+            regulatorMatcher = TrinoLikePattern.compile(regulatorPattern);
 
             bytes = benchmarkCase.text().getBytes(UTF_8);
             data = Slices.wrappedBuffer(bytes);
@@ -145,6 +150,12 @@ public class BenchmarkLike
     public boolean matchJoni(Data data)
     {
         return likeVarchar(data.data, data.joniPattern);
+    }
+
+    @Benchmark
+    public boolean matchRegulator(Data data)
+    {
+        return data.regulatorMatcher.matches(data.data);
     }
 
     @Benchmark
@@ -166,6 +177,12 @@ public class BenchmarkLike
     }
 
     @Benchmark
+    public TrinoLikePattern compileRegulator(Data data)
+    {
+        return TrinoLikePattern.compile(data.regulatorPattern);
+    }
+
+    @Benchmark
     public LikeMatcher compileOptimized(Data data)
     {
         return LikeMatcher.compile(data.benchmarkCase.pattern(), Optional.empty(), true);
@@ -181,6 +198,12 @@ public class BenchmarkLike
     public boolean dynamicJoni(Data data)
     {
         return likeVarchar(data.data, compileJoni(Slices.utf8Slice(data.benchmarkCase.pattern()).toStringUtf8(), '0', false));
+    }
+
+    @Benchmark
+    public boolean dynamicRegulator(Data data)
+    {
+        return TrinoLikePattern.compile(data.regulatorPattern).matches(data.data);
     }
 
     @Benchmark

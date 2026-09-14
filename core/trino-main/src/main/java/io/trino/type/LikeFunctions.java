@@ -54,7 +54,7 @@ public final class LikeFunctions
     @SqlType(StandardTypes.BOOLEAN)
     public static boolean likeVarchar(@SqlType("varchar(x)") Slice value, @SqlType(LikePatternType.NAME) LikePattern pattern)
     {
-        return pattern.matches(value);
+        return pattern.matches(value.byteArray(), value.byteArrayOffset(), value.length());
     }
 
     @ScalarFunction(LIKE_FUNCTION_NAME)
