@@ -85,6 +85,7 @@ public final class TestingPlannerContext
     {
         private Metadata metadata;
         private TransactionManager transactionManager;
+        private FeaturesConfig featuresConfig;
         private final List<Type> types = new ArrayList<>();
         private final List<ParametricType> parametricTypes = new ArrayList<>();
         private final List<FunctionBundle> functionBundles = new ArrayList<>();
@@ -104,6 +105,12 @@ public final class TestingPlannerContext
             checkState(this.metadata == null, "metadata already set");
             checkState(this.transactionManager == null, "transactionManager already set");
             this.transactionManager = requireNonNull(transactionManager, "transactionManager is null");
+            return this;
+        }
+
+        public Builder withFeaturesConfig(FeaturesConfig featuresConfig)
+        {
+            this.featuresConfig = requireNonNull(featuresConfig, "featuresConfig is null");
             return this;
         }
 
@@ -127,8 +134,9 @@ public final class TestingPlannerContext
 
         public PlannerContext build()
         {
-            FeaturesConfig featuresConfig = new FeaturesConfig();
-            boolean useDefaultSystemFunctions = types.isEmpty()
+            FeaturesConfig featuresConfig = this.featuresConfig == null ? new FeaturesConfig() : this.featuresConfig;
+            boolean useDefaultSystemFunctions = this.featuresConfig == null
+                    && types.isEmpty()
                     && parametricTypes.isEmpty()
                     && functionBundles.stream().allMatch(bundle -> bundle.getFunctions().isEmpty());
             TypeOperators typeOperators = useDefaultSystemFunctions
