@@ -110,6 +110,17 @@ constant arrays and maps over [](/sql/values) with `VALUES` to optimize the
 query plan. The planner also keeps `UNNEST` when the values of the other columns,
 repeated in each of these rows, exceed 1MB in total.
 
+## `optimizer.iterative-predicate-pushdown.enabled`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `true`
+- **Session property:** `iterative_predicate_pushdown_enabled`
+
+Push filters and join conditions further toward the tables they apply to, so
+queries such as long chains of joins read and join fewer rows. Plans can differ
+from previous releases. Set this property to `false` to restore the previous
+planning if a query plans worse or fails to plan.
+
 ## `optimizer.join-reordering-strategy`
 
 - **Type:** {ref}`prop-type-string`

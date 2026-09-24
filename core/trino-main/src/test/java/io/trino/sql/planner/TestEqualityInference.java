@@ -65,6 +65,7 @@ import static io.trino.sql.DynamicFilters.createDynamicFilterExpression;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
+import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrUtils.and;
 import static io.trino.sql.ir.TestingIr.comparison;
@@ -381,6 +382,46 @@ public class TestEqualityInference
     }
 
     @Test
+    public void testFactsSubstituteWithoutStatingEquality()
+    {
+        // x IS NOT DISTINCT FROM b + c states the value of x, but x = b + c is null where b + c is
+        Expression fact = identical(new Reference(BIGINT, "x"), add("b", "c"));
+        EqualityInference inference = EqualityInference.withFacts(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, ImmutableList.of(), ImmutableList.of(fact));
+
+        assertThat(inference.rewrite(add("b", "c"), symbols("x"))).isEqualTo(new Reference(BIGINT, "x"));
+        assertThat(inference.rewrite(comparison(GREATER_THAN, add("b", "c"), new Constant(BIGINT, 5L)), symbols("x")))
+                .isEqualTo(comparison(GREATER_THAN, new Reference(BIGINT, "x"), new Constant(BIGINT, 5L)));
+        assertThat(inference.generateScopeEqualities(symbols("x", "b", "c"))).isEmpty();
+        EqualityInference.EqualityPartition partition = inference.generateEqualitiesPartitionedBy(symbols("x"));
+        assertThat(partition.scopeEqualities()).isEmpty();
+        assertThat(partition.scopeComplementEqualities()).isEmpty();
+        assertThat(partition.scopeStraddlingEqualities()).isEmpty();
+
+        // An equality the facts do not state is generated with =
+        EqualityInference withPredicate = EqualityInference.withFacts(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, ImmutableList.of(equals(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), ImmutableList.of(fact));
+        assertThat(withPredicate.generateScopeEqualities(symbols("y", "b", "c"))).containsExactly(equals(new Reference(BIGINT, "y"), add("b", "c")));
+    }
+
+    @Test
+    public void testFactsOnlyLinkPredicatesGivenAsFacts()
+    {
+        // A predicate given to the inference is a condition, never a substitution
+        EqualityInference inference = EqualityInference.withFacts(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, ImmutableList.of(identical(new Reference(BIGINT, "x"), add("b", "c"))), ImmutableList.of());
+        assertThat(inference.rewrite(add("b", "c"), symbols("x"))).isNull();
+    }
+
+    @Test
+    public void testOfFactsGeneratesSubstitutions()
+    {
+        EqualityInference inference = EqualityInference.ofFacts(
+                PLANNER_CONTEXT,
+                CHAR_VARCHAR_COERCION,
+                and(identical(new Reference(BIGINT, "x"), add("b", "c")), identical(new Reference(BIGINT, "y"), add("b", "c"))));
+
+        assertThat(inference.generateScopeEqualities(symbols("x", "y"))).containsExactly(identical(new Reference(BIGINT, "x"), new Reference(BIGINT, "y")));
+    }
+
+    @Test
     public void testEqualityGeneration()
     {
         EqualityInference inference = new EqualityInference(
@@ -637,6 +678,11 @@ public class TestEqualityInference
     private static Expression equals(Expression expression1, Expression expression2)
     {
         return comparison(EQUAL, expression1, expression2);
+    }
+
+    private static Expression identical(Expression expression1, Expression expression2)
+    {
+        return comparison(IDENTICAL, expression1, expression2);
     }
 
     private static Constant number(long number)

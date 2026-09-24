@@ -188,7 +188,7 @@ public class RuleAssert
     {
         StatsProvider statsProvider = new CachingStatsProvider(statsCalculator, Optional.of(memo), lookup, session, new CachingTableStatsProvider(planTester.getPlannerContext().getMetadata(), session, () -> false), RuntimeInfoProvider.noImplementation());
         CostProvider costProvider = new CachingCostProvider(costCalculator, statsProvider, Optional.of(memo), session);
-        EffectivePredicateProvider effectivePredicateProvider = new CachingEffectivePredicateProvider(new EffectivePredicateExtractor(planTester.getPlannerContext(), false), session, symbolAllocator, memo);
+        EffectivePredicateProvider effectivePredicateProvider = new CachingEffectivePredicateProvider(EffectivePredicateExtractor.withSubstitutions(planTester.getPlannerContext(), false), session, symbolAllocator, memo);
 
         return new Rule.Context()
         {

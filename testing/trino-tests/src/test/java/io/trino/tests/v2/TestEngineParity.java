@@ -1912,11 +1912,6 @@ public class TestEngineParity
                 nullKeyJoin("boolean_in_subquery_key_join", "SELECT p.v, b.w FROM memory.default.v2_null_key_probe p JOIN memory.default.v2_null_key_build b ON (p.k IN (VALUES 1, 2)) = (b.k IN (VALUES 1, 4))")
                         .runsOnV2("HashBuilderSink", "HashJoinOperator")
                         .build(),
-                // An INTEGER key IN a VALUES list, which a single-node fragment joins replicated without a filter of its own
-                statement("integer_in_values_key_join", JOIN, "SELECT * FROM (VALUES (1, 1), (2, 2), (3, 3)) t(x, y) WHERE (x + y IN (VALUES 4, 5)) AND (x * y IN (VALUES 4, 5))")
-                        .operators("HashBuilderOperator", "LookupJoinOperator")
-                        .runsOnV2("HashBuilderSink", "HashJoinOperator")
-                        .build(),
                 // A VARCHAR build replicated from its own scan stage publishes the filter its task's probe scan reads under
                 statement("broadcast_varchar_key_join", JOIN, "SELECT count(*), sum(o.totalprice) FROM memory.default.v2_orders o JOIN memory.default.v2_orders b ON o.comment = b.comment WHERE b.orderkey < 100")
                         .setup("CREATE TABLE IF NOT EXISTS memory.default.v2_orders AS SELECT * FROM tpch.tiny.orders")

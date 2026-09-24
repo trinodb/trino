@@ -424,6 +424,30 @@ public class TestEffectivePredicateExtractor
     }
 
     @Test
+    public void testProjectionFactsWithSubstitutions()
+    {
+        EffectivePredicateProvider provider = new RecursiveEffectivePredicateProvider(EffectivePredicateExtractor.withSubstitutions(plannerContext, false), SESSION, emptySymbolAllocator(), Lookup.noLookup());
+        Expression bPlusOne = new Call(functionResolution.resolveOperator(OperatorType.ADD, ImmutableList.of(BIGINT, BIGINT)), ImmutableList.of(new Reference(BIGINT, "b"), bigintLiteral(1)));
+        PlanNode node = new ProjectNode(
+                newId(),
+                filter(baseTableScan, lessThan(new Reference(BIGINT, "a"), bigintLiteral(10))),
+                Assignments.builder()
+                        .putIdentity(new Symbol(BIGINT, "a"))
+                        .putIdentity(new Symbol(BIGINT, "b"))
+                        .put(new Symbol(BIGINT, "x"), bPlusOne)
+                        .put(new Symbol(BIGINT, "y"), new Reference(BIGINT, "a"))
+                        .put(new Symbol(BIGINT, "z"), bigintLiteral(5))
+                        .build());
+
+        // x = b + 1 and y = a would be null where b and a are; a constant is not null
+        assertThat(normalizeConjuncts(provider.getEffectivePredicate(node))).isEqualTo(normalizeConjuncts(
+                lessThan(new Reference(BIGINT, "a"), bigintLiteral(10)),
+                comparison(ComparisonOperator.IDENTICAL, new Reference(BIGINT, "x"), bPlusOne),
+                comparison(ComparisonOperator.IDENTICAL, new Reference(BIGINT, "a"), new Reference(BIGINT, "y")),
+                equals(new Reference(BIGINT, "z"), bigintLiteral(5))));
+    }
+
+    @Test
     public void testProjectWithSymbolReuse()
     {
         // symbol B is reused so underlying predicates involving BE are invalid after Projection

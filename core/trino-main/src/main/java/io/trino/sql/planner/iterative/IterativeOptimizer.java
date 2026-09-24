@@ -89,7 +89,7 @@ public class IterativeOptimizer
 
     public IterativeOptimizer(String name, PlannerContext plannerContext, RuleStatsRecorder stats, StatsCalculator statsCalculator, CostCalculator costCalculator, Predicate<Session> useLegacyRules, List<PlanOptimizer> legacyRules, Set<Rule<?>> newRules)
     {
-        this(name, plannerContext, stats, statsCalculator, costCalculator, useLegacyRules, legacyRules, newRules, _ -> new EffectivePredicateExtractor(plannerContext, false));
+        this(name, plannerContext, stats, statsCalculator, costCalculator, useLegacyRules, legacyRules, newRules, _ -> EffectivePredicateExtractor.withSubstitutions(plannerContext, false));
     }
 
     /// The factory configures predicate extraction once for each optimizer invocation.
@@ -158,7 +158,7 @@ public class IterativeOptimizer
         return name;
     }
 
-    // Used for diagnostics.
+    // Used for diagnostics and to combine this optimizer's rules with another stage's
     public Set<Rule<?>> getRules()
     {
         return rules;

@@ -64,6 +64,7 @@ import java.util.Map.Entry;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -77,6 +78,7 @@ import static io.trino.sql.DynamicFilters.extractDynamicFilters;
 import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
 import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.expressionOrNullSymbols;
@@ -93,18 +95,35 @@ public class EffectivePredicateExtractor
 
     private final PlannerContext plannerContext;
     private final boolean useTableProperties;
+    private final boolean substitutions;
 
     public EffectivePredicateExtractor(PlannerContext plannerContext, boolean useTableProperties)
     {
+        this(plannerContext, useTableProperties, false);
+    }
+
+    private EffectivePredicateExtractor(PlannerContext plannerContext, boolean useTableProperties, boolean substitutions)
+    {
         this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
         this.useTableProperties = useTableProperties;
+        this.substitutions = substitutions;
+    }
+
+    /// An extractor whose facts state the value of a projection or column mapping `x := f(y)` as
+    /// `x IS NOT DISTINCT FROM f(y)`, which holds on every row. The `x = f(y)` that the other
+    /// extractor states is null rather than true where `f(y)` is null, so it is not a fact about
+    /// those rows, and a filter it appears to imply could not be dropped. These facts carry the
+    /// substitution through [EqualityInference#withFacts], and state `=` only where a filter does.
+    public static EffectivePredicateExtractor withSubstitutions(PlannerContext plannerContext, boolean useTableProperties)
+    {
+        return new EffectivePredicateExtractor(plannerContext, useTableProperties, true);
     }
 
     /// Binds the extractor to a provider's session, symbol allocator and children's facts. The
     /// returned extraction computes facts for one resolved node at a time and serves every node.
     public Extraction bind(Session session, SymbolAllocator symbolAllocator, EffectivePredicateProvider effectivePredicateProvider)
     {
-        Visitor visitor = new Visitor(plannerContext, session, symbolAllocator, useTableProperties, effectivePredicateProvider);
+        Visitor visitor = new Visitor(plannerContext, session, symbolAllocator, useTableProperties, substitutions, effectivePredicateProvider);
         return node -> {
             checkArgument(!(node instanceof GroupReference), "node is an unresolved group reference");
             return node.accept(visitor, null);
@@ -125,16 +144,18 @@ public class EffectivePredicateExtractor
         private final Session session;
         private final SymbolAllocator symbolAllocator;
         private final boolean useTableProperties;
+        private final boolean substitutions;
         private final DomainTranslator domainTranslator;
         private final EffectivePredicateProvider effectivePredicateProvider;
 
-        public Visitor(PlannerContext plannerContext, Session session, SymbolAllocator symbolAllocator, boolean useTableProperties, EffectivePredicateProvider effectivePredicateProvider)
+        public Visitor(PlannerContext plannerContext, Session session, SymbolAllocator symbolAllocator, boolean useTableProperties, boolean substitutions, EffectivePredicateProvider effectivePredicateProvider)
         {
             this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
             this.metadata = plannerContext.getMetadata();
             this.session = requireNonNull(session, "session is null");
             this.symbolAllocator = requireNonNull(symbolAllocator, "symbolAllocator is null");
             this.useTableProperties = useTableProperties;
+            this.substitutions = substitutions;
             this.domainTranslator = new DomainTranslator(metadata);
             this.effectivePredicateProvider = requireNonNull(effectivePredicateProvider, "effectivePredicateProvider is null");
         }
@@ -152,6 +173,11 @@ public class EffectivePredicateExtractor
 
             if (expression instanceof Constant constant && constant.value() == null) {
                 return new IsNull(reference);
+            }
+
+            // A non-null constant makes the comparison true on every row. Otherwise, the expression can be null
+            if (substitutions && !(expression instanceof Constant)) {
+                return comparison(metadata, getCharVarcharCoercion(session), IDENTICAL, reference, expression);
             }
 
             // TODO: this is not correct with respect to NULLs ('reference IS NULL' would be correct, rather than 'reference = NULL')
@@ -565,11 +591,16 @@ public class EffectivePredicateExtractor
 
         private Expression pullExpressionThroughSymbols(Expression expression, Collection<Symbol> symbols)
         {
-            EqualityInference equalityInference = new EqualityInference(plannerContext, getCharVarcharCoercion(session), expression);
+            EqualityInference equalityInference = substitutions
+                    ? EqualityInference.ofFacts(plannerContext, getCharVarcharCoercion(session), expression)
+                    : new EqualityInference(plannerContext, getCharVarcharCoercion(session), expression);
+            Stream<Expression> otherConjuncts = substitutions
+                    ? EqualityInference.nonSubstitutableConjuncts(plannerContext, getCharVarcharCoercion(session), expression)
+                    : EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), expression);
 
             ImmutableList.Builder<Expression> effectiveConjuncts = ImmutableList.builder();
             Set<Symbol> scope = ImmutableSet.copyOf(symbols);
-            EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), expression).forEach(conjunct -> {
+            otherConjuncts.forEach(conjunct -> {
                 if (DeterminismEvaluator.isDeterministic(conjunct)) {
                     Expression rewritten = equalityInference.rewrite(conjunct, scope);
                     if (rewritten != null) {
