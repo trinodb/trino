@@ -15,14 +15,18 @@ package io.trino.sql.planner;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import io.trino.Session;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.sql.ir.Bind;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.IrVisitor;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Let;
 import io.trino.sql.ir.NodeRef;
+import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.SensitiveExpression;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -100,6 +104,34 @@ public final class PartialTranslator
             // Bind is a function-typed expression used to model lambda captures,
             // so it follows the same rule as Lambda.
             return null;
+        }
+
+        @Override
+        protected Void visitSensitiveExpression(SensitiveExpression node, Set<Symbol> boundSymbols)
+        {
+            // A connector projection would expose the expression, so translate only the columns and row fields it reads.
+            // The connector has to know them, because it drops the columns that no projection needs.
+            translateInputs(node.expression(), Sets.difference(SymbolsExtractor.extractUnique(node), boundSymbols));
+            return null;
+        }
+
+        private void translateInputs(Expression node, Set<Symbol> inputs)
+        {
+            if (isInput(node, inputs)) {
+                translatedSubExpressions.put(NodeRef.of(node), translator.process(node).orElseThrow());
+            }
+            else {
+                node.children().forEach(child -> translateInputs(child, inputs));
+            }
+        }
+
+        private static boolean isInput(Expression node, Set<Symbol> inputs)
+        {
+            return switch (node) {
+                case Reference reference -> inputs.contains(Symbol.from(reference));
+                case FieldReference fieldReference -> isInput(fieldReference.base(), inputs);
+                default -> false;
+            };
         }
     }
 }

@@ -53,6 +53,7 @@ import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.SensitiveExpression;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.test.RuleTester;
 import io.trino.sql.planner.plan.Assignments;
@@ -359,6 +360,54 @@ public class TestPushProjectionIntoTableScan
                                 assertEqualsIgnoreOrder(scan.getAssignments().values(), projectedFields.keySet());
                                 // Expanding the projected columns must recover the original expression, including its local binding.
                                 return inlineSymbols(symbol -> projectedFields.get(scan.getAssignments().get(symbol)), project.getAssignments().get(output)).equals(projection);
+                            }));
+        }
+    }
+
+    @Test
+    public void testPushProjectionWithSensitiveExpression()
+    {
+        Symbol row = new Symbol(ROW_TYPE, "row_column");
+        Symbol column = new Symbol(BIGINT, "column");
+        ColumnHandle rowColumn = column(row.name(), row.type());
+        ColumnHandle bigintColumn = column(column.name(), column.type());
+        Symbol masked = new Symbol(BIGINT, "masked");
+        Symbol dereference = new Symbol(BIGINT, "dereference");
+        Expression firstField = new FieldReference(row.toSymbolReference(), 0);
+        Expression secondField = new FieldReference(row.toSymbolReference(), 1);
+        Expression mask = new SensitiveExpression(new io.trino.sql.ir.Call(ADD_BIGINT, ImmutableList.of(column.toSymbolReference(), firstField)));
+        ConnectorExpression columnProjection = new Variable(column.name(), BIGINT);
+        ConnectorExpression firstProjection = new FieldDereference(BIGINT, new Variable(row.name(), ROW_TYPE), 0);
+        ConnectorExpression secondProjection = new FieldDereference(BIGINT, new Variable(row.name(), ROW_TYPE), 1);
+        Map<ColumnHandle, Expression> projectedFields = ImmutableMap.of(
+                column("projected_variable_" + columnProjection, BIGINT), column.toSymbolReference(),
+                column("projected_dereference_" + firstProjection, BIGINT), firstField,
+                column("projected_dereference_" + secondProjection, BIGINT), secondField);
+        MockConnectorFactory factory = createMockFactory(
+                ImmutableMap.of(row.name(), rowColumn, column.name(), bigintColumn),
+                Optional.of((session, table, projections, assignments) -> {
+                    // The connector gets the inputs of the mask, but not the mask
+                    assertThat(projections).containsExactlyInAnyOrder(columnProjection, firstProjection, secondProjection);
+                    return mockApplyProjection(session, table, projections, assignments);
+                }));
+
+        try (RuleTester ruleTester = RuleTester.builder().withDefaultCatalogConnectorFactory(factory).build()) {
+            ruleTester.assertThat(createRule(ruleTester))
+                    .withSession(MOCK_SESSION)
+                    .on(p -> p.project(
+                            Assignments.of(masked, mask, dereference, secondField),
+                            p.tableScan(
+                                    ruleTester.getCurrentCatalogTableHandle(TEST_SCHEMA, TEST_TABLE),
+                                    ImmutableList.of(row, column),
+                                    ImmutableMap.of(row, rowColumn, column, bigintColumn))))
+                    .matches(node(ProjectNode.class, node(TableScanNode.class))
+                            .with(ProjectNode.class, project -> {
+                                TableScanNode scan = (TableScanNode) project.getSource();
+                                assertEqualsIgnoreOrder(scan.getAssignments().values(), projectedFields.keySet());
+                                // Expanding the projected columns must recover the original expressions
+                                Function<Symbol, Expression> projected = symbol -> projectedFields.get(scan.getAssignments().get(symbol));
+                                return inlineSymbols(projected, project.getAssignments().get(masked)).equals(mask) &&
+                                        inlineSymbols(projected, project.getAssignments().get(dereference)).equals(secondField);
                             }));
         }
     }

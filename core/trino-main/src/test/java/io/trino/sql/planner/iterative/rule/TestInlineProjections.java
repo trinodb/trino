@@ -26,6 +26,7 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.SensitiveExpression;
 import io.trino.sql.planner.assertions.ExpressionMatcher;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
@@ -96,6 +97,19 @@ public class TestInlineProjections
                                                 "y", PlanMatchPattern.expression(new Call(MULTIPLY_INTEGER, ImmutableList.of(new Reference(INTEGER, "x"), new Constant(INTEGER, 2L)))),
                                                 "z", PlanMatchPattern.expression(new FieldReference(new Reference(MSG_TYPE, "msg"), 0))),
                                         values(ImmutableMap.of("x", 0, "msg", 1)))));
+    }
+
+    @Test
+    public void testDoesNotInlineSensitiveDereference()
+    {
+        tester().assertThat(new InlineProjections())
+                .on(p ->
+                        p.project(
+                                Assignments.of(p.symbol("out", INTEGER), new Call(ADD_INTEGER, ImmutableList.of(new Reference(INTEGER, "field"), new Constant(INTEGER, 1L)))),
+                                p.project(
+                                        Assignments.of(p.symbol("field", INTEGER), new SensitiveExpression(new FieldReference(new Reference(MSG_TYPE, "msg"), 0))),
+                                        p.values(p.symbol("msg", MSG_TYPE)))))
+                .doesNotFire();
     }
 
     /**

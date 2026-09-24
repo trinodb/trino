@@ -22,8 +22,10 @@ import com.google.errorprone.annotations.Immutable;
 import io.trino.Session;
 import io.trino.metadata.Metadata;
 import io.trino.spi.predicate.NullableValue;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.SensitiveExpression;
 
 import java.util.Collection;
 import java.util.HashSet;
@@ -38,6 +40,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.trino.sql.planner.Partitioning.ArgumentBinding.expressionBinding;
 import static java.util.Objects.requireNonNull;
 
 @Immutable
@@ -219,6 +222,16 @@ public final class Partitioning
         }
 
         return Optional.of(new Partitioning(handle, newArguments.build()));
+    }
+
+    /**
+     * Replaces the constant arguments with placeholders. The result is for reporting only.
+     */
+    public Partitioning withRedactedConstants()
+    {
+        return new Partitioning(handle, arguments.stream()
+                .map(argument -> argument.isConstant() ? expressionBinding(new SensitiveExpression(new Constant(argument.getConstant().getType(), null))) : argument)
+                .collect(toImmutableList()));
     }
 
     public Partitioning withAlternativePartitioningHandle(PartitioningHandle partitioningHandle)

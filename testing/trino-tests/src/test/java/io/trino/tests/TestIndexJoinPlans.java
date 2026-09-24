@@ -16,16 +16,25 @@ package io.trino.tests;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
+import io.trino.metadata.QualifiedObjectName;
 import io.trino.plugin.tpch.TpchMetadata;
+import io.trino.spi.security.Identity;
+import io.trino.spi.security.ViewExpression;
+import io.trino.sql.ir.SensitiveExpression;
+import io.trino.sql.planner.Plan;
 import io.trino.sql.planner.assertions.BasePlanTest;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.IndexJoinNode;
+import io.trino.sql.planner.plan.IndexSourceNode;
 import io.trino.testing.PlanTester;
 import io.trino.testing.tpch.IndexedTpchConnectorFactory;
 import io.trino.testing.tpch.TpchIndexSpec;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 
+import static io.trino.SystemSessionProperties.SENSITIVE_EXPRESSION_REDACTION_ENABLED;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
+import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -34,6 +43,7 @@ public class TestIndexJoinPlans
         extends BasePlanTest
 {
     private static final String CATALOG = "tpch_indexed";
+    private static final String USER_WITH_ROW_FILTER = "user_with_row_filter";
 
     private static final TpchIndexSpec INDEX_SPEC = new TpchIndexSpec.Builder()
             .addIndex("orders", TpchMetadata.TINY_SCALE_FACTOR, ImmutableSet.of("orderkey"))
@@ -49,6 +59,13 @@ public class TestIndexJoinPlans
 
         PlanTester planTester = PlanTester.create(session);
         planTester.createCatalog(CATALOG, new IndexedTpchConnectorFactory(INDEX_SPEC, 1), ImmutableMap.of());
+        planTester.getAccessControl().rowFilter(
+                new QualifiedObjectName(CATALOG, TINY_SCHEMA_NAME, "orders"),
+                USER_WITH_ROW_FILTER,
+                ViewExpression.builder()
+                        .expression("orderstatus IN ('F', 'O')")
+                        .sensitive(true)
+                        .build());
         return planTester;
     }
 
@@ -102,6 +119,28 @@ public class TestIndexJoinPlans
                   ON l.orderkey = o.orderkey
                 """))
                 .isFalse();
+    }
+
+    @Test
+    public void testIndexJoinKeepsDomainOfSensitiveFilterMarked()
+    {
+        Session session = Session.builder(getPlanTester().getDefaultSession())
+                .setIdentity(Identity.ofUser(USER_WITH_ROW_FILTER))
+                .setSystemProperty(SENSITIVE_EXPRESSION_REDACTION_ENABLED, "true")
+                .build();
+        Plan plan = getPlanTester().inTransaction(session, transactionSession -> getPlanTester().createPlan(
+                transactionSession,
+                """
+                SELECT *
+                FROM (SELECT orderkey FROM lineitem WHERE partkey % 8 = 0) l
+                JOIN orders o ON l.orderkey = o.orderkey
+                """));
+
+        // The index returns the domain of the row filter as unresolved
+        FilterNode filter = (FilterNode) searchFrom(plan.getRoot())
+                .where(node -> node instanceof FilterNode filterNode && filterNode.getSource() instanceof IndexSourceNode)
+                .findOnlyElement();
+        assertThat(extractConjuncts(filter.getPredicate())).hasOnlyElementsOfType(SensitiveExpression.class);
     }
 
     private boolean hasIndexJoin(@Language("SQL") String sql)

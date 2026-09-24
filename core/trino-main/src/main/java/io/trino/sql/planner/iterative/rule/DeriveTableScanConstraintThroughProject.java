@@ -29,6 +29,7 @@ import io.trino.spi.predicate.TupleDomain;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.planner.DomainTranslator;
+import io.trino.sql.planner.SensitiveSymbols;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolsExtractor;
 import io.trino.sql.planner.iterative.Rule;
@@ -233,7 +234,14 @@ public class DeriveTableScanConstraintThroughProject
 
         DomainTranslator.ExtractionResult decomposedPredicate = DomainTranslator.getExtractionResult(plannerContext, session, inlined);
 
+        // Domains on the columns of a sensitive filter are dropped because of the plan shape, not because of what is
+        // reported. Whether they narrow the scan depends on the bounds of the policy, and it changes the plan node ids
+        // in EXPLAIN, so repeated EXPLAINs could search for the bounds. The scan is not pruned by these domains.
+        Set<Symbol> sensitiveSymbols = residualFilter
+                .map(filter -> SensitiveSymbols.referencedIn(filter.getPredicate()))
+                .orElse(ImmutableSet.of());
         TupleDomain<ColumnHandle> newDomain = decomposedPredicate.tupleDomain()
+                .filter((symbol, _) -> !sensitiveSymbols.contains(symbol))
                 .transformKeys(tableScan.getAssignments()::get)
                 .intersect(tableScan.getEnforcedConstraint());
 

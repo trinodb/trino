@@ -82,6 +82,7 @@ import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.Row;
+import io.trino.sql.ir.SensitiveExpression;
 import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
 import io.trino.transaction.TransactionManager;
@@ -116,6 +117,8 @@ import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.scalar.ArrayTransformFunction.ARRAY_TRANSFORM_NAME;
 import static io.trino.operator.scalar.JoniRegexpCasts.joniRegexp;
 import static io.trino.operator.scalar.StringFunctions.castVarcharToCodePoints;
+import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
+import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
@@ -571,6 +574,38 @@ public class TestPageFunctionCompiler
         Page nullRlePage = createPageWithBlockAtChannel2(RunLengthEncodedBlock.create(values.getRegion(2, 1), 3));
         assertBlockValues(project(add10, nullRlePage, SelectedPositions.positionsRange(0, 3)), null, null, null);
         assertBlockValues(project(coalesce, nullRlePage, SelectedPositions.positionsRange(0, 3)), 42L, 42L, 42L);
+    }
+
+    @Test
+    public void testSensitiveExpressionFailureIsRedacted()
+    {
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(
+                        new SensitiveExpression(new Cast(new Constant(VARCHAR, utf8Slice("policy-secret")), BIGINT)),
+                        ImmutableMap.of(),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+
+        assertTrinoExceptionThrownBy(() -> project(projection, new Page(1), SelectedPositions.positionsRange(0, 1)))
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage(SensitiveExpression.REDACTED)
+                .hasNoCause();
+    }
+
+    @Test
+    public void testSensitiveExpressionCompilationFailureKeepsErrorCode()
+    {
+        // The bytecode generator fails for a lambda outside of a function call
+        Expression unsupported = new Lambda(ImmutableList.of(), new Constant(BIGINT, 1L));
+        PageFunctionCompiler compiler = FUNCTION_RESOLUTION.getPageFunctionCompiler();
+
+        assertTrinoExceptionThrownBy(() -> compiler.compileProjection(unsupported, ImmutableMap.of(), SQL_STANDARD, Optional.empty()))
+                .hasErrorCode(COMPILER_ERROR);
+        assertTrinoExceptionThrownBy(() -> compiler.compileProjection(new SensitiveExpression(unsupported), ImmutableMap.of(), SQL_STANDARD, Optional.empty()))
+                .hasErrorCode(COMPILER_ERROR)
+                .hasMessage(SensitiveExpression.REDACTED)
+                .hasNoCause();
     }
 
     @Test

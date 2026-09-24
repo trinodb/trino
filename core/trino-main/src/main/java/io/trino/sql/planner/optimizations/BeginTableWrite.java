@@ -48,6 +48,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.trino.sql.planner.PlanFragmentRedactor.hasSensitiveExpression;
 import static io.trino.sql.planner.planprinter.PlanPrinter.textLogicalPlan;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.toSet;
@@ -79,9 +80,12 @@ public class BeginTableWrite
         }
         catch (RuntimeException e) {
             try {
-                int nestLevel = 4; // so that it renders reasonably within exception stacktrace
-                String explain = textLogicalPlan(plan, metadata, functionManager, StatsAndCosts.empty(), context.session(), nestLevel, false);
-                e.addSuppressed(new Exception("Current plan:\n" + explain));
+                // the failure is reported to the client, and this is the executable plan
+                if (!hasSensitiveExpression(plan)) {
+                    int nestLevel = 4; // so that it renders reasonably within exception stacktrace
+                    String explain = textLogicalPlan(plan, metadata, functionManager, StatsAndCosts.empty(), context.session(), nestLevel, false);
+                    e.addSuppressed(new Exception("Current plan:\n" + explain));
+                }
             }
             catch (RuntimeException ignore) {
                 // ignored

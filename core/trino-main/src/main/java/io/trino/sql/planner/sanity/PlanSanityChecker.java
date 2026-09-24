@@ -21,6 +21,7 @@ import io.trino.execution.warnings.WarningCollector;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.planner.plan.PlanNode;
 
+import static io.trino.sql.planner.PlanFragmentRedactor.hasSensitiveExpression;
 import static io.trino.sql.planner.planprinter.PlanPrinter.textLogicalPlan;
 
 /**
@@ -108,16 +109,19 @@ public final class PlanSanityChecker
         }
         catch (RuntimeException e) {
             try {
-                int nestLevel = 4; // so that it renders reasonably within exception stacktrace
-                String explain = textLogicalPlan(
-                        planNode,
-                        plannerContext.getMetadata(),
-                        plannerContext.getFunctionManager(),
-                        StatsAndCosts.empty(),
-                        session,
-                        nestLevel,
-                        false);
-                e.addSuppressed(new Exception("Current plan:\n" + explain));
+                // the failure is reported to the client, and this is the executable plan
+                if (!hasSensitiveExpression(planNode)) {
+                    int nestLevel = 4; // so that it renders reasonably within exception stacktrace
+                    String explain = textLogicalPlan(
+                            planNode,
+                            plannerContext.getMetadata(),
+                            plannerContext.getFunctionManager(),
+                            StatsAndCosts.empty(),
+                            session,
+                            nestLevel,
+                            false);
+                    e.addSuppressed(new Exception("Current plan:\n" + explain));
+                }
             }
             catch (RuntimeException ignore) {
                 // ignored
