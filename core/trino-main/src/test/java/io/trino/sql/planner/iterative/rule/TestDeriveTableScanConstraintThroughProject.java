@@ -80,6 +80,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
+import static io.trino.testing.TestingHandles.TEST_RESOLVING_IDENTITY;
 
 public class TestDeriveTableScanConstraintThroughProject
         extends BaseRuleTest
@@ -118,7 +119,8 @@ public class TestDeriveTableScanConstraintThroughProject
         ordersTableHandle = new TableHandle(
                 tester().getCurrentCatalogHandle(),
                 new TpchTableHandle("sf1", "orders", 1.0),
-                new TpchTransactionHandle());
+                new TpchTransactionHandle(),
+                TEST_RESOLVING_IDENTITY);
         orderStatusColumn = new TpchColumnHandle("orderstatus", STATUS_TYPE);
         tester().getPlanTester().createCatalog(MOCK_CATALOG, createMockFactory(), ImmutableMap.of());
         mockCatalogHandle = tester().getPlanTester().getCatalogHandle(MOCK_CATALOG);
@@ -505,7 +507,7 @@ public class TestDeriveTableScanConstraintThroughProject
 
     private TableHandle mockTableHandle(SchemaTableName tableName)
     {
-        return new TableHandle(mockCatalogHandle, new MockConnectorTableHandle(tableName), TestingTransactionHandle.create());
+        return new TableHandle(mockCatalogHandle, new MockConnectorTableHandle(tableName), TestingTransactionHandle.create(), TEST_RESOLVING_IDENTITY);
     }
 
     private static MockConnectorFactory createMockFactory()

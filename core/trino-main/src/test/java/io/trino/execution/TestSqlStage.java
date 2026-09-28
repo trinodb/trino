@@ -26,7 +26,6 @@ import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import io.trino.Session;
-import io.trino.connector.CatalogHandle;
 import io.trino.cost.StatsAndCosts;
 import io.trino.execution.NodeTaskMap.PartitionedSplitCountTracker;
 import io.trino.execution.buffer.OutputBuffers;
@@ -35,13 +34,13 @@ import io.trino.execution.scheduler.SplitSchedulerStats;
 import io.trino.metadata.AbstractMockMetadata;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.Split;
+import io.trino.metadata.TableHandle;
 import io.trino.node.InternalNode;
 import io.trino.node.TestingInternalNodeManager;
 import io.trino.operator.RetryPolicy;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.QueryId;
 import io.trino.spi.connector.ConnectorTableCredentials;
-import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.sql.planner.Partitioning;
 import io.trino.sql.planner.PartitioningScheme;
 import io.trino.sql.planner.PlanFragment;
@@ -140,7 +139,7 @@ public class TestSqlStage
         Metadata metadata = new AbstractMockMetadata()
         {
             @Override
-            public Optional<ConnectorTableCredentials> getTableCredentials(Session s, CatalogHandle catalogHandle, ConnectorTableHandle tableHandle)
+            public Optional<ConnectorTableCredentials> getTableCredentials(Session s, TableHandle tableHandle)
             {
                 callCount.incrementAndGet();
                 return Optional.empty();
@@ -185,7 +184,7 @@ public class TestSqlStage
         Metadata metadata = new AbstractMockMetadata()
         {
             @Override
-            public Optional<ConnectorTableCredentials> getTableCredentials(Session s, CatalogHandle catalogHandle, ConnectorTableHandle tableHandle)
+            public Optional<ConnectorTableCredentials> getTableCredentials(Session s, TableHandle tableHandle)
             {
                 credentialsSpanContext.set(Span.current().getSpanContext());
                 return Optional.empty();
@@ -224,7 +223,7 @@ public class TestSqlStage
         Metadata metadata = new AbstractMockMetadata()
         {
             @Override
-            public Optional<ConnectorTableCredentials> getTableCredentials(Session s, CatalogHandle catalogHandle, ConnectorTableHandle tableHandle)
+            public Optional<ConnectorTableCredentials> getTableCredentials(Session s, TableHandle tableHandle)
             {
                 return response.get();
             }
