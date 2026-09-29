@@ -305,6 +305,7 @@ public class FilterStatsCalculator
         protected PlanNodeStatsEstimate visitIn(In node, Void context)
         {
             List<PlanNodeStatsEstimate> equalityEstimates = node.valueList().stream()
+                    .filter(inValue -> !(inValue instanceof Constant constant && constant.value() == null))
                     .map(inValue -> process(comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), EQUAL, node.value(), inValue)))
                     .collect(toImmutableList());
 
@@ -364,7 +365,7 @@ public class FilterStatsCalculator
                 Type type = right.type();
                 Object literalValue = constant.value();
                 if (literalValue == null) {
-                    // Possible when we process `x IN (..., NULL)` case.
+                    // Comparison with NULL is never true
                     return input.mapOutputRowCount(_ -> 0.);
                 }
                 OptionalDouble literal = toStatsRepresentation(type, literalValue);
