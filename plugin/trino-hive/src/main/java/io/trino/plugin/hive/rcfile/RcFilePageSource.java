@@ -41,6 +41,7 @@ import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_BAD_DATA;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_CURSOR_ERROR;
 import static java.lang.String.format;
+import static java.util.Objects.checkFromIndexSize;
 import static java.util.Objects.checkIndex;
 import static java.util.Objects.requireNonNull;
 
@@ -309,16 +310,19 @@ public class RcFilePageSource
         @CheckReturnValue
         public SelectedPositions selectPositions(int[] positions, int offset, int size)
         {
+            checkFromIndexSize(offset, size, positions.length);
             if (this.positions == null) {
                 for (int i = 0; i < size; i++) {
-                    checkIndex(offset + i, positionCount);
+                    checkIndex(positions[offset + i], positionCount);
                 }
                 return new SelectedPositions(size, Arrays.copyOfRange(positions, offset, offset + size));
             }
 
             int[] newPositions = new int[size];
             for (int i = 0; i < size; i++) {
-                newPositions[i] = this.positions[positions[offset + i]];
+                int selectedPosition = positions[offset + i];
+                checkIndex(selectedPosition, positionCount);
+                newPositions[i] = this.positions[selectedPosition];
             }
             return new SelectedPositions(size, newPositions);
         }

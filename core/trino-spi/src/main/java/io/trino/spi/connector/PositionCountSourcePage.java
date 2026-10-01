@@ -85,8 +85,9 @@ final class PositionCountSourcePage
             throw new IllegalArgumentException("Page has no channels");
         }
 
+        Objects.checkFromIndexSize(offset, size, positions.length);
         for (int i = 0; i < size; i++) {
-            Objects.checkIndex(offset + i, positionCount);
+            Objects.checkIndex(positions[offset + i], positionCount);
         }
         positionCount = size;
     }
