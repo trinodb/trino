@@ -67,7 +67,8 @@ public class ScanFilterAndProjectOperator
         implements WorkProcessorSourceOperator
 {
     private final PageSourceProvider pageSourceProvider;
-    private final WorkProcessor<Page> pages;
+    private final SplitToPages splitToPages;
+    private final WorkProcessor<SourcePage> sourcePages;
     private final PageProcessorMetrics pageProcessorMetrics = new PageProcessorMetrics();
 
     @Nullable
@@ -97,20 +98,20 @@ public class ScanFilterAndProjectOperator
             int minOutputPageRowCount)
     {
         this.pageSourceProvider = requireNonNull(pageSourceProvider, "pageSourceProvider is null");
-        pages = split.flatTransform(
-                new SplitToPages(
-                        operatorContext.getSession(),
-                        yieldSignal,
-                        pageSourceProvider,
-                        pageProcessor,
-                        table,
-                        tableCredentials,
-                        columns,
-                        dynamicFilter,
-                        types,
-                        operatorContext.aggregateUserMemoryContext(),
-                        minOutputPageSize,
-                        minOutputPageRowCount));
+        this.splitToPages = new SplitToPages(
+                operatorContext.getSession(),
+                yieldSignal,
+                pageSourceProvider,
+                pageProcessor,
+                table,
+                tableCredentials,
+                columns,
+                dynamicFilter,
+                types,
+                operatorContext.aggregateUserMemoryContext(),
+                minOutputPageSize,
+                minOutputPageRowCount);
+        this.sourcePages = split.flatTransform(splitToPages);
     }
 
     @Override
@@ -164,12 +165,13 @@ public class ScanFilterAndProjectOperator
     @Override
     public WorkProcessor<Page> getOutputPages()
     {
-        return pages;
+        return splitToPages.toPages(sourcePages);
     }
 
     @Override
     public void close()
     {
+        splitToPages.close();
         try {
             if (pageSource != null) {
                 pageSource.close();
@@ -188,7 +190,7 @@ public class ScanFilterAndProjectOperator
     }
 
     private class SplitToPages
-            implements WorkProcessor.Transformation<Split, WorkProcessor<Page>>
+            implements WorkProcessor.Transformation<Split, WorkProcessor<SourcePage>>
     {
         final Session session;
         final DriverYieldSignal yieldSignal;
@@ -238,10 +240,9 @@ public class ScanFilterAndProjectOperator
         }
 
         @Override
-        public TransformationState<WorkProcessor<Page>> process(Split split)
+        public TransformationState<WorkProcessor<SourcePage>> process(Split split)
         {
             if (split == null) {
-                memoryContext.close();
                 return finished();
             }
 
@@ -260,15 +261,20 @@ public class ScanFilterAndProjectOperator
             }
 
             pageSource = source;
-            return ofResult(processPageSource());
+            return ofResult(sourcePages());
         }
 
-        WorkProcessor<Page> processPageSource()
+        WorkProcessor<SourcePage> sourcePages()
         {
-            ConnectorSession connectorSession = session.toConnectorSession();
             return WorkProcessor
                     .create(new ConnectorPageSourceToPages())
-                    .yielding(yieldSignal::isSet)
+                    .yielding(yieldSignal::isSet);
+        }
+
+        WorkProcessor<Page> toPages(WorkProcessor<SourcePage> sourcePages)
+        {
+            ConnectorSession connectorSession = session.toConnectorSession();
+            return sourcePages
                     .flatMap(page -> {
                         WorkProcessor<Page> workProcessor = pageProcessor.createWorkProcessor(
                                 connectorSession,
@@ -280,6 +286,11 @@ public class ScanFilterAndProjectOperator
                     })
                     .transformProcessor(processor -> mergePages(types, minOutputPageSize.toBytes(), minOutputPageRowCount, processor, localAggregatedMemoryContext))
                     .blocking(() -> memoryContext.setBytes(localAggregatedMemoryContext.getBytes()));
+        }
+
+        void close()
+        {
+            memoryContext.close();
         }
     }
 
