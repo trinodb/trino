@@ -234,6 +234,12 @@ class TpchPageSource
         public void selectPositions(int[] positions, int offset, int size)
         {
             page = page.getPositions(positions, offset, size);
+            sizeInBytes = 0;
+            for (int i = 0; i < loaded.length; i++) {
+                if (loaded[i]) {
+                    sizeInBytes += page.getBlock(i).getSizeInBytes();
+                }
+            }
         }
     }
 }

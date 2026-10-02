@@ -329,6 +329,7 @@ public class TestOrcReaderPositions
                 page.selectPositions(new int[] {1, 2}, 0, 2);
                 block = page.getBlock(0);
                 assertThat(block.getPositionCount()).isEqualTo(2);
+                assertThat(page.getSizeInBytes()).isEqualTo(block.getSizeInBytes());
                 assertThat(BIGINT.getLong(block, 0)).isEqualTo(3);
                 assertThat(BIGINT.getLong(block, 1)).isEqualTo(5);
             }
