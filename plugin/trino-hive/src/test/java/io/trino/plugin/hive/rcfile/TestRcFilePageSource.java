@@ -59,6 +59,7 @@ final class TestRcFilePageSource
             // select again with positions relative to the previous selection
             page.selectPositions(new int[] {1, 2}, 0, 2);
             assertThat(page.getPositionCount()).isEqualTo(2);
+            assertThat(page.getSizeInBytes()).isEqualTo(page.getBlock(0).getSizeInBytes());
             // columnA was loaded before the second selection, columnB is loaded after it
             assertThat(blockValues(page.getBlock(0))).containsExactly(3L, 5L);
             assertThat(blockValues(page.getBlock(1))).containsExactly(30L, 50L);
