@@ -260,7 +260,10 @@ public class HttpRequestSessionContextFactory
             systemEnabledRoles.add(systemRole.getRole().orElseThrow());
         }
         Identity newIdentity = authenticatedIdentity
-                .map(identity -> Identity.from(identity).withUser(user))
+                // Groups from the authenticator belong to the authenticated user, not to an impersonated one
+                .map(identity -> Identity.from(identity)
+                        .withUser(user)
+                        .withGroups(identity.getUser().equals(user) ? identity.getGroups() : ImmutableSet.of()))
                 .orElseGet(() -> Identity.forUser(user))
                 .withAdditionalConnectorRoles(parseConnectorRoleHeaders(protocolHeaders, headers))
                 .withAdditionalExtraCredentials(parseExtraCredentials(protocolHeaders, headers))
