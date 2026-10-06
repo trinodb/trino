@@ -13,12 +13,15 @@
  */
 package io.trino.server.security.jwt;
 
+import com.google.common.collect.ImmutableList;
 import io.airlift.configuration.Config;
+import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.LegacyConfig;
 import io.airlift.configuration.validation.FileExists;
 import jakarta.validation.constraints.NotNull;
 
 import java.io.File;
+import java.util.List;
 import java.util.Optional;
 
 public class JwtAuthenticatorConfig
@@ -27,6 +30,7 @@ public class JwtAuthenticatorConfig
     private String requiredIssuer;
     private String requiredAudience;
     private String principalField = "sub";
+    private List<String> groupsFields = ImmutableList.of();
     private Optional<String> userMappingPattern = Optional.empty();
     private Optional<File> userMappingFile = Optional.empty();
 
@@ -80,6 +84,19 @@ public class JwtAuthenticatorConfig
     public JwtAuthenticatorConfig setPrincipalField(String principalField)
     {
         this.principalField = principalField;
+        return this;
+    }
+
+    public List<String> getGroupsFields()
+    {
+        return groupsFields;
+    }
+
+    @Config("http-server.authentication.jwt.groups-field")
+    @ConfigDescription("Comma-separated list of JWT claims whose values, a string or a list of strings, are added to the user's groups")
+    public JwtAuthenticatorConfig setGroupsFields(List<String> groupsFields)
+    {
+        this.groupsFields = ImmutableList.copyOf(groupsFields);
         return this;
     }
 
