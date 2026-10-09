@@ -68,14 +68,15 @@ public final class DeterminismEvaluator
         }
     }
 
-    public static boolean containsCurrentTimeFunctions(Node node)
+    public static boolean containsCurrentTimeFunctions(Expression expression, Function<FunctionCall, ResolvedFunction> resolvedFunctionSupplier)
     {
-        requireNonNull(node, "node is null");
+        requireNonNull(resolvedFunctionSupplier, "resolvedFunctionSupplier is null");
+        requireNonNull(expression, "expression is null");
 
-        return hasTemporalFunction(node);
+        return hasTemporalFunction(expression, resolvedFunctionSupplier);
     }
 
-    private static boolean hasTemporalFunction(Node node)
+    private static boolean hasTemporalFunction(Node node, Function<FunctionCall, ResolvedFunction> resolvedFunctionSupplier)
     {
         if (isCurrentTimeExpression(node)) {
             return true;
@@ -83,9 +84,10 @@ public final class DeterminismEvaluator
         return switch (node) {
             // Don't traverse into subqueries within an expression
             case SubqueryExpression _ -> false;
+            case FunctionCall functionCall when isCurrentTimeFunction(resolvedFunctionSupplier.apply(functionCall)) -> true;
             default -> {
                 AtomicBoolean found = new AtomicBoolean(false);
-                forEachChild(node, child -> found.compareAndSet(false, hasTemporalFunction(child)));
+                forEachChild(node, child -> found.compareAndSet(false, hasTemporalFunction(child, resolvedFunctionSupplier)));
                 yield found.get();
             }
         };
@@ -104,7 +106,7 @@ public final class DeterminismEvaluator
 
     /**
      * Returns whether the function returns the current time. Such functions are deterministic within a query,
-     * and unlike {@code current_timestamp} are function calls, so {@link #containsCurrentTimeFunctions(Node)} does not detect them.
+     * and unlike {@code current_timestamp} are function calls rather than current time AST nodes.
      */
     public static boolean isCurrentTimeFunction(ResolvedFunction function)
     {
