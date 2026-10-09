@@ -77,8 +77,10 @@ public final class DeterminismEvaluator
 
     private static boolean hasTemporalFunction(Node node)
     {
+        if (isCurrentTimeExpression(node)) {
+            return true;
+        }
         return switch (node) {
-            case CurrentDate _, CurrentTime _, CurrentTimestamp _, LocalTime _, LocalTimestamp _ -> true;
             // Don't traverse into subqueries within an expression
             case SubqueryExpression _ -> false;
             default -> {
@@ -86,6 +88,17 @@ public final class DeterminismEvaluator
                 forEachChild(node, child -> found.compareAndSet(false, hasTemporalFunction(child)));
                 yield found.get();
             }
+        };
+    }
+
+    /**
+     * Returns whether the node is a current time AST node, such as {@code current_timestamp}.
+     */
+    public static boolean isCurrentTimeExpression(Node node)
+    {
+        return switch (node) {
+            case CurrentDate _, CurrentTime _, CurrentTimestamp _, LocalTime _, LocalTimestamp _ -> true;
+            default -> false;
         };
     }
 
