@@ -24,8 +24,10 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTableSchema;
 import io.trino.spi.connector.ConnectorViewDefinition;
+import io.trino.spi.connector.ReferencingView;
 import io.trino.spi.connector.SchemaTableName;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -46,7 +48,7 @@ final class PrefetchedMetadata
     private final Map<RelationKey, Optional<ConnectorMaterializedViewDefinition>> materializedViews = new ConcurrentHashMap<>();
     private final Map<RelationKey, Optional<CatalogSchemaTableName>> redirections = new ConcurrentHashMap<>();
     private final Map<RelationKey, Optional<ConnectorViewDefinition>> views = new ConcurrentHashMap<>();
-    private final Map<RelationKey, Optional<ConnectorTableHandle>> tableHandles = new ConcurrentHashMap<>();
+    private final Map<ReferencedRelationKey, Optional<ConnectorTableHandle>> tableHandles = new ConcurrentHashMap<>();
     private final Map<TableKey, ConnectorTableSchema> tableSchemas = new ConcurrentHashMap<>();
     private final Map<TableKey, Map<String, ColumnHandle>> columnHandles = new ConcurrentHashMap<>();
 
@@ -60,7 +62,7 @@ final class PrefetchedMetadata
      * view unless the name is redirected, else a table with its schema and columns. The lookup
      * stops at the first failure, so the analysis repeats the failed call and reports its failure.
      */
-    public void prefetchRelation(Session session, CatalogHandle catalogHandle, ConcurrentConnectorMetadata metadata, SchemaTableName name)
+    public void prefetchRelation(Session session, CatalogHandle catalogHandle, ConcurrentConnectorMetadata metadata, SchemaTableName name, List<ReferencingView> referencingViews)
     {
         RelationKey key = new RelationKey(session, catalogHandle, name);
         if (!requestedRelations.add(key)) {
@@ -87,8 +89,8 @@ final class PrefetchedMetadata
             return;
         }
 
-        ConnectorTableHandle tableHandle = metadata.getTableHandle(connectorSession, name, Optional.empty(), Optional.empty());
-        tableHandles.put(key, Optional.ofNullable(tableHandle));
+        ConnectorTableHandle tableHandle = metadata.getTableHandle(connectorSession, name, Optional.empty(), Optional.empty(), referencingViews);
+        tableHandles.put(new ReferencedRelationKey(key, referencingViews), Optional.ofNullable(tableHandle));
         if (tableHandle == null) {
             return;
         }
@@ -113,9 +115,9 @@ final class PrefetchedMetadata
         return requireNonNullElseGet(views.get(new RelationKey(session, catalogHandle, name)), loader);
     }
 
-    public Optional<ConnectorTableHandle> getTableHandle(Session session, CatalogHandle catalogHandle, SchemaTableName name, Supplier<Optional<ConnectorTableHandle>> loader)
+    public Optional<ConnectorTableHandle> getTableHandle(Session session, CatalogHandle catalogHandle, SchemaTableName name, List<ReferencingView> referencingViews, Supplier<Optional<ConnectorTableHandle>> loader)
     {
-        return requireNonNullElseGet(tableHandles.get(new RelationKey(session, catalogHandle, name)), loader);
+        return requireNonNullElseGet(tableHandles.get(new ReferencedRelationKey(new RelationKey(session, catalogHandle, name), referencingViews)), loader);
     }
 
     public ConnectorTableSchema getTableSchema(Session session, CatalogHandle catalogHandle, ConnectorTableHandle tableHandle, Supplier<ConnectorTableSchema> loader)
@@ -130,6 +132,9 @@ final class PrefetchedMetadata
 
     // Session does not override equals, so results are only shared by lookups in the same session
     private record RelationKey(Session session, CatalogHandle catalogHandle, SchemaTableName name) {}
+
+    // connectors may answer table lookups differently depending on the referencing views
+    private record ReferencedRelationKey(RelationKey relation, List<ReferencingView> referencingViews) {}
 
     private record TableKey(Session session, CatalogHandle catalogHandle, ConnectorTableHandle tableHandle) {}
 }

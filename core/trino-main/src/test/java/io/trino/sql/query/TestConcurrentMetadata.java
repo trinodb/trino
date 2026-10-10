@@ -20,9 +20,11 @@ import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.MockConnectorPlugin;
 import io.trino.connector.MockConnectorTableHandle;
 import io.trino.spi.TrinoException;
+import io.trino.spi.connector.CatalogSchemaTableName;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ConnectorViewDefinition;
 import io.trino.spi.connector.ConnectorViewDefinition.ViewColumn;
+import io.trino.spi.connector.ReferencingView;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.testing.QueryRunner;
@@ -37,6 +39,8 @@ import org.junit.jupiter.api.TestInstance;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
@@ -65,6 +69,7 @@ final class TestConcurrentMetadata
 
     private final CallTracker tableHandleCalls = new CallTracker();
     private final CallTracker statisticsCalls = new CallTracker();
+    private final Set<List<ReferencingView>> tableHandleReferencingViews = ConcurrentHashMap.newKeySet();
     private final AtomicInteger flakyFailures = new AtomicInteger();
     private final QueryAssertions assertions = new QueryAssertions(new StandaloneQueryRunner(
             testSessionBuilder()
@@ -96,6 +101,7 @@ final class TestConcurrentMetadata
                     }
                     default -> new MockConnectorTableHandle(name);
                 }))
+                .withGetTableHandleObserver((_, referencingViews) -> tableHandleReferencingViews.add(referencingViews))
                 .withGetColumns(_ -> List.of(new ColumnMetadata("x", BIGINT)))
                 .withGetTableStatistics(name -> statisticsCalls.call(name, TableStatistics::empty))
                 .withGetViews((_, _) -> Map.of(new SchemaTableName("default", "joined_view"), new ConnectorViewDefinition(
@@ -153,9 +159,12 @@ final class TestConcurrentMetadata
     {
         try {
             setRoundTripMillis(ROUND_TRIP_MILLIS);
+            tableHandleReferencingViews.clear();
             assertions.execute(concurrentSession, "EXPLAIN SELECT * FROM joined_view");
             assertThat(tableHandleCalls.maxInFlight()).isEqualTo(MAX_TOTAL_CONCURRENCY);
             assertThat(tableHandleCalls.callsPerTable()).hasSize(TABLE_COUNT).containsOnly(1);
+            assertThat(tableHandleReferencingViews)
+                    .containsExactly(List.of(new ReferencingView(new CatalogSchemaTableName("mock", "default", "joined_view"), true)));
         }
         finally {
             setRoundTripMillis(0);

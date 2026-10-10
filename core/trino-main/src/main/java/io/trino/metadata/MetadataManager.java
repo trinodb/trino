@@ -78,6 +78,7 @@ import io.trino.spi.connector.JoinType;
 import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.MaterializedViewFreshness;
 import io.trino.spi.connector.ProjectionApplicationResult;
+import io.trino.spi.connector.ReferencingView;
 import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.RelationCommentMetadata;
 import io.trino.spi.connector.RelationType;
@@ -294,7 +295,14 @@ public final class MetadataManager
     @Override
     public Optional<TableHandle> getTableHandle(Session session, QualifiedObjectName table, Optional<TableVersion> startVersion, Optional<TableVersion> endVersion)
     {
+        return getTableHandle(session, table, startVersion, endVersion, ImmutableList.of());
+    }
+
+    @Override
+    public Optional<TableHandle> getTableHandle(Session session, QualifiedObjectName table, Optional<TableVersion> startVersion, Optional<TableVersion> endVersion, List<ReferencingView> referencingViews)
+    {
         requireNonNull(table, "table is null");
+        requireNonNull(referencingViews, "referencingViews is null");
         if (cannotExist(table)) {
             return Optional.empty();
         }
@@ -312,10 +320,11 @@ public final class MetadataManager
                     connectorSession,
                     table.asSchemaTableName(),
                     startTableVersion,
-                    endTableVersion));
+                    endTableVersion,
+                    referencingViews));
             Optional<ConnectorTableHandle> tableHandle;
             if (startTableVersion.isEmpty() && endTableVersion.isEmpty()) {
-                tableHandle = prefetchedMetadata(session).getTableHandle(session, catalogHandle, table.asSchemaTableName(), loader);
+                tableHandle = prefetchedMetadata(session).getTableHandle(session, catalogHandle, table.asSchemaTableName(), referencingViews, loader);
             }
             else {
                 tableHandle = loader.get();
@@ -589,7 +598,7 @@ public final class MetadataManager
     }
 
     @Override
-    public void prefetchRelations(Session session, Collection<QualifiedObjectName> relations)
+    public void prefetchRelations(Session session, Collection<QualifiedObjectName> relations, List<ReferencingView> referencingViews)
     {
         Set<QualifiedObjectName> candidates = relations.stream()
                 .filter(relation -> !cannotExist(relation))
@@ -619,7 +628,7 @@ public final class MetadataManager
                         !catalogHandle.equals(catalogMetadata.getCatalogHandle(session, relation, Optional.empty(), Optional.empty()))) {
                     continue;
                 }
-                tasks.add(limitTotalConcurrency(() -> prefetchRelation(prefetchedMetadata, session, catalogHandle, metadata.get(), relation)));
+                tasks.add(limitTotalConcurrency(() -> prefetchRelation(prefetchedMetadata, session, catalogHandle, metadata.get(), relation, referencingViews)));
             }
             catch (RuntimeException e) {
                 // The analysis repeats the call that failed and reports the failure where it occurs
@@ -631,10 +640,10 @@ public final class MetadataManager
         }
     }
 
-    private static void prefetchRelation(PrefetchedMetadata prefetchedMetadata, Session session, CatalogHandle catalogHandle, ConcurrentConnectorMetadata metadata, QualifiedObjectName relation)
+    private static void prefetchRelation(PrefetchedMetadata prefetchedMetadata, Session session, CatalogHandle catalogHandle, ConcurrentConnectorMetadata metadata, QualifiedObjectName relation, List<ReferencingView> referencingViews)
     {
         try {
-            prefetchedMetadata.prefetchRelation(session, catalogHandle, metadata, relation.asSchemaTableName());
+            prefetchedMetadata.prefetchRelation(session, catalogHandle, metadata, relation.asSchemaTableName(), referencingViews);
         }
         catch (RuntimeException e) {
             // The analysis repeats the call that failed and reports the failure where it occurs
@@ -2211,12 +2220,18 @@ public final class MetadataManager
     @Override
     public RedirectionAwareTableHandle getRedirectionAwareTableHandle(Session session, QualifiedObjectName tableName, Optional<TableVersion> startVersion, Optional<TableVersion> endVersion)
     {
+        return getRedirectionAwareTableHandle(session, tableName, startVersion, endVersion, ImmutableList.of());
+    }
+
+    @Override
+    public RedirectionAwareTableHandle getRedirectionAwareTableHandle(Session session, QualifiedObjectName tableName, Optional<TableVersion> startVersion, Optional<TableVersion> endVersion, List<ReferencingView> referencingViews)
+    {
         QualifiedObjectName targetTableName = getRedirectedTableName(session, tableName, startVersion, endVersion);
         if (targetTableName.equals(tableName)) {
-            return noRedirection(getTableHandle(session, tableName, startVersion, endVersion));
+            return noRedirection(getTableHandle(session, tableName, startVersion, endVersion, referencingViews));
         }
 
-        Optional<TableHandle> tableHandle = getTableHandle(session, targetTableName, startVersion, endVersion);
+        Optional<TableHandle> tableHandle = getTableHandle(session, targetTableName, startVersion, endVersion, referencingViews);
         if (tableHandle.isPresent()) {
             return withRedirectionTo(targetTableName, tableHandle.get());
         }
