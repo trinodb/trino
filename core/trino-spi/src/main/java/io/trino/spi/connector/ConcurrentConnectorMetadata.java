@@ -18,6 +18,7 @@ import io.trino.spi.statistics.TableStatistics;
 import jakarta.annotation.Nullable;
 
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -54,6 +55,15 @@ public interface ConcurrentConnectorMetadata
      */
     @Nullable
     ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName, Optional<ConnectorTableVersion> startVersion, Optional<ConnectorTableVersion> endVersion);
+
+    /**
+     * @see ConnectorMetadata#getTableHandle(ConnectorSession, SchemaTableName, Optional, Optional, List)
+     */
+    @Nullable
+    default ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName, Optional<ConnectorTableVersion> startVersion, Optional<ConnectorTableVersion> endVersion, List<ReferencingView> referencingViews)
+    {
+        return getTableHandle(session, tableName, startVersion, endVersion);
+    }
 
     /**
      * @see ConnectorMetadata#getTableSchema(ConnectorSession, ConnectorTableHandle)
