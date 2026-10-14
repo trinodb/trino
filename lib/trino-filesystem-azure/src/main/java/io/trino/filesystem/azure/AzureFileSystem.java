@@ -676,6 +676,10 @@ public class AzureFileSystem
             if ("HierarchicalNamespaceNotEnabled".equals(e.getErrorCode())) {
                 return false;
             }
+            // Flat namespace accounts with blob soft delete or blob storage events enabled reject every Data Lake endpoint request
+            if ("EndpointUnsupportedAccountFeatures".equals(e.getErrorCode())) {
+                return false;
+            }
             // Path does not exist yet (e.g. creating a new nested directory), but the account supports HNS
             if (e.getStatusCode() == 404) {
                 return true;
