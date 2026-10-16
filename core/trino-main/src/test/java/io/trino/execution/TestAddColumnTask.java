@@ -73,6 +73,7 @@ import static io.trino.sql.analyzer.TypeDescriptorTranslator.toSqlType;
 import static io.trino.sql.planner.TestingPlannerContext.plannerContextBuilder;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
+import static io.trino.type.UnknownType.UNKNOWN;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestAddColumnTask
@@ -99,6 +100,20 @@ public class TestAddColumnTask
         getFutureValue(executeAddColumn(asQualifiedName(tableName), QualifiedName.of("new_col"), INTEGER, Optional.empty(), new ColumnPosition.Last(), false, false));
         assertThat(metadata.getTableMetadata(testSession, table).columns())
                 .containsExactly(new ColumnMetadata("test", BIGINT), new ColumnMetadata("new_col", INTEGER));
+    }
+
+    @Test
+    public void testAddUnknownColumn()
+    {
+        QualifiedObjectName tableName = qualifiedObjectName("unknown_column_table");
+        metadata.createTable(testSession, TEST_CATALOG_NAME, someTable(tableName), FAIL);
+        TableHandle table = metadata.getTableHandle(testSession, tableName).get();
+        assertThat(metadata.getTableMetadata(testSession, table).columns())
+                .containsExactly(new ColumnMetadata("test", BIGINT));
+
+        getFutureValue(executeAddColumn(asQualifiedName(tableName), QualifiedName.of("new_col"), UNKNOWN, Optional.empty(), new ColumnPosition.Last(), false, false));
+        assertThat(metadata.getTableMetadata(testSession, table).columns())
+                .containsExactly(new ColumnMetadata("test", BIGINT), new ColumnMetadata("new_col", UNKNOWN));
     }
 
     @Test

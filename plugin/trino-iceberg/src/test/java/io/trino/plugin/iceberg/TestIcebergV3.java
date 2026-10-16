@@ -3422,11 +3422,10 @@ public class TestIcebergV3
     @Test
     void testUnsupportedCreateTableWithUnknownType()
     {
-        // The engine doesn't support creating tables with unknown type
         String tableName = "test_unsupported_create_unknown_type" + randomNameSuffix();
         assertQueryFails(
                 "CREATE TABLE " + tableName + "(x unknown)",
-                ".* Unknown type 'unknown' for column 'x'");
+                ".*Type not supported for Iceberg: unknown");
         assertQueryFails(
                 "CREATE TABLE " + tableName + " AS SELECT NULL x",
                 ".* Column type is unknown: x");
