@@ -57,6 +57,7 @@ import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.deletes.BaseDVFileWriter;
@@ -69,6 +70,7 @@ import org.apache.iceberg.encryption.EncryptionKeyMetadata;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.formats.FormatModelRegistry;
 import org.apache.iceberg.hadoop.HadoopTables;
+import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.mapping.MappingUtil;
@@ -121,9 +123,11 @@ import static io.trino.plugin.iceberg.IcebergQueryRunner.ICEBERG_CATALOG;
 import static io.trino.plugin.iceberg.IcebergTestUtils.SESSION;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getFileSystemFactory;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getHiveMetastore;
+import static io.trino.plugin.iceberg.IcebergTestUtils.getOrcFooter;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getParquetFileMetadata;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getTrinoCatalog;
 import static io.trino.plugin.iceberg.util.EqualityDeleteUtils.writeEqualityDeleteForTable;
+import static io.trino.plugin.iceberg.util.OrcTypeConverter.ORC_ICEBERG_ID_KEY;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.TestingSession.testSessionBuilder;
@@ -3184,7 +3188,7 @@ public class TestIcebergV3
                 Types.NestedField.optional(1, "col_int", Types.IntegerType.get()),
                 Types.NestedField.optional(2, "col_unknown", Types.UnknownType.get()),
                 Types.NestedField.optional(3, "col_boolean", Types.BooleanType.get()));
-        createV3Table(tableName, schema, PartitionSpec.unpartitioned(), "AVRO");
+        createV3Table(tableName, schema, PartitionSpec.unpartitioned(), format.name());
 
         Table table = loadTable(tableName);
         Record record = GenericRecord.create(table.schema());
@@ -3199,6 +3203,10 @@ public class TestIcebergV3
                 .matches("VALUES 1");
         assertThat(query("SELECT col_int FROM " + tableName + " WHERE col_unknown IS NOT NULL"))
                 .returnsEmptyResult();
+
+        assertUpdate("INSERT INTO " + tableName + " VALUES (2, NULL, false)", 1);
+        assertThat(query("SELECT * FROM " + tableName))
+                .matches("VALUES (1, NULL, true), (2, NULL, false)");
 
         catalog.dropTable(SESSION, new SchemaTableName("tpch", tableName));
     }
@@ -3261,9 +3269,10 @@ public class TestIcebergV3
         assertThat(query("SELECT col_int FROM " + tableName + " WHERE col_row.field_unknown IS NOT NULL"))
                 .returnsEmptyResult();
 
-        assertQueryFails(
-                "INSERT INTO " + tableName + " VALUES (2, ROW(20 AS field_int, NULL AS field_unknown))",
-                "Writing to Iceberg tables with unknown type columns is not supported");
+        assertUpdate("INSERT INTO " + tableName + " VALUES (2, ROW(20 AS field_int, NULL AS field_unknown))", 1);
+
+        assertThat(query("SELECT * FROM " + tableName))
+                .matches("VALUES (1, ROW(10 AS field_int, NULL AS field_unknown)), (2, ROW(20 AS field_int, NULL AS field_unknown))");
 
         catalog.dropTable(SESSION, new SchemaTableName("tpch", tableName));
     }
@@ -3365,29 +3374,150 @@ public class TestIcebergV3
         }
     }
 
-    @Test
-    void testUnsupportedWriteOnUnknownType()
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testUpdateTableWithNestedUnknownType(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable(
+                "test_update_nested_unknown_type",
+                "(x int, z row(a int, b unknown, c row(missing unknown, value_int int))) WITH (format_version = 3, format = '" + format + "')")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, ROW(10, NULL, ROW(NULL, 7))), (2, ROW(NULL, NULL, NULL)), (3, NULL)", 3);
+            assertUpdate("UPDATE " + table.getName() + " SET x = x + 10", 3);
+            assertThat(query("SELECT x, z.a, z.b IS NULL, z IS NULL, z.c.value_int FROM " + table.getName()))
+                    .matches("VALUES (11, 10, true, false, 7), (12, NULL, true, false, NULL), (13, NULL, true, true, NULL)");
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testCreateTableWithUnknownType(IcebergFileFormat format)
             throws Exception
     {
-        String tableName = "test_write_unknown_type" + randomNameSuffix();
-        createV3Table(tableName, new Schema(
-                Types.NestedField.optional(1, "x", Types.IntegerType.get()),
-                Types.NestedField.optional(2, "y", Types.UnknownType.get())));
+        try (TestTable table = newTrinoTable(
+                "test_create_unknown_type",
+                "(x int, y unknown, z row(a int, b unknown)) WITH (format_version = 3, format = '" + format + "')")) {
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + table.getName()))
+                    .contains("y unknown");
 
-        Table table = loadTable(tableName);
-        Record record = GenericRecord.create(table.schema());
-        record.setField("x", 1);
-        record.setField("y", null);
-        appendDataFile(table, FileFormat.PARQUET, record, null);
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, NULL, ROW(10, NULL)), (2, NULL, NULL)", 2);
+            assertThat(query("SELECT x, y IS NULL, z.a, z.b IS NULL FROM " + table.getName()))
+                    .matches("VALUES (1, true, 10, true), (2, true, NULL, true)");
 
-        assertQueryFails("INSERT INTO " + tableName + " VALUES (1, NULL)", "Writing to Iceberg tables with unknown type columns is not supported");
-        assertQueryFails("UPDATE " + tableName + " SET x = 2", "Writing to Iceberg tables with unknown type columns is not supported");
-        assertQueryFails("DELETE FROM " + tableName + " WHERE x = 1", "Writing to Iceberg tables with unknown type columns is not supported");
-        assertQueryFails("MERGE INTO " + tableName + " t USING (VALUES 1) s(x) ON t.x = s.x WHEN MATCHED THEN DELETE", "Writing to Iceberg tables with unknown type columns is not supported");
-        assertQueryFails("ALTER TABLE " + tableName + " EXECUTE optimize", "Writing to Iceberg tables with unknown type columns is not supported");
-        assertQuery("SELECT * FROM " + tableName, "VALUES (1, NULL)");
+            String path = (String) computeScalar("SELECT file_path FROM \"" + table.getName() + "$files\"");
+            var file = fileSystemFactory.create(SESSION).newInputFile(Location.of(path));
+            Schema schema = loadTable(table.getName()).schema();
+            if (format == IcebergFileFormat.PARQUET) {
+                var physical = getParquetFileMetadata(file).getFileMetaData().getSchema();
+                assertThat(physical.getFields()).extracting(field -> field.getId().intValue())
+                        .containsExactly(schema.findField("x").fieldId(), schema.findField("z").fieldId());
+                assertThat(physical.getType("z").asGroupType().getFields()).extracting(field -> field.getId().intValue())
+                        .containsExactly(schema.findField("z.a").fieldId());
+            }
+            if (format == IcebergFileFormat.ORC) {
+                assertThat(getOrcFooter(file).getTypes().stream()
+                        .skip(1)
+                        .map(type -> Integer.parseInt(type.getAttributes().get(ORC_ICEBERG_ID_KEY))))
+                        .containsExactly(schema.findField("x").fieldId(), schema.findField("z").fieldId(), schema.findField("z.a").fieldId());
+            }
 
-        catalog.dropTable(SESSION, new SchemaTableName("tpch", tableName));
+            try (CloseableIterable<Record> records = IcebergGenerics.read(loadTable(table.getName())).build()) {
+                int recordCount = 0;
+                for (Record record : records) {
+                    recordCount++;
+                    assertThat(record.getField("y")).isNull();
+                    if (record.getField("x").equals(1)) {
+                        Record nested = (Record) record.getField("z");
+                        assertThat(nested.getField("a")).isEqualTo(10);
+                        assertThat(nested.getField("b")).isNull();
+                    }
+                    else {
+                        assertThat(record.getField("x")).isEqualTo(2);
+                        assertThat(record.getField("z")).isNull();
+                    }
+                }
+                assertThat(recordCount).isEqualTo(2);
+            }
+
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE x = 1", 1);
+            assertThat(query("SELECT x FROM " + table.getName()))
+                    .matches("VALUES 2");
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testMergeOnUnknownType(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable("test_merge_unknown_type", "(x int, y unknown, z varchar) WITH (format_version = 3, format = '" + format + "')")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, NULL, 'a'), (2, NULL, 'b'), (3, NULL, 'c')", 3);
+
+            assertUpdate(
+                    "MERGE INTO " + table.getName() + " t USING (VALUES (1, 'x'), (2, 'y'), (4, 'w')) s(x, z) ON t.x = s.x " +
+                            "WHEN MATCHED AND s.x = 1 THEN DELETE " +
+                            "WHEN MATCHED THEN UPDATE SET z = s.z " +
+                            "WHEN NOT MATCHED THEN INSERT (x, y, z) VALUES (s.x, NULL, s.z)",
+                    3);
+            assertThat(query("SELECT x, y IS NULL, z FROM " + table.getName()))
+                    .matches("VALUES (2, true, VARCHAR 'y'), (3, true, VARCHAR 'c'), (4, true, VARCHAR 'w')");
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testOptimizeOnUnknownType(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable("test_optimize_unknown_type", "(x int, y unknown, z row(a int, b unknown)) WITH (format_version = 3, format = '" + format + "')")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, NULL, ROW(10, NULL))", 1);
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (2, NULL, ROW(20, NULL))", 1);
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (3, NULL, NULL)", 1);
+            String lineage = "SELECT x, \"$row_id\" FROM " + table.getName() + " ORDER BY x";
+            var before = computeActual(lineage);
+            long filesBefore = (long) computeScalar("SELECT count(*) FROM \"" + table.getName() + "$files\"");
+
+            assertUpdate("ALTER TABLE " + table.getName() + " EXECUTE optimize");
+            assertThat(computeActual(lineage)).isEqualTo(before);
+            assertThat((long) computeScalar("SELECT count(*) FROM \"" + table.getName() + "$files\""))
+                    .isLessThan(filesBefore);
+            assertThat(query("SELECT x, y IS NULL, z.a FROM " + table.getName()))
+                    .matches("VALUES (1, true, 10), (2, true, 20), (3, true, NULL)");
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testSortedByWithUnknownType(IcebergFileFormat format)
+            throws Exception
+    {
+        // The unknown column precedes the sort column, so sort channels shift when unknown is omitted from files
+        try (TestTable table = newTrinoTable("test_sorted_unknown_type", "(y unknown, x int, z row(a unknown, b int)) WITH (format_version = 3, format = '" + format + "')")) {
+            // The SQL sorted_by parser accepts only top-level names.
+            loadTable(table.getName()).replaceSortOrder().asc("y").asc("z.b").asc("x").commit();
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (NULL, 3, ROW(NULL, 15)), (NULL, 1, ROW(NULL, 10)), (NULL, 2, ROW(NULL, 20))", 3);
+            assertThat(query("SELECT x, z.b FROM " + table.getName()))
+                    .matches("VALUES (1, 10), (2, 20), (3, 15)");
+            assertQuery("SELECT count(*) FROM \"" + table.getName() + "$files\"", "VALUES 1");
+            try (CloseableIterable<Record> records = IcebergGenerics.read(loadTable(table.getName())).build()) {
+                assertThat(records).extracting(record -> record.getField("x")).containsExactly(1, 3, 2);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testPartitionedByUnknownTypeWrite(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable("test_partition_by_unknown_type", "(x int, y unknown) WITH (format_version = 3, format = '" + format + "', partitioning = ARRAY['y'])")) {
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + table.getName()))
+                    .contains("partitioning = ARRAY['y']");
+
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, NULL), (2, NULL)", 2);
+            assertThat(query("SELECT x, y IS NULL FROM " + table.getName()))
+                    .matches("VALUES (1, true), (2, true)");
+            assertThat(query("SELECT x FROM " + table.getName() + " WHERE y IS NULL"))
+                    .matches("VALUES 1, 2");
+            assertThat(query("SELECT partition.y IS NULL, record_count FROM \"" + table.getName() + "$partitions\""))
+                    .matches("VALUES (true, BIGINT '2')");
+        }
     }
 
     @Test
@@ -3399,14 +3529,13 @@ public class TestIcebergV3
                 Types.NestedField.optional(1, "x", Types.IntegerType.get()),
                 Types.NestedField.optional(2, "y", Types.UnknownType.get())));
 
-        // statistics are collected when writing to an empty table
-        assertQueryFails("INSERT INTO " + tableName + " VALUES (1, NULL)", "Writing to Iceberg tables with unknown type columns is not supported");
-
-        Table table = loadTable(tableName);
-        Record record = GenericRecord.create(table.schema());
-        record.setField("x", 1);
-        record.setField("y", null);
-        appendDataFile(table, FileFormat.PARQUET, record, null);
+        Session session = Session.builder(getSession())
+                .setCatalogSessionProperty("iceberg", "collect_extended_statistics_on_write", "false")
+                .build();
+        assertUpdate(session, "INSERT INTO " + tableName + " VALUES (1, NULL)", 1);
+        assertThat(computeActual("SHOW STATS FOR " + tableName).project("column_name", "distinct_values_count").getMaterializedRows())
+                .extracting(MaterializedRow::getFields)
+                .contains(Arrays.asList("x", null));
 
         assertUpdate("ANALYZE " + tableName);
         assertThat(computeActual("SHOW STATS FOR " + tableName).project("column_name", "distinct_values_count").getMaterializedRows())
@@ -3420,15 +3549,107 @@ public class TestIcebergV3
     }
 
     @Test
-    void testUnsupportedCreateTableWithUnknownType()
+    void testRefreshMaterializedViewWithUnknownType()
     {
-        String tableName = "test_unsupported_create_unknown_type" + randomNameSuffix();
-        assertQueryFails(
-                "CREATE TABLE " + tableName + "(x unknown)",
-                ".*Type not supported for Iceberg: unknown");
-        assertQueryFails(
-                "CREATE TABLE " + tableName + " AS SELECT NULL x",
-                ".* Column type is unknown: x");
+        String view = "test_unknown_mv_" + randomNameSuffix();
+        try (TestTable table = newTrinoTable("test_unknown_source", "(id int) WITH (format_version = 3)")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES 1, 2", 2);
+            assertUpdate("CREATE MATERIALIZED VIEW " + view + " WITH (format_version = 3) AS SELECT ROW(id AS a, NULL AS b) AS r FROM " + table.getName());
+            try {
+                assertUpdate("REFRESH MATERIALIZED VIEW " + view, 2);
+                assertThat(query("SELECT r.a, r.b IS NULL FROM " + view))
+                        .matches("VALUES (1, true), (2, true)");
+            }
+            finally {
+                assertUpdate("DROP MATERIALIZED VIEW " + view);
+            }
+        }
+    }
+
+    @Test
+    void testUnsupportedCreateTableAsSelectUnknownType()
+    {
+        assertThat(query("CREATE TABLE test_unknown_ctas_" + randomNameSuffix() + " WITH (format_version = 3) AS SELECT 1 x, ARRAY[] y"))
+                .failure()
+                .hasErrorCode(NOT_SUPPORTED)
+                .hasMessageContaining("Writing unknown type");
+    }
+
+    @Test
+    void testUnknownTypeRequiresVersion3()
+    {
+        assertThat(query("CREATE TABLE test_unknown_v2_" + randomNameSuffix() + " (x int, y unknown) WITH (format_version = 2)"))
+                .failure()
+                .hasErrorCode(NOT_SUPPORTED)
+                .hasMessage("Iceberg UNKNOWN requires format version 3 or higher");
+    }
+
+    @Test
+    void testUnknownTypeMustBeNullable()
+    {
+        assertThat(query("CREATE TABLE test_unknown_required_" + randomNameSuffix() + " (x int, y unknown NOT NULL) WITH (format_version = 3)"))
+                .failure()
+                .hasErrorCode(NOT_SUPPORTED)
+                .hasMessage("Iceberg UNKNOWN columns must be nullable");
+    }
+
+    @Test
+    void testUnsupportedUnknownTypeShapes()
+    {
+        for (String columns : List.of("x unknown", "x row(a unknown)", "x array(unknown)", "x map(unknown, integer)", "x map(integer, unknown)")) {
+            assertThat(query("CREATE TABLE test_unknown_shape_" + randomNameSuffix() + " (" + columns + ") WITH (format_version = 3)"))
+                    .failure()
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessageContaining("Writing unknown type");
+        }
+    }
+
+    @Test
+    void testAlterTableWithUnknownType()
+    {
+        try (TestTable table = newTrinoTable("test_alter_unknown", "(x int, y unknown, z row(a int, b unknown)) WITH (format_version = 3)")) {
+            assertThat(query("ALTER TABLE " + table.getName() + " ADD COLUMN c array(unknown)"))
+                    .failure()
+                    .hasErrorCode(NOT_SUPPORTED);
+            assertThat(query("ALTER TABLE " + table.getName() + " DROP COLUMN z.a"))
+                    .failure()
+                    .hasErrorCode(NOT_SUPPORTED);
+            assertUpdate("ALTER TABLE " + table.getName() + " DROP COLUMN z");
+            assertThat(query("ALTER TABLE " + table.getName() + " DROP COLUMN x"))
+                    .failure()
+                    .hasErrorCode(NOT_SUPPORTED);
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, NULL)", 1);
+        }
+    }
+
+    @Test
+    void testDeleteWithUnsupportedUnknownType()
+    {
+        try (TestTable table = newTrinoTable("test_delete_unknown_array", "(x int) WITH (format_version = 3)")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES 1, 2", 2);
+            // An external engine can add a column that Trino cannot write.
+            loadTable(table.getName()).updateSchema()
+                    .addColumn("y", Types.ListType.ofOptional(3, Types.UnknownType.get()))
+                    .commit();
+            assertThat(query("INSERT INTO " + table.getName() + " VALUES (3, NULL)"))
+                    .failure()
+                    .hasErrorCode(NOT_SUPPORTED);
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE x = 1", 1);
+            assertThat(query("SELECT x FROM " + table.getName())).matches("VALUES 2");
+        }
+    }
+
+    @Test
+    void testUnsupportedWriteUnknownTypeInCollection()
+    {
+        String tableName = "test_unsupported_unknown_in_array" + randomNameSuffix();
+        createV3Table(tableName, new Schema(
+                Types.NestedField.optional(1, "x", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "y", Types.ListType.ofOptional(3, Types.UnknownType.get()))));
+
+        assertQueryFails("INSERT INTO " + tableName + " VALUES (1, NULL)", ".*Writing unknown type in array, map, or a table or row.*");
+
+        catalog.dropTable(SESSION, new SchemaTableName("tpch", tableName));
     }
 
     @Test

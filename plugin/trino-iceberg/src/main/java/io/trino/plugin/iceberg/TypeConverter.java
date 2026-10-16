@@ -200,6 +200,9 @@ public final class TypeConverter
         if (type.equals(VARIANT)) {
             return Types.VariantType.get();
         }
+        if (type.getTypeDescriptor().equals(UNKNOWN_TYPE)) {
+            return Types.UnknownType.get();
+        }
         if (type instanceof RowType rowType) {
             return fromRow(rowType, columnIdentity, nextFieldId);
         }
@@ -279,6 +282,9 @@ public final class TypeConverter
         int valueId = valueColumnIdentity
                 .map(ColumnIdentity::getId)
                 .orElseGet(() -> nextFieldId.get().getAndIncrement());
+        if (type.getKeyType().getTypeDescriptor().equals(UNKNOWN_TYPE)) {
+            throw new TrinoException(NOT_SUPPORTED, "Writing unknown type as a map key is not supported");
+        }
         return Types.MapType.ofOptional(
                 keyId,
                 valueId,

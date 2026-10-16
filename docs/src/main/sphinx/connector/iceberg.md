@@ -561,12 +561,19 @@ the following table:
   - `LIST(e)`
 * - `MAP(k,v)`
   - `MAP(k,v)`
+* - `UNKNOWN`
+  - `UNKNOWN`
 :::
 
 :::{note}
-Iceberg `VARIANT`, `GEOMETRY` and `GEOGRAPHY` are supported only for tables using
+Iceberg `VARIANT`, `GEOMETRY`, `GEOGRAPHY` and `UNKNOWN` are supported only for tables using
 Iceberg format version `3` or higher. To create a table with columns of these
 types, set `format_version = 3` in the `WITH` clause. The default is `2`.
+
+`UNKNOWN` columns must be nullable and always read as null. Trino omits them
+from data files. Trino cannot write `UNKNOWN` inside an `ARRAY` or `MAP`,
+including as a map key. Each table and each `ROW` must retain at least one
+field with a concrete type.
 :::
 
 No other types are supported.
@@ -1304,8 +1311,8 @@ connector using a {doc}`WITH </sql/create-table-as>` clause.
     required for row level deletes. Row-level updates and deletes on version `3`
     tables use deletion vectors. The `add_files` and `add_files_from_table`
     procedures are not supported on version `3` tables, and writing to encrypted
-    tables or to tables with `UNKNOWN` columns is not supported. Version `3` is
-    required for tables containing `VARIANT` columns.
+    tables is not supported. Version `3` is required for tables containing
+    `VARIANT`, `GEOMETRY`, `GEOGRAPHY` or `UNKNOWN` columns.
     Version `3` tables cannot have columns named `_row_id`,
     `_last_updated_sequence_number`, `$row_id`, or
     `$last_updated_sequence_number`, so a table with such a column cannot be

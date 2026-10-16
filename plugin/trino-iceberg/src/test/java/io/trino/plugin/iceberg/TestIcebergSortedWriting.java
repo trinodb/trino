@@ -57,6 +57,18 @@ public class TestIcebergSortedWriting
     }
 
     @Test
+    void testSortedAvroWithUnknownType()
+    {
+        try (TestTable table = new TestTable(
+                getQueryRunner()::execute,
+                "test_sorted_avro_unknown",
+                "(comment varchar, y unknown) WITH (format_version = 3, sorted_by = ARRAY['comment'], format = 'AVRO')")) {
+            assertUpdate("INSERT INTO " + table.getName() + " (comment) SELECT rpad(comment, 512, 'x') FROM tpch.tiny.lineitem", 60175);
+            assertQuery("SELECT count(*), count(y) FROM " + table.getName(), "VALUES (60175, 0)");
+        }
+    }
+
+    @Test
     public void testSortedWritingWithLocalStaging()
     {
         testSortedWritingWithLocalStaging(FileFormat.ORC);

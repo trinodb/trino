@@ -100,6 +100,9 @@ import static io.trino.plugin.iceberg.IcebergSessionProperties.getOrcWriterValid
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isSortedWritingEnabled;
 import static io.trino.plugin.iceberg.IcebergUtil.getTopLevelColumns;
 import static io.trino.plugin.iceberg.PartitionTransforms.getColumnTransform;
+import static io.trino.plugin.iceberg.UnknownTypes.checkWriteSupported;
+import static io.trino.plugin.iceberg.UnknownTypes.containsUnknown;
+import static io.trino.plugin.iceberg.UnknownTypes.removeUnknown;
 import static io.trino.plugin.iceberg.util.Timestamps.getTimestampTzMicros;
 import static io.trino.plugin.iceberg.util.Timestamps.getTimestampTzNanos;
 import static io.trino.plugin.iceberg.util.Timestamps.timestampToNanos;
@@ -144,6 +147,9 @@ public class IcebergPageSink
 
     private final int maxOpenWriters;
     private final Schema outputSchema;
+    // Iceberg spec requires omitting unknown type fields from Parquet and ORC files
+    private final Optional<UnknownTypes.Projection> projection;
+    private final Schema writerSchema;
     private final PartitionSpec partitionSpec;
     private final LocationProvider locationProvider;
     private final IcebergFileNameProvider fileNameProvider;
@@ -157,9 +163,7 @@ public class IcebergPageSink
     private final long targetMaxFileSizeBytes;
     private final long idleWriterMinFileSize;
     private final Map<String, String> storageProperties;
-    private final List<TrinoSortField> sortFields;
     private final int sortOrderId;
-    private final boolean sortedWritingEnabled;
     private final DataSize sortingFileWriterBufferSize;
     private final Integer sortingFileWriterMaxOpenFiles;
     private final TrinoFileSystem tempFileSystem;
@@ -177,8 +181,10 @@ public class IcebergPageSink
     private int nextWriterToFinish;
     private final DiskSpaceManager diskSpaceManager;
     private final List<Type> columnTypes;
-    // Per sort field: index path from root struct to the leaf field (e.g. [1, 0] for top.nested)
+    private final List<Type> writerColumnTypes;
+    // Per sort field: index path in the writer schema from root struct to the leaf field (e.g. [1, 0] for top.nested)
     private final List<List<Integer>> sortIndexPaths;
+    private final List<TrinoSortField> writerSortFields;
     // Maps column index to top-level types that contain geometry
     private final Map<Integer, org.apache.iceberg.types.Type> columnsWithGeometry;
     private final Map<Integer, Consumer<Block>> fixedLengthChecks;
@@ -220,6 +226,10 @@ public class IcebergPageSink
     {
         requireNonNull(partitionColumns, "partitionColumns is null");
         this.outputSchema = requireNonNull(outputSchema, "outputSchema is null");
+        this.projection = containsUnknown(outputSchema.asStruct())
+                ? Optional.of(new UnknownTypes.Projection(outputSchema.asStruct()))
+                : Optional.empty();
+        this.writerSchema = projection.isPresent() ? removeUnknown(outputSchema) : outputSchema;
         this.partitionSpec = requireNonNull(partitionSpec, "partitionSpec is null");
         this.locationProvider = requireNonNull(locationProvider, "locationProvider is null");
         this.fileNameProvider = requireNonNull(fileNameProvider, "fileNameProvider is null");
@@ -234,27 +244,20 @@ public class IcebergPageSink
         this.targetMaxFileSizeBytes = getTargetMaxFileSizeBytes(storageProperties, targetMaxFileSize);
         this.idleWriterMinFileSize = IcebergSessionProperties.getIdleWriterMinFileSize(session);
         this.storageProperties = requireNonNull(storageProperties, "storageProperties is null");
-        this.sortFields = requireNonNull(sortFields, "sortFields is null");
-        this.sortedWritingEnabled = isSortedWritingEnabled(session);
         this.sortingFileWriterBufferSize = requireNonNull(sortingFileWriterBufferSize, "sortingFileWriterBufferSize is null");
         this.sortingFileWriterMaxOpenFiles = sortingFileWriterMaxOpenFiles;
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
         this.pageSorter = requireNonNull(pageSorter, "pageSorter is null");
-        // Keep sorted writers and validated ORC writers on the driver thread so sort/merge/encode
-        // and write-validation CPU stay counted against the query (ThreadMXBean returns -1 on virtual threads).
-        // The same holds for Parquet writers that choose how variants are shredded: a small file is shredded and encoded
-        // when it is closed. This takes much more memory than the buffered pages, so only one file does it at a time.
-        // A sorted writer that waited for disk space at finish resumes on writerCommitExecutor, and its CPU time there is not charged to the query.
-        requireNonNull(writerCloseExecutor, "writerCloseExecutor is null");
-        Executor closeExecutor = useSortedWriters() || (fileFormat == ORC && getOrcWriterValidatePercentage(session) > 0.0) || choosesVariantShredding()
-                ? directExecutor()
-                : writerCloseExecutor;
-        this.writerCloser = new IcebergWriterCloser(closeExecutor, this::commitWriter);
         this.writerCommitExecutor = requireNonNull(writerCommitExecutor, "writerCommitExecutor is null");
         this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
         this.columnTypes = getTopLevelColumns(outputSchema, typeManager).stream()
                 .map(IcebergColumnHandle::getType)
                 .collect(toImmutableList());
+        this.writerColumnTypes = projection.isPresent()
+                ? getTopLevelColumns(writerSchema, typeManager).stream()
+                  .map(IcebergColumnHandle::getType)
+                  .collect(toImmutableList())
+                : columnTypes;
 
         // Build mapping of top-level columns that contain geospatial values
         ImmutableMap.Builder<Integer, org.apache.iceberg.types.Type> columnsWithGeometry = ImmutableMap.builder();
@@ -271,6 +274,31 @@ public class IcebergPageSink
         this.columnsWithGeometry = columnsWithGeometry.buildOrThrow();
         this.fixedLengthChecks = fixedLengthChecks.buildOrThrow();
 
+        if (isSortedWritingEnabled(session)) {
+            ImmutableList.Builder<List<Integer>> sortIndexPaths = ImmutableList.builder();
+            ImmutableList.Builder<TrinoSortField> writerSortFields = ImmutableList.builder();
+            for (TrinoSortField sortField : sortFields) {
+                if (outputSchema.findField(sortField.sourceColumnId()) == null) {
+                    throw new TrinoException(ICEBERG_INVALID_METADATA, "Unable to find sort field source column in the table schema: " + sortField);
+                }
+                if (writerSchema.findField(sortField.sourceColumnId()) == null) {
+                    // Unknown type values are always null, so sorting by them is a no-op
+                    continue;
+                }
+                List<Integer> nestedFieldIds = getNestedFieldIds(writerSchema.asStruct(), sortField.sourceColumnId());
+                sortIndexPaths.add(getIndexPathToField(writerSchema.asStruct(), nestedFieldIds));
+                writerSortFields.add(sortField);
+            }
+            this.sortIndexPaths = sortIndexPaths.build();
+            this.writerSortFields = writerSortFields.build();
+            this.sortOrderId = sortOrderId;
+        }
+        else {
+            this.sortIndexPaths = ImmutableList.of();
+            this.writerSortFields = ImmutableList.of();
+            this.sortOrderId = SortOrder.unsorted().orderId();
+        }
+
         if (useSortedWriters() && sortedWritingLocalStagingPath.isPresent()) {
             SortedWriteStagingDirectory stagingDirectory = SortedWriteStagingDirectory.create(sortedWritingLocalStagingPath.get(), session.getIdentity().getUser(), fileSystem);
             this.tempFileSystem = stagingDirectory.fileSystem();
@@ -283,22 +311,16 @@ public class IcebergPageSink
             this.localTempDirectory = Optional.empty();
         }
 
-        if (sortedWritingEnabled) {
-            ImmutableList.Builder<List<Integer>> sortIndexPaths = ImmutableList.builder();
-            for (TrinoSortField sortField : sortFields) {
-                if (outputSchema.findField(sortField.sourceColumnId()) == null) {
-                    throw new TrinoException(ICEBERG_INVALID_METADATA, "Unable to find sort field source column in the table schema: " + sortField);
-                }
-                List<Integer> nestedFieldIds = getNestedFieldIds(outputSchema.asStruct(), sortField.sourceColumnId());
-                sortIndexPaths.add(getIndexPathToField(outputSchema.asStruct(), nestedFieldIds));
-            }
-            this.sortIndexPaths = sortIndexPaths.build();
-            this.sortOrderId = sortOrderId;
-        }
-        else {
-            this.sortIndexPaths = ImmutableList.of();
-            this.sortOrderId = SortOrder.unsorted().orderId();
-        }
+        // Keep sorted writers and validated ORC writers on the driver thread so sort/merge/encode
+        // and write-validation CPU stay counted against the query (ThreadMXBean returns -1 on virtual threads).
+        // The same holds for Parquet writers that choose how variants are shredded: a small file is shredded and encoded
+        // when it is closed. This takes much more memory than the buffered pages, so only one file does it at a time.
+        // A sorted writer that waited for disk space at finish resumes on writerCommitExecutor, and its CPU time there is not charged to the query.
+        requireNonNull(writerCloseExecutor, "writerCloseExecutor is null");
+        Executor closeExecutor = useSortedWriters() || (fileFormat == ORC && getOrcWriterValidatePercentage(session) > 0.0) || choosesVariantShredding()
+                ? directExecutor()
+                : writerCloseExecutor;
+        this.writerCloser = new IcebergWriterCloser(closeExecutor, this::commitWriter);
     }
 
     @Override
@@ -540,6 +562,9 @@ public class IcebergPageSink
 
             // Transform geospatial columns: validate SRID and convert EWKB to WKB
             pageForWriter = transformGeometryColumnsForWrite(pageForWriter);
+            if (projection.isPresent()) {
+                pageForWriter = projection.orElseThrow().project(pageForWriter);
+            }
 
             writer.appendRows(pageForWriter);
             blocked = allBlocked(blocked, writer.isBlocked());
@@ -765,9 +790,9 @@ public class IcebergPageSink
                         writerContext.getWriter(),
                         sortingFileWriterBufferSize,
                         sortingFileWriterMaxOpenFiles,
-                        columnTypes,
+                        writerColumnTypes,
                         sortIndexPaths,
-                        sortFields,
+                        writerSortFields,
                         pageSorter,
                         typeManager.getTypeOperators(),
                         localTempDirectory,
@@ -807,7 +832,7 @@ public class IcebergPageSink
 
     private boolean useSortedWriters()
     {
-        return !sortFields.isEmpty() && sortedWritingEnabled;
+        return !sortIndexPaths.isEmpty();
     }
 
     private boolean choosesVariantShredding()
@@ -879,10 +904,13 @@ public class IcebergPageSink
 
     private WriteContext createWriter(String outputPath, Optional<PartitionData> partitionData)
     {
+        if (projection.isPresent()) {
+            checkWriteSupported(outputSchema);
+        }
         IcebergFileWriter writer = fileWriterFactory.createDataFileWriter(
                 fileSystem,
                 Location.of(outputPath),
-                outputSchema,
+                writerSchema,
                 session,
                 fileFormat,
                 metricsConfig,
