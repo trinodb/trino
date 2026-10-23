@@ -70,6 +70,7 @@ final class TestConcurrentMetadata
     private final CallTracker tableHandleCalls = new CallTracker();
     private final CallTracker statisticsCalls = new CallTracker();
     private final Set<List<ReferencingView>> tableHandleReferencingViews = ConcurrentHashMap.newKeySet();
+    private final Multiset<SchemaTableName> viewLookups = ConcurrentHashMultiset.create();
     private final AtomicInteger flakyFailures = new AtomicInteger();
     private final QueryAssertions assertions = new QueryAssertions(new StandaloneQueryRunner(
             testSessionBuilder()
@@ -102,17 +103,12 @@ final class TestConcurrentMetadata
                     default -> new MockConnectorTableHandle(name);
                 }))
                 .withGetTableHandleObserver((_, referencingViews) -> tableHandleReferencingViews.add(referencingViews))
+                .withGetViewObserver((name, _) -> viewLookups.add(name))
                 .withGetColumns(_ -> List.of(new ColumnMetadata("x", BIGINT)))
                 .withGetTableStatistics(name -> statisticsCalls.call(name, TableStatistics::empty))
-                .withGetViews((_, _) -> Map.of(new SchemaTableName("default", "joined_view"), new ConnectorViewDefinition(
-                        "SELECT t0.x FROM " + JOINED_TABLES,
-                        Optional.of("mock"),
-                        Optional.of("default"),
-                        List.of(new ViewColumn("x", BIGINT.getTypeId(), Optional.empty())),
-                        Optional.empty(),
-                        Optional.empty(),
-                        true,
-                        List.of())))
+                .withGetViews((_, _) -> Map.of(
+                        new SchemaTableName("default", "joined_view"), view("SELECT t0.x FROM " + JOINED_TABLES),
+                        new SchemaTableName("default", "nested_view"), view("SELECT v.x FROM joined_view v JOIN outer_table o ON v.x = o.x")))
                 .build()));
         runner.createCatalog("mock", "mock", Map.of());
         runner.installPlugin(new MockConnectorPlugin(MockConnectorFactory.builder()
@@ -122,6 +118,19 @@ final class TestConcurrentMetadata
                 })
                 .build()));
         runner.createCatalog("unavailable", "unavailable", Map.of());
+    }
+
+    private static ConnectorViewDefinition view(String sql)
+    {
+        return new ConnectorViewDefinition(
+                sql,
+                Optional.of("mock"),
+                Optional.of("default"),
+                List.of(new ViewColumn("x", BIGINT.getTypeId(), Optional.empty())),
+                Optional.empty(),
+                Optional.empty(),
+                true,
+                List.of());
     }
 
     @AfterAll
@@ -169,6 +178,21 @@ final class TestConcurrentMetadata
         finally {
             setRoundTripMillis(0);
         }
+    }
+
+    @Test
+    void testNestedViewRelationsAreLookedUpOnce()
+    {
+        tableHandleCalls.reset(0);
+        viewLookups.clear();
+
+        assertions.execute(concurrentSession, "EXPLAIN SELECT * FROM nested_view");
+
+        // the analysis reuses what was prefetched with the views each relation is read through
+        assertThat(tableHandleCalls.callsPerTable()).hasSize(TABLE_COUNT + 1).containsOnly(1);
+        // every relation is checked for being a view, the two views and all the tables
+        assertThat(viewLookups.elementSet()).hasSize(TABLE_COUNT + 3);
+        assertThat(viewLookups.entrySet()).allMatch(entry -> entry.getCount() == 1);
     }
 
     @Test

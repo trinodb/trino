@@ -161,6 +161,7 @@ public class MockConnector
     private final BiFunction<ConnectorSession, SchemaTableName, ConnectorTableHandle> getTableHandle;
     private final BiFunction<ConnectorSession, ConnectorTableHandle, Optional<ConnectorTableCredentials>> getTableCredentials;
     private final BiConsumer<SchemaTableName, List<ReferencingView>> getTableHandleObserver;
+    private final BiConsumer<SchemaTableName, List<ReferencingView>> getViewObserver;
     private final Function<SchemaTableName, List<ColumnMetadata>> getColumns;
     private final Function<SchemaTableName, Optional<String>> getComment;
     private final Optional<Function<SchemaTableName, List<MockConnectorColumnHandle>>> getColumnHandles;
@@ -227,6 +228,7 @@ public class MockConnector
             BiFunction<ConnectorSession, SchemaTableName, ConnectorTableHandle> getTableHandle,
             BiFunction<ConnectorSession, ConnectorTableHandle, Optional<ConnectorTableCredentials>> getTableCredentials,
             BiConsumer<SchemaTableName, List<ReferencingView>> getTableHandleObserver,
+            BiConsumer<SchemaTableName, List<ReferencingView>> getViewObserver,
             Function<SchemaTableName, List<ColumnMetadata>> getColumns,
             Function<SchemaTableName, Optional<String>> getComment,
             Optional<Function<SchemaTableName, List<MockConnectorColumnHandle>>> getColumnHandles,
@@ -292,6 +294,7 @@ public class MockConnector
         this.getTableHandle = requireNonNull(getTableHandle, "getTableHandle is null");
         this.getTableCredentials = requireNonNull(getTableCredentials, "getTableCredentials is null");
         this.getTableHandleObserver = requireNonNull(getTableHandleObserver, "getTableHandleObserver is null");
+        this.getViewObserver = requireNonNull(getViewObserver, "getViewObserver is null");
         this.getColumns = requireNonNull(getColumns, "getColumns is null");
         this.getComment = requireNonNull(getComment, "getComment is null");
         this.getColumnHandles = requireNonNull(getColumnHandles, "getColumnHandles is null");
@@ -873,6 +876,13 @@ public class MockConnector
         }
 
         @Override
+        public Optional<ConnectorViewDefinition> getView(ConnectorSession session, SchemaTableName viewName, List<ReferencingView> referencingViews)
+        {
+            getViewObserver.accept(viewName, referencingViews);
+            return getView(session, viewName);
+        }
+
+        @Override
         public Optional<ConnectorViewDefinition> getView(ConnectorSession session, SchemaTableName viewName)
         {
             return Optional.ofNullable(getViews.apply(session, viewName.toSchemaTablePrefix()).get(viewName));
@@ -1125,6 +1135,12 @@ public class MockConnector
                 public Optional<ConnectorViewDefinition> getView(ConnectorSession session, SchemaTableName viewName)
                 {
                     return MockConnectorMetadata.this.getView(session, viewName);
+                }
+
+                @Override
+                public Optional<ConnectorViewDefinition> getView(ConnectorSession session, SchemaTableName viewName, List<ReferencingView> referencingViews)
+                {
+                    return MockConnectorMetadata.this.getView(session, viewName, referencingViews);
                 }
 
                 @Override
