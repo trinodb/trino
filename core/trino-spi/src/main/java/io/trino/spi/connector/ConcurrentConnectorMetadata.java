@@ -51,6 +51,14 @@ public interface ConcurrentConnectorMetadata
     Optional<ConnectorViewDefinition> getView(ConnectorSession session, SchemaTableName viewName);
 
     /**
+     * @see ConnectorMetadata#getView(ConnectorSession, SchemaTableName, List)
+     */
+    default Optional<ConnectorViewDefinition> getView(ConnectorSession session, SchemaTableName viewName, List<ReferencingView> referencingViews)
+    {
+        return getView(session, viewName);
+    }
+
+    /**
      * @see ConnectorMetadata#getTableHandle(ConnectorSession, SchemaTableName, Optional, Optional)
      */
     @Nullable
