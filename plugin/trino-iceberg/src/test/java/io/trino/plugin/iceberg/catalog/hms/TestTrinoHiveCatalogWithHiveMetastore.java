@@ -52,6 +52,7 @@ import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -85,6 +86,7 @@ import static java.util.Locale.ENGLISH;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.apache.iceberg.BaseMetastoreTableOperations.ICEBERG_TABLE_TYPE_VALUE;
 import static org.apache.iceberg.BaseMetastoreTableOperations.TABLE_TYPE_PROP;
+import static org.apache.iceberg.TableProperties.FORMAT_VERSION;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -196,6 +198,42 @@ public class TestTrinoHiveCatalogWithHiveMetastore
                 hideMaterializedViewStorageTable,
                 directExecutor(),
                 newDirectExecutorService());
+    }
+
+    @Test
+    public void testCreateTableWithUnknownType()
+            throws Exception
+    {
+        TrinoCatalog catalog = createTrinoCatalog(false);
+        String namespace = "test_unknown_type_" + randomNameSuffix();
+        SchemaTableName tableName = new SchemaTableName(namespace, "test_table");
+        Schema schema = new Schema(
+                Types.NestedField.optional(1, "x", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "y", Types.UnknownType.get()),
+                Types.NestedField.optional(3, "z", Types.StructType.of(
+                        Types.NestedField.optional(4, "a", Types.IntegerType.get()),
+                        Types.NestedField.optional(5, "b", Types.UnknownType.get()))),
+                Types.NestedField.optional(6, "items", Types.ListType.ofOptional(7, Types.UnknownType.get())),
+                Types.NestedField.optional(8, "mapping", Types.MapType.ofOptional(9, 10, Types.StringType.get(), Types.UnknownType.get())));
+        try (AutoCloseableCloser testCloser = AutoCloseableCloser.create()) {
+            catalog.createNamespace(SESSION, namespace, defaultNamespaceProperties(namespace), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
+            testCloser.register(() -> catalog.dropNamespace(SESSION, namespace));
+            catalog.newCreateTableTransaction(
+                            SESSION,
+                            tableName,
+                            schema,
+                            PartitionSpec.unpartitioned(),
+                            SortOrder.unsorted(),
+                            Optional.of(arbitraryTableLocation(catalog, SESSION, tableName)),
+                            ImmutableMap.of(FORMAT_VERSION, "3"))
+                    .commitTransaction();
+            testCloser.register(() -> catalog.dropTable(SESSION, tableName));
+
+            assertThat(catalog.loadTable(SESSION, tableName).schema().asStruct()).isEqualTo(schema.asStruct());
+            assertThat(metastore.getTable(namespace, tableName.getTableName()).orElseThrow().getDataColumns())
+                    .extracting(column -> column.getType().getHiveTypeName().toString())
+                    .containsExactly("int", "void", "struct<a:int,b:void>", "array<void>", "map<string,void>");
+        }
     }
 
     @ParameterizedTest
