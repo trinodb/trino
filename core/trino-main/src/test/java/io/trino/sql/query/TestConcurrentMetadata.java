@@ -71,6 +71,7 @@ final class TestConcurrentMetadata
     private final CallTracker statisticsCalls = new CallTracker();
     private final Set<List<ReferencingView>> tableHandleReferencingViews = ConcurrentHashMap.newKeySet();
     private final Multiset<SchemaTableName> viewLookups = ConcurrentHashMultiset.create();
+    private final Set<String> managingCatalogUsers = ConcurrentHashMap.newKeySet();
     private final AtomicInteger flakyFailures = new AtomicInteger();
     private final QueryAssertions assertions = new QueryAssertions(new StandaloneQueryRunner(
             testSessionBuilder()
@@ -111,6 +112,32 @@ final class TestConcurrentMetadata
                         new SchemaTableName("default", "nested_view"), view("SELECT v.x FROM joined_view v JOIN outer_table o ON v.x = o.x")))
                 .build()));
         runner.createCatalog("mock", "mock", Map.of());
+        runner.installPlugin(new MockConnectorPlugin(MockConnectorFactory.builder()
+                .withName("managing")
+                .withConcurrentMetadata()
+                .withManagesViewSecurity(true)
+                .withSessionObserver(session -> managingCatalogUsers.add(session.getUser()))
+                .withGetMaterializedViews((session, _) -> {
+                    managingCatalogUsers.add(session.getUser());
+                    return Map.of();
+                })
+                .withRedirectTable((session, _) -> {
+                    managingCatalogUsers.add(session.getUser());
+                    return Optional.empty();
+                })
+                .withGetTableHandle((_, name) -> tableHandleCalls.call(name, () -> new MockConnectorTableHandle(name)))
+                .withGetColumns(_ -> List.of(new ColumnMetadata("x", BIGINT)))
+                .withGetViews((_, _) -> Map.of(new SchemaTableName("default", "definer_view"), new ConnectorViewDefinition(
+                        "SELECT t0.x FROM " + JOINED_TABLES,
+                        Optional.of("managing"),
+                        Optional.of("default"),
+                        List.of(new ViewColumn("x", BIGINT.getTypeId(), Optional.empty())),
+                        Optional.empty(),
+                        Optional.of("view_owner"),
+                        false,
+                        List.of())))
+                .build()));
+        runner.createCatalog("managing", "managing", Map.of());
         runner.installPlugin(new MockConnectorPlugin(MockConnectorFactory.builder()
                 .withName("unavailable")
                 .withMetadataWrapper(_ -> {
@@ -174,6 +201,24 @@ final class TestConcurrentMetadata
             assertThat(tableHandleCalls.callsPerTable()).hasSize(TABLE_COUNT).containsOnly(1);
             assertThat(tableHandleReferencingViews)
                     .containsExactly(List.of(new ReferencingView(new CatalogSchemaTableName("mock", "default", "joined_view"), true)));
+        }
+        finally {
+            setRoundTripMillis(0);
+        }
+    }
+
+    @Test
+    void testDefinerViewLookupsUseInvokerIdentity()
+    {
+        try {
+            setRoundTripMillis(ROUND_TRIP_MILLIS);
+            managingCatalogUsers.clear();
+
+            assertions.execute(concurrentSession, "EXPLAIN SELECT * FROM managing.default.definer_view");
+
+            assertThat(tableHandleCalls.maxInFlight()).isEqualTo(MAX_TOTAL_CONCURRENCY);
+            assertThat(tableHandleCalls.callsPerTable()).hasSize(TABLE_COUNT).containsOnly(1);
+            assertThat(managingCatalogUsers).containsExactly(concurrentSession.getUser());
         }
         finally {
             setRoundTripMillis(0);

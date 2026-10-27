@@ -62,13 +62,12 @@ final class PrefetchedMetadata
      * view unless the name is redirected, else a table with its schema and columns. The lookup
      * stops at the first failure, so the analysis repeats the failed call and reports its failure.
      */
-    public void prefetchRelation(Session session, CatalogHandle catalogHandle, ConcurrentConnectorMetadata metadata, SchemaTableName name, List<ReferencingView> referencingViews)
+    public void prefetchRelation(Session session, CatalogHandle catalogHandle, ConcurrentConnectorMetadata metadata, ConnectorSession connectorSession, SchemaTableName name, List<ReferencingView> referencingViews)
     {
         RelationKey key = new RelationKey(session, catalogHandle, name);
         if (!requestedRelations.add(key)) {
             return;
         }
-        ConnectorSession connectorSession = session.toConnectorSession(catalogHandle);
 
         Optional<ConnectorMaterializedViewDefinition> materializedView = metadata.getMaterializedView(connectorSession, name);
         materializedViews.put(key, materializedView);
