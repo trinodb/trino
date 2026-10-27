@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableSet;
 import io.airlift.units.Duration;
 import org.junit.jupiter.api.Test;
 
+import java.net.URI;
 import java.util.Map;
 
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
@@ -26,6 +27,7 @@ import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
 import static io.trino.plugin.kafka.schema.confluent.EmptyFieldStrategy.IGNORE;
 import static io.trino.plugin.kafka.schema.confluent.EmptyFieldStrategy.MARK;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestConfluentSchemaRegistryConfig
 {
@@ -56,5 +58,21 @@ public class TestConfluentSchemaRegistryConfig
                 .setConfluentSubjectsCacheRefreshInterval(new Duration(2, SECONDS));
 
         assertFullMapping(properties, expected);
+    }
+
+    @Test
+    public void testSchemaRegistryUrls()
+    {
+        // a registry behind the default port of its scheme is usually configured without a port
+        assertThat(new ConfluentSchemaRegistryConfig()
+                .setConfluentSchemaRegistryUrls(ImmutableSet.of(
+                        "https://schema-registry.example.org",
+                        "https://schema-registry.example.org:8081",
+                        "https://schema-registry.example.org/apis/ccompat/v7"))
+                .getConfluentSchemaRegistryUrls())
+                .containsExactly(
+                        URI.create("https://schema-registry.example.org"),
+                        URI.create("https://schema-registry.example.org:8081"),
+                        URI.create("https://schema-registry.example.org/apis/ccompat/v7"));
     }
 }
