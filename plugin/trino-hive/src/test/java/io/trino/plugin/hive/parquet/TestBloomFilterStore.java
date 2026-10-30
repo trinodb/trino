@@ -35,7 +35,7 @@ import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.values.bloomfilter.BloomFilter;
 import org.apache.parquet.format.CompressionCodec;
 import org.apache.parquet.schema.PrimitiveType;
-import org.apache.parquet.schema.Types;
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.joda.time.DateTimeZone;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -82,6 +82,9 @@ import static org.apache.parquet.hadoop.ParquetOutputFormat.BLOOM_FILTER_ENABLED
 import static org.apache.parquet.hadoop.ParquetOutputFormat.WRITER_VERSION;
 import static org.apache.parquet.hadoop.metadata.ColumnPath.fromDotString;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FLOAT;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.apache.parquet.schema.Type.Repetition.REQUIRED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.joda.time.DateTimeZone.UTC;
@@ -91,8 +94,8 @@ public class TestBloomFilterStore
     private static final String COLUMN_NAME = "test_column";
     private static final int DOMAIN_COMPACTION_THRESHOLD = 32;
 
-    // here PrimitiveType#getPrimitiveTypeName is dummy, since predicate matches is via column name
-    ColumnDescriptor columnDescriptor = new ColumnDescriptor(new String[] {COLUMN_NAME}, new PrimitiveType(REQUIRED, BINARY, COLUMN_NAME), 0, 0);
+    // the predicate finds the bloom filter by the column name, and uses it only for the physical type of the written values, here integers
+    ColumnDescriptor columnDescriptor = createColumnDescriptor(COLUMN_NAME, INT32);
 
     static Stream<BloomFilterTypeTestCase> bloomFilterTypeTests()
     {
@@ -102,55 +105,64 @@ public class TestBloomFilterStore
                         Arrays.asList("hello", "parquet", "bloom", "filter"),
                         Arrays.asList("NotExist", "fdsvit"),
                         createVarcharType(255),
-                        javaStringObjectInspector),
+                        javaStringObjectInspector,
+                        BINARY),
                 // integer test case, 32-bit signed two’s complement integer, between -2^31 and 2^31 - 1
                 new BloomFilterTypeTestCase(
                         Arrays.asList(12321, 3344, 72334, 321, Integer.MAX_VALUE, Integer.MIN_VALUE),
                         Arrays.asList(89899, 897773),
                         INTEGER,
-                        javaIntObjectInspector),
+                        javaIntObjectInspector,
+                        INT32),
                 // double test case, 64-bit inexact
                 new BloomFilterTypeTestCase(
                         Arrays.asList(892.22d, 341112.2222d, 43232.222121d, 99988.22d, Double.MAX_VALUE, Double.POSITIVE_INFINITY, Double.MIN_VALUE, Double.NEGATIVE_INFINITY),
                         Arrays.asList(321.44d, 776541.3214d, Double.MAX_VALUE / 2),
                         DOUBLE,
-                        javaDoubleObjectInspector),
+                        javaDoubleObjectInspector,
+                        PrimitiveTypeName.DOUBLE),
                 // real test case, 32-bit inexact
                 new BloomFilterTypeTestCase(
                         Arrays.asList(32.22f, 341112.2222f, 43232.222121f, 32322.22f, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.MIN_VALUE, Float.MAX_VALUE),
                         Arrays.asList(321.44f, 321.3214f, Float.MIN_VALUE / 2),
                         REAL,
-                        javaFloatObjectInspector),
+                        javaFloatObjectInspector,
+                        FLOAT),
                 // tinyint test case, 8 bits signed integer, between -2^7 and 2^7 - 1
                 new BloomFilterTypeTestCase(
                         Arrays.asList((byte) 32, (byte) 67, Byte.MAX_VALUE, Byte.MAX_VALUE, (byte) 89),
                         Arrays.asList((byte) 0, (byte) 33, (byte) 75),
                         TINYINT,
-                        javaByteObjectInspector),
+                        javaByteObjectInspector,
+                        INT32),
                 // smallint test case, 16 bits signed integer, between -2^15 and 2^15 - 1
                 new BloomFilterTypeTestCase(
                         Arrays.asList((short) 32, (short) 3000, Short.MIN_VALUE, Short.MAX_VALUE),
                         Arrays.asList((short) 0, (short) 33, (short) 43),
                         SMALLINT,
-                        javaShortObjectInspector),
+                        javaShortObjectInspector,
+                        INT32),
                 // date test case
                 new BloomFilterTypeTestCase(
                         Arrays.asList(ofEpochDay(0), ofEpochDay(325), ofEpochDay(99875553), ofEpochDay(2456524)),
                         Arrays.asList(ofEpochDay(45), ofEpochDay(67439216)),
                         DATE,
-                        javaDateObjectInspector),
+                        javaDateObjectInspector,
+                        INT32),
                 // varbinary test case, variable length binary data.
                 new BloomFilterTypeTestCase(
                         Arrays.asList("hello".getBytes(StandardCharsets.UTF_8), "parquet  ".getBytes(StandardCharsets.UTF_8), "bloom".getBytes(StandardCharsets.UTF_8), "filter".getBytes(StandardCharsets.UTF_8)),
                         Arrays.asList("not".getBytes(StandardCharsets.UTF_8), "exist".getBytes(StandardCharsets.UTF_8), "testcaseX".getBytes(StandardCharsets.UTF_8), "parquet".getBytes(StandardCharsets.UTF_8)),
                         VARBINARY,
-                        javaByteArrayObjectInspector),
-                // uuid test case, represents a UUID
+                        javaByteArrayObjectInspector,
+                        BINARY),
+                // uuid test case, represents a UUID; written as binary here, but read only from a fixed length column, which holds the same bytes
                 new BloomFilterTypeTestCase(
                         Arrays.asList(uuidToBytes(UUID.fromString("783176de-b6c5-4c5a-905d-0460ae103050")), uuidToBytes(UUID.fromString("b1a71c78-bd96-4117-a91a-18671530196a"))),
                         Arrays.asList(uuidToBytes(UUID.fromString("98a5f99c-7adb-4a92-ae10-6d2469d59423")), uuidToBytes(UUID.fromString("19fd9aed-7a93-4ada-8966-f89014f499ec"))),
                         UuidType.UUID,
-                        javaByteArrayObjectInspector));
+                        javaByteArrayObjectInspector,
+                        FIXED_LEN_BYTE_ARRAY));
     }
 
     @ParameterizedTest
@@ -185,17 +197,18 @@ public class TestBloomFilterStore
         try (ParquetTester.TempFile tempFile = new ParquetTester.TempFile("testbloomfilter", ".parquet")) {
             BloomFilterStore bloomFilterStore = generateBloomFilterStore(tempFile, true, typeTestCase.writeValues, typeTestCase.objectInspector);
 
-            TupleDomain<ColumnDescriptor> domain = withColumnDomains(Map.of(columnDescriptor, multipleValues(typeTestCase.sqlType, typeTestCase.matchingValues)));
-            TupleDomainParquetPredicate parquetPredicate = new TupleDomainParquetPredicate(domain, List.of(columnDescriptor), UTC);
+            ColumnDescriptor column = createColumnDescriptor(COLUMN_NAME, typeTestCase.physicalType);
+            TupleDomain<ColumnDescriptor> domain = withColumnDomains(Map.of(column, multipleValues(typeTestCase.sqlType, typeTestCase.matchingValues)));
+            TupleDomainParquetPredicate parquetPredicate = new TupleDomainParquetPredicate(domain, List.of(column), UTC);
             // bloomfilter store has the column, and values match
             assertThat(parquetPredicate.matches(bloomFilterStore, DOMAIN_COMPACTION_THRESHOLD)).isTrue();
 
-            TupleDomain<ColumnDescriptor> domainWithoutMatch = withColumnDomains(Map.of(columnDescriptor, multipleValues(typeTestCase.sqlType, typeTestCase.nonMatchingValues)));
-            TupleDomainParquetPredicate parquetPredicateWithoutMatch = new TupleDomainParquetPredicate(domainWithoutMatch, List.of(columnDescriptor), UTC);
+            TupleDomain<ColumnDescriptor> domainWithoutMatch = withColumnDomains(Map.of(column, multipleValues(typeTestCase.sqlType, typeTestCase.nonMatchingValues)));
+            TupleDomainParquetPredicate parquetPredicateWithoutMatch = new TupleDomainParquetPredicate(domainWithoutMatch, List.of(column), UTC);
             // bloomfilter store has the column, but values not match
             assertThat(parquetPredicateWithoutMatch.matches(bloomFilterStore, DOMAIN_COMPACTION_THRESHOLD)).isFalse();
 
-            ColumnDescriptor columnDescriptor = new ColumnDescriptor(new String[] {"non_exist_path"}, Types.optional(BINARY).named("Test column"), 0, 0);
+            ColumnDescriptor columnDescriptor = createColumnDescriptor("non_exist_path", typeTestCase.physicalType);
             TupleDomain<ColumnDescriptor> domainForColumnWithoutBloomFilter = withColumnDomains(Map.of(columnDescriptor, multipleValues(typeTestCase.sqlType, typeTestCase.nonMatchingValues)));
             TupleDomainParquetPredicate predicateForColumnWithoutBloomFilter = new TupleDomainParquetPredicate(domainForColumnWithoutBloomFilter, List.of(columnDescriptor), UTC);
             // bloomfilter store does not have the column
@@ -310,11 +323,13 @@ public class TestBloomFilterStore
         private final List<Object> writeValues;
         private final Type sqlType;
         private final ObjectInspector objectInspector;
+        private final PrimitiveTypeName physicalType;
 
-        private BloomFilterTypeTestCase(List<Object> writeValues, List<Object> nonMatchingValues, Type sqlType, ObjectInspector objectInspector)
+        private BloomFilterTypeTestCase(List<Object> writeValues, List<Object> nonMatchingValues, Type sqlType, ObjectInspector objectInspector, PrimitiveTypeName physicalType)
         {
             this.sqlType = requireNonNull(sqlType);
             this.objectInspector = requireNonNull(objectInspector);
+            this.physicalType = requireNonNull(physicalType);
             this.writeValues = requireNonNull(writeValues);
 
             this.matchingValues = writeValues.stream()
@@ -333,6 +348,11 @@ public class TestBloomFilterStore
                     .add("sqlType", sqlType)
                     .toString();
         }
+    }
+
+    private static ColumnDescriptor createColumnDescriptor(String name, PrimitiveTypeName physicalType)
+    {
+        return new ColumnDescriptor(new String[] {name}, new PrimitiveType(REQUIRED, physicalType, name), 0, 0);
     }
 
     private static byte[] uuidToBytes(UUID uuid)

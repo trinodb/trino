@@ -270,7 +270,8 @@ public class TupleDomainParquetPredicate
                 continue;
             }
 
-            if (!isBloomFilterSupported(effectivePredicateDomain.getType())) {
+            // the filter holds hashes of the stored values, so only a lookup hashing the same bytes can rule a value out
+            if (!isBloomFilterSupported(effectivePredicateDomain.getType(), column.getPrimitiveType())) {
                 continue;
             }
 
@@ -764,7 +765,8 @@ public class TupleDomainParquetPredicate
     }
 
     /**
-     * Check if the predicateValue might be in the bloomfilter
+     * Check if the predicateValue might be in the bloomfilter. The value is hashed as {@code sqlType},
+     * so the filter must be of a column whose physical type stores it that way.
      *
      * @param bloomFilter parquet bloomfilter.
      * @param predicateValue effective discrete predicate value.
@@ -810,18 +812,24 @@ public class TupleDomainParquetPredicate
         return true;
     }
 
-    private static boolean isBloomFilterSupported(Type type)
+    private static boolean isBloomFilterSupported(Type type, PrimitiveType parquetType)
     {
-        return type == TINYINT ||
-                type == SMALLINT ||
-                type == INTEGER ||
-                type == DATE ||
-                type == BIGINT ||
-                type == DOUBLE ||
-                type == REAL ||
-                type instanceof VarcharType ||
-                type instanceof VarbinaryType ||
-                type instanceof UuidType;
+        return switch (parquetType.getPrimitiveTypeName()) {
+            case INT32 -> type == TINYINT || type == SMALLINT || type == INTEGER || type == DATE;
+            case INT64 -> type == BIGINT;
+            case FLOAT -> type == REAL;
+            case DOUBLE -> type == DOUBLE;
+            case BINARY -> isBinaryBloomFilterSupported(type, parquetType);
+            case FIXED_LEN_BYTE_ARRAY -> isBinaryBloomFilterSupported(type, parquetType) || type instanceof UuidType;
+            case BOOLEAN, INT96 -> false;
+        };
+    }
+
+    private static boolean isBinaryBloomFilterSupported(Type type, PrimitiveType parquetType)
+    {
+        // a decimal read as varchar is formatted as a string, while the filter holds the hash of its stored bytes
+        return type instanceof VarbinaryType ||
+                (type instanceof VarcharType && !(parquetType.getLogicalTypeAnnotation() instanceof DecimalLogicalTypeAnnotation));
     }
 
     private static Optional<Collection<Object>> extractDiscreteValues(int domainCompactionThreshold, ValueSet valueSet)

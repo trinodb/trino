@@ -67,6 +67,7 @@ import org.apache.parquet.io.LocalOutputFile;
 import org.apache.parquet.io.MessageColumnIO;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.apache.parquet.schema.Types;
 import org.joda.time.DateTimeZone;
 import org.junit.jupiter.api.Test;
@@ -1430,6 +1431,65 @@ public class TestParquetReader
             assertThat(values.build()).containsExactly(30L, 40L);
             assertThat(((Count<?>) reader.getMetrics().getMetrics().get(COLUMN_INDEX_ROWS_FILTERED)).getTotal()).isEqualTo(2);
         }
+    }
+
+    @Test
+    public void testBloomFilterLookupAtAnotherWidth(@TempDir Path directory)
+            throws IOException
+    {
+        File int32File = writeIntegersWithBloomFilter(directory.resolve("int32.parquet"), INT32, ImmutableList.of(1L, 2L, 5L));
+        File int64File = writeIntegersWithBloomFilter(directory.resolve("int64.parquet"), INT64, ImmutableList.of(1L, 2L, 5L));
+
+        // The bounds hold 3, so only the bloom filter can prune the row group, which it does for a lookup of the stored integer
+        assertThat(readIntegers(int32File, INTEGER, 3L)).isEmpty();
+        assertThat(readIntegers(int64File, BIGINT, 3L)).isEmpty();
+
+        // but a lookup at another width cannot find even a stored value
+        assertThat(readIntegers(int32File, BIGINT, 1L)).containsExactly(1L, 2L, 5L);
+        assertThat(readIntegers(int64File, INTEGER, 1L)).containsExactly(1L, 2L, 5L);
+    }
+
+    private static File writeIntegersWithBloomFilter(Path file, PrimitiveTypeName physicalType, List<Long> values)
+            throws IOException
+    {
+        MessageType schema = Types.buildMessage()
+                .required(physicalType).named("value")
+                .named("test");
+        try (ParquetWriter<Group> writer = ExampleParquetWriter.builder(new LocalOutputFile(file))
+                .withType(schema)
+                .withWriteMode(OVERWRITE)
+                // the writer leaves out the bloom filter when every data page is dictionary encoded
+                .withDictionaryEncoding(false)
+                .withBloomFilterEnabled(true)
+                .build()) {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            for (long value : values) {
+                Group group = factory.newGroup();
+                if (physicalType == INT32) {
+                    group.append("value", toIntExact(value));
+                }
+                else {
+                    group.append("value", value);
+                }
+                writer.write(group);
+            }
+        }
+        return file.toFile();
+    }
+
+    private static List<Long> readIntegers(File file, Type type, long predicateValue)
+            throws IOException
+    {
+        ImmutableList.Builder<Long> values = ImmutableList.builder();
+        try (ParquetReader reader = createFilteredParquetReader(file, ImmutableList.of(type), ImmutableList.of("value"), TupleDomain.withColumnDomains(ImmutableMap.of("value", Domain.singleValue(type, predicateValue))))) {
+            for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                Block block = page.getBlock(0);
+                for (int position = 0; position < block.getPositionCount(); position++) {
+                    values.add(type.getLong(block, position));
+                }
+            }
+        }
+        return values.build();
     }
 
     private static List<Long> blockValues(Block block)
