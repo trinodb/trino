@@ -20,7 +20,10 @@ import io.trino.Session;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
 import io.trino.metadata.Metadata;
+import io.trino.spi.type.TypeOperators;
+import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Case;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -57,6 +60,7 @@ import static io.trino.matching.Pattern.nonEmpty;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.ir.Booleans.FALSE;
+import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.IrUtils.and;
@@ -65,6 +69,7 @@ import static io.trino.sql.planner.plan.AggregationNode.singleAggregation;
 import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
 import static io.trino.sql.planner.plan.Patterns.Apply.correlation;
 import static io.trino.sql.planner.plan.Patterns.applyNode;
+import static io.trino.type.TypeUtils.equalityMayBeUnknown;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -95,10 +100,13 @@ public class TransformCorrelatedInPredicateToJoin
             .with(nonEmpty(correlation()));
 
     private final Metadata metadata;
+    private final TypeOperators typeOperators;
 
-    public TransformCorrelatedInPredicateToJoin(Metadata metadata)
+    public TransformCorrelatedInPredicateToJoin(PlannerContext plannerContext)
     {
-        this.metadata = requireNonNull(metadata, "metadata is null");
+        requireNonNull(plannerContext, "plannerContext is null");
+        this.metadata = plannerContext.getMetadata();
+        this.typeOperators = plannerContext.getTypeOperators();
     }
 
     @Override
@@ -181,19 +189,24 @@ public class TransformCorrelatedInPredicateToJoin
         Symbol probeSideSymbol = inPredicate.value();
         Symbol buildSideSymbol = inPredicate.reference();
 
+        // `v IN S` is `v = ANY S`: true when `v = s` is true for some `s`, unknown when it is unknown for
+        // some `s`. Besides null values, a comparison of rows or arrays is unknown when it involves null
+        // elements, so for such types join the rows for which the comparison is not false.
+        Expression equal = comparison(metadata, getCharVarcharCoercion(session), ComparisonOperator.EQUAL, probeSideSymbol.toSymbolReference(), buildSideSymbol.toSymbolReference());
+        boolean equalityMayBeUnknown = equalityMayBeUnknown(probeSideSymbol.type(), typeOperators);
         Expression joinExpression = and(
                 or(
                         new IsNull(probeSideSymbol.toSymbolReference()),
-                        comparison(metadata, getCharVarcharCoercion(session), ComparisonOperator.EQUAL, probeSideSymbol.toSymbolReference(), buildSideSymbol.toSymbolReference()),
+                        equalityMayBeUnknown ? new Coalesce(equal, TRUE) : equal,
                         new IsNull(buildSideSymbol.toSymbolReference())),
                 correlationCondition);
 
         JoinNode leftOuterJoin = leftOuterJoin(idAllocator, probeSide, buildSide, joinExpression);
 
         Symbol matchConditionSymbol = symbolAllocator.newSymbol("matchConditionSymbol", BOOLEAN);
-        Expression matchCondition = and(
-                isNotNull(session, probeSideSymbol),
-                isNotNull(session, buildSideSymbol));
+        Expression matchCondition = equalityMayBeUnknown
+                ? new Coalesce(equal, FALSE)
+                : and(isNotNull(session, probeSideSymbol), isNotNull(session, buildSideSymbol));
 
         Symbol nullMatchConditionSymbol = symbolAllocator.newSymbol("nullMatchConditionSymbol", BOOLEAN);
         Expression nullMatchCondition = and(

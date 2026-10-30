@@ -22,6 +22,10 @@ import io.trino.spi.type.TimeType;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TinyintType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperatorDeclaration;
+import io.trino.spi.type.TypeOperators;
+
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
 
 public final class TypeUtils
 {
@@ -42,5 +46,14 @@ public final class TypeUtils
                 type instanceof DateType ||
                 (type instanceof TimestampType timestampType && timestampType.getPrecision() == 6) ||
                 (type instanceof DecimalType decimalType && decimalType.isShort());
+    }
+
+    /// Whether `=` can be unknown for non-null values of the type, as for rows and arrays with null
+    /// elements.
+    public static boolean equalityMayBeUnknown(Type type, TypeOperators typeOperators)
+    {
+        TypeOperatorDeclaration declaration = type.getTypeOperatorDeclaration(typeOperators);
+        return declaration == null || declaration.getEqualOperators().stream()
+                .anyMatch(method -> method.getCallingConvention().getReturnConvention() == NULLABLE_RETURN);
     }
 }

@@ -333,9 +333,10 @@ SELECT * FROM region WHERE name NOT IN ('AMERICA', 'EUROPE');
 ```
 
 When using a subquery to determine the values to use in the comparison, the
-subquery must return a single column and one or more rows. For example, the
-following query returns nation name of countries in regions starting with the
-letter `A`, specifically Africa, America, and Asia:
+subquery returns one value per row, either a single column or, for a row value,
+one column per field. For example, the following query returns nation name of
+countries in regions starting with the letter `A`, specifically Africa,
+America, and Asia:
 
 ```sql
 SELECT nation.name
@@ -346,6 +347,22 @@ WHERE regionkey IN (
   WHERE starts_with(name, 'A')
 )
 ORDER by nation.name;
+```
+
+`IN` returns `true` if the value equals one of the values. Otherwise, it
+returns `null` if a comparison with one of the values is `null`, and `false` if
+none is, including when the subquery returns no rows. A comparison of rows,
+arrays, or maps is `null` when no pair of elements is unequal and some pair
+involves a `NULL`:
+
+```sql
+SELECT 2 IN (SELECT * FROM (VALUES 1, NULL)); -- null
+
+SELECT NULL IN (SELECT 1 WHERE false); -- false
+
+SELECT (2, 7) IN (SELECT 2, NULL); -- null
+
+SELECT (2, 7) NOT IN (SELECT 3, NULL); -- true
 ```
 
 (match-predicate)=
