@@ -71,6 +71,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static io.airlift.units.Duration.nanosSince;
 import static io.trino.SystemSessionProperties.IGNORE_DOWNSTREAM_PREFERENCES;
+import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
@@ -4717,6 +4718,23 @@ public abstract class AbstractTestEngineOnlyQueries
         assertQuery(
                 "SELECT count(*) FROM customer WHERE NOT EXISTS(SELECT * FROM orders WHERE orders.custkey=customer.custkey)",
                 "VALUES 500");
+    }
+
+    @Test
+    public void testInPredicateWithNestedNullsPartitioned()
+    {
+        // a probe value and a build value whose comparison is unknown can hash to different nodes
+        Session session = Session.builder(getSession())
+                .setSystemProperty(JOIN_DISTRIBUTION_TYPE, "PARTITIONED")
+                .build();
+        assertQuery(
+                session,
+                "SELECT count(*), count_if(x IS NULL) FROM (SELECT ARRAY[n.nationkey, 1] IN (SELECT ARRAY[r.nationkey, CAST(NULL AS bigint)] FROM nation r) x FROM nation n)",
+                "VALUES (25, 25)");
+        assertQuery(
+                session,
+                "SELECT count(*), count_if(x IS NULL) FROM (SELECT ROW(n.nationkey, BIGINT '1') NOT IN (SELECT r.nationkey, CAST(NULL AS bigint) FROM nation r) x FROM nation n)",
+                "VALUES (25, 25)");
     }
 
     @Test

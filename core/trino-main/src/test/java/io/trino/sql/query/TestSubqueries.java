@@ -1615,6 +1615,53 @@ public class TestSubqueries
     }
 
     @Test
+    public void testInPredicateWithNullElements()
+    {
+        // `v IN S` is `v = ANY S` (ISO/IEC 9075-2, 8.4): unknown when `v = s` is unknown for some `s`,
+        // which a row or array comparison is when elements that are not unequal include a null.
+        assertThat(assertions.query("SELECT (2, CAST(NULL AS integer)) IN (SELECT 2, CAST(NULL AS integer))"))
+                .matches("VALUES CAST(NULL AS boolean)");
+        assertThat(assertions.query("SELECT (2, CAST(NULL AS integer)) IN (SELECT 2, 5)"))
+                .matches("VALUES CAST(NULL AS boolean)");
+        assertThat(assertions.query("SELECT (2, CAST(NULL AS integer)) IN (SELECT 3, 5)"))
+                .matches("VALUES false");
+        assertThat(assertions.query("SELECT (1, 2) IN (SELECT 1, CAST(NULL AS integer))"))
+                .matches("VALUES CAST(NULL AS boolean)");
+        assertThat(assertions.query("SELECT (1, 2) IN (VALUES (1, 2), (1, CAST(NULL AS integer)))"))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT (2, CAST(NULL AS integer)) IN (SELECT 2, CAST(NULL AS integer) WHERE false)"))
+                .matches("VALUES false");
+        assertThat(assertions.query("SELECT ARRAY[2, CAST(NULL AS integer)] IN (SELECT ARRAY[2, CAST(NULL AS integer)])"))
+                .matches("VALUES CAST(NULL AS boolean)");
+        assertThat(assertions.query("SELECT ARRAY[2, 3] IN (SELECT ARRAY[2, CAST(NULL AS integer)])"))
+                .matches("VALUES CAST(NULL AS boolean)");
+        assertThat(assertions.query("SELECT ARRAY[2, 3] IN (SELECT ARRAY[2, 3, CAST(NULL AS integer)])"))
+                .matches("VALUES false");
+        assertThat(assertions.query("SELECT (2, 7) NOT IN (SELECT 2, CAST(NULL AS integer))"))
+                .matches("VALUES CAST(NULL AS boolean)");
+        assertThat(assertions.query("SELECT x FROM (VALUES (2, 7), (3, 7)) t(x, y) WHERE (x, y) NOT IN (SELECT 2, CAST(NULL AS integer))"))
+                .matches("VALUES 3");
+        // correlated, with the same semantics
+        assertThat(assertions.query("SELECT (t.a, t.b) IN (SELECT x, y FROM (VALUES (2, 5)) u(x, y) WHERE u.x = t.a) FROM (VALUES (2, CAST(NULL AS integer))) t(a, b)"))
+                .matches("VALUES CAST(NULL AS boolean)");
+        assertThat(assertions.query("SELECT (t.a, t.b) IN (SELECT x, y FROM (VALUES (2, CAST(NULL AS integer))) u(x, y) WHERE u.x = t.a) FROM (VALUES (2, 7)) t(a, b)"))
+                .matches("VALUES CAST(NULL AS boolean)");
+        assertThat(assertions.query("SELECT (t.a, t.b) IN (SELECT x, y FROM (VALUES (2, 7), (2, CAST(NULL AS integer))) u(x, y) WHERE u.x = t.a) FROM (VALUES (2, 7)) t(a, b)"))
+                .matches("VALUES true");
+        // a row without null elements keeps the membership of its elements, as for NaN
+        assertThat(assertions.query("SELECT (nan(), 1) IN (SELECT nan(), 1)"))
+                .matches("VALUES true");
+
+        // NaN makes the comparison of a value with itself false, which must not hide its null element
+        assertThat(assertions.query("SELECT ARRAY[nan(), NULL] IN (SELECT ARRAY[NULL, nan()])"))
+                .matches("VALUES CAST(NULL AS boolean)");
+        assertThat(assertions.query("SELECT MAP(ARRAY[1], ARRAY[CAST(NULL AS integer)]) IN (SELECT MAP(ARRAY[1], ARRAY[2]))"))
+                .matches("VALUES CAST(NULL AS boolean)");
+        assertThat(assertions.query("SELECT MAP(ARRAY[1], ARRAY[2]) IN (SELECT MAP(ARRAY[1], ARRAY[3]))"))
+                .matches("VALUES false");
+    }
+
+    @Test
     public void testInPredicate()
     {
         assertThat(assertions.query(
@@ -1832,15 +1879,13 @@ public class TestSubqueries
                         "FROM (VALUES (1, ROW(1, 0)), (2, ROW(1, 0)), (3, ROW(1, 0))) t(k, x)"))
                 .matches("VALUES (1, CAST(NULL AS boolean)), (2, true), (3, false)");
 
-        // TODO https://github.com/trinodb/trino/issues/7798 should be NULL
         assertThat(assertions.query(
                 "SELECT ROW(1, CAST(NULL AS integer)) = ANY (VALUES (1, 2), (1, 3))"))
-                .matches("VALUES false");
+                .matches("VALUES CAST(NULL AS boolean)");
 
-        // TODO https://github.com/trinodb/trino/issues/7798 should be NULL
         assertThat(assertions.query(
                 "SELECT ROW(1, CAST(NULL AS integer)) <> ALL (VALUES (1, 2), (1, 3))"))
-                .matches("VALUES true");
+                .matches("VALUES CAST(NULL AS boolean)");
     }
 
     @Test
@@ -1894,10 +1939,9 @@ public class TestSubqueries
                         "FROM (SELECT approx_set(x) h, x FROM (VALUES 1, 2) v(x) GROUP BY x)"))
                 .matches("VALUES (BIGINT '1', false), (BIGINT '1', false)");
 
-        // TODO https://github.com/trinodb/trino/issues/7798 should be NULL
         assertThat(assertions.query(
                 "SELECT ARRAY[CAST(NULL AS integer)] = ANY (VALUES ARRAY[2], ARRAY[3])"))
-                .matches("VALUES false");
+                .matches("VALUES CAST(NULL AS boolean)");
     }
 
     @Test

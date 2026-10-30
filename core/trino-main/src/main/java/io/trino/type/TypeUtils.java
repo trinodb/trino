@@ -27,8 +27,11 @@ import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.TinyintType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperatorDeclaration;
+import io.trino.spi.type.TypeOperators;
 import io.trino.spi.type.VariantType;
 
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
 import static io.trino.spi.type.TypeUtils.containsType;
 
 public final class TypeUtils
@@ -68,5 +71,14 @@ public final class TypeUtils
                 element instanceof JsonType ||
                 element instanceof VariantType ||
                 element instanceof MapType);
+    }
+
+    /// Whether `=` can be unknown for non-null values of the type, as for rows and arrays with null
+    /// elements.
+    public static boolean equalityMayBeUnknown(Type type, TypeOperators typeOperators)
+    {
+        TypeOperatorDeclaration declaration = type.getTypeOperatorDeclaration(typeOperators);
+        return declaration == null || declaration.getEqualOperators().stream()
+                .anyMatch(method -> method.getCallingConvention().getReturnConvention() == NULLABLE_RETURN);
     }
 }

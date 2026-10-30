@@ -196,25 +196,13 @@ public class HashSemiJoinOperator
         BlockBuilder blockBuilder = BOOLEAN.createFixedSizeBlockBuilder(keys.getPositionCount());
 
         Block probeBlock = keys.copyRegion(0, keys.getPositionCount());
-        boolean probeMayHaveNull = probeBlock.mayHaveNull();
-
         for (int position = 0; position < probeBlock.getPositionCount(); position++) {
-            if (probeMayHaveNull && probeBlock.isNull(position)) {
-                if (channelSet.isEmpty()) {
-                    BOOLEAN.writeBoolean(blockBuilder, false);
-                }
-                else {
-                    blockBuilder.appendNull();
-                }
+            Boolean in = channelSet.in(probeBlock, position);
+            if (in == null) {
+                blockBuilder.appendNull();
             }
             else {
-                boolean contains = channelSet.contains(probeBlock, position);
-                if (!contains && channelSet.containsNull()) {
-                    blockBuilder.appendNull();
-                }
-                else {
-                    BOOLEAN.writeBoolean(blockBuilder, contains);
-                }
+                BOOLEAN.writeBoolean(blockBuilder, in);
             }
         }
         return blockBuilder.build();

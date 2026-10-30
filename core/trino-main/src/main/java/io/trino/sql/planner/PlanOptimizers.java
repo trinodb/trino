@@ -570,7 +570,7 @@ public class PlanOptimizers
                         ImmutableSet.of(
                                 new ImplementLimitWithTies(metadata), // must be run after DecorrelateUnnest
                                 new RemoveUnreferencedScalarApplyNodes(),
-                                new TransformCorrelatedInPredicateToJoin(metadata), // must be run after columnPruningOptimizer
+                                new TransformCorrelatedInPredicateToJoin(plannerContext), // must be run after columnPruningOptimizer
                                 new TransformCorrelatedScalarSubquery(metadata), // must be run after TransformCorrelatedAggregation rules
                                 new TransformCorrelatedJoinToJoin(plannerContext),
                                 new ImplementFilteredAggregations())),
@@ -903,7 +903,7 @@ public class PlanOptimizers
                         new DetermineJoinDistributionType(costComparator, taskCountEstimator), // Must run before AddExchanges
                         // Must run before AddExchanges and after ReplicateSemiJoinInDelete
                         // to avoid temporarily having an invalid plan
-                        new DetermineSemiJoinDistributionType(costComparator, taskCountEstimator))));
+                        new DetermineSemiJoinDistributionType(costComparator, taskCountEstimator, plannerContext.getTypeOperators()))));
 
         builder.add(new IterativeOptimizer(
                 "PushJoinIntoTableScan",
