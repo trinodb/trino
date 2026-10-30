@@ -53,6 +53,7 @@ import org.apache.parquet.io.ParquetDecodingException;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
+import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
 import org.joda.time.DateTimeZone;
@@ -369,6 +370,11 @@ public class TupleDomainParquetPredicate
     {
         checkArgument(minimums.size() == maximums.size(), "Expected minimums and maximums to have the same size");
 
+        // The bounds of an unsigned integer follow unsigned order, but the reader returns the stored bits as a signed value,
+        // so bounds on both sides of the sign bit arrive as a non-negative minimum and a negative maximum.
+        // TODO https://github.com/trinodb/trino/issues/31908 these bounds must change if the reader returns unsigned values
+        boolean unsignedInteger = column.getPrimitiveType().getLogicalTypeAnnotation() instanceof IntLogicalTypeAnnotation annotation && !annotation.isSigned();
+
         if (type.equals(BOOLEAN)) {
             boolean hasTrueValues = minimums.stream().anyMatch(value -> (boolean) value) || maximums.stream().anyMatch(value -> (boolean) value);
             boolean hasFalseValues = minimums.stream().anyMatch(value -> !(boolean) value) || maximums.stream().anyMatch(value -> !(boolean) value);
@@ -390,7 +396,7 @@ public class TupleDomainParquetPredicate
             for (int i = 0; i < minimums.size(); i++) {
                 long min = asLong(minimums.get(i));
                 long max = asLong(maximums.get(i));
-                if (isStatisticsOverflow(type, min, max)) {
+                if (isStatisticsOverflow(type, min, max) || (unsignedInteger && min >= 0 && max < 0)) {
                     return Domain.create(ValueSet.all(type), hasNullValue);
                 }
 
@@ -416,6 +422,10 @@ public class TupleDomainParquetPredicate
                     if (isStatisticsOverflow(type, minValue, maxValue)) {
                         return Domain.create(ValueSet.all(type), hasNullValue);
                     }
+                    if (unsignedInteger && minValue >= 0 && maxValue < 0) {
+                        // values between these bounds can overflow the decimal, and a coercion to a narrower decimal reads them as null
+                        return Domain.all(type);
+                    }
 
                     rangesBuilder.addRangeInclusive(minValue, maxValue);
                 }
@@ -424,6 +434,9 @@ public class TupleDomainParquetPredicate
                 for (int i = 0; i < minimums.size(); i++) {
                     Int128 minValue = getLongDecimal(minimums.get(i), decimalType, column);
                     Int128 maxValue = getLongDecimal(maximums.get(i), decimalType, column);
+                    if (unsignedInteger && !minValue.isNegative() && maxValue.isNegative()) {
+                        return Domain.create(ValueSet.all(type), hasNullValue);
+                    }
 
                     rangesBuilder.addRangeInclusive(minValue, maxValue);
                 }
