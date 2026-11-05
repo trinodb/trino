@@ -133,6 +133,21 @@ public class TestExpressions
     }
 
     @Test
+    public void testInSelfMatchWithNaN()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT x IN (x, y), a IN (a, b)
+                FROM UNNEST(
+                    ARRAY[1e0, nan()],
+                    ARRAY[2e0, 2e0],
+                    ARRAY[ARRAY[1e0], ARRAY[nan()]],
+                    ARRAY[ARRAY[2e0], ARRAY[2e0]]) t(x, y, a, b)
+                """))
+                .matches("VALUES (true, true), (false, false)");
+    }
+
+    @Test
     public void testInShortCircuit()
     {
         // Because of the non-deterministic expression `rand()` referenced twice
