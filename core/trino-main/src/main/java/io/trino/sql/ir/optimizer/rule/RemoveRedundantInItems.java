@@ -36,6 +36,7 @@ import java.util.Set;
 
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.function.OperatorType.INDETERMINATE;
+import static io.trino.spi.type.TypeUtils.containsTypeWithNaN;
 import static io.trino.sql.ir.Booleans.NULL_BOOLEAN;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.IrExpressions.comparison;
@@ -82,7 +83,7 @@ public class RemoveRedundantInItems
                 }
 
                 if (isDeterministic(item)) {
-                    exactMatchFound = exactMatchFound || value.equals(item);
+                    exactMatchFound = exactMatchFound || (value.equals(item) && !containsTypeWithNaN(value.type()));
                     seen.add(item);
                 }
             }
