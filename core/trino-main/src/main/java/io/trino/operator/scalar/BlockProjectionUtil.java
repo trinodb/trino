@@ -20,13 +20,17 @@ import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
 import jakarta.annotation.Nullable;
 
+import java.util.Arrays;
 import java.util.Optional;
 
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static java.lang.Math.toIntExact;
 
 final class BlockProjectionUtil
 {
+    static final int MAX_INITIAL_RESULT_SIZE = 1 << 20;
+
     private BlockProjectionUtil() {}
 
     static boolean isNullRun(@Nullable Block block)
@@ -63,5 +67,23 @@ final class BlockProjectionUtil
             }
         }
         return new VariableWidthBlock(positionCount, Slices.wrappedBuffer(result), resultOffsets, compactValidBitmap(resultIsValid, positionCount));
+    }
+
+    static byte[] ensureCapacity(byte[] buffer, long capacity)
+    {
+        if (capacity <= buffer.length) {
+            return buffer;
+        }
+        long grownCapacity = Math.min((long) buffer.length + (buffer.length >> 1), Integer.MAX_VALUE - 8L);
+        return Arrays.copyOf(buffer, toIntExact(Math.max(capacity, grownCapacity)));
+    }
+
+    static Block buildVariableWidthBlock(byte[] buffer, int size, int[] resultOffsets, @Nullable long[] resultIsValid, int positionCount)
+    {
+        if (buffer.length > 2L * size) {
+            // The block retains the whole buffer, so drop the unused part when it is larger than the result
+            buffer = Arrays.copyOf(buffer, size);
+        }
+        return new VariableWidthBlock(positionCount, Slices.wrappedBuffer(buffer, 0, size), resultOffsets, compactValidBitmap(resultIsValid, positionCount));
     }
 }
