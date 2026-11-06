@@ -13,6 +13,7 @@
  */
 package io.trino.operator.scalar;
 
+import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
@@ -22,6 +23,7 @@ import jakarta.annotation.Nullable;
 import java.util.Optional;
 
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 
 final class BlockProjectionUtil
 {
@@ -35,6 +37,12 @@ final class BlockProjectionUtil
     static boolean isNonNullRun(@Nullable Block block)
     {
         return block instanceof RunLengthEncodedBlock run && !run.isNull(0);
+    }
+
+    @Nullable
+    static Slice constantSlice(@Nullable Block block)
+    {
+        return block instanceof RunLengthEncodedBlock run && !run.isNull(0) ? VARCHAR.getSlice(run, 0) : null;
     }
 
     static Optional<long[]> compactValidBitmap(@Nullable long[] valueIsValid, int positionCount)
