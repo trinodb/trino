@@ -13,8 +13,10 @@
  */
 package io.trino.operator.scalar;
 
+import io.airlift.slice.Slices;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.VariableWidthBlock;
 import jakarta.annotation.Nullable;
 
 import java.util.Optional;
@@ -24,6 +26,11 @@ import static io.trino.spi.block.Bitmap.hasUnsetBit;
 final class BlockProjectionUtil
 {
     private BlockProjectionUtil() {}
+
+    static boolean isNullRun(@Nullable Block block)
+    {
+        return block instanceof RunLengthEncodedBlock run && run.isNull(0);
+    }
 
     static boolean isNonNullRun(@Nullable Block block)
     {
@@ -36,5 +43,17 @@ final class BlockProjectionUtil
             return Optional.empty();
         }
         return Optional.of(valueIsValid);
+    }
+
+    static Block buildSlicePartsBlock(byte[] sourceBytes, int[] partStarts, int[] resultOffsets, @Nullable long[] resultIsValid, int positionCount)
+    {
+        byte[] result = new byte[resultOffsets[positionCount]];
+        for (int index = 0; index < positionCount; index++) {
+            int length = resultOffsets[index + 1] - resultOffsets[index];
+            if (length > 0) {
+                System.arraycopy(sourceBytes, partStarts[index], result, resultOffsets[index], length);
+            }
+        }
+        return new VariableWidthBlock(positionCount, Slices.wrappedBuffer(result), resultOffsets, compactValidBitmap(resultIsValid, positionCount));
     }
 }

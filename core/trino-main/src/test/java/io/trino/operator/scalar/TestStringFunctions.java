@@ -17,13 +17,16 @@ import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.metadata.InternalFunctionBundle;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.SqlVarbinary;
@@ -55,7 +58,9 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.dictionaryOverRegion;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.sliceBlock;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.util.StructuralTestUtil.mapType;
 import static java.util.Collections.nCopies;
@@ -2792,5 +2797,63 @@ public class TestStringFunctions
     private static Block varcharBlock(IntPredicate isNull, IntFunction<String> value)
     {
         return ColumnarProjectionAssertions.varcharBlock(POSITION_COUNT, isNull, value);
+    }
+
+    @Test
+    public void testColumnarSubstring()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> switch (position % 3) {
+            case 0 -> "Żółw-value-" + position;
+            case 1 -> "";
+            default -> "value-" + position;
+        });
+        for (Block values : ImmutableList.of(input, region(VARCHAR, input), unicodeBlock())) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("substr", new Reference(VARCHAR, "input"), new Constant(BIGINT, 3L)),
+                    new Input("input", VARCHAR, values));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("substring", new Reference(VARCHAR, "input"), new Constant(BIGINT, -4L), new Constant(BIGINT, 2L)),
+                    new Input("input", VARCHAR, values));
+        }
+        // null constant arguments make every result null
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("substr", new Reference(VARCHAR, "input"), new Constant(BIGINT, null)),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("substr", new Reference(VARCHAR, "input"), new Constant(BIGINT, 1L), new Constant(BIGINT, null)),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("substr", new Reference(VARCHAR, "input"), new Reference(BIGINT, "start"), new Reference(BIGINT, "length")),
+                new Input("input", VARCHAR, input),
+                new Input("start", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 2, position -> (position % 9) - 4)),
+                new Input("length", BIGINT, longBlock(POSITION_COUNT, position -> position % 13 == 7, position -> (position % 5) - 1)));
+    }
+
+    @Test
+    public void testColumnarSubstringOfLargeRun()
+    {
+        // the lengths of the selected values add up to more than the largest array, while every substring is empty
+        int positionCount = 2048;
+        Slice value = utf8Slice("a".repeat(1 << 20));
+        Block input = RunLengthEncodedBlock.create(VARCHAR, value, positionCount);
+        Block start = RunLengthEncodedBlock.create(BIGINT, 1L, positionCount);
+        Block length = RunLengthEncodedBlock.create(BIGINT, 0L, positionCount);
+
+        Block result = SubstringBlockProjection.project(SelectedPositions.positionsRange(0, positionCount), input, start, length);
+
+        assertThat(result.getPositionCount()).isEqualTo(positionCount);
+        for (int position = 0; position < positionCount; position++) {
+            assertThat(VARCHAR.getSlice(result, position).length()).isEqualTo(0);
+        }
+    }
+
+    private static Block unicodeBlock()
+    {
+        // the Deseret letters are supplementary code points, and the bytes are not valid UTF-8
+        return sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> switch (position % 3) {
+            case 0 -> utf8Slice("\uD801\uDC28\uD801\uDC00-Ab-" + position);
+            case 1 -> Slices.wrappedBuffer((byte) 'A', (byte) 0xFF, (byte) ' ', (byte) 'b', (byte) 0xC3);
+            default -> utf8Slice(" Ascii-" + position + " ");
+        });
     }
 }
