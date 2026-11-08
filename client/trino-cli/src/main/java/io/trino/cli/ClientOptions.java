@@ -32,8 +32,10 @@ import java.io.Console;
 import java.lang.annotation.Retention;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.file.Path;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -89,6 +91,7 @@ import static io.trino.jdbc.TrinoConnectionProperty.TIMEOUT;
 import static io.trino.jdbc.TrinoConnectionProperty.TIMEZONE;
 import static io.trino.jdbc.TrinoConnectionProperty.TRACE_TOKEN;
 import static io.trino.jdbc.TrinoConnectionProperty.USER;
+import static java.lang.String.format;
 import static java.lang.annotation.RetentionPolicy.RUNTIME;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
@@ -104,10 +107,10 @@ public class ClientOptions
     static final String TRINO_JDBC_URL_PREFIX = "jdbc:trino:";
     static final String DEBUG_OPTION_NAME = "--debug";
 
-    @Parameters(paramLabel = "URL", description = "Trino server URL, or a JDBC URL for a driver available on the class path", arity = "0..1")
+    @Parameters(paramLabel = "URL", description = "Trino server URL, or a JDBC URL for a driver on the class path or supplied with --driver-path", arity = "0..1")
     public Optional<String> url;
 
-    @Option(names = "--server", paramLabel = "<server>", description = "Trino server location, or a JDBC URL for a driver available on the class path (default: " + SERVER_DEFAULT + ")")
+    @Option(names = "--server", paramLabel = "<server>", description = "Trino server location, or a JDBC URL for a driver on the class path or supplied with --driver-path (default: " + SERVER_DEFAULT + ")")
     public Optional<String> server;
 
     @PropertyMapping(KERBEROS_SERVICE_PRINCIPAL_PATTERN)
@@ -343,6 +346,15 @@ public class ClientOptions
     @Option(names = "--agent-max-cell-width", paramLabel = "<characters>", description = "Maximum width of a value in the AGENT output format; 0 or less for unlimited (default: ${DEFAULT-VALUE})")
     public int agentMaxCellWidth = AgentLimits.DEFAULT_MAX_CELL_WIDTH;
 
+    @Option(names = "--driver-path", paramLabel = "<path>", description = "JAR file, or directory with JAR files, of the JDBC driver for a URL of a database other than Trino (option can be used multiple times)")
+    public List<Path> driverPaths = new ArrayList<>();
+
+    @Option(names = "--driver-class", paramLabel = "<class>", description = "Class name of the JDBC driver, for drivers that are not registered as a service")
+    public Optional<String> driverClass;
+
+    @Option(names = "--connection-property", paramLabel = "<property>", description = "JDBC driver connection property (option can be used multiple times; format is key=value)")
+    public Map<String, String> connectionProperties = new LinkedHashMap<>();
+
     public enum OutputFormat
     {
         AGENT,
@@ -412,10 +424,31 @@ public class ClientOptions
             if (url.isPresent() && server.isPresent()) {
                 throw new IllegalArgumentException("Using both the URL parameter and the --server option is not allowed");
             }
-            return DriverManagerConnectionFactory.create(this, jdbcUrl.get(), restrictedProperties);
+            return DriverConnectionFactory.create(this, jdbcUrl.get(), restrictedProperties);
         }
 
+        if (!driverPaths.isEmpty() || driverClass.isPresent()) {
+            throw new IllegalArgumentException("Options '--driver-path' and '--driver-class' can only be used with JDBC URLs of databases other than Trino");
+        }
         return TrinoConnectionFactory.create(this, restrictedProperties);
+    }
+
+    Map<String, String> getConnectionProperties(Map<String, String> restrictedProperties)
+    {
+        for (String property : connectionProperties.keySet()) {
+            if (property.equals(PASSWORD.getKey()) || property.equals(OAUTH2_CLIENT_SECRET.getKey())) {
+                throw new IllegalArgumentException(format(
+                        "Connection property '%s' cannot be set with the --connection-property option, use the --password or --oauth2-client-secret option instead",
+                        property));
+            }
+            if (restrictedProperties.containsKey(property)) {
+                throw new IllegalArgumentException(format(
+                        "Connection property '%s' cannot be set with the --connection-property option when option '%s' is set",
+                        property,
+                        restrictedProperties.get(property)));
+            }
+        }
+        return connectionProperties;
     }
 
     private static boolean isNonTrinoJdbcUrl(String url)

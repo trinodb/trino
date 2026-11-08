@@ -178,10 +178,13 @@ public class TestQueryRunner
 
     @Test
     public void testStartupFailureClosesConnectionFactory()
+            throws SQLException
     {
         Console console = new Console();
         RecordingConnectionFactory factory = new RecordingConnectionFactory(
-                new DriverManagerConnectionFactory("jdbc:h2:mem:", new Properties(), Optional.empty(), Optional.of("missing")));
+                DriverConnectionFactory.builder("jdbc:h2:mem:")
+                        .setSchema(Optional.of("missing"))
+                        .build());
         console.clientOptions = new ClientOptions()
         {
             @Override

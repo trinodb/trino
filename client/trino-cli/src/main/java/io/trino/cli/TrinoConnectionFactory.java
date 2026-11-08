@@ -104,7 +104,7 @@ class TrinoConnectionFactory
 
     static TrinoConnectionFactory create(ClientOptions options, Map<String, String> restrictedProperties)
     {
-        return new TrinoConnectionFactory(toJdbcUrl(options, restrictedProperties), toConnectionProperties(options), options.clientRequestTimeout);
+        return new TrinoConnectionFactory(toJdbcUrl(options, restrictedProperties), toConnectionProperties(options, restrictedProperties), options.clientRequestTimeout);
     }
 
     @Override
@@ -158,7 +158,7 @@ class TrinoConnectionFactory
     /**
      * Returns the Trino JDBC driver connection properties set by options, in the format of the driver.
      */
-    static Properties toConnectionProperties(ClientOptions options)
+    static Properties toConnectionProperties(ClientOptions options, Map<String, String> restrictedProperties)
     {
         Set<String> urlProperties = NonRegisteringTrinoDriver.getExplicitPropertyNames(options.getServerUri());
         Properties properties = new Properties();
@@ -246,6 +246,8 @@ class TrinoConnectionFactory
         if (!urlProperties.contains(SSL.getKey())) {
             isSecureScheme(options.getServerUri()).ifPresent(secure -> properties.setProperty(SSL.getKey(), String.valueOf(secure)));
         }
+        // explicit properties override the defaults set above
+        properties.putAll(options.getConnectionProperties(restrictedProperties));
         return properties;
     }
 
