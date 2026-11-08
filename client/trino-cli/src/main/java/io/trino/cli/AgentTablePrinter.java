@@ -14,7 +14,6 @@
 package io.trino.cli;
 
 import com.google.common.hash.Hasher;
-import io.trino.client.Column;
 
 import java.io.IOException;
 import java.io.Writer;
@@ -101,7 +100,7 @@ public class AgentTablePrinter
         this.stopEarly = stopEarly;
         this.queryCompleted = requireNonNull(queryCompleted, "queryCompleted is null");
         List<String> names = columns.stream()
-                .map(column -> escape(truncate(column.getName()) + ":" + truncate(column.getType())))
+                .map(column -> escape(truncate(column.getName()) + ":" + truncate(column.getTypeName())))
                 .collect(toImmutableList());
         this.headerLines = List.of(
                 "|" + String.join("|", names) + "|",
@@ -128,7 +127,7 @@ public class AgentTablePrinter
         Hasher schemaHasher = murmur3_128().newHasher();
         for (Column column : columns) {
             putString(schemaHasher, column.getName());
-            putString(schemaHasher, column.getType());
+            putString(schemaHasher, column.getTypeName());
         }
         this.hash = schemaHasher.hash().asLong();
     }

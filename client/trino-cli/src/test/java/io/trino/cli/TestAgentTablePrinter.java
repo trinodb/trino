@@ -14,7 +14,6 @@
 package io.trino.cli;
 
 import com.google.common.collect.ImmutableList;
-import io.trino.client.Column;
 import org.junit.jupiter.api.Test;
 
 import java.io.StringWriter;
@@ -27,8 +26,8 @@ import static io.trino.cli.AgentTablePrinter.EARLY_STOP_ROWS;
 import static io.trino.cli.TestMarkdownTablePrinter.column;
 import static io.trino.cli.TestMarkdownTablePrinter.row;
 import static io.trino.cli.TestMarkdownTablePrinter.rows;
-import static io.trino.client.ClientStandardTypes.BIGINT;
-import static io.trino.client.ClientStandardTypes.VARCHAR;
+import static java.sql.Types.BIGINT;
+import static java.sql.Types.VARCHAR;
 import static java.util.Collections.reverse;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
