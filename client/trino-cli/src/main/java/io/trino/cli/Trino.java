@@ -86,14 +86,16 @@ public final class Trino
     public static String formatCliErrorMessage(Throwable throwable, Theme theme, boolean debug)
     {
         AttributedStringBuilder builder = new AttributedStringBuilder();
-        if (debug) {
-            builder.append(throwable.getClass().getName()).append(": ");
+        String className = throwable.getClass().getName();
+        String message = throwable.getMessage();
+        if (debug && message != null) {
+            builder.append(className).append(": ");
         }
 
-        builder.append(throwable.getMessage(), theme.cliError());
+        builder.append(requireNonNullElse(message, className), theme.cliError());
 
         if (debug) {
-            String messagePattern = quote(throwable.getClass().getName() + ": " + throwable.getMessage());
+            String messagePattern = quote(message == null ? className : className + ": " + message);
             String stackTraceWithoutMessage = getStackTraceAsString(throwable).replaceFirst(messagePattern, "");
             builder.append(stackTraceWithoutMessage);
         }

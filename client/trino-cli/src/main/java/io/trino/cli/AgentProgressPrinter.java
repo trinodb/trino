@@ -13,11 +13,11 @@
  */
 package io.trino.cli;
 
-import io.trino.client.QueryStatusInfo;
-import io.trino.client.StatementStats;
+import io.trino.jdbc.QueryStats;
 
 import java.io.Closeable;
 import java.io.PrintStream;
+import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -47,14 +47,15 @@ final class AgentProgressPrinter
         return thread;
     });
 
-    private final Supplier<QueryStatusInfo> status;
+    private final Supplier<Optional<QueryStats>> status;
     private final PrintStream out;
     private final ScheduledFuture<?> task;
 
     /**
      * Starts printing after the first interval, which is also the time between lines.
+     * Nothing is printed while the status is empty, like for drivers that do not report progress.
      */
-    AgentProgressPrinter(Supplier<QueryStatusInfo> status, PrintStream out, long intervalMillis)
+    AgentProgressPrinter(Supplier<Optional<QueryStats>> status, PrintStream out, long intervalMillis)
     {
         this.status = requireNonNull(status, "status is null");
         this.out = requireNonNull(out, "out is null");
@@ -74,11 +75,10 @@ final class AgentProgressPrinter
         }
     }
 
-    static String describe(QueryStatusInfo info)
+    static String describe(QueryStats stats)
     {
-        StatementStats stats = info.getStats();
         StringBuilder line = new StringBuilder("progress: ")
-                .append(format("query_id=%s state=%s", info.getId(), stats.getState()));
+                .append(format("query_id=%s state=%s", stats.getQueryId(), stats.getState()));
         OptionalDouble percentage = stats.getProgressPercentage();
         if (percentage.isPresent()) {
             // cap at 99%, because a query that is still running should not say it is done
@@ -95,7 +95,7 @@ final class AgentProgressPrinter
     private void print()
     {
         try {
-            out.println(describe(status.get()));
+            status.get().ifPresent(stats -> out.println(describe(stats)));
         }
         catch (RuntimeException e) {
             // never let the progress end the query, and keep trying
