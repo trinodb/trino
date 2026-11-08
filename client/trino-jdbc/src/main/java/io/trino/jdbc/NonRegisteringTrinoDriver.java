@@ -13,6 +13,7 @@
  */
 package io.trino.jdbc;
 
+import io.trino.client.spooling.encoding.QueryDataDecoders;
 import io.trino.client.uri.HttpClientFactory;
 import okhttp3.Call;
 import okhttp3.ConnectionPool;
@@ -26,6 +27,7 @@ import java.sql.Driver;
 import java.sql.DriverPropertyInfo;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.util.List;
 import java.util.Properties;
 import java.util.logging.Logger;
 
@@ -109,6 +111,14 @@ public class NonRegisteringTrinoDriver
             throw new SQLException("URL is null");
         }
         return TrinoDriverUri.acceptsURL(url);
+    }
+
+    /**
+     * Returns the encodings of the spooling protocol supported by the driver, in the order of preference.
+     */
+    public static List<String> getSupportedEncodings()
+    {
+        return List.copyOf(QueryDataDecoders.getSupportedEncodings());
     }
 
     @Override
