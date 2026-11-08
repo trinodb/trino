@@ -64,10 +64,14 @@ public class RemoveRedundantInItems
         }
 
         CharVarcharCoercion charVarcharCoercion = getCharVarcharCoercion(session);
+        if (list.contains(value) && isDeterministic(value) && !containsTypeWithNaN(value.type())) {
+            ResolvedFunction indeterminate = metadata.resolveOperator(charVarcharCoercion, INDETERMINATE, ImmutableList.of(value.type()));
+            return Optional.of(ifExpression(new Call(indeterminate, ImmutableList.of(value)), NULL_BOOLEAN, TRUE));
+        }
+
         List<Expression> cannotFail = new ArrayList<>();
         List<Expression> mayFail = new ArrayList<>();
 
-        boolean exactMatchFound = false;
         boolean removed = false;
         Set<Expression> seen = new HashSet<>();
         for (Expression item : list) {
@@ -83,15 +87,9 @@ public class RemoveRedundantInItems
                 }
 
                 if (isDeterministic(item)) {
-                    exactMatchFound = exactMatchFound || (value.equals(item) && !containsTypeWithNaN(value.type()));
                     seen.add(item);
                 }
             }
-        }
-
-        if (exactMatchFound && mayFail.isEmpty()) {
-            ResolvedFunction indeterminate = metadata.resolveOperator(charVarcharCoercion, INDETERMINATE, ImmutableList.of(value.type()));
-            return Optional.of(ifExpression(new Call(indeterminate, ImmutableList.of(value)), NULL_BOOLEAN, TRUE));
         }
 
         if (!removed && list.size() > 1) {
