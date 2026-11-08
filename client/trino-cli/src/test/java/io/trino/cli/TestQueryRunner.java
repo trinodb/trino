@@ -26,7 +26,6 @@ import io.trino.client.StatementStats;
 import io.trino.client.TrinoJsonCodec;
 import io.trino.client.TypedQueryData;
 import io.trino.client.Warning;
-import io.trino.client.uri.PropertyName;
 import mockwebserver3.MockResponse;
 import mockwebserver3.MockWebServer;
 import mockwebserver3.junit5.StartStop;
@@ -57,11 +56,14 @@ import static io.trino.cli.ClientOptions.OutputFormat.CSV;
 import static io.trino.cli.JdbcUtils.configureConnection;
 import static io.trino.cli.TerminalUtils.getTerminal;
 import static io.trino.cli.Trino.createCommandLineWithoutConfig;
+import static io.trino.cli.TrinoConnectionProperties.EXTERNAL_AUTHENTICATION_REDIRECT_HANDLERS;
+import static io.trino.cli.TrinoConnectionProperties.SSL;
+import static io.trino.cli.TrinoConnectionProperties.SSL_VERIFICATION;
+import static io.trino.cli.TrinoConnectionProperties.USER;
 import static io.trino.client.ClientStandardTypes.BIGINT;
 import static io.trino.client.ClientStandardTypes.BOOLEAN;
 import static io.trino.client.ClientStandardTypes.VARCHAR;
 import static io.trino.client.TrinoJsonCodec.jsonCodec;
-import static io.trino.client.auth.external.ExternalRedirectStrategy.PRINT;
 import static java.io.OutputStream.nullOutputStream;
 import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -135,10 +137,9 @@ public class TestQueryRunner
         server.enqueue(jsonResponse(metadataResults("Function", "test_function")));
 
         Properties properties = new Properties();
-        properties.setProperty(PropertyName.USER.toString(), "test");
-        properties.setProperty(PropertyName.CATALOG.toString(), "test");
-        properties.setProperty(PropertyName.SCHEMA.toString(), "schema");
-        try (QueryRunner runner = createQueryRunner(new TrinoConnectionFactory(server.url("/").uri(), properties, new Duration(10, SECONDS)));
+        properties.setProperty(USER, "test");
+        String url = "jdbc:trino://" + server.getHostName() + ":" + server.getPort() + "/test/schema";
+        try (QueryRunner runner = createQueryRunner(new TrinoConnectionFactory(url, properties, new Duration(10, SECONDS)));
                 TableNameCompleter completer = new TableNameCompleter(runner)) {
             assertThat(completer.populateCache()).contains("schema");
             assertThat(awaitCompletion(completer, "test_table")).containsExactly("test_table");
@@ -153,9 +154,9 @@ public class TestQueryRunner
             throws Exception
     {
         Properties properties = new Properties();
-        properties.setProperty(PropertyName.USER.toString(), "test");
+        properties.setProperty(USER, "test");
         for (long timeout : new long[] {Integer.MAX_VALUE - 1L, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L}) {
-            try (ConnectionFactory factory = new TrinoConnectionFactory(server.url("/").uri(), properties, new Duration(timeout, MILLISECONDS));
+            try (ConnectionFactory factory = new TrinoConnectionFactory("jdbc:trino://localhost", properties, new Duration(timeout, MILLISECONDS));
                     Connection connection = factory.openConnection()) {
                 assertThat(connection.getNetworkTimeout()).isEqualTo(Math.min(timeout, Integer.MAX_VALUE));
             }
@@ -184,7 +185,7 @@ public class TestQueryRunner
         console.clientOptions = new ClientOptions()
         {
             @Override
-            public ConnectionFactory createConnectionFactory(Map<PropertyName, String> restrictedProperties)
+            public ConnectionFactory createConnectionFactory(Map<String, String> restrictedProperties)
             {
                 return factory;
             }
@@ -377,13 +378,14 @@ public class TestQueryRunner
     static ConnectionFactory createConnectionFactory(MockWebServer server, boolean insecureSsl)
     {
         Properties properties = new Properties();
-        properties.setProperty(PropertyName.USER.toString(), "user");
-        properties.setProperty(PropertyName.EXTERNAL_AUTHENTICATION_REDIRECT_HANDLERS.toString(), PRINT.name());
-        properties.setProperty(PropertyName.SSL.toString(), Boolean.toString(insecureSsl));
+        properties.setProperty(USER, "user");
+        properties.setProperty(EXTERNAL_AUTHENTICATION_REDIRECT_HANDLERS, "PRINT");
+        properties.setProperty(SSL, Boolean.toString(insecureSsl));
         if (insecureSsl) {
-            properties.setProperty(PropertyName.SSL_VERIFICATION.toString(), "NONE");
+            properties.setProperty(SSL_VERIFICATION, "NONE");
         }
-        return new TrinoConnectionFactory(server.url("/").uri(), properties, new Duration(2, MINUTES));
+        String url = "jdbc:trino://" + server.getHostName() + ":" + server.getPort();
+        return new TrinoConnectionFactory(url, properties, new Duration(2, MINUTES));
     }
 
     static String createResults(MockWebServer server)

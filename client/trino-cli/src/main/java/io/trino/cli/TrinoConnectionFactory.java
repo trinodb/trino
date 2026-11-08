@@ -19,7 +19,6 @@ import io.trino.jdbc.NonRegisteringTrinoDriver;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.net.URI;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Properties;
@@ -36,10 +35,9 @@ class TrinoConnectionFactory
     private final Properties properties;
     private final Duration requestTimeout;
 
-    public TrinoConnectionFactory(URI serverUri, Properties properties, Duration requestTimeout)
+    public TrinoConnectionFactory(String url, Properties properties, Duration requestTimeout)
     {
-        requireNonNull(serverUri, "serverUri is null");
-        this.url = "jdbc:trino://" + serverUri.getHost() + ":" + serverUri.getPort();
+        this.url = requireNonNull(url, "url is null");
         this.properties = new Properties();
         this.properties.putAll(requireNonNull(properties, "properties is null"));
         this.requestTimeout = requireNonNull(requestTimeout, "requestTimeout is null");
