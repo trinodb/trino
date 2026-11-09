@@ -2887,6 +2887,20 @@ public class TestStringFunctions
     }
 
     @Test
+    public void testColumnarCaseConversionOfLargeRun()
+    {
+        // U+212A (Kelvin sign, 3 UTF-8 bytes) lowercases to 'k' (1 byte), so the result shrinks below half the initial buffer
+        Slice value = utf8Slice("\u212A".repeat(250_000));
+        Block input = RunLengthEncodedBlock.create(VARCHAR, value, 2);
+
+        Block result = CaseConversionBlockProjection.toLowerCase(SelectedPositions.positionsRange(0, 2), input);
+        assertThat(result.getPositionCount()).isEqualTo(2);
+        assertThat(VARCHAR.getSlice(result, 0).length()).isEqualTo(250_000);
+        assertThat(VARCHAR.getSlice(result, 1).length()).isEqualTo(250_000);
+        assertThat(result.getRetainedSizeInBytes()).isLessThan(value.length());
+    }
+
+    @Test
     public void testColumnarTrim()
     {
         List<Block> inputs = ImmutableList.of(
