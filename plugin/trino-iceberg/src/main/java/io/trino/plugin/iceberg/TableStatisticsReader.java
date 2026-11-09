@@ -36,10 +36,14 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 import jakarta.annotation.Nullable;
 import org.apache.iceberg.BlobMetadata;
+import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.IcebergManifestUtils.FileEntryWithMetadata;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.StatisticsFile;
 import org.apache.iceberg.Table;
@@ -47,6 +51,7 @@ import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.ManifestEvaluator;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.puffin.StandardBlobTypes;
+import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 
 import java.io.IOException;
@@ -76,6 +81,7 @@ import static io.trino.plugin.base.util.ExecutorUtil.processWithAdditionalThread
 import static io.trino.plugin.iceberg.ExpressionConverter.toIcebergExpression;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_INVALID_METADATA;
 import static io.trino.plugin.iceberg.IcebergUtil.getPathDomain;
+import static io.trino.plugin.iceberg.IcebergUtil.primitiveFieldTypes;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -84,7 +90,7 @@ import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
 import static java.util.function.Function.identity;
 import static java.util.stream.Collectors.toUnmodifiableMap;
-import static org.apache.iceberg.IcebergManifestUtils.liveEntries;
+import static org.apache.iceberg.IcebergManifestUtils.liveEntriesWithMetadata;
 
 public final class TableStatisticsReader
 {
@@ -115,6 +121,7 @@ public final class TableStatisticsReader
         return makeTableStatistics(
                 typeManager,
                 icebergTable,
+                SchemaParser.fromJson(tableHandle.getTableSchemaJson()),
                 tableHandle.getSnapshotId(),
                 tableHandle.getEnforcedPredicate(),
                 tableHandle.getUnenforcedPredicate(),
@@ -126,6 +133,7 @@ public final class TableStatisticsReader
     public static TableStatistics makeTableStatistics(
             TypeManager typeManager,
             Table icebergTable,
+            Schema schema,
             OptionalLong snapshot,
             TupleDomain<IcebergColumnHandle> enforcedConstraint,
             TupleDomain<IcebergColumnHandle> unenforcedConstraint,
@@ -156,6 +164,17 @@ public final class TableStatisticsReader
                 .map(IcebergColumnHandle::getId)
                 .collect(toImmutableSet());
 
+        // Iceberg tracks column sizes only for primitive fields, so the size of a nested column (row, array, map)
+        // is derived from the statistics of its leaf fields while reading manifests
+        Map<Integer, Integer> parentIds = TypeUtil.indexParents(schema.asStruct());
+        Map<Integer, List<LeafField>> nestedColumnLeaves = columnIds.stream()
+                .map(schema::findField)
+                .filter(Objects::nonNull)
+                .filter(field -> field.type().isNestedType())
+                // Writers record no size for variant fields, so a sum over the other leaves would underestimate the size
+                .filter(field -> TypeUtil.find(field.type(), org.apache.iceberg.types.Type::isVariantType) == null)
+                .collect(toImmutableMap(Types.NestedField::fieldId, field -> leafFields(field, schema, parentIds, typeManager)));
+
         PartitionFieldPredicate partitionFieldPredicate = PartitionFieldPredicate.fromPredicate(effectivePredicate);
         Domain pathDomain = getPathDomain(effectivePredicate);
         Expression filter = toIcebergExpression(effectivePredicate.filter((column, _) -> !column.isMetadataColumn()), icebergTable.schema());
@@ -181,7 +200,7 @@ public final class TableStatisticsReader
 
         ImmutableList.Builder<Types.NestedField> columnsBuilder = ImmutableList.builder();
         ImmutableList.Builder<Type> columnTypesBuilder = ImmutableList.builder();
-        for (Types.NestedField column : icebergTable.schema().columns()) {
+        for (Types.NestedField column : schema.columns()) {
             if (columnIds.contains(column.fieldId())) {
                 columnsBuilder.add(column);
                 columnTypesBuilder.add(toTrinoType(column.type(), typeManager));
@@ -194,7 +213,7 @@ public final class TableStatisticsReader
         // Decode small manifest sets inline to avoid bottlenecking small scans on resource contention in the shared planning pool
         if (filteredManifests.size() < INLINE_MANIFEST_DECODE_THRESHOLD) {
             for (ManifestFile manifestFile : filteredManifests) {
-                collectManifestStatistics(icebergStatisticsBuilder, icebergTable, manifestFile, filter, columnIds, partitionFieldPredicate, pathDomain);
+                collectManifestStatistics(icebergStatisticsBuilder, icebergTable, manifestFile, filter, columnIds, nestedColumnLeaves, partitionFieldPredicate, pathDomain);
             }
         }
         else {
@@ -204,7 +223,7 @@ public final class TableStatisticsReader
             List<Callable<Void>> tasks = filteredManifests.stream()
                     .map(manifestFile -> (Callable<Void>) () -> {
                         IcebergStatistics.Builder statisticsBuilder = new IcebergStatistics.Builder(columns, columnTypes, typeManager);
-                        collectManifestStatistics(statisticsBuilder, icebergTable, manifestFile, filter, columnIds, partitionFieldPredicate, pathDomain);
+                        collectManifestStatistics(statisticsBuilder, icebergTable, manifestFile, filter, columnIds, nestedColumnLeaves, partitionFieldPredicate, pathDomain);
                         synchronized (icebergStatisticsBuilder) {
                             icebergStatisticsBuilder.merge(statisticsBuilder);
                         }
@@ -250,7 +269,15 @@ public final class TableStatisticsReader
             if (nullCount != null) {
                 columnBuilder.setNullsFraction(Estimate.of(nullCount / recordCount));
             }
-            if (idToType.get(columnHandle.getId()) instanceof Types.FixedType fixedType) {
+            Types.NestedField field = schema.findField(fieldId);
+            if (field != null && field.type().isNestedType()) {
+                // The size that ORC files record for a nested field itself does not cover its children
+                Long nestedColumnSize = summary.nestedColumnSizes().get(fieldId);
+                if (nestedColumnSize != null) {
+                    columnBuilder.setDataSize(Estimate.of(nestedColumnSize));
+                }
+            }
+            else if (idToType.get(columnHandle.getId()) instanceof Types.FixedType fixedType) {
                 // every value that is not null has the same size
                 double nonNullCount = recordCount - requireNonNullElse(nullCount, 0L);
                 columnBuilder.setDataSize(Estimate.of(fixedType.length() * nonNullCount));
@@ -259,15 +286,14 @@ public final class TableStatisticsReader
                 Long columnSize = summary.columnSizes().get(fieldId);
                 // Trino currently does not use data size statistics for fixed-width types
                 // (it's not needed for them), so do not report it at all, to avoid reporting some bogus value.
-                if (columnSize != null && !(columnHandle.getBaseType() instanceof FixedWidthType)) {
-                    columnBuilder.setDataSize(Estimate.of(inMemoryDataSize(columnHandle.getBaseType(), columnSize)));
+                if (columnSize != null && !(columnHandle.getType() instanceof FixedWidthType)) {
+                    columnBuilder.setDataSize(Estimate.of(inMemoryDataSize(columnHandle.getType(), columnSize)));
                 }
             }
             Object min = summary.minValues().get(fieldId);
             Object max = summary.maxValues().get(fieldId);
             if (min != null && max != null) {
-                // The values are typed by the current schema, unlike a time travel column handle
-                columnBuilder.setRange(DoubleRange.from(toTrinoType(idToType.get(fieldId), typeManager), min, max));
+                columnBuilder.setRange(DoubleRange.from(columnHandle.getType(), min, max));
             }
             columnBuilder.setDistinctValuesCount(
                     Optional.ofNullable(ndvs.get(fieldId))
@@ -364,11 +390,13 @@ public final class TableStatisticsReader
             ManifestFile manifestFile,
             Expression filter,
             Set<Integer> columnIds,
+            Map<Integer, List<LeafField>> nestedColumnLeaves,
             PartitionFieldPredicate partitionFieldPredicate,
             Domain pathDomain)
     {
-        try (CloseableIterable<DataFile> dataFiles = readManifest(icebergTable, manifestFile, filter, columnIds)) {
-            for (DataFile dataFile : dataFiles) {
+        try (CloseableIterable<FileEntryWithMetadata> entries = readManifest(icebergTable, manifestFile, filter)) {
+            for (FileEntryWithMetadata entry : entries) {
+                DataFile dataFile = (DataFile) entry.file();
                 PartitionSpec spec = icebergTable.specs().get(dataFile.specId());
                 if (!partitionFieldPredicate.isAll() && !partitionFieldPredicate.matches(spec, dataFile.partition())) {
                     continue;
@@ -378,7 +406,9 @@ public final class TableStatisticsReader
                 }
 
                 // Filtering by $file_modified_time is skipped to avoid making filesystem calls on each matched data file
-                statisticsBuilder.acceptDataFile(dataFile, spec);
+                statisticsBuilder.acceptDataFile(dataFile.copyWithStats(columnIds), spec);
+                // Only the sizes of nested columns are kept, not the statistics of their leaf fields
+                nestedColumnLeaves.forEach((fieldId, leaves) -> statisticsBuilder.acceptNestedColumnSize(fieldId, nestedColumnSize(icebergTable, dataFile, entry.snapshotId(), leaves)));
             }
         }
         catch (IOException e) {
@@ -386,23 +416,80 @@ public final class TableStatisticsReader
         }
     }
 
-    private static CloseableIterable<DataFile> readManifest(Table icebergTable, ManifestFile manifestFile, Expression filter, Set<Integer> columnIds)
+    private static CloseableIterable<FileEntryWithMetadata> readManifest(Table icebergTable, ManifestFile manifestFile, Expression filter)
     {
-        return CloseableIterable.transform(
-                liveEntries(
-                        ManifestFiles.read(manifestFile, icebergTable.io(), icebergTable.specs())
-                                .select(ImmutableSet.of(
-                                        "partition",
-                                        "file_path",
-                                        "column_sizes",
-                                        "value_counts",
-                                        "null_value_counts",
-                                        "nan_value_counts",
-                                        "lower_bounds",
-                                        "upper_bounds",
-                                        "record_count"))
-                                .filterRows(filter)),
-                dataFile -> dataFile.copyWithStats(columnIds));
+        return liveEntriesWithMetadata(
+                ManifestFiles.read(manifestFile, icebergTable.io(), icebergTable.specs())
+                        .select(ImmutableSet.of(
+                                "partition",
+                                "file_path",
+                                "column_sizes",
+                                "value_counts",
+                                "null_value_counts",
+                                "nan_value_counts",
+                                "lower_bounds",
+                                "upper_bounds",
+                                "record_count"))
+                        .filterRows(filter));
+    }
+
+    // The schema of the snapshot that added a file shows which fields existed when it was written
+    private static boolean existedWhenWritten(Table icebergTable, long snapshotId, int fieldId)
+    {
+        Snapshot snapshot = icebergTable.snapshot(snapshotId);
+        if (snapshot == null || snapshot.schemaId() == null) {
+            return true;
+        }
+        Schema schema = icebergTable.schemas().get(snapshot.schemaId());
+        return schema == null || schema.findField(fieldId) != null;
+    }
+
+    private static OptionalLong nestedColumnSize(Table icebergTable, ContentFile<?> dataFile, long snapshotId, List<LeafField> leaves)
+    {
+        Map<Integer, Long> columnSizes = dataFile.columnSizes();
+        if (columnSizes == null) {
+            // Some file formats (e.g. ORC) do not report column sizes, and a sum over the other files would cover only part of the data
+            return OptionalLong.empty();
+        }
+        Map<Integer, Long> valueCounts = requireNonNullElse(dataFile.valueCounts(), ImmutableMap.of());
+        Map<Integer, Long> nullCounts = requireNonNullElse(dataFile.nullValueCounts(), ImmutableMap.of());
+        long size = 0;
+        for (LeafField leaf : leaves) {
+            Long leafValueCount = valueCounts.get(leaf.fieldId());
+            Long leafColumnSize = columnSizes.get(leaf.fieldId());
+            if (leafValueCount == null) {
+                if (leafColumnSize != null && leaf.inListOrMap()) {
+                    // Iceberg's Parquet writer records no value counts for fields in lists and maps
+                    size += inMemoryDataSize(leaf.type(), leafColumnSize);
+                }
+                else if (existedWhenWritten(icebergTable, snapshotId, leaf.fieldId())) {
+                    // The writer recorded no value count for a leaf that existed when the file was written,
+                    // or the snapshot that added the file has expired
+                    return OptionalLong.empty();
+                }
+                // Otherwise the leaf was added after the file was written, and the file has no data for it
+                continue;
+            }
+            long valueCount = leafValueCount;
+            long nullCount = nullCounts.getOrDefault(leaf.fieldId(), 0L);
+            if (leaf.inListOrMap()) {
+                // Parquet also counts a null value for each null or empty list and map, which has no entry in memory
+                long emptyCount = Math.min(nullCount, dataFile.recordCount());
+                valueCount -= emptyCount;
+                nullCount -= emptyCount;
+            }
+            // Each value of a field in a row, array or map block has a null flag, and an offset for a variable width type
+            if (leaf.icebergType() instanceof Types.FixedType fixedType) {
+                size += valueCount * (1 + Integer.BYTES) + (valueCount - nullCount) * fixedType.length();
+            }
+            else if (leaf.type() instanceof FixedWidthType fixedWidthType) {
+                size += valueCount * (1 + fixedWidthType.getFixedSize());
+            }
+            else {
+                size += valueCount * (1 + Integer.BYTES) + inMemoryDataSize(leaf.type(), requireNonNullElse(leafColumnSize, 0L));
+            }
+        }
+        return OptionalLong.of(size);
     }
 
     /**
@@ -425,5 +512,40 @@ public final class TableStatisticsReader
             return (long) (columnSize * 1.4);
         }
         return columnSize;
+    }
+
+    private static List<LeafField> leafFields(
+            Types.NestedField nestedField,
+            Schema schema,
+            Map<Integer, Integer> parentIds,
+            TypeManager typeManager)
+    {
+        return primitiveFieldTypes(nestedField)
+                .map(entry -> new LeafField(
+                        entry.getKey(),
+                        entry.getValue(),
+                        toTrinoType(entry.getValue(), typeManager),
+                        isInListOrMap(entry.getKey(), schema, parentIds)))
+                .collect(toImmutableList());
+    }
+
+    private static boolean isInListOrMap(int fieldId, Schema schema, Map<Integer, Integer> parentIds)
+    {
+        for (Integer parentId = parentIds.get(fieldId); parentId != null; parentId = parentIds.get(parentId)) {
+            org.apache.iceberg.types.Type parentType = schema.findType(parentId);
+            if (parentType.isListType() || parentType.isMapType()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private record LeafField(int fieldId, org.apache.iceberg.types.Type icebergType, Type type, boolean inListOrMap)
+    {
+        private LeafField
+        {
+            requireNonNull(icebergType, "icebergType is null");
+            requireNonNull(type, "type is null");
+        }
     }
 }
