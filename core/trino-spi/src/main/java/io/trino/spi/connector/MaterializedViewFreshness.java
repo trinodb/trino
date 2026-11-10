@@ -14,6 +14,7 @@
 package io.trino.spi.connector;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.StringJoiner;
@@ -24,11 +25,18 @@ public final class MaterializedViewFreshness
 {
     private final Freshness freshness;
     private final Optional<Instant> lastKnownFreshTime;
+    private final Optional<List<SourceView>> sourceViews;
 
     public MaterializedViewFreshness(Freshness freshness, Optional<Instant> lastKnownFreshTime)
     {
+        this(freshness, lastKnownFreshTime, Optional.empty());
+    }
+
+    public MaterializedViewFreshness(Freshness freshness, Optional<Instant> lastKnownFreshTime, Optional<List<SourceView>> sourceViews)
+    {
         this.freshness = requireNonNull(freshness, "freshness is null");
         this.lastKnownFreshTime = requireNonNull(lastKnownFreshTime, "lastKnownFreshTime is null");
+        this.sourceViews = requireNonNull(sourceViews, "sourceViews is null").map(List::copyOf);
     }
 
     public Freshness getFreshness()
@@ -44,6 +52,29 @@ public final class MaterializedViewFreshness
         return lastKnownFreshTime;
     }
 
+    /**
+     * View dependencies the engine must validate before treating the materialized view as fresh.
+     * Empty if the connector does not delegate view dependency tracking to the engine.
+     */
+    public Optional<List<SourceView>> getSourceViews()
+    {
+        return sourceViews;
+    }
+
+    /**
+     * An opaque fingerprint of the view definition used during analysis. When a view pins a numeric
+     * table version, the second fingerprint excludes just that version, not the rest of the query.
+     */
+    public record SourceView(CatalogSchemaTableName name, boolean materialized, String fingerprint, Optional<String> fingerprintWithoutVersion)
+    {
+        public SourceView
+        {
+            requireNonNull(name, "name is null");
+            requireNonNull(fingerprint, "fingerprint is null");
+            requireNonNull(fingerprintWithoutVersion, "fingerprintWithoutVersion is null");
+        }
+    }
+
     @Override
     public boolean equals(Object obj)
     {
@@ -55,13 +86,14 @@ public final class MaterializedViewFreshness
         }
         MaterializedViewFreshness that = (MaterializedViewFreshness) obj;
         return freshness == that.freshness
-                && Objects.equals(lastKnownFreshTime, that.lastKnownFreshTime);
+                && Objects.equals(lastKnownFreshTime, that.lastKnownFreshTime)
+                && sourceViews.equals(that.sourceViews);
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(freshness, lastKnownFreshTime);
+        return Objects.hash(freshness, lastKnownFreshTime, sourceViews);
     }
 
     @Override
@@ -70,6 +102,7 @@ public final class MaterializedViewFreshness
         return new StringJoiner(", ", MaterializedViewFreshness.class.getSimpleName() + "[", "]")
                 .add("freshness=" + freshness)
                 .add("lastKnownFreshTime=" + lastKnownFreshTime.orElse(null))
+                .add("sourceViews=" + sourceViews.orElse(null))
                 .toString();
     }
 
