@@ -702,6 +702,7 @@ public class LogicalPlanner
                 ImmutableList.copyOf(analysis.getTables()),
                 tableFunctions,
                 hasNonDeterministicFunctions,
+                viewAnalysis.getSourceViews(),
                 // this is a placeholder value - refresh type will be determined by getInsertPlan based on the plan tree
                 RefreshType.FULL);
         return getInsertPlan(analysis, viewAnalysis.getTable(), query, tableHandle, viewAnalysis.getColumns(), newTableLayout, Optional.of(writerTarget));

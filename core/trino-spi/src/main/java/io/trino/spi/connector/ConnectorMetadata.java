@@ -16,6 +16,7 @@ package io.trino.spi.connector;
 import io.airlift.slice.Slice;
 import io.trino.spi.RefreshType;
 import io.trino.spi.TrinoException;
+import io.trino.spi.connector.MaterializedViewFreshness.SourceView;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.Constant;
 import io.trino.spi.expression.Variable;
@@ -871,6 +872,22 @@ public interface ConnectorMetadata
             RefreshType refreshType)
     {
         throw new TrinoException(NOT_SUPPORTED, "This connector does not support materialized views");
+    }
+
+    /**
+     * The source views include nested views as resolved by the refresh query. Connectors can store
+     * these dependencies with the refresh and return them from {@link MaterializedViewFreshness#getSourceViews()}.
+     */
+    default ConnectorInsertTableHandle beginRefreshMaterializedView(
+            ConnectorSession session,
+            ConnectorTableHandle tableHandle,
+            List<ConnectorTableHandle> sourceTableHandles,
+            boolean hasForeignSourceTables,
+            List<SourceView> sourceViews,
+            RetryMode retryMode,
+            RefreshType refreshType)
+    {
+        return beginRefreshMaterializedView(session, tableHandle, sourceTableHandles, hasForeignSourceTables, retryMode, refreshType);
     }
 
     /**
