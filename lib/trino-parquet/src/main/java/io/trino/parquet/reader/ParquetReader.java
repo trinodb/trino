@@ -39,6 +39,7 @@ import io.trino.parquet.PrimitiveField;
 import io.trino.parquet.VariantField;
 import io.trino.parquet.crypto.FileDecryptionContext;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
+import io.trino.parquet.metadata.IndexReference;
 import io.trino.parquet.metadata.PrunedBlockMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
 import io.trino.parquet.reader.FilteredOffsetIndex.OffsetRange;
@@ -65,6 +66,7 @@ import jakarta.annotation.Nullable;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.filter2.compat.FilterCompat;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
+import org.apache.parquet.format.Util;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.internal.filter2.columnindex.ColumnIndexFilter;
@@ -74,6 +76,7 @@ import org.joda.time.DateTimeZone;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.time.ZoneId;
 import java.util.Arrays;
@@ -86,6 +89,7 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.function.ObjLongConsumer;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -94,6 +98,8 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.trino.parquet.ParquetMetadataConverter.fromParquetOffsetIndex;
 import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
 import static io.trino.parquet.ParquetValidationUtils.validateParquet;
 import static io.trino.parquet.ParquetWriteValidation.StatisticsValidation.createStatisticsValidationBuilder;
@@ -171,6 +177,8 @@ public class ParquetReader
     private final Map<ChunkKey, ChunkedInputStream> chunkReaders;
     // Each entry is built while planning the reads and taken when its column chunk is opened, or dropped with its row group
     private final Map<ChunkKey, FilteredOffsetIndex> filteredOffsetIndexes = new HashMap<>();
+    private final Map<ChunkKey, ChunkedInputStream> offsetIndexReaders;
+    private final Map<ChunkKey, Supplier<OffsetIndex>> offsetIndexLoaders;
     private final Optional<ParquetWriteValidation> writeValidation;
     private final Optional<WriteChecksumBuilder> writeChecksumBuilder;
     private final Optional<StatisticsValidation> rowGroupStatisticsValidation;
@@ -267,6 +275,8 @@ public class ParquetReader
 
         this.exceptionTransform = exceptionTransform;
         ListMultimap<ChunkKey, DiskRange> ranges = ArrayListMultimap.create();
+        ListMultimap<ChunkKey, DiskRange> offsetIndexRanges = ArrayListMultimap.create();
+        ImmutableMap.Builder<ChunkKey, Supplier<OffsetIndex>> offsetIndexLoaders = ImmutableMap.builder();
         Map<String, LongCount> codecMetrics = new HashMap<>();
         for (int rowGroup = 0; rowGroup < rowGroups.size(); rowGroup++) {
             PrunedBlockMetadata blockMetadata = rowGroups.get(rowGroup).prunedBlockMetadata();
@@ -299,6 +309,21 @@ public class ParquetReader
                     // Initialize columnIndexRowsFiltered only when column indexes are found and used
                     columnIndexRowsFiltered = 0;
                 }
+                IndexReference offsetIndexReference = chunkMetadata.getOffsetIndexReference();
+                if (options.isUseColumnIndex() && blockRowRanges[rowGroup] == null && field.getDescriptor().getMaxRepetitionLevel() > 0 && offsetIndexReference != null && decryptionContext.isEmpty()) {
+                    // The offset index avoids decoding the skipped pages of nested columns
+                    ChunkKey chunkKey = new ChunkKey(columnId, rowGroup);
+                    OffsetIndex columnIndexStoreOffsetIndex = rowGroups.get(rowGroup).columnIndexStore()
+                            .map(store -> store.getOffsetIndex(columnPath))
+                            .orElse(null);
+                    if (columnIndexStoreOffsetIndex != null) {
+                        // Already read for pruning pages by the column index
+                        offsetIndexLoaders.put(chunkKey, () -> usableOffsetIndex(columnIndexStoreOffsetIndex, chunkMetadata, rowGroupRowCount));
+                    }
+                    else {
+                        offsetIndexRanges.put(chunkKey, new DiskRange(offsetIndexReference.getOffset(), offsetIndexReference.getLength()));
+                    }
+                }
                 // Update the metrics which records the codecs used along with data size
                 codecMetrics.merge(
                         PARQUET_CODEC_METRIC_PREFIX + chunkMetadata.getCodec().name(),
@@ -308,6 +333,9 @@ public class ParquetReader
         }
         this.codecMetrics = ImmutableMap.copyOf(codecMetrics);
         this.chunkReaders = dataSource.planRead(ranges, memoryContext);
+        // The offset indexes of a file are stored next to each other, so nearby ones may share a read, which is made when the first of them is needed
+        this.offsetIndexReaders = dataSource.planRead(offsetIndexRanges, memoryContext);
+        this.offsetIndexLoaders = offsetIndexLoaders.buildOrThrow();
     }
 
     @Override
@@ -321,6 +349,9 @@ public class ParquetReader
         filteredOffsetIndexes.clear();
 
         for (ChunkedInputStream chunkedInputStream : chunkReaders.values()) {
+            chunkedInputStream.close();
+        }
+        for (ChunkedInputStream chunkedInputStream : offsetIndexReaders.values()) {
             chunkedInputStream.close();
         }
         currentRowGroupMemoryContext.close();
@@ -1104,6 +1135,10 @@ public class ParquetReader
             if (chunkedStream != null) {
                 chunkedStream.close();
             }
+            ChunkedInputStream offsetIndexStream = offsetIndexReaders.get(new ChunkKey(field.getId(), currentRowGroup));
+            if (offsetIndexStream != null) {
+                offsetIndexStream.close();
+            }
         }
     }
 
@@ -1345,12 +1380,21 @@ public class ParquetReader
             ChunkKey chunkKey = new ChunkKey(fieldId, currentRowGroup);
             OffsetIndex offsetIndex = filteredOffsetIndexes.remove(chunkKey);
             ChunkedInputStream columnChunkInputStream = chunkReaders.get(chunkKey);
+            // Allows to skip whole pages without decoding or reading them
+            Supplier<OffsetIndex> offsetIndexLoader = offsetIndexLoaders.get(chunkKey);
+            ChunkedInputStream offsetIndexInputStream = offsetIndexReaders.get(chunkKey);
+            long rowGroupRowCount = currentBlockMetadata.getRowCount();
+            if (offsetIndexLoader == null && offsetIndexInputStream != null) {
+                offsetIndexLoader = () -> loadOffsetIndex(readOffsetIndexBytes(offsetIndexInputStream), metadata, rowGroupRowCount);
+            }
             PageReader pageReader = createPageReader(
                     dataSource.getId(),
                     columnChunkInputStream,
                     metadata,
                     columnDescriptor,
                     offsetIndex,
+                    offsetIndexLoader,
+                    rowGroupRowCount,
                     fileCreatedBy,
                     decryptionContext,
                     options.getMaxPageReadSize().toBytes());
@@ -1363,6 +1407,64 @@ public class ParquetReader
             columnReader.setPageReader(pageReader, Optional.ofNullable(rowRanges));
         }
         return columnReader;
+    }
+
+    private static Slice readOffsetIndexBytes(InputStream input)
+    {
+        try (input) {
+            return wrappedBuffer(input.readAllBytes());
+        }
+        catch (IOException e) {
+            throw new UncheckedIOException("Error reading offset index", e);
+        }
+    }
+
+    /**
+     * @return the offset index, or null if it cannot be parsed or does not match the column chunk, in which case the pages are decoded to skip them
+     */
+    @VisibleForTesting
+    @Nullable
+    static OffsetIndex loadOffsetIndex(Slice serialized, ColumnChunkMetadata chunkMetadata, long rowGroupRowCount)
+    {
+        OffsetIndex offsetIndex;
+        try {
+            offsetIndex = fromParquetOffsetIndex(Util.readOffsetIndex(serialized.getInput(), null, null));
+        }
+        catch (IOException | RuntimeException _) {
+            return null;
+        }
+        return usableOffsetIndex(offsetIndex, chunkMetadata, rowGroupRowCount);
+    }
+
+    /**
+     * The pages are skipped based on their locations and first rows, so an offset index which does not match the column chunk is not used.
+     * Pages that continue a row of the previous page have the same first row as the next page, so the first rows are not required to increase.
+     */
+    @Nullable
+    private static OffsetIndex usableOffsetIndex(@Nullable OffsetIndex offsetIndex, ColumnChunkMetadata chunkMetadata, long rowGroupRowCount)
+    {
+        // the conversion of an index without pages returns null
+        if (offsetIndex == null || offsetIndex.getPageCount() == 0) {
+            return null;
+        }
+        int pageCount = offsetIndex.getPageCount();
+        long chunkStart = chunkMetadata.getStartingPos();
+        long chunkEnd = chunkStart + chunkMetadata.getTotalSize();
+        long previousOffset = chunkStart - 1;
+        long previousFirstRow = 0;
+        for (int page = 0; page < pageCount; page++) {
+            long offset = offsetIndex.getOffset(page);
+            long firstRow = offsetIndex.getFirstRowIndex(page);
+            if (offset <= previousOffset || offset >= chunkEnd
+                    || offsetIndex.getCompressedPageSize(page) <= 0
+                    || firstRow < previousFirstRow || firstRow > rowGroupRowCount
+                    || (page == 0 && firstRow != 0)) {
+                return null;
+            }
+            previousOffset = offset;
+            previousFirstRow = firstRow;
+        }
+        return offsetIndex;
     }
 
     public List<Column> getColumnFields()
