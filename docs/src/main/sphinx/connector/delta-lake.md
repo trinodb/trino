@@ -477,6 +477,31 @@ statements, the connector supports the following features:
     and table management <delta-lake-schema-table-management>`
   - {ref}`sql-view-management`
 
+### `NOT NULL` column constraint
+
+The Delta Lake connector supports setting `NOT NULL` constraints on table
+columns when creating tables with {doc}`CREATE TABLE </sql/create-table>`:
+
+```sql
+CREATE TABLE example.default.example_not_null (
+    id BIGINT NOT NULL,
+    name VARCHAR NOT NULL,
+    note VARCHAR
+);
+```
+
+Inserts and updates fail if they attempt to write a `NULL` value into a
+`NOT NULL` column.
+
+The `NOT NULL` constraint can be removed from a top-level column by using the
+{doc}`ALTER TABLE </sql/alter-table>` syntax:
+
+```sql
+ALTER TABLE example_table ALTER COLUMN name DROP NOT NULL;
+```
+
+Dropping the constraint from nested fields is not supported.
+
 (delta-time-travel)=
 ### Time travel queries
 
