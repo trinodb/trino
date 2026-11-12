@@ -204,7 +204,11 @@ Single quotes in string literals can be escaped by using another single quote:
 #### Collations
 
 A `VARCHAR` type can have a collation, a rule for comparing strings, written after the
-type, as in `varchar(10) COLLATE unicode_ci`.
+type:
+
+```sql
+CREATE TABLE users (email varchar(320) COLLATE unicode_ci, name varchar COLLATE unicode)
+```
 
 The collation decides how values of the type compare, sort, and group. A value is
 unchanged by its collation: `'Alice'` and `'ALICE'` are different strings that a
@@ -230,6 +234,8 @@ collation: `CAST(x AS varchar)` has the default collation, and
 
 The order and equality a collation produces can change when Trino upgrades the ICU
 library it uses; see {ref}`collation-upgrades`.
+Only the memory connector stores collated columns. Clients see collated columns as
+their type without the collation.
 
 #### Methods
 

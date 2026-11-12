@@ -104,6 +104,7 @@ import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeNotFoundException;
+import io.trino.spi.type.VarcharType;
 import io.trino.sql.ExpressionFormatter;
 import io.trino.sql.InterpretedFunctionInvoker;
 import io.trino.sql.PlannerContext;
@@ -445,6 +446,7 @@ import static io.trino.sql.tree.SaveMode.REPLACE;
 import static io.trino.sql.util.AstUtils.preOrder;
 import static io.trino.type.JsonType.JSON;
 import static io.trino.type.UnknownType.UNKNOWN;
+import static io.trino.type.collation.Collations.hasNonDefaultCollation;
 import static io.trino.util.Failures.toFailure;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
@@ -5598,6 +5600,30 @@ class StatementAnalyzer
             }
         }
 
+        // whether two types differ in the collation of a string they contain: corresponding
+        // varchar types with different collations, or a collated varchar opposite another type,
+        // such as a char, which has no collation
+        private static boolean collationsDiffer(Type first, Type second)
+        {
+            if (first instanceof VarcharType firstVarchar && second instanceof VarcharType secondVarchar) {
+                return !firstVarchar.getCollation().equals(secondVarchar.getCollation());
+            }
+            if (first instanceof VarcharType || second instanceof VarcharType) {
+                return hasNonDefaultCollation(first) || hasNonDefaultCollation(second);
+            }
+            List<Type> firstParameters = first.getTypeParameters();
+            List<Type> secondParameters = second.getTypeParameters();
+            if (firstParameters.size() != secondParameters.size()) {
+                return hasNonDefaultCollation(first) != hasNonDefaultCollation(second);
+            }
+            for (int i = 0; i < firstParameters.size(); i++) {
+                if (collationsDiffer(firstParameters.get(i), secondParameters.get(i))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private Optional<String> checkViewStaleness(List<ViewColumn> columns, Collection<Field> fields, QualifiedObjectName name, Node node)
         {
             if (columns.size() != fields.size()) {
@@ -5631,6 +5657,17 @@ class StatementAnalyzer
                 if (!typeCoercion.isStoreAssignable(field.getType(), type)) {
                     return Optional.of(format(
                             "column [%s] of type %s projected from query view at position %s cannot be coerced to column [%s] of type %s stored in view definition",
+                            fieldName,
+                            field.getType(),
+                            i,
+                            column.name(),
+                            type));
+                }
+                // the stored type's collations are how the view's users compare the column, so the
+                // query must still produce them; store assignment would otherwise replace them silently
+                if (collationsDiffer(field.getType(), type)) {
+                    return Optional.of(format(
+                            "column [%s] of type %s projected from query view at position %s has different collations from column [%s] of type %s stored in view definition",
                             fieldName,
                             field.getType(),
                             i,
