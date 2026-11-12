@@ -13,6 +13,10 @@
  */
 package io.trino.type.collation;
 
+import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.Collation;
+import io.trino.spi.type.MapType;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
@@ -23,6 +27,7 @@ import java.util.List;
 import java.util.function.Function;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static java.util.stream.Collectors.joining;
 
 public final class Collations
 {
@@ -45,6 +50,22 @@ public final class Collations
             }
         }
         return false;
+    }
+
+    /// The display name of the type with the default collation in every character string it
+    /// contains, spelled as [Type#getDisplayName()] spells that type, which is how a client that
+    /// does not know collations sees a collated type.
+    public static String displayNameWithoutCollations(Type type)
+    {
+        return switch (type) {
+            case VarcharType varchar when !varchar.getCollation().isDefault() -> varchar.withCollation(Collation.UCS_BASIC).getDisplayName();
+            case ArrayType array -> ArrayType.NAME + "(" + displayNameWithoutCollations(array.getElementType()) + ")";
+            case MapType map -> MapType.NAME + "(" + displayNameWithoutCollations(map.getKeyType()) + ", " + displayNameWithoutCollations(map.getValueType()) + ")";
+            case RowType row -> row.getFields().stream()
+                    .map(field -> field.getName().map(name -> "\"" + name.replace("\"", "\"\"") + "\" ").orElse("") + displayNameWithoutCollations(field.getType()))
+                    .collect(joining(", ", RowType.NAME + "(", ")"));
+            default -> type.getDisplayName();
+        };
     }
 
     /// The type with the default collation in every character string it contains, including the

@@ -34,6 +34,7 @@ import io.trino.spi.security.GrantInfo;
 import io.trino.spi.security.RoleGrant;
 import io.trino.spi.security.TrinoPrincipal;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.VarcharType;
 
 import java.util.ArrayDeque;
 import java.util.Iterator;
@@ -228,6 +229,16 @@ public class InformationSchemaPageSource
         }
     }
 
+    // The collation of a character string column, including the default collation, or null for
+    // other types; collations are not schema objects, so their catalog and schema are null
+    private static String collationName(Type type)
+    {
+        if (type instanceof VarcharType varcharType) {
+            return varcharType.getCollation().name();
+        }
+        return null;
+    }
+
     private void addColumnsRecords(QualifiedTablePrefix prefix)
     {
         for (Entry<SchemaTableName, List<ColumnMetadata>> entry : listTableColumns(session, metadata, accessControl, prefix).entrySet()) {
@@ -247,6 +258,9 @@ public class InformationSchemaPageSource
                         column.getDefaultValue().orElse(null),
                         column.isNullable() ? "YES" : "NO",
                         column.getType().getDisplayName(),
+                        null,
+                        null,
+                        collationName(column.getType()),
                         column.getComment().orElse(null),
                         column.getExtraInfo().orElse(null),
                         column.getComment().orElse(null));

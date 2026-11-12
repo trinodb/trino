@@ -74,6 +74,7 @@ import static io.trino.spi.type.StandardTypes.TIMESTAMP_WITH_TIME_ZONE;
 import static io.trino.spi.type.StandardTypes.TIME_WITH_TIME_ZONE;
 import static io.trino.spi.type.StandardTypes.VARCHAR;
 import static io.trino.spi.type.StandardTypes.VARIANT;
+import static io.trino.type.collation.Collations.displayNameWithoutCollations;
 import static io.trino.util.Failures.toFailure;
 import static java.lang.String.format;
 import static java.util.HashSet.newHashSet;
@@ -95,7 +96,7 @@ public final class ProtocolUtil
     public static String formatType(Type type, boolean supportsParametricInterval)
     {
         if (supportsParametricInterval) {
-            return type.getDisplayName();
+            return displayName(type);
         }
         String base = type.getTypeDescriptor().getBase();
         if (base.equalsIgnoreCase(INTERVAL_DAY_TO_SECOND) || base.equalsIgnoreCase(INTERVAL_YEAR_TO_MONTH)) {
@@ -107,8 +108,14 @@ public final class ProtocolUtil
             case RowType row -> row.getFields().stream()
                     .map(field -> field.getName().map(name -> "\"" + name.replace("\"", "\"\"") + "\" ").orElse("") + formatType(field.getType(), false))
                     .collect(Collectors.joining(", ", "row(", ")"));
-            default -> type.getDisplayName();
+            default -> displayName(type);
         };
+    }
+
+    // clients see a collated character string as its type without the collation
+    private static String displayName(Type type)
+    {
+        return displayNameWithoutCollations(type);
     }
 
     private static String formatType(DataType type, boolean supportsParametricDateTime, boolean supportsNumberType, boolean supportsVariant, boolean supportsVariantBinary, boolean supportsParametricInterval)
