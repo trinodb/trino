@@ -33,6 +33,7 @@ import io.trino.spi.connector.ConnectorTableSchema;
 import io.trino.spi.connector.ConnectorTableVersion;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.session.PropertyMetadata;
+import io.trino.sql.parser.SqlParser;
 import io.trino.sql.tree.AllColumns;
 import io.trino.sql.tree.CreateMaterializedView;
 import io.trino.sql.tree.Identifier;
@@ -59,6 +60,7 @@ import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createP
 import static io.trino.spi.StandardErrorCode.ALREADY_EXISTS;
 import static io.trino.spi.StandardErrorCode.INVALID_MATERIALIZED_VIEW_PROPERTY;
 import static io.trino.spi.StandardErrorCode.INVALID_PARAMETER_USAGE;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.PERMISSION_DENIED;
 import static io.trino.spi.session.PropertyMetadata.integerProperty;
 import static io.trino.spi.session.PropertyMetadata.stringProperty;
@@ -266,6 +268,28 @@ class TestCreateMaterializedViewTask
             assertTrinoExceptionThrownBy(() -> createMaterializedView(transactionSession, statement))
                     .hasErrorCode(PERMISSION_DENIED)
                     .hasMessageContaining("Cannot create materialized view test_catalog.schema.test_mv");
+            return null;
+        });
+    }
+
+    @Test
+    void testCollatedColumnsNeedTheCapability()
+    {
+        // the connector stores the view's rows, so a collated output needs COLLATED_COLUMNS
+        CreateMaterializedView collated = (CreateMaterializedView) new SqlParser().createStatement(
+                "CREATE MATERIALIZED VIEW test_mv_collated AS SELECT 'a' COLLATE unicode_ci AS s");
+        queryRunner.inTransaction(transactionSession -> {
+            assertTrinoExceptionThrownBy(() -> createMaterializedView(transactionSession, collated))
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessageContaining("does not support collated column type");
+            return null;
+        });
+        // a collation used only inside the query is not stored
+        CreateMaterializedView counted = (CreateMaterializedView) new SqlParser().createStatement(
+                "CREATE MATERIALIZED VIEW IF NOT EXISTS test_mv_count AS SELECT count(*) c FROM (VALUES 'a', 'A') t(x) WHERE x COLLATE unicode_ci = 'a'");
+        queryRunner.inTransaction(transactionSession -> {
+            createMaterializedView(transactionSession, counted);
+            assertThat(metadata.getCreateMaterializedViewCallCount()).isEqualTo(1);
             return null;
         });
     }
