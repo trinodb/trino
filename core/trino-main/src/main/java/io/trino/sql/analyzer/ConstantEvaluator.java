@@ -35,6 +35,7 @@ import static io.trino.spi.StandardErrorCode.EXPRESSION_NOT_CONSTANT;
 import static io.trino.spi.StandardErrorCode.TYPE_MISMATCH;
 import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
 import static io.trino.sql.ir.IrExpressions.cast;
+import static io.trino.type.collation.Collations.withoutCollations;
 
 public final class ConstantEvaluator
 {
@@ -66,7 +67,9 @@ public final class ConstantEvaluator
         io.trino.sql.ir.Expression rewritten = translationMap.rewrite(expression);
 
         Type actualType = rewritten.type();
-        if (!new TypeCoercion(plannerContext.getTypeManager()::getType, getCharVarcharCoercion(session)).canCoerce(actualType, expectedType)) {
+        // the value is assigned to the expected type, which supplies its collation (ISO/IEC 9075-2 9.2)
+        Type assignedType = withoutCollations(actualType, plannerContext.getTypeManager()::getType);
+        if (!new TypeCoercion(plannerContext.getTypeManager()::getType, getCharVarcharCoercion(session)).canCoerce(assignedType, withoutCollations(expectedType, plannerContext.getTypeManager()::getType))) {
             throw semanticException(TYPE_MISMATCH, expression, "Cannot cast type %s to %s", actualType.getDisplayName(), expectedType.getDisplayName());
         }
 

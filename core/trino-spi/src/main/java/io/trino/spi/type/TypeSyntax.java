@@ -60,6 +60,8 @@ public final class TypeSyntax
     {
         return switch (template) {
             case TypeTemplate.TypeVariable(String name) -> name;
+            // a collation variable is spelled as the COLLATE clause of a signature
+            case TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters) when isCharacterString(base) && parameters.size() == 2 && parameters.get(1) instanceof TemplateParameter.TextVariable(String collation) -> render(base, List.of(parameterToSql(parameters.getFirst()))) + " COLLATE " + collation;
             case TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters) -> render(base, parameters.stream().map(TypeSyntax::parameterToSql).collect(toUnmodifiableList()));
         };
     }
@@ -86,6 +88,7 @@ public final class TypeSyntax
             case TemplateParameter.TypeArgument(Optional<String> name, TypeTemplate type) -> name.map(fieldName -> "\"" + fieldName.replace("\"", "\"\"") + "\" ").orElse("") + toSql(type);
             case TemplateParameter.NumericArgument(NumericExpression value) -> NumericExpressions.render(value);
             case TemplateParameter.TextArgument text -> text.render();
+            case TemplateParameter.TextVariable variable -> variable.render();
         };
     }
 

@@ -60,7 +60,9 @@ import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableSortedSet.toImmutableSortedSet;
 import static io.trino.operator.ParametricFunctionHelpers.bindDependencies;
 import static io.trino.operator.annotations.FunctionsParserHelper.createTypeVariableConstraints;
+import static io.trino.operator.annotations.FunctionsParserHelper.declareCollationParameters;
 import static io.trino.operator.annotations.FunctionsParserHelper.getDeclaredSpecializedTypeParameters;
+import static io.trino.operator.annotations.FunctionsParserHelper.parseCollationParameters;
 import static io.trino.operator.annotations.FunctionsParserHelper.parseLiteralParameters;
 import static io.trino.operator.annotations.FunctionsParserHelper.parseNumericVariableConstraints;
 import static io.trino.operator.annotations.ImplementationDependency.Factory.createDependency;
@@ -302,10 +304,13 @@ public final class ColumnarScalarParser
                 .map(TypeParameter::value)
                 .collect(toImmutableSortedSet(CASE_INSENSITIVE_ORDER));
 
+        Set<String> collationParameters = parseCollationParameters(method);
+
         Signature.Builder signature = Signature.builder();
+        declareCollationParameters(method, signature);
         SqlType returnType = method.getAnnotation(SqlType.class);
         checkImplementation(returnType != null, "Method [%s] is missing @SqlType annotation", method);
-        signature.returnType(parseTypeTemplate(returnType.value(), typeParameterNames, literalParameters));
+        signature.returnType(parseTypeTemplate(returnType.value(), typeParameterNames, literalParameters, collationParameters));
         parseNumericVariableConstraints(method, signature);
 
         List<ImplementationDependency> dependencies = new ArrayList<>();
@@ -347,7 +352,7 @@ public final class ColumnarScalarParser
                     method);
             SqlType sqlType = parameter.getAnnotation(SqlType.class);
             checkImplementation(sqlType != null, "Method [%s] is missing @SqlType annotation for parameter", method);
-            TypeTemplate type = parseTypeTemplate(sqlType.value(), typeParameterNames, literalParameters);
+            TypeTemplate type = parseTypeTemplate(sqlType.value(), typeParameterNames, literalParameters, collationParameters);
             checkImplementation(!(type instanceof TypeTemplate.TypeApplication application && application.base().equals(FunctionType.NAME)),
                     "Method [%s] annotated with @ColumnarScalar cannot accept function arguments",
                     method);

@@ -26,6 +26,7 @@ import io.trino.spi.function.NumericVariableConstraint;
 import io.trino.spi.function.Signature;
 import io.trino.spi.function.TypeVariableConstraint;
 import io.trino.spi.function.VariableDeclaration;
+import io.trino.spi.type.Collation;
 import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.NumericExpression;
 import io.trino.spi.type.NumericExpressions;
@@ -182,10 +183,11 @@ public class SignatureBinder
             checkArgument(argumentTemplates.size() == arity);
         }
 
+        Map<String, Optional<String>> textBindings = bindings.getTextVariables();
         return new GroundSignature(
-                TypeTemplates.bind(signature.getReturnType(), typeBindings, numericBindings),
+                TypeTemplates.bind(signature.getReturnType(), typeBindings, numericBindings, textBindings),
                 argumentTemplates.stream()
-                        .map(argument -> TypeTemplates.bind(argument, typeBindings, numericBindings))
+                        .map(argument -> TypeTemplates.bind(argument, typeBindings, numericBindings, textBindings))
                         .collect(toImmutableList()));
     }
 
@@ -214,7 +216,7 @@ public class SignatureBinder
      */
     public static TypeDescriptor applyBoundVariables(TypeTemplate template, VariableBindings bindings)
     {
-        return TypeTemplates.bind(template, bindings.getTypeDescriptors(), bindings.getNumericVariables());
+        return TypeTemplates.bind(template, bindings.getTypeDescriptors(), bindings.getNumericVariables(), bindings.getTextVariables());
     }
 
     public static List<TypeDescriptor> applyBoundVariables(List<TypeTemplate> templates, VariableBindings bindings)
@@ -289,6 +291,22 @@ public class SignatureBinder
         // type with nested literal parameters
         if (isTypeWithLiteralParameters(declaredType)) {
             for (int i = 0; i < parameters.size(); i++) {
+                if (parameters.get(i) instanceof TemplateParameter.TextVariable(String variable)) {
+                    Optional<String> actualText = textParameter(actualType, i);
+                    if (bindings.containsTextVariable(variable)) {
+                        verifyBoundSignature(actualText.equals(bindings.getTextVariable(variable)), boundSignature, declaredSignature);
+                    }
+                    else {
+                        bindings.setTextVariable(variable, actualText);
+                    }
+                    continue;
+                }
+                if (parameters.get(i) instanceof TemplateParameter.TextArgument(String value)) {
+                    // a type of the default collation does not spell it, as a declaration may
+                    Optional<String> actualText = textParameter(actualType, i);
+                    verifyBoundSignature(actualText.equals(Optional.of(value)) || (actualText.isEmpty() && value.equals(Collation.UCS_BASIC.name())), boundSignature, declaredSignature);
+                    continue;
+                }
                 NumericExpression parameter = ((TemplateParameter.NumericArgument) parameters.get(i)).value();
                 long actualNumericBinding = ((TypeParameter.Numeric) actualType.getTypeDescriptor().getParameters().get(i)).value();
                 switch (parameter) {
@@ -326,6 +344,17 @@ public class SignatureBinder
         }
     }
 
+    // the text parameter of a type at a position, or empty when the type has none there, as a
+    // character string type of the default collation has no collation parameter
+    private static Optional<String> textParameter(Type type, int position)
+    {
+        List<TypeParameter> parameters = type.getTypeDescriptor().getParameters();
+        if (position < parameters.size() && parameters.get(position) instanceof TypeParameter.Text(String value)) {
+            return Optional.of(value);
+        }
+        return Optional.empty();
+    }
+
     private static void verifyBoundSignature(boolean expression, BoundSignature boundSignature, Signature declaredSignature)
     {
         checkArgument(expression, "Bound signature %s does not match declared signature %s", boundSignature, declaredSignature);
@@ -361,7 +390,8 @@ public class SignatureBinder
                     }
                 }
                 case TemplateParameter.TypeArgument(_, TypeTemplate type) -> checkNoLiteralVariableUsageAcrossTypes(type, existingUsages);
-                case TemplateParameter.TextArgument _ -> {}
+                // a collation variable is shared by the strings whose collations it binds
+                case TemplateParameter.TextArgument _, TemplateParameter.TextVariable _ -> {}
             }
         }
     }
@@ -520,10 +550,34 @@ public class SignatureBinder
             switch (parameter) {
                 case TemplateParameter.TypeArgument(_, TypeTemplate type) -> variables.addAll(longVariablesOf(type));
                 case TemplateParameter.NumericArgument(NumericExpression value) -> variables.addAll(numericVariablesOf(value));
-                case TemplateParameter.TextArgument _ -> {}
+                case TemplateParameter.TextArgument _, TemplateParameter.TextVariable _ -> {}
             }
         }
 
+        return variables.build();
+    }
+
+    // whether a collation variable the function compares in a fixed collation binds the collation;
+    // a text binding is a collation descriptor, or empty for the default collation
+    private boolean bindsComparedInCollation(String variable, Optional<String> collation)
+    {
+        return declaredSignature.getVariables().stream()
+                .filter(declaration -> declaration instanceof VariableDeclaration.CollationVariable(String name, boolean _, Optional<String> _) && name.equalsIgnoreCase(variable))
+                .map(declaration -> ((VariableDeclaration.CollationVariable) declaration).comparedIn())
+                .flatMap(Optional::stream)
+                .allMatch(comparedIn -> comparedIn.equals(collation.orElse(Collation.UCS_BASIC.name())));
+    }
+
+    private static Set<String> textVariablesOf(TypeTemplate template)
+    {
+        ImmutableSet.Builder<String> variables = ImmutableSet.builder();
+        for (TemplateParameter parameter : parametersOf(template)) {
+            switch (parameter) {
+                case TemplateParameter.TypeArgument(_, TypeTemplate type) -> variables.addAll(textVariablesOf(type));
+                case TemplateParameter.TextVariable(String name) -> variables.add(name);
+                case TemplateParameter.NumericArgument _, TemplateParameter.TextArgument _ -> {}
+            }
+        }
         return variables.build();
     }
 
@@ -552,8 +606,10 @@ public class SignatureBinder
         // into an argument), so they reach the unification solver only on the return path, where it rejects
         // them loudly. Routing a calculated parameter to the relationship solver instead is the inlining
         // follow-up.
-        return parametersOf(template).stream()
-                .allMatch(TemplateParameter.NumericArgument.class::isInstance);
+        // a character string's collation, a text parameter or variable, is bound alongside its length
+        List<TemplateParameter> parameters = parametersOf(template);
+        return parameters.stream().anyMatch(TemplateParameter.NumericArgument.class::isInstance)
+                && parameters.stream().noneMatch(TemplateParameter.TypeArgument.class::isInstance);
     }
 
     private Optional<VariableBindings> iterativeSolve(List<TypeConstraintSolver> constraints)
@@ -861,30 +917,41 @@ public class SignatureBinder
             List<TemplateParameter> parameters = parametersOf(formalTemplate);
             ImmutableList.Builder<TypeParameter> originalTypeTypeParametersBuilder = ImmutableList.builder();
             for (int i = 0; i < parameters.size(); i++) {
-                NumericExpression parameter = ((TemplateParameter.NumericArgument) parameters.get(i)).value();
-
-                switch (parameter) {
-                    case NumericExpression.Variable(String variable) -> {
-                        if (bindings.containsNumericVariable(variable)) {
-                            originalTypeTypeParametersBuilder.add(TypeParameter.numericParameter(bindings.getNumericVariable(variable)));
-                        }
-                        else {
-                            // if an existing value doesn't exist for the given variable name, use the value that comes from the actual type.
-                            Optional<Type> type = typeCoercion.coerceTypeBase(actualType, base);
-                            if (type.isEmpty()) {
-                                return SolverReturnStatus.UNSOLVABLE;
+                switch (parameters.get(i)) {
+                    // a collation variable takes the collation it is bound to, or the argument's;
+                    // the analyzer aligns the arguments of one variable before resolution, so
+                    // arguments of different collations do not bind
+                    case TemplateParameter.TextVariable(String variable) -> {
+                        Optional<String> collation = bindings.containsTextVariable(variable) ? bindings.getTextVariable(variable) : textParameter(actualType, i);
+                        collation.map(TypeParameter::textParameter).ifPresent(originalTypeTypeParametersBuilder::add);
+                    }
+                    case TemplateParameter.TextArgument(String value) -> originalTypeTypeParametersBuilder.add(TypeParameter.textParameter(value));
+                    case TemplateParameter.NumericArgument(NumericExpression parameter) -> {
+                        switch (parameter) {
+                            case NumericExpression.Variable(String variable) -> {
+                                if (bindings.containsNumericVariable(variable)) {
+                                    originalTypeTypeParametersBuilder.add(TypeParameter.numericParameter(bindings.getNumericVariable(variable)));
+                                }
+                                else {
+                                    // if an existing value doesn't exist for the given variable name, use the value that comes from the actual type.
+                                    Optional<Type> type = typeCoercion.coerceTypeBase(actualType, base);
+                                    if (type.isEmpty()) {
+                                        return SolverReturnStatus.UNSOLVABLE;
+                                    }
+                                    verify(type.get().getBaseName().equals(base),
+                                            "Unexpected coerce result for %s and %s: %s",
+                                            actualType,
+                                            base,
+                                            type.get());
+                                    TypeDescriptor typeDescriptor = type.get().getTypeDescriptor();
+                                    originalTypeTypeParametersBuilder.add(TypeParameter.numericParameter(((TypeParameter.Numeric) typeDescriptor.getParameters().get(i)).value()));
+                                }
                             }
-                            verify(type.get().getBaseName().equals(base),
-                                    "Unexpected coerce result for %s and %s: %s",
-                                    actualType,
-                                    base,
-                                    type.get());
-                            TypeDescriptor typeDescriptor = type.get().getTypeDescriptor();
-                            originalTypeTypeParametersBuilder.add(TypeParameter.numericParameter(((TypeParameter.Numeric) typeDescriptor.getParameters().get(i)).value()));
+                            case NumericExpression.Literal(long value) -> originalTypeTypeParametersBuilder.add(TypeParameter.numericParameter(value));
+                            case NumericExpression.Operation _, NumericExpression.Conditional _ -> throw new UnsupportedOperationException("Calculated type parameter is not supported in a unification position: " + parameter);
                         }
                     }
-                    case NumericExpression.Literal(long value) -> originalTypeTypeParametersBuilder.add(TypeParameter.numericParameter(value));
-                    case NumericExpression.Operation _, NumericExpression.Conditional _ -> throw new UnsupportedOperationException("Calculated type parameter is not supported in a unification position: " + parameter);
+                    case TemplateParameter.TypeArgument _ -> throw new IllegalStateException("Unexpected type argument in " + formalTemplate);
                 }
             }
             Type originalType = typeManager.getType(new TypeDescriptor(base, originalTypeTypeParametersBuilder.build()));
@@ -898,22 +965,39 @@ public class SignatureBinder
             }
             SolverReturnStatus result = SolverReturnStatus.UNCHANGED_SATISFIED;
             for (int i = 0; i < parameters.size(); i++) {
-                NumericExpression parameter = ((TemplateParameter.NumericArgument) parameters.get(i)).value();
-                long commonSuperLongLiteral = ((TypeParameter.Numeric) commonSuperTypeDescriptor.getParameters().get(i)).value();
-
-                switch (parameter) {
-                    case NumericExpression.Variable(String name) -> {
-                        if (!bindings.containsNumericVariable(name) || bindings.getNumericVariable(name) != commonSuperLongLiteral) {
-                            bindings.setNumericVariable(name, commonSuperLongLiteral);
+                switch (parameters.get(i)) {
+                    case TemplateParameter.TextVariable(String name) -> {
+                        Optional<String> collation = textParameter(commonSuperType.get(), i);
+                        if (!bindsComparedInCollation(name, collation)) {
+                            // the function compares the variable's strings in another collation
+                            return SolverReturnStatus.UNSOLVABLE;
+                        }
+                        if (!bindings.containsTextVariable(name)) {
+                            bindings.setTextVariable(name, collation);
                             result = SolverReturnStatus.CHANGED;
                         }
-                    }
-                    case NumericExpression.Literal(long value) -> {
-                        if (commonSuperLongLiteral != value) {
+                        else if (!bindings.getTextVariable(name).equals(collation)) {
                             return SolverReturnStatus.UNSOLVABLE;
                         }
                     }
-                    case NumericExpression.Operation _, NumericExpression.Conditional _ -> throw new UnsupportedOperationException("Calculated type parameter is not supported in a unification position: " + parameter);
+                    case TemplateParameter.TextArgument _, TemplateParameter.TypeArgument _ -> {}
+                    case TemplateParameter.NumericArgument(NumericExpression parameter) -> {
+                        long commonSuperLongLiteral = ((TypeParameter.Numeric) commonSuperTypeDescriptor.getParameters().get(i)).value();
+                        switch (parameter) {
+                            case NumericExpression.Variable(String name) -> {
+                                if (!bindings.containsNumericVariable(name) || bindings.getNumericVariable(name) != commonSuperLongLiteral) {
+                                    bindings.setNumericVariable(name, commonSuperLongLiteral);
+                                    result = SolverReturnStatus.CHANGED;
+                                }
+                            }
+                            case NumericExpression.Literal(long value) -> {
+                                if (commonSuperLongLiteral != value) {
+                                    return SolverReturnStatus.UNSOLVABLE;
+                                }
+                            }
+                            case NumericExpression.Operation _, NumericExpression.Conditional _ -> throw new UnsupportedOperationException("Calculated type parameter is not supported in a unification position: " + parameter);
+                        }
+                    }
                 }
             }
             return result;
@@ -1026,6 +1110,7 @@ public class SignatureBinder
                 formalTemplate,
                 typeVariables,
                 longVariables,
+                textVariablesOf(formalTemplate),
                 typeManager.getType(actualTypeDescriptorProvider.getTypeDescriptor()),
                 relationshipType));
         return true;
@@ -1037,14 +1122,16 @@ public class SignatureBinder
         private final TypeTemplate formalTemplate;
         private final Set<String> typeVariables;
         private final Set<String> longVariables;
+        private final Set<String> textVariables;
         private final Type actualType;
         private final RelationshipType relationshipType;
 
-        public TypeRelationshipConstraintSolver(TypeTemplate formalTemplate, Set<String> typeVariables, Set<String> longVariables, Type actualType, RelationshipType relationshipType)
+        public TypeRelationshipConstraintSolver(TypeTemplate formalTemplate, Set<String> typeVariables, Set<String> longVariables, Set<String> textVariables, Type actualType, RelationshipType relationshipType)
         {
             this.formalTemplate = requireNonNull(formalTemplate, "formalTemplate is null");
             this.typeVariables = ImmutableSet.copyOf(typeVariables);
             this.longVariables = ImmutableSet.copyOf(longVariables);
+            this.textVariables = ImmutableSet.copyOf(textVariables);
             this.actualType = requireNonNull(actualType, "actualType is null");
             this.relationshipType = requireNonNull(relationshipType, "relationshipType is null");
         }
@@ -1062,9 +1149,14 @@ public class SignatureBinder
                     return SolverReturnStatus.UNCHANGED_NOT_SATISFIED;
                 }
             }
+            for (String variable : textVariables) {
+                if (!bindings.containsTextVariable(variable)) {
+                    return SolverReturnStatus.UNCHANGED_NOT_SATISFIED;
+                }
+            }
 
             VariableBindings variableBindings = bindings.build();
-            TypeDescriptor constraintTypeDescriptor = TypeTemplates.bind(formalTemplate, variableBindings.getTypeDescriptors(), variableBindings.getNumericVariables());
+            TypeDescriptor constraintTypeDescriptor = TypeTemplates.bind(formalTemplate, variableBindings.getTypeDescriptors(), variableBindings.getNumericVariables(), variableBindings.getTextVariables());
 
             return satisfiesCoercion(relationshipType, actualType, constraintTypeDescriptor) ? SolverReturnStatus.UNCHANGED_SATISFIED : SolverReturnStatus.UNCHANGED_NOT_SATISFIED;
         }

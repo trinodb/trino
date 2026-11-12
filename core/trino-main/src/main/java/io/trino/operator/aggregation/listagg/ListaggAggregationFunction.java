@@ -21,6 +21,7 @@ import io.trino.spi.function.AggregationFunction;
 import io.trino.spi.function.AggregationState;
 import io.trino.spi.function.BlockIndex;
 import io.trino.spi.function.BlockPosition;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.CombineFunction;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.InputFunction;
@@ -35,13 +36,14 @@ public final class ListaggAggregationFunction
     private ListaggAggregationFunction() {}
 
     @InputFunction
+    @CollationParameters("c")
     public static void input(
             @AggregationState ListaggAggregationState state,
-            @BlockPosition @SqlType("VARCHAR") ValueBlock value,
+            @BlockPosition @SqlType("VARCHAR COLLATE c") ValueBlock value,
             @BlockIndex int position,
-            @SqlType("VARCHAR") Slice separator,
+            @SqlType("VARCHAR COLLATE c") Slice separator,
             @SqlType("BOOLEAN") boolean overflowError,
-            @SqlType("VARCHAR") Slice overflowFiller,
+            @SqlType("VARCHAR COLLATE c") Slice overflowFiller,
             @SqlType("BOOLEAN") boolean showOverflowEntryCount)
     {
         state.initialize(separator, overflowError, overflowFiller, showOverflowEntryCount);
@@ -55,7 +57,7 @@ public final class ListaggAggregationFunction
     }
 
     @SqlNullable
-    @OutputFunction("VARCHAR")
+    @OutputFunction("VARCHAR COLLATE c")
     public static void output(ListaggAggregationState state, BlockBuilder blockBuilder)
     {
         state.write((VariableWidthBlockBuilder) blockBuilder);

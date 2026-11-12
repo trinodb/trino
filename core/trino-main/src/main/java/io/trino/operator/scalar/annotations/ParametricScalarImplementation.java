@@ -70,7 +70,9 @@ import static io.trino.operator.ParametricFunctionHelpers.bindDependencies;
 import static io.trino.operator.annotations.FunctionsParserHelper.containsImplementationDependencyAnnotation;
 import static io.trino.operator.annotations.FunctionsParserHelper.containsLegacyNullable;
 import static io.trino.operator.annotations.FunctionsParserHelper.createTypeVariableConstraints;
+import static io.trino.operator.annotations.FunctionsParserHelper.declareCollationParameters;
 import static io.trino.operator.annotations.FunctionsParserHelper.getDeclaredSpecializedTypeParameters;
+import static io.trino.operator.annotations.FunctionsParserHelper.parseCollationParameters;
 import static io.trino.operator.annotations.FunctionsParserHelper.parseLiteralParameters;
 import static io.trino.operator.annotations.FunctionsParserHelper.parseNumericVariableConstraints;
 import static io.trino.operator.annotations.ImplementationDependency.Factory.createDependency;
@@ -470,6 +472,7 @@ public class ParametricScalarImplementation
         private final MethodHandle methodHandle;
         private final Set<TypeParameter> typeParameters;
         private final Set<String> literalParameters;
+        private final Set<String> collationParameters;
         private final Set<String> typeParameterNames;
         private final Map<String, Class<?>> specializedTypeParameters;
         private final Class<?> returnNativeContainerType;
@@ -486,13 +489,15 @@ public class ParametricScalarImplementation
             typeParameters = ImmutableSet.copyOf(method.getAnnotationsByType(TypeParameter.class));
 
             literalParameters = parseLiteralParameters(method);
+            collationParameters = parseCollationParameters(method);
+            declareCollationParameters(method, signatureBuilder);
             typeParameterNames = typeParameters.stream()
                     .map(TypeParameter::value)
                     .collect(toImmutableSortedSet(CASE_INSENSITIVE_ORDER));
 
             SqlType returnType = method.getAnnotation(SqlType.class);
             checkArgument(returnType != null, "Method [%s] is missing @SqlType annotation", method);
-            signatureBuilder.returnType(parseTypeTemplate(returnType.value(), typeParameterNames, literalParameters));
+            signatureBuilder.returnType(parseTypeTemplate(returnType.value(), typeParameterNames, literalParameters, collationParameters));
 
             Class<?> actualReturnType = method.getReturnType();
             this.returnNativeContainerType = Primitives.unwrap(actualReturnType);
@@ -580,7 +585,7 @@ public class ParametricScalarImplementation
                             .map(SqlType.class::cast)
                             .findFirst()
                             .orElseThrow(() -> new IllegalArgumentException(format("Method [%s] is missing @SqlType annotation for parameter", method)));
-                    TypeTemplate typeTemplate = parseTypeTemplate(type.value(), typeParameterNames, literalParameters);
+                    TypeTemplate typeTemplate = parseTypeTemplate(type.value(), typeParameterNames, literalParameters, collationParameters);
                     // @Name is not @Repeatable, so the compiler guarantees at most one.
                     Optional<Name> nameAnnotation = Stream.of(annotations)
                             .filter(Name.class::isInstance)

@@ -59,6 +59,8 @@ import static io.trino.operator.aggregation.AggregationFunctionAdapter.Aggregati
 import static io.trino.operator.aggregation.AggregationFunctionAdapter.AggregationParameterKind.STATE;
 import static io.trino.operator.annotations.FunctionsParserHelper.containsAnnotation;
 import static io.trino.operator.annotations.FunctionsParserHelper.createTypeVariableConstraints;
+import static io.trino.operator.annotations.FunctionsParserHelper.declareCollationParameters;
+import static io.trino.operator.annotations.FunctionsParserHelper.parseCollationParameters;
 import static io.trino.operator.annotations.FunctionsParserHelper.parseLiteralParameters;
 import static io.trino.operator.annotations.FunctionsParserHelper.parseNumericVariableConstraints;
 import static io.trino.operator.annotations.ImplementationDependency.Factory.createDependency;
@@ -226,6 +228,7 @@ public class ParametricAggregationImplementation
         private final Signature.Builder signatureBuilder = Signature.builder();
 
         private final Set<String> literalParameters;
+        private final Set<String> collationParameters;
         private final List<TypeParameter> typeParameters;
         private final Set<String> typeParameterNames;
 
@@ -243,6 +246,8 @@ public class ParametricAggregationImplementation
             // parse declared literal and type parameters
             // it is required to declare all literal and type parameters in input function
             literalParameters = parseLiteralParameters(inputFunction);
+            collationParameters = parseCollationParameters(inputFunction);
+            declareCollationParameters(inputFunction, signatureBuilder);
             typeParameters = Arrays.asList(inputFunction.getAnnotationsByType(TypeParameter.class));
             typeParameterNames = typeParameters.stream()
                     .map(TypeParameter::value)
@@ -275,7 +280,7 @@ public class ParametricAggregationImplementation
 
             // determine TypeDescriptors of function declaration
             addInputTypeDescriptors(signatureBuilder, inputFunction);
-            signatureBuilder.returnType(parseTypeTemplate(outputFunction.getAnnotation(OutputFunction.class).value(), typeParameterNames, literalParameters));
+            signatureBuilder.returnType(parseTypeTemplate(outputFunction.getAnnotation(OutputFunction.class).value(), typeParameterNames, literalParameters, collationParameters));
 
             inputHandle = methodHandle(inputFunction);
             combineHandle = combineFunction.map(Reflection::methodHandle);
@@ -446,8 +451,9 @@ public class ParametricAggregationImplementation
                             inputFunction,
                             annotation,
                             typeParameterNames,
-                            literalParameters);
-                    builder.add(createDependency(annotation, typeParameterNames, literalParameters, parameter.getType()));
+                            literalParameters,
+                            collationParameters);
+                    builder.add(createDependency(annotation, typeParameterNames, literalParameters, collationParameters, parameter.getType()));
                 });
             }
             return builder.build();
@@ -487,7 +493,7 @@ public class ParametricAggregationImplementation
                     checkArgument(declaredName == null, "Method [%s] has @Name on a parameter without @SqlType", inputFunction);
                     continue;
                 }
-                TypeTemplate typeTemplate = parseTypeTemplate(sqlType.value(), typeParameterNames, literalParameters);
+                TypeTemplate typeTemplate = parseTypeTemplate(sqlType.value(), typeParameterNames, literalParameters, collationParameters);
                 if (declaredName != null) {
                     signatureBuilder.argumentType(typeTemplate, declaredName);
                 }

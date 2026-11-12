@@ -14,6 +14,7 @@
 package io.trino.operator.scalar.timestamp;
 
 import io.airlift.slice.Slice;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
@@ -33,8 +34,9 @@ public final class DateDiff
 
     @LiteralParameters({"x", "p"})
     @SqlType(StandardTypes.BIGINT)
+    @CollationParameters("c")
     public static long diff(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType("timestamp(p)") long timestamp1,
             @SqlType("timestamp(p)") long timestamp2)
     {
@@ -46,8 +48,9 @@ public final class DateDiff
 
     @LiteralParameters({"x", "p"})
     @SqlType(StandardTypes.BIGINT)
+    @CollationParameters("c")
     public static long diff(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType("timestamp(p)") LongTimestamp timestamp1,
             @SqlType("timestamp(p)") LongTimestamp timestamp2)
     {

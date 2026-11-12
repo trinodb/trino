@@ -21,6 +21,7 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.AccumulatorStateSerializer;
 import io.trino.spi.function.AggregationFunction;
 import io.trino.spi.function.AggregationState;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.CombineFunction;
 import io.trino.spi.function.InputFunction;
 import io.trino.spi.function.LiteralParameters;
@@ -53,7 +54,8 @@ public final class ApproximateSetAggregation
 
     @InputFunction
     @LiteralParameters("x")
-    public static void input(@AggregationState HyperLogLogState state, @SqlType("varchar(x)") Slice value)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static void input(@AggregationState HyperLogLogState state, @SqlType("varchar(x) COLLATE c") Slice value)
     {
         HyperLogLog hll = getOrCreateHyperLogLog(state);
         state.addMemoryUsage(-hll.estimatedInMemorySize());

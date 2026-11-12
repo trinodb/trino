@@ -41,6 +41,7 @@ import static io.trino.spi.function.InvocationConvention.InvocationArgumentConve
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.type.TypeDescriptor.arrayType;
+import static io.trino.spi.type.TypeTemplates.collatedVarchar;
 import static io.trino.spi.type.TypeTemplates.numericVariable;
 import static io.trino.spi.type.TypeTemplates.type;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -64,7 +65,8 @@ public final class JsonStringArrayExtractScalar
     {
         super(FunctionMetadata.scalarBuilder(JSON_STRING_ARRAY_EXTRACT_SCALAR_NAME)
                 .signature(Signature.builder()
-                        .argumentType(type("varchar", numericVariable("N")))
+                        .collationVariable("c")
+                        .argumentType(collatedVarchar(numericVariable("N"), "c"))
                         .numericVariable("N")
                         .argumentType(type(JsonPathType.NAME))
                         .returnType(arrayType(VARCHAR.getTypeDescriptor()))

@@ -1404,6 +1404,20 @@ class RelationPlanner
                 .appendProjections(ImmutableList.of(nearestAnalysis.candidateExpression()), symbolAllocator, idAllocator);
 
         Symbol orderingSymbol = candidateBuilder.translate(nearestAnalysis.candidateExpression());
+        // the candidates are ranked in the type MATCH compares them in, such as the collation
+        // determined for the comparison, while the output keeps the candidate's own value
+        Type comparisonType = analysis.getCoercion(nearestAnalysis.candidateExpression());
+        if (comparisonType != null && !comparisonType.equals(orderingSymbol.type())) {
+            Symbol comparedSymbol = symbolAllocator.newSymbol(orderingSymbol.name(), comparisonType);
+            candidateBuilder = candidateBuilder.withNewRoot(new ProjectNode(
+                    idAllocator.getNextId(),
+                    candidateBuilder.getRoot(),
+                    Assignments.builder()
+                            .putIdentities(candidateBuilder.getRoot().getOutputSymbols())
+                            .put(comparedSymbol, cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), orderingSymbol.toSymbolReference(), comparisonType))
+                            .build()));
+            orderingSymbol = comparedSymbol;
+        }
         SortOrder sortOrder = switch (nearestAnalysis.operator()) {
             case LESS_THAN, LESS_THAN_OR_EQUAL -> SortOrder.DESC_NULLS_LAST;
             case GREATER_THAN, GREATER_THAN_OR_EQUAL -> SortOrder.ASC_NULLS_LAST;

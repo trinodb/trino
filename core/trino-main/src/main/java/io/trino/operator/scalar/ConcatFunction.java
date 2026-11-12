@@ -22,7 +22,7 @@ import io.trino.spi.function.ColumnarScalarFunction;
 import io.trino.spi.function.FunctionDependencies;
 import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.Signature;
-import io.trino.spi.type.TypeDescriptor;
+import io.trino.spi.type.TypeTemplate;
 
 import java.lang.invoke.MethodHandle;
 import java.util.Optional;
@@ -31,8 +31,9 @@ import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
+import static io.trino.spi.type.TypeTemplates.collatedVarchar;
+import static io.trino.spi.type.TypeTemplates.fromTypeDescriptor;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
-import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.util.Reflection.methodHandle;
 import static java.lang.Math.addExact;
 import static java.util.Collections.nCopies;
@@ -41,22 +42,29 @@ public final class ConcatFunction
         extends SqlScalarFunction
 {
     // TODO design new variadic functions binding mechanism that will allow to produce VARCHAR(x) where x < MAX_LENGTH.
-    public static final ConcatFunction VARCHAR_CONCAT = new ConcatFunction(VARCHAR.getTypeDescriptor(), "Concatenates given strings");
+    public static final ConcatFunction VARCHAR_CONCAT = new ConcatFunction(collatedVarchar("c"), Optional.of("c"), "Concatenates given strings");
 
-    public static final ConcatFunction VARBINARY_CONCAT = new ConcatFunction(VARBINARY.getTypeDescriptor(), "concatenates given varbinary values");
+    public static final ConcatFunction VARBINARY_CONCAT = new ConcatFunction(fromTypeDescriptor(VARBINARY.getTypeDescriptor()), Optional.empty(), "concatenates given varbinary values");
 
     private static final int MAX_OUTPUT_LENGTH = DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 
-    private ConcatFunction(TypeDescriptor type, String description)
+    private ConcatFunction(TypeTemplate type, Optional<String> collationVariable, String description)
     {
         super(FunctionMetadata.scalarBuilder("concat")
-                .signature(Signature.builder()
-                        .returnType(type)
-                        .argumentType(type)
-                        .variableArity()
-                        .build())
+                .signature(signature(type, collationVariable))
                 .description(description)
                 .build());
+    }
+
+    // the strings concatenate in the collation they combine to
+    private static Signature signature(TypeTemplate type, Optional<String> collationVariable)
+    {
+        Signature.Builder signature = Signature.builder()
+                .returnType(type)
+                .argumentType(type)
+                .variableArity();
+        collationVariable.ifPresent(signature::collationVariable);
+        return signature.build();
     }
 
     @Override

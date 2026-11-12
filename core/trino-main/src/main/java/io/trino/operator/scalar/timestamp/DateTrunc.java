@@ -15,6 +15,7 @@ package io.trino.operator.scalar.timestamp;
 
 import io.airlift.slice.Slice;
 import io.trino.operator.scalar.preimage.DateTruncPreimage;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.FunctionPreimage;
 import io.trino.spi.function.LiteralParameters;
@@ -36,8 +37,9 @@ public final class DateTrunc
 
     @LiteralParameters({"x", "p"})
     @SqlType("timestamp(p)")
+    @CollationParameters("c")
     public static long truncate(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType("timestamp(p)") long timestamp)
     {
         timestamp = scaleEpochMicrosToMillis(timestamp);
@@ -49,8 +51,9 @@ public final class DateTrunc
 
     @LiteralParameters({"x", "p"})
     @SqlType("timestamp(p)")
+    @CollationParameters("c")
     public static LongTimestamp truncate(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType("timestamp(p)") LongTimestamp timestamp)
     {
         long epochMillis = scaleEpochMicrosToMillis(timestamp.getEpochMicros());

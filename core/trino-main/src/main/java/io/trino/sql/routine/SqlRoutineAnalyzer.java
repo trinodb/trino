@@ -13,6 +13,7 @@
  */
 package io.trino.sql.routine;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
 import io.trino.execution.warnings.WarningCollector;
@@ -21,10 +22,15 @@ import io.trino.security.AccessControl;
 import io.trino.spi.function.FunctionId;
 import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.Signature;
+import io.trino.spi.type.CharType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeNotFoundException;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.analyzer.Analysis;
+import io.trino.sql.analyzer.CollationSemantics;
+import io.trino.sql.analyzer.CollationSemantics.CollationConflictException;
+import io.trino.sql.analyzer.CollationSemantics.CollationShape;
+import io.trino.sql.analyzer.CollationShapes;
 import io.trino.sql.analyzer.CorrelationSupport;
 import io.trino.sql.analyzer.ExpressionAnalyzer;
 import io.trino.sql.analyzer.Field;
@@ -52,6 +58,7 @@ import io.trino.sql.tree.LanguageCharacteristic;
 import io.trino.sql.tree.LeaveStatement;
 import io.trino.sql.tree.LoopStatement;
 import io.trino.sql.tree.Node;
+import io.trino.sql.tree.NodeRef;
 import io.trino.sql.tree.NullInputCharacteristic;
 import io.trino.sql.tree.ParameterDeclaration;
 import io.trino.sql.tree.PropertiesCharacteristic;
@@ -65,6 +72,7 @@ import io.trino.sql.tree.VariableDeclaration;
 import io.trino.sql.tree.WhileStatement;
 import io.trino.type.TypeCoercion;
 
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -76,6 +84,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.StandardErrorCode.ALREADY_EXISTS;
+import static io.trino.spi.StandardErrorCode.COLLATION_MISMATCH;
 import static io.trino.spi.StandardErrorCode.INVALID_ARGUMENTS;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_PROPERTY;
 import static io.trino.spi.StandardErrorCode.MISSING_RETURN;
@@ -86,6 +95,7 @@ import static io.trino.spi.StandardErrorCode.TYPE_MISMATCH;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
 import static io.trino.sql.analyzer.TypeDescriptorTranslator.toTypeDescriptor;
+import static io.trino.type.collation.Collations.withoutCollations;
 import static java.lang.String.format;
 import static java.util.Collections.nCopies;
 import static java.util.Locale.ENGLISH;
@@ -424,7 +434,7 @@ public class SqlRoutineAnalyzer
                 case LeaveStatement node -> verifyLabelExists(context, node.getLabel());
                 case LoopStatement node -> visitLoopStatement(node, context);
                 case RepeatStatement node -> visitRepeatStatement(node, context);
-                case ReturnStatement node -> analyzeExpression(context, node.getValue(), returnType, "Value of RETURN");
+                case ReturnStatement node -> analyzeStoreAssignment(context, node.getValue(), returnType, "Value of RETURN");
                 case WhileStatement node -> visitWhileStatement(node, context);
                 default -> throw new UnsupportedOperationException("Analysis not yet implemented: " + root);
             }
@@ -436,6 +446,8 @@ public class SqlRoutineAnalyzer
 
         private final Analysis analysis = new Analysis(null, ImmutableMap.of(), QueryType.OTHERS);
         private final TypeCoercion typeCoercion;
+        // the collation derivations of the analyzed expressions that are not implicit from their types
+        private final Map<NodeRef<Expression>, CollationShape> derivations = new HashMap<>();
 
         public StatementVisitor(Session session, AccessControl accessControl, Type returnType)
         {
@@ -458,7 +470,7 @@ public class SqlRoutineAnalyzer
                 Type type = getType(declaration, declaration.getType());
                 analysis.addType(declaration.getType(), type);
                 declaration.getDefaultValue().ifPresent(value ->
-                        analyzeExpression(newContext, value, type, "Value of DEFAULT"));
+                        analyzeStoreAssignment(newContext, value, type, "Value of DEFAULT"));
 
                 for (Identifier name : declaration.getNames()) {
                     if (newContext.variables().put(identifierValue(name), type) != null) {
@@ -488,15 +500,17 @@ public class SqlRoutineAnalyzer
         {
             // when clause condition
             if (node.getExpression().isPresent()) {
-                Type valueType = analyzeExpression(context, node.getExpression().get());
+                Expression value = node.getExpression().get();
+                Type valueType = analyzeExpression(context, value);
                 for (CaseStatementWhenClause whenClause : node.getWhenClauses()) {
                     Type whenType = analyzeExpression(context, whenClause.getExpression());
-                    Optional<Type> superType = typeCoercion.getCommonSuperType(valueType, whenType);
+                    Optional<Type> superType = typeCoercion.getCommonSuperType(withoutCollations(valueType, plannerContext.getTypeManager()::getType), withoutCollations(whenType, plannerContext.getTypeManager()::getType));
                     if (superType.isEmpty()) {
                         throw semanticException(TYPE_MISMATCH, whenClause.getExpression(), "WHEN clause value must evaluate to CASE value type %s (actual: %s)", valueType, whenType);
                     }
-                    if (!whenType.equals(superType.get())) {
-                        addCoercion(whenClause.getExpression(), superType.get());
+                    Type comparisonType = comparisonType(whenClause.getExpression(), superType.get(), value, valueType, whenClause.getExpression(), whenType);
+                    if (!whenType.equals(comparisonType)) {
+                        addCoercion(whenClause.getExpression(), comparisonType);
                     }
                 }
             }
@@ -547,7 +561,22 @@ public class SqlRoutineAnalyzer
             if (targetType == null) {
                 throw semanticException(NOT_FOUND, name, "Variable cannot be resolved: %s", name);
             }
-            analyzeExpression(context, node.getValue(), targetType, format("Value of SET '%s'", name));
+            analyzeStoreAssignment(context, node.getValue(), targetType, format("Value of SET '%s'", name));
+        }
+
+        // RETURN, SET, and a variable's DEFAULT store their value into the declared type (ISO/IEC
+        // 9075-2 16.2, ISO/IEC 9075-4 15.5), so a string takes that type's collation: the value's own
+        // collation does not decide whether it is assignable, as for a column of a table
+        private void analyzeStoreAssignment(Context context, Expression expression, Type targetType, String message)
+        {
+            Type actualType = analyzeExpression(context, expression);
+            if (actualType.equals(targetType)) {
+                return;
+            }
+            if (!typeCoercion.canCoerce(withoutCollations(actualType, plannerContext.getTypeManager()::getType), withoutCollations(targetType, plannerContext.getTypeManager()::getType))) {
+                throw semanticException(TYPE_MISMATCH, expression, "%s must evaluate to %s (actual: %s)", message, targetType, actualType);
+            }
+            addCoercion(expression, targetType);
         }
 
         private void analyzeExpression(Context context, Expression expression, Type expectedType, String message)
@@ -573,7 +602,7 @@ public class SqlRoutineAnalyzer
                     .withRelationType(RelationId.of(expression), new RelationType(fields))
                     .build();
 
-            ExpressionAnalyzer.analyzeExpressionWithoutSubqueries(
+            derivations.putAll(ExpressionAnalyzer.analyzeExpressionWithoutSubqueries(
                     session,
                     plannerContext,
                     accessControl,
@@ -583,9 +612,31 @@ public class SqlRoutineAnalyzer
                     NOT_SUPPORTED,
                     "Queries are not allowed in functions",
                     warningCollector,
-                    CorrelationSupport.DISALLOWED);
+                    CorrelationSupport.DISALLOWED));
 
             return analysis.getType(expression);
+        }
+
+        // the value and a WHEN value of a CASE statement compare in their common type, under the
+        // collation determined for them (ISO/IEC 9075-2 9.15), as in a simple CASE expression
+        private Type comparisonType(Node anchor, Type superType, Expression value, Type valueType, Expression when, Type whenType)
+        {
+            if (withoutCollations(valueType, plannerContext.getTypeManager()::getType).equals(valueType)
+                    && withoutCollations(whenType, plannerContext.getTypeManager()::getType).equals(whenType)) {
+                return superType;
+            }
+            if (valueType instanceof CharType || whenType instanceof CharType) {
+                throw semanticException(COLLATION_MISMATCH, anchor, "A collated string cannot be compared with a char; cast the char to varchar");
+            }
+            try {
+                CollationShape determined = CollationSemantics.determineShapes(ImmutableList.of(
+                        derivations.getOrDefault(NodeRef.of(value), CollationShapes.implicit(valueType)),
+                        derivations.getOrDefault(NodeRef.of(when), CollationShapes.implicit(whenType))));
+                return CollationShapes.applyTo(superType, determined, plannerContext.getTypeManager());
+            }
+            catch (CollationConflictException e) {
+                throw semanticException(COLLATION_MISMATCH, anchor, "Collations %s of the CASE value and the WHEN clause value conflict; use COLLATE to choose a collation", e.collations());
+            }
         }
 
         private void addCoercion(Expression expression, Type expectedType)

@@ -16,6 +16,7 @@ package io.trino.operator.annotations;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Constraint;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.IsNull;
@@ -236,6 +237,36 @@ public final class FunctionsParserHelper
             return Optional.empty();
         }
         return Optional.of(constructors[0]);
+    }
+
+    /// The collation variables a method declares with [CollationParameters].
+    public static Set<String> parseCollationParameters(Method method)
+    {
+        CollationParameters parameters = method.getAnnotation(CollationParameters.class);
+        if (parameters == null) {
+            return ImmutableSet.of();
+        }
+        return ImmutableSet.copyOf(parameters.value());
+    }
+
+    /// Declares a method's collation variables in its signature.
+    public static void declareCollationParameters(Method method, Builder signatureBuilder)
+    {
+        CollationParameters parameters = method.getAnnotation(CollationParameters.class);
+        if (parameters == null) {
+            return;
+        }
+        for (String name : parameters.value()) {
+            if (!parameters.comparedIn().isEmpty()) {
+                signatureBuilder.collationVariableComparedIn(name, parameters.comparedIn());
+            }
+            else if (parameters.compared()) {
+                signatureBuilder.comparedCollationVariable(name);
+            }
+            else {
+                signatureBuilder.collationVariable(name);
+            }
+        }
     }
 
     public static Set<String> parseLiteralParameters(Method method)
