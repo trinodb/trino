@@ -71,8 +71,16 @@ public interface ImplementationDependency
 
     static void validateImplementationDependencyAnnotation(AnnotatedElement element, Annotation annotation, Set<String> typeParametersNames, Collection<String> literalParameters)
     {
+        validateImplementationDependencyAnnotation(element, annotation, typeParametersNames, literalParameters, ImmutableSet.of());
+    }
+
+    /// As [#validateImplementationDependencyAnnotation(AnnotatedElement,Annotation,Set,Collection)],
+    /// for a function whose signature declares collation variables, which an injected type may name,
+    /// as in `@TypeParameter("varchar COLLATE c")`.
+    static void validateImplementationDependencyAnnotation(AnnotatedElement element, Annotation annotation, Set<String> typeParametersNames, Collection<String> literalParameters, Set<String> collationParameters)
+    {
         if (annotation instanceof TypeParameter typeParameter) {
-            checkTypeParameters(parseTypeTemplate(typeParameter.value(), typeParametersNames, ImmutableSet.copyOf(literalParameters)), typeParametersNames, element);
+            checkTypeParameters(parseTypeTemplate(typeParameter.value(), typeParametersNames, ImmutableSet.copyOf(literalParameters), collationParameters), typeParametersNames, element);
         }
         if (annotation instanceof LiteralParameter literalParameter) {
             checkArgument(literalParameters.contains(literalParameter.value()), "Parameter injected by @LiteralParameter must be declared with @LiteralParameters on the method [%s]", element);
@@ -103,8 +111,16 @@ public interface ImplementationDependency
 
         public static ImplementationDependency createDependency(Annotation annotation, Set<String> typeParameters, Set<String> literalParameters, Class<?> type)
         {
+            return createDependency(annotation, typeParameters, literalParameters, ImmutableSet.of(), type);
+        }
+
+        /// As [#createDependency(Annotation,Set,Set,Class)], for a function whose signature declares
+        /// collation variables: an injected type that names one, as `@TypeParameter("varchar COLLATE c")`
+        /// does, is the type with the collation the call binds.
+        public static ImplementationDependency createDependency(Annotation annotation, Set<String> typeParameters, Set<String> literalParameters, Set<String> collationParameters, Class<?> type)
+        {
             if (annotation instanceof TypeParameter typeParameter) {
-                return new TypeImplementationDependency(parseTypeTemplate(typeParameter.value(), typeParameters, literalParameters));
+                return new TypeImplementationDependency(parseTypeTemplate(typeParameter.value(), typeParameters, literalParameters, collationParameters));
             }
             if (annotation instanceof LiteralParameter literalParameter) {
                 return new LiteralImplementationDependency(literalParameter.value(), type);

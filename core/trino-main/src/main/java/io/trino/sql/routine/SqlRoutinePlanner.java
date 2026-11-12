@@ -16,8 +16,6 @@ package io.trino.sql.routine;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
-import io.trino.metadata.ResolvedFunction;
-import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 import io.trino.sql.PlannerContext;
@@ -26,6 +24,7 @@ import io.trino.sql.analyzer.Field;
 import io.trino.sql.analyzer.RelationId;
 import io.trino.sql.analyzer.RelationType;
 import io.trino.sql.analyzer.Scope;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.ExpressionRewriter;
 import io.trino.sql.ir.ExpressionTreeRewriter;
 import io.trino.sql.ir.Reference;
@@ -64,6 +63,7 @@ import io.trino.sql.tree.Node;
 import io.trino.sql.tree.NodeRef;
 import io.trino.sql.tree.RepeatStatement;
 import io.trino.sql.tree.ReturnStatement;
+import io.trino.sql.tree.SimpleCaseExpression;
 import io.trino.sql.tree.VariableDeclaration;
 import io.trino.sql.tree.WhileStatement;
 
@@ -75,11 +75,14 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
-import static io.trino.sql.ir.IrExpressions.call;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.IrExpressions.cast;
+import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrExpressions.constantNull;
 import static io.trino.sql.planner.LogicalPlanner.buildLambdaDeclarationToSymbolMap;
 import static java.util.Locale.ENGLISH;
@@ -109,7 +112,7 @@ public final class SqlRoutinePlanner
             parameters.add(variable);
         });
 
-        StatementVisitor visitor = new StatementVisitor(session, allVariables, analysis.analysis());
+        StatementVisitor visitor = new StatementVisitor(session, allVariables, analysis.analysis(), analysis.caseSelectors());
         IrStatement body = visitor.process(analysis.statement(), new Context(scopeVariables, Map.of()));
 
         return new IrRoutine(analysis.returnType(), parameters.build(), body);
@@ -137,17 +140,20 @@ public final class SqlRoutinePlanner
         private final Session session;
         private final List<IrVariable> allVariables;
         private final Analysis analysis;
+        private final Map<NodeRef<CaseStatement>, SimpleCaseExpression> caseSelectors;
 
         private final AtomicInteger labelCounter = new AtomicInteger();
 
         public StatementVisitor(
                 Session session,
                 List<IrVariable> allVariables,
-                Analysis analysis)
+                Analysis analysis,
+                Map<NodeRef<CaseStatement>, SimpleCaseExpression> caseSelectors)
         {
             this.session = requireNonNull(session, "session is null");
             this.allVariables = requireNonNull(allVariables, "allVariables is null");
             this.analysis = requireNonNull(analysis, "analysis is null");
+            this.caseSelectors = requireNonNull(caseSelectors, "caseSelectors is null");
         }
 
         private IrStatement visitCompoundStatement(CompoundStatement node, Context context)
@@ -196,29 +202,25 @@ public final class SqlRoutinePlanner
         private IrStatement visitCaseStatement(CaseStatement node, Context context)
         {
             if (node.getExpression().isPresent()) {
-                io.trino.sql.ir.Expression valueExpression = toExpression(context, node.getExpression().get());
-                IrVariable valueVariable = new IrVariable(allVariables.size(), valueExpression.type(), valueExpression);
+                // the CASE expression the statement was analyzed as selects the branch: it evaluates
+                // the value once and returns the number of the WHEN that matches, or 0
+                SimpleCaseExpression selector = caseSelectors.get(NodeRef.of(node));
+                checkState(selector != null, "CASE statement was not analyzed as a CASE expression");
+                io.trino.sql.ir.Expression selected = toExpression(context, selector);
+                IrVariable selectedVariable = new IrVariable(allVariables.size(), selected.type(), selected);
+                io.trino.sql.ir.Expression selectedReference = new Reference(selectedVariable.type(), variableReferenceName(selectedVariable));
 
                 IrStatement statement = node.getElseClause()
                         .map(elseClause -> block(statements(elseClause.getStatements(), context)))
                         .orElseGet(() -> new IrBlock(ImmutableList.of(), ImmutableList.of()));
 
-                for (CaseStatementWhenClause whenClause : node.getWhenClauses().reversed()) {
-                    io.trino.sql.ir.Expression conditionValue = toExpression(context, whenClause.getExpression());
-
-                    io.trino.sql.ir.Expression testValue = new Reference(valueVariable.type(), variableReferenceName(valueVariable));
-                    if (!testValue.type().equals(conditionValue.type())) {
-                        ResolvedFunction castFunction = plannerContext.getMetadata().getCoercion(getCharVarcharCoercion(session), testValue.type(), conditionValue.type());
-                        testValue = call(castFunction, testValue);
-                    }
-
-                    ResolvedFunction equals = plannerContext.getMetadata().resolveOperator(getCharVarcharCoercion(session), OperatorType.EQUAL, ImmutableList.of(testValue.type(), conditionValue.type()));
-                    io.trino.sql.ir.Expression condition = call(equals, testValue, conditionValue);
-
-                    IrStatement ifTrue = block(statements(whenClause.getStatements(), context));
+                List<CaseStatementWhenClause> whenClauses = node.getWhenClauses();
+                for (int i = whenClauses.size() - 1; i >= 0; i--) {
+                    io.trino.sql.ir.Expression condition = comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), EQUAL, selectedReference, new Constant(INTEGER, (long) i + 1));
+                    IrStatement ifTrue = block(statements(whenClauses.get(i).getStatements(), context));
                     statement = new IrIf(condition, ifTrue, Optional.of(statement));
                 }
-                return new IrBlock(ImmutableList.of(valueVariable), ImmutableList.of(statement));
+                return new IrBlock(ImmutableList.of(selectedVariable), ImmutableList.of(statement));
             }
 
             IrStatement statement = node.getElseClause()

@@ -30,6 +30,7 @@ import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.Signature;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.function.TypeVariableConstraint;
+import io.trino.spi.function.VariableDeclaration;
 import io.trino.spi.function.table.ConnectorTableFunctionHandle;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.NumericExpression;
@@ -47,6 +48,7 @@ import org.junit.jupiter.api.Test;
 import java.lang.invoke.MethodHandles;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Stream;
 
@@ -54,6 +56,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.metadata.InternalFunctionBundle.extractFunctions;
+import static io.trino.metadata.OperatorNameUtil.mangleOperatorName;
 import static io.trino.metadata.OperatorNameUtil.unmangleOperator;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
@@ -146,7 +149,87 @@ public class TestGlobalFunctionCatalog
                 case TemplateParameter.TypeArgument(_, TypeTemplate type) -> isGround(type);
                 case TemplateParameter.NumericArgument(NumericExpression value) -> value instanceof NumericExpression.Literal;
                 case TemplateParameter.TextArgument _ -> true;
+                case TemplateParameter.TextVariable _ -> false;
             });
+        };
+    }
+
+    // A plain varchar parameter takes a string of the default collation that the function does not
+    // compare, and a function that compares its strings by code point declares a collation variable
+    // compared in ucs_basic. Every other built-in declares a collation variable it combines or
+    // determines, so a new built-in is classified deliberately.
+    @Test
+    public void testFunctionsOverDefaultCollationStrings()
+    {
+        TypeOperators typeOperators = new TypeOperators();
+        FunctionBundle functions = SystemFunctionBundle.create(new FeaturesConfig(), typeOperators, new BlockTypeOperators(typeOperators), NodeVersion.UNKNOWN);
+        Set<String> plain = functions.getFunctions().stream()
+                .filter(function -> !isCast(function))
+                .filter(function -> function.getSignature().getArgumentTypes().stream().anyMatch(TestGlobalFunctionCatalog::hasPlainVarchar))
+                .map(FunctionMetadata::getCanonicalName)
+                .collect(toImmutableSet());
+        assertThat(plain).containsExactlyInAnyOrder(
+                "$internal$dynamic_filter_function",
+                "$internal$dynamic_filter_nullable_function",
+                "$like",
+                "$like_pattern",
+                "$operator$SUBSCRIPT",
+                "json_array_contains",
+                "normalize",
+                "regexp_replace",
+                "replace",
+                "translate");
+        Set<String> comparedInCodePoints = functions.getFunctions().stream()
+                .filter(function -> function.getSignature().getVariables().stream()
+                        .anyMatch(variable -> variable instanceof VariableDeclaration.CollationVariable(_, _, Optional<String> comparedIn) && comparedIn.equals(Optional.of("ucs_basic"))))
+                .map(FunctionMetadata::getCanonicalName)
+                .collect(toImmutableSet());
+        assertThat(comparedInCodePoints).containsExactlyInAnyOrder(
+                "approx_most_frequent",
+                "approx_set",
+                "cosine_distance",
+                "cosine_similarity",
+                "ends_with",
+                "hamming_distance",
+                "json_array_contains",
+                "levenshtein_distance",
+                "ltrim",
+                "regexp_count",
+                "regexp_extract",
+                "regexp_extract_all",
+                "regexp_like",
+                "regexp_position",
+                "regexp_replace",
+                "regexp_split",
+                "replace",
+                "rtrim",
+                "split",
+                "split_part",
+                "split_to_map",
+                "split_to_multimap",
+                "starts_with",
+                "strpos",
+                "translate",
+                "trim",
+                "url_extract_parameter");
+    }
+
+    private static boolean isCast(FunctionMetadata function)
+    {
+        String name = function.getCanonicalName();
+        return name.equals(mangleOperatorName(OperatorType.CAST)) || name.equals(mangleOperatorName(OperatorType.SATURATED_FLOOR_CAST));
+    }
+
+    private static boolean hasPlainVarchar(TypeTemplate template)
+    {
+        return switch (template) {
+            case TypeTemplate.TypeVariable _ -> false;
+            case TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters) -> {
+                if (base.equalsIgnoreCase(StandardTypes.VARCHAR)) {
+                    yield parameters.stream().noneMatch(parameter -> parameter instanceof TemplateParameter.TextVariable || parameter instanceof TemplateParameter.TextArgument);
+                }
+                yield parameters.stream().anyMatch(parameter -> parameter instanceof TemplateParameter.TypeArgument(_, TypeTemplate type) && hasPlainVarchar(type));
+            }
         };
     }
 

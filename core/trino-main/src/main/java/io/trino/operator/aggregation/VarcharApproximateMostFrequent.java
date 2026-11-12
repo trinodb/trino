@@ -20,6 +20,7 @@ import io.trino.spi.function.AccumulatorState;
 import io.trino.spi.function.AccumulatorStateMetadata;
 import io.trino.spi.function.AggregationFunction;
 import io.trino.spi.function.AggregationState;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.CombineFunction;
 import io.trino.spi.function.InputFunction;
 import io.trino.spi.function.OutputFunction;
@@ -30,7 +31,6 @@ import io.trino.spi.type.VarcharType;
 
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.StandardTypes.BIGINT;
-import static io.trino.spi.type.StandardTypes.VARCHAR;
 import static io.trino.util.Failures.checkCondition;
 import static java.lang.Math.toIntExact;
 
@@ -62,7 +62,8 @@ public final class VarcharApproximateMostFrequent
     }
 
     @InputFunction
-    public static void input(@AggregationState State state, @SqlType(BIGINT) long buckets, @SqlType(VARCHAR) Slice value, @SqlType(BIGINT) long capacity)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static void input(@AggregationState State state, @SqlType(BIGINT) long buckets, @SqlType("varchar COLLATE c") Slice value, @SqlType(BIGINT) long capacity)
     {
         ApproximateMostFrequentHistogram<Slice> histogram = state.get();
         if (histogram == null) {

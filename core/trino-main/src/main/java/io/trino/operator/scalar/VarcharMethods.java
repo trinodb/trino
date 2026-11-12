@@ -15,6 +15,7 @@ package io.trino.operator.scalar;
 
 import io.airlift.slice.Slice;
 import io.trino.spi.block.Block;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Constraint;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.InstanceMethod;
@@ -35,7 +36,8 @@ public final class VarcharMethods
     @InstanceMethod
     @LiteralParameters("x")
     @SqlType(StandardTypes.BIGINT)
-    public static long length(@SqlType("varchar(x)") Slice slice)
+    @CollationParameters("c")
+    public static long length(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return StringFunctions.length(slice);
     }
@@ -45,7 +47,8 @@ public final class VarcharMethods
     @InstanceMethod
     @LiteralParameters({"x", "y"})
     @SqlType("varchar(x)")
-    public static Slice replace(@SqlType("varchar(x)") Slice str, @SqlType("varchar(y)") Slice search)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice replace(@SqlType("varchar(x) COLLATE c") Slice str, @SqlType("varchar(y) COLLATE c") Slice search)
     {
         return StringFunctions.replace(str, search);
     }
@@ -56,7 +59,8 @@ public final class VarcharMethods
     @LiteralParameters({"x", "y", "z", "u"})
     @Constraint(variable = "u", expression = "min(2147483647, x + z * (x + 1))")
     @SqlType("varchar(u)")
-    public static Slice replace(@SqlType("varchar(x)") Slice str, @SqlType("varchar(y)") Slice search, @SqlType("varchar(z)") Slice replace)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice replace(@SqlType("varchar(x) COLLATE c") Slice str, @SqlType("varchar(y) COLLATE c") Slice search, @SqlType("varchar(z)") Slice replace)
     {
         return StringFunctions.replace(str, search, replace);
     }
@@ -65,8 +69,9 @@ public final class VarcharMethods
     @ScalarFunction(value = "reverse", neverFails = true)
     @InstanceMethod
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice reverse(@SqlType("varchar(x)") Slice slice)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice reverse(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return StringFunctions.reverse(slice);
     }
@@ -76,7 +81,8 @@ public final class VarcharMethods
     @InstanceMethod
     @LiteralParameters({"x", "y"})
     @SqlType(StandardTypes.BIGINT)
-    public static long stringPosition(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice substring)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static long stringPosition(@SqlType("varchar(x) COLLATE c") Slice string, @SqlType("varchar(y) COLLATE c") Slice substring)
     {
         return StringFunctions.stringPosition(string, substring);
     }
@@ -86,7 +92,8 @@ public final class VarcharMethods
     @InstanceMethod
     @LiteralParameters({"x", "y"})
     @SqlType(StandardTypes.BIGINT)
-    public static long stringPosition(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice substring, @SqlType(StandardTypes.BIGINT) long instance)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static long stringPosition(@SqlType("varchar(x) COLLATE c") Slice string, @SqlType("varchar(y) COLLATE c") Slice substring, @SqlType(StandardTypes.BIGINT) long instance)
     {
         return StringFunctions.stringPosition(string, substring, instance);
     }
@@ -95,8 +102,9 @@ public final class VarcharMethods
     @ScalarFunction(value = "substring", neverFails = true)
     @InstanceMethod
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice substring(@SqlType("varchar(x)") Slice utf8, @SqlType(StandardTypes.BIGINT) long start)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice substring(@SqlType("varchar(x) COLLATE c") Slice utf8, @SqlType(StandardTypes.BIGINT) long start)
     {
         return StringFunctions.substring(utf8, start);
     }
@@ -105,8 +113,9 @@ public final class VarcharMethods
     @ScalarFunction(value = "substring", neverFails = true)
     @InstanceMethod
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice substring(@SqlType("varchar(x)") Slice utf8, @SqlType(StandardTypes.BIGINT) long start, @SqlType(StandardTypes.BIGINT) long length)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice substring(@SqlType("varchar(x) COLLATE c") Slice utf8, @SqlType(StandardTypes.BIGINT) long start, @SqlType(StandardTypes.BIGINT) long length)
     {
         return StringFunctions.substring(utf8, start, length);
     }
@@ -115,7 +124,8 @@ public final class VarcharMethods
     @InstanceMethod
     @LiteralParameters({"x", "y"})
     @SqlType("array(varchar(x))")
-    public static Block split(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice delimiter)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Block split(@SqlType("varchar(x) COLLATE c") Slice string, @SqlType("varchar(y) COLLATE c") Slice delimiter)
     {
         return StringFunctions.split(string, delimiter);
     }
@@ -124,7 +134,8 @@ public final class VarcharMethods
     @InstanceMethod
     @LiteralParameters({"x", "y"})
     @SqlType("array(varchar(x))")
-    public static Block split(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice delimiter, @SqlType(StandardTypes.BIGINT) long limit)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Block split(@SqlType("varchar(x) COLLATE c") Slice string, @SqlType("varchar(y) COLLATE c") Slice delimiter, @SqlType(StandardTypes.BIGINT) long limit)
     {
         return StringFunctions.split(string, delimiter, limit);
     }
@@ -133,8 +144,9 @@ public final class VarcharMethods
     @ScalarFunction(value = "trim", neverFails = true)
     @InstanceMethod
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice trim(@SqlType("varchar(x)") Slice slice)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice trim(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return StringFunctions.trim(slice);
     }
@@ -144,7 +156,8 @@ public final class VarcharMethods
     @InstanceMethod
     @LiteralParameters("x")
     @SqlType("varchar(x)")
-    public static Slice trim(@SqlType("varchar(x)") Slice slice, @SqlType(CodePointsType.NAME) CodePoints codePointsToTrim)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice trim(@SqlType("varchar(x) COLLATE c") Slice slice, @SqlType(CodePointsType.NAME) CodePoints codePointsToTrim)
     {
         return StringFunctions.trim(slice, codePointsToTrim);
     }
@@ -153,8 +166,9 @@ public final class VarcharMethods
     @ScalarFunction(value = "ltrim", neverFails = true)
     @InstanceMethod
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice leftTrim(@SqlType("varchar(x)") Slice slice)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice leftTrim(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return StringFunctions.leftTrim(slice);
     }
@@ -164,7 +178,8 @@ public final class VarcharMethods
     @InstanceMethod
     @LiteralParameters("x")
     @SqlType("varchar(x)")
-    public static Slice leftTrim(@SqlType("varchar(x)") Slice slice, @SqlType(CodePointsType.NAME) CodePoints codePointsToTrim)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice leftTrim(@SqlType("varchar(x) COLLATE c") Slice slice, @SqlType(CodePointsType.NAME) CodePoints codePointsToTrim)
     {
         return StringFunctions.leftTrim(slice, codePointsToTrim);
     }
@@ -173,8 +188,9 @@ public final class VarcharMethods
     @ScalarFunction(value = "rtrim", neverFails = true)
     @InstanceMethod
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice rightTrim(@SqlType("varchar(x)") Slice slice)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice rightTrim(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return StringFunctions.rightTrim(slice);
     }
@@ -184,7 +200,8 @@ public final class VarcharMethods
     @InstanceMethod
     @LiteralParameters("x")
     @SqlType("varchar(x)")
-    public static Slice rightTrim(@SqlType("varchar(x)") Slice slice, @SqlType(CodePointsType.NAME) CodePoints codePointsToTrim)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice rightTrim(@SqlType("varchar(x) COLLATE c") Slice slice, @SqlType(CodePointsType.NAME) CodePoints codePointsToTrim)
     {
         return StringFunctions.rightTrim(slice, codePointsToTrim);
     }
@@ -193,8 +210,9 @@ public final class VarcharMethods
     @ScalarFunction(value = "lower", neverFails = true)
     @InstanceMethod
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice lower(@SqlType("varchar(x)") Slice slice)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice lower(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return StringFunctions.lower(slice);
     }
@@ -203,8 +221,9 @@ public final class VarcharMethods
     @ScalarFunction(value = "upper", neverFails = true)
     @InstanceMethod
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice upper(@SqlType("varchar(x)") Slice slice)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice upper(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return StringFunctions.upper(slice);
     }
@@ -213,8 +232,9 @@ public final class VarcharMethods
     @ScalarFunction("lpad")
     @InstanceMethod
     @LiteralParameters({"x", "y"})
-    @SqlType(StandardTypes.VARCHAR)
-    public static Slice leftPad(@SqlType("varchar(x)") Slice text, @SqlType(StandardTypes.BIGINT) long targetLength, @SqlType("varchar(y)") Slice padString)
+    @SqlType("varchar COLLATE c")
+    @CollationParameters({"c", "d"})
+    public static Slice leftPad(@SqlType("varchar(x) COLLATE c") Slice text, @SqlType(StandardTypes.BIGINT) long targetLength, @SqlType("varchar(y) COLLATE d") Slice padString)
     {
         return StringFunctions.leftPad(text, targetLength, padString);
     }
@@ -223,8 +243,9 @@ public final class VarcharMethods
     @ScalarFunction("rpad")
     @InstanceMethod
     @LiteralParameters({"x", "y"})
-    @SqlType(StandardTypes.VARCHAR)
-    public static Slice rightPad(@SqlType("varchar(x)") Slice text, @SqlType(StandardTypes.BIGINT) long targetLength, @SqlType("varchar(y)") Slice padString)
+    @SqlType("varchar COLLATE c")
+    @CollationParameters({"c", "d"})
+    public static Slice rightPad(@SqlType("varchar(x) COLLATE c") Slice text, @SqlType(StandardTypes.BIGINT) long targetLength, @SqlType("varchar(y) COLLATE d") Slice padString)
     {
         return StringFunctions.rightPad(text, targetLength, padString);
     }
@@ -234,7 +255,8 @@ public final class VarcharMethods
     @InstanceMethod
     @LiteralParameters("x")
     @SqlType(StandardTypes.VARBINARY)
-    public static Slice toUtf8(@SqlType("varchar(x)") Slice slice)
+    @CollationParameters("c")
+    public static Slice toUtf8(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return StringFunctions.toUtf8(slice);
     }
@@ -244,7 +266,8 @@ public final class VarcharMethods
     @InstanceMethod
     @LiteralParameters({"x", "y"})
     @SqlType(StandardTypes.BOOLEAN)
-    public static boolean startsWith(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice prefix)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static boolean startsWith(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType("varchar(y) COLLATE c") Slice prefix)
     {
         return StringFunctions.startsWith(source, prefix);
     }
@@ -254,7 +277,8 @@ public final class VarcharMethods
     @InstanceMethod
     @LiteralParameters({"x", "y"})
     @SqlType(StandardTypes.BOOLEAN)
-    public static boolean endsWith(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice suffix)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static boolean endsWith(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType("varchar(y) COLLATE c") Slice suffix)
     {
         return StringFunctions.endsWith(source, suffix);
     }
@@ -264,7 +288,8 @@ public final class VarcharMethods
     @InstanceMethod
     @LiteralParameters({"x", "y", "z"})
     @SqlType(StandardTypes.VARCHAR)
-    public static Slice translate(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice from, @SqlType("varchar(z)") Slice to)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice translate(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType("varchar(y) COLLATE c") Slice from, @SqlType("varchar(z)") Slice to)
     {
         return StringFunctions.translate(source, from, to);
     }
@@ -292,7 +317,8 @@ public final class VarcharMethods
     @StaticMethod(StandardTypes.VARCHAR)
     @LiteralParameters("x")
     @SqlType(StandardTypes.VARCHAR)
-    public static Slice fromUtf8(@SqlType(StandardTypes.VARBINARY) Slice slice, @SqlType("varchar(x)") Slice replacementCharacter)
+    @CollationParameters("c")
+    public static Slice fromUtf8(@SqlType(StandardTypes.VARBINARY) Slice slice, @SqlType("varchar(x) COLLATE c") Slice replacementCharacter)
     {
         return StringFunctions.fromUtf8(slice, replacementCharacter);
     }

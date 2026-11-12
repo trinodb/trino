@@ -54,7 +54,6 @@ import java.util.function.Predicate;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
-import static io.trino.metadata.FunctionBinder.functionNotFound;
 import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
 import static io.trino.metadata.LanguageFunctionManager.isInlineFunction;
 import static io.trino.metadata.LanguageFunctionManager.isTrinoSqlLanguageFunction;
@@ -276,8 +275,9 @@ public class FunctionResolver
             denyExecuteFunction(name.toString());
         }
 
-        List<CatalogFunctionMetadata> candidates = allCandidates.build();
-        throw functionNotFound(name.toString(), parameterTypes, candidates);
+        // no declaration accepts the arguments; the binder explains why, such as a collation that
+        // a declaration over default-collation strings does not support
+        return functionBinder.bindFunction(charVarcharCoercion, parameterTypes, allCandidates.build(), name.toString());
     }
 
     static ResolvedFunction resolveFunctionBinding(

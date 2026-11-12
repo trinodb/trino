@@ -16,6 +16,7 @@ package io.trino.operator.scalar;
 import com.google.common.annotations.VisibleForTesting;
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Constraint;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
@@ -85,7 +86,8 @@ public final class ColorFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType(ColorType.NAME)
-    public static long color(@SqlType("varchar(x)") Slice color)
+    @CollationParameters("c")
+    public static long color(@SqlType("varchar(x) COLLATE c") Slice color)
     {
         int rgb = parseRgb(color);
 
@@ -157,8 +159,9 @@ public final class ColorFunctions
     @Constraint(variable = "y", expression = "min(2147483647, x + 15)")
     // Color formatting uses 15 characters. Note that if the ansiColorEscape function implementation
     // changes, this value may be invalidated.
-    @SqlType("varchar(y)")
-    public static Slice render(@SqlType("varchar(x)") Slice value, @SqlType(ColorType.NAME) long color)
+    @SqlType("varchar(y) COLLATE c")
+    @CollationParameters("c")
+    public static Slice render(@SqlType("varchar(x) COLLATE c") Slice value, @SqlType(ColorType.NAME) long color)
     {
         StringBuilder builder = new StringBuilder(value.length());
 

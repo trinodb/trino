@@ -288,9 +288,11 @@ import io.trino.type.VarcharOperators;
 import io.trino.type.VariantFunctions;
 import io.trino.type.VariantOperators;
 import io.trino.type.setdigest.BuildSetDigestAggregation;
+import io.trino.type.setdigest.CharBuildSetDigestAggregation;
 import io.trino.type.setdigest.MergeSetDigestAggregation;
 import io.trino.type.setdigest.SetDigestFunctions;
 import io.trino.type.setdigest.SetDigestOperators;
+import io.trino.type.setdigest.VarcharBuildSetDigestAggregation;
 
 import static io.trino.operator.aggregation.ReduceAggregationFunction.REDUCE_AGG;
 import static io.trino.operator.scalar.ArrayConcatFunction.ARRAY_CONCAT_FUNCTION;
@@ -679,6 +681,8 @@ public final class SystemFunctionBundle
                 .function(new VersionFunction(nodeVersion.version()))
                 .aggregates(MergeSetDigestAggregation.class)
                 .aggregates(BuildSetDigestAggregation.class)
+                .aggregates(VarcharBuildSetDigestAggregation.class)
+                .aggregates(CharBuildSetDigestAggregation.class)
                 .scalars(SetDigestFunctions.class)
                 .scalars(SetDigestOperators.class)
                 .scalars(WilsonInterval.class)

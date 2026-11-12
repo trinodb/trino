@@ -532,10 +532,12 @@ public final class TypeCoercion
                     }
                     yield Optional.of(createCharType(Math.min(CharType.MAX_LENGTH, varcharType.getBoundedLength())));
                 }
-                case JoniRegexpType.NAME -> Optional.of(JONI_REGEXP);
-                case Re2JRegexpType.NAME -> Optional.of(lookupType.apply(RE2J_REGEXP_SIGNATURE));
+                // a pattern and a set of characters to trim are matched by code point, as in the
+                // default collation, so a string of another collation does not become one implicitly
+                case JoniRegexpType.NAME -> codePointMatched((VarcharType) sourceType, JONI_REGEXP);
+                case Re2JRegexpType.NAME -> codePointMatched((VarcharType) sourceType, lookupType.apply(RE2J_REGEXP_SIGNATURE));
                 case JsonPathType.NAME -> Optional.of(JSON_PATH);
-                case CodePointsType.NAME -> Optional.of(CODE_POINTS);
+                case CodePointsType.NAME -> codePointMatched((VarcharType) sourceType, CODE_POINTS);
                 default -> Optional.empty();
             };
             case StandardTypes.CHAR -> switch (resultTypeBase) {
@@ -611,5 +613,10 @@ public final class TypeCoercion
         {
             return coercible;
         }
+    }
+
+    private static Optional<Type> codePointMatched(VarcharType sourceType, Type resultType)
+    {
+        return sourceType.getCollation().isDefault() ? Optional.of(resultType) : Optional.empty();
     }
 }

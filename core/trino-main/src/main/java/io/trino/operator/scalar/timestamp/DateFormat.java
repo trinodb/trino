@@ -15,6 +15,7 @@ package io.trino.operator.scalar.timestamp;
 
 import io.airlift.slice.Slice;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
@@ -34,7 +35,8 @@ public final class DateFormat
 
     @LiteralParameters({"x", "p"})
     @SqlType(StandardTypes.VARCHAR)
-    public static Slice format(ConnectorSession session, @SqlType("timestamp(p)") long timestamp, @SqlType("varchar(x)") Slice formatString)
+    @CollationParameters("c")
+    public static Slice format(ConnectorSession session, @SqlType("timestamp(p)") long timestamp, @SqlType("varchar(x) COLLATE c") Slice formatString)
     {
         // TODO: currently, date formatting only supports up to millis, so round to that unit
         timestamp = epochMicrosToMillisWithRounding(timestamp);
@@ -44,7 +46,8 @@ public final class DateFormat
 
     @LiteralParameters({"x", "p"})
     @SqlType(StandardTypes.VARCHAR)
-    public static Slice format(ConnectorSession session, @SqlType("timestamp(p)") LongTimestamp timestamp, @SqlType("varchar(x)") Slice formatString)
+    @CollationParameters("c")
+    public static Slice format(ConnectorSession session, @SqlType("timestamp(p)") LongTimestamp timestamp, @SqlType("varchar(x) COLLATE c") Slice formatString)
     {
         // Currently, date formatting only supports up to millis, so anything in the microsecond fraction is irrelevant
         return format(session, timestamp.getEpochMicros(), formatString);

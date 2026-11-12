@@ -112,7 +112,7 @@ public final class TypeDescriptorTranslator
     {
         // A ground type is the degenerate case of a template: parse it with no variables in scope
         // and lower the (variable-free) result, so both forms share one structural translation.
-        return TypeTemplates.toTypeDescriptor(toTypeTemplate(type, Set.of(), Set.of()));
+        return TypeTemplates.toTypeDescriptor(toTypeTemplate(type, Set.of(), Set.of(), Set.of()));
     }
 
     public static IntervalDataType normalizeStoredIntervalType(IntervalDataType type)
@@ -175,6 +175,13 @@ public final class TypeDescriptorTranslator
     /// cannot tell `E` in `array(E)` from a numeric `p` in `decimal(p, s)`).
     public static TypeTemplate parseTypeTemplate(String signature, Set<String> typeVariables, Set<String> numericVariables)
     {
+        return parseTypeTemplate(signature, typeVariables, numericVariables, Set.of());
+    }
+
+    /// Parses a signature type, in which a `COLLATE` clause naming one of the collation variables,
+    /// as in `varchar(x) COLLATE c`, binds the collation instead of naming a collation.
+    public static TypeTemplate parseTypeTemplate(String signature, Set<String> typeVariables, Set<String> numericVariables, Set<String> collationVariables)
+    {
         Set<String> types = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         types.addAll(typeVariables);
         Set<String> numerics = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
@@ -184,7 +191,9 @@ public final class TypeDescriptorTranslator
         overlap.retainAll(numerics);
         checkArgument(overlap.isEmpty(), "A name cannot be both a type variable and a numeric variable: %s", overlap);
         try {
-            return toTypeTemplate(DATA_TYPE_CACHE.get(signature.toLowerCase(ENGLISH), () -> parseDataType(signature)), types, numerics);
+            Set<String> collations = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            collations.addAll(collationVariables);
+            return toTypeTemplate(DATA_TYPE_CACHE.get(signature.toLowerCase(ENGLISH), () -> parseDataType(signature)), types, numerics, collations);
         }
         catch (Exception e) {
             if (e.getCause() != null) {
@@ -195,12 +204,12 @@ public final class TypeDescriptorTranslator
         }
     }
 
-    private static TypeTemplate toTypeTemplate(DataType type, Set<String> typeVariables, Set<String> numericVariables)
+    private static TypeTemplate toTypeTemplate(DataType type, Set<String> typeVariables, Set<String> numericVariables, Set<String> collationVariables)
     {
         return switch (type) {
-            case GenericDataType genericDataType -> toTypeTemplate(genericDataType, typeVariables, numericVariables);
-            case CollatedDataType collatedDataType -> toTypeTemplate(collatedDataType, typeVariables, numericVariables);
-            case RowDataType rowDataType -> toTypeTemplate(rowDataType, typeVariables, numericVariables);
+            case GenericDataType genericDataType -> toTypeTemplate(genericDataType, typeVariables, numericVariables, collationVariables);
+            case CollatedDataType collatedDataType -> toTypeTemplate(collatedDataType, typeVariables, numericVariables, collationVariables);
+            case RowDataType rowDataType -> toTypeTemplate(rowDataType, typeVariables, numericVariables, collationVariables);
             case DateTimeDataType dateTimeDataType -> toTypeTemplate(dateTimeDataType, numericVariables);
             case IntervalDataType intervalDataType -> toTypeTemplate(intervalDataType, numericVariables);
         };
@@ -251,7 +260,7 @@ public final class TypeDescriptorTranslator
                 new TemplateParameter.NumericArgument(fractionalPrecision(parts, numericVariables))));
     }
 
-    private static TypeTemplate toTypeTemplate(GenericDataType type, Set<String> typeVariables, Set<String> numericVariables)
+    private static TypeTemplate toTypeTemplate(GenericDataType type, Set<String> typeVariables, Set<String> numericVariables, Set<String> collationVariables)
     {
         String name = type.getName().getValue();
 
@@ -272,27 +281,28 @@ public final class TypeDescriptorTranslator
 
         List<TemplateParameter> parameters = new ArrayList<>();
         for (DataTypeParameter parameter : type.getArguments()) {
-            parameters.add(toTemplateParameter(parameter, typeVariables, numericVariables));
+            parameters.add(toTemplateParameter(parameter, typeVariables, numericVariables, collationVariables));
         }
         return new TypeTemplate.TypeApplication(canonicalize(type.getName()), parameters);
     }
 
     // ISO/IEC 9075-2 6.1 allows a collate clause only for character string types, and a collated
     // type carries its collation as a trailing text parameter
-    private static TypeTemplate toTypeTemplate(CollatedDataType type, Set<String> typeVariables, Set<String> numericVariables)
+    private static TypeTemplate toTypeTemplate(CollatedDataType type, Set<String> typeVariables, Set<String> numericVariables, Set<String> collationVariables)
     {
-        if (!(toTypeTemplate(type.getType(), typeVariables, numericVariables) instanceof TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters))
+        if (!(toTypeTemplate(type.getType(), typeVariables, numericVariables, collationVariables) instanceof TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters))
                 || !base.equals(VARCHAR)
                 || parameters.stream().anyMatch(TemplateParameter.TextArgument.class::isInstance)) {
             throw new TrinoException(TYPE_MISMATCH, "COLLATE is not supported for type " + formatExpression(type.getType()));
         }
+        String collation = canonicalize(type.getCollation());
         return new TypeTemplate.TypeApplication(base, ImmutableList.<TemplateParameter>builder()
                 .addAll(parameters)
-                .add(new TemplateParameter.TextArgument(canonicalize(type.getCollation())))
+                .add(collationVariables.contains(collation) ? new TemplateParameter.TextVariable(collation) : new TemplateParameter.TextArgument(collation))
                 .build());
     }
 
-    private static TemplateParameter toTemplateParameter(DataTypeParameter parameter, Set<String> typeVariables, Set<String> numericVariables)
+    private static TemplateParameter toTemplateParameter(DataTypeParameter parameter, Set<String> typeVariables, Set<String> numericVariables, Set<String> collationVariables)
     {
         return switch (parameter) {
             case NumericParameter numericParameter -> new TemplateParameter.NumericArgument(new NumericExpression.Literal(numericParameter.getParsedValue()));
@@ -307,18 +317,18 @@ public final class TypeDescriptorTranslator
                         yield new TemplateParameter.TypeArgument(Optional.empty(), new TypeTemplate.TypeVariable(variable));
                     }
                 }
-                yield new TemplateParameter.TypeArgument(Optional.empty(), toTypeTemplate(value, typeVariables, numericVariables));
+                yield new TemplateParameter.TypeArgument(Optional.empty(), toTypeTemplate(value, typeVariables, numericVariables, collationVariables));
             }
             default -> throw new UnsupportedOperationException("Unsupported type parameter kind: " + parameter.getClass().getName());
         };
     }
 
-    private static TypeTemplate toTypeTemplate(RowDataType type, Set<String> typeVariables, Set<String> numericVariables)
+    private static TypeTemplate toTypeTemplate(RowDataType type, Set<String> typeVariables, Set<String> numericVariables, Set<String> collationVariables)
     {
         List<TemplateParameter> parameters = type.getFields().stream()
                 .map(field -> (TemplateParameter) new TemplateParameter.TypeArgument(
                         field.getName().map(TypeDescriptorTranslator::canonicalize),
-                        toTypeTemplate(field.getType(), typeVariables, numericVariables)))
+                        toTypeTemplate(field.getType(), typeVariables, numericVariables, collationVariables)))
                 .collect(toImmutableList());
         return new TypeTemplate.TypeApplication(ROW, parameters);
     }
@@ -554,7 +564,7 @@ public final class TypeDescriptorTranslator
         return new IntervalDataType(Optional.empty(), qualifier);
     }
 
-    private static String canonicalize(Identifier identifier)
+    static String canonicalize(Identifier identifier)
     {
         if (identifier.isDelimited()) {
             return identifier.getValue();

@@ -6590,7 +6590,7 @@ public abstract class AbstractTestEngineOnlyQueries
                 .describedAs("Expected function names " + functions + " to contain 'split_part'")
                 .isTrue();
         assertThat(functions.get("split_part").asList().get(0).getField(1)).isEqualTo("varchar(x)");
-        assertThat(functions.get("split_part").asList().get(0).getField(2)).isEqualTo("varchar(x), varchar(y), bigint");
+        assertThat(functions.get("split_part").asList().get(0).getField(2)).isEqualTo("varchar(x) COLLATE c, varchar(y) COLLATE c, bigint");
         assertThat(functions.get("split_part").asList().get(0).getField(3)).isEqualTo("scalar");
 
         assertThat(functions.containsKey("like"))

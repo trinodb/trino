@@ -22,6 +22,7 @@ import io.trino.spi.function.FunctionId;
 import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.Signature;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeNotFoundException;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.analyzer.Analysis;
@@ -33,26 +34,49 @@ import io.trino.sql.analyzer.RelationId;
 import io.trino.sql.analyzer.RelationType;
 import io.trino.sql.analyzer.Scope;
 import io.trino.sql.tree.AssignmentStatement;
+import io.trino.sql.tree.BinaryLiteral;
+import io.trino.sql.tree.BooleanLiteral;
 import io.trino.sql.tree.CaseStatement;
 import io.trino.sql.tree.CaseStatementWhenClause;
 import io.trino.sql.tree.CollatedDataType;
 import io.trino.sql.tree.CommentCharacteristic;
 import io.trino.sql.tree.CompoundStatement;
 import io.trino.sql.tree.ControlStatement;
+import io.trino.sql.tree.CurrentCatalog;
+import io.trino.sql.tree.CurrentDate;
+import io.trino.sql.tree.CurrentPath;
+import io.trino.sql.tree.CurrentSchema;
+import io.trino.sql.tree.CurrentTime;
+import io.trino.sql.tree.CurrentTimestamp;
+import io.trino.sql.tree.CurrentUser;
 import io.trino.sql.tree.DataType;
+import io.trino.sql.tree.DecimalLiteral;
 import io.trino.sql.tree.DeterministicCharacteristic;
+import io.trino.sql.tree.DoubleLiteral;
 import io.trino.sql.tree.ElseClause;
 import io.trino.sql.tree.ElseIfClause;
 import io.trino.sql.tree.Expression;
+import io.trino.sql.tree.ExpressionRewriter;
+import io.trino.sql.tree.ExpressionTreeRewriter;
+import io.trino.sql.tree.FunctionCall;
 import io.trino.sql.tree.FunctionSpecification;
+import io.trino.sql.tree.GenericLiteral;
 import io.trino.sql.tree.Identifier;
 import io.trino.sql.tree.IfStatement;
+import io.trino.sql.tree.IntervalLiteral;
 import io.trino.sql.tree.IterateStatement;
 import io.trino.sql.tree.LanguageCharacteristic;
 import io.trino.sql.tree.LeaveStatement;
+import io.trino.sql.tree.Literal;
+import io.trino.sql.tree.LocalTime;
+import io.trino.sql.tree.LocalTimestamp;
+import io.trino.sql.tree.LongLiteral;
 import io.trino.sql.tree.LoopStatement;
 import io.trino.sql.tree.Node;
+import io.trino.sql.tree.NodeLocation;
+import io.trino.sql.tree.NodeRef;
 import io.trino.sql.tree.NullInputCharacteristic;
+import io.trino.sql.tree.NullLiteral;
 import io.trino.sql.tree.ParameterDeclaration;
 import io.trino.sql.tree.PropertiesCharacteristic;
 import io.trino.sql.tree.Property;
@@ -61,16 +85,22 @@ import io.trino.sql.tree.ReturnStatement;
 import io.trino.sql.tree.ReturnsClause;
 import io.trino.sql.tree.SecurityCharacteristic;
 import io.trino.sql.tree.SecurityCharacteristic.Security;
+import io.trino.sql.tree.SimpleCaseExpression;
+import io.trino.sql.tree.StringLiteral;
 import io.trino.sql.tree.VariableDeclaration;
+import io.trino.sql.tree.WhenClause;
 import io.trino.sql.tree.WhileStatement;
 import io.trino.type.TypeCoercion;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -86,6 +116,7 @@ import static io.trino.spi.StandardErrorCode.TYPE_MISMATCH;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
 import static io.trino.sql.analyzer.TypeDescriptorTranslator.toTypeDescriptor;
+import static io.trino.type.collation.Collations.withoutCollations;
 import static java.lang.String.format;
 import static java.util.Collections.nCopies;
 import static java.util.Locale.ENGLISH;
@@ -174,7 +205,8 @@ public class SqlRoutineAnalyzer
                 actuallyDeterministic,
                 comment,
                 statement,
-                visitor.getAnalysis());
+                visitor.getAnalysis(),
+                visitor.getCaseSelectors());
     }
 
     private static String getFunctionName(FunctionSpecification function)
@@ -424,7 +456,7 @@ public class SqlRoutineAnalyzer
                 case LeaveStatement node -> verifyLabelExists(context, node.getLabel());
                 case LoopStatement node -> visitLoopStatement(node, context);
                 case RepeatStatement node -> visitRepeatStatement(node, context);
-                case ReturnStatement node -> analyzeExpression(context, node.getValue(), returnType, "Value of RETURN");
+                case ReturnStatement node -> analyzeStoreAssignment(context, node.getValue(), returnType, "Value of RETURN");
                 case WhileStatement node -> visitWhileStatement(node, context);
                 default -> throw new UnsupportedOperationException("Analysis not yet implemented: " + root);
             }
@@ -436,6 +468,8 @@ public class SqlRoutineAnalyzer
 
         private final Analysis analysis = new Analysis(null, ImmutableMap.of(), QueryType.OTHERS);
         private final TypeCoercion typeCoercion;
+        // for each CASE statement with a value, the CASE expression that selects its branch
+        private final Map<NodeRef<CaseStatement>, SimpleCaseExpression> caseSelectors = new HashMap<>();
 
         public StatementVisitor(Session session, AccessControl accessControl, Type returnType)
         {
@@ -450,6 +484,11 @@ public class SqlRoutineAnalyzer
             return analysis;
         }
 
+        public Map<NodeRef<CaseStatement>, SimpleCaseExpression> getCaseSelectors()
+        {
+            return caseSelectors;
+        }
+
         private void visitCompoundStatement(CompoundStatement node, Context context)
         {
             Context newContext = context.newScope();
@@ -458,7 +497,7 @@ public class SqlRoutineAnalyzer
                 Type type = getType(declaration, declaration.getType());
                 analysis.addType(declaration.getType(), type);
                 declaration.getDefaultValue().ifPresent(value ->
-                        analyzeExpression(newContext, value, type, "Value of DEFAULT"));
+                        analyzeStoreAssignment(newContext, value, type, "Value of DEFAULT"));
 
                 for (Identifier name : declaration.getNames()) {
                     if (newContext.variables().put(identifierValue(name), type) != null) {
@@ -488,17 +527,29 @@ public class SqlRoutineAnalyzer
         {
             // when clause condition
             if (node.getExpression().isPresent()) {
-                Type valueType = analyzeExpression(context, node.getExpression().get());
+                // the statement selects its branch as the CASE expression CASE value WHEN w1 THEN 1
+                // WHEN w2 THEN 2 ... ELSE 0 END does (ISO/IEC 9075-4 13.5), so it has the same types,
+                // coercions, collations, and char checks, and evaluates the value once
+                Expression value = node.getExpression().get();
+                // the types of copies of the value and the WHEN values, to report a WHEN value the
+                // value cannot be compared with
+                Type valueType = analyzeExpression(context, copyExpression(value));
                 for (CaseStatementWhenClause whenClause : node.getWhenClauses()) {
-                    Type whenType = analyzeExpression(context, whenClause.getExpression());
-                    Optional<Type> superType = typeCoercion.getCommonSuperType(valueType, whenType);
-                    if (superType.isEmpty()) {
+                    Type whenType = analyzeExpression(context, copyExpression(whenClause.getExpression()));
+                    Function<TypeDescriptor, Type> lookupType = plannerContext.getTypeManager()::getType;
+                    if (typeCoercion.getCommonSuperType(withoutCollations(valueType, lookupType), withoutCollations(whenType, lookupType)).isEmpty()) {
                         throw semanticException(TYPE_MISMATCH, whenClause.getExpression(), "WHEN clause value must evaluate to CASE value type %s (actual: %s)", valueType, whenType);
                     }
-                    if (!whenType.equals(superType.get())) {
-                        addCoercion(whenClause.getExpression(), superType.get());
-                    }
                 }
+                List<WhenClause> branches = new ArrayList<>();
+                for (int i = 0; i < node.getWhenClauses().size(); i++) {
+                    Expression whenValue = node.getWhenClauses().get(i).getExpression();
+                    NodeLocation location = location(whenValue);
+                    branches.add(new WhenClause(location, whenValue, new LongLiteral(location, String.valueOf(i + 1))));
+                }
+                SimpleCaseExpression selector = new SimpleCaseExpression(location(node), value, branches, Optional.of(new LongLiteral(location(node), "0")));
+                analyzeExpression(context, selector);
+                caseSelectors.put(NodeRef.of(node), selector);
             }
             else {
                 for (CaseStatementWhenClause whenClause : node.getWhenClauses()) {
@@ -547,7 +598,22 @@ public class SqlRoutineAnalyzer
             if (targetType == null) {
                 throw semanticException(NOT_FOUND, name, "Variable cannot be resolved: %s", name);
             }
-            analyzeExpression(context, node.getValue(), targetType, format("Value of SET '%s'", name));
+            analyzeStoreAssignment(context, node.getValue(), targetType, format("Value of SET '%s'", name));
+        }
+
+        // RETURN, SET, and a variable's DEFAULT store their value into the declared type (ISO/IEC
+        // 9075-2 16.2, ISO/IEC 9075-4 15.5), so a string takes that type's collation: the value's own
+        // collation does not decide whether it is assignable, as for a column of a table
+        private void analyzeStoreAssignment(Context context, Expression expression, Type targetType, String message)
+        {
+            Type actualType = analyzeExpression(context, expression);
+            if (actualType.equals(targetType)) {
+                return;
+            }
+            if (!typeCoercion.canCoerce(withoutCollations(actualType, plannerContext.getTypeManager()::getType), withoutCollations(targetType, plannerContext.getTypeManager()::getType))) {
+                throw semanticException(TYPE_MISMATCH, expression, "%s must evaluate to %s (actual: %s)", message, targetType, actualType);
+            }
+            addCoercion(expression, targetType);
         }
 
         private void analyzeExpression(Context context, Expression expression, Type expectedType, String message)
@@ -627,6 +693,121 @@ public class SqlRoutineAnalyzer
         {
             return new Context(variables, labels);
         }
+    }
+
+    // a copy of the expression with nodes of its own, so analyzing the copy in another scope leaves
+    // the analysis of the original in place: every leaf is copied, so every node above it is rebuilt
+    private static Expression copyExpression(Expression expression)
+    {
+        return ExpressionTreeRewriter.rewriteWith(new ExpressionRewriter<>()
+        {
+            @Override
+            public Expression rewriteIdentifier(Identifier node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
+            {
+                return new Identifier(location(node), node.getValue(), node.isDelimited());
+            }
+
+            @Override
+            public Expression rewriteLiteral(Literal node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
+            {
+                NodeLocation location = location(node);
+                return switch (node) {
+                    case BinaryLiteral literal -> new BinaryLiteral(location, literal.toHexString());
+                    case BooleanLiteral literal -> new BooleanLiteral(location, String.valueOf(literal.getValue()));
+                    case DecimalLiteral literal -> new DecimalLiteral(location, literal.getValue());
+                    case DoubleLiteral literal -> new DoubleLiteral(location, Double.toString(literal.getValue()));
+                    case GenericLiteral literal -> new GenericLiteral(location, literal.getType(), literal.getValue());
+                    case IntervalLiteral literal -> new IntervalLiteral(location, literal.getValue(), literal.getSign(), literal.qualifier());
+                    case LongLiteral literal -> new LongLiteral(location, literal.getValue());
+                    case NullLiteral _ -> new NullLiteral(location);
+                    case StringLiteral literal -> new StringLiteral(location, literal.getValue());
+                    default -> throw new IllegalArgumentException("Unsupported literal: " + node);
+                };
+            }
+
+            @Override
+            public Expression rewriteFunctionCall(FunctionCall node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
+            {
+                FunctionCall rewritten = treeRewriter.defaultRewrite(node, context);
+                if (rewritten != node) {
+                    return rewritten;
+                }
+                // a call without arguments has no leaf to copy
+                return new FunctionCall(
+                        location(node),
+                        node.getName(),
+                        node.getWindow(),
+                        node.getFilter(),
+                        node.getOrderBy(),
+                        node.isDistinct(),
+                        node.getNullTreatment(),
+                        node.getProcessingMode(),
+                        node.getArguments());
+            }
+
+            @Override
+            public Expression rewriteCurrentDate(CurrentDate node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
+            {
+                return new CurrentDate(location(node));
+            }
+
+            @Override
+            public Expression rewriteCurrentTime(CurrentTime node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
+            {
+                return new CurrentTime(location(node), node.getPrecision());
+            }
+
+            @Override
+            public Expression rewriteCurrentTimestamp(CurrentTimestamp node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
+            {
+                return new CurrentTimestamp(location(node), node.getPrecision());
+            }
+
+            @Override
+            public Expression rewriteLocalTime(LocalTime node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
+            {
+                return node.getPrecision()
+                        .map(precision -> new LocalTime(location(node), precision))
+                        .orElseGet(() -> new LocalTime(location(node)));
+            }
+
+            @Override
+            public Expression rewriteLocalTimestamp(LocalTimestamp node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
+            {
+                return node.getPrecision()
+                        .map(precision -> new LocalTimestamp(location(node), precision))
+                        .orElseGet(() -> new LocalTimestamp(location(node)));
+            }
+
+            @Override
+            public Expression rewriteCurrentCatalog(CurrentCatalog node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
+            {
+                return new CurrentCatalog(location(node));
+            }
+
+            @Override
+            public Expression rewriteCurrentSchema(CurrentSchema node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
+            {
+                return new CurrentSchema(location(node));
+            }
+
+            @Override
+            public Expression rewriteCurrentUser(CurrentUser node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
+            {
+                return new CurrentUser(location(node));
+            }
+
+            @Override
+            public Expression rewriteCurrentPath(CurrentPath node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
+            {
+                return new CurrentPath(location(node));
+            }
+        }, expression);
+    }
+
+    private static NodeLocation location(Node node)
+    {
+        return node.getLocation().orElseThrow(() -> new IllegalArgumentException("Node has no location: " + node));
     }
 
     private static String identifierValue(Identifier name)

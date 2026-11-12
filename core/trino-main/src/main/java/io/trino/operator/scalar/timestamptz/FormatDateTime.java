@@ -16,12 +16,12 @@ package io.trino.operator.scalar.timestamptz;
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimestampWithTimeZone;
-import io.trino.spi.type.StandardTypes;
 import org.joda.time.chrono.ISOChronology;
 import org.joda.time.format.DateTimeFormat;
 
@@ -40,8 +40,9 @@ public final class FormatDateTime
     private FormatDateTime() {}
 
     @LiteralParameters({"x", "p"})
-    @SqlType(StandardTypes.VARCHAR)
-    public static Slice format(ConnectorSession session, @SqlType("timestamp(p) with time zone") long packedEpochMillis, @SqlType("varchar(x)") Slice formatString)
+    @SqlType("varchar COLLATE c")
+    @CollationParameters("c")
+    public static Slice format(ConnectorSession session, @SqlType("timestamp(p) with time zone") long packedEpochMillis, @SqlType("varchar(x) COLLATE c") Slice formatString)
     {
         ISOChronology chronology = unpackChronology(packedEpochMillis);
         long epochMillis = unpackMillisUtc(packedEpochMillis);
@@ -50,8 +51,9 @@ public final class FormatDateTime
     }
 
     @LiteralParameters({"x", "p"})
-    @SqlType(StandardTypes.VARCHAR)
-    public static Slice format(ConnectorSession session, @SqlType("timestamp(p) with time zone") LongTimestampWithTimeZone timestamp, @SqlType("varchar(x)") Slice formatString)
+    @SqlType("varchar COLLATE c")
+    @CollationParameters("c")
+    public static Slice format(ConnectorSession session, @SqlType("timestamp(p) with time zone") LongTimestampWithTimeZone timestamp, @SqlType("varchar(x) COLLATE c") Slice formatString)
     {
         return format(session, roundToEpochMillis(timestamp), getChronology(getTimeZoneKey(timestamp.getTimeZoneKey())), formatString);
     }

@@ -20,6 +20,7 @@ import io.trino.json.Json;
 import io.trino.json.JsonItems;
 import io.trino.spi.StandardErrorCode;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
@@ -48,7 +49,8 @@ public final class FailureFunction
     @Description("Throws an exception with a given message")
     @ScalarFunction(value = "fail", hidden = true)
     @SqlType("unknown")
-    public static boolean fail(@SqlType(StandardTypes.VARCHAR) Slice message)
+    @CollationParameters("c")
+    public static boolean fail(@SqlType("varchar COLLATE c") Slice message)
     {
         throw new TrinoException(StandardErrorCode.GENERIC_USER_ERROR, message.toStringUtf8());
     }
@@ -56,9 +58,10 @@ public final class FailureFunction
     @Description("Throws an exception with a given error code and message")
     @ScalarFunction(value = "fail", hidden = true)
     @SqlType("unknown")
+    @CollationParameters("c")
     public static boolean fail(
             @SqlType(StandardTypes.INTEGER) long errorCode,
-            @SqlType(StandardTypes.VARCHAR) Slice message)
+            @SqlType("varchar COLLATE c") Slice message)
     {
         for (StandardErrorCode standardErrorCode : StandardErrorCode.values()) {
             if (standardErrorCode.toErrorCode().getCode() == errorCode) {

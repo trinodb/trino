@@ -15,11 +15,13 @@ package io.trino.metadata;
 
 import io.trino.metadata.VariableBindings.Binding;
 import io.trino.metadata.VariableBindings.NumericBinding;
+import io.trino.metadata.VariableBindings.TextBinding;
 import io.trino.metadata.VariableBindings.TypeBinding;
 import io.trino.spi.type.Type;
 
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.TreeMap;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
@@ -87,6 +89,25 @@ class BindingsBuilder
         return bindings.entrySet().stream()
                 .filter(entry -> entry.getValue() instanceof NumericBinding)
                 .collect(toImmutableSortedMap(CASE_INSENSITIVE_ORDER, Map.Entry::getKey, entry -> ((NumericBinding) entry.getValue()).value()));
+    }
+
+    public BindingsBuilder setTextVariable(String variableName, Optional<String> value)
+    {
+        set(variableName, new TextBinding(value));
+        return this;
+    }
+
+    public boolean containsTextVariable(String variableName)
+    {
+        requireNonNull(variableName, "variableName is null");
+        return bindings.get(variableName) instanceof TextBinding;
+    }
+
+    public Optional<String> getTextVariable(String variableName)
+    {
+        requireNonNull(variableName, "variableName is null");
+        checkState(bindings.get(variableName) instanceof TextBinding, "variable '%s' is not bound to text", variableName);
+        return ((TextBinding) bindings.get(variableName)).value();
     }
 
     private void set(String variableName, Binding binding)

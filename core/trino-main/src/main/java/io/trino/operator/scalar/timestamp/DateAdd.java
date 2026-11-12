@@ -16,6 +16,7 @@ package io.trino.operator.scalar.timestamp;
 import io.airlift.slice.Slice;
 import io.trino.operator.scalar.DateTimeFunctions;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
@@ -41,9 +42,10 @@ public final class DateAdd
 
     @LiteralParameters({"x", "p"})
     @SqlType("timestamp(p)")
+    @CollationParameters("c")
     public static long add(
             @LiteralParameter("p") long precision,
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType(StandardTypes.BIGINT) long value,
             @SqlType("timestamp(p)") long timestamp)
     {
@@ -69,8 +71,9 @@ public final class DateAdd
 
     @LiteralParameters({"x", "p"})
     @SqlType("timestamp(p)")
+    @CollationParameters("c")
     public static LongTimestamp add(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType(StandardTypes.BIGINT) long value,
             @SqlType("timestamp(p)") LongTimestamp timestamp)
     {

@@ -21,6 +21,7 @@ import io.trino.operator.scalar.preimage.YearDatePreimage;
 import io.trino.operator.scalar.timestamptz.CurrentTimestamp;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.FunctionPreimage;
 import io.trino.spi.function.LiteralParameter;
@@ -171,7 +172,8 @@ public final class DateTimeFunctions
     @ScalarFunction("from_unixtime")
     @LiteralParameters("x")
     @SqlType("timestamp(3) with time zone")
-    public static long fromUnixTime(@SqlType(StandardTypes.DOUBLE) double unixTime, @SqlType("varchar(x)") Slice zoneId)
+    @CollationParameters("c")
+    public static long fromUnixTime(@SqlType(StandardTypes.DOUBLE) double unixTime, @SqlType("varchar(x) COLLATE c") Slice zoneId)
     {
         try {
             return packDateTimeWithZone(unixTimeToEpochMillis(unixTime), zoneId.toStringUtf8());
@@ -268,7 +270,8 @@ public final class DateTimeFunctions
     @ScalarFunction("from_iso8601_timestamp")
     @LiteralParameters("x")
     @SqlType("timestamp(3) with time zone")
-    public static long fromISO8601Timestamp(ConnectorSession session, @SqlType("varchar(x)") Slice iso8601DateTime)
+    @CollationParameters("c")
+    public static long fromISO8601Timestamp(ConnectorSession session, @SqlType("varchar(x) COLLATE c") Slice iso8601DateTime)
     {
         DateTimeFormatter formatter = ISODateTimeFormat.dateTimeParser()
                 .withChronology(getChronology(session.getTimeZoneKey()))
@@ -284,7 +287,8 @@ public final class DateTimeFunctions
     @ScalarFunction("from_iso8601_timestamp_nanos")
     @LiteralParameters("x")
     @SqlType("timestamp(9) with time zone")
-    public static LongTimestampWithTimeZone fromIso8601TimestampNanos(ConnectorSession session, @SqlType("varchar(x)") Slice iso8601DateTime)
+    @CollationParameters("c")
+    public static LongTimestampWithTimeZone fromIso8601TimestampNanos(ConnectorSession session, @SqlType("varchar(x) COLLATE c") Slice iso8601DateTime)
     {
         java.time.format.DateTimeFormatter formatter = java.time.format.DateTimeFormatter.ISO_DATE_TIME;
         String datetimeString = iso8601DateTime.toStringUtf8();
@@ -311,7 +315,8 @@ public final class DateTimeFunctions
     @ScalarFunction("from_iso8601_date")
     @LiteralParameters("x")
     @SqlType(StandardTypes.DATE)
-    public static long fromISO8601Date(@SqlType("varchar(x)") Slice iso8601DateTime)
+    @CollationParameters("c")
+    public static long fromISO8601Date(@SqlType("varchar(x) COLLATE c") Slice iso8601DateTime)
     {
         DateTimeFormatter formatter = ISODateTimeFormat.dateElementParser()
                 .withChronology(UTC_CHRONOLOGY);
@@ -324,7 +329,8 @@ public final class DateTimeFunctions
     @LiteralParameters("x")
     @SqlType(StandardTypes.DATE)
     @FunctionPreimage(DateTruncPreimage.class)
-    public static long truncateDate(@SqlType("varchar(x)") Slice unit, @SqlType(StandardTypes.DATE) long date)
+    @CollationParameters("c")
+    public static long truncateDate(@SqlType("varchar(x) COLLATE c") Slice unit, @SqlType(StandardTypes.DATE) long date)
     {
         long millis = getDateField(UTC_CHRONOLOGY, unit).roundFloor(DAYS.toMillis(date));
         return MILLISECONDS.toDays(millis);
@@ -334,7 +340,8 @@ public final class DateTimeFunctions
     @LiteralParameters("x")
     @ScalarFunction("date_add")
     @SqlType(StandardTypes.DATE)
-    public static long addFieldValueDate(@SqlType("varchar(x)") Slice unit, @SqlType(StandardTypes.BIGINT) long value, @SqlType(StandardTypes.DATE) long date)
+    @CollationParameters("c")
+    public static long addFieldValueDate(@SqlType("varchar(x) COLLATE c") Slice unit, @SqlType(StandardTypes.BIGINT) long value, @SqlType(StandardTypes.DATE) long date)
     {
         try {
             long millis = getDateField(UTC_CHRONOLOGY, unit).add(DAYS.toMillis(date), value);
@@ -349,7 +356,8 @@ public final class DateTimeFunctions
     @ScalarFunction("date_diff")
     @LiteralParameters("x")
     @SqlType(StandardTypes.BIGINT)
-    public static long diffDate(@SqlType("varchar(x)") Slice unit, @SqlType(StandardTypes.DATE) long date1, @SqlType(StandardTypes.DATE) long date2)
+    @CollationParameters("c")
+    public static long diffDate(@SqlType("varchar(x) COLLATE c") Slice unit, @SqlType(StandardTypes.DATE) long date1, @SqlType(StandardTypes.DATE) long date2)
     {
         return getDateField(UTC_CHRONOLOGY, unit).getDifferenceAsLong(DAYS.toMillis(date2), DAYS.toMillis(date1));
     }
@@ -443,7 +451,8 @@ public final class DateTimeFunctions
     @ScalarFunction
     @LiteralParameters({"x", "y"})
     @SqlType("timestamp(3) with time zone")
-    public static long parseDatetime(ConnectorSession session, @SqlType("varchar(x)") Slice datetime, @SqlType("varchar(y)") Slice formatString)
+    @CollationParameters({"c", "d"})
+    public static long parseDatetime(ConnectorSession session, @SqlType("varchar(x) COLLATE c") Slice datetime, @SqlType("varchar(y) COLLATE d") Slice formatString)
     {
         try {
             return packDateTimeWithZone(parseDateTimeHelper(
@@ -480,7 +489,8 @@ public final class DateTimeFunctions
     @ScalarFunction
     @LiteralParameters({"x", "y"})
     @SqlType("timestamp(3)") // TODO: increase precision?
-    public static long dateParse(ConnectorSession session, @SqlType("varchar(x)") Slice dateTime, @SqlType("varchar(y)") Slice formatString)
+    @CollationParameters({"c", "d"})
+    public static long dateParse(ConnectorSession session, @SqlType("varchar(x) COLLATE c") Slice dateTime, @SqlType("varchar(y) COLLATE d") Slice formatString)
     {
         if (ISO_8601_DATE_FORMAT.equals(formatString)) {
             try {
@@ -735,7 +745,8 @@ public final class DateTimeFunctions
     @ScalarFunction("parse_duration")
     @LiteralParameters("x")
     @SqlType("interval day(9) to second")
-    public static long parseDuration(@SqlType("varchar(x)") Slice duration)
+    @CollationParameters("c")
+    public static long parseDuration(@SqlType("varchar(x) COLLATE c") Slice duration)
     {
         try {
             return Math.multiplyExact(Duration.valueOf(duration.toStringUtf8()).toMillis(), 1000);

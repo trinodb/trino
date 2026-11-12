@@ -16,7 +16,10 @@ package io.trino.sql.routine;
 import com.google.common.collect.ImmutableMap;
 import io.trino.spi.type.Type;
 import io.trino.sql.analyzer.Analysis;
+import io.trino.sql.tree.CaseStatement;
 import io.trino.sql.tree.ControlStatement;
+import io.trino.sql.tree.NodeRef;
+import io.trino.sql.tree.SimpleCaseExpression;
 
 import java.util.Map;
 import java.util.Optional;
@@ -31,7 +34,8 @@ public record SqlRoutineAnalysis(
         boolean deterministic,
         Optional<String> comment,
         ControlStatement statement,
-        Analysis analysis)
+        Analysis analysis,
+        Map<NodeRef<CaseStatement>, SimpleCaseExpression> caseSelectors)
 {
     public SqlRoutineAnalysis
     {
@@ -41,5 +45,6 @@ public record SqlRoutineAnalysis(
         requireNonNull(comment, "comment is null");
         requireNonNull(statement, "statement is null");
         requireNonNull(analysis, "analysis is null");
+        caseSelectors = ImmutableMap.copyOf(requireNonNull(caseSelectors, "caseSelectors is null"));
     }
 }

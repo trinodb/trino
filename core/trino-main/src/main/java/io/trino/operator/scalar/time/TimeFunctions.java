@@ -15,6 +15,7 @@ package io.trino.operator.scalar.time;
 
 import io.airlift.slice.Slice;
 import io.trino.operator.scalar.TimeField;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
@@ -81,7 +82,8 @@ public final class TimeFunctions
     @ScalarFunction("date_trunc")
     @LiteralParameters({"x", "p"})
     @SqlType("time(p)")
-    public static long truncate(@SqlType("varchar(x)") Slice unit, @SqlType("time(p)") long time)
+    @CollationParameters("c")
+    public static long truncate(@SqlType("varchar(x) COLLATE c") Slice unit, @SqlType("time(p)") long time)
     {
         return switch (TimeField.match(unit)) {
             case MILLISECOND -> time / PICOSECONDS_PER_MILLISECOND * PICOSECONDS_PER_MILLISECOND;
@@ -95,9 +97,10 @@ public final class TimeFunctions
     @LiteralParameters({"x", "p"})
     @ScalarFunction("date_add")
     @SqlType("time(p)")
+    @CollationParameters("c")
     public static long dateAdd(
             @LiteralParameter("p") long precision,
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType(StandardTypes.BIGINT) long value,
             @SqlType("time(p)") long time)
     {
@@ -122,7 +125,8 @@ public final class TimeFunctions
     @ScalarFunction("date_diff")
     @LiteralParameters({"x", "p"})
     @SqlType(StandardTypes.BIGINT)
-    public static long dateDiff(@SqlType("varchar(x)") Slice unit, @SqlType("time(p)") long time1, @SqlType("time(p)") long time2)
+    @CollationParameters("c")
+    public static long dateDiff(@SqlType("varchar(x) COLLATE c") Slice unit, @SqlType("time(p)") long time1, @SqlType("time(p)") long time2)
     {
         long delta = time2 - time1;
         return switch (TimeField.match(unit)) {

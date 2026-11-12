@@ -20,10 +20,13 @@ import io.trino.metadata.SignatureBinder.GroundSignature;
 import io.trino.spi.TrinoException;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.CatalogSchemaFunctionName;
+import io.trino.spi.function.FunctionId;
 import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.FunctionNullability;
 import io.trino.spi.function.Signature;
 import io.trino.spi.function.TypeVariableConstraint;
+import io.trino.spi.function.VariableDeclaration;
+import io.trino.spi.type.Collation;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.TemplateParameter;
 import io.trino.spi.type.Type;
@@ -32,13 +35,19 @@ import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.TypeParameter;
 import io.trino.spi.type.TypeSyntax;
 import io.trino.spi.type.TypeTemplate;
+import io.trino.spi.type.VarcharType;
 import io.trino.sql.analyzer.TypeDescriptorProvider;
 import io.trino.type.CharVarcharCoercion;
+import io.trino.type.CodePointsType;
+import io.trino.type.JoniRegexpType;
+import io.trino.type.Re2JRegexpType;
+import io.trino.type.collation.Collations;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -53,14 +62,17 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.spi.StandardErrorCode.AMBIGUOUS_FUNCTION_CALL;
+import static io.trino.spi.StandardErrorCode.COLLATION_MISMATCH;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_MISSING;
 import static io.trino.spi.StandardErrorCode.FUNCTION_NOT_FOUND;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.function.FunctionKind.SCALAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypeDescriptors;
 import static io.trino.type.UnknownType.UNKNOWN;
 import static java.lang.String.format;
 import static java.util.Collections.nCopies;
 import static java.util.Comparator.comparing;
+import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -68,6 +80,12 @@ import static java.util.Objects.requireNonNull;
  */
 class FunctionBinder
 {
+    // the types a string coerces to that are matched by code point
+    private static final Set<String> CODE_POINT_MATCHED = Set.of(
+            CodePointsType.NAME.toLowerCase(ENGLISH),
+            JoniRegexpType.NAME.toLowerCase(ENGLISH),
+            Re2JRegexpType.NAME.toLowerCase(ENGLISH));
+
     private final Metadata metadata;
     private final TypeManager typeManager;
 
@@ -79,9 +97,51 @@ class FunctionBinder
 
     CatalogFunctionBinding bindFunction(CharVarcharCoercion charVarcharCoercion, List<TypeDescriptorProvider> parameterTypes, Collection<CatalogFunctionMetadata> candidates, String displayName)
     {
-        return tryBindFunction(charVarcharCoercion, parameterTypes, candidates).orElseThrow(() -> functionNotFound(displayName, parameterTypes, candidates));
+        Optional<CatalogFunctionBinding> match = tryBindFunction(charVarcharCoercion, parameterTypes, candidates);
+        if (match.isPresent()) {
+            return match.get();
+        }
+        // the collations of the lambdas' results, which binding records as it analyzes them
+        Set<String> lambdaCollations = new TreeSet<>();
+        Optional<CatalogFunctionBinding> uncollated = withoutCollations(parameterTypes, lambdaCollations).flatMap(types -> tryBindFunction(charVarcharCoercion, types, candidates));
+        if (uncollated.isPresent()) {
+            // A character string declared without a collation variable has the default collation,
+            // so a declaration that would accept the arguments in it compares them by code point
+            if (declaresCollationOf(declaredSignature(uncollated.get(), candidates), parameterTypes)) {
+                throw new TrinoException(NOT_SUPPORTED, format(
+                        "Function %s does not support collation %s: it takes strings of the ucs_basic collation, which it compares by code point; use COLLATE ucs_basic",
+                        displayName,
+                        String.join(", ", collations(parameterTypes))));
+            }
+            // otherwise strings of different collations are bound to one variable, which may be
+            // the default collation of a plain varchar argument, or a char argument, which has no
+            // collation, is bound with collated strings
+            Set<String> conflicting = new TreeSet<>(conflictingCollations(parameterTypes));
+            conflicting.addAll(lambdaCollations);
+            Optional<String> charArgument = parameterTypes.stream()
+                    .filter(parameterType -> !parameterType.hasDependency())
+                    .map(TypeDescriptorProvider::getTypeDescriptor)
+                    .filter(descriptor -> descriptor.getBase().equals(StandardTypes.CHAR))
+                    .map(TypeSyntax::toSql)
+                    .findFirst();
+            if (conflicting.size() < 2 && charArgument.isPresent()) {
+                throw new TrinoException(COLLATION_MISMATCH, format(
+                        "Function %s cannot combine a %s argument, which cannot take another collation, with strings of collation %s; cast the char to varchar",
+                        displayName,
+                        charArgument.get(),
+                        String.join(", ", conflicting)));
+            }
+            throw new TrinoException(COLLATION_MISMATCH, format(
+                    "Collations %s of the arguments of function %s conflict; use COLLATE to choose a collation",
+                    conflicting,
+                    displayName));
+        }
+        throw functionNotFound(displayName, parameterTypes, candidates);
     }
 
+    /// Binds the arguments to a declaration that accepts their types. A character string declared
+    /// without a collation variable has the default collation, so a collated string binds only to
+    /// a declaration with a collation variable, or a type variable, at its position.
     Optional<CatalogFunctionBinding> tryBindFunction(CharVarcharCoercion charVarcharCoercion, List<TypeDescriptorProvider> parameterTypes, Collection<CatalogFunctionMetadata> candidates)
     {
         if (candidates.isEmpty()) {
@@ -144,6 +204,137 @@ class FunctionBinder
                                 .map(FunctionBinder::withoutCollation)
                                 .collect(toImmutableList())),
                         withoutCollation(actualSignature.returnType()));
+    }
+
+    private static Signature declaredSignature(CatalogFunctionBinding binding, Collection<CatalogFunctionMetadata> candidates)
+    {
+        FunctionId functionId = binding.functionBinding().getFunctionId();
+        return candidates.stream()
+                .map(CatalogFunctionMetadata::functionMetadata)
+                .filter(function -> function.getFunctionId().equals(functionId))
+                .map(FunctionMetadata::getSignature)
+                .findFirst()
+                .orElseThrow();
+    }
+
+    // whether a collated string argument is at a position the signature declares in another collation
+    private boolean declaresCollationOf(Signature declared, List<TypeDescriptorProvider> parameterTypes)
+    {
+        List<TypeTemplate> formals = declared.getArgumentTypes();
+        for (int i = 0; i < parameterTypes.size() && !formals.isEmpty(); i++) {
+            if (!parameterTypes.get(i).hasDependency()
+                    && declaresCollationOf(declared, formals.get(Math.min(i, formals.size() - 1)), typeManager.getType(parameterTypes.get(i).getTypeDescriptor()))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // a collated string at a position that accepts only another collation: a plain varchar, or a
+    // collation variable the function compares in a fixed collation
+    private static boolean declaresCollationOf(Signature declared, TypeTemplate formal, Type type)
+    {
+        if (!(formal instanceof TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters))) {
+            return false;
+        }
+        if (type instanceof VarcharType varchar && CODE_POINT_MATCHED.contains(base.toLowerCase(ENGLISH))) {
+            // a pattern or the characters to trim are matched by code point
+            return !varchar.getCollation().isDefault();
+        }
+        if (type instanceof VarcharType varchar) {
+            return !varchar.getCollation().isDefault()
+                    && parameters.stream().noneMatch(parameter -> (parameter instanceof TemplateParameter.TextVariable(String name) && comparedIn(declared, name).isEmpty())
+                    || (parameter instanceof TemplateParameter.TextArgument(String value) && value.equals(varchar.getCollation().name())));
+        }
+        List<TypeTemplate> nested = parameters.stream()
+                .filter(TemplateParameter.TypeArgument.class::isInstance)
+                .map(parameter -> ((TemplateParameter.TypeArgument) parameter).type())
+                .toList();
+        List<Type> nestedTypes = type.getTypeParameters();
+        if (!base.equalsIgnoreCase(type.getTypeDescriptor().getBase()) || nested.size() != nestedTypes.size()) {
+            return false;
+        }
+        for (int i = 0; i < nested.size(); i++) {
+            if (declaresCollationOf(declared, nested.get(i), nestedTypes.get(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Optional<String> comparedIn(Signature declared, String variable)
+    {
+        return declared.getVariables().stream()
+                .filter(declaration -> declaration instanceof VariableDeclaration.CollationVariable(String name, boolean _, Optional<String> _) && name.equalsIgnoreCase(variable))
+                .map(declaration -> ((VariableDeclaration.CollationVariable) declaration).comparedIn())
+                .flatMap(Optional::stream)
+                .findFirst();
+    }
+
+    // the collations of the collated strings in the arguments
+    private Set<String> collations(List<TypeDescriptorProvider> parameterTypes)
+    {
+        Set<String> collations = new LinkedHashSet<>();
+        for (TypeDescriptorProvider parameterType : parameterTypes) {
+            if (!parameterType.hasDependency()) {
+                addCollations(typeManager.getType(parameterType.getTypeDescriptor()), collations, false);
+            }
+        }
+        return collations;
+    }
+
+    // the collations of the arguments' strings, sorted, including the default collation of a
+    // plain varchar argument
+    private Set<String> conflictingCollations(List<TypeDescriptorProvider> parameterTypes)
+    {
+        Set<String> collations = new TreeSet<>();
+        for (TypeDescriptorProvider parameterType : parameterTypes) {
+            if (!parameterType.hasDependency()) {
+                addCollations(typeManager.getType(parameterType.getTypeDescriptor()), collations, true);
+            }
+        }
+        return collations;
+    }
+
+    private static void addCollations(Type type, Set<String> collations, boolean includeDefault)
+    {
+        if (type instanceof VarcharType varchar && (includeDefault || !varchar.getCollation().isDefault())) {
+            collations.add(varchar.getCollation().name());
+        }
+        type.getTypeParameters().forEach(parameter -> addCollations(parameter, collations, includeDefault));
+    }
+
+    /// The arguments with the collation removed from character string types, or empty when no argument
+    /// is collated and none is a lambda. A lambda's result, which is known only when binding analyzes
+    /// it, has its collations removed then, and they are added to `lambdaCollations`.
+    private Optional<List<TypeDescriptorProvider>> withoutCollations(List<TypeDescriptorProvider> parameterTypes, Set<String> lambdaCollations)
+    {
+        boolean collated = false;
+        ImmutableList.Builder<TypeDescriptorProvider> uncollated = ImmutableList.builder();
+        for (TypeDescriptorProvider parameterType : parameterTypes) {
+            if (parameterType.hasDependency()) {
+                collated = true;
+                uncollated.add(new TypeDescriptorProvider(lambdaParameters -> {
+                    TypeDescriptor result = parameterType.getTypeDescriptor(lambdaParameters);
+                    addCollations(typeManager.getType(result), lambdaCollations, false);
+                    return Collations.withoutCollations(result);
+                }));
+                continue;
+            }
+            TypeDescriptor descriptor = parameterType.getTypeDescriptor();
+            TypeDescriptor withoutCollation = Collations.withoutCollations(descriptor);
+            if (!withoutCollation.equals(descriptor)) {
+                collated = true;
+                uncollated.add(new TypeDescriptorProvider(withoutCollation));
+            }
+            else {
+                uncollated.add(parameterType);
+            }
+        }
+        if (!collated) {
+            return Optional.empty();
+        }
+        return Optional.of(uncollated.build());
     }
 
     /// The descriptor of a character string type with its collation removed, or the descriptor itself.
@@ -484,10 +675,14 @@ class FunctionBinder
         if (rightVariable) {
             return Specificity.MORE_SPECIFIC;
         }
-        if (!(left instanceof TypeTemplate.TypeApplication(String leftBase, List<TemplateParameter> leftParameters))
-                || !(right instanceof TypeTemplate.TypeApplication(String rightBase, List<TemplateParameter> rightParameters))
-                || !leftBase.equalsIgnoreCase(rightBase)
-                || leftParameters.size() != rightParameters.size()) {
+        if (!(left instanceof TypeTemplate.TypeApplication(String leftBase, List<TemplateParameter> declaredLeftParameters))
+                || !(right instanceof TypeTemplate.TypeApplication(String rightBase, List<TemplateParameter> declaredRightParameters))
+                || !leftBase.equalsIgnoreCase(rightBase)) {
+            return left.equals(right) ? Specificity.EQUIVALENT : Specificity.INCOMPARABLE;
+        }
+        List<TemplateParameter> leftParameters = withDeclaredCollation(leftBase, declaredLeftParameters);
+        List<TemplateParameter> rightParameters = withDeclaredCollation(rightBase, declaredRightParameters);
+        if (leftParameters.size() != rightParameters.size()) {
             return left.equals(right) ? Specificity.EQUIVALENT : Specificity.INCOMPARABLE;
         }
         Specificity result = Specificity.EQUIVALENT;
@@ -496,13 +691,36 @@ class FunctionBinder
                     && rightParameters.get(i) instanceof TemplateParameter.TypeArgument(_, TypeTemplate rightType)) {
                 result = result.combine(compareTypes(leftType, rightType, leftVariables, rightVariables));
             }
+            else if (leftParameters.get(i) instanceof TemplateParameter.TextArgument && rightParameters.get(i) instanceof TemplateParameter.TextVariable) {
+                // a fixed collation accepts only the strings of that collation, which a collation
+                // variable also accepts, as a named type is to a type variable: f(varchar(x)) is
+                // more specific than f(varchar(x) COLLATE c)
+                result = result.combine(Specificity.MORE_SPECIFIC);
+            }
+            else if (leftParameters.get(i) instanceof TemplateParameter.TextVariable && rightParameters.get(i) instanceof TemplateParameter.TextArgument) {
+                result = result.combine(Specificity.LESS_SPECIFIC);
+            }
             else if (!leftParameters.get(i).equals(rightParameters.get(i))) {
-                // numeric and text parameters are not compared, so different ones leave the
-                // declarations undecided rather than ordered by their type parameters alone
+                // numeric parameters, and collation variables or collations that differ, are not
+                // compared, so different ones leave the declarations undecided rather than ordered
+                // by their type parameters alone
                 result = Specificity.INCOMPARABLE;
             }
         }
         return result;
+    }
+
+    // a character string declared without a collation has the default one, which a declaration may
+    // also spell, as varchar(x) COLLATE ucs_basic
+    private static List<TemplateParameter> withDeclaredCollation(String base, List<TemplateParameter> parameters)
+    {
+        if (base.equalsIgnoreCase(StandardTypes.VARCHAR) && parameters.size() == 1) {
+            return ImmutableList.<TemplateParameter>builder()
+                    .addAll(parameters)
+                    .add(new TemplateParameter.TextArgument(Collation.UCS_BASIC.name()))
+                    .build();
+        }
+        return parameters;
     }
 
     // a declaration whose arguments must agree wherever the other's must, and somewhere else too,

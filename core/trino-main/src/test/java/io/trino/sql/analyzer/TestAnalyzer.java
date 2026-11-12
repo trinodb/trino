@@ -27,6 +27,7 @@ import io.trino.connector.CatalogHandle;
 import io.trino.connector.CatalogServiceProvider;
 import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.StaticConnectorFactory;
+import io.trino.connector.TestingTableFunctions.CollatedScalarArgumentFunction;
 import io.trino.connector.TestingTableFunctions.DescriptorArgumentFunction;
 import io.trino.connector.TestingTableFunctions.MonomorphicStaticReturnTypeFunction;
 import io.trino.connector.TestingTableFunctions.OnlyPassThroughFunction;
@@ -7300,6 +7301,19 @@ public class TestAnalyzer
     }
 
     @Test
+    public void testCollatedScalarArguments()
+    {
+        // a scalar argument is a value of the declared type, whatever the collation of the text
+        analyze("SELECT * FROM TABLE(system.two_arguments_function('foo' COLLATE unicode_ci))");
+        analyze("SELECT * FROM TABLE(system.two_arguments_function(text => 'foo' COLLATE unicode_ci, number => 1))");
+        analyze("SELECT * FROM TABLE(system.collated_argument_function('foo'))");
+        analyze("SELECT * FROM TABLE(system.collated_argument_function(CAST('foo' AS varchar)))");
+        analyze("SELECT * FROM TABLE(system.collated_argument_function('foo' COLLATE unicode_ci))");
+        // without relaxing coercion to another type
+        assertFails("SELECT * FROM TABLE(system.collated_argument_function(1))");
+    }
+
+    @Test
     public void testCopartitioning()
     {
         // TABLE(t1) is matched by fully qualified name: tpch.s1.t1. It matches the second copartition item s1.t1.
@@ -9148,6 +9162,7 @@ public class TestAnalyzer
                 new TableProceduresRegistry(CatalogServiceProvider.fail("procedures are not supported in testing analyzer")),
                 new TableFunctionRegistry(_ -> new CatalogTableFunctions(ImmutableList.of(
                         new TwoScalarArgumentsFunction(),
+                        new CollatedScalarArgumentFunction(),
                         new TableArgumentFunction(),
                         new TableArgumentRowSemanticsFunction(),
                         new DescriptorArgumentFunction(),

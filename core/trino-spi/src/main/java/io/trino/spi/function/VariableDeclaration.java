@@ -13,15 +13,20 @@
  */
 package io.trino.spi.function;
 
+import java.util.Optional;
+
 import static java.util.Objects.requireNonNull;
 
 /// A variable declared by a function [Signature]: a hole bound when the signature is resolved
 /// against actual arguments. It is either a [type variable][TypeVariable] (e.g. the `E` of
 /// `array(E)`) carrying its [constraints][TypeVariableConstraint], or a
 /// [numeric variable][NumericVariable] (e.g. the `p` of `decimal(p, s)`) carrying its
-/// [definition][NumericVariableConstraint].
+/// [definition][NumericVariableConstraint], or a [collation variable][CollationVariable] (e.g.
+/// the `c` of `varchar(x) COLLATE c`).
 public sealed interface VariableDeclaration
-        permits VariableDeclaration.TypeVariable, VariableDeclaration.NumericVariable
+        permits VariableDeclaration.CollationVariable,
+                VariableDeclaration.NumericVariable,
+                VariableDeclaration.TypeVariable
 {
     String name();
 
@@ -37,6 +42,27 @@ public sealed interface VariableDeclaration
         public String name()
         {
             return constraint.getName();
+        }
+    }
+
+    /// A collation bound from the collations of the character strings at its positions. When
+    /// `compared`, the function compares those strings, so their collations are determined
+    /// (ISO/IEC 9075-2 9.15) and the strings are compared under the result; otherwise they combine
+    /// (9.5), as for concatenation, and the result of a combination without a collation has the
+    /// default collation and derivation none.
+    /// A collation variable. A compared variable's strings are compared, so their collation is
+    /// determined (ISO/IEC 9075-2 9.15); one compared in a fixed collation, such as `ucs_basic` for a
+    /// function that compares code points, binds only that collation.
+    record CollationVariable(String name, boolean compared, Optional<String> comparedIn)
+            implements VariableDeclaration
+    {
+        public CollationVariable
+        {
+            requireNonNull(name, "name is null");
+            requireNonNull(comparedIn, "comparedIn is null");
+            if (comparedIn.isPresent() && !compared) {
+                throw new IllegalArgumentException("A collation variable compared in a collation is compared");
+            }
         }
     }
 

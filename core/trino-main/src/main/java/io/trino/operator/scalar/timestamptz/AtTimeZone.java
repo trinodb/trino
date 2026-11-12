@@ -16,6 +16,7 @@ package io.trino.operator.scalar.timestamptz;
 import io.airlift.slice.Slice;
 import io.trino.operator.scalar.preimage.AtTimeZonePreimage;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.FunctionPreimage;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
@@ -37,7 +38,8 @@ public final class AtTimeZone
 
     @LiteralParameters({"x", "p"})
     @SqlType("timestamp(p) with time zone")
-    public static long atTimeZone(@SqlType("timestamp(p) with time zone") long packedEpochMillis, @SqlType("varchar(x)") Slice zoneId)
+    @CollationParameters("c")
+    public static long atTimeZone(@SqlType("timestamp(p) with time zone") long packedEpochMillis, @SqlType("varchar(x) COLLATE c") Slice zoneId)
     {
         try {
             return packDateTimeWithZone(unpackMillisUtc(packedEpochMillis), zoneId.toStringUtf8());
@@ -49,7 +51,8 @@ public final class AtTimeZone
 
     @LiteralParameters({"x", "p"})
     @SqlType("timestamp(p) with time zone")
-    public static LongTimestampWithTimeZone atTimeZone(@SqlType("timestamp(p) with time zone") LongTimestampWithTimeZone timestamp, @SqlType("varchar(x)") Slice zoneId)
+    @CollationParameters("c")
+    public static LongTimestampWithTimeZone atTimeZone(@SqlType("timestamp(p) with time zone") LongTimestampWithTimeZone timestamp, @SqlType("varchar(x) COLLATE c") Slice zoneId)
     {
         try {
             return LongTimestampWithTimeZone.fromEpochMillisAndFraction(timestamp.getEpochMillis(), timestamp.getPicosOfMilli(), getTimeZoneKey(zoneId.toStringUtf8()));
