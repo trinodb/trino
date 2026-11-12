@@ -71,6 +71,7 @@ import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
@@ -206,6 +207,33 @@ public class TestingTableFunctions
                                     .name("NUMBER")
                                     .type(BIGINT)
                                     .defaultValue(null)
+                                    .build()),
+                    GENERIC_TABLE,
+                    "");
+        }
+
+        @Override
+        public TableFunctionAnalysis analyze(
+                ConnectorSession session,
+                ConnectorTransactionHandle transaction,
+                Map<String, Argument> arguments,
+                ConnectorAccessControl accessControl)
+        {
+            return ANALYSIS;
+        }
+    }
+
+    public static class CollatedScalarArgumentFunction
+            extends AbstractConnectorTableFunction
+    {
+        public CollatedScalarArgumentFunction()
+        {
+            super(SCHEMA_NAME,
+                    "collated_argument_function",
+                    ImmutableList.of(
+                            ScalarArgumentSpecification.builder()
+                                    .name("TEXT")
+                                    .type(VARCHAR.withCollation(collationRegistry().getCollation("unicode_ci")))
                                     .build()),
                     GENERIC_TABLE,
                     "");
