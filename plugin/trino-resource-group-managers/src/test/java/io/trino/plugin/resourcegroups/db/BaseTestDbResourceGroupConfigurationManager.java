@@ -26,12 +26,12 @@ import io.trino.spi.resourcegroups.SchedulingPolicy;
 import io.trino.spi.resourcegroups.SelectionContext;
 import io.trino.spi.resourcegroups.SelectionCriteria;
 import io.trino.spi.session.ResourceEstimates;
-import org.h2.jdbc.JdbcException;
 import org.jdbi.v3.core.statement.UnableToExecuteStatementException;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -50,40 +50,42 @@ import static io.trino.testing.assertions.Assert.assertEventually;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatObject;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-public class TestDbResourceGroupConfigurationManager
+public abstract class BaseTestDbResourceGroupConfigurationManager
 {
     private static final String ENVIRONMENT = "test";
     private static final ResourceEstimates EMPTY_RESOURCE_ESTIMATES = new ResourceEstimates(Optional.empty(), Optional.empty(), Optional.empty());
     private static final String QUERY = "SELECT * FROM tableX";
 
-    static H2DaoProvider setup(String prefix)
+    private final TestingResourceGroupsDatabase database;
+    private final ResourceGroupsDao dao;
+    private final TestingResourceGroupsDao testingDao;
+
+    protected BaseTestDbResourceGroupConfigurationManager(TestingResourceGroupsDatabase.DatabaseType databaseType)
     {
-        DbResourceGroupConfig config = new DbResourceGroupConfig().setConfigDbUrl("jdbc:h2:mem:test_" + prefix + System.nanoTime() + ThreadLocalRandom.current().nextLong() + ";NON_KEYWORDS=KEY,VALUE");
-        return new H2DaoProvider(config);
+        database = TestingResourceGroupsDatabase.create(databaseType);
+        database.migrate();
+        dao = database.createDao();
+        testingDao = database.createTestingDao();
     }
 
     @Test
     public void testEnvironments()
     {
-        H2DaoProvider daoProvider = setup("test_configuration");
-        H2ResourceGroupsDao dao = daoProvider.get();
-        dao.createResourceGroupsGlobalPropertiesTable();
-        dao.createResourceGroupsTable();
-        dao.createSelectorsTable();
         String prodEnvironment = "prod";
         String devEnvironment = "dev";
-        dao.insertResourceGroupsGlobalProperties("cpu_quota_period", "1h");
-        dao.insertResourceGroupsGlobalProperties("physical_data_scan_quota_period", "1h");
+        testingDao.insertResourceGroupsGlobalProperties("cpu_quota_period", "1h");
+        testingDao.insertResourceGroupsGlobalProperties("physical_data_scan_quota_period", "1h");
         // two resource groups are the same except the group for the prod environment has a larger softMemoryLimit
-        dao.insertResourceGroup(1, "prod_global", "10MB", 1000, 100, 100, "weighted", null, true, "1h", "1d", "5MB", null, prodEnvironment);
-        dao.insertResourceGroup(2, "dev_global", "1MB", 1000, 100, 100, "weighted", null, true, "1h", "1d", "5MB", null, devEnvironment);
-        dao.insertSelector(1, 1, ".*prod_user.*", null, null, null, null, null, null, null, null);
-        dao.insertSelector(2, 2, ".*dev_user.*", null, null, null, null, null, null, null, null);
+        testingDao.insertResourceGroup(1, "prod_global", "10MB", 1000, 100, 100, "weighted", null, true, "1h", "1d", "5MB", null, prodEnvironment);
+        testingDao.insertResourceGroup(2, "dev_global", "1MB", 1000, 100, 100, "weighted", null, true, "1h", "1d", "5MB", null, devEnvironment);
+        testingDao.insertSelector(1, 1, ".*prod_user.*", null, null, null, null, null, null, null, null);
+        testingDao.insertSelector(2, 2, ".*dev_user.*", null, null, null, null, null, null, null, null);
 
         // check the prod configuration
-        DbResourceGroupConfigurationManager manager = createManagerAndLoad(new DbResourceGroupConfig(), daoProvider, prodEnvironment);
+        DbResourceGroupConfigurationManager manager = createManagerAndLoad(new DbResourceGroupConfig(), prodEnvironment);
         List<ResourceGroupSpec> groups = manager.getRootGroups();
         assertThat(groups).hasSize(1);
         InternalResourceGroup prodGlobal = new InternalResourceGroup("prod_global", (_, _) -> {}, directExecutor());
@@ -95,7 +97,7 @@ public class TestDbResourceGroupConfigurationManager
         assertThat(prodResourceGroupId.toString()).isEqualTo("prod_global");
 
         // check the dev configuration
-        manager = createManagerAndLoad(new DbResourceGroupConfig(), daoProvider, devEnvironment);
+        manager = createManagerAndLoad(new DbResourceGroupConfig(), devEnvironment);
         assertThat(groups).hasSize(1);
         InternalResourceGroup devGlobal = new InternalResourceGroup("dev_global", (_, _) -> {}, directExecutor());
         manager.configure(devGlobal, new SelectionContext<>(prodGlobal.getId(), new ResourceGroupIdTemplate("dev_global")));
@@ -109,17 +111,12 @@ public class TestDbResourceGroupConfigurationManager
     @Test
     public void testConfiguration()
     {
-        H2DaoProvider daoProvider = setup("test_configuration");
-        H2ResourceGroupsDao dao = daoProvider.get();
-        dao.createResourceGroupsGlobalPropertiesTable();
-        dao.createResourceGroupsTable();
-        dao.createSelectorsTable();
-        dao.insertResourceGroupsGlobalProperties("cpu_quota_period", "1h");
-        dao.insertResourceGroupsGlobalProperties("physical_data_scan_quota_period", "1h");
-        dao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "weighted", null, true, "1h", "1d", "1TB", null, ENVIRONMENT);
-        dao.insertResourceGroup(2, "sub", "2MB", 4, 3, 3, null, 5, null, null, null, "10GB", 1L, ENVIRONMENT);
-        dao.insertSelector(2, 1, null, null, null, null, null, null, null, null, null);
-        DbResourceGroupConfigurationManager manager = createManagerAndLoad(daoProvider);
+        testingDao.insertResourceGroupsGlobalProperties("cpu_quota_period", "1h");
+        testingDao.insertResourceGroupsGlobalProperties("physical_data_scan_quota_period", "1h");
+        testingDao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "weighted", null, true, "1h", "1d", "1TB", null, ENVIRONMENT);
+        testingDao.insertResourceGroup(2, "sub", "2MB", 4, 3, 3, null, 5, null, null, null, "10GB", 1L, ENVIRONMENT);
+        testingDao.insertSelector(2, 1, null, null, null, null, null, null, null, null, null);
+        DbResourceGroupConfigurationManager manager = createManagerAndLoad();
         InternalResourceGroup global = new InternalResourceGroup("global", (_, _) -> {}, directExecutor());
         manager.configure(global, new SelectionContext<>(global.getId(), new ResourceGroupIdTemplate("global")));
         assertEqualsResourceGroup(global, "1MB", 1000, 100, 100, WEIGHTED, DEFAULT_WEIGHT, true, Duration.ofHours(1), Duration.ofDays(1), "1TB");
@@ -131,51 +128,36 @@ public class TestDbResourceGroupConfigurationManager
     @Test
     public void testDuplicateRoots()
     {
-        H2DaoProvider daoProvider = setup("test_dup_roots");
-        H2ResourceGroupsDao dao = daoProvider.get();
-        dao.createResourceGroupsGlobalPropertiesTable();
-        dao.createResourceGroupsTable();
-        dao.createSelectorsTable();
-        dao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
-        assertThatThrownBy(() -> dao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT))
-                .isInstanceOfSatisfying(UnableToExecuteStatementException.class, ex -> {
-                    assertThat(ex.getCause()).isInstanceOf(JdbcException.class);
-                    assertThat(ex.getCause().getMessage()).startsWith("Unique index or primary key violation");
-                });
-        dao.insertSelector(1, 1, null, null, null, null, null, null, null, null, null);
+        testingDao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
+        assertThatThrownBy(() -> testingDao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT))
+                .isInstanceOfSatisfying(UnableToExecuteStatementException.class, ex ->
+                        assertThat(ex.getCause())
+                                .isInstanceOfSatisfying(SQLException.class, cause ->
+                                        assertThatObject(cause).matches(database::isUniqueViolation, "unique constraint violation")));
+        testingDao.insertSelector(1, 1, null, null, null, null, null, null, null, null, null);
     }
 
     @Test
     public void testDuplicateGroups()
     {
-        H2DaoProvider daoProvider = setup("test_dup_subs");
-        H2ResourceGroupsDao dao = daoProvider.get();
-        dao.createResourceGroupsGlobalPropertiesTable();
-        dao.createResourceGroupsTable();
-        dao.createSelectorsTable();
-        dao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
-        dao.insertResourceGroup(2, "sub", "1MB", 1000, 100, 100, null, null, null, null, null, null, 1L, ENVIRONMENT);
-        assertThatThrownBy(() -> dao.insertResourceGroup(2, "sub", "1MB", 1000, 100, 100, null, null, null, null, null, null, 1L, ENVIRONMENT))
-                .isInstanceOfSatisfying(UnableToExecuteStatementException.class, ex -> {
-                    assertThat(ex.getCause()).isInstanceOf(JdbcException.class);
-                    assertThat(ex.getCause().getMessage()).startsWith("Unique index or primary key violation");
-                });
-        dao.insertSelector(2, 2, null, null, null, null, null, null, null, null, null);
+        testingDao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
+        testingDao.insertResourceGroup(2, "sub", "1MB", 1000, 100, 100, null, null, null, null, null, null, 1L, ENVIRONMENT);
+        assertThatThrownBy(() -> testingDao.insertResourceGroup(2, "sub", "1MB", 1000, 100, 100, null, null, null, null, null, null, 1L, ENVIRONMENT))
+                .isInstanceOfSatisfying(UnableToExecuteStatementException.class, ex ->
+                        assertThat(ex.getCause())
+                                .isInstanceOfSatisfying(SQLException.class, cause ->
+                                        assertThatObject(cause).matches(database::isUniqueViolation, "unique constraint violation")));
+        testingDao.insertSelector(2, 2, null, null, null, null, null, null, null, null, null);
     }
 
     @Test
     public void testMissing()
     {
-        H2DaoProvider daoProvider = setup("test_missing");
-        H2ResourceGroupsDao dao = daoProvider.get();
-        dao.createResourceGroupsGlobalPropertiesTable();
-        dao.createResourceGroupsTable();
-        dao.createSelectorsTable();
-        dao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "weighted", null, true, "1h", "1d", null, null, ENVIRONMENT);
-        dao.insertResourceGroup(2, "sub", "2MB", 4, 3, 3, null, 5, null, null, null, null, 1L, ENVIRONMENT);
-        dao.insertResourceGroupsGlobalProperties("cpu_quota_period", "1h");
-        dao.insertSelector(2, 1, null, null, null, null, null, null, null, null, null);
-        DbResourceGroupConfigurationManager manager = createManagerAndLoad(daoProvider);
+        testingDao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "weighted", null, true, "1h", "1d", null, null, ENVIRONMENT);
+        testingDao.insertResourceGroup(2, "sub", "2MB", 4, 3, 3, null, 5, null, null, null, null, 1L, ENVIRONMENT);
+        testingDao.insertResourceGroupsGlobalProperties("cpu_quota_period", "1h");
+        testingDao.insertSelector(2, 1, null, null, null, null, null, null, null, null, null);
+        DbResourceGroupConfigurationManager manager = createManagerAndLoad();
         InternalResourceGroup missing = new InternalResourceGroup("missing", (_, _) -> {}, directExecutor());
 
         assertThatThrownBy(() -> manager.configure(missing, new SelectionContext<>(missing.getId(), new ResourceGroupIdTemplate("missing"))))
@@ -188,61 +170,55 @@ public class TestDbResourceGroupConfigurationManager
     public void testReconfig()
             throws Exception
     {
-        H2DaoProvider daoProvider = setup("test_reconfig");
-        H2ResourceGroupsDao dao = daoProvider.get();
-        dao.createResourceGroupsGlobalPropertiesTable();
-        dao.createResourceGroupsTable();
-        dao.createSelectorsTable();
-        dao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "weighted", null, true, "1h", "1d", "1GB", null, ENVIRONMENT);
-        dao.insertResourceGroup(2, "sub", "2MB", 4, 3, 3, null, 5, null, null, null, "100MB", 1L, ENVIRONMENT);
-        dao.insertSelector(2, 1, null, null, null, null, null, null, null, null, null);
-        dao.insertResourceGroupsGlobalProperties("cpu_quota_period", "1h");
-        dao.insertResourceGroupsGlobalProperties("physical_data_scan_quota_period", "1h");
-        DbResourceGroupConfigurationManager manager = createManagerAndLoad(daoProvider);
+        testingDao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "weighted", null, true, "1h", "1d", "1GB", null, ENVIRONMENT);
+        testingDao.insertResourceGroup(2, "sub", "2MB", 4, 3, 3, null, 5, null, null, null, "100MB", 1L, ENVIRONMENT);
+        testingDao.insertSelector(2, 1, null, null, null, null, null, null, null, null, null);
+        testingDao.insertResourceGroupsGlobalProperties("cpu_quota_period", "1h");
+        testingDao.insertResourceGroupsGlobalProperties("physical_data_scan_quota_period", "1h");
+        DbResourceGroupConfigurationManager manager = createManagerAndLoad();
         manager.start();
-        InternalResourceGroup global = new InternalResourceGroup("global", (_, _) -> {}, directExecutor());
-        manager.configure(global, new SelectionContext<>(global.getId(), new ResourceGroupIdTemplate("global")));
-        InternalResourceGroup globalSub = global.getOrCreateSubGroup("sub");
-        manager.configure(globalSub, new SelectionContext<>(globalSub.getId(), new ResourceGroupIdTemplate("global.sub")));
-        // Verify record exists
-        assertEqualsResourceGroup(globalSub, "2MB", 4, 3, 3, FAIR, 5, false, Duration.ofMillis(Long.MAX_VALUE), Duration.ofMillis(Long.MAX_VALUE), "100MB");
-        dao.updateResourceGroup(2, "sub", "3MB", 2, 1, 1, "weighted", 6, true, "1h", "1d", "10MB", 1L, ENVIRONMENT);
-        do {
-            MILLISECONDS.sleep(500);
+        try {
+            InternalResourceGroup global = new InternalResourceGroup("global", (_, _) -> {}, directExecutor());
+            manager.configure(global, new SelectionContext<>(global.getId(), new ResourceGroupIdTemplate("global")));
+            InternalResourceGroup globalSub = global.getOrCreateSubGroup("sub");
+            manager.configure(globalSub, new SelectionContext<>(globalSub.getId(), new ResourceGroupIdTemplate("global.sub")));
+            // Verify record exists
+            assertEqualsResourceGroup(globalSub, "2MB", 4, 3, 3, FAIR, 5, false, Duration.ofMillis(Long.MAX_VALUE), Duration.ofMillis(Long.MAX_VALUE), "100MB");
+            testingDao.updateResourceGroup(2, "sub", "3MB", 2, 1, 1, "weighted", 6, true, "1h", "1d", "10MB", 1L, ENVIRONMENT);
+            do {
+                MILLISECONDS.sleep(500);
+            }
+            while (globalSub.getJmxExport() == false);
+            // Verify update
+            assertEqualsResourceGroup(globalSub, "3MB", 2, 1, 1, WEIGHTED, 6, true, Duration.ofHours(1), Duration.ofDays(1), "10MB");
+            // Verify delete
+            testingDao.deleteSelectors(2);
+            testingDao.deleteResourceGroup(2);
+            do {
+                MILLISECONDS.sleep(500);
+            }
+            while (!globalSub.isDisabled());
         }
-        while (globalSub.getJmxExport() == false);
-        // Verify update
-        assertEqualsResourceGroup(globalSub, "3MB", 2, 1, 1, WEIGHTED, 6, true, Duration.ofHours(1), Duration.ofDays(1), "10MB");
-        // Verify delete
-        dao.deleteSelectors(2);
-        dao.deleteResourceGroup(2);
-        do {
-            MILLISECONDS.sleep(500);
+        finally {
+            manager.destroy();
         }
-        while (!globalSub.isDisabled());
     }
 
     @Test
     public void testExactMatchSelector()
     {
-        H2DaoProvider daoProvider = setup("test_exact_match_selector");
-        H2ResourceGroupsDao dao = daoProvider.get();
-        dao.createResourceGroupsGlobalPropertiesTable();
-        dao.createResourceGroupsTable();
-        dao.createSelectorsTable();
-        dao.createExactMatchSelectorsTable();
-        dao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "weighted", null, true, "1h", "1d", null, null, ENVIRONMENT);
-        dao.insertResourceGroup(2, "sub", "2MB", 4, 3, 3, null, 5, null, null, null, null, 1L, ENVIRONMENT);
-        dao.insertSelector(2, 1, null, null, null, null, null, null, null, null, null);
-        dao.insertResourceGroupsGlobalProperties("cpu_quota_period", "1h");
+        testingDao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "weighted", null, true, "1h", "1d", null, null, ENVIRONMENT);
+        testingDao.insertResourceGroup(2, "sub", "2MB", 4, 3, 3, null, 5, null, null, null, null, 1L, ENVIRONMENT);
+        testingDao.insertSelector(2, 1, null, null, null, null, null, null, null, null, null);
+        testingDao.insertResourceGroupsGlobalProperties("cpu_quota_period", "1h");
         DbResourceGroupConfig config = new DbResourceGroupConfig();
         config.setExactMatchSelectorEnabled(true);
-        DbResourceGroupConfigurationManager manager = createManagerAndLoad(config, daoProvider);
+        DbResourceGroupConfigurationManager manager = createManagerAndLoad(config);
         assertThat(manager.getSelectors()).hasSize(2);
         assertThat(manager.getSelectors().get(0)).isInstanceOf(DbSourceExactMatchSelector.class);
 
         config.setExactMatchSelectorEnabled(false);
-        manager = createManagerAndLoad(config, daoProvider);
+        manager = createManagerAndLoad(config);
         assertThat(manager.getSelectors()).hasSize(1);
         assertThat(manager.getSelectors().get(0) instanceof DbSourceExactMatchSelector).isFalse();
     }
@@ -250,12 +226,7 @@ public class TestDbResourceGroupConfigurationManager
     @Test
     public void testSelectorPriority()
     {
-        H2DaoProvider daoProvider = setup("selectors");
-        H2ResourceGroupsDao dao = daoProvider.get();
-        dao.createResourceGroupsGlobalPropertiesTable();
-        dao.createResourceGroupsTable();
-        dao.createSelectorsTable();
-        dao.insertResourceGroup(1, "global", "100%", 100, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
+        testingDao.insertResourceGroup(1, "global", "100%", 100, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
 
         final int numberOfUsers = 100;
         List<String> expectedUsers = new ArrayList<>();
@@ -270,11 +241,11 @@ public class TestDbResourceGroupConfigurationManager
         for (int i = 0; i < numberOfUsers; i++) {
             int priority = randomPriorities[i];
             String user = String.valueOf(priority);
-            dao.insertSelector(1, priority, user, null, null, null, ".*", null, null, null, null);
+            testingDao.insertSelector(1, priority, user, null, null, null, ".*", null, null, null, null);
             expectedUsers.add(user);
         }
 
-        DbResourceGroupConfigurationManager manager = createManagerAndLoad(daoProvider);
+        DbResourceGroupConfigurationManager manager = createManagerAndLoad();
 
         List<ResourceGroupSelector> selectors = manager.getSelectors();
         assertThat(selectors).hasSize(expectedUsers.size());
@@ -292,16 +263,10 @@ public class TestDbResourceGroupConfigurationManager
     @Test
     public void testInvalidConfiguration()
     {
-        H2DaoProvider daoProvider = setup("selectors");
-        H2ResourceGroupsDao dao = daoProvider.get();
-        dao.createResourceGroupsGlobalPropertiesTable();
-        dao.createResourceGroupsTable();
-        dao.createSelectorsTable();
-        dao.insertResourceGroup(1, "global", "100%", 100, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
+        testingDao.insertResourceGroup(1, "global", "100%", 100, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
 
         DbResourceGroupConfigurationManager manager = createManagerAndLoad(
-                new DbResourceGroupConfig().setMaxRefreshInterval(new io.airlift.units.Duration(2, MILLISECONDS)).setRefreshInterval(new io.airlift.units.Duration(1, MILLISECONDS)),
-                daoProvider);
+                new DbResourceGroupConfig().setMaxRefreshInterval(new io.airlift.units.Duration(2, MILLISECONDS)).setRefreshInterval(new io.airlift.units.Duration(1, MILLISECONDS)));
 
         assertThatThrownBy(manager::getSelectors)
                 .isInstanceOf(TrinoException.class)
@@ -311,17 +276,12 @@ public class TestDbResourceGroupConfigurationManager
     @Test
     public void testRefreshInterval()
     {
-        H2DaoProvider daoProvider = setup("selectors");
-        H2ResourceGroupsDao dao = daoProvider.get();
-        dao.createResourceGroupsTable();
-        dao.createSelectorsTable();
-        dao.insertResourceGroup(1, "global", "100%", 100, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
+        testingDao.insertResourceGroup(1, "global", "100%", 100, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
 
         DbResourceGroupConfigurationManager manager = createManagerAndLoad(
-                new DbResourceGroupConfig().setMaxRefreshInterval(new io.airlift.units.Duration(2, MILLISECONDS)).setRefreshInterval(new io.airlift.units.Duration(1, MILLISECONDS)),
-                daoProvider);
+                new DbResourceGroupConfig().setMaxRefreshInterval(new io.airlift.units.Duration(2, MILLISECONDS)).setRefreshInterval(new io.airlift.units.Duration(1, MILLISECONDS)));
 
-        dao.dropSelectorsTable();
+        testingDao.dropSelectorsTable();
         manager.load();
 
         assertTrinoExceptionThrownBy(manager::getSelectors)
@@ -336,17 +296,11 @@ public class TestDbResourceGroupConfigurationManager
     @Test
     public void testMatchByUserGroups()
     {
-        H2DaoProvider daoProvider = setup("selectors");
-        H2ResourceGroupsDao dao = daoProvider.get();
-        dao.createResourceGroupsGlobalPropertiesTable();
-        dao.createResourceGroupsTable();
-        dao.createSelectorsTable();
-        dao.insertResourceGroup(1, "group", "100%", 100, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
-        dao.insertSelector(1, 1, null, "first matching|second matching", null, null, null, null, null, null, null);
+        testingDao.insertResourceGroup(1, "group", "100%", 100, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
+        testingDao.insertSelector(1, 1, null, "first matching|second matching", null, null, null, null, null, null, null);
 
         DbResourceGroupConfigurationManager manager = createManagerAndLoad(
-                new DbResourceGroupConfig().setMaxRefreshInterval(new io.airlift.units.Duration(2, MILLISECONDS)).setRefreshInterval(new io.airlift.units.Duration(1, MILLISECONDS)),
-                daoProvider);
+                new DbResourceGroupConfig().setMaxRefreshInterval(new io.airlift.units.Duration(2, MILLISECONDS)).setRefreshInterval(new io.airlift.units.Duration(1, MILLISECONDS)));
 
         assertThat(manager.match(userGroupsSelectionCriteria("not matching"))).isEmpty();
         assertThat(manager.match(userGroupsSelectionCriteria("first matching")))
@@ -357,17 +311,11 @@ public class TestDbResourceGroupConfigurationManager
     @Test
     public void testMatchByUsersAndGroups()
     {
-        H2DaoProvider daoProvider = setup("selectors");
-        H2ResourceGroupsDao dao = daoProvider.get();
-        dao.createResourceGroupsGlobalPropertiesTable();
-        dao.createResourceGroupsTable();
-        dao.createSelectorsTable();
-        dao.insertResourceGroup(1, "group", "100%", 100, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
-        dao.insertSelector(1, 1, "Matching user", "Matching group", null, null, null, null, null, null, null);
+        testingDao.insertResourceGroup(1, "group", "100%", 100, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
+        testingDao.insertSelector(1, 1, "Matching user", "Matching group", null, null, null, null, null, null, null);
 
         DbResourceGroupConfigurationManager manager = createManagerAndLoad(
-                new DbResourceGroupConfig().setMaxRefreshInterval(new io.airlift.units.Duration(2, MILLISECONDS)).setRefreshInterval(new io.airlift.units.Duration(1, MILLISECONDS)),
-                daoProvider);
+                new DbResourceGroupConfig().setMaxRefreshInterval(new io.airlift.units.Duration(2, MILLISECONDS)).setRefreshInterval(new io.airlift.units.Duration(1, MILLISECONDS)));
 
         assertThat(manager.match(userAndUserGroupsSelectionCriteria("Matching user", "Not matching group"))).isEmpty();
         assertThat(manager.match(userAndUserGroupsSelectionCriteria("Not matching user", "Matching group"))).isEmpty();
@@ -379,17 +327,11 @@ public class TestDbResourceGroupConfigurationManager
     @Test
     public void testMatchByOriginalUser()
     {
-        H2DaoProvider daoProvider = setup("selectors");
-        H2ResourceGroupsDao dao = daoProvider.get();
-        dao.createResourceGroupsGlobalPropertiesTable();
-        dao.createResourceGroupsTable();
-        dao.createSelectorsTable();
-        dao.insertResourceGroup(1, "group", "100%", 100, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
-        dao.insertSelector(1, 1, null, null, "foo.+", null, null, null, null, null, null);
+        testingDao.insertResourceGroup(1, "group", "100%", 100, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
+        testingDao.insertSelector(1, 1, null, null, "foo.+", null, null, null, null, null, null);
 
         DbResourceGroupConfigurationManager manager = createManagerAndLoad(
-                new DbResourceGroupConfig().setMaxRefreshInterval(new io.airlift.units.Duration(2, MILLISECONDS)).setRefreshInterval(new io.airlift.units.Duration(1, MILLISECONDS)),
-                daoProvider);
+                new DbResourceGroupConfig().setMaxRefreshInterval(new io.airlift.units.Duration(2, MILLISECONDS)).setRefreshInterval(new io.airlift.units.Duration(1, MILLISECONDS)));
 
         assertThat(manager.match(identitySelectionCriteria("foo-usr", "other-usr", Optional.empty()))).isEmpty();
         assertThat(manager.match(identitySelectionCriteria("foo-usr", "other-usr", Optional.of("foo-usr")))).isEmpty();
@@ -401,17 +343,11 @@ public class TestDbResourceGroupConfigurationManager
     @Test
     public void testMatchByAuthenticatedUser()
     {
-        H2DaoProvider daoProvider = setup("selectors");
-        H2ResourceGroupsDao dao = daoProvider.get();
-        dao.createResourceGroupsGlobalPropertiesTable();
-        dao.createResourceGroupsTable();
-        dao.createSelectorsTable();
-        dao.insertResourceGroup(1, "group", "100%", 100, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
-        dao.insertSelector(1, 1, null, null, null, "foo.+", null, null, null, null, null);
+        testingDao.insertResourceGroup(1, "group", "100%", 100, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
+        testingDao.insertSelector(1, 1, null, null, null, "foo.+", null, null, null, null, null);
 
         DbResourceGroupConfigurationManager manager = createManagerAndLoad(
-                new DbResourceGroupConfig().setMaxRefreshInterval(new io.airlift.units.Duration(2, MILLISECONDS)).setRefreshInterval(new io.airlift.units.Duration(1, MILLISECONDS)),
-                daoProvider);
+                new DbResourceGroupConfig().setMaxRefreshInterval(new io.airlift.units.Duration(2, MILLISECONDS)).setRefreshInterval(new io.airlift.units.Duration(1, MILLISECONDS)));
 
         assertThat(manager.match(identitySelectionCriteria("foo-usr", "foo-usr", Optional.empty()))).isEmpty();
         assertThat(manager.match(identitySelectionCriteria("foo-usr", "foo-usr", Optional.of("other-usr")))).isEmpty();
@@ -423,17 +359,11 @@ public class TestDbResourceGroupConfigurationManager
     @Test
     public void testMatchByQueryText()
     {
-        H2DaoProvider daoProvider = setup("selectors");
-        H2ResourceGroupsDao dao = daoProvider.get();
-        dao.createResourceGroupsGlobalPropertiesTable();
-        dao.createResourceGroupsTable();
-        dao.createSelectorsTable();
-        dao.insertResourceGroup(1, "group", "100%", 100, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
-        dao.insertSelector(1, 1, null, null, null, null, null, "(?s).+FROM tableX.*", null, null, null);
+        testingDao.insertResourceGroup(1, "group", "100%", 100, 100, 100, null, null, null, null, null, null, null, ENVIRONMENT);
+        testingDao.insertSelector(1, 1, null, null, null, null, null, "(?s).+FROM tableX.*", null, null, null);
 
         DbResourceGroupConfigurationManager manager = createManagerAndLoad(
-                new DbResourceGroupConfig().setMaxRefreshInterval(new io.airlift.units.Duration(2, MILLISECONDS)).setRefreshInterval(new io.airlift.units.Duration(1, MILLISECONDS)),
-                daoProvider);
+                new DbResourceGroupConfig().setMaxRefreshInterval(new io.airlift.units.Duration(2, MILLISECONDS)).setRefreshInterval(new io.airlift.units.Duration(1, MILLISECONDS)));
 
         assertThat(manager.match(new SelectionCriteria(true, "user", ImmutableSet.of(), "originalUser", Optional.empty(), Optional.empty(), ImmutableSet.of(), EMPTY_RESOURCE_ESTIMATES, "SELECT * FROM tableY", Optional.empty()))).isEmpty();
         assertThat(manager.match(identitySelectionCriteria("user", "originalUser", Optional.empty())))
@@ -457,14 +387,9 @@ public class TestDbResourceGroupConfigurationManager
         // - The 'load' in step 4 doesn't apply C2 to R1 because 'configure' hasn't created a
         //   mapping between T1 and R1 yet, and no subsequent 'load' detects the configuration change for T1.
 
-        H2DaoProvider daoProvider = setup("test_lost_update");
-        H2ResourceGroupsDao dao = daoProvider.get();
-        dao.createResourceGroupsGlobalPropertiesTable();
-        dao.createResourceGroupsTable();
-        dao.createSelectorsTable();
-        dao.insertResourceGroup(1, "global", "80%", 10, null, 1, null, null, null, null, null, null, null, ENVIRONMENT);
-        dao.insertSelector(1, 1, null, "userGroup", null, null, null, null, null, null, null);
-        DbResourceGroupConfigurationManager manager = createManagerAndLoad(daoProvider);
+        testingDao.insertResourceGroup(1, "global", "80%", 10, null, 1, null, null, null, null, null, null, null, ENVIRONMENT);
+        testingDao.insertSelector(1, 1, null, "userGroup", null, null, null, null, null, null, null);
+        DbResourceGroupConfigurationManager manager = createManagerAndLoad();
 
         Optional<SelectionContext<ResourceGroupIdTemplate>> userGroup = manager.match(userGroupsSelectionCriteria("userGroup"));
         assertThat(userGroup.isPresent()).isTrue();
@@ -473,7 +398,7 @@ public class TestDbResourceGroupConfigurationManager
         InternalResourceGroup resourceGroup = new InternalResourceGroup("global", (_, _) -> {}, directExecutor());
 
         try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
-            dao.updateResourceGroup(1, "global", "80%", 10, null, 10, null, null, null, null, null, null, null, ENVIRONMENT);
+            testingDao.updateResourceGroup(1, "global", "80%", 10, null, 10, null, null, null, null, null, null, null, ENVIRONMENT);
 
             executor.submit(() -> {
                 synchronized (resourceGroup) {
@@ -496,19 +421,19 @@ public class TestDbResourceGroupConfigurationManager
         }
     }
 
-    private static DbResourceGroupConfigurationManager createManagerAndLoad(H2DaoProvider daoProvider)
+    private DbResourceGroupConfigurationManager createManagerAndLoad()
     {
-        return createManagerAndLoad(new DbResourceGroupConfig(), daoProvider);
+        return createManagerAndLoad(new DbResourceGroupConfig());
     }
 
-    private static DbResourceGroupConfigurationManager createManagerAndLoad(DbResourceGroupConfig config, H2DaoProvider daoProvider)
+    private DbResourceGroupConfigurationManager createManagerAndLoad(DbResourceGroupConfig config)
     {
-        return createManagerAndLoad(config, daoProvider, ENVIRONMENT);
+        return createManagerAndLoad(config, ENVIRONMENT);
     }
 
-    private static DbResourceGroupConfigurationManager createManagerAndLoad(DbResourceGroupConfig config, H2DaoProvider daoProvider, String environment)
+    private DbResourceGroupConfigurationManager createManagerAndLoad(DbResourceGroupConfig config, String environment)
     {
-        var manager = new DbResourceGroupConfigurationManager(_ -> {}, config, daoProvider.get(), environment);
+        var manager = new DbResourceGroupConfigurationManager(_ -> {}, config, dao, environment);
         manager.load();
         return manager;
     }

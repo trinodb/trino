@@ -11,19 +11,15 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package io.trino.execution.resourcegroups.db;
+package io.trino.plugin.resourcegroups.db;
 
-import com.google.common.collect.ImmutableList;
-import io.trino.spi.Plugin;
-import io.trino.spi.resourcegroups.ResourceGroupConfigurationManagerFactory;
+import static io.trino.plugin.resourcegroups.db.TestingResourceGroupsDatabase.DatabaseType.POSTGRESQL;
 
-public class H2ResourceGroupManagerPlugin
-        implements Plugin
+public class TestPostgresqlDbResourceGroupConfigurationManager
+        extends BaseTestDbResourceGroupConfigurationManager
 {
-    @Override
-    public Iterable<ResourceGroupConfigurationManagerFactory> getResourceGroupConfigurationManagerFactories()
+    public TestPostgresqlDbResourceGroupConfigurationManager()
     {
-        return ImmutableList.of(
-                new H2ResourceGroupConfigurationManagerFactory(H2ResourceGroupManagerPlugin.class.getClassLoader()));
+        super(POSTGRESQL);
     }
 }
