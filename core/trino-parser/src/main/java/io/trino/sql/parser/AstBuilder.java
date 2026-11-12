@@ -49,6 +49,7 @@ import io.trino.sql.tree.CaseStatement;
 import io.trino.sql.tree.CaseStatementWhenClause;
 import io.trino.sql.tree.Cast;
 import io.trino.sql.tree.CoalesceExpression;
+import io.trino.sql.tree.CollatedDataType;
 import io.trino.sql.tree.ColumnDefinition;
 import io.trino.sql.tree.ColumnPosition;
 import io.trino.sql.tree.Comment;
@@ -2706,7 +2707,17 @@ class AstBuilder
     public Node visitCast(SqlBaseParser.CastContext context)
     {
         boolean isTryCast = context.TRY_CAST() != null;
-        return new Cast(getLocation(context), (Expression) visit(context.expression()), (DataType) visit(context.type()), isTryCast);
+        DataType type = (DataType) visit(context.type());
+        if (containsCollateClause(type)) {
+            // ISO/IEC 9075-2 6.13 SR 1b: a cast target has the collation of its character set
+            throw parseError("COLLATE is not allowed in a CAST target type; use expression COLLATE collation", context.type());
+        }
+        return new Cast(getLocation(context), (Expression) visit(context.expression()), type, isTryCast);
+    }
+
+    private static boolean containsCollateClause(Node node)
+    {
+        return node instanceof CollatedDataType || node.getChildren().stream().anyMatch(child -> containsCollateClause(child));
     }
 
     @Override
@@ -3882,6 +3893,17 @@ class AstBuilder
                 .collect(toImmutableList());
 
         return new GenericDataType(getLocation(context), (Identifier) visit(context.identifier()), parameters);
+    }
+
+    @Override
+    public Node visitCollatedType(SqlBaseParser.CollatedTypeContext context)
+    {
+        DataType type = (DataType) visit(context.type());
+        if (type instanceof CollatedDataType) {
+            // ISO/IEC 9075-2 6.1: a character string type has at most one collate clause
+            throw parseError("A type can have only one COLLATE clause", context);
+        }
+        return new CollatedDataType(getLocation(context), type, (Identifier) visit(context.collation));
     }
 
     @Override

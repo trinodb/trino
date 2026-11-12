@@ -374,6 +374,10 @@ public class RowType
     @Override
     public TypeOperatorDeclaration getTypeOperatorDeclaration(TypeOperators typeOperators)
     {
+        if (CollatedStrings.containsCollatedString(this)) {
+            // the nested operators compare under the collations of typeOperators
+            return buildTypeOperators(typeOperators);
+        }
         if (typeOperatorDeclaration == null) {
             generateTypeOperators(typeOperators);
         }
@@ -385,7 +389,12 @@ public class RowType
         if (typeOperatorDeclaration != null) {
             return;
         }
-        typeOperatorDeclaration = TypeOperatorDeclaration.builder(getJavaType())
+        typeOperatorDeclaration = buildTypeOperators(typeOperators);
+    }
+
+    private TypeOperatorDeclaration buildTypeOperators(TypeOperators typeOperators)
+    {
+        return TypeOperatorDeclaration.builder(getJavaType())
                 .addReadValueOperators(getReadValueOperatorMethodHandles(typeOperators))
                 .addEqualOperators(getEqualOperatorMethodHandles(typeOperators, fields))
                 .addHashCodeOperators(getHashCodeOperatorMethodHandles(typeOperators, fields))

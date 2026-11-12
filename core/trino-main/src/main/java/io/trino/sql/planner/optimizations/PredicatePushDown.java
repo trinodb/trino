@@ -113,6 +113,7 @@ import static io.trino.sql.planner.plan.JoinType.FULL;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
 import static io.trino.sql.planner.plan.JoinType.RIGHT;
+import static io.trino.type.collation.Collations.hasNonDefaultCollation;
 import static java.util.Objects.requireNonNull;
 
 public class PredicatePushDown
@@ -258,6 +259,14 @@ public class PredicatePushDown
             return node;
         }
 
+        /// Whether the conjunct reads a collated string. Strings equal under a collation form one
+        /// group or partition, but a conjunct such as `CAST(k AS varchar) = 'A'` can tell them
+        /// apart, so it is not constant within the group and must stay above the node.
+        private static boolean referencesCollatedString(Expression conjunct)
+        {
+            return extractUnique(conjunct).stream().anyMatch(symbol -> hasNonDefaultCollation(symbol.type()));
+        }
+
         @Override
         public PlanNode visitWindow(WindowNode node, RewriteContext<Expression> context)
         {
@@ -270,7 +279,8 @@ public class PredicatePushDown
             // pre-projected symbols.
             Predicate<Expression> isSupported = conjunct ->
                     isDeterministic(conjunct) &&
-                            partitionSymbols.containsAll(extractUnique(conjunct));
+                            partitionSymbols.containsAll(extractUnique(conjunct)) &&
+                            !referencesCollatedString(conjunct);
 
             Map<Boolean, List<Expression>> conjuncts = extractConjuncts(context.get()).stream().collect(Collectors.partitioningBy(isSupported));
 
@@ -291,7 +301,8 @@ public class PredicatePushDown
             // TODO: This could be broader. See the comment in visitWindow().
             Predicate<Expression> isSupported = conjunct ->
                     isDeterministic(conjunct) &&
-                            partitionSymbols.containsAll(extractUnique(conjunct));
+                            partitionSymbols.containsAll(extractUnique(conjunct)) &&
+                            !referencesCollatedString(conjunct);
 
             Map<Boolean, List<Expression>> conjuncts = extractConjuncts(context.get()).stream().collect(Collectors.partitioningBy(isSupported));
 
@@ -374,7 +385,7 @@ public class PredicatePushDown
         {
             Set<Symbol> pushDownableSymbols = ImmutableSet.copyOf(node.getDistinctSymbols());
             Map<Boolean, List<Expression>> conjuncts = extractConjuncts(context.get()).stream()
-                    .collect(Collectors.partitioningBy(conjunct -> pushDownableSymbols.containsAll(extractUnique(conjunct))));
+                    .collect(Collectors.partitioningBy(conjunct -> pushDownableSymbols.containsAll(extractUnique(conjunct)) && !referencesCollatedString(conjunct)));
 
             PlanNode rewrittenNode = context.defaultRewrite(node, combineConjuncts(conjuncts.get(true)));
 
@@ -642,6 +653,9 @@ public class PredicatePushDown
                                                 alignedComparison ? rightExpression : leftExpression,
                                                 dynamicFilter.nullAllowed());
                                     }))
+                    // A dynamic filter is a domain, which cannot hold collated strings; the join compares
+                    // them under the collation
+                    .filter(clause -> !hasNonDefaultCollation(clause.right().type()))
                     .collect(toImmutableList());
 
             // New equiJoinClauses could potentially not contain symbols used in current dynamic filters.
@@ -1361,7 +1375,7 @@ public class PredicatePushDown
 
             // Add dynamic filtering predicate
             Optional<DynamicFilterId> dynamicFilterId = node.getDynamicFilterId();
-            if (dynamicFilterId.isEmpty() && isEnableDynamicFiltering(session) && dynamicFiltering) {
+            if (dynamicFilterId.isEmpty() && isEnableDynamicFiltering(session) && dynamicFiltering && !hasNonDefaultCollation(node.getSourceJoinSymbol().type())) {
                 dynamicFilterId = Optional.of(new DynamicFilterId("df_" + idAllocator.getNextId().toString()));
                 Symbol sourceSymbol = node.getSourceJoinSymbol();
                 sourceConjuncts.add(createDynamicFilterExpression(
@@ -1420,13 +1434,16 @@ public class PredicatePushDown
 
             // Add the equality predicates back in
             EqualityInference.EqualityPartition equalityPartition = equalityInference.generateEqualitiesPartitionedBy(groupingKeys);
-            pushdownConjuncts.addAll(equalityPartition.scopeEqualities());
+            equalityPartition.scopeEqualities().forEach(equality -> (referencesCollatedString(equality) ? postAggregationConjuncts : pushdownConjuncts).add(equality));
             postAggregationConjuncts.addAll(equalityPartition.scopeComplementEqualities());
             postAggregationConjuncts.addAll(equalityPartition.scopeStraddlingEqualities());
 
             // Sort non-equality predicates by those that can be pushed down and those that cannot
             EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), inheritedPredicate).forEach(conjunct -> {
-                if (node.getGroupIdSymbol().isPresent() && extractUnique(conjunct).contains(node.getGroupIdSymbol().get())) {
+                if (referencesCollatedString(conjunct)) {
+                    postAggregationConjuncts.add(conjunct);
+                }
+                else if (node.getGroupIdSymbol().isPresent() && extractUnique(conjunct).contains(node.getGroupIdSymbol().get())) {
                     // aggregation operator synthesizes outputs for group ids corresponding to the global grouping set (i.e., ()), so we
                     // need to preserve any predicates that evaluate the group id to run after the aggregation
                     // TODO: we should be able to infer if conditions on grouping() correspond to global grouping sets to determine whether

@@ -25,6 +25,7 @@ import io.trino.spi.connector.AggregateFunction;
 import io.trino.spi.connector.AggregationApplicationResult;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.SchemaTableName;
+import io.trino.spi.type.Type;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
 import io.trino.testing.PlanTester;
@@ -40,10 +41,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.limit;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static java.util.stream.Collectors.toUnmodifiableList;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
@@ -121,6 +124,33 @@ public class TestPushDistinctLimitIntoTableScan
                 .doesNotFire();
 
         assertThat(applyCallCounter).as("applyCallCounter").hasValue(1);
+    }
+
+    @Test
+    public void testCollatedDistinctIsNotOffered()
+    {
+        // a connector would deduplicate collated strings by its own rules
+        AtomicInteger applyCallCounter = new AtomicInteger();
+        testApplyAggregation = (_, _, _, _, _) -> {
+            applyCallCounter.incrementAndGet();
+            return Optional.of(new AggregationApplicationResult<>(
+                    new MockConnectorTableHandle(new SchemaTableName("mock_schema", "mock_nation_aggregated")),
+                    List.of(),
+                    List.of(),
+                    Map.of(),
+                    false));
+        };
+        Type collated = VARCHAR.withCollation(collationRegistry().getCollation("unicode_ci"));
+        tester().assertThat(rule)
+                .on(p -> {
+                    Symbol name = p.symbol("name", collated);
+                    return p.distinctLimit(
+                            10,
+                            List.of(name),
+                            p.tableScan(tableHandle, ImmutableList.of(name), ImmutableMap.of(name, new MockConnectorColumnHandle("name", collated))));
+                })
+                .doesNotFire();
+        assertThat(applyCallCounter).as("applyCallCounter").hasValue(0);
     }
 
     @Test

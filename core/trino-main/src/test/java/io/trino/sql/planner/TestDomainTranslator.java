@@ -109,6 +109,7 @@ import static io.trino.type.IntervalDayTimeType.INTERVAL_DAY_TIME;
 import static io.trino.type.LikeFunctions.LIKE_FUNCTION_NAME;
 import static io.trino.type.LikeFunctions.LIKE_PATTERN_FUNCTION_NAME;
 import static io.trino.type.Reals.toReal;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static io.trino.util.StructuralTestUtil.arrayBlockOf;
 import static io.trino.util.StructuralTestUtil.mapType;
 import static io.trino.util.StructuralTestUtil.sqlMapOf;
@@ -1119,6 +1120,20 @@ public class TestDomainTranslator
                 equal(cast(C_SMALLINT, BIGINT), new Constant(BIGINT, 123L)),
                 tupleDomain(C_SMALLINT, Domain.singleValue(SMALLINT, 123L)),
                 TRUE);
+    }
+
+    @Test
+    public void testLegacyCastsOfCollatedStringsAreNotDomains()
+    {
+        // without function preimages the legacy cast branches would build a domain over the cast's
+        // collated source, which value sets cannot compare
+        Symbol collated = new Symbol(createVarcharType(10).withCollation(collationRegistry().getCollation("unicode_ci")), "c_collated");
+        for (Session session : new Session[] {LEGACY_PREIMAGES_SESSION, LEGACY_PREIMAGES_LEGACY_CHAR_VARCHAR_COERCION_SESSION}) {
+            Expression toChar = equal(cast(collated.toSymbolReference(), createCharType(3)), new Constant(createCharType(3), utf8Slice("ABC")));
+            assertPredicateTranslates(session, toChar, TupleDomain.all(), toChar);
+            Expression toDate = equal(cast(collated.toSymbolReference(), DATE), new Constant(DATE, DATE_VALUE));
+            assertPredicateTranslates(session, toDate, TupleDomain.all(), toDate);
+        }
     }
 
     @Test

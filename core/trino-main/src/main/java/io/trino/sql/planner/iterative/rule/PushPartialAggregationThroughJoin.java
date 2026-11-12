@@ -58,6 +58,7 @@ import static io.trino.sql.planner.plan.Patterns.aggregation;
 import static io.trino.sql.planner.plan.Patterns.join;
 import static io.trino.sql.planner.plan.Patterns.project;
 import static io.trino.sql.planner.plan.Patterns.source;
+import static io.trino.type.collation.Collations.hasNonDefaultCollation;
 import static java.lang.Double.isNaN;
 
 public class PushPartialAggregationThroughJoin
@@ -190,6 +191,14 @@ public class PushPartialAggregationThroughJoin
     private Optional<AggregationNode> getPushedAggregation(AggregationNode node, JoinNode child, PlanNode joinSource, Context context)
     {
         Set<Symbol> joinSourceSymbols = ImmutableSet.copyOf(joinSource.getOutputSymbols());
+        if (child.getFilter().map(filter -> SymbolsExtractor.extractUnique(filter).stream()
+                        .filter(joinSourceSymbols::contains)
+                        .anyMatch(symbol -> hasNonDefaultCollation(symbol.type())))
+                .orElse(false)) {
+            // grouping by a collated string keeps one of the strings equal under its collation,
+            // which the join filter, evaluated above the partial aggregation, could distinguish
+            return Optional.empty();
+        }
         List<Symbol> groupingSet = getPushedDownGroupingSet(node, joinSourceSymbols, intersection(getJoinRequiredSymbols(child), joinSourceSymbols));
         AggregationNode pushedAggregation = replaceAggregationSource(node, joinSource, groupingSet);
         if (skipPartialAggregationPushdown(child, node, pushedAggregation, context)) {

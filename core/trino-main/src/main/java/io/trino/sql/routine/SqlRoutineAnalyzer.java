@@ -35,6 +35,7 @@ import io.trino.sql.analyzer.Scope;
 import io.trino.sql.tree.AssignmentStatement;
 import io.trino.sql.tree.CaseStatement;
 import io.trino.sql.tree.CaseStatementWhenClause;
+import io.trino.sql.tree.CollatedDataType;
 import io.trino.sql.tree.CommentCharacteristic;
 import io.trino.sql.tree.CompoundStatement;
 import io.trino.sql.tree.ControlStatement;
@@ -110,7 +111,9 @@ public class SqlRoutineAnalyzer
                 .returnType(toTypeDescriptor(function.getReturnsClause().getReturnType()));
 
         validateArguments(function);
+        rejectCollatedType(function.getReturnsClause().getReturnType());
         for (ParameterDeclaration parameter : function.getParameters()) {
+            rejectCollatedType(parameter.getType());
             signatureBuilder.argumentType(toTypeDescriptor(parameter.getType()), parameter.getName().orElseThrow().getValue());
         }
         Signature signature = signatureBuilder.build();
@@ -204,6 +207,21 @@ public class SqlRoutineAnalyzer
                     getType(parameter, parameter.getType()));
         }
         return arguments;
+    }
+
+    /// Fails for a collated character string type in a routine signature. Passing a value to a
+    /// collated parameter would assign it the parameter's collation (ISO/IEC 9075-2 9.18), which
+    /// function resolution does not implement.
+    private static void rejectCollatedType(DataType type)
+    {
+        if (containsCollatedType(type)) {
+            throw semanticException(NOT_SUPPORTED, type, "Collated types are not supported in function signatures: %s", type);
+        }
+    }
+
+    private static boolean containsCollatedType(Node node)
+    {
+        return node instanceof CollatedDataType || node.getChildren().stream().anyMatch(SqlRoutineAnalyzer::containsCollatedType);
     }
 
     private static void validateArguments(FunctionSpecification function)

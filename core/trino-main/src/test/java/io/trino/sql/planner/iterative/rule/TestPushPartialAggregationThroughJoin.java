@@ -20,13 +20,18 @@ import io.trino.cost.SymbolStatsEstimate;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.function.OperatorType;
+import io.trino.spi.type.Type;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Cast;
+import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
+import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.plan.Assignments;
 import io.trino.sql.planner.plan.JoinNode.EquiJoinClause;
+import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import org.junit.jupiter.api.Test;
 
@@ -34,6 +39,8 @@ import java.util.Optional;
 
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregation;
@@ -46,6 +53,7 @@ import static io.trino.sql.planner.iterative.rule.test.PlanBuilder.aggregation;
 import static io.trino.sql.planner.plan.AggregationNode.Step.INTERMEDIATE;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.JoinType.INNER;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static java.lang.Double.NaN;
 
 public class TestPushPartialAggregationThroughJoin
@@ -55,6 +63,7 @@ public class TestPushPartialAggregationThroughJoin
     private static final PlanNodeId CHILD_ID = new PlanNodeId("child_id");
 
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
+    private static final Type COLLATED = VARCHAR.withCollation(collationRegistry().getCollation("unicode_ci"));
     private static final ResolvedFunction ADD_BIGINT = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(BIGINT, BIGINT));
 
     @Test
@@ -123,6 +132,46 @@ public class TestPushPartialAggregationThroughJoin
                                                 Optional.empty(),
                                                 PARTIAL,
                                                 values("RIGHT_EQUI", "RIGHT_NON_EQUI", "RIGHT_GROUP_BY", "RIGHT_AGGR"))))));
+    }
+
+    @Test
+    public void testDoesNotPushWhenJoinFilterReadsCollatedString()
+    {
+        // grouping by a collated key keeps one of its equal strings, which the filter could tell apart
+        tester().assertThat(new PushPartialAggregationThroughJoin().pushPartialAggregationThroughJoinWithoutProjection())
+                .on(p -> partialAggregationOverFilteredJoin(p, COLLATED, comparison(EQUAL, new Cast(new Reference(COLLATED, "LEFT_NAME"), VARCHAR), new Reference(VARCHAR, "RIGHT_NAME"))))
+                .doesNotFire();
+        tester().assertThat(new PushPartialAggregationThroughJoin().pushPartialAggregationThroughJoinWithoutProjection())
+                .on(p -> partialAggregationOverFilteredJoin(p, VARCHAR, comparison(EQUAL, new Reference(VARCHAR, "LEFT_NAME"), new Reference(VARCHAR, "RIGHT_NAME"))))
+                .matches(project(
+                        join(INNER, builder -> builder
+                                .equiCriteria("LEFT_EQUI", "RIGHT_EQUI")
+                                .filter(comparison(EQUAL, new Reference(VARCHAR, "LEFT_NAME"), new Reference(VARCHAR, "RIGHT_NAME")))
+                                .left(
+                                        aggregation(
+                                                singleGroupingSet("LEFT_EQUI", "LEFT_NAME"),
+                                                ImmutableMap.of(Optional.of("SUM"), aggregationFunction("sum", ImmutableList.of("LEFT_AGGR"))),
+                                                Optional.empty(),
+                                                PARTIAL,
+                                                values("LEFT_EQUI", "LEFT_NAME", "LEFT_AGGR")))
+                                .right(values("RIGHT_EQUI", "RIGHT_NAME")))));
+    }
+
+    private static PlanNode partialAggregationOverFilteredJoin(PlanBuilder p, Type nameType, Expression filter)
+    {
+        return p.aggregation(ab -> ab
+                .source(
+                        p.join(
+                                INNER,
+                                p.values(p.symbol("LEFT_EQUI"), p.symbol("LEFT_NAME", nameType), p.symbol("LEFT_AGGR")),
+                                p.values(p.symbol("RIGHT_EQUI"), p.symbol("RIGHT_NAME", VARCHAR)),
+                                ImmutableList.of(new EquiJoinClause(p.symbol("LEFT_EQUI"), p.symbol("RIGHT_EQUI"))),
+                                ImmutableList.of(p.symbol("LEFT_EQUI"), p.symbol("LEFT_NAME", nameType), p.symbol("LEFT_AGGR")),
+                                ImmutableList.of(),
+                                Optional.of(filter)))
+                .addAggregation(p.symbol("SUM", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "LEFT_AGGR"))), ImmutableList.of(BIGINT))
+                .singleGroupingSet(p.symbol("LEFT_EQUI"), p.symbol("LEFT_NAME", nameType))
+                .step(PARTIAL));
     }
 
     @Test
