@@ -223,6 +223,7 @@ Trino supports these collations:
 A collation name is an identifier: unquoted, it is case-insensitive, and quoted, it must be
 written in lower case. A name that is not in the list is an error.
 
+Changing a collation uses `x COLLATE unicode`, described in {doc}`/functions/collation`.
 Values of different collations never convert implicitly. A cast cannot name a
 collation: `CAST(x AS varchar)` has the default collation, and
 `CAST(x AS varchar COLLATE unicode)` is an error.

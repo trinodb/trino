@@ -1,0 +1,125 @@
+# Collations
+
+Strings compare under a collation, which determines whether two strings are equal and
+how they sort. See {ref}`varchar-collations` for the collation names.
+
+(collate-operator)=
+## COLLATE
+
+```text
+expression COLLATE collation
+```
+
+Gives a string expression an explicit collation, which applies to every comparison,
+sort, or grouping of the value:
+
+```sql
+SELECT name FROM (VALUES 'Alice', 'ALICE', 'Bob') t(name) WHERE name COLLATE unicode_ci = 'alice';
+SELECT name FROM (VALUES 'z', 'ä', 'a') t(name) ORDER BY name COLLATE unicode;
+```
+
+`COLLATE` binds tighter than `||`: `a || b COLLATE unicode` collates `b`, and
+`(a || b) COLLATE unicode` collates the result. An expression takes one `COLLATE`, so
+`x COLLATE unicode COLLATE unicode_ci` is an error, and
+`(x COLLATE unicode) COLLATE unicode_ci` has `unicode_ci`.
+
+`COLLATE` is the only way to change a collation. A cast cannot name one:
+`CAST(x AS varchar)` has the default collation, and `CAST(x AS varchar COLLATE unicode)`
+is an error.
+
+## How an operation chooses a collation
+
+Every string expression has a collation and a *derivation*, how the collation was
+established:
+
+- **explicit**: named by `COLLATE`;
+- **implicit**: from the expression's type, such as a column's collation;
+- **coercible**: a literal, which yields to any other collation;
+- **none**: the combination of strings with different implicit collations, which has
+  no collation.
+
+A comparison, sort, or grouping uses the explicit collation if there is one, else the
+implicit collation of its operands. A literal takes the collation it is compared with,
+so `ci_value = 'abc'` compares under the value's collation. Different explicit
+collations, or different implicit collations without an explicit one, are an error:
+
+```sql
+-- u_name is unicode, ci_name is unicode_ci
+SELECT u_name = ci_name FROM t;                        -- error
+SELECT u_name = ci_name COLLATE unicode_ci FROM t;     -- compares under unicode_ci
+```
+
+Combining values, as in `CASE`, `COALESCE`, or `ARRAY[...]`, combines their
+collations the same way, and strings of different implicit collations combine into a
+value with derivation none. Such a value can be returned or stored. In a comparison it
+takes no part, so it is compared under the collation of the other operand; comparing it
+only with literals or with other values of derivation none, sorting it, or grouping it
+is an error until `COLLATE` chooses a collation:
+
+```sql
+-- ci_name is unicode_ci, plain_name has the default collation
+SELECT (CASE WHEN flag THEN ci_name ELSE plain_name END) = plain_name FROM t;  -- ucs_basic
+SELECT (CASE WHEN flag THEN ci_name ELSE plain_name END) = ci_name FROM t;     -- unicode_ci
+SELECT (CASE WHEN flag THEN ci_name ELSE plain_name END) = 'Alice' FROM t;     -- error
+```
+
+`x IN (a, b)` combines the list items first, as `VALUES` does, and compares `x` with
+the result. `x BETWEEN a AND b` is `x >= a AND x <= b`, so each bound is compared with
+`x` under its own collation. Each `WHEN` of a simple `CASE` is a comparison of its own:
+
+```sql
+SELECT ci_name IN (u_name, plain_name) FROM t;                              -- unicode_ci
+SELECT CASE plain_name WHEN 'a' COLLATE unicode_ci THEN 1 WHEN 'b' THEN 2 END FROM t;
+-- the first WHEN compares under unicode_ci, the second under ucs_basic
+```
+
+An aggregate function that compares its argument, such as `max`, `histogram`, or one
+with `DISTINCT`, needs a collation; `count` and `array_agg` accept a value of
+derivation none.
+
+The strings inside arrays, maps, and rows keep their own collations, so
+`ARRAY[ci_value] = ARRAY['a']`, where `ci_value` is a `unicode_ci` string, compares
+under `unicode_ci`, and a subscript returns the element's collation. Functions that
+compare values, such as `contains`, `greatest`, and `array_sort`, use the collation
+of the strings they compare. A map's keys are looked up under their own collation, so a
+subscript or `element_at` with an index of another collation is an error. String functions
+that transform a string, such as `upper`, `substr`, and `concat_ws`, return the combined
+collation of the strings they derive the result from, keeping an explicit collation explicit;
+`trim(x)` returns the collation of `x`. A result computed only from literals yields like a
+literal, so `ci_value = upper('abc')` compares under `ci_value`'s collation. A function whose
+result does not derive from its arguments' text, such as `typeof`, returns the default
+collation. Aggregate functions such as `max` and `listagg` return their argument's collation,
+and `max_by(value, key)` returns the value's.
+
+Trino departs from the SQL standard in one respect: the standard makes literals
+implicit in the default collation, which would make `ci_value = 'abc'` an error.
+
+(collation-for)=
+## COLLATION FOR
+
+```text
+COLLATION FOR (expression)
+```
+
+Returns the name of the collation of a string expression as `varchar`, such as `unicode_ci`
+or `ucs_basic`. It is an error for an expression with derivation none.
+
+## Limitations
+
+A `CHAR` value has no collation. Comparing a collated string with a `CHAR` value is an
+error, rather than a comparison of code points. Cast the `CHAR` value to `varchar` to
+compare it under the collation:
+
+```sql
+SELECT 'a' COLLATE unicode_ci = CAST(CAST('A' AS char(1)) AS varchar);  -- true
+```
+
+`LIKE` supports only the default collation. String functions that search or compare
+their arguments' contents, such as `strpos`, `starts_with`, `replace`, `split`,
+`regexp_like`, `approx_set`, and `trim` with characters to remove, fail for collated
+strings. A SQL routine cannot declare a collated parameter or result type. Cast to `varchar` to compare
+code points instead:
+
+```sql
+SELECT strpos(CAST(name COLLATE unicode_ci AS varchar), 'b') FROM (VALUES 'abc') t(name);
+```
