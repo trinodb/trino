@@ -23,7 +23,6 @@ import io.trino.spi.session.ResourceEstimates;
 import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
-import java.util.concurrent.ThreadLocalRandom;
 
 import static io.airlift.json.JsonCodec.jsonCodec;
 import static io.trino.spi.resourcegroups.QueryType.DELETE;
@@ -31,18 +30,21 @@ import static io.trino.spi.resourcegroups.QueryType.INSERT;
 import static io.trino.spi.resourcegroups.QueryType.SELECT;
 import static org.assertj.core.api.Assertions.assertThat;
 
-public class TestDbSourceExactMatchSelector
+public abstract class BaseTestDbSourceExactMatchSelector
 {
     private static final JsonCodec<ResourceGroupId> CODEC = jsonCodec(ResourceGroupId.class);
     private static final ResourceEstimates EMPTY_RESOURCE_ESTIMATES = new ResourceEstimates(Optional.empty(), Optional.empty(), Optional.empty());
     private static final String QUERY = "select * from table";
-    private final H2ResourceGroupsDao dao;
 
-    public TestDbSourceExactMatchSelector()
+    private final ResourceGroupsDao dao;
+    private final TestingResourceGroupsDao testingDao;
+
+    protected BaseTestDbSourceExactMatchSelector(TestingResourceGroupsDatabase.DatabaseType databaseType)
     {
-        DbResourceGroupConfig config = new DbResourceGroupConfig().setConfigDbUrl("jdbc:h2:mem:test_db-exact-match-selector" + System.nanoTime() + ThreadLocalRandom.current().nextLong());
-        dao = new H2DaoProvider(config).get();
-        dao.createExactMatchSelectorsTable();
+        TestingResourceGroupsDatabase database = TestingResourceGroupsDatabase.create(databaseType);
+        database.migrate();
+        dao = database.createDao();
+        testingDao = database.createTestingDao();
     }
 
     @Test
@@ -50,8 +52,8 @@ public class TestDbSourceExactMatchSelector
     {
         ResourceGroupId resourceGroupId1 = new ResourceGroupId(ImmutableList.of("global", "test", "user", "insert"));
         ResourceGroupId resourceGroupId2 = new ResourceGroupId(ImmutableList.of("global", "test", "user", "select"));
-        dao.insertExactMatchSelector("test", "@test@test_pipeline", INSERT.name(), CODEC.toJson(resourceGroupId1));
-        dao.insertExactMatchSelector("test", "@test@test_pipeline", SELECT.name(), CODEC.toJson(resourceGroupId2));
+        testingDao.insertExactMatchSelector("test", "@test@test_pipeline", INSERT.name(), CODEC.toJson(resourceGroupId1));
+        testingDao.insertExactMatchSelector("test", "@test@test_pipeline", SELECT.name(), CODEC.toJson(resourceGroupId2));
 
         DbSourceExactMatchSelector selector = new DbSourceExactMatchSelector("test", dao);
 

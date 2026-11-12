@@ -16,8 +16,7 @@ package io.trino.plugin.resourcegroups.db;
 import org.jdbi.v3.sqlobject.customizer.Bind;
 import org.jdbi.v3.sqlobject.statement.SqlUpdate;
 
-public interface H2ResourceGroupsDao
-        extends ResourceGroupsDao
+public interface TestingResourceGroupsDao
 {
     @SqlUpdate("INSERT INTO resource_groups_global_properties\n" +
             "(name, value) VALUES (:name, :value)")
@@ -171,7 +170,7 @@ public interface H2ResourceGroupsDao
     @SqlUpdate(
             """
             INSERT INTO exact_match_source_selectors (environment, source, query_type, update_time, resource_group_id)
-            VALUES (:environment, :source, :query_type, now(), :resourceGroupId)
+            VALUES (:environment, :source, :query_type, CURRENT_TIMESTAMP, :resourceGroupId)
             """)
     void insertExactMatchSelector(
             @Bind("environment") String environment,
