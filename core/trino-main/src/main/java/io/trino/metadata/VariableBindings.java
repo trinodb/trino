@@ -20,6 +20,7 @@ import io.trino.spi.type.TypeDescriptor;
 
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 import static com.google.common.collect.ImmutableSortedMap.toImmutableSortedMap;
 import static java.lang.String.CASE_INSENSITIVE_ORDER;
@@ -34,7 +35,9 @@ public final class VariableBindings
     /// The value bound to one signature variable: a [Type] for a type variable, a numeric value for
     /// a numeric variable.
     public sealed interface Binding
-            permits TypeBinding, NumericBinding {}
+            permits NumericBinding,
+                    TextBinding,
+                    TypeBinding {}
 
     public record TypeBinding(Type type)
             implements Binding
@@ -47,6 +50,17 @@ public final class VariableBindings
 
     public record NumericBinding(long value)
             implements Binding {}
+
+    /// The value of a text variable, such as a collation descriptor, or empty for the parameter's
+    /// absence, such as the default collation.
+    public record TextBinding(Optional<String> value)
+            implements Binding
+    {
+        public TextBinding
+        {
+            requireNonNull(value, "value is null");
+        }
+    }
 
     private final Map<String, Binding> bindings;
 
@@ -92,6 +106,13 @@ public final class VariableBindings
     {
         requireNonNull(variableName, "variableName is null");
         return bindings.get(variableName) instanceof TypeBinding;
+    }
+
+    public Map<String, Optional<String>> getTextVariables()
+    {
+        return bindings.entrySet().stream()
+                .filter(entry -> entry.getValue() instanceof TextBinding)
+                .collect(toImmutableSortedMap(CASE_INSENSITIVE_ORDER, Map.Entry::getKey, entry -> ((TextBinding) entry.getValue()).value()));
     }
 
     public long getNumericVariable(String variableName)

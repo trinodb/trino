@@ -14,6 +14,7 @@
 package io.trino.operator.scalar;
 
 import io.airlift.slice.Slice;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.InstanceMethod;
 import io.trino.spi.function.LiteralParameter;
@@ -90,8 +91,10 @@ public final class CharMethods
     @ScalarFunction("lpad")
     @InstanceMethod
     @LiteralParameters({"x", "y"})
+    // the result is the padded char, which has no collation, so it does not take the padding's
     @SqlType(StandardTypes.VARCHAR)
-    public static Slice leftPad(@LiteralParameter("x") int x, @SqlType("char(x)") Slice text, @SqlType(StandardTypes.BIGINT) long targetLength, @SqlType("varchar(y)") Slice padString)
+    @CollationParameters("c")
+    public static Slice leftPad(@LiteralParameter("x") int x, @SqlType("char(x)") Slice text, @SqlType(StandardTypes.BIGINT) long targetLength, @SqlType("varchar(y) COLLATE c") Slice padString)
     {
         return StringFunctions.leftPad(x, text, targetLength, padString);
     }

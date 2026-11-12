@@ -24,6 +24,7 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.VariableWidthBlockBuilder;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.ColumnarScalar;
 import io.trino.spi.function.Constraint;
 import io.trino.spi.function.Description;
@@ -94,7 +95,8 @@ public final class StringFunctions
     @Description("Returns Unicode code point of a single character string")
     @ScalarFunction("codepoint")
     @SqlType(StandardTypes.INTEGER)
-    public static long codepoint(@SqlType("varchar(1)") Slice slice)
+    @CollationParameters("c")
+    public static long codepoint(@SqlType("varchar(1) COLLATE c") Slice slice)
     {
         checkCondition(countCodePoints(slice) == 1, INVALID_FUNCTION_ARGUMENT, "Input string must be a single character string");
 
@@ -105,7 +107,8 @@ public final class StringFunctions
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
     @SqlType(StandardTypes.BIGINT)
-    public static long length(@SqlType("varchar(x)") Slice slice)
+    @CollationParameters("c")
+    public static long length(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return countCodePoints(slice);
     }
@@ -122,7 +125,8 @@ public final class StringFunctions
     @Description("Returns length of a character string without trailing spaces")
     @ScalarFunction(value = SPACE_TRIMMED_LENGTH_FUNCTION_NAME, hidden = true, neverFails = true)
     @SqlType(StandardTypes.BIGINT)
-    public static long spaceTrimmedLength(@SqlType("varchar") Slice slice)
+    @CollationParameters("c")
+    public static long spaceTrimmedLength(@SqlType("varchar COLLATE c") Slice slice)
     {
         return countCodePoints(slice, 0, byteCountWithoutTrailingSpace(slice, 0, slice.length()));
     }
@@ -131,7 +135,8 @@ public final class StringFunctions
     @ScalarFunction("replace")
     @LiteralParameters({"x", "y"})
     @SqlType("varchar(x)")
-    public static Block replaceColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType("varchar(y)") Block search)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Block replaceColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x) COLLATE c") Block column, @SqlType("varchar(y) COLLATE c") Block search)
     {
         return ReplaceBlockProjection.project(selectedPositions, column, search, null);
     }
@@ -141,7 +146,8 @@ public final class StringFunctions
     @LiteralParameters({"x", "y", "z", "u"})
     @Constraint(variable = "u", expression = "min(2147483647, x + z * (x + 1))")
     @SqlType("varchar(u)")
-    public static Block replaceColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType("varchar(y)") Block search, @SqlType("varchar(z)") Block replace)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Block replaceColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x) COLLATE c") Block column, @SqlType("varchar(y) COLLATE c") Block search, @SqlType("varchar(z)") Block replace)
     {
         return ReplaceBlockProjection.project(selectedPositions, column, search, replace);
     }
@@ -150,7 +156,8 @@ public final class StringFunctions
     @ScalarFunction(neverFails = true)
     @LiteralParameters({"x", "y"})
     @SqlType("varchar(x)")
-    public static Slice replace(@SqlType("varchar(x)") Slice str, @SqlType("varchar(y)") Slice search)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice replace(@SqlType("varchar(x) COLLATE c") Slice str, @SqlType("varchar(y) COLLATE c") Slice search)
     {
         return replace(str, search, Slices.EMPTY_SLICE);
     }
@@ -160,7 +167,8 @@ public final class StringFunctions
     @LiteralParameters({"x", "y", "z", "u"})
     @Constraint(variable = "u", expression = "min(2147483647, x + z * (x + 1))")
     @SqlType("varchar(u)")
-    public static Slice replace(@SqlType("varchar(x)") Slice str, @SqlType("varchar(y)") Slice search, @SqlType("varchar(z)") Slice replace)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice replace(@SqlType("varchar(x) COLLATE c") Slice str, @SqlType("varchar(y) COLLATE c") Slice search, @SqlType("varchar(z)") Slice replace)
     {
         // Empty search?
         if (search.length() == 0) {
@@ -225,8 +233,9 @@ public final class StringFunctions
     @Description("Reverse all code points in a given string")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice reverse(@SqlType("varchar(x)") Slice slice)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice reverse(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return SliceUtf8.reverse(slice);
     }
@@ -244,7 +253,8 @@ public final class StringFunctions
     @ScalarFunction(value = "strpos", neverFails = true)
     @LiteralParameters({"x", "y"})
     @SqlType(StandardTypes.BIGINT)
-    public static long stringPosition(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice substring)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static long stringPosition(@SqlType("varchar(x) COLLATE c") Slice string, @SqlType("varchar(y) COLLATE c") Slice substring)
     {
         return stringPosition(string, substring, 1);
     }
@@ -253,7 +263,8 @@ public final class StringFunctions
     @ScalarFunction(value = "strpos", neverFails = false /* for instance==0 */)
     @LiteralParameters({"x", "y"})
     @SqlType(StandardTypes.BIGINT)
-    public static long stringPosition(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice substring, @SqlType(StandardTypes.BIGINT) long instance)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static long stringPosition(@SqlType("varchar(x) COLLATE c") Slice string, @SqlType("varchar(y) COLLATE c") Slice substring, @SqlType(StandardTypes.BIGINT) long instance)
     {
         if (instance < 0) {
             // Negate, clamping Long.MIN_VALUE, whose negation overflows. No string has Long.MAX_VALUE
@@ -315,8 +326,9 @@ public final class StringFunctions
     @ColumnarScalar
     @ScalarFunction(value = "substring", alias = "substr")
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Block substringColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType(StandardTypes.BIGINT) Block start)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Block substringColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x) COLLATE c") Block column, @SqlType(StandardTypes.BIGINT) Block start)
     {
         return SubstringBlockProjection.project(selectedPositions, column, start, null);
     }
@@ -324,8 +336,9 @@ public final class StringFunctions
     @ColumnarScalar
     @ScalarFunction(value = "substring", alias = "substr")
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Block substringColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType(StandardTypes.BIGINT) Block start, @SqlType(StandardTypes.BIGINT) Block length)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Block substringColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x) COLLATE c") Block column, @SqlType(StandardTypes.BIGINT) Block start, @SqlType(StandardTypes.BIGINT) Block length)
     {
         return SubstringBlockProjection.project(selectedPositions, column, start, length);
     }
@@ -333,8 +346,9 @@ public final class StringFunctions
     @Description("Suffix starting at given index")
     @ScalarFunction(alias = "substr", neverFails = true)
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice substring(@SqlType("varchar(x)") Slice utf8, @SqlType(StandardTypes.BIGINT) long start)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice substring(@SqlType("varchar(x) COLLATE c") Slice utf8, @SqlType(StandardTypes.BIGINT) long start)
     {
         if ((start == 0) || utf8.length() == 0) {
             return Slices.EMPTY_SLICE;
@@ -380,8 +394,9 @@ public final class StringFunctions
     @Description("Substring of given length starting at an index")
     @ScalarFunction(alias = "substr", neverFails = true)
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice substring(@SqlType("varchar(x)") Slice utf8, @SqlType(StandardTypes.BIGINT) long start, @SqlType(StandardTypes.BIGINT) long length)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice substring(@SqlType("varchar(x) COLLATE c") Slice utf8, @SqlType(StandardTypes.BIGINT) long start, @SqlType(StandardTypes.BIGINT) long length)
     {
         if (start == 0 || (length <= 0) || (utf8.length() == 0)) {
             return Slices.EMPTY_SLICE;
@@ -438,8 +453,9 @@ public final class StringFunctions
     @ScalarFunction(value = OVERLAY_FUNCTION_NAME, hidden = true)
     @LiteralParameters({"x", "y", "u"})
     @Constraint(variable = "u", expression = "min(2147483647, x + y)")
-    @SqlType("varchar(u)")
-    public static Slice overlay(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice replacement, @SqlType(StandardTypes.BIGINT) long start)
+    @SqlType("varchar(u) COLLATE c")
+    @CollationParameters("c")
+    public static Slice overlay(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType("varchar(y) COLLATE c") Slice replacement, @SqlType(StandardTypes.BIGINT) long start)
     {
         return overlay(source, replacement, start, countCodePoints(replacement));
     }
@@ -447,8 +463,9 @@ public final class StringFunctions
     @ScalarFunction(value = OVERLAY_FUNCTION_NAME, hidden = true)
     @LiteralParameters({"x", "y", "u"})
     @Constraint(variable = "u", expression = "min(2147483647, x + y)")
-    @SqlType("varchar(u)")
-    public static Slice overlay(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice replacement, @SqlType(StandardTypes.BIGINT) long start, @SqlType(StandardTypes.BIGINT) long length)
+    @SqlType("varchar(u) COLLATE c")
+    @CollationParameters("c")
+    public static Slice overlay(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType("varchar(y) COLLATE c") Slice replacement, @SqlType(StandardTypes.BIGINT) long start, @SqlType(StandardTypes.BIGINT) long length)
     {
         // SQL OVERLAY is defined as: SUBSTRING(source FROM 1 FOR start - 1) || replacement || SUBSTRING(source FROM start + length).
         // The prefix SUBSTRING(source FROM 1 FOR start - 1) ends at position E = start, and the standard raises a substring error
@@ -470,7 +487,8 @@ public final class StringFunctions
     @ScalarFunction
     @LiteralParameters({"x", "y"})
     @SqlType("array(varchar(x))")
-    public static Block split(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice delimiter)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Block split(@SqlType("varchar(x) COLLATE c") Slice string, @SqlType("varchar(y) COLLATE c") Slice delimiter)
     {
         return split(string, delimiter, string.length() + 1);
     }
@@ -478,7 +496,8 @@ public final class StringFunctions
     @ScalarFunction
     @LiteralParameters({"x", "y"})
     @SqlType("array(varchar(x))")
-    public static Block split(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice delimiter, @SqlType(StandardTypes.BIGINT) long limit)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Block split(@SqlType("varchar(x) COLLATE c") Slice string, @SqlType("varchar(y) COLLATE c") Slice delimiter, @SqlType(StandardTypes.BIGINT) long limit)
     {
         checkCondition(limit > 0, INVALID_FUNCTION_ARGUMENT, "Limit must be positive");
         checkCondition(limit <= Integer.MAX_VALUE, INVALID_FUNCTION_ARGUMENT, "Limit is too large");
@@ -511,7 +530,8 @@ public final class StringFunctions
     @ScalarFunction("split_part")
     @LiteralParameters({"x", "y"})
     @SqlType("varchar(x)")
-    public static Block splitPartColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType("varchar(y)") Block delimiter, @SqlType(StandardTypes.BIGINT) Block index)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Block splitPartColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x) COLLATE c") Block column, @SqlType("varchar(y) COLLATE c") Block delimiter, @SqlType(StandardTypes.BIGINT) Block index)
     {
         return SplitPartBlockProjection.project(selectedPositions, column, delimiter, index);
     }
@@ -521,7 +541,8 @@ public final class StringFunctions
     @ScalarFunction
     @LiteralParameters({"x", "y"})
     @SqlType("varchar(x)")
-    public static Slice splitPart(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice delimiter, @SqlType(StandardTypes.BIGINT) long index)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice splitPart(@SqlType("varchar(x) COLLATE c") Slice string, @SqlType("varchar(y) COLLATE c") Slice delimiter, @SqlType(StandardTypes.BIGINT) long index)
     {
         checkCondition(index > 0, INVALID_FUNCTION_ARGUMENT, "Index must be greater than zero");
         // Empty delimiter? Then every character will be a split
@@ -569,8 +590,9 @@ public final class StringFunctions
     @ColumnarScalar
     @ScalarFunction("ltrim")
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Block leftTrimColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Block leftTrimColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x) COLLATE c") Block column)
     {
         return TrimBlockProjection.project(selectedPositions, column, Trim.LEFT);
     }
@@ -578,8 +600,9 @@ public final class StringFunctions
     @Description("Removes whitespace from the beginning of a string")
     @ScalarFunction(value = "ltrim", neverFails = true)
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice leftTrim(@SqlType("varchar(x)") Slice slice)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice leftTrim(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return SliceUtf8.leftTrim(slice);
     }
@@ -597,8 +620,9 @@ public final class StringFunctions
     @ColumnarScalar
     @ScalarFunction("rtrim")
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Block rightTrimColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Block rightTrimColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x) COLLATE c") Block column)
     {
         return TrimBlockProjection.project(selectedPositions, column, Trim.RIGHT);
     }
@@ -606,8 +630,9 @@ public final class StringFunctions
     @Description("Removes whitespace from the end of a string")
     @ScalarFunction(value = "rtrim", neverFails = true)
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice rightTrim(@SqlType("varchar(x)") Slice slice)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice rightTrim(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return SliceUtf8.rightTrim(slice);
     }
@@ -625,8 +650,9 @@ public final class StringFunctions
     @ColumnarScalar
     @ScalarFunction("trim")
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Block trimColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Block trimColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x) COLLATE c") Block column)
     {
         return TrimBlockProjection.project(selectedPositions, column, Trim.BOTH);
     }
@@ -634,8 +660,9 @@ public final class StringFunctions
     @Description("Removes whitespace from the beginning and end of a string")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice trim(@SqlType("varchar(x)") Slice slice)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice trim(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return SliceUtf8.trim(slice);
     }
@@ -654,7 +681,8 @@ public final class StringFunctions
     @ScalarFunction(value = "ltrim", neverFails = true)
     @LiteralParameters("x")
     @SqlType("varchar(x)")
-    public static Slice leftTrim(@SqlType("varchar(x)") Slice slice, @SqlType(CodePointsType.NAME) CodePoints codePointsToTrim)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice leftTrim(@SqlType("varchar(x) COLLATE c") Slice slice, @SqlType(CodePointsType.NAME) CodePoints codePointsToTrim)
     {
         return SliceUtf8.leftTrim(slice, codePointsToTrim.codePoints());
     }
@@ -673,7 +701,8 @@ public final class StringFunctions
     @ScalarFunction(value = "rtrim", neverFails = true)
     @LiteralParameters("x")
     @SqlType("varchar(x)")
-    public static Slice rightTrim(@SqlType("varchar(x)") Slice slice, @SqlType(CodePointsType.NAME) CodePoints codePointsToTrim)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice rightTrim(@SqlType("varchar(x) COLLATE c") Slice slice, @SqlType(CodePointsType.NAME) CodePoints codePointsToTrim)
     {
         return SliceUtf8.rightTrim(slice, codePointsToTrim.codePoints());
     }
@@ -692,7 +721,8 @@ public final class StringFunctions
     @ScalarFunction(value = "trim", neverFails = true)
     @LiteralParameters("x")
     @SqlType("varchar(x)")
-    public static Slice trim(@SqlType("varchar(x)") Slice slice, @SqlType(CodePointsType.NAME) CodePoints codePointsToTrim)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice trim(@SqlType("varchar(x) COLLATE c") Slice slice, @SqlType(CodePointsType.NAME) CodePoints codePointsToTrim)
     {
         return SliceUtf8.trim(slice, codePointsToTrim.codePoints());
     }
@@ -751,8 +781,9 @@ public final class StringFunctions
     @ColumnarScalar
     @ScalarFunction("lower")
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Block lowerColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Block lowerColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x) COLLATE c") Block column)
     {
         return CaseConversionBlockProjection.toLowerCase(selectedPositions, column);
     }
@@ -760,8 +791,9 @@ public final class StringFunctions
     @Description("Converts the string to lower case")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice lower(@SqlType("varchar(x)") Slice slice)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice lower(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return toLowerCase(slice);
     }
@@ -778,8 +810,9 @@ public final class StringFunctions
     @ColumnarScalar
     @ScalarFunction("upper")
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Block upperColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Block upperColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x) COLLATE c") Block column)
     {
         return CaseConversionBlockProjection.toUpperCase(selectedPositions, column);
     }
@@ -787,8 +820,9 @@ public final class StringFunctions
     @Description("Converts the string to upper case")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice upper(@SqlType("varchar(x)") Slice slice)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice upper(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return toUpperCase(slice);
     }
@@ -805,8 +839,9 @@ public final class StringFunctions
     @Description("Converts the string to title case")
     @ScalarFunction(value = "title_case", neverFails = true)
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice titleCase(@SqlType("varchar(x)") Slice utf8)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice titleCase(@SqlType("varchar(x) COLLATE c") Slice utf8)
     {
         return SliceUtf8.toTitleCase(utf8);
     }
@@ -876,8 +911,10 @@ public final class StringFunctions
     @Description("Pads a string on the left")
     @ScalarFunction("lpad")
     @LiteralParameters({"x", "y"})
+    // the result is the padded char, which has no collation, so it does not take the padding's
     @SqlType(StandardTypes.VARCHAR)
-    public static Slice leftPad(@LiteralParameter("x") int x, @SqlType("char(x)") Slice text, @SqlType(StandardTypes.BIGINT) long targetLength, @SqlType("varchar(y)") Slice padString)
+    @CollationParameters("c")
+    public static Slice leftPad(@LiteralParameter("x") int x, @SqlType("char(x)") Slice text, @SqlType(StandardTypes.BIGINT) long targetLength, @SqlType("varchar(y) COLLATE c") Slice padString)
     {
         text = padSpaces(text, x);
         return leftPad(text, targetLength, padString);
@@ -886,8 +923,9 @@ public final class StringFunctions
     @Description("Pads a string on the left")
     @ScalarFunction("lpad")
     @LiteralParameters({"x", "y"})
-    @SqlType(StandardTypes.VARCHAR)
-    public static Slice leftPad(@SqlType("varchar(x)") Slice text, @SqlType(StandardTypes.BIGINT) long targetLength, @SqlType("varchar(y)") Slice padString)
+    @SqlType("varchar COLLATE c")
+    @CollationParameters({"c", "d"})
+    public static Slice leftPad(@SqlType("varchar(x) COLLATE c") Slice text, @SqlType(StandardTypes.BIGINT) long targetLength, @SqlType("varchar(y) COLLATE d") Slice padString)
     {
         return pad(text, targetLength, padString, 0);
     }
@@ -895,8 +933,9 @@ public final class StringFunctions
     @Description("Pads a string on the right")
     @ScalarFunction("rpad")
     @LiteralParameters({"x", "y"})
-    @SqlType(StandardTypes.VARCHAR)
-    public static Slice rightPad(@SqlType("varchar(x)") Slice text, @SqlType(StandardTypes.BIGINT) long targetLength, @SqlType("varchar(y)") Slice padString)
+    @SqlType("varchar COLLATE c")
+    @CollationParameters({"c", "d"})
+    public static Slice rightPad(@SqlType("varchar(x) COLLATE c") Slice text, @SqlType(StandardTypes.BIGINT) long targetLength, @SqlType("varchar(y) COLLATE d") Slice padString)
     {
         return pad(text, targetLength, padString, text.length());
     }
@@ -905,7 +944,8 @@ public final class StringFunctions
     @ScalarFunction
     @LiteralParameters({"x", "y"})
     @SqlType(StandardTypes.BIGINT)
-    public static long levenshteinDistance(@SqlType("varchar(x)") Slice left, @SqlType("varchar(y)") Slice right)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static long levenshteinDistance(@SqlType("varchar(x) COLLATE c") Slice left, @SqlType("varchar(y) COLLATE c") Slice right)
     {
         int[] leftCodePoints = castToCodePoints(left);
         int[] rightCodePoints = castToCodePoints(right);
@@ -957,7 +997,8 @@ public final class StringFunctions
     @ScalarFunction
     @LiteralParameters({"x", "y"})
     @SqlType(StandardTypes.BIGINT)
-    public static long hammingDistance(@SqlType("varchar(x)") Slice left, @SqlType("varchar(y)") Slice right)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static long hammingDistance(@SqlType("varchar(x) COLLATE c") Slice left, @SqlType("varchar(y) COLLATE c") Slice right)
     {
         int distance = 0;
         int leftPosition = 0;
@@ -988,8 +1029,9 @@ public final class StringFunctions
     @Description("Transforms the string to normalized form")
     @ScalarFunction
     @LiteralParameters({"x", "y"})
-    @SqlType(StandardTypes.VARCHAR)
-    public static Slice normalize(@SqlType("varchar(x)") Slice slice, @SqlType("varchar(y)") Slice form)
+    @SqlType("varchar COLLATE c")
+    @CollationParameters("c")
+    public static Slice normalize(@SqlType("varchar(x) COLLATE c") Slice slice, @SqlType("varchar(y)") Slice form)
     {
         Normalizer.Form targetForm;
         try {
@@ -1013,7 +1055,8 @@ public final class StringFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType(StandardTypes.VARCHAR)
-    public static Slice fromUtf8(@SqlType(StandardTypes.VARBINARY) Slice slice, @SqlType("varchar(x)") Slice replacementCharacter)
+    @CollationParameters("c")
+    public static Slice fromUtf8(@SqlType(StandardTypes.VARBINARY) Slice slice, @SqlType("varchar(x) COLLATE c") Slice replacementCharacter)
     {
         int count = countCodePoints(replacementCharacter);
         if (count > 1) {
@@ -1050,7 +1093,8 @@ public final class StringFunctions
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
     @SqlType(StandardTypes.VARBINARY)
-    public static Slice toUtf8(@SqlType("varchar(x)") Slice slice)
+    @CollationParameters("c")
+    public static Slice toUtf8(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return slice;
     }
@@ -1091,7 +1135,8 @@ public final class StringFunctions
     @ScalarFunction(neverFails = true)
     @LiteralParameters({"x", "y"})
     @SqlType(StandardTypes.BOOLEAN)
-    public static boolean startsWith(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice prefix)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static boolean startsWith(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType("varchar(y) COLLATE c") Slice prefix)
     {
         if (source.length() < prefix.length()) {
             return false;
@@ -1103,7 +1148,8 @@ public final class StringFunctions
     @ScalarFunction(neverFails = true)
     @LiteralParameters({"x", "y"})
     @SqlType(StandardTypes.BOOLEAN)
-    public static boolean endsWith(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice suffix)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static boolean endsWith(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType("varchar(y) COLLATE c") Slice suffix)
     {
         if (source.length() < suffix.length()) {
             return false;
@@ -1115,7 +1161,8 @@ public final class StringFunctions
     @ScalarFunction
     @LiteralParameters({"x", "y", "z"})
     @SqlType(StandardTypes.VARCHAR)
-    public static Slice translate(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice from, @SqlType("varchar(z)") Slice to)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice translate(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType("varchar(y) COLLATE c") Slice from, @SqlType("varchar(z)") Slice to)
     {
         int[] fromCodePoints = castToCodePoints(from);
         int[] toCodePoints = castToCodePoints(to);
@@ -1155,7 +1202,8 @@ public final class StringFunctions
     @Description("Encodes a string into a Soundex value")
     @ScalarFunction
     @SqlType("varchar(4)")
-    public static Slice soundex(@SqlType(StandardTypes.VARCHAR) Slice slice)
+    @CollationParameters("c")
+    public static Slice soundex(@SqlType("varchar COLLATE c") Slice slice)
     {
         try {
             return Soundex.soundex(slice);

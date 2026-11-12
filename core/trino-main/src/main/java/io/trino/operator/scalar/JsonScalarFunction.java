@@ -16,6 +16,7 @@ package io.trino.operator.scalar;
 import io.airlift.slice.Slice;
 import io.trino.json.Json;
 import io.trino.json.JsonItemBuilder;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
@@ -110,7 +111,8 @@ public final class JsonScalarFunction
     @ScalarFunction("json_scalar")
     @LiteralParameters("x")
     @SqlType(StandardTypes.JSON)
-    public static Json fromVarchar(@SqlType("varchar(x)") Slice value)
+    @CollationParameters("c")
+    public static Json fromVarchar(@SqlType("varchar(x) COLLATE c") Slice value)
     {
         return JsonItemBuilder.encodeVarchar(value);
     }

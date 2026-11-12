@@ -19,6 +19,7 @@ import io.airlift.slice.Slices;
 import io.trino.re2j.Matcher;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Constraint;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
@@ -39,7 +40,8 @@ public final class Re2JRegexpFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType(StandardTypes.BOOLEAN)
-    public static boolean regexpLike(@SqlType("varchar(x)") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static boolean regexpLike(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern)
     {
         return pattern.matches(source);
     }
@@ -48,7 +50,8 @@ public final class Re2JRegexpFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType("varchar(x)")
-    public static Slice regexpReplace(@SqlType("varchar(x)") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice regexpReplace(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern)
     {
         return regexpReplace(source, pattern, Slices.EMPTY_SLICE);
     }
@@ -63,7 +66,8 @@ public final class Re2JRegexpFunctions
     // to get the formula: x + max(x * y / 2, y) * (x + 1)
     @Constraint(variable = "z", expression = "min(2147483647, x + max(x * y / 2, y) * (x + 1))")
     @SqlType("varchar(z)")
-    public static Slice regexpReplace(@SqlType("varchar(x)") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern, @SqlType("varchar(y)") Slice replacement)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice regexpReplace(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern, @SqlType("varchar(y)") Slice replacement)
     {
         return pattern.replace(source, replacement);
     }
@@ -72,7 +76,8 @@ public final class Re2JRegexpFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType("array(varchar(x))")
-    public static Block regexpExtractAll(@SqlType("varchar(x)") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Block regexpExtractAll(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern)
     {
         return regexpExtractAll(source, pattern, 0);
     }
@@ -81,7 +86,8 @@ public final class Re2JRegexpFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType("array(varchar(x))")
-    public static Block regexpExtractAll(@SqlType("varchar(x)") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern, @SqlType(StandardTypes.BIGINT) long groupIndex)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Block regexpExtractAll(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern, @SqlType(StandardTypes.BIGINT) long groupIndex)
     {
         return pattern.extractAll(source, groupIndex);
     }
@@ -91,7 +97,8 @@ public final class Re2JRegexpFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType("varchar(x)")
-    public static Slice regexpExtract(@SqlType("varchar(x)") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice regexpExtract(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern)
     {
         return regexpExtract(source, pattern, 0);
     }
@@ -101,7 +108,8 @@ public final class Re2JRegexpFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType("varchar(x)")
-    public static Slice regexpExtract(@SqlType("varchar(x)") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern, @SqlType(StandardTypes.BIGINT) long groupIndex)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice regexpExtract(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern, @SqlType(StandardTypes.BIGINT) long groupIndex)
     {
         return pattern.extract(source, groupIndex);
     }
@@ -110,7 +118,8 @@ public final class Re2JRegexpFunctions
     @Description("Returns array of strings split by pattern")
     @LiteralParameters("x")
     @SqlType("array(varchar(x))")
-    public static Block regexpSplit(@SqlType("varchar(x)") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Block regexpSplit(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern)
     {
         return pattern.split(source);
     }
@@ -119,7 +128,8 @@ public final class Re2JRegexpFunctions
     @Description("Returns the index of the matched substring.")
     @LiteralParameters("x")
     @SqlType(StandardTypes.INTEGER)
-    public static long regexpPosition(@SqlType("varchar(x)") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static long regexpPosition(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern)
     {
         return regexpPosition(source, pattern, 1);
     }
@@ -128,8 +138,9 @@ public final class Re2JRegexpFunctions
     @Description("Returns the index of the matched substring starting from the specified position")
     @LiteralParameters("x")
     @SqlType(StandardTypes.INTEGER)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
     public static long regexpPosition(
-            @SqlType("varchar(x)") Slice source,
+            @SqlType("varchar(x) COLLATE c") Slice source,
             @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern,
             @SqlType(StandardTypes.INTEGER) long start)
     {
@@ -140,8 +151,9 @@ public final class Re2JRegexpFunctions
     @Description("Returns the index of the n-th matched substring starting from the specified position")
     @LiteralParameters("x")
     @SqlType(StandardTypes.INTEGER)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
     public static long regexpPosition(
-            @SqlType("varchar(x)") Slice source,
+            @SqlType("varchar(x) COLLATE c") Slice source,
             @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern,
             @SqlType(StandardTypes.INTEGER) long start,
             @SqlType(StandardTypes.INTEGER) long occurrence)
@@ -177,7 +189,8 @@ public final class Re2JRegexpFunctions
     @Description("Returns the number of times that a pattern occurs in a string")
     @LiteralParameters("x")
     @SqlType(StandardTypes.BIGINT)
-    public static long regexpCount(@SqlType("varchar(x)") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static long regexpCount(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(Re2JRegexpType.NAME) Re2JRegexp pattern)
     {
         Matcher matcher = pattern.matcher(source);
 

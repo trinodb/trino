@@ -15,6 +15,7 @@ package io.trino.operator.scalar.timestamp;
 
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
@@ -44,7 +45,8 @@ public final class WithTimeZone
 
     @LiteralParameters({"x", "p"})
     @SqlType("timestamp(p) with time zone")
-    public static long shortPrecision(@LiteralParameter("p") long precision, @SqlType("timestamp(p)") long timestamp, @SqlType("varchar(x)") Slice zoneId)
+    @CollationParameters("c")
+    public static long shortPrecision(@LiteralParameter("p") long precision, @SqlType("timestamp(p)") long timestamp, @SqlType("varchar(x) COLLATE c") Slice zoneId)
     {
         verify(precision <= 3, "Expected precision <= 3");
 
@@ -66,7 +68,8 @@ public final class WithTimeZone
 
     @LiteralParameters({"x", "p"})
     @SqlType("timestamp(p) with time zone")
-    public static LongTimestampWithTimeZone mediumPrecision(@LiteralParameter("p") long precision, @SqlType("timestamp(p)") long timestamp, @SqlType("varchar(x)") Slice zoneId)
+    @CollationParameters("c")
+    public static LongTimestampWithTimeZone mediumPrecision(@LiteralParameter("p") long precision, @SqlType("timestamp(p)") long timestamp, @SqlType("varchar(x) COLLATE c") Slice zoneId)
     {
         verify(precision > 3 && precision <= 6, "Expected precision in [4, 6]");
         return toLong(timestamp, 0, zoneId);
@@ -74,7 +77,8 @@ public final class WithTimeZone
 
     @LiteralParameters({"x", "p"})
     @SqlType("timestamp(p) with time zone")
-    public static LongTimestampWithTimeZone largePrecision(@LiteralParameter("p") long precision, @SqlType("timestamp(p)") LongTimestamp timestamp, @SqlType("varchar(x)") Slice zoneId)
+    @CollationParameters("c")
+    public static LongTimestampWithTimeZone largePrecision(@LiteralParameter("p") long precision, @SqlType("timestamp(p)") LongTimestamp timestamp, @SqlType("varchar(x) COLLATE c") Slice zoneId)
     {
         verify(precision > 6, "Expected precision > 6");
 

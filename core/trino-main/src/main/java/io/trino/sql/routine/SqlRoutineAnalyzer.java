@@ -86,6 +86,7 @@ import static io.trino.spi.StandardErrorCode.TYPE_MISMATCH;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
 import static io.trino.sql.analyzer.TypeDescriptorTranslator.toTypeDescriptor;
+import static io.trino.type.collation.Collations.withoutCollations;
 import static java.lang.String.format;
 import static java.util.Collections.nCopies;
 import static java.util.Locale.ENGLISH;
@@ -424,7 +425,7 @@ public class SqlRoutineAnalyzer
                 case LeaveStatement node -> verifyLabelExists(context, node.getLabel());
                 case LoopStatement node -> visitLoopStatement(node, context);
                 case RepeatStatement node -> visitRepeatStatement(node, context);
-                case ReturnStatement node -> analyzeExpression(context, node.getValue(), returnType, "Value of RETURN");
+                case ReturnStatement node -> analyzeStoreAssignment(context, node.getValue(), returnType, "Value of RETURN");
                 case WhileStatement node -> visitWhileStatement(node, context);
                 default -> throw new UnsupportedOperationException("Analysis not yet implemented: " + root);
             }
@@ -458,7 +459,7 @@ public class SqlRoutineAnalyzer
                 Type type = getType(declaration, declaration.getType());
                 analysis.addType(declaration.getType(), type);
                 declaration.getDefaultValue().ifPresent(value ->
-                        analyzeExpression(newContext, value, type, "Value of DEFAULT"));
+                        analyzeStoreAssignment(newContext, value, type, "Value of DEFAULT"));
 
                 for (Identifier name : declaration.getNames()) {
                     if (newContext.variables().put(identifierValue(name), type) != null) {
@@ -547,7 +548,22 @@ public class SqlRoutineAnalyzer
             if (targetType == null) {
                 throw semanticException(NOT_FOUND, name, "Variable cannot be resolved: %s", name);
             }
-            analyzeExpression(context, node.getValue(), targetType, format("Value of SET '%s'", name));
+            analyzeStoreAssignment(context, node.getValue(), targetType, format("Value of SET '%s'", name));
+        }
+
+        // RETURN, SET, and a variable's DEFAULT store their value into the declared type (ISO/IEC
+        // 9075-2 16.2, ISO/IEC 9075-4 15.5), so a string takes that type's collation: the value's own
+        // collation does not decide whether it is assignable, as for a column of a table
+        private void analyzeStoreAssignment(Context context, Expression expression, Type targetType, String message)
+        {
+            Type actualType = analyzeExpression(context, expression);
+            if (actualType.equals(targetType)) {
+                return;
+            }
+            if (!typeCoercion.canCoerce(withoutCollations(actualType, plannerContext.getTypeManager()::getType), withoutCollations(targetType, plannerContext.getTypeManager()::getType))) {
+                throw semanticException(TYPE_MISMATCH, expression, "%s must evaluate to %s (actual: %s)", message, targetType, actualType);
+            }
+            addCoercion(expression, targetType);
         }
 
         private void analyzeExpression(Context context, Expression expression, Type expectedType, String message)

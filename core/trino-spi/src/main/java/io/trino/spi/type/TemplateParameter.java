@@ -25,6 +25,7 @@ import static java.util.Objects.requireNonNull;
 public sealed interface TemplateParameter
         permits TemplateParameter.NumericArgument,
                 TemplateParameter.TextArgument,
+                TemplateParameter.TextVariable,
                 TemplateParameter.TypeArgument
 {
     /// Renders this parameter in type syntax — a quoted field name plus the nested type for a named
@@ -62,6 +63,23 @@ public sealed interface TemplateParameter
         public String render()
         {
             return NumericExpressions.render(value);
+        }
+    }
+
+    /// A text parameter bound by a signature's collation variable, such as the collation of
+    /// `varchar(x) COLLATE c`.
+    record TextVariable(String name)
+            implements TemplateParameter
+    {
+        public TextVariable
+        {
+            requireNonNull(name, "name is null");
+        }
+
+        @Override
+        public String render()
+        {
+            return name;
         }
     }
 

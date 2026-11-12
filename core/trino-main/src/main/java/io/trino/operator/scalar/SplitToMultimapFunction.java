@@ -21,12 +21,12 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.BufferedMapValueBuilder;
 import io.trino.spi.block.SqlMap;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.function.TypeParameter;
 import io.trino.spi.type.MapType;
-import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.Type;
 
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
@@ -45,11 +45,12 @@ public class SplitToMultimapFunction
     }
 
     @SqlType("map(varchar,array(varchar))")
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
     public SqlMap splitToMultimap(
             @TypeParameter("map(varchar,array(varchar))") Type mapType,
-            @SqlType(StandardTypes.VARCHAR) Slice string,
-            @SqlType(StandardTypes.VARCHAR) Slice entryDelimiter,
-            @SqlType(StandardTypes.VARCHAR) Slice keyValueDelimiter)
+            @SqlType("varchar COLLATE c") Slice string,
+            @SqlType("varchar COLLATE c") Slice entryDelimiter,
+            @SqlType("varchar COLLATE c") Slice keyValueDelimiter)
     {
         checkCondition(entryDelimiter.length() > 0, INVALID_FUNCTION_ARGUMENT, "entryDelimiter is empty");
         checkCondition(keyValueDelimiter.length() > 0, INVALID_FUNCTION_ARGUMENT, "keyValueDelimiter is empty");
