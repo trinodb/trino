@@ -16,11 +16,14 @@ package io.trino.spi.type;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static io.trino.spi.type.TypeParameter.numericParameter;
+import static io.trino.spi.type.TypeParameter.textParameter;
 import static io.trino.spi.type.TypeParameter.typeParameter;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TestTypeSyntax
 {
@@ -61,6 +64,38 @@ class TestTypeSyntax
         assertThat(TypeSyntax.toSql(new TypeDescriptor("row", List.of(
                 new TypeParameter.Type(Optional.of("a\"b"), new TypeDescriptor("bigint", List.of()))))))
                 .isEqualTo("row(\"a\"\"b\" bigint)");
+    }
+
+    @Test
+    void testTextParameter()
+    {
+        // A text parameter renders single-quoted, with embedded quotes doubled, in both the structural
+        // and the generic SQL form; a type that spells it differently does so in its own rendering.
+        TypeDescriptor descriptor = new TypeDescriptor("example", List.of(numericParameter(3), textParameter("it's")));
+        assertThat(descriptor.toString()).isEqualTo("example(3,'it''s')");
+        assertThat(TypeSyntax.toSql(descriptor)).isEqualTo("example(3,'it''s')");
+        assertThat(TypeSyntax.toSql(TypeTemplates.fromTypeDescriptor(descriptor))).isEqualTo("example(3,'it''s')");
+        assertThat(TypeTemplates.bind(TypeTemplates.fromTypeDescriptor(descriptor), Map.of(), Map.of())).isEqualTo(descriptor);
+    }
+
+    @Test
+    void testApostropheInBaseNameRoundTrips()
+    {
+        // only a parameter can start with a text parameter's quote, so a base name may hold one
+        TypeDescriptor descriptor = TypeDescriptor.arrayType(new TypeDescriptor("custom'type"));
+        assertThat(descriptor.toString()).isEqualTo("array(custom'type)");
+        assertThat(TypeDescriptor.fromString(descriptor.toString())).isEqualTo(descriptor);
+        assertThat(TypeDescriptor.fromString(descriptor.jsonValue())).isEqualTo(descriptor);
+        TypeDescriptor mixed = TypeDescriptor.mapType(new TypeDescriptor("custom'type"), new TypeDescriptor("example", List.of(numericParameter(3), textParameter("it's, (x)"))));
+        assertThat(TypeDescriptor.fromString(mixed.toString())).isEqualTo(mixed);
+        assertThat(TypeDescriptor.fromString(mixed.jsonValue())).isEqualTo(mixed);
+        // a name cannot start with one, which would read as a text parameter
+        assertThatThrownBy(() -> new TypeDescriptor("'custom"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Bad characters in base type");
+        assertThatThrownBy(() -> new TypeDescriptor("'custom'"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(TypeDescriptor.fromString("array('custom')")).isEqualTo(TypeDescriptor.arrayType(TypeParameter.textParameter("custom")));
     }
 
     @Test
