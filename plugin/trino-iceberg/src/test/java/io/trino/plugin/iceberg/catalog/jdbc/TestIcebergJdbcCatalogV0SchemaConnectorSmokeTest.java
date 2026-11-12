@@ -36,6 +36,14 @@ final class TestIcebergJdbcCatalogV0SchemaConnectorSmokeTest
 
     @Test
     @Override
+    public void testCollatedViewColumnsAreRejected()
+    {
+        assertThatThrownBy(super::testCollatedViewColumnsAreRejected)
+                .hasMessageContaining("Schema version V0 does not support views");
+    }
+
+    @Test
+    @Override
     public void testCommentView()
     {
         assertThatThrownBy(super::testCommentView)

@@ -15,6 +15,12 @@ package io.trino.spi.connector;
 
 public enum ConnectorCapabilities
 {
+    /// The connector stores and compares columns of collated character string types. Wherever
+    /// it compares values itself, it compares them under their collation: partitioning, bucketing,
+    /// grouping, or ordering it reports for a collated column holds under the collation, and
+    /// strings equal under it are in the same partition or group. Layouts computed from the bytes
+    /// of collated strings are not reported as table properties.
+    COLLATED_COLUMNS,
     DEFAULT_COLUMN_VALUE,
     NOT_NULL_COLUMN_CONSTRAINT,
     MATERIALIZED_VIEW_GRACE_PERIOD,
