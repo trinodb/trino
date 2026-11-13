@@ -226,8 +226,10 @@ public class Analysis
     private final Map<NodeRef<Expression>, Type> coercions = new LinkedHashMap<>();
     private final Map<NodeRef<NullIfExpression>, Type> nullIfComparisonTypes = new LinkedHashMap<>();
     private final Map<NodeRef<WhenClause>, Type> caseOperandComparisonTypes = new LinkedHashMap<>();
+    private final Map<NodeRef<Expression>, Type> pivotColumnComparisonTypes = new LinkedHashMap<>();
     private final Map<NodeRef<Expression>, Type> betweenOperandComparisonTypes = new LinkedHashMap<>();
     private final Set<NodeRef<Expression>> uncollatedExpressions = new LinkedHashSet<>();
+    private final Map<NodeRef<Expression>, CollationSemantics.CollationShape> fieldCollations = new LinkedHashMap<>();
 
     private final Map<NodeRef<Expression>, Type> sortKeyCoercionsForFrameBoundCalculation = new LinkedHashMap<>();
     private final Map<NodeRef<Expression>, Type> sortKeyCoercionsForFrameBoundComparison = new LinkedHashMap<>();
@@ -812,6 +814,18 @@ public class Analysis
         this.sortKeyCoercionsForFrameBoundComparison.putAll(sortKeyCoercionsForFrameBoundComparison);
     }
 
+    public void addFieldCollations(Map<NodeRef<Expression>, CollationSemantics.CollationShape> collations)
+    {
+        fieldCollations.putAll(collations);
+    }
+
+    /// The derivations an expression gives the strings of a relation field when they are not
+    /// implicit from the expression's type.
+    public Optional<CollationSemantics.CollationShape> getFieldCollation(Expression expression)
+    {
+        return Optional.ofNullable(fieldCollations.get(NodeRef.of(expression)));
+    }
+
     public void addUncollatedExpressions(Set<NodeRef<Expression>> expressions)
     {
         uncollatedExpressions.addAll(expressions);
@@ -844,6 +858,18 @@ public class Analysis
     public Optional<Type> getCaseOperandComparisonType(WhenClause clause)
     {
         return Optional.ofNullable(caseOperandComparisonTypes.get(NodeRef.of(clause)));
+    }
+
+    public void addPivotColumnComparisonType(Expression pivotValue, Type type)
+    {
+        pivotColumnComparisonTypes.put(NodeRef.of(pivotValue), type);
+    }
+
+    /// The type a pivot column is compared at with a pivot value, when the comparison uses a
+    /// different collation from the column's.
+    public Optional<Type> getPivotColumnComparisonType(Expression pivotValue)
+    {
+        return Optional.ofNullable(pivotColumnComparisonTypes.get(NodeRef.of(pivotValue)));
     }
 
     public void addBetweenOperandComparisonTypes(Map<NodeRef<Expression>, Type> types)
