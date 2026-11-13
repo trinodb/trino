@@ -215,6 +215,7 @@ import io.trino.sql.tree.OrderBy;
 import io.trino.sql.tree.OrdinalityColumn;
 import io.trino.sql.tree.OverlapsPredicate;
 import io.trino.sql.tree.Overlay;
+import io.trino.sql.tree.PadAttribute;
 import io.trino.sql.tree.Parameter;
 import io.trino.sql.tree.ParameterDeclaration;
 import io.trino.sql.tree.PathElement;
@@ -2665,7 +2666,16 @@ class AstBuilder
         return new CollateExpression(
                 getLocation(context.COLLATE()),
                 (Expression) visit(context.valueExpression()),
-                (Identifier) visit(context.collation));
+                (Identifier) visit(context.collation),
+                padAttribute(context.padAttribute()));
+    }
+
+    private static Optional<PadAttribute> padAttribute(SqlBaseParser.PadAttributeContext context)
+    {
+        if (context == null) {
+            return Optional.empty();
+        }
+        return Optional.of(context.SPACE() != null ? PadAttribute.PAD_SPACE : PadAttribute.NO_PAD);
     }
 
     @Override
@@ -3935,7 +3945,7 @@ class AstBuilder
             // ISO/IEC 9075-2 6.1: a character string type has at most one collate clause
             throw parseError("A type can have only one COLLATE clause", context);
         }
-        return new CollatedDataType(getLocation(context), type, (Identifier) visit(context.collation));
+        return new CollatedDataType(getLocation(context), type, (Identifier) visit(context.collation), padAttribute(context.padAttribute()));
     }
 
     @Override
