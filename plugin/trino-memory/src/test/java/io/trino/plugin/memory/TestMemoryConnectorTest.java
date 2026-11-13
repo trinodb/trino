@@ -277,7 +277,14 @@ public class TestMemoryConnectorTest
                         noJoinReordering(joinDistributionType),
                         "SELECT CAST(p.name AS varchar) FROM %s p WHERE p.name IN (SELECT name FROM %s)".formatted(probe.getName(), build.getName()),
                         "VALUES 'Alice', 'ALICE'");
+                // a subquery column of the value's collation, built from a literal
+                assertQuery(
+                        noJoinReordering(joinDistributionType),
+                        "SELECT CAST(p.name AS varchar) FROM %s p WHERE p.name IN (SELECT 'aLiCe' COLLATE unicode_ci)".formatted(probe.getName()),
+                        "VALUES 'Alice', 'ALICE'");
             }
+            // a reference to a literal subquery column is implicit, so it does not yield
+            assertQueryFails("SELECT p.name FROM %s p WHERE p.name IN (SELECT 'aLiCe')".formatted(probe.getName()), ".*Collations \\[ucs_basic, unicode_ci\\] conflict.*");
             // grouping compares collation keys rather than strings
             assertThat((String) computeScalar("EXPLAIN SELECT name, count(*) FROM %s GROUP BY name".formatted(probe.getName())))
                     .contains("$collation_key")
