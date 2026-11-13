@@ -149,8 +149,8 @@ would have derivation none.
 COLLATION FOR (expression)
 ```
 
-Returns the name of the collation of a string expression as `varchar`, such as `unicode_ci`
-or `ucs_basic`. It is an error for an expression with derivation none.
+Returns the name of the collation of a string expression as `varchar`, such as `unicode_ci`,
+`unicode_ci_pad`, or `ucs_basic`. It is an error for an expression with derivation none.
 
 ## Limitations
 

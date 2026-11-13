@@ -50,7 +50,7 @@ public class BenchmarkCollatedQueries
     // the customer name in alternating case, so that names equal under unicode_ci are distinct strings
     private static final String KEYS = "SELECT custkey, CAST(CASE WHEN custkey %% 2 = 0 THEN upper(name) ELSE lower(name) END AS varchar) COLLATE %s k FROM customer";
 
-    @Param({"unicode_ci", "ucs_basic"})
+    @Param({"unicode_ci", "unicode_ci_pad", "ucs_basic"})
     private String collation;
 
     @Param({"group", "sort", "topn", "topn_keys"})
