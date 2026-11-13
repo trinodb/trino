@@ -328,6 +328,24 @@ public class TestMemoryConnectorTest
     }
 
     @Test
+    public void testCollationCatalog()
+    {
+        assertQuery("SELECT collation_name, pad_attribute FROM information_schema.collations", "VALUES ('ucs_basic', 'NO PAD'), ('unicode', 'NO PAD'), ('unicode_ci', 'NO PAD')");
+        // the name of an expression's collation is listed
+        assertQuery("SELECT count(*) FROM information_schema.collations WHERE collation_name = COLLATION FOR ('a' COLLATE unicode_ci)", "VALUES 1");
+        // collations and the one character set are not schema objects
+        assertQuery("SELECT count(*) FROM information_schema.collations WHERE collation_catalog IS NULL AND collation_schema IS NULL", "VALUES 3");
+        assertQuery(
+                "SELECT * FROM information_schema.character_sets",
+                "VALUES (NULL, NULL, 'UTF8', 'UCS', 'UTF8', NULL, NULL, 'ucs_basic')");
+        assertQuery(
+                "SELECT * FROM information_schema.collation_character_set_applicability",
+                "VALUES (NULL, NULL, 'ucs_basic', NULL, NULL, 'UTF8'), (NULL, NULL, 'unicode', NULL, NULL, 'UTF8'), (NULL, NULL, 'unicode_ci', NULL, NULL, 'UTF8')");
+        // every character string column has a collation, including the default one
+        assertQuery("SELECT collation_catalog, collation_schema, collation_name FROM information_schema.columns WHERE table_schema = 'information_schema' AND table_name = 'collations' AND column_name = 'collation_name'", "VALUES (NULL, NULL, 'ucs_basic')");
+    }
+
+    @Test
     public void testCollatedColumnDdl()
     {
         try (TestTable table = newTrinoTable("test_collated_ddl", "(id bigint)")) {
