@@ -233,6 +233,7 @@ import io.trino.sql.planner.iterative.rule.SimplifyCountOverConstant;
 import io.trino.sql.planner.iterative.rule.SimplifyExpressions;
 import io.trino.sql.planner.iterative.rule.SimplifyFilterPredicate;
 import io.trino.sql.planner.iterative.rule.SingleDistinctAggregationToGroupBy;
+import io.trino.sql.planner.iterative.rule.SortByCollationKey;
 import io.trino.sql.planner.iterative.rule.TransformCorrelatedDistinctAggregationWithProjection;
 import io.trino.sql.planner.iterative.rule.TransformCorrelatedDistinctAggregationWithoutProjection;
 import io.trino.sql.planner.iterative.rule.TransformCorrelatedGlobalAggregationWithProjection;
@@ -838,6 +839,9 @@ public class PlanOptimizers
                 statsCalculator,
                 costCalculator,
                 ImmutableSet.<Rule<?>>builder()
+                        // they match only a sort that is not partial; a TopN compares most rows only with
+                        // its current bound, so it compares the strings rather than computing a key for each
+                        .addAll(new SortByCollationKey(metadata).rules())
                         .add(new CreatePartialTopN())
                         .add(new PushTopNThroughProject())
                         .add(new PushTopNThroughOuterJoin())
