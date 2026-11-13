@@ -93,13 +93,13 @@ public class TestCollateExpression
         assertThat(assertions.query("SHOW COLLATIONS"))
                 .ordered()
                 .skippingTypesCheck()
-                .matches("VALUES ('ucs_basic', 'NO PAD'), ('unicode', 'NO PAD'), ('unicode_ci', 'NO PAD')");
-        assertThat(assertions.query("SHOW COLLATIONS LIKE 'unicode\\_%' ESCAPE '\\'"))
+                .matches("VALUES ('ucs_basic', 'NO PAD'), ('ucs_basic_pad', 'PAD SPACE'), ('unicode', 'NO PAD'), ('unicode_ci', 'NO PAD'), ('unicode_ci_pad', 'PAD SPACE'), ('unicode_pad', 'PAD SPACE')");
+        assertThat(assertions.query("SHOW COLLATIONS LIKE 'unicode\\_ci%' ESCAPE '\\'"))
                 .skippingTypesCheck()
-                .matches("VALUES ('unicode_ci', 'NO PAD')");
+                .matches("VALUES ('unicode_ci', 'NO PAD'), ('unicode_ci_pad', 'PAD SPACE')");
         assertThat(assertions.query("SHOW COLLATIONS LIKE 'ucs%'"))
                 .skippingTypesCheck()
-                .matches("VALUES ('ucs_basic', 'NO PAD')");
+                .matches("VALUES ('ucs_basic', 'NO PAD'), ('ucs_basic_pad', 'PAD SPACE')");
     }
 
     @Test
@@ -137,6 +137,148 @@ public class TestCollateExpression
                 .matches("VALUES varchar 'unicode_ci'");
         assertThat(assertions.query("SELECT 'a' COLLATE unicode COLLATE unicode_ci"))
                 .failure().hasMessageContaining("An expression can have only one COLLATE clause");
+    }
+
+    @Test
+    public void testPadSpace()
+    {
+        // a PAD SPACE collation compares the shorter string as though padded with spaces, so it
+        // disregards trailing spaces; the default collation, which is NO PAD, does not
+        assertThat(assertions.query("SELECT 'abc  ' COLLATE ucs_basic_pad = 'abc'"))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT 'ABC ' COLLATE unicode_ci_pad = 'abc'"))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT 'abc ' = 'abc'"))
+                .matches("VALUES false");
+        assertThat(assertions.query("SELECT 'abc ' COLLATE unicode_ci = 'abc'"))
+                .matches("VALUES false");
+        assertThat(assertions.query("SELECT ' abc' COLLATE ucs_basic_pad = 'abc'"))
+                .matches("VALUES false");
+        // the padding orders a longer string by its characters past the end of the shorter: a tab
+        // sorts below a space, and '!' above it
+        assertThat(assertions.query("SELECT 'abc ' COLLATE ucs_basic_pad < 'abc!'"))
+                .matches("VALUES true");
+        for (String collation : new String[] {"ucs_basic", "unicode", "unicode_ci"}) {
+            assertThat(assertions.query("SELECT ('abc' || chr(9)) COLLATE %s_pad < 'abc'".formatted(collation)))
+                    .as(collation)
+                    .matches("VALUES true");
+            assertThat(assertions.query("SELECT ('abc' || chr(9)) COLLATE %s < 'abc'".formatted(collation)))
+                    .as(collation)
+                    .matches("VALUES false");
+        }
+        assertThat(assertions.query("SELECT 'abc ' < 'abc!'"))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT 'abc  ' COLLATE ucs_basic_pad > 'abc '"))
+                .matches("VALUES false");
+
+        // the pad characteristic is part of the collation, which COLLATE names; it is not written
+        // after the name
+        for (String padAttribute : new String[] {"PAD SPACE", "NO PAD"}) {
+            assertThat(assertions.query("SELECT 'a' COLLATE unicode " + padAttribute))
+                    .failure().hasMessageContaining("mismatched input");
+            assertThat(assertions.query("SELECT CAST(x AS varchar) FROM (VALUES CAST('a' AS varchar(1)) COLLATE unicode " + padAttribute + ") t(x)"))
+                    .failure().hasMessageContaining("mismatched input");
+        }
+        assertThat(assertions.expression("a COLLATE unicode_pad")
+                .binding("a", "'x'"))
+                .hasType(createVarcharType(1, collationRegistry().getCollation("unicode_pad")));
+        assertThat(assertions.query("SELECT COLLATION FOR ('a' COLLATE unicode_pad)"))
+                .matches("VALUES varchar 'unicode_pad'");
+        assertThat(assertions.query("SELECT COLLATION FOR ('a' COLLATE unicode)"))
+                .matches("VALUES varchar 'unicode'");
+        assertThat(assertions.query("SELECT COLLATION FOR ('a' COLLATE ucs_basic_pad)"))
+                .matches("VALUES varchar 'ucs_basic_pad'");
+        assertThat(assertions.query("SELECT CAST('a' AS varchar(3)) COLLATE ucs_basic_pad"))
+                .matches("VALUES CAST('a' AS varchar(3)) COLLATE ucs_basic_pad");
+        // a cast target cannot name a PAD SPACE collation either
+        assertThat(assertions.query("SELECT CAST('a' AS varchar COLLATE ucs_basic_pad)"))
+                .failure().hasMessageContaining("COLLATE is not allowed in a CAST target type");
+
+        // collations that differ only in their pad characteristic are distinct, and conflict
+        assertThat(assertions.query("SELECT 'a' COLLATE unicode_pad = 'a' COLLATE unicode"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        String columns = " FROM (VALUES ('a ' COLLATE unicode_pad, 'a' COLLATE unicode)) t(padded, unpadded)";
+        assertThat(assertions.query("SELECT padded = unpadded" + columns))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        // an explicit collation resolves the conflict
+        assertThat(assertions.query("SELECT padded = unpadded COLLATE unicode_pad" + columns))
+                .matches("VALUES true");
+
+        // LIKE matches code points, so a PAD SPACE collation is not supported
+        assertThat(assertions.query("SELECT 'a ' COLLATE ucs_basic_pad LIKE 'a'"))
+                .failure().hasMessageContaining("LIKE does not support collation ucs_basic_pad");
+    }
+
+    @Test
+    public void testPadSpaceGroupingAndJoins()
+    {
+        // grouping, distinct, joins, and set operations treat strings that differ in trailing
+        // spaces as equal
+        String values = "(VALUES 'a', 'a ', 'a  ', 'A', ' a', 'b', 'b ', '') v(x)";
+        for (String collation : new String[] {"ucs_basic_pad", "unicode_ci_pad", "unicode_pad"}) {
+            String keyed = "(SELECT x COLLATE %s k, x FROM %s)".formatted(collation, values);
+            // only unicode_ci also disregards case
+            boolean caseInsensitive = collation.startsWith("unicode_ci");
+            long expectedGroups = caseInsensitive ? 4 : 5;
+            assertThat(assertions.execute("SELECT count(*) FROM (SELECT k FROM %s t GROUP BY k)".formatted(keyed)).getOnlyValue())
+                    .as(collation)
+                    .isEqualTo(expectedGroups);
+            assertThat(assertions.execute("SELECT count(DISTINCT k) FROM %s t".formatted(keyed)).getOnlyValue())
+                    .as(collation)
+                    .isEqualTo(expectedGroups);
+            assertThat(assertions.execute("SELECT count(*) FROM (SELECT k FROM %1$s a INTERSECT SELECT k FROM %1$s b)".formatted(keyed)).getOnlyValue())
+                    .as(collation)
+                    .isEqualTo(expectedGroups);
+            assertThat(assertions.execute("SELECT count(*) FROM %1$s a JOIN %1$s b ON a.k = b.k WHERE a.x = 'a'".formatted(keyed)).getOnlyValue())
+                    .as(collation)
+                    .isEqualTo(caseInsensitive ? 4L : 3L);
+            assertThat(assertions.execute("SELECT count(*) FROM %s t WHERE k = 'a'".formatted(keyed)).getOnlyValue())
+                    .as(collation)
+                    .isEqualTo(caseInsensitive ? 4L : 3L);
+            assertThat(assertions.execute("SELECT count(*) FROM %s t WHERE k IN ('a', 'b')".formatted(keyed)).getOnlyValue())
+                    .as(collation)
+                    .isEqualTo(caseInsensitive ? 6L : 5L);
+        }
+        // the empty string equals a string of spaces
+        assertThat(assertions.query("SELECT '' COLLATE ucs_basic_pad = '   '"))
+                .matches("VALUES true");
+    }
+
+    @Test
+    public void testPadSpaceOrdering()
+    {
+        // sorting, top-n, and window partitions order strings as though the shorter were padded
+        // with spaces: a tab sorts below the padding and '!' above it
+        String values = "(VALUES (1, 'b'), (2, 'a  '), (3, 'a!'), (4, 'a'), (5, 'a '), (6, NULL), (7, ''), (8, ' '), (9, 'a' || chr(9)), (10, 'a ' || chr(9))) v(id, x)";
+        for (String collation : new String[] {"ucs_basic_pad", "unicode_ci_pad", "unicode_pad"}) {
+            String keyed = "(SELECT id, x COLLATE %s k FROM %s)".formatted(collation, values);
+            assertThat(assertions.query("SELECT id FROM %s t ORDER BY k, id".formatted(keyed)))
+                    .as(collation)
+                    .ordered()
+                    .matches("VALUES 7, 8, 9, 10, 2, 4, 5, 3, 1, 6");
+            assertThat(assertions.query("SELECT id FROM %s t ORDER BY k DESC, id LIMIT 4".formatted(keyed)))
+                    .as(collation)
+                    .ordered()
+                    .matches("VALUES 1, 3, 2, 4");
+            assertThat(assertions.query("SELECT id, rank() OVER (ORDER BY k) FROM %s t ORDER BY id".formatted(keyed)))
+                    .as(collation)
+                    .ordered()
+                    .matches("VALUES (1, bigint '9'), (2, 5), (3, 8), (4, 5), (5, 5), (6, 10), (7, 1), (8, 1), (9, 3), (10, 4)");
+            assertThat(assertions.query("SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) FROM %s t ORDER BY id".formatted(keyed)))
+                    .as(collation)
+                    .ordered()
+                    .matches("VALUES (1, bigint '1'), (2, 1), (3, 1), (4, 2), (5, 3), (6, 1), (7, 1), (8, 2), (9, 1), (10, 1)");
+            assertThat(assertions.query(
+                    "SELECT id FROM (VALUES (1, 'b'), (2, 'a  '), (3, 'a!'), (4, 'a'), (5, 'a '), (6, 'a' || chr(9)), (7, 'a ' || chr(9))) v(id, x) ORDER BY x COLLATE %s, id".formatted(collation)))
+                    .as(collation)
+                    .ordered()
+                    .matches("VALUES 6, 7, 2, 4, 5, 3, 1");
+        }
+        assertThat(assertions.query("SELECT id FROM (VALUES (1, 'b'), (2, 'a  '), (3, 'a!'), (4, 'a'), (5, 'a ')) v(id, x) ORDER BY x, id"))
+                .ordered()
+                .matches("VALUES 4, 5, 2, 3, 1");
+        assertThat(assertions.query("SELECT max(x COLLATE ucs_basic_pad) = 'a' FROM (VALUES 'a', 'a ') v(x)"))
+                .matches("VALUES true");
     }
 
     @Test
@@ -1630,6 +1772,10 @@ public class TestCollateExpression
         // a declaration may spell the default collation, which a bound type leaves out
         assertThat(assertions.query("SELECT probe_ucs_basic('abc'), probe_ucs_basic('abc' COLLATE ucs_basic)"))
                 .matches("VALUES (BIGINT '3', BIGINT '3')");
+        // a PAD SPACE string is of another collation, which the message names
+        assertThat(assertions.query("SELECT probe_ucs_basic('abc' COLLATE ucs_basic_pad)"))
+                .failure()
+                .hasMessageContaining("ucs_basic_pad");
         // a declaration of the default collation is more specific than one of a collation
         // variable, which also accepts it, whichever the call's derivation, so a string of the
         // default collation binds it; a string of another collation binds only the variable's
@@ -1637,6 +1783,10 @@ public class TestCollateExpression
             assertThat(assertions.query("SELECT %1$s('abc'), %1$s(p), %1$s('abc' COLLATE ucs_basic), %1$s(ci) FROM (VALUES (CAST('a' AS varchar), 'b' COLLATE unicode_ci)) t(p, ci)".formatted(function)))
                     .as(function)
                     .matches("VALUES (varchar 'default', varchar 'default', varchar 'default', varchar 'collated')");
+            // a PAD SPACE collation is another collation, so its strings bind only the variable's
+            assertThat(assertions.query("SELECT %s('abc' COLLATE ucs_basic_pad)".formatted(function)))
+                    .as(function)
+                    .matches("VALUES varchar 'collated'");
         }
     }
 

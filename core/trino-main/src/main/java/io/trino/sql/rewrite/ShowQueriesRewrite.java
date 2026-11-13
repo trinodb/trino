@@ -50,6 +50,7 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spi.security.PrincipalType;
 import io.trino.spi.security.TrinoPrincipal;
 import io.trino.spi.session.PropertyMetadata;
+import io.trino.spi.type.Collation;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeSyntax;
 import io.trino.sql.SqlEnvironmentConfig;
@@ -436,9 +437,8 @@ public final class ShowQueriesRewrite
 
         private Node visitShowCollations(ShowCollations node)
         {
-            // every collation is NO PAD: trailing spaces are significant
             List<Expression> rows = collationRegistry().collationNames().stream()
-                    .map(name -> row(new StringLiteral(name), new StringLiteral("NO PAD")))
+                    .map(name -> row(new StringLiteral(name), new StringLiteral(collationRegistry().isPadSpace(Collation.of(name)) ? "PAD SPACE" : "NO PAD")))
                     .collect(toImmutableList());
 
             Optional<Expression> predicate = node.getLikePattern().map(pattern ->

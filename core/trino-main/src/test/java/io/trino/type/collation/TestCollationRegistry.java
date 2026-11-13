@@ -48,8 +48,12 @@ public class TestCollationRegistry
     public void testNames()
     {
         // the catalog is a fixed set of well-known collations
-        assertThat(registry.collationNames()).containsExactly("ucs_basic", "unicode", "unicode_ci");
+        assertThat(registry.collationNames()).containsExactly("ucs_basic", "ucs_basic_pad", "unicode", "unicode_ci", "unicode_ci_pad", "unicode_pad");
         assertThat(registry.getCollation("ucs_basic")).isSameAs(UCS_BASIC);
+        // the _pad collations have the PAD SPACE characteristic, and only they do
+        for (String name : registry.collationNames()) {
+            assertThat(registry.isPadSpace(registry.getCollation(name))).as(name).isEqualTo(name.endsWith("_pad"));
+        }
         // the registry resolves canonical names; SQL canonicalizes the identifier first
         assertThat(registry.findCollation("UCS_BASIC")).isEmpty();
         assertThat(registry.findCollation("Unicode_CI")).isEmpty();
@@ -67,16 +71,20 @@ public class TestCollationRegistry
     @Test
     public void testSpacesAndPunctuationAreSignificant()
     {
-        // no collation ignores spaces or punctuation, so trailing spaces are significant
+        // no collation ignores spaces or punctuation, so trailing spaces are significant except
+        // under PAD SPACE
         for (String name : registry.collationNames()) {
             if (name.equals("ucs_basic")) {
                 continue;
             }
             CollationComparison comparison = comparison(name);
-            assertThat(comparison.equal(utf8Slice("a"), utf8Slice("a "))).as("%s: trailing space", name).isFalse();
+            boolean padSpace = registry.isPadSpace(registry.getCollation(name));
+            assertThat(comparison.equal(utf8Slice("a"), utf8Slice("a "))).as("%s: trailing space", name).isEqualTo(padSpace);
             assertThat(comparison.equal(utf8Slice("ab"), utf8Slice("a b"))).as("%s: interior space", name).isFalse();
             assertThat(comparison.equal(utf8Slice("ab"), utf8Slice("a-b"))).as("%s: punctuation", name).isFalse();
-            assertThat(comparison.compare(utf8Slice("a"), utf8Slice("a "))).as("%s: order", name).isNegative();
+            if (!padSpace) {
+                assertThat(comparison.compare(utf8Slice("a"), utf8Slice("a "))).as("%s: order", name).isNegative();
+            }
         }
     }
 
@@ -151,6 +159,9 @@ public class TestCollationRegistry
         assertThat(TESTING_TYPE_MANAGER.getType(new TypeDescriptor("varchar", numericParameter(VarcharType.UNBOUNDED_LENGTH), textParameter("unicode"))))
                 .isEqualTo(VarcharType.VARCHAR.withCollation(registry.getCollation("unicode")));
 
+        assertThat(TESTING_TYPE_MANAGER.getType(new TypeDescriptor("varchar", numericParameter(10), textParameter("unicode_ci_pad"))))
+                .isEqualTo(createVarcharType(10, registry.getCollation("unicode_ci_pad")));
+
         assertThatThrownBy(() -> TESTING_TYPE_MANAGER.getType(new TypeDescriptor("varchar", numericParameter(10), textParameter("xx"))))
                 .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(COLLATION_NOT_FOUND.toErrorCode()));
     }
@@ -162,6 +173,8 @@ public class TestCollationRegistry
                 createVarcharType(10, registry.getCollation("unicode_ci")),
                 VarcharType.VARCHAR.withCollation(registry.getCollation("unicode")),
                 createVarcharType(0, registry.getCollation("unicode")),
+                createVarcharType(10, registry.getCollation("unicode_ci_pad")),
+                VarcharType.VARCHAR.withCollation(registry.getCollation("ucs_basic_pad")),
         }) {
             TypeId typeId = type.getTypeId();
             assertThat(TESTING_TYPE_MANAGER.getType(typeId)).as(typeId.getId()).isEqualTo(type);
