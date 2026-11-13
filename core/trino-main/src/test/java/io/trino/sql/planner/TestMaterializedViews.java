@@ -288,6 +288,65 @@ public class TestMaterializedViews
         });
     }
 
+    @Test
+    public void testRefreshRejectsChangedCollations()
+    {
+        Metadata metadata = getPlanTester().getPlannerContext().getMetadata();
+        getPlanTester().inTransaction(session -> {
+            metadata.createTable(
+                    session,
+                    TEST_CATALOG_NAME,
+                    new ConnectorTableMetadata(
+                            new SchemaTableName(SCHEMA, "storage_table_varchar"),
+                            ImmutableList.of(new ColumnMetadata("a", VARCHAR), new ColumnMetadata("b", BIGINT))),
+                    FAIL);
+            return null;
+        });
+        createVarcharMaterializedView("unchanged_collation_view", "SELECT CAST(a AS varchar) a, b FROM test_table");
+        createVarcharMaterializedView("changed_collation_view", "SELECT CAST(a AS varchar) COLLATE unicode_ci a, b FROM test_table");
+        createVarcharMaterializedView("lost_collation_view", "SELECT CASE WHEN b > 0 THEN x ELSE y END a, b FROM (SELECT CAST(a AS varchar) COLLATE unicode x, CAST(a AS varchar) COLLATE unicode_ci y, b FROM test_table)");
+        // the query gained a column and the written column changed its collation
+        createVarcharMaterializedView("widened_collation_view", "SELECT CAST(a AS varchar) COLLATE unicode_ci a, b, a c FROM test_table");
+        // the stored columns fix the output collations, even when the view is fresh
+        testingConnectorMetadata.markMaterializedViewIsFresh(new SchemaTableName(SCHEMA, "changed_collation_view"));
+        Session session = getPlanTester().getDefaultSession();
+        assertThatThrownBy(() -> createPlan(session, "REFRESH MATERIALIZED VIEW changed_collation_view"))
+                .isInstanceOf(TrinoException.class)
+                .hasMessageContaining("has different collations");
+        assertThatThrownBy(() -> createPlan(session, "REFRESH MATERIALIZED VIEW lost_collation_view"))
+                .isInstanceOf(TrinoException.class);
+        assertThatThrownBy(() -> createPlan(session, "REFRESH MATERIALIZED VIEW widened_collation_view"))
+                .isInstanceOf(TrinoException.class)
+                .hasMessageContaining("has different collations");
+        createPlan(session, "REFRESH MATERIALIZED VIEW unchanged_collation_view");
+    }
+
+    private void createVarcharMaterializedView(String materializedViewName, String query)
+    {
+        Metadata metadata = getPlanTester().getPlannerContext().getMetadata();
+        MaterializedViewDefinition definition = new MaterializedViewDefinition(
+                query,
+                Optional.of(TEST_CATALOG_NAME),
+                Optional.of(SCHEMA),
+                ImmutableList.of(new ViewColumn("a", VARCHAR.getTypeId(), Optional.empty()), new ViewColumn("b", BIGINT.getTypeId(), Optional.empty())),
+                Optional.empty(),
+                INLINE,
+                Optional.empty(),
+                Identity.ofUser("some user"),
+                ImmutableList.of(),
+                Optional.of(new CatalogSchemaTableName(TEST_CATALOG_NAME, SCHEMA, "storage_table_varchar")));
+        getPlanTester().inTransaction(session -> {
+            metadata.createMaterializedView(
+                    session,
+                    new QualifiedObjectName(TEST_CATALOG_NAME, SCHEMA, materializedViewName),
+                    definition,
+                    ImmutableMap.of(),
+                    false,
+                    false);
+            return null;
+        });
+    }
+
     private void createMaterializedView(String materializedViewName, String query)
     {
         Metadata metadata = getPlanTester().getPlannerContext().getMetadata();

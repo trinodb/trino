@@ -160,8 +160,11 @@ public class TestCollationSemantics
         assertThat(determineShapes(ImmutableList.of(new ArrayShape(none), new ArrayShape(english))))
                 .isEqualTo(new ArrayShape(english));
 
-        // as a relation field, an explicit collation anywhere in a value becomes implicit
-        assertThat(new RowShape(ImmutableList.of(new Leaf(Collated.explicit(UNICODE)), literal)).asField())
-                .isEqualTo(new RowShape(ImmutableList.of(german, literal)));
+        // a reference to a column makes an explicit or coercible string implicit, and a
+        // subquery's value keeps an explicit one
+        assertThat(new RowShape(ImmutableList.of(new Leaf(Collated.explicit(UNICODE)), literal)).asReference())
+                .isEqualTo(new RowShape(ImmutableList.of(german, new Leaf(Collated.implicit(literal.collated().collation())))));
+        assertThat(new RowShape(ImmutableList.of(new Leaf(Collated.explicit(UNICODE)), literal)).asSubqueryValue())
+                .isEqualTo(new RowShape(ImmutableList.of(new Leaf(Collated.explicit(UNICODE)), new Leaf(Collated.implicit(literal.collated().collation())))));
     }
 }

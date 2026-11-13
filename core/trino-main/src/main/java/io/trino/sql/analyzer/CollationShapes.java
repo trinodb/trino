@@ -27,17 +27,35 @@ import io.trino.sql.analyzer.CollationSemantics.CollationShape.Leaf;
 import io.trino.sql.analyzer.CollationSemantics.CollationShape.MapShape;
 import io.trino.sql.analyzer.CollationSemantics.CollationShape.RowShape;
 import io.trino.sql.analyzer.CollationSemantics.Derivation;
+import io.trino.sql.tree.Node;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Function;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.spi.StandardErrorCode.COLLATION_MISMATCH;
+import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
 import static io.trino.type.collation.Collations.hasNonDefaultCollation;
 
 /// How the collation shapes of values relate to their types.
-final class CollationShapes
+public final class CollationShapes
 {
     private CollationShapes() {}
+
+    /// Fails when a column of a view's query has a string with derivation none. A view stores
+    /// its columns' types, which have no collation for such a string, so a reference to the
+    /// column would compare it under the default collation instead of failing
+    /// (ISO/IEC 9075-2 11.32 SR 15).
+    public static void checkViewColumnCollations(Node node, RelationType descriptor)
+    {
+        for (Field field : descriptor.getVisibleFields()) {
+            Optional<Collated> none = field.getCollation().flatMap(CollationShape::firstNone);
+            if (none.isPresent()) {
+                throw semanticException(COLLATION_MISMATCH, node, "Collations %s of view column %s conflict; use COLLATE to choose a collation", none.get().conflicting(), field.getName().orElse(String.valueOf(descriptor.indexOf(field) + 1)));
+            }
+        }
+    }
 
     /// The shape of a value whose strings have the implicit collations of its type.
     static CollationShape implicit(Type type)
