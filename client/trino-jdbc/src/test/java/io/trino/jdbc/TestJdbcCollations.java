@@ -89,9 +89,19 @@ public class TestJdbcCollations
                 query.setString(1, "ALICE");
                 assertThat(count(query)).isEqualTo(1);
             }
+            statement.execute(format("CREATE TABLE %s_pad (code varchar COLLATE ucs_basic PAD SPACE)", table));
+            statement.execute(format("INSERT INTO %s_pad VALUES 'a  '", table));
+            try (PreparedStatement query = connection.prepareStatement(format("SELECT count(*) FROM %s_pad WHERE code = ?", table))) {
+                // a PAD SPACE column matches a bind that differs only in trailing spaces
+                query.setString(1, "a");
+                assertThat(count(query)).isEqualTo(1);
+                query.setNull(1, Types.VARCHAR);
+                assertThat(count(query)).isEqualTo(0);
+            }
         }
         finally {
             drop(table);
+            drop(table + "_pad");
         }
     }
 
@@ -130,25 +140,29 @@ public class TestJdbcCollations
         String table = "test_collated_type_names_" + randomNameSuffix();
         try (Connection connection = createConnection(false);
                 Statement statement = connection.createStatement()) {
-            statement.execute(format("CREATE TABLE %s (name varchar(10) COLLATE unicode_ci, names array(varchar COLLATE unicode_ci))", table));
+            statement.execute(format("CREATE TABLE %s (name varchar(10) COLLATE unicode_ci, names array(varchar COLLATE unicode_ci), codes row(code varchar COLLATE ucs_basic PAD SPACE))", table));
             // clients parse type names, so result and catalog metadata omit the collation
             try (ResultSet rs = statement.executeQuery("SELECT * FROM " + table)) {
                 ResultSetMetaData metadata = rs.getMetaData();
                 assertThat(metadata.getColumnTypeName(1)).isEqualTo("varchar(10)");
                 assertThat(metadata.getColumnTypeName(2)).isEqualTo("array(varchar)");
+                assertThat(metadata.getColumnTypeName(3)).startsWith("row(").doesNotContain("COLLATE").doesNotContain("PAD");
             }
             try (ResultSet rs = connection.getMetaData().getColumns("memory", "default", table, null)) {
                 assertThat(rs.next()).isTrue();
                 assertThat(rs.getString("TYPE_NAME")).isEqualTo("varchar(10)");
                 assertThat(rs.next()).isTrue();
                 assertThat(rs.getString("TYPE_NAME")).isEqualTo("array(varchar)");
+                assertThat(rs.next()).isTrue();
+                assertThat(rs.getString("TYPE_NAME")).startsWith("row(").doesNotContain("COLLATE").doesNotContain("PAD");
             }
             // while SQL keeps the declaration
             try (ResultSet rs = statement.executeQuery("SHOW CREATE TABLE " + table)) {
                 assertThat(rs.next()).isTrue();
                 assertThat(rs.getString(1))
                         .contains("varchar(10) COLLATE unicode_ci")
-                        .contains("array(varchar COLLATE unicode_ci)");
+                        .contains("array(varchar COLLATE unicode_ci)")
+                        .contains("varchar COLLATE ucs_basic PAD SPACE)");
             }
         }
         finally {

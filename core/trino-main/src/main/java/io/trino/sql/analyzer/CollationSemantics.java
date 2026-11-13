@@ -212,7 +212,7 @@ public final class CollationSemantics
         for (Collated operand : operands) {
             if (operand.derivation() == Derivation.EXPLICIT) {
                 if (explicit.isPresent() && !explicit.get().equals(operand.collation())) {
-                    throw new CollationConflictException(Derivation.EXPLICIT, ImmutableSortedSet.of(explicit.get().name(), operand.collation().name()));
+                    throw new CollationConflictException(Derivation.EXPLICIT, ImmutableSortedSet.of(explicit.get().descriptor(), operand.collation().descriptor()));
                 }
                 explicit = Optional.of(operand.collation());
             }
@@ -227,7 +227,7 @@ public final class CollationSemantics
         for (Collated operand : operands) {
             switch (operand.derivation()) {
                 case IMPLICIT -> {
-                    implicitNames.add(operand.collation().name());
+                    implicitNames.add(operand.collation().descriptor());
                     implicit = Optional.of(operand.collation());
                 }
                 case NONE -> {
@@ -266,7 +266,7 @@ public final class CollationSemantics
         for (Collated operand : operands) {
             if (operand.derivation() == Derivation.EXPLICIT) {
                 if (explicit.isPresent() && !explicit.get().equals(operand.collation())) {
-                    throw new CollationConflictException(Derivation.EXPLICIT, ImmutableSortedSet.of(explicit.get().name(), operand.collation().name()));
+                    throw new CollationConflictException(Derivation.EXPLICIT, ImmutableSortedSet.of(explicit.get().descriptor(), operand.collation().descriptor()));
                 }
                 explicit = Optional.of(operand.collation());
             }
@@ -280,7 +280,7 @@ public final class CollationSemantics
                 .map(Collated::collation)
                 .collect(toImmutableSet());
         if (implicit.size() > 1) {
-            throw new CollationConflictException(Derivation.IMPLICIT, implicit.stream().map(Collation::name).collect(toImmutableSortedSet(naturalOrder())));
+            throw new CollationConflictException(Derivation.IMPLICIT, implicit.stream().map(Collation::descriptor).collect(toImmutableSortedSet(naturalOrder())));
         }
         if (implicit.size() == 1) {
             return getOnlyElement(implicit);

@@ -125,6 +125,7 @@ public class TestIcebergTrinoRestCatalogConnectorSmokeTest
         String view = "test_collated_view_" + randomNameSuffix();
         assertQueryFails("CREATE VIEW " + view + " AS SELECT 'a' COLLATE unicode_ci x", ".*View column x has a collated type, which this catalog cannot store.*");
         assertQueryFails("CREATE VIEW " + view + " AS SELECT ARRAY['a' COLLATE unicode_ci] x", ".*View column x has a collated type, which this catalog cannot store.*");
+        assertQueryFails("CREATE VIEW " + view + " AS SELECT ROW('a' COLLATE ucs_basic PAD SPACE) x", ".*View column x has a collated type, which this catalog cannot store.*");
         assertUpdate("CREATE VIEW " + view + " AS SELECT 'a' x");
         assertQuery("SELECT * FROM " + view, "VALUES 'a'");
         assertUpdate("DROP VIEW " + view);

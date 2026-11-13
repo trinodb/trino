@@ -24,6 +24,7 @@ import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TopNApplicationResult;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.type.Type;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.test.RuleTester;
 import io.trino.sql.planner.plan.TopNNode;
@@ -33,6 +34,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Predicate;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -44,6 +46,7 @@ import static io.trino.sql.tree.SortItem.NullOrdering.FIRST;
 import static io.trino.sql.tree.SortItem.Ordering.ASCENDING;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 
 public class TestPushTopNIntoTableScan
 {
@@ -253,6 +256,43 @@ public class TestPushTopNIntoTableScan
                                     connectorHandle::equals,
                                     TupleDomain.all(),
                                     new HashMap<>()));
+        }
+    }
+
+    @Test
+    public void testCollatedSortKeysAreNotPushed()
+    {
+        // a connector would order a collated string by its own rules, so a TopN ordered by one
+        // stays in Trino, while one ordered by other columns still returns the collated column
+        Type padSpace = VARCHAR.withCollation(collationRegistry().getCollation("ucs_basic").withPadSpace());
+        String collatedName = "name";
+        ColumnHandle collatedColumn = new TpchColumnHandle(collatedName, padSpace);
+        MockConnectorTableHandle connectorHandle = new MockConnectorTableHandle(TEST_SCHEMA_TABLE);
+        MockConnectorFactory.ApplyTopN applyTopN = (_, _, _, _, _) -> Optional.of(new TopNApplicationResult<>(connectorHandle, true, false));
+        MockConnectorFactory mockFactory = createMockFactory(ImmutableMap.of(collatedName, collatedColumn, metricName, metricColumn), Optional.of(applyTopN));
+        try (RuleTester ruleTester = RuleTester.builder().withDefaultCatalogConnectorFactory(mockFactory).build()) {
+            ruleTester.assertThat(new PushTopNIntoTableScan(ruleTester.getMetadata()))
+                    .withSession(MOCK_SESSION)
+                    .on(p -> {
+                        Symbol name = p.symbol(collatedName, padSpace);
+                        Symbol metric = p.symbol(metricName, BIGINT);
+                        return p.topN(1, ImmutableList.of(metric, name),
+                                p.tableScan(ruleTester.getCurrentCatalogTableHandle(TEST_SCHEMA, TEST_TABLE),
+                                        ImmutableList.of(name, metric),
+                                        ImmutableMap.of(name, collatedColumn, metric, metricColumn)));
+                    })
+                    .doesNotFire();
+            ruleTester.assertThat(new PushTopNIntoTableScan(ruleTester.getMetadata()))
+                    .withSession(MOCK_SESSION)
+                    .on(p -> {
+                        Symbol name = p.symbol(collatedName, padSpace);
+                        Symbol metric = p.symbol(metricName, BIGINT);
+                        return p.topN(1, ImmutableList.of(metric),
+                                p.tableScan(ruleTester.getCurrentCatalogTableHandle(TEST_SCHEMA, TEST_TABLE),
+                                        ImmutableList.of(name, metric),
+                                        ImmutableMap.of(name, collatedColumn, metric, metricColumn)));
+                    })
+                    .matches(tableScan(connectorHandle::equals, TupleDomain.all(), ImmutableMap.<String, Predicate<ColumnHandle>>of(collatedName, collatedColumn::equals)));
         }
     }
 
