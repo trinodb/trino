@@ -9,7 +9,7 @@ SHOW COLLATIONS [ LIKE pattern [ ESCAPE 'escape_character' ] ]
 ## Description
 
 List the collations that string types and `COLLATE` can name, with their pad attribute.
-Every collation is `NO PAD`.
+The `_pad` collations are `PAD SPACE`, and the others are `NO PAD`.
 
 {ref}`Specify a pattern <like-operator>` in the optional `LIKE` clause to
 filter the results to the desired subset. For example, the following query

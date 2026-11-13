@@ -91,9 +91,19 @@ public class TestJdbcCollations
                 query.setString(1, "ALICE");
                 assertThat(count(query)).isEqualTo(1);
             }
+            statement.execute(format("CREATE TABLE %s_pad (code varchar COLLATE ucs_basic_pad)", table));
+            statement.execute(format("INSERT INTO %s_pad VALUES 'a  '", table));
+            try (PreparedStatement query = connection.prepareStatement(format("SELECT count(*) FROM %s_pad WHERE code = ?", table))) {
+                // a PAD SPACE column matches a bind that differs only in trailing spaces
+                query.setString(1, "a");
+                assertThat(count(query)).isEqualTo(1);
+                query.setNull(1, Types.VARCHAR);
+                assertThat(count(query)).isEqualTo(0);
+            }
         }
         finally {
             drop(table);
+            drop(table + "_pad");
         }
     }
 
@@ -133,7 +143,7 @@ public class TestJdbcCollations
         try (Connection connection = createConnection(false);
                 Statement statement = connection.createStatement()) {
             statement.execute(format(
-                    "CREATE TABLE %s (name varchar(10) COLLATE unicode_ci, names array(varchar COLLATE unicode_ci), " +
+                    "CREATE TABLE %s (name varchar(10) COLLATE unicode_ci, names array(varchar COLLATE unicode_ci), codes row(code varchar COLLATE ucs_basic_pad), " +
                             "pair row(x varchar COLLATE unicode_ci, y bigint), plain_pair row(x varchar, y bigint), " +
                             "lookup map(varchar COLLATE unicode, array(varchar)), plain_lookup map(varchar, array(varchar)))",
                     table));
@@ -160,19 +170,21 @@ public class TestJdbcCollations
                 }
             }
             for (List<String> types : List.of(resultTypes, catalogTypes, describedTypes)) {
-                assertThat(types).hasSize(6);
+                assertThat(types).hasSize(7);
                 assertThat(types.get(0)).isEqualTo("varchar(10)");
                 assertThat(types.get(1)).isEqualTo("array(varchar)");
+                assertThat(types.get(2)).startsWith("row(").doesNotContain("COLLATE").doesNotContain("PAD");
                 // pair and lookup read as the plain_pair and plain_lookup declared without collations
-                assertThat(types.get(2)).isEqualTo(types.get(3));
-                assertThat(types.get(4)).isEqualTo(types.get(5));
+                assertThat(types.get(3)).isEqualTo(types.get(4));
+                assertThat(types.get(5)).isEqualTo(types.get(6));
             }
             // while SQL keeps the declaration
             try (ResultSet rs = statement.executeQuery("SHOW CREATE TABLE " + table)) {
                 assertThat(rs.next()).isTrue();
                 assertThat(rs.getString(1))
                         .contains("varchar(10) COLLATE unicode_ci")
-                        .contains("array(varchar COLLATE unicode_ci)");
+                        .contains("array(varchar COLLATE unicode_ci)")
+                        .contains("varchar COLLATE ucs_basic_pad)");
             }
         }
         finally {

@@ -33,6 +33,7 @@ import io.trino.spi.security.AccessDeniedException;
 import io.trino.spi.security.GrantInfo;
 import io.trino.spi.security.RoleGrant;
 import io.trino.spi.security.TrinoPrincipal;
+import io.trino.spi.type.Collation;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 
@@ -399,8 +400,7 @@ public class InformationSchemaPageSource
     private void addCollationsRecords()
     {
         for (String name : collationRegistry().collationNames()) {
-            // every collation compares trailing spaces
-            addRecord(null, null, name, "NO PAD");
+            addRecord(null, null, name, collationRegistry().isPadSpace(Collation.of(name)) ? "PAD SPACE" : "NO PAD");
             if (isLimitExhausted()) {
                 return;
             }

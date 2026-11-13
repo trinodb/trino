@@ -15,6 +15,7 @@ package io.trino.type.collation;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.ibm.icu.text.Collator;
 import com.ibm.icu.text.RuleBasedCollator;
 import com.ibm.icu.util.ULocale;
@@ -26,6 +27,7 @@ import io.trino.spi.type.CollationComparisons;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Suppliers.memoize;
@@ -40,21 +42,33 @@ import static io.trino.spi.type.Collation.UCS_BASIC;
 /// | `ucs_basic` | Unicode code points | every code point |
 /// | `unicode` | the Unicode Collation Algorithm with ICU's root collation, the CLDR root order | base letters, accents, and case |
 /// | `unicode_ci` | the same, case-insensitive | base letters and accents |
+/// | `ucs_basic_pad`, `unicode_pad`, `unicode_ci_pad` | as the collation without `_pad`, with the shorter string compared as though padded with spaces | as that collation, except trailing spaces |
 ///
 /// `ucs_basic` and `unicode` are the collations ISO/IEC 9075-2 defines for the UCS repertoire.
 /// `unicode_ci` is the case-insensitive comparison that remote systems commonly offer, such as
-/// MySQL's `_ci` collations. Every collation also exists with the `PAD SPACE` pad attribute.
+/// MySQL's `_ci` collations. The `_pad` collations have the `PAD SPACE` characteristic, as remote
+/// systems such as SQL Server compare `varchar` values; the others have `NO PAD`. A collation's
+/// pad characteristic is part of the collation, so each has its own name.
 public final class CollationRegistry
         implements CollationComparisons
 {
     public static final String UNICODE_NAME = "unicode";
     public static final String UNICODE_CI_NAME = "unicode_ci";
+    public static final String UCS_BASIC_PAD_NAME = "ucs_basic_pad";
+    public static final String UNICODE_PAD_NAME = "unicode_pad";
+    public static final String UNICODE_CI_PAD_NAME = "unicode_ci_pad";
 
-    // ICU's root collation, the CLDR root order, which differs slightly from the ISO/IEC 14651 common
-    // template table, at each catalog strength; built on first use
+    // the comparison of each collation other than the default, built on first use; the root
+    // collations are ICU's root collation, the CLDR root order, which differs slightly from the
+    // ISO/IEC 14651 common template table, at each catalog strength
     private static final Map<String, Supplier<CollationComparison>> COMPARISONS = ImmutableMap.of(
-            UNICODE_NAME, memoize(() -> rootCollation(Collator.TERTIARY)),
-            UNICODE_CI_NAME, memoize(() -> rootCollation(Collator.SECONDARY)));
+            UCS_BASIC_PAD_NAME, () -> BinaryPadSpaceComparison.BINARY_PAD_SPACE,
+            UNICODE_NAME, memoize(() -> new IcuCollation(rootCollator(Collator.TERTIARY))),
+            UNICODE_PAD_NAME, memoize(() -> new IcuPadSpaceCollation(rootCollator(Collator.TERTIARY))),
+            UNICODE_CI_NAME, memoize(() -> new IcuCollation(rootCollator(Collator.SECONDARY))),
+            UNICODE_CI_PAD_NAME, memoize(() -> new IcuPadSpaceCollation(rootCollator(Collator.SECONDARY))));
+
+    private static final Set<String> PAD_SPACE_NAMES = ImmutableSet.of(UCS_BASIC_PAD_NAME, UNICODE_PAD_NAME, UNICODE_CI_PAD_NAME);
 
     private static final CollationRegistry INSTANCE = new CollationRegistry();
 
@@ -102,6 +116,14 @@ public final class CollationRegistry
         return comparison.get();
     }
 
+    /// Whether a collation in the catalog has the `PAD SPACE` characteristic: it compares the
+    /// shorter of two strings as though it were extended with spaces to the length of the longer.
+    /// Every other collation has the `NO PAD` characteristic.
+    public boolean isPadSpace(Collation collation)
+    {
+        return PAD_SPACE_NAMES.contains(collation.name());
+    }
+
     /// The names of every collation in the catalog, sorted.
     public List<String> collationNames()
     {
@@ -113,17 +135,17 @@ public final class CollationRegistry
                 .collect(toImmutableList());
     }
 
-    private static CollationComparison rootCollation(int strength)
+    static RuleBasedCollator rootCollator(int strength)
     {
         // getInstance can return a shared instance, so configure a private thawed copy
         RuleBasedCollator collator = (RuleBasedCollator) Collator.getInstance(ULocale.ROOT).cloneAsThawed();
         collator.setStrength(strength);
-        // Spaces and punctuation are significant, so that trailing spaces are governed only by the
-        // collation's pad attribute
+        // Spaces and punctuation are significant, so that trailing spaces are governed only by
+        // whether the collation pads
         collator.setAlternateHandlingShifted(false);
         // ISO/IEC 14651 compares canonically equivalent strings as equal, which ICU does only for
         // input in FCD form unless it normalizes
         collator.setDecomposition(Collator.CANONICAL_DECOMPOSITION);
-        return new IcuCollation(collator.freeze());
+        return (RuleBasedCollator) collator.freeze();
     }
 }
