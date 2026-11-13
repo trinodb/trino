@@ -353,20 +353,274 @@ public class TestCollateExpression
     }
 
     @Test
-    public void testRelationsDoNotCombineCollations()
+    public void testSetOperations()
     {
-        // Set operations and VALUES rows combine column types without the collation rules, so
-        // collated and uncollated columns do not combine and the query fails rather than mixing
-        // collations
-        assertThat(assertions.query("SELECT x FROM (SELECT 'a' COLLATE unicode UNION ALL SELECT 'b') t(x)"))
-                .failure().hasErrorCode(TYPE_MISMATCH);
-        assertThat(assertions.query("SELECT x FROM (VALUES 'a' COLLATE unicode, 'b') t(x)"))
-                .failure().hasErrorCode(TYPE_MISMATCH);
-        assertThat(assertions.query("SELECT x FROM (SELECT u FROM (VALUES 'a' COLLATE unicode) t(u) UNION SELECT ci FROM (VALUES 'a' COLLATE unicode_ci) t(ci)) t(x)"))
-                .failure().hasErrorCode(TYPE_MISMATCH);
-        // relations of one collation combine
-        assertThat(assertions.query("SELECT COLLATION FOR (x) FROM (SELECT 'a' COLLATE unicode UNION ALL SELECT 'b' COLLATE unicode) t(x)"))
+        // a literal column takes the collation of the corresponding column
+        assertThat(assertions.query("SELECT COLLATION FOR (x) FROM (SELECT 'a' COLLATE unicode UNION ALL SELECT 'b') t(x)"))
                 .matches("VALUES varchar 'unicode', varchar 'unicode'");
+        assertThat(assertions.query("SELECT COLLATION FOR (x) FROM (SELECT 'b' UNION ALL SELECT 'a' COLLATE unicode_ci) t(x)"))
+                .matches("VALUES varchar 'unicode_ci', varchar 'unicode_ci'");
+        // and the column is compared under it
+        assertThat(assertions.query("SELECT count(*) FROM (SELECT 'Alice' COLLATE unicode_ci UNION SELECT 'ALICE') t(x)"))
+                .matches("VALUES BIGINT '1'");
+        assertThat(assertions.query("SELECT count(*), COLLATION FOR (arbitrary(x)) FROM (SELECT 'Alice' COLLATE unicode_ci INTERSECT SELECT 'ALICE') t(x)"))
+                .matches("VALUES (BIGINT '1', varchar 'unicode_ci')");
+        // * stands for references to the columns, so a literal column of a subquery is implicit
+        assertThat(assertions.query("SELECT COLLATION FOR (x) FROM (SELECT * FROM (SELECT 'b') s(y) UNION ALL SELECT u FROM (VALUES 'a' COLLATE unicode) w(u)) t(x)"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+
+        // a select output keeps an explicit collation (ISO/IEC 9075-2 7.16 SR 16), so different
+        // explicit collations conflict when the inputs combine (7.17, 9.5)
+        assertThat(assertions.query("SELECT 'a' COLLATE unicode UNION ALL SELECT 'b' COLLATE unicode_ci"))
+                .failure().hasErrorCode(COLLATION_MISMATCH).hasMessageContaining("Explicit collations");
+        assertThat(assertions.query("SELECT x FROM (VALUES 'a' COLLATE unicode, 'b' COLLATE unicode_ci) t(x)"))
+                .failure().hasErrorCode(COLLATION_MISMATCH).hasMessageContaining("Explicit collations");
+        // an explicit collation wins over an implicit one when they combine
+        assertThat(assertions.query("SELECT COLLATION FOR (x) FROM (SELECT 'a' COLLATE unicode UNION ALL SELECT ci FROM (VALUES 'b' COLLATE unicode_ci) v(ci)) t(x)"))
+                .matches("VALUES varchar 'unicode', varchar 'unicode'");
+        // a reference to the combined column is implicit, so a COLLATE outside still decides
+        assertThat(assertions.query("SELECT x = 'A' COLLATE unicode_ci FROM (SELECT 'a' COLLATE unicode UNION ALL SELECT 'b' COLLATE unicode) t(x)"))
+                .matches("VALUES true, false");
+
+        // columns of different implicit collations combine without a collation, valid until compared
+        String mixed = "(SELECT u FROM (VALUES 'a' COLLATE unicode) v(u) UNION ALL SELECT ci FROM (VALUES 'b' COLLATE unicode_ci) w(ci)) t(x)";
+        assertThat(assertions.query("SELECT CAST(x AS varchar) FROM " + mixed))
+                .matches("VALUES varchar 'a', varchar 'b'");
+        assertThat(assertions.query("SELECT x FROM %s WHERE x = 'a'".formatted(mixed)))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT x FROM %s ORDER BY x".formatted(mixed)))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT x COLLATE unicode FROM %s ORDER BY 1".formatted(mixed)))
+                .ordered()
+                .matches("VALUES 'a' COLLATE unicode, 'b' COLLATE unicode");
+        // operations that compare rows need a collation
+        for (String operation : new String[] {"UNION", "UNION DISTINCT", "INTERSECT", "EXCEPT"}) {
+            assertThat(assertions.query("SELECT 'a' COLLATE unicode %s SELECT 'b' COLLATE unicode_ci".formatted(operation)))
+                    .failure().hasErrorCode(COLLATION_MISMATCH);
+        }
+    }
+
+    @Test
+    public void testRelationsKeepDerivations()
+    {
+        // a literal yields only where it is written: a reference to a literal column of a WITH
+        // query, a subquery, or a join is implicit with its type's collation, as a reference to a
+        // stored column or a view's column is
+        assertThat(assertions.query("WITH c(y) AS (SELECT 'b') SELECT COLLATION FOR (x) FROM (SELECT y FROM c UNION ALL SELECT u FROM (VALUES 'a' COLLATE unicode) w(u)) t(x)"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT COLLATION FOR (x) FROM (SELECT l.y FROM (SELECT 'b') l(y) CROSS JOIN (SELECT 1) r(z) UNION ALL SELECT u FROM (VALUES 'a' COLLATE unicode) w(u)) t(x)"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("WITH names AS (SELECT 'Alice' AS name) SELECT x = names.name FROM (VALUES 'alice' COLLATE unicode_ci) t(x), names"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        // the referenced column has the default collation
+        assertThat(assertions.query("WITH c(y) AS (SELECT 'b') SELECT COLLATION FOR (y) FROM c"))
+                .matches("VALUES varchar 'ucs_basic'");
+        // the literal forms of comparing a collated column with a default-collation string: only a
+        // literal written in the comparison yields
+        String relation = "(VALUES (true, 'alice' COLLATE unicode_ci, CAST('ALICE' AS varchar))) t(flag, ci_name, plain_name)";
+        assertThat(assertions.query("SELECT ci_name = 'Alice' FROM " + relation))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT COLLATION FOR (CASE WHEN flag THEN ci_name ELSE 'Alice' END) FROM " + relation))
+                .matches("VALUES varchar 'unicode_ci'");
+        assertThat(assertions.query("SELECT ci_name = CAST('Alice' AS varchar) FROM " + relation))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT ci_name = plain_name FROM " + relation))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT ci_name = (SELECT 'Alice') FROM " + relation))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("WITH names AS (SELECT 'Alice' AS name) SELECT ci_name = names.name COLLATE unicode_ci FROM %s, names".formatted(relation)))
+                .matches("VALUES true");
+        // a parameter yields like a literal, whatever its spelling
+        assertThat(assertions.query("EXECUTE IMMEDIATE 'SELECT x = ? FROM (VALUES ''alice'' COLLATE unicode_ci) t(x)' USING 'Alice'"))
+                .matches("VALUES true");
+        assertThat(assertions.query("EXECUTE IMMEDIATE 'SELECT x = ? FROM (VALUES ''alice'' COLLATE unicode_ci) t(x)' USING CAST('Alice' AS varchar)"))
+                .matches("VALUES true");
+        // a column of derivation none keeps it, through any number of references
+        assertThat(assertions.query("SELECT x FROM (SELECT x FROM %s) u(x) ORDER BY x".formatted(NONE_COLUMN)))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        // a collated column keeps its collation through them
+        assertThat(assertions.query("WITH c(y) AS (SELECT 'b' COLLATE unicode) SELECT COLLATION FOR (y), y = 'B' FROM c"))
+                .matches("VALUES (varchar 'unicode', false)");
+        assertThat(assertions.query("WITH c(y) AS (SELECT 'b' COLLATE unicode_ci) SELECT count(*) FROM c JOIN (VALUES 'B' COLLATE unicode_ci) v(z) ON c.y = v.z"))
+                .matches("VALUES BIGINT '1'");
+    }
+
+    @Test
+    public void testGroupingOperationsOverRelationColumns()
+    {
+        // UNIQUE and MATCH_RECOGNIZE group or order a relation's columns, so each needs a collation
+        String none = "(SELECT CASE WHEN id = 1 THEN u ELSE ci END x, id FROM (VALUES (1, 'a' COLLATE unicode, 'A' COLLATE unicode_ci), (2, 'a' COLLATE unicode, 'A' COLLATE unicode_ci)) t(id, u, ci))";
+        assertThat(assertions.query("SELECT UNIQUE (SELECT x FROM %s)".formatted(none)))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT UNIQUE (SELECT x COLLATE unicode_ci FROM %s)".formatted(none)))
+                .matches("VALUES false");
+        String pattern = "MEASURES count(*) AS c ONE ROW PER MATCH PATTERN (A+) DEFINE A AS true";
+        assertThat(assertions.query("SELECT * FROM %s MATCH_RECOGNIZE (PARTITION BY x ORDER BY id %s)".formatted(none, pattern)))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT * FROM %s MATCH_RECOGNIZE (ORDER BY x %s)".formatted(none, pattern)))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        String collated = "(SELECT x COLLATE unicode_ci x, id FROM (VALUES ('a', 1), ('A', 2)) t(x, id))";
+        assertThat(assertions.query("SELECT count(*) FROM %s MATCH_RECOGNIZE (PARTITION BY x ORDER BY id %s)".formatted(collated, pattern)))
+                .matches("VALUES BIGINT '1'");
+    }
+
+    @Test
+    public void testJoinsAndSubqueries()
+    {
+        // join criteria compare columns of the joined relations under the determined collation;
+        // a literal column of the other relation is implicit
+        assertThat(assertions.query("SELECT count(*) FROM (SELECT 'a' COLLATE unicode_ci x) l JOIN (SELECT 'A' y) r ON l.x = r.y"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT count(*) FROM (SELECT 'a' COLLATE unicode_ci x) l JOIN (SELECT 'A' COLLATE unicode_ci y) r ON l.x = r.y"))
+                .matches("VALUES BIGINT '1'");
+        assertThat(assertions.query("SELECT count(*) FROM (SELECT 'a' COLLATE unicode x) l JOIN (SELECT 'a' COLLATE unicode_ci y) r ON l.x = r.y"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT 'ALICE' COLLATE unicode_ci IN (SELECT 'alice' COLLATE unicode_ci)"))
+                .matches("VALUES true");
+        // USING compares the key columns under the determined collation
+        assertThat(assertions.query("SELECT k FROM (SELECT 'A' COLLATE unicode_ci k) l JOIN (SELECT 'a' COLLATE unicode_ci k) r USING (k)"))
+                .matches("VALUES 'A' COLLATE unicode_ci");
+        assertThat(assertions.query("SELECT COLLATION FOR (k) FROM (SELECT 'A' COLLATE unicode_ci k) l JOIN (SELECT 'a' COLLATE unicode_ci k) r USING (k)"))
+                .matches("VALUES varchar 'unicode_ci'");
+        // the key columns are references, so a literal column is implicit, as with ON
+        assertThat(assertions.query("SELECT k FROM (SELECT 'A' COLLATE unicode_ci k) l JOIN (SELECT 'a' k) r USING (k)"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        // the output column is COALESCE(l.k, r.k): with a key of derivation none it has derivation
+        // none, while the keys are compared under the other key's collation
+        String noneKey = "(SELECT CASE WHEN id = 1 THEN u ELSE ci END k FROM (VALUES (1, 'a' COLLATE unicode, 'A' COLLATE unicode_ci)) t(id, u, ci)) l";
+        assertThat(assertions.query("SELECT count(*) FROM %s JOIN (SELECT 'A' COLLATE unicode k) r USING (k)".formatted(noneKey)))
+                .matches("VALUES BIGINT '0'");
+        assertThat(assertions.query("SELECT COLLATION FOR (k) FROM %s JOIN (SELECT 'a' COLLATE unicode k) r USING (k)".formatted(noneKey)))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT k FROM %s JOIN (SELECT 'a' COLLATE unicode k) r USING (k) ORDER BY k".formatted(noneKey)))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT * FROM (SELECT 'a' COLLATE unicode k) l JOIN (SELECT 'a' COLLATE unicode_ci k) r USING (k)"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        // a scalar subquery has its column's declared type (7.19 SR 5): a literal column is
+        // implicit, and an explicit one stays explicit
+        assertThat(assertions.query("SELECT ('A' COLLATE unicode_ci) = (SELECT 'a' COLLATE unicode)"))
+                .failure().hasErrorCode(COLLATION_MISMATCH).hasMessageContaining("Explicit collations");
+        assertThat(assertions.query("SELECT ci = (SELECT 'x' COLLATE unicode) FROM (VALUES 'X' COLLATE unicode_ci) t(ci)"))
+                .matches("VALUES false");
+        String ciColumn = " FROM (VALUES 'X' COLLATE unicode_ci) t(ci)";
+        assertThat(assertions.query("SELECT ci = (SELECT 'x')" + ciColumn))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT (SELECT 'X') = ci" + ciColumn))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT ci = (SELECT 'x' COLLATE unicode_ci)" + ciColumn))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT (SELECT x FROM %s) = 'A'".formatted(NONE_COLUMN)))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+    }
+
+    @Test
+    public void testValuesKeepRowFieldDerivations()
+    {
+        // a row-valued VALUES row contributes its fields' derivations, as a row constructor does (7.3 SR 3)
+        String columns = "(VALUES ('a' COLLATE unicode, 'A' COLLATE unicode_ci)) t(u, ci)";
+        assertThat(assertions.query("SELECT v.x = 'a' FROM %s CROSS JOIN LATERAL (VALUES CASE WHEN true THEN ROW(u, 1) ELSE ROW(ci, 1) END) v(x, n)".formatted(columns)))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT v.x = 'a' FROM %s CROSS JOIN LATERAL (VALUES (CASE WHEN true THEN u ELSE ci END, 1)) v(x, n)".formatted(columns)))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        // a row-valued expression of one field is a row too
+        assertThat(assertions.query("SELECT v.x = 'a' FROM %s CROSS JOIN LATERAL (VALUES CASE WHEN true THEN ROW(u) ELSE ROW(ci) END) v(x)".formatted(columns)))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT v.x = 'a' FROM %s CROSS JOIN LATERAL (VALUES ROW(CASE WHEN true THEN u ELSE ci END)) v(x)".formatted(columns)))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT v.x = 'A' FROM %s CROSS JOIN LATERAL (VALUES CASE WHEN true THEN ROW(ci) ELSE ROW(ci) END) v(x)".formatted(columns)))
+                .matches("VALUES true");
+    }
+
+    @Test
+    public void testPivotValueGroupsCompareSeparately()
+    {
+        // each value group compares the pivot column under its own collation
+        assertThat(assertions.query("SELECT * FROM (VALUES ('a', 1), ('A', 2), ('b', 3)) t(p, v) PIVOT (sum(v) FOR p IN ('A' COLLATE unicode_ci AS a, 'b' AS b))"))
+                .matches("VALUES (BIGINT '3', BIGINT '3')");
+        assertThat(assertions.query("SELECT * FROM (VALUES ('a', 1), ('b', 2)) t(p, v) PIVOT (count(*) FOR p IN ('a' COLLATE unicode_ci AS a, 'b' AS b))"))
+                .matches("VALUES (BIGINT '1', BIGINT '1')");
+    }
+
+    @Test
+    public void testPivot()
+    {
+        // a pivot value is compared with the pivot column under the determined collation
+        String input = "(SELECT k COLLATE unicode_ci k, v FROM (VALUES ('A', 1), ('a', 2), ('b', 3)) t(k, v))";
+        assertThat(assertions.query("SELECT * FROM %s PIVOT (sum(v) FOR k IN ('a' AS a, 'B' AS b))".formatted(input)))
+                .matches("VALUES (BIGINT '3', BIGINT '3')");
+        assertThat(assertions.query("SELECT * FROM (SELECT x k, 1 v FROM %s) PIVOT (sum(v) FOR k IN ('a' AS a))".formatted(NONE_COLUMN)))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        // a string aggregate in a pivot keeps its argument's collation
+        assertThat(assertions.query("SELECT x = 'A' FROM (SELECT k COLLATE unicode_ci k, v FROM (VALUES ('a', 'x')) t(k, v)) PIVOT (listagg(k, ',') WITHIN GROUP (ORDER BY k) FOR v IN ('x' AS x))"))
+                .matches("VALUES true");
+    }
+
+    @Test
+    public void testUnnest()
+    {
+        // an unnested element, field, key, or value has its collation
+        String none = "(SELECT ARRAY[CASE WHEN rand() >= 0 THEN u ELSE ci END] a FROM (VALUES ('a' COLLATE unicode, 'b' COLLATE unicode_ci)) t(u, ci))";
+        for (String query : new String[] {
+                "SELECT x FROM %s CROSS JOIN UNNEST(a) t(x) ORDER BY x".formatted(none),
+                "SELECT x FROM %s CROSS JOIN UNNEST(a) t(x) GROUP BY x".formatted(none),
+                "SELECT x = 'A' FROM %s CROSS JOIN UNNEST(a) t(x)".formatted(none),
+        }) {
+            assertThat(assertions.query(query)).as(query)
+                    .failure().hasErrorCode(COLLATION_MISMATCH);
+        }
+        assertThat(assertions.query("SELECT x = 'A' FROM UNNEST(ARRAY['a' COLLATE unicode_ci]) t(x)"))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT COLLATION FOR (k), COLLATION FOR (v) FROM UNNEST(map(ARRAY['k' COLLATE unicode_ci], ARRAY['v' COLLATE unicode])) t(k, v)"))
+                .matches("VALUES (varchar 'unicode_ci', varchar 'unicode')");
+        assertThat(assertions.query("SELECT f = 'A' FROM UNNEST(ARRAY[ROW('a' COLLATE unicode_ci)]) t(f)"))
+                .matches("VALUES true");
+    }
+
+    @Test
+    public void testCompositeColumns()
+    {
+        // a composite relation column keeps the derivations of its strings, and a literal string
+        // in it is implicit once referenced
+        String ciColumn = ", (VALUES 'A' COLLATE unicode_ci) c(ci)";
+        assertThat(assertions.query("SELECT r = ROW(ci) FROM (SELECT ROW('a')) t(r)" + ciColumn))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT r = ROW(ci) FROM (SELECT ROW('a' COLLATE unicode_ci)) t(r)" + ciColumn))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT r[1] = 'A' FROM (SELECT ROW(x) FROM %s) t(r)".formatted(NONE_COLUMN)))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT ARRAY['a' COLLATE unicode] UNION SELECT ARRAY['b' COLLATE unicode_ci]"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT CAST(x AS array(varchar)) FROM (SELECT ARRAY['a' COLLATE unicode] UNION ALL SELECT ARRAY['b' COLLATE unicode_ci]) t(x)"))
+                .failure().hasErrorCode(COLLATION_MISMATCH).hasMessageContaining("Explicit collations");
+        assertThat(assertions.query("SELECT CAST(x AS array(varchar)) FROM (SELECT ARRAY[u] FROM (VALUES 'a' COLLATE unicode) v(u) UNION ALL SELECT ARRAY[ci] FROM (VALUES 'b' COLLATE unicode_ci) w(ci)) t(x)"))
+                .matches("VALUES ARRAY[CAST('a' AS varchar)], ARRAY[CAST('b' AS varchar)]");
+        // SELECT DISTINCT * compares every column
+        assertThat(assertions.query("SELECT DISTINCT * FROM " + NONE_COLUMN))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT count(*) FROM (SELECT DISTINCT * FROM (SELECT 'a' COLLATE unicode_ci x UNION ALL SELECT 'A'))"))
+                .matches("VALUES BIGINT '1'");
+    }
+
+    @Test
+    public void testValues()
+    {
+        assertThat(assertions.query("SELECT COLLATION FOR (x) FROM (VALUES 'a' COLLATE unicode, 'b') t(x)"))
+                .matches("VALUES varchar 'unicode', varchar 'unicode'");
+        assertThat(assertions.query("SELECT COLLATION FOR (y) FROM (VALUES (1, 'a'), (2, 'b' COLLATE unicode)) t(x, y)"))
+                .matches("VALUES varchar 'unicode', varchar 'unicode'");
+        assertThat(assertions.query("SELECT count(*) FROM (VALUES 'Alice' COLLATE unicode_ci, 'ALICE') t(x) WHERE x = 'alice'"))
+                .matches("VALUES BIGINT '2'");
+        // a reference to an uncollated VALUES column of literals is implicit
+        assertThat(assertions.query("SELECT COLLATION FOR (x) FROM (SELECT x FROM (VALUES 'a', 'b') v(x) UNION ALL SELECT u FROM (VALUES 'a' COLLATE unicode) w(u)) t(x)"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT x FROM (VALUES 'a' COLLATE unicode, 'b' COLLATE unicode_ci) t(x)"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        // rows of different implicit collations combine without a collation
+        String implicitRows = "(VALUES ('a' COLLATE unicode, 'b' COLLATE unicode_ci)) s(u, ci) CROSS JOIN LATERAL (VALUES u, ci) t(x)";
+        assertThat(assertions.query("SELECT COLLATION FOR (x) FROM " + implicitRows))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT x = 'a' FROM " + implicitRows))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
     }
 
     @Test
@@ -398,6 +652,8 @@ public class TestCollateExpression
     private static final String COLUMNS = " FROM (VALUES ('a' COLLATE unicode, 'b' COLLATE unicode_ci, 1)) t(u, ci, x)";
     private static final String NONE_ARRAY = "ARRAY[u, ci]";
     private static final String NONE_VALUE = "CASE WHEN true THEN u ELSE ci END";
+    // a relation whose column x has derivation none
+    private static final String NONE_COLUMN = "(SELECT %s x%s)".formatted(NONE_VALUE, COLUMNS);
 
     @Test
     public void testCompositeValuesWithoutCollation()
@@ -885,6 +1141,20 @@ public class TestCollateExpression
                 .matches("VALUES true");
         // a lambda computed only from literals yields like a literal
         assertThat(assertions.query("SELECT name = upper('alice'), name = transform(ARRAY[1], n -> upper('alice'))[1] FROM (VALUES 'Alice' COLLATE unicode_ci) t(name)"))
+                .matches("VALUES (true, true)");
+    }
+
+    @Test
+    public void testExcludeColumnsKeepsDerivations()
+    {
+        String source = "WITH src AS (SELECT CASE WHEN true THEN ci ELSE plain END AS k, ci, 1 AS unused FROM (VALUES ('a' COLLATE unicode_ci, CAST('b' AS varchar))) AS t(ci, plain)) ";
+        String excluded = " FROM TABLE(system.builtin.exclude_columns(INPUT => TABLE(src), COLUMNS => DESCRIPTOR(unused)))";
+        // the retained columns keep their derivations, as a projection of them does
+        assertThat(assertions.query(source + "SELECT k = 'A' FROM src"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query(source + "SELECT k = 'A'" + excluded))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query(source + "SELECT ci = 'A', k COLLATE unicode_ci = 'A'" + excluded))
                 .matches("VALUES (true, true)");
     }
 

@@ -424,6 +424,8 @@ public class ExpressionAnalyzer
     // the shapes of the values each lambda's parameters receive
     private final Map<NodeRef<LambdaExpression>, List<CollationShape>> lambdaArgumentShapes = new LinkedHashMap<>();
     private final Map<NodeRef<LambdaArgumentDeclaration>, CollationShape> lambdaParameterShapes = new LinkedHashMap<>();
+    // the shapes of the columns of subqueries
+    private final Map<NodeRef<SubqueryExpression>, List<CollationShape>> scalarSubqueryShapes = new LinkedHashMap<>();
 
     private static final Set<OperatorType> COMPARISON_OPERATORS = ImmutableSet.of(
             OperatorType.EQUAL,
@@ -625,6 +627,16 @@ public class ExpressionAnalyzer
     public Map<NodeRef<Expression>, Type> getExpressionCoercions()
     {
         return unmodifiableMap(expressionCoercions);
+    }
+
+    /// The shapes of expressions whose strings' derivations are not implicit from their type: an
+    /// explicitly collated string, a string computed only from literals, which is coercible, and
+    /// one combining different implicit collations, which has derivation none. A relation field
+    /// keeps them, as the select output's declared type (ISO/IEC 9075-2 7.16 SR 16), until a
+    /// reference to the column makes them implicit.
+    public Map<NodeRef<Expression>, CollationShape> getFieldCollations()
+    {
+        return unmodifiableMap(collationDerivations);
     }
 
     /// The expressions with a string that has no collation because it combines different implicit
@@ -1110,6 +1122,12 @@ public class ExpressionAnalyzer
             ResolvedField previous = columnReferences.put(NodeRef.of(node), resolvedField);
             checkState(previous == null, "%s already known to refer to %s", node, previous);
 
+            // a reference to a column is implicit with its collation; a field combining implicit
+            // collations keeps derivation none
+            field.getCollation()
+                    .map(CollationShape::asReference)
+                    .filter(shape -> !shape.equals(CollationShapes.implicit(field.getType())))
+                    .ifPresent(shape -> collationDerivations.put(NodeRef.of(node), shape));
             return setExpressionType(node, field.getType());
         }
 
@@ -5129,8 +5147,16 @@ public class ExpressionAnalyzer
             Type type = analyzeSubquery(node, context);
 
             // the implied type of a scalar subquery is that of the unique field in the single-column row
+            List<CollationShape> fieldShapes = scalarSubqueryShapes.getOrDefault(NodeRef.of(node), ImmutableList.of());
             if (type instanceof RowType rowType && rowType.getFields().size() == 1) {
                 type = rowType.getFieldTypes().getFirst();
+                if (fieldShapes.size() == 1) {
+                    // a scalar subquery is a reference to its column: a literal column is implicit
+                    recordShape(node, fieldShapes.getFirst(), type);
+                }
+            }
+            else if (fieldShapes.size() == ((RowType) type).getFields().size()) {
+                recordShape(node, new RowShape(fieldShapes), type);
             }
 
             setExpressionType(node, type);
@@ -5204,6 +5230,9 @@ public class ExpressionAnalyzer
             }
 
             sourceFields.addAll(queryScope.getRelationType().getVisibleFields());
+            scalarSubqueryShapes.put(NodeRef.of(node), queryScope.getRelationType().getVisibleFields().stream()
+                    .map(field -> field.getCollation().map(CollationShape::asSubqueryValue).orElseGet(() -> CollationShapes.implicit(field.getType())))
+                    .collect(toImmutableList()));
             return RowType.from(fields.build());
         }
 
@@ -5247,8 +5276,15 @@ public class ExpressionAnalyzer
                     .withParent(context.getScope())
                     .build();
 
-            List<RowType.Field> fields = analyzer.analyze(node.getSubquery(), subqueryScope)
-                    .getRelationType()
+            RelationType relationType = analyzer.analyze(node.getSubquery(), subqueryScope).getRelationType();
+            // UNIQUE groups the subquery's rows (ISO/IEC 9075-2 9.12), so every string column needs a collation
+            for (Field field : relationType.getAllFields()) {
+                Optional<Collated> none = field.getCollation().flatMap(CollationShape::firstNone);
+                if (none.isPresent()) {
+                    throw collationMismatch(node, new CollationConflictException(Derivation.IMPLICIT, none.get().conflicting()));
+                }
+            }
+            List<RowType.Field> fields = relationType
                     .getAllFields().stream()
                     .map(field -> field.getName()
                             .map(name -> RowType.field(name, field.getType()))
@@ -6701,6 +6737,7 @@ public class ExpressionAnalyzer
         analysis.addCaseOperandComparisonTypes(analyzer.getCaseOperandComparisonTypes());
         analysis.addBetweenOperandComparisonTypes(analyzer.getBetweenOperandComparisonTypes());
         analysis.addUncollatedExpressions(analyzer.getUncollatedExpressions());
+        analysis.addFieldCollations(analyzer.getFieldCollations());
         analysis.addFrameBoundCalculations(analyzer.getFrameBoundCalculations());
         analyzer.getResolvedFunctions().forEach((key, value) -> analysis.addResolvedFunction(key.getNode(), value, session.getUser()));
         analyzer.getMethodCallReceivers().forEach((key, value) -> analysis.addMethodCallReceiver(key.getNode(), value));
