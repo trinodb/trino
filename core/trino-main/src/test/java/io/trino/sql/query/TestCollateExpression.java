@@ -467,6 +467,42 @@ public class TestCollateExpression
                 .failure().hasErrorCode(COLLATION_MISMATCH);
         assertThat(assertions.query("SELECT 'ALICE' COLLATE unicode_ci IN (SELECT 'alice' COLLATE unicode_ci)"))
                 .matches("VALUES true");
+        // a subquery's rows are compared with the value under the determined collation
+        assertThat(assertions.query("SELECT 'ALICE' COLLATE unicode_ci IN (SELECT 'alice')"))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT 'ALICE' IN (SELECT 'alice' COLLATE unicode_ci)"))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT 'ALICE' IN (SELECT 'alice')"))
+                .matches("VALUES false");
+        // a reference to a literal column of a relation is implicit, so it does not yield
+        assertThat(assertions.query("SELECT ci IN (SELECT x FROM (VALUES 'alice', 'bob') t(x)) FROM (VALUES 'ALICE' COLLATE unicode_ci) c(ci)"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query("SELECT ci IN (SELECT x COLLATE unicode_ci FROM (VALUES 'alice', 'bob') t(x)) FROM (VALUES 'ALICE' COLLATE unicode_ci) c(ci)"))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT count(*) FROM (VALUES 'Alice', 'ALICE', 'carol') v(x) WHERE x COLLATE unicode_ci IN (SELECT 'alice')"))
+                .matches("VALUES BIGINT '2'");
+        assertThat(assertions.query("SELECT count(*) FROM (VALUES 'Alice', 'ALICE', 'carol') v(x) WHERE x COLLATE unicode_ci NOT IN (SELECT 'alice')"))
+                .matches("VALUES BIGINT '1'");
+        // quantified comparisons and rows of several columns
+        assertThat(assertions.query("SELECT 'ALICE' COLLATE unicode_ci = ANY (SELECT 'alice')"))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT 'b' COLLATE unicode_ci > ALL (SELECT x FROM (VALUES 'A', 'a') t(x))"))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT ROW(1, 'ALICE' COLLATE unicode_ci) IN (SELECT 1, 'alice')"))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT ROW(1, 'ALICE' COLLATE unicode_ci) MATCH (VALUES (1, 'alice'))"))
+                .matches("VALUES true");
+        // collations that cannot be determined
+        assertThat(assertions.query("SELECT u IN (SELECT ci FROM (VALUES 'a' COLLATE unicode_ci) s(ci)) FROM (VALUES 'a' COLLATE unicode) c(u)"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        // a subquery column keeps its explicit collation (7.19 SR 7, 8.9 SR 1), so two explicit
+        // collations conflict, and an explicit one decides against an implicit one
+        assertThat(assertions.query("SELECT 'A' COLLATE unicode_ci IN (SELECT 'a' COLLATE unicode)"))
+                .failure().hasErrorCode(COLLATION_MISMATCH).hasMessageContaining("Explicit collations");
+        assertThat(assertions.query("SELECT 'A' COLLATE unicode_ci = ANY (SELECT 'a' COLLATE unicode)"))
+                .failure().hasErrorCode(COLLATION_MISMATCH).hasMessageContaining("Explicit collations");
+        assertThat(assertions.query("SELECT u IN (SELECT 'A' COLLATE unicode_ci) FROM (VALUES 'a' COLLATE unicode) t(u)"))
+                .matches("VALUES true");
         // USING compares the key columns under the determined collation
         assertThat(assertions.query("SELECT k FROM (SELECT 'A' COLLATE unicode_ci k) l JOIN (SELECT 'a' COLLATE unicode_ci k) r USING (k)"))
                 .matches("VALUES 'A' COLLATE unicode_ci");
@@ -799,6 +835,21 @@ public class TestCollateExpression
         assertThat(assertions.query("SELECT max(x) = 'B', COLLATION FOR (max(x)) FROM %s".formatted(values)))
                 .matches("VALUES (true, varchar 'unicode_ci')");
         assertThat(assertions.query("SELECT DISTINCT max(x) OVER () = 'B' FROM %s".formatted(values)))
+                .matches("VALUES true");
+    }
+
+    @Test
+    public void testCompositeSubqueries()
+    {
+        // the strings inside composite values are compared with a subquery's under the determined collations
+        assertThat(assertions.query("SELECT ARRAY['A'] IN (SELECT ARRAY['a' COLLATE unicode_ci])"))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT ROW(1, ARRAY['A']) IN (SELECT 1, ARRAY['a' COLLATE unicode_ci])"))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT ARRAY[u] IN (SELECT ARRAY[ci] FROM (VALUES 'a' COLLATE unicode_ci) s(ci)) FROM (VALUES 'a' COLLATE unicode) c(u)"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        // an explicit collation in the subquery decides
+        assertThat(assertions.query("SELECT ARRAY[u] IN (SELECT ARRAY['A' COLLATE unicode_ci]) FROM (VALUES 'a' COLLATE unicode) c(u)"))
                 .matches("VALUES true");
     }
 
