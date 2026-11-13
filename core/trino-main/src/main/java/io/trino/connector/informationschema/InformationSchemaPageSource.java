@@ -63,12 +63,17 @@ import static io.trino.metadata.MetadataListing.listTableColumns;
 import static io.trino.metadata.MetadataListing.listTablePrivileges;
 import static io.trino.metadata.MetadataListing.listTables;
 import static io.trino.spi.security.PrincipalType.USER;
+import static io.trino.spi.type.Collation.UCS_BASIC;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static java.util.Objects.requireNonNull;
 
 public class InformationSchemaPageSource
         implements ConnectorPageSource
 {
+    // the SQL name of the character set of character strings
+    private static final String CHARACTER_SET = "UTF8";
+
     private final Session session;
     private final Metadata metadata;
     private final AccessControl accessControl;
@@ -222,6 +227,9 @@ public class InformationSchemaPageSource
                 case ROLES -> addRolesRecords();
                 case APPLICABLE_ROLES -> addApplicableRolesRecords();
                 case ENABLED_ROLES -> addEnabledRolesRecords();
+                case COLLATIONS -> addCollationsRecords();
+                case CHARACTER_SETS -> addCharacterSetsRecords();
+                case COLLATION_CHARACTER_SET_APPLICABILITY -> addCollationCharacterSetApplicabilityRecords();
             }
         }
         if (!prefixIterator.get().hasNext() || isLimitExhausted()) {
@@ -381,6 +389,34 @@ public class InformationSchemaPageSource
                     grant.getGrantee().getType().toString(),
                     grant.getRoleName(),
                     grant.isGrantable() ? "YES" : "NO");
+            if (isLimitExhausted()) {
+                return;
+            }
+        }
+    }
+
+    // Collations and the character set are not schema objects, so their catalog and schema are null
+    private void addCollationsRecords()
+    {
+        for (String name : collationRegistry().collationNames()) {
+            // every collation compares trailing spaces
+            addRecord(null, null, name, "NO PAD");
+            if (isLimitExhausted()) {
+                return;
+            }
+        }
+    }
+
+    // Character strings have one character set: Unicode, encoded as UTF-8
+    private void addCharacterSetsRecords()
+    {
+        addRecord(null, null, CHARACTER_SET, "UCS", CHARACTER_SET, null, null, UCS_BASIC.name());
+    }
+
+    private void addCollationCharacterSetApplicabilityRecords()
+    {
+        for (String name : collationRegistry().collationNames()) {
+            addRecord(null, null, name, null, null, CHARACTER_SET);
             if (isLimitExhausted()) {
                 return;
             }
