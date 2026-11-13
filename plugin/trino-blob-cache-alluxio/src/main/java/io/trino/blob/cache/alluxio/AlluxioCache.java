@@ -16,9 +16,17 @@ package io.trino.blob.cache.alluxio;
 import alluxio.client.file.CacheContext;
 import alluxio.client.file.URIStatus;
 import alluxio.client.file.cache.CacheManager;
+import alluxio.client.file.cache.CacheManagerOptions;
+import alluxio.client.file.cache.DefaultPageMetaStore;
+import alluxio.client.file.cache.PageMetaStore;
+import alluxio.client.file.cache.PageStore;
+import alluxio.client.file.cache.evictor.CacheEvictor;
+import alluxio.client.file.cache.store.PageStoreOptions;
+import alluxio.client.file.cache.store.PageStoreType;
 import alluxio.conf.AlluxioConfiguration;
 import alluxio.wire.FileInfo;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import com.google.common.hash.HashFunction;
 import com.google.common.hash.Hasher;
 import com.google.common.hash.Hashing;
@@ -28,15 +36,22 @@ import io.opentelemetry.api.trace.Tracer;
 import io.trino.spi.cache.Blob;
 import io.trino.spi.cache.BlobSource;
 import io.trino.spi.cache.CacheKey;
+import io.trino.spi.disk.DiskSpaceManager;
 import jakarta.annotation.PreDestroy;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ExecutorService;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.throwIfInstanceOf;
 import static com.google.common.base.Throwables.throwIfUnchecked;
+import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.Executors.newSingleThreadExecutor;
 
 public class AlluxioCache
 {
@@ -46,15 +61,47 @@ public class AlluxioCache
     private final DataSize pageSize;
     private final CacheManager cacheManager;
     private final AlluxioConfiguration config;
+    private final List<BudgetedPageStoreDir> directories;
+    private final ExecutorService reclaimExecutor = newSingleThreadExecutor(daemonThreadsNamed("alluxio-cache-reclaim"));
 
     @Inject
-    public AlluxioCache(Tracer tracer, AlluxioCacheConfig config)
+    public AlluxioCache(Tracer tracer, AlluxioCacheConfig config, DiskSpaceManager diskSpaceManager)
             throws IOException
     {
         this.tracer = requireNonNull(tracer, "tracer is null");
         this.config = AlluxioConfigurationFactory.create(requireNonNull(config, "config is null"));
         this.pageSize = config.getCachePageSize();
-        this.cacheManager = CacheManager.Factory.create(this.config);
+        requireNonNull(diskSpaceManager, "diskSpaceManager is null");
+
+        CacheManagerOptions options = CacheManagerOptions.create(this.config);
+        List<BudgetedPageStoreDir> directories = new ArrayList<>();
+        try {
+            for (PageStoreOptions pageStoreOptions : options.getPageStoreOptions()) {
+                checkArgument(pageStoreOptions.getType() == PageStoreType.LOCAL, "Unsupported page store type: %s", pageStoreOptions.getType());
+                directories.add(new BudgetedPageStoreDir(
+                        pageStoreOptions,
+                        PageStore.create(pageStoreOptions),
+                        CacheEvictor.create(options.getCacheEvictorOptions()),
+                        diskSpaceManager,
+                        reclaimExecutor));
+            }
+            this.directories = ImmutableList.copyOf(directories);
+            PageMetaStore metaStore = new DefaultPageMetaStore(ImmutableList.copyOf(directories));
+            this.cacheManager = CacheManager.Factory.create(this.config, options, metaStore);
+            directories.forEach(directory -> directory.bind(metaStore, cacheManager));
+        }
+        catch (Throwable e) {
+            closeAllSuppress(e, accounts(directories));
+            reclaimExecutor.shutdownNow();
+            throw e;
+        }
+    }
+
+    private static AutoCloseable[] accounts(List<BudgetedPageStoreDir> directories)
+    {
+        return directories.stream()
+                .map(directory -> (AutoCloseable) () -> directory.getAccount().close())
+                .toArray(AutoCloseable[]::new);
     }
 
     public Optional<Blob> get(CacheKey key, BlobSource source, AlluxioCacheStats statistics)
@@ -104,7 +151,11 @@ public class AlluxioCache
     public void shutdown()
             throws Exception
     {
+        reclaimExecutor.shutdownNow();
         cacheManager.close();
+        for (BudgetedPageStoreDir directory : directories) {
+            directory.getAccount().close();
+        }
     }
 
     private static URIStatus uriStatus(String cacheIdentifier, BlobSource source)

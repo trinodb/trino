@@ -32,6 +32,7 @@ import io.trino.filesystem.cache.CacheFileSystem;
 import io.trino.filesystem.memory.MemoryFileSystemFactory;
 import io.trino.filesystem.tracing.TracingBlobCache;
 import io.trino.filesystem.tracing.TracingFileSystemFactory;
+import io.trino.plugin.base.disk.LocalDiskSpaceManager;
 import io.trino.spi.cache.BlobCache;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.testing.TestingTelemetry;
@@ -96,7 +97,7 @@ public class TestAlluxioCacheFileSystemAccessOperations
                 .setMaxCacheSizes(ImmutableList.of(DataSize.ofBytes(CACHE_SIZE)));
 
         tracingFileSystemFactory = new TracingFileSystemFactory(testingTelemetry.getTracer(), new MemoryFileSystemFactory());
-        alluxioCache = new AlluxioCache(testingTelemetry.getTracer(), configuration);
+        alluxioCache = new AlluxioCache(testingTelemetry.getTracer(), configuration, new LocalDiskSpaceManager());
         BlobCache testBlobCache = new TracingBlobCache(testingTelemetry.getTracer(), testingBlobCache(alluxioCache, new AlluxioCacheStats()));
         fileSystem = new CacheFileSystem(tracingFileSystemFactory.create(ConnectorIdentity.ofUser("hello")), testBlobCache, cacheKeyProvider);
         pageStore = PageStore.create(Iterables.getOnlyElement(PageStoreOptions.create(AlluxioConfigurationFactory.create(configuration))));
