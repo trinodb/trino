@@ -370,6 +370,20 @@ public class TestMemoryConnectorTest
             finally {
                 assertUpdate("DROP VIEW " + view);
             }
+            // a view column must have a collation: it stores its type, which has none for a column
+            // combining different implicit collations, so a reference would compare under the
+            // default collation instead of failing
+            assertQueryFails(
+                    "CREATE VIEW %s AS SELECT CASE WHEN name = 'x' THEN name ELSE plain END c FROM %s".formatted(view, table.getName()),
+                    ".*Collations \\[ucs_basic, unicode_ci\\] of view column c conflict.*");
+            // a COLLATE on the column gives it one
+            assertUpdate("CREATE VIEW %s AS SELECT CASE WHEN name = 'x' THEN name ELSE plain END COLLATE unicode_ci c FROM %s".formatted(view, table.getName()));
+            try {
+                assertQuery("SELECT count(*) FROM %s WHERE c = 'alice'".formatted(view), "VALUES 2");
+            }
+            finally {
+                assertUpdate("DROP VIEW " + view);
+            }
         }
     }
 
