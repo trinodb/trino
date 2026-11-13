@@ -20,6 +20,7 @@ import io.trino.metadata.InternalFunctionBundleFactory;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.GroupByHashPageIndexerFactory;
 import io.trino.operator.NullSafeHashCompiler;
+import io.trino.plugin.base.disk.LocalDiskSpaceManager;
 import io.trino.spi.BlocksHashFactory;
 import io.trino.spi.NodeManager;
 import io.trino.spi.NodeVersion;
@@ -29,6 +30,7 @@ import io.trino.spi.VersionEmbedder;
 import io.trino.spi.cache.ConnectorCacheFactory;
 import io.trino.spi.connector.ConnectorContext;
 import io.trino.spi.connector.MetadataProvider;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.function.FunctionBundleFactory;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.TypeOperators;
@@ -47,6 +49,7 @@ public final class TestingConnectorContext
     private final PageSorter pageSorter = createTestingPageSorter();
     private final FlatHashStrategyCompiler flatHashStrategyCompiler = new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators()));
     private final PageIndexerFactory pageIndexerFactory = new GroupByHashPageIndexerFactory(flatHashStrategyCompiler);
+    private final DiskSpaceManager diskSpaceManager = new LocalDiskSpaceManager();
 
     public TestingConnectorContext()
     {
@@ -122,5 +125,11 @@ public final class TestingConnectorContext
     public ConnectorCacheFactory getCacheFactory()
     {
         return new TestingConnectorCacheFactory();
+    }
+
+    @Override
+    public DiskSpaceManager getDiskSpaceManager()
+    {
+        return diskSpaceManager;
     }
 }

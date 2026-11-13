@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.configuration.secrets.SecretsResolver;
 import io.opentelemetry.api.OpenTelemetry;
+import io.trino.plugin.base.disk.LocalDiskSpaceManager;
 import io.trino.spi.cache.Blob;
 import io.trino.spi.cache.BlobCache;
 import io.trino.spi.cache.BlobCacheManager;
@@ -258,7 +259,7 @@ class TestCacheManagerRegistry
 
     private static CacheManagerRegistry createRegistry(CacheManagerConfig config)
     {
-        return new CacheManagerRegistry(OpenTelemetry.noop(), noopTracer(), new SecretsResolver(ImmutableMap.of()), config);
+        return new CacheManagerRegistry(OpenTelemetry.noop(), noopTracer(), new LocalDiskSpaceManager(), new SecretsResolver(ImmutableMap.of()), config);
     }
 
     private CacheManagerConfig writeConfigFile(String managerName)
