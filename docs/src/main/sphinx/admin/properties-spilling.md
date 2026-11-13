@@ -35,6 +35,8 @@ cause JVM to pause for lengthy periods, causing queries to fail.
 
 If disk space usage ratio of a given spill path is above this threshold,
 this spill path is not eligible for spilling.
+The threshold applies to the whole disk of the spill path. Other users of
+that disk, such as the file system cache, stay within it too.
 
 ## `spiller-threads`
 

@@ -29,6 +29,8 @@ import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.SpillContext;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.BlockEncodingSerde;
+import io.trino.spi.disk.DiskSpaceManager;
+import io.trino.spi.disk.DiskSpaceReservationAccount;
 import io.trino.spi.type.Type;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -37,12 +39,12 @@ import javax.crypto.SecretKey;
 
 import java.io.IOException;
 import java.nio.file.DirectoryStream;
-import java.nio.file.FileStore;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.FeaturesConfig.SPILLER_SPILL_PATH;
@@ -55,7 +57,6 @@ import static java.nio.file.Files.createDirectories;
 import static java.nio.file.Files.createTempFile;
 import static java.nio.file.Files.delete;
 import static java.nio.file.Files.deleteIfExists;
-import static java.nio.file.Files.getFileStore;
 import static java.nio.file.Files.isExecutable;
 import static java.nio.file.Files.isReadable;
 import static java.nio.file.Files.isWritable;
@@ -77,22 +78,28 @@ public class FileSingleStreamSpillerFactory
 
     private final ListeningExecutorService executor;
     private final PagesSerdeFactory serdeFactory;
-    private final List<Path> spillPaths;
+    private final List<SpillDirectory> spillDirectories;
     private final SpillerStats spillerStats;
-    private final double maxUsedSpaceThreshold;
     private final boolean spillEncryptionEnabled;
     private final int spillFileCount;
     private int roundRobinIndex;
     private final NonKeyEvictableLoadingCache<Path, Boolean> spillPathHealthCache;
 
     @Inject
-    public FileSingleStreamSpillerFactory(BlockEncodingSerde blockEncodingSerde, SpillerStats spillerStats, FeaturesConfig featuresConfig, NodeSpillConfig nodeSpillConfig, TaskManagerConfig taskManagerConfig)
+    public FileSingleStreamSpillerFactory(
+            BlockEncodingSerde blockEncodingSerde,
+            SpillerStats spillerStats,
+            DiskSpaceManager diskSpaceManager,
+            FeaturesConfig featuresConfig,
+            NodeSpillConfig nodeSpillConfig,
+            TaskManagerConfig taskManagerConfig)
     {
         this(listeningDecorator(newFixedThreadPool(
                         featuresConfig.getSpillerThreads(),
                         daemonThreadsNamed("binary-spiller-%s"))),
                 requireNonNull(blockEncodingSerde, "blockEncodingSerde is null"),
                 spillerStats,
+                diskSpaceManager,
                 featuresConfig.getSpillerSpillPaths(),
                 Math.min(featuresConfig.getSpillerThreads(), taskManagerConfig.getTaskConcurrency()),
                 featuresConfig.getSpillMaxUsedSpaceThreshold().toDouble(),
@@ -105,6 +112,7 @@ public class FileSingleStreamSpillerFactory
             ListeningExecutorService executor,
             BlockEncodingSerde blockEncodingSerde,
             SpillerStats spillerStats,
+            DiskSpaceManager diskSpaceManager,
             List<Path> spillPaths,
             int spillFileCount,
             double maxUsedSpaceThreshold,
@@ -114,21 +122,12 @@ public class FileSingleStreamSpillerFactory
         this.serdeFactory = createSpillingPagesSerdeFactory(blockEncodingSerde, compressionCodec);
         this.executor = requireNonNull(executor, "executor is null");
         this.spillerStats = requireNonNull(spillerStats, "spillerStats cannot be null");
+        requireNonNull(diskSpaceManager, "diskSpaceManager is null");
         requireNonNull(spillPaths, "spillPaths is null");
-        this.spillPaths = ImmutableList.copyOf(spillPaths);
-        spillPaths.forEach(path -> {
-            try {
-                createDirectories(path);
-            }
-            catch (IOException e) {
-                throw new IllegalArgumentException(format("could not create spill path %s; adjust %s config property or filesystem permissions", path, SPILLER_SPILL_PATH), e);
-            }
-            if (!isAccessible(path)) {
-                throw new IllegalArgumentException(format("spill path %s is not accessible, it must be +rwx; adjust %s config property or filesystem permissions", path, SPILLER_SPILL_PATH));
-            }
-        });
+        this.spillDirectories = spillPaths.stream()
+                .map(path -> openSpillDirectory(diskSpaceManager, path, maxUsedSpaceThreshold))
+                .collect(toImmutableList());
         this.spillFileCount = spillFileCount;
-        this.maxUsedSpaceThreshold = maxUsedSpaceThreshold;
         this.spillEncryptionEnabled = spillEncryptionEnabled;
         this.roundRobinIndex = 0;
 
@@ -138,16 +137,31 @@ public class FileSingleStreamSpillerFactory
                 CacheLoader.from(path -> isAccessible(path) && isSeeminglyHealthy(path)));
     }
 
+    private static SpillDirectory openSpillDirectory(DiskSpaceManager diskSpaceManager, Path path, double maxUsedSpaceThreshold)
+    {
+        try {
+            createDirectories(path);
+        }
+        catch (IOException e) {
+            throw new IllegalArgumentException(format("could not create spill path %s; adjust %s config property or filesystem permissions", path, SPILLER_SPILL_PATH), e);
+        }
+        if (!isAccessible(path)) {
+            throw new IllegalArgumentException(format("spill path %s is not accessible, it must be +rwx; adjust %s config property or filesystem permissions", path, SPILLER_SPILL_PATH));
+        }
+        return new SpillDirectory(path, diskSpaceManager.createReservationAccount("spill", path, maxUsedSpaceThreshold));
+    }
+
     @PostConstruct
     public void cleanupOldSpillFiles()
     {
-        spillPaths.forEach(FileSingleStreamSpillerFactory::cleanupOldSpillFiles);
+        spillDirectories.forEach(directory -> cleanupOldSpillFiles(directory.path()));
     }
 
     @PreDestroy
     public void destroy()
     {
         executor.shutdownNow();
+        spillDirectories.forEach(directory -> directory.account().close());
     }
 
     private static void cleanupOldSpillFiles(Path path)
@@ -173,50 +187,44 @@ public class FileSingleStreamSpillerFactory
     {
         Optional<SecretKey> encryptionKey = spillEncryptionEnabled ? Optional.of(createRandomAesEncryptionKey()) : Optional.empty();
         int spillFileCount = parallelSpill ? this.spillFileCount : 1;
-        ImmutableList.Builder<Path> paths = ImmutableList.builderWithExpectedSize(spillFileCount);
+        ImmutableList.Builder<SpillDirectory> directories = ImmutableList.builderWithExpectedSize(spillFileCount);
         for (int i = 0; i < spillFileCount; i++) {
-            paths.add(getNextSpillPath());
+            directories.add(getNextSpillDirectory());
         }
         return new FileSingleStreamSpiller(
                 serdeFactory,
                 encryptionKey,
                 executor,
-                paths.build(),
+                directories.build(),
                 spillerStats,
                 spillContext,
                 memoryContext,
                 spillPathHealthCache::invalidateAll);
     }
 
-    private synchronized Path getNextSpillPath()
+    private synchronized SpillDirectory getNextSpillDirectory()
     {
-        int spillPathsCount = spillPaths.size();
-        for (int i = 0; i < spillPathsCount; ++i) {
-            int pathIndex = (roundRobinIndex + i) % spillPathsCount;
-            Path path = spillPaths.get(pathIndex);
-            if (hasEnoughDiskSpace(path) && spillPathHealthCache.getUnchecked(path)) {
-                roundRobinIndex = (roundRobinIndex + i + 1) % spillPathsCount;
-                return path;
+        int spillDirectoryCount = spillDirectories.size();
+        for (int i = 0; i < spillDirectoryCount; ++i) {
+            int directoryIndex = (roundRobinIndex + i) % spillDirectoryCount;
+            SpillDirectory directory = spillDirectories.get(directoryIndex);
+            if (hasDiskSpace(directory.account()) && spillPathHealthCache.getUnchecked(directory.path())) {
+                roundRobinIndex = (roundRobinIndex + i + 1) % spillDirectoryCount;
+                return directory;
             }
         }
-        if (spillPaths.isEmpty()) {
+        if (spillDirectories.isEmpty()) {
             throw new TrinoException(OUT_OF_SPILL_SPACE, "No spill paths configured");
         }
         throw new TrinoException(OUT_OF_SPILL_SPACE, "No free or healthy space available for spill");
     }
 
-    private boolean hasEnoughDiskSpace(Path path)
+    private static boolean hasDiskSpace(DiskSpaceReservationAccount account)
     {
-        try {
-            FileStore fileStore = getFileStore(path);
-            return fileStore.getUsableSpace() > fileStore.getTotalSpace() * (1.0 - maxUsedSpaceThreshold);
-        }
-        catch (IOException e) {
-            throw new TrinoException(OUT_OF_SPILL_SPACE, "Cannot determine free space for spill", e);
-        }
+        return account.getAllowedBytes() > account.getReservedBytes();
     }
 
-    private boolean isAccessible(Path path)
+    private static boolean isAccessible(Path path)
     {
         return isReadable(path) && isWritable(path) && isExecutable(path);
     }
