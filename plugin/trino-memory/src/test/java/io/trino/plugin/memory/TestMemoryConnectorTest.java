@@ -370,6 +370,20 @@ public class TestMemoryConnectorTest
             finally {
                 assertUpdate("DROP VIEW " + view);
             }
+            // a view column must have a collation: it stores its type, which has none for a column
+            // combining different implicit collations, so a reference would compare under the
+            // default collation instead of failing
+            assertQueryFails(
+                    "CREATE VIEW %s AS SELECT CASE WHEN name = 'x' THEN name ELSE plain END c FROM %s".formatted(view, table.getName()),
+                    ".*Collations \\[ucs_basic, unicode_ci\\] of view column c conflict.*");
+            // a COLLATE on the column gives it one
+            assertUpdate("CREATE VIEW %s AS SELECT CASE WHEN name = 'x' THEN name ELSE plain END COLLATE unicode_ci c FROM %s".formatted(view, table.getName()));
+            try {
+                assertQuery("SELECT count(*) FROM %s WHERE c = 'alice'".formatted(view), "VALUES 2");
+            }
+            finally {
+                assertUpdate("DROP VIEW " + view);
+            }
         }
     }
 
@@ -390,6 +404,71 @@ public class TestMemoryConnectorTest
         finally {
             assertUpdate("DROP VIEW " + view);
             assertUpdate("DROP TABLE " + source);
+        }
+    }
+
+    @Test
+    public void testViewStaleWhenOutputLosesCollation()
+    {
+        // a CASE whose arms come to have different implicit collations has derivation none, so
+        // the view's stored column no longer has the collation its query produces
+        String source = "test_view_case_source_" + randomNameSuffix();
+        String view = "test_view_case_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE %s (a varchar, b varchar)".formatted(source));
+        assertUpdate("CREATE VIEW %s AS SELECT CASE WHEN a IS NULL THEN b ELSE a END x FROM %s".formatted(view, source));
+        try {
+            assertUpdate("DROP TABLE " + source);
+            assertUpdate("CREATE TABLE %s (a varchar COLLATE unicode_ci, b varchar)".formatted(source));
+            assertQueryFails("SELECT * FROM " + view, ".*View '.*' is stale or in invalid state: column \\[x\\] of type varchar projected from query view at position 0 has different collations.*");
+        }
+        finally {
+            assertUpdate("DROP VIEW " + view);
+            assertUpdate("DROP TABLE " + source);
+        }
+    }
+
+    @Test
+    public void testViewComparesUnderCurrentSourceCollation()
+    {
+        // with unchanged output columns, a view's query is analyzed with its sources' current
+        // collations, so a source that becomes case-insensitive changes the count without the
+        // view becoming stale
+        String source = "test_view_reanalysis_source_" + randomNameSuffix();
+        String view = "test_view_reanalysis_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE %s (name varchar)".formatted(source));
+        assertUpdate("INSERT INTO %s VALUES 'alice', 'ALICE'".formatted(source), 2);
+        assertUpdate("CREATE VIEW %s AS SELECT count(DISTINCT name) c FROM %s".formatted(view, source));
+        try {
+            assertQuery("SELECT * FROM " + view, "VALUES 2");
+            assertUpdate("DROP TABLE " + source);
+            assertUpdate("CREATE TABLE %s (name varchar COLLATE unicode_ci)".formatted(source));
+            assertUpdate("INSERT INTO %s VALUES 'alice', 'ALICE'".formatted(source), 2);
+            assertQuery("SELECT * FROM " + view, "VALUES 1");
+        }
+        finally {
+            assertUpdate("DROP VIEW " + view);
+            assertUpdate("DROP TABLE " + source);
+        }
+    }
+
+    @Test
+    public void testUnionAllOfEqualCollatedConstants()
+    {
+        // constants equal under a collation are not the same value, so a union of scan-backed
+        // branches projecting 'A' and 'a' plans and returns both spellings
+        String table = "test_union_constants_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE %s (id bigint)".formatted(table));
+        assertUpdate("INSERT INTO %s VALUES 1".formatted(table), 1);
+        try {
+            assertQuery(
+                    "SELECT CAST(n AS varchar) FROM (SELECT 'A' COLLATE unicode_ci n FROM %1$s UNION ALL SELECT 'a' COLLATE unicode_ci FROM %1$s)".formatted(table),
+                    "VALUES 'A', 'a'");
+            assertQuery(
+                    "SELECT count(*), count(DISTINCT n) FROM (SELECT 'A' COLLATE unicode_ci n FROM %1$s UNION ALL SELECT 'a' COLLATE unicode_ci FROM %1$s)".formatted(table),
+                    "VALUES (2, 1)");
+        }
+        finally {
+            assertUpdate("DROP TABLE " + table);
         }
     }
 

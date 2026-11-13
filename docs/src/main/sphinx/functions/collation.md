@@ -49,7 +49,7 @@ SELECT u_name = ci_name FROM t;                        -- error
 SELECT u_name = ci_name COLLATE unicode_ci FROM t;     -- compares under unicode_ci
 ```
 
-Combining values, as in `CASE`, `COALESCE`, or `ARRAY[...]`, combines their
+Combining values, as in `CASE`, `COALESCE`, `UNION`, or `ARRAY[...]`, combines their
 collations the same way, and strings of different implicit collations combine into a
 value with derivation none. Such a value can be returned or stored. In a comparison it
 takes no part, so it is compared under the collation of the other operand; comparing it
@@ -95,8 +95,41 @@ result does not derive from its arguments' text, such as `typeof`, returns the d
 collation. Aggregate functions such as `max` and `listagg` return their argument's collation,
 and `max_by(value, key)` returns the value's.
 
-Trino departs from the SQL standard in one respect: the standard makes literals
-implicit in the default collation, which would make `ci_value = 'abc'` an error.
+A literal yields only where it is written. Any other string of the default collation
+is implicit, so it conflicts with a collated string, whether it is a column of a table,
+of a view, or of a subquery or `WITH` query, or a cast:
+
+```sql
+-- ci_name is unicode_ci, plain_name has the default collation
+SELECT ci_name = 'Alice' FROM t;                                       -- unicode_ci
+SELECT ci_name = CAST('Alice' AS varchar) FROM t;                      -- error
+SELECT ci_name = plain_name FROM t;                                    -- error
+WITH names AS (SELECT 'Alice' AS name)
+SELECT ci_name = names.name FROM t, names;                             -- error
+SELECT ci_name = (SELECT 'Alice') FROM t;                              -- error
+SELECT ci_name IN (VALUES 'Alice') FROM t;                             -- error
+SELECT COLLATION FOR (CASE WHEN flag THEN ci_name ELSE 'Alice' END) FROM t;  -- unicode_ci
+```
+
+An explicit collation lasts until a column is referenced by name. The rows of `UNION`,
+`INTERSECT`, `EXCEPT`, and `VALUES` combine their explicit collations, which must agree, and
+a scalar or `IN` subquery keeps the explicit collation of its column; a reference to a column
+of a subquery or `WITH` query is implicit:
+
+```sql
+SELECT 'a' COLLATE unicode UNION ALL SELECT 'b' COLLATE unicode_ci;   -- error
+SELECT ci_name = (SELECT 'Alice' COLLATE unicode) FROM t;             -- unicode
+SELECT ci_name = x FROM t, (SELECT 'Alice' COLLATE unicode) s(x);     -- error
+```
+
+A parameter of a prepared statement yields like a literal, including a null string
+parameter, which JDBC sends as `CAST(NULL AS varchar)`; a parameter value with `COLLATE`
+keeps its collation. Use `COLLATE` to compare under a collation in any of the forms above,
+as in `ci_name = names.name COLLATE unicode_ci`.
+
+Literals yielding is a departure from the SQL standard, which makes literals implicit
+in the default collation: `ci_name = 'Alice'` would be an error, and the `CASE` above
+would have derivation none.
 
 (collation-for)=
 ## COLLATION FOR

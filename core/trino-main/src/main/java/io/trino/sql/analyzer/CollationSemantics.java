@@ -176,11 +176,23 @@ public final class CollationSemantics
             };
         }
 
-        /// The shape of a relation field: an explicit collation of a select item becomes the
-        /// column's implicit collation.
-        default CollationShape asField()
+        /// The shape of a reference to a relation column by name: implicit with the column's
+        /// collation (ISO/IEC 9075-2 6.6 SR 18), whether the column was explicit or, for a column
+        /// computed only from literals, coercible, as a stored column or a view's column is. A
+        /// string with derivation none keeps it.
+        default CollationShape asReference()
         {
-            return map(collated -> collated.derivation() == Derivation.EXPLICIT ? Collated.implicit(collated.collation()) : collated);
+            return map(collated -> collated.derivation() == Derivation.EXPLICIT || collated.derivation() == Derivation.COERCIBLE
+                    ? Collated.implicit(collated.collation())
+                    : collated);
+        }
+
+        /// The shape of a subquery's value: its output column's declared type, including an
+        /// explicit derivation (7.19 SR 5, 7). A literal yields only where it is written, so a
+        /// coercible string becomes implicit.
+        default CollationShape asSubqueryValue()
+        {
+            return map(collated -> collated.derivation() == Derivation.COERCIBLE ? Collated.implicit(collated.collation()) : collated);
         }
     }
 
