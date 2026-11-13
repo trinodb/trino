@@ -45,6 +45,7 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.trino.metadata.MetadataUtil.createQualifiedObjectName;
 import static io.trino.spi.StandardErrorCode.TABLE_NOT_FOUND;
+import static io.trino.sql.analyzer.CollationShapes.checkViewColumnCollations;
 import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
 import static java.util.Objects.requireNonNull;
 
@@ -128,6 +129,7 @@ public class RefreshViewTask
                         .filter(viewColumn -> viewColumn.comment().isPresent())
                         .collect(toImmutableMap(ViewColumn::name, viewColumn -> viewColumn.comment().get()));
 
+        checkViewColumnCollations(refreshView, analysis.getOutputDescriptor(viewDefinitionSql));
         List<ViewColumn> columns = analysis.getOutputDescriptor(viewDefinitionSql)
                 .getVisibleFields().stream()
                 .map(field -> ViewColumn.fromType(field.getName().get(), field.getType(), Optional.ofNullable(columnComments.get(field.getName().get()))))
