@@ -130,7 +130,7 @@ SELECT COLLATION FOR (CASE WHEN flag THEN ci_name ELSE 'Alice' END) FROM t;  -- 
 
 An explicit collation lasts until a column is referenced by name. The rows of `UNION`,
 `INTERSECT`, `EXCEPT`, and `VALUES` combine their explicit collations, which must agree, and
-a scalar subquery keeps the explicit collation of its column; a reference to a column
+a scalar or `IN` subquery keeps the explicit collation of its column; a reference to a column
 of a subquery or `WITH` query is implicit:
 
 ```sql
