@@ -42,6 +42,7 @@ import io.trino.spi.block.SqlRow;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.connector.ConnectorPageSink;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.LongTimestamp;
@@ -156,9 +157,11 @@ public class IcebergPageSink
     private final Integer sortingFileWriterMaxOpenFiles;
     private final TrinoFileSystem tempFileSystem;
     private final Location tempDirectory;
+    private final Optional<Path> localTempDirectory;
     private final TypeManager typeManager;
     private final PageSorter pageSorter;
     private final IcebergWriterCloser writerCloser;
+    private final DiskSpaceManager diskSpaceManager;
     private final List<Type> columnTypes;
     // Per sort field: index path from root struct to the leaf field (e.g. [1, 0] for top.nested)
     private final List<List<Integer>> sortIndexPaths;
@@ -197,6 +200,7 @@ public class IcebergPageSink
             Optional<String> sortedWritingLocalStagingPath,
             TypeManager typeManager,
             PageSorter pageSorter,
+            DiskSpaceManager diskSpaceManager,
             Executor writerCloseExecutor)
     {
         requireNonNull(partitionColumns, "partitionColumns is null");
@@ -228,6 +232,7 @@ public class IcebergPageSink
                 ? directExecutor()
                 : writerCloseExecutor;
         this.writerCloser = new IcebergWriterCloser(closeExecutor, this::commitWriter);
+        this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
         this.columnTypes = getTopLevelColumns(outputSchema, typeManager).stream()
                 .map(IcebergColumnHandle::getType)
                 .collect(toImmutableList());
@@ -252,10 +257,12 @@ public class IcebergPageSink
             this.tempFileSystem = new LocalFileSystem(Path.of("/"));
             String stagingPath = sortedWritingLocalStagingPath.get().replace("${USER}", session.getIdentity().getUser());
             this.tempDirectory = createLocalSchemeIfAbsent(stagingPath);
+            this.localTempDirectory = Optional.of(Path.of("/").resolve(tempDirectory.path()));
         }
         else {
             this.tempFileSystem = fileSystem;
             this.tempDirectory = Location.of(locationProvider.newDataLocation("trino-tmp-files"));
+            this.localTempDirectory = Optional.empty();
         }
 
         if (sortedWritingEnabled) {
@@ -609,7 +616,9 @@ public class IcebergPageSink
                         sortIndexPaths,
                         sortFields,
                         pageSorter,
-                        typeManager.getTypeOperators());
+                        typeManager.getTypeOperators(),
+                        localTempDirectory,
+                        diskSpaceManager);
                 writer = new WriteContext(sortedFileWriter, outputPath, partitionData);
             }
             else {

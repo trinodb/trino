@@ -21,6 +21,7 @@ import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.memory.MemoryFileSystem;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndexPageSorter;
+import io.trino.plugin.base.disk.LocalDiskSpaceManager;
 import io.trino.spi.Page;
 import io.trino.spi.PageSorter;
 import io.trino.spi.block.LongArrayBlock;
@@ -64,7 +65,9 @@ public class TestSortingFileWriter
                 ImmutableList.of(ASC_NULLS_FIRST),
                 pageSorter,
                 new TypeOperators(),
-                ImmutableList.of());
+                ImmutableList.of(),
+                Optional.empty(),
+                new LocalDiskSpaceManager());
         long emptyMemoryUsage = writer.getMemoryUsage();
 
         for (int i = 0; i < 100; i++) {

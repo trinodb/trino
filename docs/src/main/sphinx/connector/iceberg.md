@@ -245,7 +245,9 @@ implementation is used:
      The `${USER}` placeholder can be used to use a different
      location for each user. When this property is not configured, the target 
      storage will be used for staging while writing to sorted tables which can
-     be inefficient when writing to object stores like S3.
+     be inefficient when writing to object stores like S3. Temporary files on
+     local disk count against the disk space shared with spilling and the file
+     system cache on the worker.
   -  
 * - `iceberg.allowed-extra-properties`
   -  List of extra properties that are allowed to be set on Iceberg tables.

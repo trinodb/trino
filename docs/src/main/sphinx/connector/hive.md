@@ -250,6 +250,8 @@ Hive connector documentation.
     utilize this path for staging temporary files during sorting operation. When
     disabled, the target storage will be used for staging while writing sorted
     tables which can be inefficient when writing to object stores like S3.
+    Temporary files on local disk count against the disk space shared with
+    spilling and the file system cache on the worker.
   - `true`
 * - `hive.temporary-staging-directory-path`
   - Controls the location of temporary staging directory that is used for write

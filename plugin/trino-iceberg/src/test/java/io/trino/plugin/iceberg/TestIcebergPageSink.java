@@ -25,6 +25,7 @@ import io.trino.filesystem.memory.MemoryFileSystemFactory;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.GroupByHashPageIndexerFactory;
 import io.trino.operator.NullSafeHashCompiler;
+import io.trino.plugin.base.disk.LocalDiskSpaceManager;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.RollbackAction;
 import io.trino.plugin.hive.orc.OrcReaderConfig;
@@ -500,6 +501,7 @@ final class TestIcebergPageSink
                 Optional.empty(),
                 TESTING_TYPE_MANAGER,
                 PAGE_SORTER,
+                new LocalDiskSpaceManager(),
                 writerCloseExecutor);
     }
 

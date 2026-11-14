@@ -44,6 +44,7 @@ import io.trino.spi.PageSorter;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
@@ -139,6 +140,7 @@ public class HiveWriterFactory
     private final int maxOpenSortFiles;
     private final boolean sortedWritingTempStagingPathEnabled;
     private final String sortedWritingTempStagingPath;
+    private final DiskSpaceManager diskSpaceManager;
     private final InsertExistingPartitionsBehavior insertExistingPartitionsBehavior;
 
     private final ConnectorSession session;
@@ -171,7 +173,8 @@ public class HiveWriterFactory
             ConnectorSession session,
             HiveWriterStats hiveWriterStats,
             boolean sortedWritingTempStagingPathEnabled,
-            String sortedWritingTempStagingPath)
+            String sortedWritingTempStagingPath,
+            DiskSpaceManager diskSpaceManager)
     {
         this.fileWriterFactories = ImmutableSet.copyOf(requireNonNull(fileWriterFactories, "fileWriterFactories is null"));
         this.fileSystem = fileSystemFactory.create(session);
@@ -195,6 +198,7 @@ public class HiveWriterFactory
         this.maxOpenSortFiles = maxOpenSortFiles;
         this.sortedWritingTempStagingPathEnabled = sortedWritingTempStagingPathEnabled;
         this.sortedWritingTempStagingPath = requireNonNull(sortedWritingTempStagingPath, "sortedWritingTempStagingPath is null");
+        this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
         this.insertExistingPartitionsBehavior = getInsertExistingPartitionsBehavior(session);
 
         // divide input columns into partition and data columns
@@ -489,6 +493,7 @@ public class HiveWriterFactory
 
         if (!sortedBy.isEmpty()) {
             TrinoFileSystem tempFileSystem = fileSystem;
+            Optional<Path> localTempDirectory = Optional.empty();
             Location tempFilePath;
             if (sortedWritingTempStagingPathEnabled) {
                 String stagingPath = sortedWritingTempStagingPath.replace("${USER}", session.getIdentity().getUser());
@@ -496,6 +501,7 @@ public class HiveWriterFactory
                 if (isLocalDiskLocation(tempPrefix)) {
                     // Local staging writes to the configured path on this node's disk
                     tempFileSystem = new LocalFileSystem(Path.of("/"));
+                    localTempDirectory = Optional.of(Path.of("/").resolve(tempPrefix.path()));
                 }
                 tempFilePath = tempPrefix.appendPath(".tmp-sort.%s.%s".formatted(path.parentDirectory().fileName(), path.fileName()));
             }
@@ -534,7 +540,9 @@ public class HiveWriterFactory
                     sortOrders,
                     pageSorter,
                     typeManager.getTypeOperators(),
-                    ImmutableList.of());
+                    ImmutableList.of(),
+                    localTempDirectory,
+                    diskSpaceManager);
         }
 
         return new HiveWriter(
@@ -574,7 +582,9 @@ public class HiveWriterFactory
                 sortOrders,
                 pageSorter,
                 typeManager.getTypeOperators(),
-                ImmutableList.of());
+                ImmutableList.of(),
+                Optional.empty(),
+                diskSpaceManager);
     }
 
     private void validateSchema(Optional<String> partitionName, Map<String, String> schema)

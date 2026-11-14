@@ -25,6 +25,7 @@ import io.trino.operator.GroupByHashPageIndexerFactory;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndexPageSorter;
+import io.trino.plugin.base.disk.LocalDiskSpaceManager;
 import io.trino.plugin.geospatial.GeometryType;
 import io.trino.spi.BlocksHashFactory;
 import io.trino.spi.NodeManager;
@@ -33,6 +34,7 @@ import io.trino.spi.PageSorter;
 import io.trino.spi.VersionEmbedder;
 import io.trino.spi.connector.ConnectorContext;
 import io.trino.spi.connector.MetadataProvider;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.TypeOperators;
 import io.trino.type.InternalTypeManager;
@@ -113,5 +115,11 @@ public class TestingPostgreSqlConnectorContext
     public BlocksHashFactory getBlocksHashFactory()
     {
         return flatHashStrategyCompiler.createBlocksHashFactory();
+    }
+
+    @Override
+    public DiskSpaceManager getDiskSpaceManager()
+    {
+        return new LocalDiskSpaceManager();
     }
 }
