@@ -1171,6 +1171,14 @@ public class ClassLoaderSafeConnectorMetadata
     }
 
     @Override
+    public Optional<ConnectorTableHandle> applyPartitionValuesScan(ConnectorSession session, ConnectorTableHandle handle, Set<ColumnHandle> columns)
+    {
+        try (ThreadContextClassLoader _ = new ThreadContextClassLoader(classLoader)) {
+            return delegate.applyPartitionValuesScan(session, handle, columns);
+        }
+    }
+
+    @Override
     public Optional<TableFunctionApplicationResult<ConnectorTableHandle>> applyTableFunction(ConnectorSession session, ConnectorTableFunctionHandle handle)
     {
         try (ThreadContextClassLoader _ = new ThreadContextClassLoader(classLoader)) {

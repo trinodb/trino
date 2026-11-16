@@ -166,6 +166,7 @@ public class MockConnector
     private final MockConnectorFactory.ApplyJoin applyJoin;
     private final MockConnectorFactory.ApplyTopN applyTopN;
     private final MockConnectorFactory.ApplyFilter applyFilter;
+    private final MockConnectorFactory.ApplyPartitionValuesScan applyPartitionValuesScan;
     private final MockConnectorFactory.ApplyTableFunction applyTableFunction;
     private final MockConnectorFactory.ApplyTableScanRedirect applyTableScanRedirect;
     private final BiFunction<ConnectorSession, SchemaTableName, Optional<CatalogSchemaTableName>> redirectTable;
@@ -230,6 +231,7 @@ public class MockConnector
             ApplyJoin applyJoin,
             ApplyTopN applyTopN,
             ApplyFilter applyFilter,
+            MockConnectorFactory.ApplyPartitionValuesScan applyPartitionValuesScan,
             ApplyTableFunction applyTableFunction,
             ApplyTableScanRedirect applyTableScanRedirect,
             BiFunction<ConnectorSession, SchemaTableName, Optional<CatalogSchemaTableName>> redirectTable,
@@ -293,6 +295,7 @@ public class MockConnector
         this.applyJoin = requireNonNull(applyJoin, "applyJoin is null");
         this.applyTopN = requireNonNull(applyTopN, "applyTopN is null");
         this.applyFilter = requireNonNull(applyFilter, "applyFilter is null");
+        this.applyPartitionValuesScan = requireNonNull(applyPartitionValuesScan, "applyPartitionValuesScan is null");
         this.applyTableFunction = requireNonNull(applyTableFunction, "applyTableFunction is null");
         this.applyTableScanRedirect = requireNonNull(applyTableScanRedirect, "applyTableScanRedirection is null");
         this.redirectTable = requireNonNull(redirectTable, "redirectTable is null");
@@ -565,6 +568,12 @@ public class MockConnector
         public Optional<ConstraintApplicationResult<ConnectorTableHandle>> applyFilter(ConnectorSession session, ConnectorTableHandle handle, Constraint constraint)
         {
             return applyFilter.apply(session, handle, constraint);
+        }
+
+        @Override
+        public Optional<ConnectorTableHandle> applyPartitionValuesScan(ConnectorSession session, ConnectorTableHandle handle, Set<ColumnHandle> columns)
+        {
+            return applyPartitionValuesScan.apply(session, handle, columns);
         }
 
         @Override

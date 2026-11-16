@@ -597,6 +597,11 @@ public interface Metadata
             List<SortItem> sortItems,
             Map<String, ColumnHandle> assignments);
 
+    default Optional<TableHandle> applyPartitionValuesScan(Session session, TableHandle handle, Set<ColumnHandle> columns)
+    {
+        return Optional.empty();
+    }
+
     Optional<TableFunctionApplicationResult<TableHandle>> applyTableFunction(Session session, TableFunctionHandle handle);
 
     default void validateScan(Session session, TableHandle table) {}

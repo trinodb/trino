@@ -79,10 +79,10 @@ public class MetadataQueryOptimizer
     @Override
     public PlanNode optimize(PlanNode plan, Context context)
     {
-        if (!SystemSessionProperties.isOptimizeMetadataQueries(context.session())) {
-            return plan;
-        }
-        return SimplePlanRewriter.rewriteWith(new Optimizer(context.session(), plannerContext, context.idAllocator()), plan, null);
+        return SimplePlanRewriter.rewriteWith(
+                new Optimizer(context.session(), plannerContext, context.idAllocator(), SystemSessionProperties.isOptimizeMetadataQueries(context.session())),
+                plan,
+                null);
     }
 
     private static class Optimizer
@@ -91,21 +91,20 @@ public class MetadataQueryOptimizer
         private final PlanNodeIdAllocator idAllocator;
         private final Session session;
         private final PlannerContext plannerContext;
+        private final boolean replaceWithValues;
 
-        private Optimizer(Session session, PlannerContext plannerContext, PlanNodeIdAllocator idAllocator)
+        private Optimizer(Session session, PlannerContext plannerContext, PlanNodeIdAllocator idAllocator, boolean replaceWithValues)
         {
             this.session = session;
             this.plannerContext = plannerContext;
             this.idAllocator = idAllocator;
+            this.replaceWithValues = replaceWithValues;
         }
 
         @Override
         public PlanNode visitDistinctLimit(DistinctLimitNode node, RewriteContext<Void> context)
         {
-            return findTableScan(node.getSource())
-                    .flatMap(this::optimize)
-                    .map(values -> SimplePlanRewriter.rewriteWith(new Replacer(values), node))
-                    .orElseGet(() -> context.defaultRewrite(node));
+            return rewriteSource(node, node.getSource(), context);
         }
 
         @Override
@@ -113,15 +112,43 @@ public class MetadataQueryOptimizer
         {
             // supported functions are only MIN/MAX/APPROX_DISTINCT or distinct aggregates
             for (Aggregation aggregation : node.getAggregations().values()) {
-                if (!ALLOWED_FUNCTIONS.contains(aggregation.getResolvedFunction().signature().getName()) && !aggregation.isDistinct()) {
+                CatalogSchemaFunctionName name = aggregation.getResolvedFunction().signature().getName();
+                if (aggregation.isDistinct()) {
+                    continue;
+                }
+                // min(x, n) and max(x, n) depend on duplicate rows
+                boolean nValueOverload = (name.equals(builtinFunctionName("min")) || name.equals(builtinFunctionName("max"))) && aggregation.getArguments().size() > 1;
+                if (nValueOverload || !ALLOWED_FUNCTIONS.contains(name)) {
                     return context.defaultRewrite(node);
                 }
             }
 
-            return findTableScan(node.getSource())
-                    .flatMap(this::optimize)
-                    .map(values -> SimplePlanRewriter.rewriteWith(new Replacer(values), node))
+            return rewriteSource(node, node.getSource(), context);
+        }
+
+        private PlanNode rewriteSource(PlanNode node, PlanNode source, RewriteContext<Void> context)
+        {
+            if (replaceWithValues) {
+                Optional<ValuesNode> values = findTableScan(source, true).flatMap(this::optimize);
+                if (values.isPresent()) {
+                    return SimplePlanRewriter.rewriteWith(new Replacer(values.get()), node);
+                }
+            }
+            // Limit and TopN depend on row count
+            return findTableScan(source, false)
+                    .flatMap(this::applyPartitionValuesScan)
+                    .map(scan -> SimplePlanRewriter.rewriteWith(new Replacer(scan), node))
                     .orElseGet(() -> context.defaultRewrite(node));
+        }
+
+        private Optional<TableScanNode> applyPartitionValuesScan(TableScanNode tableScan)
+        {
+            if (!SystemSessionProperties.isAllowPushdownIntoConnectors(session) || tableScan.isUpdateTarget() || tableScan.getAssignments().isEmpty()) {
+                return Optional.empty();
+            }
+            return plannerContext.getMetadata()
+                    .applyPartitionValuesScan(session, tableScan.getTable(), ImmutableSet.copyOf(tableScan.getAssignments().values()))
+                    .map(tableScan::withTableHandle);
         }
 
         private Optional<ValuesNode> optimize(TableScanNode tableScan)
@@ -182,16 +209,21 @@ public class MetadataQueryOptimizer
             return Optional.of(new ValuesNode(idAllocator.getNextId(), inputs, rowsBuilder.build()));
         }
 
-        private Optional<TableScanNode> findTableScan(PlanNode source)
+        private Optional<TableScanNode> findTableScan(PlanNode source, boolean allowCardinalityChanges)
         {
             while (true) {
                 // allow any chain of linear transformations
                 if (source instanceof MarkDistinctNode ||
-                        source instanceof FilterNode ||
-                        source instanceof LimitNode ||
-                        source instanceof TopNNode ||
-                        source instanceof SortNode) {
+                        source instanceof SortNode ||
+                        (allowCardinalityChanges && (source instanceof LimitNode || source instanceof TopNNode))) {
                     source = source.getSources().get(0);
+                }
+                else if (source instanceof FilterNode filter) {
+                    // Non-deterministic predicates depend on row count
+                    if (!allowCardinalityChanges && !DeterminismEvaluator.isDeterministic(filter.getPredicate())) {
+                        return Optional.empty();
+                    }
+                    source = filter.getSource();
                 }
                 else if (source instanceof ProjectNode project) {
                     // verify projections are deterministic
@@ -213,9 +245,9 @@ public class MetadataQueryOptimizer
     private static class Replacer
             extends SimplePlanRewriter<Void>
     {
-        private final ValuesNode replacement;
+        private final PlanNode replacement;
 
-        private Replacer(ValuesNode replacement)
+        private Replacer(PlanNode replacement)
         {
             this.replacement = replacement;
         }

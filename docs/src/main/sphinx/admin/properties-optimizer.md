@@ -35,6 +35,10 @@ partition keys for partitions that have no rows. In particular, the Hive connect
 can return empty partitions, if they were created by other systems. Trino cannot
 create them.
 
+Independently of this property, connectors can answer these aggregations from
+partition values without reading data, when every partition is guaranteed to
+have rows.
+
 ## `optimizer.distinct-aggregations-strategy`
 
 - **Type:** {ref}`prop-type-string`

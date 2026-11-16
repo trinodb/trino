@@ -1693,6 +1693,20 @@ public interface ConnectorMetadata
     }
 
     /**
+     * Attempt to replace the table scan with a scan of partition values, without reading data.
+     * <p>
+     * The returned handle exposes the same columns and returns every distinct combination of their values
+     * at least once, duplicates allowed. The engine calls this only when row cardinality doesn't affect the result.
+     * </p>
+     * Return {@link Optional#empty()} if the columns can't be answered from partition values,
+     * or if the handle is already a partition values scan.
+     */
+    default Optional<ConnectorTableHandle> applyPartitionValuesScan(ConnectorSession session, ConnectorTableHandle handle, Set<ColumnHandle> columns)
+    {
+        return Optional.empty();
+    }
+
+    /**
      * Attempt to push down the table function invocation into the connector.
      * <p>
      * Connectors can indicate whether they don't support table function invocation pushdown or that the action had no

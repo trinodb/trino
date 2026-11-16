@@ -2239,6 +2239,16 @@ public final class MetadataManager
     }
 
     @Override
+    public Optional<TableHandle> applyPartitionValuesScan(Session session, TableHandle table, Set<ColumnHandle> columns)
+    {
+        CatalogHandle catalogHandle = table.catalogHandle();
+        ConnectorMetadata metadata = getMetadata(session, catalogHandle);
+
+        return metadata.applyPartitionValuesScan(session.toConnectorSession(catalogHandle), table.connectorHandle(), columns)
+                .map(handle -> new TableHandle(catalogHandle, handle, table.transaction()));
+    }
+
+    @Override
     public Optional<TableFunctionApplicationResult<TableHandle>> applyTableFunction(Session session, TableFunctionHandle handle)
     {
         CatalogHandle catalogHandle = handle.catalogHandle();

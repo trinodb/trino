@@ -124,6 +124,7 @@ public class MockConnectorFactory
     private final ApplyJoin applyJoin;
     private final ApplyTopN applyTopN;
     private final ApplyFilter applyFilter;
+    private final ApplyPartitionValuesScan applyPartitionValuesScan;
     private final ApplyTableFunction applyTableFunction;
     private final ApplyTableScanRedirect applyTableScanRedirect;
     private final BiFunction<ConnectorSession, SchemaTableName, Optional<CatalogSchemaTableName>> redirectTable;
@@ -192,6 +193,7 @@ public class MockConnectorFactory
             ApplyJoin applyJoin,
             ApplyTopN applyTopN,
             ApplyFilter applyFilter,
+            ApplyPartitionValuesScan applyPartitionValuesScan,
             ApplyTableFunction applyTableFunction,
             ApplyTableScanRedirect applyTableScanRedirect,
             BiFunction<ConnectorSession, SchemaTableName, Optional<CatalogSchemaTableName>> redirectTable,
@@ -256,6 +258,7 @@ public class MockConnectorFactory
         this.applyJoin = requireNonNull(applyJoin, "applyJoin is null");
         this.applyTopN = requireNonNull(applyTopN, "applyTopN is null");
         this.applyFilter = requireNonNull(applyFilter, "applyFilter is null");
+        this.applyPartitionValuesScan = requireNonNull(applyPartitionValuesScan, "applyPartitionValuesScan is null");
         this.applyTableFunction = requireNonNull(applyTableFunction, "applyTableFunction is null");
         this.applyTableScanRedirect = requireNonNull(applyTableScanRedirect, "applyTableScanRedirection is null");
         this.redirectTable = requireNonNull(redirectTable, "redirectTable is null");
@@ -330,6 +333,7 @@ public class MockConnectorFactory
                 applyJoin,
                 applyTopN,
                 applyFilter,
+                applyPartitionValuesScan,
                 applyTableFunction,
                 applyTableScanRedirect,
                 redirectTable,
@@ -459,6 +463,12 @@ public class MockConnectorFactory
     }
 
     @FunctionalInterface
+    public interface ApplyPartitionValuesScan
+    {
+        Optional<ConnectorTableHandle> apply(ConnectorSession session, ConnectorTableHandle handle, Set<ColumnHandle> columns);
+    }
+
+    @FunctionalInterface
     public interface ListRoleGrants
     {
         Set<RoleGrant> apply(ConnectorSession session, Optional<Set<String>> roles, Optional<Set<String>> grantees, OptionalLong limit);
@@ -507,6 +517,7 @@ public class MockConnectorFactory
         private Collection<String> branches = ImmutableList.of();
         private ApplyTopN applyTopN = (_, _, _, _, _) -> Optional.empty();
         private ApplyFilter applyFilter = (_, _, _) -> Optional.empty();
+        private ApplyPartitionValuesScan applyPartitionValuesScan = (_, _, _) -> Optional.empty();
         private ApplyTableFunction applyTableFunction = (_, _) -> Optional.empty();
         private ApplyTableScanRedirect applyTableScanRedirect = (_, _) -> Optional.empty();
         private BiFunction<ConnectorSession, SchemaTableName, Optional<CatalogSchemaTableName>> redirectTable = (_, _) -> Optional.empty();
@@ -703,6 +714,12 @@ public class MockConnectorFactory
         public Builder withApplyFilter(ApplyFilter applyFilter)
         {
             this.applyFilter = applyFilter;
+            return this;
+        }
+
+        public Builder withApplyPartitionValuesScan(ApplyPartitionValuesScan applyPartitionValuesScan)
+        {
+            this.applyPartitionValuesScan = applyPartitionValuesScan;
             return this;
         }
 
@@ -998,6 +1015,7 @@ public class MockConnectorFactory
                     applyJoin,
                     applyTopN,
                     applyFilter,
+                    applyPartitionValuesScan,
                     applyTableFunction,
                     applyTableScanRedirect,
                     redirectTable,

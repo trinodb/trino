@@ -1096,6 +1096,15 @@ public class TracingMetadata
     }
 
     @Override
+    public Optional<TableHandle> applyPartitionValuesScan(Session session, TableHandle handle, Set<ColumnHandle> columns)
+    {
+        Span span = startSpan("applyPartitionValuesScan", handle);
+        try (var _ = scopedSpan(span)) {
+            return delegate.applyPartitionValuesScan(session, handle, columns);
+        }
+    }
+
+    @Override
     public Optional<TableFunctionApplicationResult<TableHandle>> applyTableFunction(Session session, TableFunctionHandle handle)
     {
         Span span = startSpan("applyTableFunction")

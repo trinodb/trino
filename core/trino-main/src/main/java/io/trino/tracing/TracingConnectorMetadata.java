@@ -1347,6 +1347,15 @@ public class TracingConnectorMetadata
     }
 
     @Override
+    public Optional<ConnectorTableHandle> applyPartitionValuesScan(ConnectorSession session, ConnectorTableHandle handle, Set<ColumnHandle> columns)
+    {
+        Span span = startSpan("applyPartitionValuesScan", handle);
+        try (var _ = scopedSpan(span)) {
+            return delegate.applyPartitionValuesScan(session, handle, columns);
+        }
+    }
+
+    @Override
     public Optional<TableFunctionApplicationResult<ConnectorTableHandle>> applyTableFunction(ConnectorSession session, ConnectorTableFunctionHandle handle)
     {
         Span span = startSpan("applyTableFunction");
