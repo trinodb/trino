@@ -2554,6 +2554,22 @@ Note that if statistics were previously collected for all columns, they must be
 dropped using the {ref}`drop_extended_stats <drop-extended-stats>` command
 before re-analyzing.
 
+(iceberg-partition-values-scan)=
+### Partition values scan
+
+The connector answers `min`, `max`, `approx_distinct`, `SELECT DISTINCT` and
+`DISTINCT` aggregates over partition columns from the partition values stored
+in table metadata, without reading data files. This applies regardless of the
+`optimize_metadata_queries` session property.
+
+The optimization is used when:
+
+- All columns in the query, including columns in the `WHERE` clause, use the
+  `identity` transform in every partition spec of the table.
+- The columns are of type `boolean`, `tinyint`, `smallint`, `integer`,
+  `bigint`, `decimal`, `date`, `varchar`, or `timestamp(p)` with `p` up to 6.
+- The snapshot has no delete files.
+
 (iceberg-table-redirection)=
 ### Table redirection
 

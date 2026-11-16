@@ -150,6 +150,7 @@ import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.statistics.TableStatisticsMetadata;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.CharType;
+import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.MapType;
@@ -440,6 +441,7 @@ import static io.trino.spi.connector.RetryMode.NO_RETRIES;
 import static io.trino.spi.connector.RowChangeParadigm.DELETE_ROW_AND_INSERT_ROW;
 import static io.trino.spi.predicate.TupleDomain.withColumnDomains;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.IntegerType.INTEGER;
@@ -1137,7 +1139,7 @@ public class IcebergMetadata
     public Optional<ConnectorTableHandle> applyPartitioning(ConnectorSession session, ConnectorTableHandle tableHandle, Optional<ConnectorPartitioningHandle> partitioningHandle, List<ColumnHandle> partitioningColumns)
     {
         IcebergTableHandle icebergTableHandle = checkValidTableHandle(tableHandle);
-        if (icebergTableHandle.getSpecId().isEmpty()) {
+        if (icebergTableHandle.getSpecId().isEmpty() || icebergTableHandle.isPartitionValuesScan()) {
             return Optional.empty();
         }
 
@@ -3972,6 +3974,9 @@ public class IcebergMetadata
     {
         IcebergTableHandle table = (IcebergTableHandle) handle;
 
+        if (table.isPartitionValuesScan()) {
+            return Optional.empty();
+        }
         if (table.getLimit().isPresent() && table.getLimit().orElseThrow() <= limit) {
             return Optional.empty();
         }
@@ -4009,6 +4014,9 @@ public class IcebergMetadata
     public Optional<ConstraintApplicationResult<ConnectorTableHandle>> applyFilter(ConnectorSession session, ConnectorTableHandle handle, Constraint constraint)
     {
         IcebergTableHandle table = (IcebergTableHandle) handle;
+        if (table.isPartitionValuesScan()) {
+            return Optional.empty();
+        }
         UtcConstraintExtractor.ExtractionResult extractionResult = extractTupleDomain(constraint);
         TupleDomain<IcebergColumnHandle> predicate = extractionResult.tupleDomain()
                 .transformKeys(IcebergColumnHandle.class::cast);
@@ -4141,13 +4149,72 @@ public class IcebergMetadata
     }
 
     @Override
+    public Optional<ConnectorTableHandle> applyPartitionValuesScan(ConnectorSession session, ConnectorTableHandle handle, Set<ColumnHandle> columns)
+    {
+        IcebergTableHandle table = (IcebergTableHandle) handle;
+        if (table.getTableType() != DATA
+                || table.isPartitionValuesScan()
+                || table.getSnapshotId().isEmpty()
+                || table.getLimit().isPresent()
+                || !table.getUnenforcedPredicate().isAll()
+                || table.isRecordScannedFiles()
+                || fromSnapshotForRefresh.isPresent()
+                || columns.isEmpty()) {
+            return Optional.empty();
+        }
+
+        Table icebergTable = getIcebergTable(session, table.getSchemaTableName());
+        Snapshot snapshot = icebergTable.snapshot(table.getSnapshotId().orElseThrow());
+        // Deletes can empty a partition
+        if (snapshot == null || !hasNoDeleteFiles(snapshot)) {
+            return Optional.empty();
+        }
+
+        Set<Integer> identityPartitionColumnIds = identityPartitionColumnsInAllSpecs(icebergTable);
+        Set<IcebergColumnHandle> partitionColumns = columns.stream()
+                .map(IcebergColumnHandle.class::cast)
+                .collect(toImmutableSet());
+        if (!partitionColumns.stream().allMatch(column -> isPartitionValuesColumn(column, identityPartitionColumnIds))
+                || !table.getEnforcedPredicate().getDomains().orElse(ImmutableMap.of()).keySet().stream()
+                .allMatch(column -> isPartitionValuesColumn(column, identityPartitionColumnIds))) {
+            return Optional.empty();
+        }
+        return Optional.of(table.withPartitionValuesScan(partitionColumns));
+    }
+
+    private static boolean isPartitionValuesColumn(IcebergColumnHandle column, Set<Integer> identityPartitionColumnIds)
+    {
+        io.trino.spi.type.Type type = column.getType();
+        return column.isBaseColumn()
+                && identityPartitionColumnIds.contains(column.getId())
+                && (type.equals(BOOLEAN)
+                || type.equals(TINYINT)
+                || type.equals(SMALLINT)
+                || type.equals(INTEGER)
+                || type.equals(BIGINT)
+                || type.equals(DATE)
+                || type instanceof VarcharType
+                || type instanceof DecimalType
+                || (type instanceof TimestampType timestampType && timestampType.isShort()));
+    }
+
+    private static boolean hasNoDeleteFiles(Snapshot snapshot)
+    {
+        Map<String, String> summary = snapshot.summary();
+        return summary != null
+                && "0".equals(summary.get(TOTAL_DELETE_FILES_PROP))
+                && "0".equals(summary.get(TOTAL_POS_DELETES_PROP))
+                && "0".equals(summary.get(TOTAL_EQ_DELETES_PROP));
+    }
+
+    @Override
     public Optional<ProjectionApplicationResult<ConnectorTableHandle>> applyProjection(
             ConnectorSession session,
             ConnectorTableHandle handle,
             List<ConnectorExpression> projections,
             Map<String, ColumnHandle> assignments)
     {
-        if (!isProjectionPushdownEnabled(session)) {
+        if (!isProjectionPushdownEnabled(session) || ((IcebergTableHandle) handle).isPartitionValuesScan()) {
             return Optional.empty();
         }
 
@@ -4242,7 +4309,8 @@ public class IcebergMetadata
     @Override
     public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
-        if (!isStatisticsEnabled(session)) {
+        // Table statistics don't describe partition values
+        if (!isStatisticsEnabled(session) || ((IcebergTableHandle) tableHandle).isPartitionValuesScan()) {
             return TableStatistics.empty();
         }
 

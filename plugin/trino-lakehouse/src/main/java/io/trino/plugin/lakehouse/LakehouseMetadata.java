@@ -1032,6 +1032,12 @@ public class LakehouseMetadata
         return forHandle(tableHandle).getInsertWriterScalingOptions(session, tableHandle);
     }
 
+    @Override
+    public Optional<ConnectorTableHandle> applyPartitionValuesScan(ConnectorSession session, ConnectorTableHandle handle, Set<ColumnHandle> columns)
+    {
+        return forHandle(handle).applyPartitionValuesScan(session, handle, columns);
+    }
+
     private ConnectorMetadata forHandle(ConnectorTableHandle handle)
     {
         return switch (handle) {

@@ -38,6 +38,8 @@ create them.
 Independently of this property, connectors can answer these aggregations from
 partition values without reading data, when every partition is guaranteed to
 have rows.
+For example, see the Iceberg connector
+{ref}`partition values scan <iceberg-partition-values-scan>`.
 
 ## `optimizer.distinct-aggregations-strategy`
 

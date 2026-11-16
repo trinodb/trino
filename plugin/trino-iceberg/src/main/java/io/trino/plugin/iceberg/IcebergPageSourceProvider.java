@@ -336,10 +336,13 @@ public class IcebergPageSourceProvider
                     filesTableSplit);
         }
 
-        IcebergSplit split = (IcebergSplit) connectorSplit;
         List<IcebergColumnHandle> icebergColumns = columns.stream()
                 .map(IcebergColumnHandle.class::cast)
                 .collect(toImmutableList());
+        if (connectorSplit instanceof PartitionValuesSplit partitionValuesSplit) {
+            return new FixedPageSource(ImmutableList.of(partitionValuesSplit.toPage(icebergColumns)), memoryContext);
+        }
+        IcebergSplit split = (IcebergSplit) connectorSplit;
         IcebergTableHandle tableHandle = (IcebergTableHandle) connectorTable;
         Schema schema = SchemaParser.fromJson(tableHandle.getTableSchemaJson());
         // The split source typed the partition values with the specs of the table, which are bound to its current schema

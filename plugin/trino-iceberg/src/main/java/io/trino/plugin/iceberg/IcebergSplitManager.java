@@ -101,6 +101,11 @@ public class IcebergSplitManager
 
         IcebergMetadata icebergMetadata = transactionManager.get(transaction, session.getIdentity());
         Table icebergTable = icebergMetadata.getIcebergTable(session, table.getSchemaTableName());
+        if (table.isPartitionValuesScan()) {
+            return new ClassLoaderSafeConnectorSplitSource(
+                    new PartitionValuesSplitSource(icebergTable, table, icebergPlanningExecutor, splitSourceExecutor),
+                    IcebergSplitManager.class.getClassLoader());
+        }
         InMemoryMetricsReporter metricsReporter = new InMemoryMetricsReporter();
         Scan scan = getScan(icebergMetadata, icebergTable, table, metricsReporter, icebergPlanningExecutor);
 

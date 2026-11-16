@@ -79,6 +79,9 @@ public class IcebergTableHandle
     // ANALYZE only. Coordinator-only
     private final Optional<Boolean> forAnalyze;
 
+    // Non-empty for a scan of partition values
+    private final Set<IcebergColumnHandle> partitionValuesColumns;
+
     @JsonCreator
     @DoNotCall // For JSON deserialization only
     public static IcebergTableHandle fromJsonForDeserializationOnly(
@@ -97,7 +100,8 @@ public class IcebergTableHandle
             @JsonProperty("projectedColumns") Set<IcebergColumnHandle> projectedColumns,
             @JsonProperty("nameMappingJson") Optional<String> nameMappingJson,
             @JsonProperty("tableLocation") String tableLocation,
-            @JsonProperty("storageProperties") Map<String, String> storageProperties)
+            @JsonProperty("storageProperties") Map<String, String> storageProperties,
+            @JsonProperty("partitionValuesColumns") Set<IcebergColumnHandle> partitionValuesColumns)
     {
         return new IcebergTableHandle(
                 schemaName,
@@ -120,7 +124,8 @@ public class IcebergTableHandle
                 false,
                 Optional.empty(),
                 ImmutableSet.of(),
-                Optional.empty());
+                Optional.empty(),
+                partitionValuesColumns);
     }
 
     public IcebergTableHandle(
@@ -145,6 +150,54 @@ public class IcebergTableHandle
             Optional<DataSize> maxScannedFileSize,
             Set<IcebergColumnHandle> constraintColumns,
             Optional<Boolean> forAnalyze)
+    {
+        this(schemaName,
+                tableName,
+                tableType,
+                snapshotId,
+                tableSchemaJson,
+                specId,
+                partitionSpecJsons,
+                partitionSpecSchemaJson,
+                formatVersion,
+                unenforcedPredicate,
+                enforcedPredicate,
+                limit,
+                projectedColumns,
+                nameMappingJson,
+                tableLocation,
+                storageProperties,
+                tablePartitioning,
+                recordScannedFiles,
+                maxScannedFileSize,
+                constraintColumns,
+                forAnalyze,
+                ImmutableSet.of());
+    }
+
+    public IcebergTableHandle(
+            String schemaName,
+            String tableName,
+            TableType tableType,
+            OptionalLong snapshotId,
+            String tableSchemaJson,
+            OptionalInt specId,
+            Map<Integer, String> partitionSpecJsons,
+            Optional<String> partitionSpecSchemaJson,
+            int formatVersion,
+            TupleDomain<IcebergColumnHandle> unenforcedPredicate,
+            TupleDomain<IcebergColumnHandle> enforcedPredicate,
+            OptionalLong limit,
+            Set<IcebergColumnHandle> projectedColumns,
+            Optional<String> nameMappingJson,
+            String tableLocation,
+            Map<String, String> storageProperties,
+            Optional<IcebergTablePartitioning> tablePartitioning,
+            boolean recordScannedFiles,
+            Optional<DataSize> maxScannedFileSize,
+            Set<IcebergColumnHandle> constraintColumns,
+            Optional<Boolean> forAnalyze,
+            Set<IcebergColumnHandle> partitionValuesColumns)
     {
         this.schemaName = requireNonNull(schemaName, "schemaName is null");
         this.tableName = requireNonNull(tableName, "tableName is null");
@@ -171,6 +224,7 @@ public class IcebergTableHandle
         this.maxScannedFileSize = requireNonNull(maxScannedFileSize, "maxScannedFileSize is null");
         this.constraintColumns = ImmutableSet.copyOf(requireNonNull(constraintColumns, "constraintColumns is null"));
         this.forAnalyze = requireNonNull(forAnalyze, "forAnalyze is null");
+        this.partitionValuesColumns = ImmutableSet.copyOf(requireNonNull(partitionValuesColumns, "partitionValuesColumns is null"));
     }
 
     @JsonProperty
@@ -303,6 +357,17 @@ public class IcebergTableHandle
         return forAnalyze;
     }
 
+    @JsonProperty
+    public Set<IcebergColumnHandle> getPartitionValuesColumns()
+    {
+        return partitionValuesColumns;
+    }
+
+    public boolean isPartitionValuesScan()
+    {
+        return !partitionValuesColumns.isEmpty();
+    }
+
     public SchemaTableName getSchemaTableName()
     {
         return new SchemaTableName(schemaName, tableName);
@@ -336,7 +401,35 @@ public class IcebergTableHandle
                 recordScannedFiles,
                 maxScannedFileSize,
                 constraintColumns,
-                forAnalyze);
+                forAnalyze,
+                partitionValuesColumns);
+    }
+
+    public IcebergTableHandle withPartitionValuesScan(Set<IcebergColumnHandle> partitionValuesColumns)
+    {
+        return new IcebergTableHandle(
+                schemaName,
+                tableName,
+                tableType,
+                snapshotId,
+                tableSchemaJson,
+                specId,
+                partitionSpecJsons,
+                partitionSpecSchemaJson,
+                formatVersion,
+                unenforcedPredicate,
+                enforcedPredicate,
+                limit,
+                projectedColumns,
+                nameMappingJson,
+                tableLocation,
+                storageProperties,
+                tablePartitioning,
+                recordScannedFiles,
+                maxScannedFileSize,
+                constraintColumns,
+                forAnalyze,
+                partitionValuesColumns);
     }
 
     public IcebergTableHandle forAnalyze()
@@ -362,7 +455,8 @@ public class IcebergTableHandle
                 recordScannedFiles,
                 maxScannedFileSize,
                 constraintColumns,
-                Optional.of(true));
+                Optional.of(true),
+                partitionValuesColumns);
     }
 
     public IcebergTableHandle forOptimize(boolean recordScannedFiles, DataSize maxScannedFileSize)
@@ -388,7 +482,8 @@ public class IcebergTableHandle
                 recordScannedFiles,
                 Optional.of(maxScannedFileSize),
                 constraintColumns,
-                forAnalyze);
+                forAnalyze,
+                partitionValuesColumns);
     }
 
     public IcebergTableHandle withTablePartitioning(Optional<IcebergTablePartitioning> requiredTablePartitioning)
@@ -414,7 +509,8 @@ public class IcebergTableHandle
                 recordScannedFiles,
                 maxScannedFileSize,
                 constraintColumns,
-                forAnalyze);
+                forAnalyze,
+                partitionValuesColumns);
     }
 
     @Override
@@ -447,7 +543,8 @@ public class IcebergTableHandle
                 Objects.equals(storageProperties, that.storageProperties) &&
                 Objects.equals(maxScannedFileSize, that.maxScannedFileSize) &&
                 Objects.equals(constraintColumns, that.constraintColumns) &&
-                Objects.equals(forAnalyze, that.forAnalyze);
+                Objects.equals(forAnalyze, that.forAnalyze) &&
+                Objects.equals(partitionValuesColumns, that.partitionValuesColumns);
     }
 
     @Override
@@ -473,7 +570,8 @@ public class IcebergTableHandle
                 recordScannedFiles,
                 maxScannedFileSize,
                 constraintColumns,
-                forAnalyze);
+                forAnalyze,
+                partitionValuesColumns);
     }
 
     @Override
@@ -489,6 +587,9 @@ public class IcebergTableHandle
             builder.append(enforcedPredicate.getDomains().orElseThrow().keySet().stream()
                     .map(IcebergColumnHandle::getQualifiedName)
                     .collect(joining(", ", "[", "]")));
+        }
+        if (isPartitionValuesScan()) {
+            builder.append(" partition_values_scan");
         }
         limit.ifPresent(limit -> builder.append(" LIMIT ").append(limit));
         return builder.toString();
