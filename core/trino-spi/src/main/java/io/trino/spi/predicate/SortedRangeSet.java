@@ -1156,8 +1156,22 @@ public final class SortedRangeSet
         if (toUnion.size() == 1) {
             return toUnion.get(0);
         }
-        if (toUnion.stream().allMatch(rangeSet -> rangeSet.discreteSetMarker == DISCRETE)) {
-            return kWayDiscreteSetUnion(toUnion);
+        List<SortedRangeSet> discreteSets = new ArrayList<>(toUnion.size());
+        List<SortedRangeSet> otherSets = new ArrayList<>(toUnion.size());
+        for (SortedRangeSet rangeSet : toUnion) {
+            if (rangeSet.discreteSetMarker == DISCRETE) {
+                discreteSets.add(rangeSet);
+            }
+            else {
+                otherSets.add(rangeSet);
+            }
+        }
+        if (otherSets.isEmpty()) {
+            return kWayDiscreteSetUnion(discreteSets);
+        }
+        if (discreteSets.size() > 1) {
+            otherSets.add(kWayDiscreteSetUnion(discreteSets));
+            toUnion = otherSets;
         }
 
         // Logically this organizes all value sets (this and valueSets) into a binary tree and merges them pairwise, bottom-up.
@@ -1535,16 +1549,29 @@ public final class SortedRangeSet
 
         int thisRangeCount = this.getRangeCount();
         int thatRangeCount = that.getRangeCount();
+        boolean useGallopingSearch = thisRangeCount * 0.02 > thatRangeCount;
         int thisRangeIndex = 0;
         RangeView thisRangeView = this.getRangeView(thisRangeIndex);
         for (int thatRangeIndex = 0; thatRangeIndex < thatRangeCount; thatRangeIndex++) {
             RangeView thatRangeView = that.getRangeView(thatRangeIndex);
-            while (thisRangeView.isFullyBefore(thatRangeView)) {
-                thisRangeIndex++;
-                if (thisRangeIndex == thisRangeCount) {
-                    return false;
+            if (thisRangeView.isFullyBefore(thatRangeView)) {
+                if (useGallopingSearch) {
+                    thisRangeIndex = findFirstNotBefore(this, thisRangeIndex + 1, thisRangeCount, thatRangeView);
+                    if (thisRangeIndex >= thisRangeCount) {
+                        return false;
+                    }
+                    thisRangeView = this.getRangeView(thisRangeIndex);
                 }
-                thisRangeView = this.getRangeView(thisRangeIndex);
+                else {
+                    do {
+                        thisRangeIndex++;
+                        if (thisRangeIndex == thisRangeCount) {
+                            return false;
+                        }
+                        thisRangeView = this.getRangeView(thisRangeIndex);
+                    }
+                    while (thisRangeView.isFullyBefore(thatRangeView));
+                }
             }
             if (!thisRangeView.contains(thatRangeView)) {
                 // thisRange partially overlaps with thatRange, or it's fully after thatRange
@@ -1552,6 +1579,33 @@ public final class SortedRangeSet
             }
         }
         return true;
+    }
+
+    private static int findFirstNotBefore(SortedRangeSet sortedRangeSet, int fromIndex, int toIndex, RangeView target)
+    {
+        int low = fromIndex;
+        int high = fromIndex;
+        int step = 1;
+        while (high < toIndex && sortedRangeSet.getRangeView(high).isFullyBefore(target)) {
+            low = high + 1;
+            int remaining = toIndex - low;
+            if (step >= remaining) {
+                high = toIndex;
+                break;
+            }
+            high = low + step;
+            step <<= 1;
+        }
+        while (low < high) {
+            int mid = (low + high) >>> 1;
+            if (sortedRangeSet.getRangeView(mid).isFullyBefore(target)) {
+                low = mid + 1;
+            }
+            else {
+                high = mid;
+            }
+        }
+        return low;
     }
 
     @Override
