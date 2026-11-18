@@ -839,6 +839,12 @@ public final class SortedRangeSet
         if (that.isNone()) {
             return that;
         }
+        if (this == that || that.isAll()) {
+            return this;
+        }
+        if (this.isAll()) {
+            return that;
+        }
         int thisRangeCount = this.getRangeCount();
         int thatRangeCount = that.getRangeCount();
 
@@ -1022,11 +1028,8 @@ public final class SortedRangeSet
         if (discrete) {
             return buildDiscreteSet(type, blockBuilder, expectedRanges);
         }
-        if (resultRangeIndex * 2 < inclusive.length) {
-            inclusive = Arrays.copyOf(inclusive, resultRangeIndex * 2);
-        }
 
-        return new SortedRangeSet(type, inclusive, blockBuilder.build(), intersectIsDiscreteSet(that, resultRangeIndex > 0));
+        return buildCompactedResult(blockBuilder, inclusive, intersectIsDiscreteSet(that, resultRangeIndex > 0));
     }
 
     // visible for testing
@@ -1085,9 +1088,16 @@ public final class SortedRangeSet
                     return probeRangeSet;
                 }
             }
+            if (insertionStartIndex >= intersectionEndIndex) {
+                continue;
+            }
+            int requiredPositions = 2 * (resultIndex + intersectionEndIndex - insertionStartIndex);
             if (blockBuilder == null) {
-                blockBuilder = type.createBlockBuilder(null, 2 * (testEnd + probeEnd));
-                inclusive = new boolean[2 * (testEnd + probeEnd)];
+                blockBuilder = type.createBlockBuilder(null, requiredPositions);
+                inclusive = new boolean[requiredPositions];
+            }
+            else if (requiredPositions > inclusive.length) {
+                inclusive = Arrays.copyOf(inclusive, max(requiredPositions, inclusive.length * 2));
             }
             int probeIndex = insertionStartIndex;
             while (probeIndex < intersectionEndIndex) {
@@ -1111,14 +1121,25 @@ public final class SortedRangeSet
         }
 
         if (blockBuilder == null) {
-            blockBuilder = type.createBlockBuilder(null, 0);
-            inclusive = new boolean[0];
-        }
-        if (resultIndex * 2 < inclusive.length) {
-            inclusive = Arrays.copyOf(inclusive, resultIndex * 2);
+            return none(type);
         }
 
-        return new SortedRangeSet(type, inclusive, blockBuilder.build(), intersectIsDiscreteSet(that, resultIndex > 0));
+        return buildCompactedResult(blockBuilder, inclusive, intersectIsDiscreteSet(that, resultIndex > 0));
+    }
+
+    private SortedRangeSet buildCompactedResult(BlockBuilder blockBuilder, boolean[] inclusive, DiscreteSetMarker discreteSetMarker)
+    {
+        Block ranges = blockBuilder.build();
+        int positionCount = ranges.getPositionCount();
+        // Builders keep their reserved capacity, so copy a result that fills less than half of it.
+        if (positionCount < inclusive.length / 2) {
+            ranges = ranges.copyRegion(0, positionCount);
+        }
+        if (positionCount < inclusive.length) {
+            inclusive = Arrays.copyOf(inclusive, positionCount);
+        }
+
+        return new SortedRangeSet(type, inclusive, ranges, discreteSetMarker);
     }
 
     private static SortedRangeSet binarySearchDiscreteIntersect(SortedRangeSet points, SortedRangeSet ranges)
@@ -1549,11 +1570,7 @@ public final class SortedRangeSet
             resultRangeIndex++;
         }
 
-        if (resultRangeIndex * 2 < inclusive.length) {
-            inclusive = Arrays.copyOf(inclusive, resultRangeIndex * 2);
-        }
-
-        return new SortedRangeSet(type, inclusive, blockBuilder.build(), unionIsDiscreteSet(that, resultRangeIndex > 0));
+        return buildCompactedResult(blockBuilder, inclusive, unionIsDiscreteSet(that, resultRangeIndex > 0));
     }
 
     // visible for testing
