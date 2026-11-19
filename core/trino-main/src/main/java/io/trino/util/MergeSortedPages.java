@@ -56,7 +56,9 @@ public final class MergeSortedPages
     }
 
     /**
-     * Merges sorted pages into pages that are finished when they are full.
+     * Merges sorted pages into pages that are finished when they are full. Rows selected one after another
+     * from the same page are copied together, so an output page can exceed the page size limit by the rows
+     * of at most one input page.
      */
     public static WorkProcessor<Page> mergeSortedPages(
             List<WorkProcessor<Page>> pageProducers,
@@ -91,6 +93,7 @@ public final class MergeSortedPages
         /**
          * Tests whether the page that is being built has to be finished before the given row is appended to it.
          * It is called once for every row, in the output order, after all the preceding rows were appended.
+         * Using a custom predicate disables run copying so that every row can be tested.
          */
         boolean test(PageBuilder pageBuilder, Page page, int position);
     }
@@ -113,6 +116,8 @@ public final class MergeSortedPages
         private final PageWithPositionComparator comparator;
         private final int[] outputChannels;
         private final PageBreakPredicate pageBreakPredicate;
+        // a run of rows can be copied at once only when the page break predicate does not have to see every row
+        private final boolean copyRuns;
         private final boolean updateMemoryAfterEveryPosition;
         private final DriverYieldSignal yieldSignal;
         private final PageBuilder pageBuilder;
@@ -131,6 +136,11 @@ public final class MergeSortedPages
         // source that has to load its next page before the next winner is known, at first every source in turn
         private int pendingSource;
 
+        // rows selected one after another from the same page that are not copied to the page builder yet
+        private int runSource = NO_SOURCE;
+        private int runStart;
+        private int runLength;
+
         private boolean lastProcessYielded;
 
         private MergeProcess(
@@ -148,6 +158,7 @@ public final class MergeSortedPages
             this.comparator = requireNonNull(comparator, "comparator is null");
             this.outputChannels = Ints.toArray(requireNonNull(outputChannels, "outputChannels is null"));
             this.pageBreakPredicate = requireNonNull(pageBreakPredicate, "pageBreakPredicate is null");
+            this.copyRuns = pageBreakPredicate == WHEN_FULL;
             this.updateMemoryAfterEveryPosition = updateMemoryAfterEveryPosition;
             this.yieldSignal = requireNonNull(yieldSignal, "yieldSignal is null");
             requireNonNull(outputTypes, "outputTypes is null");
@@ -192,14 +203,23 @@ public final class MergeSortedPages
                 }
                 int position = positions[source];
 
-                Page outputPage = null;
-                if (pageBreakPredicate.test(pageBuilder, page, position)) {
-                    outputPage = buildPage();
+                if (copyRuns && source == runSource) {
+                    runLength++;
+                    advance(source, page, position);
                 }
-                appendRow(page, position);
-                advance(source, page, position);
-                if (outputPage != null) {
-                    return ProcessState.ofResult(outputPage);
+                else {
+                    copyRun();
+                    Page outputPage = null;
+                    if (pageBreakPredicate.test(pageBuilder, page, position)) {
+                        outputPage = buildPage();
+                    }
+                    runSource = source;
+                    runStart = position;
+                    runLength = 1;
+                    advance(source, page, position);
+                    if (outputPage != null) {
+                        return ProcessState.ofResult(outputPage);
+                    }
                 }
 
                 rowsUntilYieldCheck--;
@@ -264,12 +284,15 @@ public final class MergeSortedPages
                 return;
             }
 
+            // rows selected from the page have to be copied before the page is released
+            copyRun();
             pages[source] = null;
             pendingSource = source;
         }
 
         private ProcessState<Page> finish()
         {
+            copyRun();
             if (pageBuilder.isEmpty()) {
                 outputMemoryContext.close();
                 return ProcessState.finished();
@@ -277,13 +300,28 @@ public final class MergeSortedPages
             return ProcessState.ofResult(buildPage());
         }
 
-        private void appendRow(Page page, int position)
+        private void copyRun()
         {
-            for (int channel = 0; channel < outputChannels.length; channel++) {
-                Block block = page.getBlock(outputChannels[channel]);
-                pageBuilder.getBlockBuilder(channel).append(block.getUnderlyingValueBlock(), block.getUnderlyingValuePosition(position));
+            if (runLength == 0) {
+                return;
             }
-            pageBuilder.declarePosition();
+
+            Page runPage = pages[runSource];
+            if (runLength == 1) {
+                // append the underlying value directly without going through the encoded block
+                for (int channel = 0; channel < outputChannels.length; channel++) {
+                    Block block = runPage.getBlock(outputChannels[channel]);
+                    pageBuilder.getBlockBuilder(channel).append(block.getUnderlyingValueBlock(), block.getUnderlyingValuePosition(runStart));
+                }
+            }
+            else {
+                for (int channel = 0; channel < outputChannels.length; channel++) {
+                    pageBuilder.getBlockBuilder(channel).appendBlockRange(runPage.getBlock(outputChannels[channel]), runStart, runLength);
+                }
+            }
+            pageBuilder.declarePositions(runLength);
+            runSource = NO_SOURCE;
+            runLength = 0;
 
             if (updateMemoryAfterEveryPosition) {
                 outputMemoryContext.setBytes(pageBuilder.getRetainedSizeInBytes());
