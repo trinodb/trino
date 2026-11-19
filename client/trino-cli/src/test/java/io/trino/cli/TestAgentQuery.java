@@ -104,11 +104,11 @@ public class TestAgentQuery
         server.enqueue(jsonResponse(results(10 + 1 + AgentTablePrinter.EARLY_STOP_ROWS + 5000, true)));
         server.enqueue(new MockResponse.Builder().code(204).build());
 
-        Output output = render(new AgentLimits(10, 0, 0));
+        Output output = render(new AgentLimits(10, 10_000, 0));
 
         assertThat(output.success()).isTrue();
         assertThat(output.out()).contains("|4|\n…(+");
-        assertThat(output.out()).contains("(at least 100011 rows, showing the first 5, query stopped early, --agent-max-rows 0 for all)");
+        assertThat(output.out()).contains("(at least 100011 rows, showing the first 5, query stopped early, --agent-max-rows 0 --agent-max-bytes 0 for all)");
         assertThat(output.err()).isEmpty();
         assertThat(waitForNoRowReaderThread()).as("thread reading rows is still running").isTrue();
     }
@@ -122,7 +122,7 @@ public class TestAgentQuery
         server.enqueue(jsonResponse(results(10 + 1 + AgentTablePrinter.EARLY_STOP_ROWS, true)));
         server.enqueue(jsonResponse(failure()));
 
-        Output output = render(new AgentLimits(10, 0, 0), 200_000);
+        Output output = render(new AgentLimits(10, 10_000, 0), 200_000);
 
         assertThat(output.success()).isFalse();
         assertThat(output.err()).contains("\"error_name\":\"TABLE_NOT_FOUND\"");
@@ -162,7 +162,7 @@ public class TestAgentQuery
         server.enqueue(jsonResponse(results(10 + 1 + AgentTablePrinter.EARLY_STOP_ROWS, true)));
         server.enqueue(new MockResponse.Builder().code(400).build());
 
-        Output output = render(new AgentLimits(10, 0, 0), 200_000);
+        Output output = render(new AgentLimits(10, 10_000, 0), 200_000);
 
         assertThat(output.success()).isFalse();
         assertThat(output.failure()).isNotNull();
@@ -177,11 +177,11 @@ public class TestAgentQuery
                 .transactionId("transaction")
                 .build();
 
-        Output output = render(new AgentLimits(10, 0, 0), 200_000, Optional.of(""), session);
+        Output output = render(new AgentLimits(10, 10_000, 0), 200_000, Optional.of(""), session);
 
         assertThat(output.success()).isTrue();
         assertThat(output.out()).doesNotContain("stopped early");
-        assertThat(output.out()).contains("(100061 rows, showing the first 5 and last 5, --agent-max-rows 0 for all, hash: ");
+        assertThat(output.out()).contains("(100061 rows, showing the first 5 and last 5, --agent-max-rows 0 --agent-max-bytes 0 for all, hash: ");
         assertThat(output.err()).isEmpty();
         // the statement and the next page, and no request that cancels the query
         assertThat(server.getRequestCount()).isEqualTo(2);
@@ -193,7 +193,7 @@ public class TestAgentQuery
         server.enqueue(jsonResponse(results(10 + 1 + AgentTablePrinter.EARLY_STOP_ROWS + 5000, true)));
         server.enqueue(new MockResponse.Builder().code(204).build());
 
-        Output output = render(new AgentLimits(10, 0, 0), 1000, Optional.of("cat"), createClientSession(server));
+        Output output = render(new AgentLimits(10, 10_000, 0), 1000, Optional.of("cat"), createClientSession(server));
 
         // the rows go to the pager, which must not turn stopping early into an abort by the user
         assertThat(output.success()).isTrue();
