@@ -23,6 +23,8 @@ import com.google.cloud.bigquery.TableId;
 import com.google.cloud.bigquery.TableInfo;
 import com.google.common.cache.CacheBuilder;
 import com.google.inject.Inject;
+import dev.failsafe.Failsafe;
+import dev.failsafe.RetryPolicy;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
 import io.trino.cache.NonEvictableCache;
@@ -36,6 +38,7 @@ import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.plugin.bigquery.BigQueryUtil.convertToBigQueryException;
 import static java.lang.String.format;
+import static java.time.temporal.ChronoUnit.SECONDS;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.UUID.randomUUID;
@@ -78,6 +81,15 @@ public class ViewMaterializationCache
     public static class DestinationTableBuilder
             implements Supplier<TableInfo>
     {
+        // jobBackendError is reported in the job status, so the client library does not retry it.
+        // Retrying is safe because a failed query job does not write to the destination table
+        private static final RetryPolicy<Job> JOB_RETRY_POLICY = RetryPolicy.<Job>builder()
+                .withMaxRetries(3)
+                .withBackoff(1, 10, SECONDS)
+                .onRetry(event -> log.debug("View materialization job failed with a transient backend error, retrying: %s", event.getLastException()))
+                .handleIf(throwable -> throwable instanceof BigQueryException exception && "jobBackendError".equals(exception.getReason()))
+                .build();
+
         private final BigQueryClient bigQueryClient;
         private final Duration viewExpiration;
         private final String query;
@@ -106,11 +118,8 @@ public class ViewMaterializationCache
                             .setDestinationTable(destinationTable)
                             .build());
             log.debug("running query %s", jobInfo);
-            Job job = waitForJob(bigQueryClient.create(jobInfo));
+            Job job = Failsafe.with(JOB_RETRY_POLICY).get(() -> runQueryJob(jobInfo));
             log.debug("job has finished. %s", job);
-            if (job.getStatus().getError() != null) {
-                throw convertToBigQueryException(job.getStatus().getError());
-            }
             // add expiration time to the table
             TableInfo createdTable = bigQueryClient.getTable(destinationTable)
                     .orElseThrow(() -> new TableNotFoundException(new SchemaTableName(destinationTable.getDataset(), destinationTable.getTable())));
@@ -119,6 +128,15 @@ public class ViewMaterializationCache
                     .setExpirationTime(expirationTimeMillis)
                     .build());
             return updatedTable;
+        }
+
+        private Job runQueryJob(JobInfo jobInfo)
+        {
+            Job job = waitForJob(bigQueryClient.create(jobInfo));
+            if (job.getStatus().getError() != null) {
+                throw convertToBigQueryException(job.getStatus().getError());
+            }
+            return job;
         }
 
         private Job waitForJob(Job job)
