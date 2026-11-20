@@ -36,6 +36,7 @@ import org.junit.jupiter.api.Timeout;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
@@ -66,6 +67,53 @@ public class TestMergeSortedPages
 {
     private static final TypeOperators TYPE_OPERATORS_CACHE = new TypeOperators();
     private static final OrderingCompiler ORDERING_COMPILER = new OrderingCompiler(TYPE_OPERATORS_CACHE);
+
+    @Test
+    public void testFetchWithSourcesSharingPage()
+    {
+        List<Type> types = ImmutableList.of(INTEGER);
+        Page page = rowPagesBuilder(types).row(1).row(3).row(5).buildPage();
+        AggregatedMemoryContext memory = newSimpleAggregatedMemoryContext();
+        WorkProcessor<Page> merged = MergeSortedPages.mergeSortedPages(
+                ImmutableList.of(WorkProcessor.of(page), WorkProcessor.of(page)),
+                new SimplePageWithPositionComparator(types, ImmutableList.of(0), ImmutableList.of(ASC_NULLS_FIRST), TYPE_OPERATORS_CACHE),
+                ImmutableList.of(0),
+                types,
+                OptionalLong.of(3),
+                memory,
+                new DriverYieldSignal());
+
+        assertThat(toMaterializedResult(types, ImmutableList.copyOf(merged.iterator())))
+                .containsExactlyElementsOf(resultBuilder(types).row(1).row(1).row(3).build());
+        assertThat(memory.getBytes()).isZero();
+    }
+
+    @Test
+    public void testFetchStopsBeforeReadingNextPage()
+    {
+        List<Type> types = ImmutableList.of(INTEGER);
+        Page first = rowPagesBuilder(types).row(1).row(3).buildPage();
+        Page second = rowPagesBuilder(types).row(2).row(4).buildPage();
+        WorkProcessor<Page> pages = WorkProcessor.of(first).transform(page -> {
+            if (page == null) {
+                throw new AssertionError("Read past the fetch count");
+            }
+            return WorkProcessor.TransformationState.ofResult(page);
+        });
+        AggregatedMemoryContext memory = newSimpleAggregatedMemoryContext();
+        WorkProcessor<Page> merged = MergeSortedPages.mergeSortedPages(
+                ImmutableList.of(pages, WorkProcessor.of(second)),
+                new SimplePageWithPositionComparator(types, ImmutableList.of(0), ImmutableList.of(ASC_NULLS_FIRST), TYPE_OPERATORS_CACHE),
+                ImmutableList.of(0),
+                types,
+                OptionalLong.of(3),
+                memory,
+                new DriverYieldSignal());
+
+        assertThat(toMaterializedResult(types, ImmutableList.copyOf(merged.iterator())))
+                .containsExactlyElementsOf(resultBuilder(types).row(1).row(2).row(3).build());
+        assertThat(memory.getBytes()).isZero();
+    }
 
     @Test
     public void testSingleStream()
@@ -346,6 +394,7 @@ public class TestMergeSortedPages
                 new SimplePageWithPositionComparator(ImmutableList.of(types.get(0)), ImmutableList.of(0), ImmutableList.of(DESC_NULLS_LAST), TYPE_OPERATORS_CACHE),
                 ImmutableList.of(0),
                 types,
+                OptionalLong.empty(),
                 newSimpleAggregatedMemoryContext().newAggregatedMemoryContext(),
                 yieldSignal);
 
@@ -379,6 +428,7 @@ public class TestMergeSortedPages
                 new SimplePageWithPositionComparator(ImmutableList.of(type), ImmutableList.of(0), ImmutableList.of(DESC_NULLS_LAST), TYPE_OPERATORS_CACHE),
                 ImmutableList.of(0),
                 ImmutableList.of(type),
+                OptionalLong.empty(),
                 newSimpleAggregatedMemoryContext().newAggregatedMemoryContext(),
                 yieldSignal);
         // yield signal is on
@@ -446,6 +496,7 @@ public class TestMergeSortedPages
                             .collect(toImmutableList()),
                     comparator,
                     types,
+                    OptionalLong.empty(),
                     memoryContext,
                     new DriverYieldSignal());
 
@@ -523,6 +574,7 @@ public class TestMergeSortedPages
                 sources.build(),
                 ORDERING_COMPILER.compilePageWithPositionComparator(ImmutableList.of(BIGINT), ImmutableList.of(0), ImmutableList.of(ASC_NULLS_FIRST)),
                 types,
+                OptionalLong.empty(),
                 newSimpleAggregatedMemoryContext(),
                 new DriverYieldSignal()));
 
@@ -570,6 +622,7 @@ public class TestMergeSortedPages
                 sources.build(),
                 ORDERING_COMPILER.compilePageWithPositionComparator(ImmutableList.of(BIGINT), ImmutableList.of(0), ImmutableList.of(ASC_NULLS_FIRST)),
                 types,
+                OptionalLong.empty(),
                 newSimpleAggregatedMemoryContext(),
                 new DriverYieldSignal()));
 
@@ -608,6 +661,7 @@ public class TestMergeSortedPages
                     return comparator.compareTo(left, leftPosition, right, rightPosition);
                 },
                 ImmutableList.of(BIGINT),
+                OptionalLong.empty(),
                 newSimpleAggregatedMemoryContext(),
                 new DriverYieldSignal()));
 
@@ -638,6 +692,7 @@ public class TestMergeSortedPages
                 ImmutableList.of(processorFrom(firstSource), processorFrom(secondSource)),
                 new SimplePageWithPositionComparator(types, ImmutableList.of(0), ImmutableList.of(ASC_NULLS_FIRST), TYPE_OPERATORS_CACHE),
                 types,
+                OptionalLong.empty(),
                 memoryContext,
                 new DriverYieldSignal());
 
@@ -681,6 +736,7 @@ public class TestMergeSortedPages
                 ImmutableList.of(WorkProcessor.fromIterable(ImmutableList.of(new Page(values.build())))),
                 new SimplePageWithPositionComparator(ImmutableList.of(BIGINT), ImmutableList.of(0), ImmutableList.of(ASC_NULLS_FIRST), TYPE_OPERATORS_CACHE),
                 ImmutableList.of(BIGINT),
+                OptionalLong.empty(),
                 newSimpleAggregatedMemoryContext(),
                 yieldSignal);
 
@@ -763,6 +819,7 @@ public class TestMergeSortedPages
                 pageProducers,
                 comparator,
                 types,
+                OptionalLong.empty(),
                 memoryContext,
                 new DriverYieldSignal());
 

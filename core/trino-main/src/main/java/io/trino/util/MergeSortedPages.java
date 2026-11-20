@@ -27,6 +27,7 @@ import io.trino.spi.block.Block;
 import io.trino.spi.type.Type;
 
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -43,6 +44,7 @@ public final class MergeSortedPages
             List<WorkProcessor<Page>> pageProducers,
             PageWithPositionComparator comparator,
             List<Type> outputTypes,
+            OptionalLong limit,
             AggregatedMemoryContext aggregatedMemoryContext,
             DriverYieldSignal yieldSignal)
     {
@@ -51,6 +53,7 @@ public final class MergeSortedPages
                 comparator,
                 IntStream.range(0, outputTypes.size()).boxed().collect(toImmutableList()),
                 outputTypes,
+                limit,
                 aggregatedMemoryContext,
                 yieldSignal);
     }
@@ -65,10 +68,15 @@ public final class MergeSortedPages
             PageWithPositionComparator comparator,
             List<Integer> outputChannels,
             List<Type> outputTypes,
+            OptionalLong limit,
             AggregatedMemoryContext aggregatedMemoryContext,
             DriverYieldSignal yieldSignal)
     {
-        return WorkProcessor.create(new MergeProcess(pageProducers, comparator, outputChannels, outputTypes, WHEN_FULL, false, aggregatedMemoryContext, yieldSignal));
+        checkArgument(limit.isEmpty() || limit.orElseThrow() >= 0, "limit is negative");
+        if (limit.isPresent() && limit.orElseThrow() == 0) {
+            return WorkProcessor.of();
+        }
+        return WorkProcessor.create(new MergeProcess(pageProducers, comparator, outputChannels, outputTypes, WHEN_FULL, false, aggregatedMemoryContext, yieldSignal, limit));
     }
 
     /**
@@ -84,7 +92,7 @@ public final class MergeSortedPages
             AggregatedMemoryContext aggregatedMemoryContext,
             DriverYieldSignal yieldSignal)
     {
-        return WorkProcessor.create(new MergeProcess(pageProducers, comparator, outputChannels, outputTypes, pageBreakPredicate, updateMemoryAfterEveryPosition, aggregatedMemoryContext, yieldSignal));
+        return WorkProcessor.create(new MergeProcess(pageProducers, comparator, outputChannels, outputTypes, pageBreakPredicate, updateMemoryAfterEveryPosition, aggregatedMemoryContext, yieldSignal, OptionalLong.empty()));
     }
 
     @FunctionalInterface
@@ -145,6 +153,7 @@ public final class MergeSortedPages
         private int runStart;
         private int runLength;
 
+        private long remaining;
         private boolean lastProcessYielded;
 
         private MergeProcess(
@@ -155,7 +164,8 @@ public final class MergeSortedPages
                 PageBreakPredicate pageBreakPredicate,
                 boolean updateMemoryAfterEveryPosition,
                 AggregatedMemoryContext aggregatedMemoryContext,
-                DriverYieldSignal yieldSignal)
+                DriverYieldSignal yieldSignal,
+                OptionalLong limit)
         {
             this.sources = ImmutableList.copyOf(requireNonNull(pageProducers, "pageProducers is null"));
             checkArgument(!sources.isEmpty(), "There must be at least one page producer");
@@ -174,6 +184,7 @@ public final class MergeSortedPages
             for (int source = 0; source < sourceMemoryContexts.length; source++) {
                 sourceMemoryContexts[source] = aggregatedMemoryContext.newLocalMemoryContext(MergeSortedPages.class.getSimpleName());
             }
+            remaining = limit.orElse(-1);
             this.pages = new Page[sources.size()];
             this.positions = new int[sources.size()];
             this.sortKeyPrefixes = new long[sources.size()];
@@ -183,6 +194,9 @@ public final class MergeSortedPages
         @Override
         public ProcessState<Page> process()
         {
+            if (remaining == 0) {
+                return finish();
+            }
             if (!lastProcessYielded && yieldSignal.isSet()) {
                 lastProcessYielded = true;
                 return ProcessState.yielded();
@@ -227,6 +241,9 @@ public final class MergeSortedPages
                     }
                 }
 
+                if (remaining == 0) {
+                    return finish();
+                }
                 rowsUntilYieldCheck--;
                 if (rowsUntilYieldCheck == 0) {
                     if (yieldSignal.isSet()) {
@@ -286,6 +303,15 @@ public final class MergeSortedPages
 
         private void advance(int source, Page page, int position)
         {
+            if (remaining > 0 && --remaining == 0) {
+                // Copy the last run before releasing partly read pages. No source needs to be polled again.
+                copyRun();
+                for (int index = 0; index < pages.length; index++) {
+                    pages[index] = null;
+                    sourceMemoryContexts[index].close();
+                }
+                return;
+            }
             int nextPosition = position + 1;
             if (nextPosition < page.getPositionCount()) {
                 positions[source] = nextPosition;
