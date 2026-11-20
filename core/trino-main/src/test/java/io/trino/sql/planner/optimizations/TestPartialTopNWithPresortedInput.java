@@ -152,8 +152,14 @@ public class TestPartialTopNWithPresortedInput
                 topN(10, orderBy, FINAL,
                         exchange(LOCAL, GATHER, ImmutableList.of(),
                                 exchange(REMOTE, GATHER, ImmutableList.of(),
-                                        topN(10, orderBy, PARTIAL,
-                                                exchange(LOCAL, GATHER,
+                                        limit(
+                                                10,
+                                                ImmutableList.of(),
+                                                true,
+                                                orderBy.stream()
+                                                        .map(PlanMatchPattern.Ordering::getField)
+                                                        .collect(toImmutableList()),
+                                                exchange(LOCAL, GATHER, orderBy,
                                                         topN(10, orderBy, PARTIAL,
                                                                 exchange(LOCAL, REPARTITION, FIXED_ARBITRARY_DISTRIBUTION,
                                                                         topN(10,
