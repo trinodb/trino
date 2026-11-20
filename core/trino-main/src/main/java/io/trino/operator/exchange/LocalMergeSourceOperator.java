@@ -28,9 +28,11 @@ import io.trino.sql.gen.OrderingCompiler;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.util.MergeSortedPages.mergeSortedPages;
 import static java.util.Objects.requireNonNull;
@@ -48,6 +50,7 @@ public class LocalMergeSourceOperator
         private final OrderingCompiler orderingCompiler;
         private final List<Integer> sortChannels;
         private final List<SortOrder> orderings;
+        private final OptionalLong limit;
         private boolean closed;
 
         public LocalMergeSourceOperatorFactory(
@@ -57,7 +60,8 @@ public class LocalMergeSourceOperator
                 List<Type> types,
                 OrderingCompiler orderingCompiler,
                 List<Integer> sortChannels,
-                List<SortOrder> orderings)
+                List<SortOrder> orderings,
+                OptionalLong limit)
         {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
@@ -66,6 +70,7 @@ public class LocalMergeSourceOperator
             this.orderingCompiler = requireNonNull(orderingCompiler, "orderingCompiler is null");
             this.sortChannels = ImmutableList.copyOf(requireNonNull(sortChannels, "sortChannels is null"));
             this.orderings = ImmutableList.copyOf(requireNonNull(orderings, "orderings is null"));
+            this.limit = requireNonNull(limit, "limit is null");
         }
 
         @Override
@@ -82,7 +87,7 @@ public class LocalMergeSourceOperator
                     .boxed()
                     .map(_ -> localExchange.getNextSource())
                     .collect(toImmutableList());
-            return new LocalMergeSourceOperator(operatorContext, sources, types, comparator);
+            return new LocalMergeSourceOperator(operatorContext, sources, types, comparator, limit);
         }
 
         @Override
@@ -101,12 +106,14 @@ public class LocalMergeSourceOperator
 
     private final OperatorContext operatorContext;
     private final List<LocalExchangeSource> sources;
+    private final OptionalLong limit;
     private final WorkProcessor<Page> mergedPages;
 
-    public LocalMergeSourceOperator(OperatorContext operatorContext, List<LocalExchangeSource> sources, List<Type> types, PageWithPositionComparator comparator)
+    public LocalMergeSourceOperator(OperatorContext operatorContext, List<LocalExchangeSource> sources, List<Type> types, PageWithPositionComparator comparator, OptionalLong limit)
     {
         this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
         this.sources = requireNonNull(sources, "sources is null");
+        this.limit = requireNonNull(limit, "limit is null");
         List<WorkProcessor<Page>> pageProducers = sources.stream()
                 .map(LocalExchangeSource::pages)
                 .collect(toImmutableList());
@@ -114,6 +121,7 @@ public class LocalMergeSourceOperator
                 pageProducers,
                 requireNonNull(comparator, "comparator is null"),
                 types,
+                limit,
                 operatorContext.aggregateUserMemoryContext(),
                 operatorContext.getDriverContext().getYieldSignal());
     }
@@ -167,6 +175,10 @@ public class LocalMergeSourceOperator
 
         Page page = mergedPages.getResult();
         operatorContext.recordProcessedInput(page.getSizeInBytes(), page.getPositionCount());
+        if (limit.isPresent() && operatorContext.getInputPositions() == limit.orElseThrow()) {
+            // Complete the merge on handoff so the driver can close its inputs under backpressure.
+            verify(mergedPages.process() && mergedPages.isFinished());
+        }
         return page;
     }
 

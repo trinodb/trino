@@ -38,9 +38,11 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Verify.verify;
 import static io.trino.util.MergeSortedPages.mergeSortedPages;
 import static io.trino.util.MoreLists.mappedCopy;
 import static java.lang.String.format;
@@ -62,6 +64,7 @@ public class MergeOperator
         private final List<Integer> sortChannels;
         private final List<SortOrder> sortOrder;
         private final OrderingCompiler orderingCompiler;
+        private final OptionalLong limit;
         private boolean closed;
 
         public MergeOperatorFactory(
@@ -73,7 +76,8 @@ public class MergeOperator
                 List<Type> types,
                 List<Integer> outputChannels,
                 List<Integer> sortChannels,
-                List<SortOrder> sortOrder)
+                List<SortOrder> sortOrder,
+                OptionalLong limit)
         {
             this.operatorId = operatorId;
             this.sourceId = requireNonNull(sourceId, "sourceId is null");
@@ -86,6 +90,7 @@ public class MergeOperator
             this.sortChannels = requireNonNull(sortChannels, "sortChannels is null");
             this.sortOrder = requireNonNull(sortOrder, "sortOrder is null");
             this.orderingCompiler = requireNonNull(orderingCompiler, "orderingCompiler is null");
+            this.limit = requireNonNull(limit, "limit is null");
         }
 
         @Override
@@ -107,7 +112,8 @@ public class MergeOperator
                     serdeFactory.createDeserializer(effectiveKey.map(Ciphers::deserializeAesEncryptionKey)),
                     orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrder),
                     outputChannels,
-                    outputTypes);
+                    outputTypes,
+                    limit);
         }
 
         @Override
@@ -124,6 +130,7 @@ public class MergeOperator
     private final PageWithPositionComparator comparator;
     private final List<Integer> outputChannels;
     private final List<Type> outputTypes;
+    private final OptionalLong limit;
 
     private final SettableFuture<Void> blockedOnSplits = SettableFuture.create();
 
@@ -141,7 +148,8 @@ public class MergeOperator
             PageDeserializer deserializer,
             PageWithPositionComparator comparator,
             List<Integer> outputChannels,
-            List<Type> outputTypes)
+            List<Type> outputTypes,
+            OptionalLong limit)
     {
         this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
         this.sourceId = requireNonNull(sourceId, "sourceId is null");
@@ -150,6 +158,7 @@ public class MergeOperator
         this.comparator = requireNonNull(comparator, "comparator is null");
         this.outputChannels = requireNonNull(outputChannels, "outputChannels is null");
         this.outputTypes = requireNonNull(outputTypes, "outputTypes is null");
+        this.limit = requireNonNull(limit, "limit is null");
 
         memoryContext = operatorContext.newLocalUserMemoryContext(MergeOperator.class.getSimpleName());
         memoryContext.setBytes(deserializer.getRetainedSizeInBytes());
@@ -200,8 +209,10 @@ public class MergeOperator
                 comparator,
                 outputChannels,
                 outputTypes,
+                limit,
                 operatorContext.aggregateUserMemoryContext(),
                 operatorContext.getDriverContext().getYieldSignal());
+        pageProducers.clear();
         blockedOnSplits.set(null);
     }
 
@@ -258,6 +269,10 @@ public class MergeOperator
 
         Page page = mergedPages.getResult();
         operatorContext.recordProcessedInput(page.getSizeInBytes(), page.getPositionCount());
+        if (limit.isPresent() && operatorContext.getInputPositions() == limit.orElseThrow()) {
+            // Complete the merge on handoff so the driver can close its inputs under backpressure.
+            verify(mergedPages.process() && mergedPages.isFinished());
+        }
         return page;
     }
 

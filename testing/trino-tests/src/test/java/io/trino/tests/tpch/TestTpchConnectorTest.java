@@ -194,6 +194,19 @@ public class TestTpchConnectorTest
     }
 
     @Test
+    public void testBoundedRemoteMerge()
+    {
+        assertQueryStats(
+                getSession(),
+                "SELECT orderkey FROM (SELECT orderkey FROM orders ORDER BY orderkey DESC LIMIT ALL) ORDER BY orderkey DESC LIMIT 10",
+                stats -> assertThat(stats.getOperatorSummaries())
+                        .filteredOn(operator -> operator.getOperatorType().equals("MergeOperator"))
+                        .singleElement()
+                        .satisfies(operator -> assertThat(operator.getOutputPositions()).isEqualTo(10)),
+                result -> assertThat(result.getRowCount()).isEqualTo(10));
+    }
+
+    @Test
     @Override
     public void testShowTables()
     {

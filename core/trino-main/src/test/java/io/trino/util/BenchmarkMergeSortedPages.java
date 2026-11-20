@@ -36,6 +36,7 @@ import org.openjdk.jmh.runner.RunnerException;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.Random;
 import java.util.function.Supplier;
 
@@ -173,6 +174,7 @@ public class BenchmarkMergeSortedPages
                         .collect(toImmutableList()),
                 comparator,
                 types,
+                OptionalLong.empty(),
                 newSimpleAggregatedMemoryContext(),
                 new DriverYieldSignal());
 

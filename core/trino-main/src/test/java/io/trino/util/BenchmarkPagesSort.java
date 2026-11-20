@@ -39,6 +39,7 @@ import org.openjdk.jmh.runner.RunnerException;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -142,6 +143,7 @@ public class BenchmarkPagesSort
                 ORDERING_COMPILER.compilePageWithPositionComparator(data.getSortTypes(), data.getSortChannels(), data.getSortOrders()),
                 data.getOutputChannels(),
                 data.getTypes(),
+                OptionalLong.empty(),
                 newSimpleAggregatedMemoryContext(),
                 new DriverYieldSignal());
 
