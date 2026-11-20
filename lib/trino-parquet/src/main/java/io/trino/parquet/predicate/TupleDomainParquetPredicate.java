@@ -313,7 +313,6 @@ public class TupleDomainParquetPredicate
         return effectivePredicateDomain.overlaps(getDomain(effectivePredicateDomain.getType(), dictionary, timeZone));
     }
 
-    @VisibleForTesting
     public static Domain getDomain(
             ColumnDescriptor column,
             Type type,
