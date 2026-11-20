@@ -14,11 +14,16 @@
 package io.trino.parquet.reader;
 
 import com.google.common.io.BaseEncoding;
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
+import io.trino.parquet.ParquetDataSourceId;
 import org.apache.parquet.column.statistics.BinaryStatistics;
 import org.apache.parquet.column.statistics.DoubleStatistics;
 import org.apache.parquet.column.statistics.FloatStatistics;
 import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.column.statistics.LongStatistics;
+import org.apache.parquet.format.FileMetaData;
+import org.apache.parquet.format.SchemaElement;
 import org.apache.parquet.format.Statistics;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
@@ -27,10 +32,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.util.List;
 import java.util.Optional;
 import java.util.stream.Stream;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.apache.parquet.format.Util.writeFileMetaData;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.DOUBLE;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FLOAT;
@@ -38,6 +47,7 @@ import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestMetadataReader
 {
@@ -54,6 +64,37 @@ public class TestMetadataReader
     // org.apache.parquet:parquet-common:jar:1.10.1, org.apache.parquet.Version.FULL_VERSION
     // Used by Presto [305, ?)
     private static final Optional<String> PARQUET_MR_1_10 = Optional.of("parquet-mr version 1.10.1 (build a89df8f9932b6ef6633d06069e50c9b7970bebd1)");
+
+    @Test
+    public void testTruncatedFooter()
+            throws IOException
+    {
+        FileMetaData fileMetaData = new FileMetaData(1, List.of(new SchemaElement("root")), 0, List.of()).setCreated_by("x".repeat(100));
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        writeFileMetaData(fileMetaData, output);
+        byte[] metadata = output.toByteArray();
+
+        for (int metadataLength = 1; metadataLength < metadata.length; metadataLength++) {
+            Slice footer = Slices.allocate(metadataLength + Integer.BYTES + 4);
+            footer.setBytes(0, metadata, 0, metadataLength);
+            footer.setInt(metadataLength, metadataLength);
+            footer.setBytes(metadataLength + Integer.BYTES, Slices.utf8Slice("PAR1"));
+
+            assertThatThrownBy(() -> MetadataReader.parseFooter(new ParquetDataSourceId("test"), 4 + footer.length(), footer, Optional.empty(), Optional.empty()))
+                    .isInstanceOf(IOException.class)
+                    .hasMessage("Cannot read Parquet file metadata: Truncated Parquet footer");
+        }
+    }
+
+    @Test
+    public void testBenchmarkParquetFooterParsing()
+            throws IOException
+    {
+        BenchmarkParquetFooterParsing benchmark = new BenchmarkParquetFooterParsing();
+        benchmark.rowGroups = 2;
+        benchmark.setup();
+        assertThat(benchmark.parseFooter().getBlocks()).hasSize(2);
+    }
 
     @ParameterizedTest
     @MethodSource("allCreatedBy")
