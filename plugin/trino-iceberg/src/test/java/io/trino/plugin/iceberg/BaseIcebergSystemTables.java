@@ -904,6 +904,20 @@ public abstract class BaseIcebergSystemTables
     }
 
     @Test
+    void testEntriesTableAfterDropColumn()
+    {
+        try (TestTable table = newTrinoTable("test_entries_drop_column", "AS SELECT 1 id, 'a' dropped")) {
+            assertUpdate("ALTER TABLE " + table.getName() + " DROP COLUMN dropped");
+
+            assertThat(query("SELECT data_file.lower_bounds, data_file.upper_bounds FROM \"" + table.getName() + "$entries\"")).skippingTypesCheck()
+                    .matches("VALUES (MAP(ARRAY[1], ARRAY['1']), MAP(ARRAY[1], ARRAY['1']))");
+
+            assertThat(query("SELECT data_file.lower_bounds, data_file.upper_bounds FROM \"" + table.getName() + "$all_entries\"")).skippingTypesCheck()
+                    .matches("VALUES (MAP(ARRAY[1], ARRAY['1']), MAP(ARRAY[1], ARRAY['1']))");
+        }
+    }
+
+    @Test
     void testEntriesTable()
     {
         try (TestTable table = newTrinoTable("test_entries", "AS SELECT 1 id, DATE '2014-01-01' dt")) {
