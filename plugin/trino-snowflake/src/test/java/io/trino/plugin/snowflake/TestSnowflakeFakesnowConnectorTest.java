@@ -21,6 +21,7 @@ import org.junit.jupiter.api.Test;
 import static java.lang.String.format;
 import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.abort;
 
 public class TestSnowflakeFakesnowConnectorTest
@@ -139,14 +140,16 @@ public class TestSnowflakeFakesnowConnectorTest
     @Override
     public void testCollatedVarcharPushdownCorrectness()
     {
-        abort("TODO: fakesnow does not support Snowflake COLLATE syntax");
+        assertThatThrownBy(super::testCollatedVarcharPushdownCorrectness)
+                .hasMessageContaining("Parser Error: syntax error at or near \"'en-ci'\"");
     }
 
     @Test
     @Override
     public void testDeleteWithCollatedVarcharPushdownCorrectness()
     {
-        abort("TODO: fakesnow does not support Snowflake COLLATE syntax");
+        assertThatThrownBy(super::testDeleteWithCollatedVarcharPushdownCorrectness)
+                .hasMessageContaining("Parser Error: syntax error at or near \"'en-ci'\"");
     }
 
     @Test
