@@ -566,9 +566,7 @@ public class TestPostgreSqlConnectorTest
     @Test
     public void testStringPushdownWithCollate()
     {
-        Session session = Session.builder(getSession())
-                .setCatalogSessionProperty("postgresql", "enable_string_pushdown_with_collate", "true")
-                .build();
+        Session session = withCollatePushdown(getSession());
 
         // varchar range
         assertThat(query(session, "SELECT regionkey, nationkey, name FROM nation WHERE name BETWEEN 'POLAND' AND 'RPA'"))
@@ -634,16 +632,11 @@ public class TestPostgreSqlConnectorTest
                                         ExchangeNode.Type.REPLICATE,
                                         node(TableScanNode.class))));
 
-        Session sessionWithCollatePushdown = Session.builder(getSession())
-                .setCatalogSessionProperty("postgresql", "enable_string_pushdown_with_collate", "true")
-                .build();
-
-        Session session = joinPushdownEnabled(sessionWithCollatePushdown);
+        Session session = joinPushdownEnabled(withCollatePushdown(getSession()));
 
         // Disable DF here for the sake of negative test cases' expected plan. With DF enabled, some operators return in DF's FilterNode and some do not.
-        Session withoutDynamicFiltering = Session.builder(getSession())
+        Session withoutDynamicFiltering = Session.builder(withCollatePushdown(getSession()))
                 .setSystemProperty("enable_dynamic_filtering", "false")
-                .setCatalogSessionProperty("postgresql", "enable_string_pushdown_with_collate", "true")
                 .build();
 
         List<String> nonEqualities = Stream.concat(
@@ -1642,6 +1635,100 @@ public class TestPostgreSqlConnectorTest
                 .hasMessageContaining("[Incorrect results for v LIKE 'x!_%' ESCAPE '!']")
                 .hasMessageContaining("[Incorrect results for v LIKE '%!%%' ESCAPE '!']")
                 .hasMessageContaining("[Incorrect results for v LIKE '%a\\%b%']");
+    }
+
+    @Test
+    @Override
+    public void testCollatedVarcharJoinPushdownCorrectness()
+    {
+        // TODO Correctness issue: the connector pushes = and <> joins down for columns with a nondeterministic collation
+        assertThatThrownBy(super::testCollatedVarcharJoinPushdownCorrectness)
+                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(2))
+                .hasMessageContaining("[Incorrect results for SELECT l.k, r.k FROM %1$s l JOIN %1$s r ON l.v = r.v]")
+                .hasMessageContaining("[Incorrect results for SELECT l.k, r.k FROM %1$s l LEFT JOIN %1$s r ON l.v <> r.v]");
+    }
+
+    @Test
+    public void testVarcharPushdownCorrectnessWithCollate()
+    {
+        assertSelectPushdownCorrectness(
+                withCollatePushdown(getSession()),
+                () -> newTrinoTable("test_varchar_collate_pushdown_correctness", "(k integer, v varchar(10))"),
+                "varchar(10)",
+                varcharPushdownValues(),
+                varcharPushdownPredicates());
+    }
+
+    @Test
+    public void testCharPushdownCorrectnessWithCollate()
+    {
+        // TODO Correctness issue: PostgreSQL compares char values without trailing spaces, so 'a\t' sorts after 'a'
+        assertThatThrownBy(() -> assertSelectPushdownCorrectness(
+                withCollatePushdown(getSession()),
+                () -> newTrinoTable("test_char_collate_pushdown_correctness", "(k integer, v char(10))"),
+                "char(10)",
+                charPushdownValues(),
+                charPushdownPredicates()))
+                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(5))
+                .hasMessageContaining("[Incorrect results for v <= CHAR 'a']")
+                .hasMessageContaining("[Incorrect results for v > CHAR 'a']")
+                .hasMessageContaining("[Incorrect results for v >= CHAR 'a']")
+                .hasMessageContaining("[Incorrect results for v BETWEEN CHAR 'a' AND CHAR 'b']")
+                .hasMessageContaining("[Incorrect results for SELECT v FROM %s ORDER BY v LIMIT 7]");
+    }
+
+    @Test
+    public void testDeleteWithVarcharPushdownCorrectnessWithCollate()
+    {
+        assertDeletePushdownCorrectness(
+                withCollatePushdown(getSession()),
+                () -> createTestTableForWrites("test_delete_varchar_collate_pushdown_correctness", "(k integer, v varchar(10))", "k"),
+                varcharPushdownValues(),
+                varcharPushdownPredicates());
+    }
+
+    @Test
+    public void testDeleteWithCharPushdownCorrectnessWithCollate()
+    {
+        // TODO Correctness issue: PostgreSQL compares char values without trailing spaces, so 'a\t' sorts after 'a'
+        assertThatThrownBy(() -> assertDeletePushdownCorrectness(
+                withCollatePushdown(getSession()),
+                () -> createTestTableForWrites("test_delete_char_collate_pushdown_correctness", "(k integer, v char(10))", "k"),
+                charPushdownValues(),
+                charPushdownPredicates()))
+                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(4))
+                .hasMessageContaining("[Incorrect results for v <= CHAR 'a']")
+                .hasMessageContaining("[Incorrect results for v > CHAR 'a']")
+                .hasMessageContaining("[Incorrect results for v >= CHAR 'a']")
+                .hasMessageContaining("[Incorrect results for v BETWEEN CHAR 'a' AND CHAR 'b']");
+    }
+
+    @Test
+    public void testVarcharJoinPushdownCorrectnessWithCollate()
+    {
+        assertJoinPushdownCorrectness(
+                withCollatePushdown(joinPushdownEnabled(getSession())),
+                () -> newTrinoTable("test_varchar_join_collate_pushdown_correctness", "(k integer, v varchar(10))"),
+                varcharPushdownValues());
+    }
+
+    @Test
+    public void testCharJoinPushdownCorrectnessWithCollate()
+    {
+        // TODO Correctness issue: PostgreSQL compares char values without trailing spaces, so 'a\t' sorts after 'a'
+        assertThatThrownBy(() -> assertJoinPushdownCorrectness(
+                withCollatePushdown(joinPushdownEnabled(getSession())),
+                () -> newTrinoTable("test_char_join_collate_pushdown_correctness", "(k integer, v char(10))"),
+                charPushdownValues()))
+                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(1))
+                .hasMessageContaining("[Incorrect results for SELECT l.k, r.k FROM %1$s l LEFT JOIN %1$s r ON l.v < r.v]");
+    }
+
+    private static Session withCollatePushdown(Session session)
+    {
+        return Session.builder(session)
+                .setCatalogSessionProperty("postgresql", "enable_string_pushdown_with_collate", "true")
+                .build();
     }
 
     @Override

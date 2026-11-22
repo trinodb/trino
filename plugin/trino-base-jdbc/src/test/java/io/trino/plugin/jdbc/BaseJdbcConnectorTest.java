@@ -213,6 +213,7 @@ public abstract class BaseJdbcConnectorTest
     public void testCollatedVarcharPushdownCorrectness()
     {
         assertSelectPushdownCorrectness(
+                getSession(),
                 () -> createCollatedVarcharTable("test_collated_varchar_pushdown_correctness"),
                 "varchar(10)",
                 varcharPushdownValues(),
@@ -223,9 +224,37 @@ public abstract class BaseJdbcConnectorTest
     public void testDeleteWithCollatedVarcharPushdownCorrectness()
     {
         assertDeletePushdownCorrectness(
+                getSession(),
                 () -> createCollatedVarcharTable("test_delete_collated_varchar_pushdown_correctness"),
                 varcharPushdownValues(),
                 varcharPushdownPredicates());
+    }
+
+    @Test
+    public void testVarcharJoinPushdownCorrectness()
+    {
+        assertJoinPushdownCorrectness(
+                joinPushdownEnabled(getSession()),
+                () -> newTrinoTable("test_varchar_join_pushdown_correctness", "(k integer, v varchar(10))"),
+                varcharPushdownValues());
+    }
+
+    @Test
+    public void testCharJoinPushdownCorrectness()
+    {
+        assertJoinPushdownCorrectness(
+                joinPushdownEnabled(getSession()),
+                () -> newTrinoTable("test_char_join_pushdown_correctness", "(k integer, v char(10))"),
+                charPushdownValues());
+    }
+
+    @Test
+    public void testCollatedVarcharJoinPushdownCorrectness()
+    {
+        assertJoinPushdownCorrectness(
+                joinPushdownEnabled(getSession()),
+                () -> createCollatedVarcharTable("test_collated_varchar_join_pushdown_correctness"),
+                varcharPushdownValues());
     }
 
     @Test
