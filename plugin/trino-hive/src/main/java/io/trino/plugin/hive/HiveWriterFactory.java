@@ -23,6 +23,7 @@ import io.airlift.units.DataSize;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.filesystem.local.LocalFileSystem;
 import io.trino.hive.formats.compression.CompressionKind;
 import io.trino.metastore.Column;
 import io.trino.metastore.HiveType;
@@ -48,6 +49,7 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -486,10 +488,15 @@ public class HiveWriterFactory
         }
 
         if (!sortedBy.isEmpty()) {
+            TrinoFileSystem tempFileSystem = fileSystem;
             Location tempFilePath;
             if (sortedWritingTempStagingPathEnabled) {
                 String stagingPath = sortedWritingTempStagingPath.replace("${USER}", session.getIdentity().getUser());
                 Location tempPrefix = setSchemeToFileIfAbsent(Location.of(stagingPath));
+                if (isLocalDiskLocation(tempPrefix)) {
+                    // Local staging writes to the configured path on this node's disk
+                    tempFileSystem = new LocalFileSystem(Path.of("/"));
+                }
                 tempFilePath = tempPrefix.appendPath(".tmp-sort.%s.%s".formatted(path.parentDirectory().fileName(), path.fileName()));
             }
             else {
@@ -517,7 +524,7 @@ public class HiveWriterFactory
             }
 
             hiveFileWriter = new SortingFileWriter(
-                    fileSystem,
+                    tempFileSystem,
                     tempFilePath,
                     hiveFileWriter,
                     sortBufferSize,
@@ -697,6 +704,13 @@ public class HiveWriterFactory
             return location;
         }
         return Location.of("file:///" + location.path());
+    }
+
+    // Locations with the file or local scheme name a directory on this node's disk
+    private static boolean isLocalDiskLocation(Location location)
+    {
+        Optional<String> scheme = location.scheme();
+        return scheme.equals(Optional.of("file")) || scheme.equals(Optional.of("local"));
     }
 
     private record DataColumn(String name, HiveType hiveType)
