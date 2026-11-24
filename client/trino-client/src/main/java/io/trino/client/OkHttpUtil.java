@@ -271,7 +271,7 @@ public final class OkHttpUtil
             Optional<String> trustStoreType,
             boolean useSystemTrustStore)
     {
-        if (!keyStorePath.isPresent() && !useSystemKeyStore && !trustStorePath.isPresent() && !useSystemTrustStore) {
+        if (!isSslStoreConfigured(keyStorePath, useSystemKeyStore, trustStorePath, useSystemTrustStore)) {
             return;
         }
 
@@ -338,6 +338,14 @@ public final class OkHttpUtil
         catch (GeneralSecurityException | IOException e) {
             throw new ClientException("Error setting up SSL: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * Whether {@link #setupSsl} installs its own trust manager and {@link LegacyHostnameVerifier}.
+     */
+    public static boolean isSslStoreConfigured(Optional<String> keyStorePath, boolean useSystemKeyStore, Optional<String> trustStorePath, boolean useSystemTrustStore)
+    {
+        return keyStorePath.isPresent() || useSystemKeyStore || trustStorePath.isPresent() || useSystemTrustStore;
     }
 
     private static void validateCertificates(KeyStore keyStore)
