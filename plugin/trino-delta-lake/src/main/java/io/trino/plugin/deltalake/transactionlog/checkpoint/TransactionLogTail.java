@@ -14,23 +14,33 @@
 package io.trino.plugin.deltalake.transactionlog.checkpoint;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
+import io.trino.filesystem.FileEntry;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.plugin.deltalake.transactionlog.DeltaLakeTransactionLogEntry;
 import io.trino.plugin.deltalake.transactionlog.MissingTransactionLogException;
 import io.trino.plugin.deltalake.transactionlog.Transaction;
+import io.trino.plugin.deltalake.transactionlog.TransactionLogCommits;
 import io.trino.plugin.deltalake.transactionlog.TransactionLogEntries;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.Executor;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.util.concurrent.Futures.allAsList;
+import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
 import static io.airlift.slice.SizeOf.estimatedSizeOf;
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.listCommitFiles;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogUtil.getTransactionLogDir;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogUtil.getTransactionLogJsonEntryPath;
 import static java.util.Objects.requireNonNull;
@@ -71,6 +81,74 @@ public class TransactionLogTail
         }
 
         return loadNewTail(fileSystem, tableLocation, 0L, 0L, transactionLogMaxCachedFileSize);
+    }
+
+    // Same as loadNewTail, but finds the commits with one listing of _delta_log and reads them on the executor
+    public static TransactionLogTail loadNewTailWithListing(
+            TrinoFileSystem fileSystem,
+            String tableLocation,
+            Optional<Long> startVersion,
+            Optional<Long> endVersion,
+            DataSize transactionLogMaxCachedFileSize,
+            Executor executor)
+            throws IOException
+    {
+        if (startVersion.isPresent() && endVersion.isPresent() && startVersion.get().equals(endVersion.get())) {
+            // This is time travel to a specific checkpoint. No need to read transaction log files.
+            return new TransactionLogTail(ImmutableList.of(), startVersion.get());
+        }
+
+        String transactionLogDir = getTransactionLogDir(tableLocation);
+        if (endVersion.isPresent()) {
+            // Without a start version the head ends at the first gap, which may be far below the end version, so a listing is not bounded.
+            // Up to two commits, existence checks are cheaper than a listing.
+            if (startVersion.isEmpty() || endVersion.get() - startVersion.get() <= 2) {
+                return loadNewTailBackward(fileSystem, tableLocation, startVersion, endVersion.get(), transactionLogMaxCachedFileSize);
+            }
+            Map<Long, FileEntry> commitFiles = listCommitFiles(fileSystem, transactionLogDir, Math.max(startVersion.get() + 1, 0), endVersion.get());
+            List<CommitFile> headFiles = selectCommitsBackward(transactionLogDir, commitFiles, startVersion, endVersion.get());
+            return new TransactionLogTail(readTransactions(fileSystem, headFiles, transactionLogMaxCachedFileSize, executor), endVersion.get());
+        }
+
+        long firstVersion = startVersion.map(start -> start + 1).orElse(0L);
+        // Most refreshes find at most one new commit, and two existence checks are cheaper than a listing
+        TrinoInputFile firstCommitFile = fileSystem.newInputFile(getTransactionLogJsonEntryPath(transactionLogDir, firstVersion));
+        if (!exists(firstCommitFile)) {
+            return new TransactionLogTail(ImmutableList.of(), startVersion.orElse(0L));
+        }
+        if (!exists(fileSystem.newInputFile(getTransactionLogJsonEntryPath(transactionLogDir, firstVersion + 1)))) {
+            return new TransactionLogTail(ImmutableList.of(new Transaction(firstVersion, TransactionLogEntries.forCommit(firstVersion, firstCommitFile, transactionLogMaxCachedFileSize))), firstVersion);
+        }
+
+        Map<Long, FileEntry> commitFiles = listCommitFiles(fileSystem, transactionLogDir, firstVersion, Long.MAX_VALUE);
+        if (!commitFiles.containsKey(firstVersion)) {
+            throw new MissingTransactionLogException(getTransactionLogJsonEntryPath(transactionLogDir, firstVersion).toString());
+        }
+        return loadNewTailForward(fileSystem, transactionLogDir, commitFiles, startVersion, Long.MAX_VALUE, transactionLogMaxCachedFileSize, executor);
+    }
+
+    // Same as loadNewTailWithListing, but takes the commits from an earlier listing that holds the requested versions
+    public static TransactionLogTail loadNewTailFromCommits(
+            TrinoFileSystem fileSystem,
+            String tableLocation,
+            TransactionLogCommits commits,
+            Optional<Long> startVersion,
+            Optional<Long> endVersion,
+            DataSize transactionLogMaxCachedFileSize,
+            Executor executor)
+    {
+        checkArgument(commits.contains(startVersion, endVersion), "Commits from %s to %s do not hold versions after %s through %s", commits.firstVersion(), commits.lastVersion(), startVersion, endVersion);
+        if (startVersion.isPresent() && endVersion.isPresent() && startVersion.get().equals(endVersion.get())) {
+            // This is time travel to a specific checkpoint. No need to read transaction log files.
+            return new TransactionLogTail(ImmutableList.of(), startVersion.get());
+        }
+
+        String transactionLogDir = getTransactionLogDir(tableLocation);
+        if (endVersion.isPresent()) {
+            List<CommitFile> headFiles = selectCommitsBackward(transactionLogDir, commits.files(), startVersion, endVersion.get());
+            return new TransactionLogTail(readTransactions(fileSystem, headFiles, transactionLogMaxCachedFileSize, executor), endVersion.get());
+        }
+        return loadNewTailForward(fileSystem, transactionLogDir, commits.files(), startVersion, commits.lastVersion(), transactionLogMaxCachedFileSize, executor);
     }
 
     public static Optional<TransactionLogEntries> getEntriesFromJson(long entryNumber, TrinoInputFile inputFile, DataSize transactionLogMaxCachedFileSize)
@@ -169,7 +247,7 @@ public class TransactionLogTail
             else {
                 // When there is a gap in the transaction log version, indicate the end of the current head
                 endOfHead = true;
-                if (startVersion.isPresent() && entryNumber > startVersion.get() + 1) {
+                if (startVersion.isPresent()) {
                     throw new MissingTransactionLogException(getTransactionLogJsonEntryPath(transactionLogDir, entryNumber).toString());
                 }
             }
@@ -178,5 +256,86 @@ public class TransactionLogTail
             }
         }
         return new TransactionLogTail(transactionsBuilder.build().reversed(), endVersion);
+    }
+
+    private static TransactionLogTail loadNewTailForward(
+            TrinoFileSystem fileSystem,
+            String transactionLogDir,
+            Map<Long, FileEntry> commitFiles,
+            Optional<Long> startVersion,
+            long lastVersion,
+            DataSize transactionLogMaxCachedFileSize,
+            Executor executor)
+    {
+        long version = startVersion.orElse(0L);
+        ImmutableList.Builder<CommitFile> tailFiles = ImmutableList.builder();
+        for (long entryNumber = startVersion.map(start -> start + 1).orElse(0L); entryNumber <= lastVersion && commitFiles.containsKey(entryNumber); entryNumber++) {
+            tailFiles.add(new CommitFile(entryNumber, commitFiles.get(entryNumber)));
+            version = entryNumber;
+        }
+        long lastReadVersion = version;
+        // Versions are contiguous, so a listed commit after the tail means that a commit is missing
+        if (commitFiles.keySet().stream().anyMatch(listedVersion -> listedVersion > lastReadVersion && listedVersion <= lastVersion)) {
+            throw new MissingTransactionLogException(getTransactionLogJsonEntryPath(transactionLogDir, lastReadVersion + 1).toString());
+        }
+        return new TransactionLogTail(readTransactions(fileSystem, tailFiles.build(), transactionLogMaxCachedFileSize, executor), version);
+    }
+
+    private static List<CommitFile> selectCommitsBackward(String transactionLogDir, Map<Long, FileEntry> commitFiles, Optional<Long> startVersion, long endVersion)
+    {
+        ImmutableList.Builder<CommitFile> headFiles = ImmutableList.builder();
+        long entryNumber = endVersion;
+        while (entryNumber > startVersion.orElse(-1L) && entryNumber >= 0) {
+            FileEntry commitFile = commitFiles.get(entryNumber);
+            if (commitFile == null) {
+                // Without a start version, a gap ends the head
+                if (startVersion.isPresent()) {
+                    throw new MissingTransactionLogException(getTransactionLogJsonEntryPath(transactionLogDir, entryNumber).toString());
+                }
+                break;
+            }
+            headFiles.add(new CommitFile(entryNumber, commitFile));
+            entryNumber--;
+        }
+        return headFiles.build().reversed();
+    }
+
+    private static boolean exists(TrinoInputFile inputFile)
+            throws IOException
+    {
+        try {
+            inputFile.length();
+            return true;
+        }
+        catch (FileNotFoundException e) {
+            return false;
+        }
+    }
+
+    private static List<Transaction> readTransactions(TrinoFileSystem fileSystem, List<CommitFile> commitFiles, DataSize transactionLogMaxCachedFileSize, Executor executor)
+    {
+        List<ListenableFuture<Transaction>> transactions = commitFiles.stream()
+                .map(commitFile -> Futures.submit(() -> readTransaction(fileSystem, commitFile, transactionLogMaxCachedFileSize), executor))
+                .collect(toImmutableList());
+        try {
+            return getFutureValue(allAsList(transactions));
+        }
+        finally {
+            transactions.forEach(transaction -> transaction.cancel(true));
+        }
+    }
+
+    private static Transaction readTransaction(TrinoFileSystem fileSystem, CommitFile commitFile, DataSize transactionLogMaxCachedFileSize)
+    {
+        TrinoInputFile inputFile = fileSystem.newInputFile(commitFile.file().location(), commitFile.file().length());
+        return new Transaction(commitFile.version(), TransactionLogEntries.forCommit(commitFile.version(), inputFile, transactionLogMaxCachedFileSize));
+    }
+
+    private record CommitFile(long version, FileEntry file)
+    {
+        public CommitFile
+        {
+            requireNonNull(file, "file is null");
+        }
     }
 }

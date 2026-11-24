@@ -212,6 +212,14 @@ values. Typical usage does not require you to configure them.
     file is missing, incomplete, or malformed. The equivalent catalog
     session property is `load_metadata_from_checksum_file`.
   - `true`
+* - `delta.transaction-log.parallel-read.enabled`
+  - Speed up query planning for tables with many commits since the last
+    checkpoint. The connector finds those commits with a listing of the
+    `_delta_log` directory, reusing the listing made to find the latest version
+    when `delta.load-metadata-from-checksum-file` is enabled, and reads up to
+    `delta.metadata.parallelism` of them at once. When `false`, the connector
+    checks for each commit file in turn and reads them one at a time.
+  - `true`
 :::
 
 ### Catalog session properties

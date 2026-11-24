@@ -146,7 +146,7 @@ public class TestTransactionLogAccess
                 tracingFileSystemFactory,
                 new ParquetReaderConfig(),
                 newDirectExecutorService(),
-                new FileSystemTransactionLogReaderFactory(tracingFileSystemFactory));
+                new FileSystemTransactionLogReaderFactory(tracingFileSystemFactory, newDirectExecutorService(), new DeltaLakeConfig()));
 
         tableSnapshot = transactionLogAccess.loadSnapshot(SESSION, createTable(new SchemaTableName("schema", tableName), tableLocation), Optional.empty(), endVersion);
         this.tableLocation = requireNonNull(tableLocation, "tableLocation is null");
@@ -669,7 +669,6 @@ public class TestTransactionLogAccess
                         .addCopies(new FileOperation("00000000000000000013.json", "InputFile.newStream"), 1)
                         .addCopies(new FileOperation("00000000000000000012.json", "InputFile.length"), 1)
                         .addCopies(new FileOperation("00000000000000000013.json", "InputFile.length"), 1)
-                        .add(new FileOperation("00000000000000000014.json", "InputFile.length"))
                         .build());
     }
 
@@ -833,8 +832,6 @@ public class TestTransactionLogAccess
                         .add(new FileOperation("00000000000000000013.json", "InputFile.newStream"))
                         .add(new FileOperation("00000000000000000011.json", "InputFile.length"))
                         .add(new FileOperation("00000000000000000012.json", "InputFile.length"))
-                        .add(new FileOperation("00000000000000000013.json", "InputFile.length"))
-                        .add(new FileOperation("00000000000000000014.json", "InputFile.length"))
                         .build());
 
         // With the transaction log cache disabled, when loading the snapshot again, all the needed files will be opened again
@@ -849,8 +846,6 @@ public class TestTransactionLogAccess
                         .add(new FileOperation("00000000000000000013.json", "InputFile.newStream"))
                         .add(new FileOperation("00000000000000000011.json", "InputFile.length"))
                         .add(new FileOperation("00000000000000000012.json", "InputFile.length"))
-                        .add(new FileOperation("00000000000000000013.json", "InputFile.length"))
-                        .add(new FileOperation("00000000000000000014.json", "InputFile.length"))
                         .build());
     }
 
