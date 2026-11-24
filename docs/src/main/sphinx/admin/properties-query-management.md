@@ -293,6 +293,49 @@ For example `https://example.com/query/${QUERY_ID}`.
 
 The `${QUERY_ID}` gets replaced with the actual query's id.
 
+## `query.enforced-filter-columns`
+
+- **Type:** string
+- **Default value:** none
+
+A comma-separated list of fully qualified columns in the form
+`<catalog>.<schema>.<table>.<column>`. Queries that scan a configured table must
+reference every configured column for that table in a `WHERE` clause.
+
+The `catalog`, `schema` and `table` parts are interpreted as
+{doc}`regular expressions <regexp>` and are matched against the full
+catalog, schema and table names. This allows a single entry to apply to
+multiple tables. The `column` part is always a literal column name and is
+not interpreted as a regular expression.
+
+When specifying catalog, schema and table parts, you can use either:
+- Plain dot-separated format: `catalog.schema.table.column`
+- Regex format with escaped dots: `catalog\.schema\.table\.column`
+
+The escaped dot format allows you to use regular expressions in catalog, schema and table parts while keeping column names as literals.
+
+For example, with
+`query.enforced-filter-columns=mycatalog.myschema.mytable.column1,mycatalog.
+myschema.mytable.column2`, a query against `mycatalog.myschema.mytable` must
+filter on both `column1` and `column2`:
+
+```sql
+SELECT *
+FROM mycatalog.myschema.mytable
+WHERE column1 = 'value'
+  AND column2 = 'value'
+```
+
+The following example enforces a filter on the `orderkey` column for every
+table in the `myschema` schema of `mycatalog`:
+
+```
+query.enforced-filter-columns=mycatalog\.myschema\..*\.orderkey
+```
+
+This can be used to require filters on partition columns for connectors such as
+Hive and Iceberg.
+
 ## `retry-policy`
 
 - **Type:** {ref}`prop-type-string`
