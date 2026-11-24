@@ -98,6 +98,7 @@ public class DeltaLakeConfig
     private boolean metadataVirtualThreadsEnabled = true;
     private int checkpointProcessingParallelism = 4;
     private boolean loadMetadataFromChecksumFile = true;
+    private boolean transactionLogParallelReadEnabled = true;
 
     public Duration getMetadataCacheTtl()
     {
@@ -627,6 +628,19 @@ public class DeltaLakeConfig
     public DeltaLakeConfig setLoadMetadataFromChecksumFile(boolean loadMetadataFromChecksumFile)
     {
         this.loadMetadataFromChecksumFile = loadMetadataFromChecksumFile;
+        return this;
+    }
+
+    public boolean isTransactionLogParallelReadEnabled()
+    {
+        return transactionLogParallelReadEnabled;
+    }
+
+    @Config("delta.transaction-log.parallel-read.enabled")
+    @ConfigDescription("Find transaction log commits with a listing of the _delta_log directory and read them in parallel")
+    public DeltaLakeConfig setTransactionLogParallelReadEnabled(boolean transactionLogParallelReadEnabled)
+    {
+        this.transactionLogParallelReadEnabled = transactionLogParallelReadEnabled;
         return this;
     }
 }
