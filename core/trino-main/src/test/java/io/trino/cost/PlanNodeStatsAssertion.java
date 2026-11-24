@@ -18,6 +18,7 @@ import io.trino.spi.type.Type;
 import io.trino.sql.planner.Symbol;
 import org.assertj.core.api.Assertions;
 
+import java.util.Collection;
 import java.util.function.Consumer;
 
 import static com.google.common.collect.Sets.union;
@@ -49,6 +50,12 @@ public class PlanNodeStatsAssertion
         Assertions.assertThat(Double.isNaN(actual.getOutputRowCount()))
                 .describedAs("expected unknown outputRowsCount but got " + actual.getOutputRowCount())
                 .isTrue();
+        return this;
+    }
+
+    public PlanNodeStatsAssertion outputSizeInBytes(Collection<Symbol> outputSymbols, double expected)
+    {
+        assertEstimateEquals(actual.getOutputSizeInBytes(outputSymbols), expected, "outputSizeInBytes mismatch");
         return this;
     }
 
