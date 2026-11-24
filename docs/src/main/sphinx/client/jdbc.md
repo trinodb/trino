@@ -158,12 +158,27 @@ may not be specified using both methods.
 * - `accessToken`
   - [JWT](/security/jwt) access token for token based authentication.
 * - `SSL`
-  - Set `true` to specify using TLS/HTTPS for connections.
+  - Set `true` to specify using TLS/HTTPS for connections. With TLS disabled,
+    any HTTPS connection, for example to spooled segment storage or a redirect
+    target, is fully verified against the default Java TrustStore. A private CA
+    can be trusted with the JVM `-Djavax.net.ssl.trustStore` system property.
+    That TrustStore replaces the default `cacerts` instead of adding to it, so
+    it must contain the private CA and the public root certificates that the
+    storage endpoint, such as S3, GCS or Azure, needs.
 * - `SSLVerification`
   - The method of TLS verification. There are three modes: `FULL`
     (default), `CA` and `NONE`. For `FULL`, the normal TLS verification
     is performed. For `CA`, only the CA is verified but hostname mismatch
-    is allowed. For `NONE`, there is no verification.
+    is allowed. For spooled segment downloads, the mismatch is allowed only
+    for the server host in the connection URL; requests to the server, the
+    redirects it returns and its next URIs allow it for every host. For
+    `NONE`, there is no verification. In all modes except `NONE`, spooled
+    segment downloads from hosts other than the server in the connection URL,
+    for example object storage or the workers that serve segments with the
+    `WORKER_PROXY` retrieval mode, are fully verified, so their certificates
+    must name the host in a subject alternative name. This also applies to
+    `FULL`, where a configured KeyStore or TrustStore used to allow a
+    certificate that names the host only in the common name.
 * - `SSLKeyStorePath`
   - Use only when connecting to a Trino cluster that has [certificate
     authentication](/security/certificate) enabled. Specifies the path to a
@@ -197,7 +212,9 @@ may not be specified using both methods.
     `SSLTrustStoreType`.
 * - `hostnameInCertificate`
   - Expected hostname in the certificate presented by the Trino server. Only
-    applicable with full SSL verification enabled.
+    applicable with full SSL verification enabled. Spooled segment downloads
+    from hosts other than the server in the connection URL, such as object
+    storage or workers, are verified against their own hostname instead.
 * - `KerberosRemoteServiceName`
   - Trino coordinator Kerberos service name. This parameter is required for
     Kerberos authentication.
