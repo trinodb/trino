@@ -51,6 +51,39 @@ https://duckdb.org/docs/operations_manual/securing_duckdb/overview). Note that
 Trino connects to the database using the JDBC driver and does not use the DuckDB
 CLI.
 
+The connector opens the database with `enable_external_access=false`,
+`allow_community_extensions=false`, `allow_unsigned_extensions=false`,
+`autoload_known_extensions=false`, `autoinstall_known_extensions=false`, and
+`lock_configuration=true`. DuckDB SQL run by the connector therefore cannot
+read or write files on the Trino nodes, attach other databases from files,
+access the network, install or load extensions, or change any DuckDB setting,
+including `threads` and `memory_limit`.
+
+DuckDB options in `connection-url`, such as `;enable_external_access=true`,
+override these settings, and some, such as `temp_directory`, grant access to
+files. `connection-url` can therefore only set the DuckDB options
+`access_mode` and `duckdb.read_only`, which make the connection read-only, and
+`threads` and `memory_limit`, which limit the resources DuckDB uses:
+
+```none
+connection-url=jdbc:duckdb:/data/example.duckdb;access_mode=READ_ONLY;memory_limit=8GB
+```
+
+To allow other DuckDB options in `connection-url`, list them, separated by
+commas, in the `duckdb.connection-url.additional-allowed-options` catalog
+property:
+
+```none
+connection-url=jdbc:duckdb:/data/example.duckdb;preserve_insertion_order=false
+duckdb.connection-url.additional-allowed-options=preserve_insertion_order
+```
+
+:::{warning}
+Only allow options that you have checked. Some DuckDB options let DuckDB SQL
+read or write files on the Trino nodes despite the settings above. For example,
+`temp_directory` makes the files in that directory readable.
+:::
+
 ### Multiple DuckDB servers
 
 The DuckDB connector can only access a single database within
