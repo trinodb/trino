@@ -122,11 +122,14 @@ public class TestQueryRunner
         assertThat(segmentHttpClient.cache().isClosed()).isTrue();
     }
 
-    static TrinoUri createTrinoUri(MockWebServer server, boolean insecureSsl)
+    static TrinoUri createTrinoUri(MockWebServer server, boolean skipSslVerification)
     {
         Properties properties = new Properties();
         properties.setProperty(PropertyName.EXTERNAL_AUTHENTICATION_REDIRECT_HANDLERS.toString(), PRINT.name());
-        properties.setProperty(PropertyName.SSL.toString(), Boolean.toString(!insecureSsl));
+        properties.setProperty(PropertyName.SSL.toString(), "true");
+        if (skipSslVerification) {
+            properties.setProperty(PropertyName.SSL_VERIFICATION.toString(), "NONE");
+        }
         return TrinoUri.create(server.url("/").uri(), properties);
     }
 

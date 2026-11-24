@@ -306,6 +306,9 @@ certificate usage:
     when creating the truststore.
 * - `--truststore-path`
   - The location of the Java truststore file that will be used to secure TLS.
+    It cannot be used with an `http://` server URL. With an `http://` server
+    URL, HTTPS spooled segment downloads are verified against the default Java
+    truststore, so a private CA must be added to that truststore.
 * - `--truststore-type`
   - Determined by the truststore file format. The default keystore type is JKS.
     This advanced option is only necessary if you use a custom Java Cryptography

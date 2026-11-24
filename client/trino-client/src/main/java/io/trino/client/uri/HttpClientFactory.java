@@ -24,6 +24,9 @@ import io.trino.client.auth.external.KnownToken;
 import io.trino.client.auth.external.RedirectHandler;
 import io.trino.client.auth.external.TokenPoller;
 import okhttp3.OkHttpClient;
+import okhttp3.internal.tls.LegacyHostnameVerifier;
+
+import javax.net.ssl.HostnameVerifier;
 
 import java.io.File;
 import java.time.Duration;
@@ -34,7 +37,7 @@ import static io.trino.client.KerberosUtil.defaultCredentialCachePath;
 import static io.trino.client.OkHttpUtil.basicAuth;
 import static io.trino.client.OkHttpUtil.extraHeaders;
 import static io.trino.client.OkHttpUtil.includeExcludedCredentials;
-import static io.trino.client.OkHttpUtil.setupAlternateHostnameVerification;
+import static io.trino.client.OkHttpUtil.isSslStoreConfigured;
 import static io.trino.client.OkHttpUtil.setupCookieJar;
 import static io.trino.client.OkHttpUtil.setupHttpLogging;
 import static io.trino.client.OkHttpUtil.setupHttpProxy;
@@ -56,7 +59,7 @@ public class HttpClientFactory
 
     public static OkHttpClient.Builder toHttpClientBuilder(TrinoUri uri, String userAgent)
     {
-        OkHttpClient.Builder builder = unauthenticatedClientBuilder(uri, userAgent);
+        OkHttpClient.Builder builder = baseClientBuilder(uri, userAgent, authenticatedHostnameVerifier(uri));
         setupCookieJar(builder);
 
         if (uri.isLegacySendCredentialsOnAllRequests()) {
@@ -165,6 +168,11 @@ public class HttpClientFactory
 
     public static OkHttpClient.Builder unauthenticatedClientBuilder(TrinoUri uri, String userAgent)
     {
+        return baseClientBuilder(uri, userAgent, segmentHostnameVerifier(uri));
+    }
+
+    private static OkHttpClient.Builder baseClientBuilder(TrinoUri uri, String userAgent, Optional<HostnameVerifier> hostnameVerifier)
+    {
         OkHttpClient.Builder builder = new OkHttpClient.Builder();
         setupUserAgent(builder, userAgent);
         setupSocksProxy(builder, uri.getSocksProxy());
@@ -190,26 +198,55 @@ public class HttpClientFactory
                         uri.getSslTrustStoreType(),
                         uri.getSslUseSystemTrustStore());
             }
-            if (sslVerificationMode.equals(FULL)) {
-                uri.getHostnameInCertificate().ifPresent(certHostname ->
-                        setupAlternateHostnameVerification(builder, certHostname));
-            }
-
-            if (sslVerificationMode.equals(CA)) {
-                builder.hostnameVerifier((hostname, session) -> true);
-            }
 
             if (sslVerificationMode.equals(NONE)) {
                 setupInsecureSsl(builder);
             }
-        }
-        else {
-            setupInsecureSsl(builder);
+
+            hostnameVerifier.ifPresent(builder::hostnameVerifier);
         }
 
         uri.getDnsResolver().ifPresent(resolverClass -> builder.dns(instantiateDnsResolver(resolverClass, uri.getDnsResolverContext())::lookup));
 
         return builder;
+    }
+
+    // redirects, next URIs and token endpoints may be on hosts that the server certificate does not name, for example
+    // a routing proxy that redirects to a coordinator, so for compatibility the authenticated client relaxes every host
+    private static Optional<HostnameVerifier> authenticatedHostnameVerifier(TrinoUri uri)
+    {
+        ConnectionProperties.SslVerificationMode sslVerificationMode = uri.getSslVerification();
+        switch (sslVerificationMode) {
+            case FULL: {
+                Optional<String> hostnameInCertificate = uri.getHostnameInCertificate();
+                if (hostnameInCertificate.isPresent()) {
+                    return Optional.of(certificateHostnameVerifier(hostnameInCertificate.get()));
+                }
+                if (isSslStoreConfigured(uri.getSslKeyStorePath(), uri.getSslUseSystemKeyStore(), uri.getSslTrustStorePath(), uri.getSslUseSystemTrustStore())) {
+                    // OkHttpUtil#setupSsl used to install LegacyHostnameVerifier whenever a key, trust or system store was configured;
+                    // this keeps that common name fallback, for every host here (the segment client limits it to the server host)
+                    return Optional.of(LegacyHostnameVerifier.INSTANCE);
+                }
+                return Optional.empty();
+            }
+            case CA:
+                return Optional.of((hostname, session) -> true);
+            case NONE:
+                return Optional.empty();
+        }
+        throw new IllegalArgumentException("Unsupported SSL verification mode: " + sslVerificationMode);
+    }
+
+    // the segment client applies the relaxations of the authenticated client to the server host of the connection URL only,
+    // other hosts are verified against their own name
+    private static Optional<HostnameVerifier> segmentHostnameVerifier(TrinoUri uri)
+    {
+        return authenticatedHostnameVerifier(uri).map(verifier -> new ServerOnlyHostnameVerifier(uri, verifier));
+    }
+
+    private static HostnameVerifier certificateHostnameVerifier(String certificateHostname)
+    {
+        return (hostname, session) -> LegacyHostnameVerifier.INSTANCE.verify(certificateHostname, session);
     }
 
     protected static void setupUserAgent(OkHttpClient.Builder builder, String userAgent)

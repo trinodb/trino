@@ -29,7 +29,6 @@ import okhttp3.Interceptor;
 import okhttp3.JavaNetCookieJar;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
-import okhttp3.internal.tls.LegacyHostnameVerifier;
 import okhttp3.logging.HttpLoggingInterceptor;
 import okhttp3.logging.HttpLoggingInterceptor.Level;
 import org.ietf.jgss.GSSCredential;
@@ -333,7 +332,6 @@ public final class OkHttpUtil
             sslContext.init(keyManagers, new TrustManager[] {trustManager}, null);
 
             clientBuilder.sslSocketFactory(new SingleLabelDomainSNISSLSocketFactory(sslContext.getSocketFactory()), trustManager);
-            clientBuilder.hostnameVerifier(LegacyHostnameVerifier.INSTANCE);
         }
         catch (GeneralSecurityException | IOException e) {
             throw new ClientException("Error setting up SSL: " + e.getMessage(), e);
@@ -341,7 +339,7 @@ public final class OkHttpUtil
     }
 
     /**
-     * Whether {@link #setupSsl} installs its own trust manager and {@link LegacyHostnameVerifier}.
+     * Whether {@link #setupSsl} installs its own trust manager.
      */
     public static boolean isSslStoreConfigured(Optional<String> keyStorePath, boolean useSystemKeyStore, Optional<String> trustStorePath, boolean useSystemTrustStore)
     {
@@ -450,11 +448,6 @@ public final class OkHttpUtil
         SpnegoHandler handler = new SpnegoHandler(servicePrincipalPattern, remoteServiceName, useCanonicalHostname, contextProvider);
         clientBuilder.addInterceptor(handler);
         clientBuilder.authenticator(handler);
-    }
-
-    public static void setupAlternateHostnameVerification(OkHttpClient.Builder clientBuilder, String alternativeHostname)
-    {
-        clientBuilder.hostnameVerifier((hostname, session) -> LegacyHostnameVerifier.INSTANCE.verify(alternativeHostname, session));
     }
 
     private static GSSContextProvider getDelegatedGSSContextProvider(Optional<GSSCredential> gssCredential)
