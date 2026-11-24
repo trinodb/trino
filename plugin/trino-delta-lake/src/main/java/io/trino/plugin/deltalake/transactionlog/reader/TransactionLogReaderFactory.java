@@ -24,4 +24,6 @@ public interface TransactionLogReaderFactory
     TransactionLogReader createReader(DeltaLakeTableHandle tableHandle, Optional<DeltaLakeTableCredentials> tableCredentials);
 
     TransactionLogReader createReader(DeltaMetastoreTable table, Optional<DeltaLakeTableCredentials> tableCredentials);
+
+    TransactionLogReader createReader(String tableLocation, Optional<DeltaLakeTableCredentials> tableCredentials);
 }

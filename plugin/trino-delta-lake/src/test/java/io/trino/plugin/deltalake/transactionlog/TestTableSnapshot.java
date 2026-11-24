@@ -106,7 +106,7 @@ public class TestTableSnapshot
                     Optional<LastCheckpoint> lastCheckpoint = readLastCheckpoint(trackingFileSystem, tableLocation);
                     tableSnapshot.set(load(
                             SESSION,
-                            new FileSystemTransactionLogReader(tableLocation, Optional.empty(), tracingFileSystemFactory),
+                            new FileSystemTransactionLogReader(tableLocation, Optional.empty(), tracingFileSystemFactory, Optional.empty()),
                             new SchemaTableName("schema", "person"),
                             lastCheckpoint,
                             tableLocation,
@@ -114,6 +114,7 @@ public class TestTableSnapshot
                             true,
                             domainCompactionThreshold,
                             DEFAULT_TRANSACTION_LOG_MAX_CACHED_SIZE,
+                            Optional.empty(),
                             Optional.empty()));
                 },
                 ImmutableMultiset.<FileOperation>builder()
@@ -143,7 +144,7 @@ public class TestTableSnapshot
         Optional<LastCheckpoint> lastCheckpoint = readLastCheckpoint(trackingFileSystem, tableLocation);
         TableSnapshot tableSnapshot = load(
                 SESSION,
-                new FileSystemTransactionLogReader(tableLocation, Optional.empty(), tracingFileSystemFactory),
+                new FileSystemTransactionLogReader(tableLocation, Optional.empty(), tracingFileSystemFactory, Optional.empty()),
                 new SchemaTableName("schema", "person"),
                 lastCheckpoint,
                 tableLocation,
@@ -151,6 +152,7 @@ public class TestTableSnapshot
                 true,
                 domainCompactionThreshold,
                 DEFAULT_TRANSACTION_LOG_MAX_CACHED_SIZE,
+                Optional.empty(),
                 Optional.empty());
         TestingConnectorContext context = new TestingConnectorContext();
         TypeManager typeManager = context.getTypeManager();
@@ -162,7 +164,7 @@ public class TestTableSnapshot
                 tracingFileSystemFactory,
                 new ParquetReaderConfig(),
                 executorService,
-                new FileSystemTransactionLogReaderFactory(tracingFileSystemFactory));
+                new FileSystemTransactionLogReaderFactory(tracingFileSystemFactory, newDirectExecutorService(), new DeltaLakeConfig()));
         TrinoFileSystem fileSystem = tracingFileSystemFactory.create(SESSION, tableLocation);
         MetadataEntry metadataEntry = transactionLogAccess.getMetadataEntry(SESSION, fileSystem, tableSnapshot);
         ProtocolEntry protocolEntry = transactionLogAccess.getProtocolEntry(SESSION, fileSystem, tableSnapshot);
@@ -286,7 +288,7 @@ public class TestTableSnapshot
                 .build();
         TableSnapshot tableSnapshot = load(
                 SESSION,
-                new FileSystemTransactionLogReader(v2TableLocation, Optional.empty(), tracingFileSystemFactory),
+                new FileSystemTransactionLogReader(v2TableLocation, Optional.empty(), tracingFileSystemFactory, Optional.empty()),
                 new SchemaTableName("schema", "table"),
                 lastCheckpoint,
                 v2TableLocation,
@@ -294,6 +296,7 @@ public class TestTableSnapshot
                 true,
                 domainCompactionThreshold,
                 DEFAULT_TRANSACTION_LOG_MAX_CACHED_SIZE,
+                Optional.empty(),
                 Optional.empty());
         TransactionLogAccess transactionLogAccess = new TransactionLogAccess(
                 TESTING_TYPE_MANAGER,
@@ -303,7 +306,7 @@ public class TestTableSnapshot
                 tracingFileSystemFactory,
                 new ParquetReaderConfig(),
                 newDirectExecutorService(),
-                new FileSystemTransactionLogReaderFactory(tracingFileSystemFactory));
+                new FileSystemTransactionLogReaderFactory(tracingFileSystemFactory, newDirectExecutorService(), new DeltaLakeConfig()));
         MetadataEntry metadataEntry = transactionLogAccess.getMetadataEntry(SESSION, trackingFileSystem, tableSnapshot);
         ProtocolEntry protocolEntry = transactionLogAccess.getProtocolEntry(SESSION, trackingFileSystem, tableSnapshot);
 
@@ -337,7 +340,7 @@ public class TestTableSnapshot
         Optional<LastCheckpoint> lastCheckpoint = readLastCheckpoint(trackingFileSystem, tableLocation);
         TableSnapshot tableSnapshot = load(
                 SESSION,
-                new FileSystemTransactionLogReader(tableLocation, Optional.empty(), tracingFileSystemFactory),
+                new FileSystemTransactionLogReader(tableLocation, Optional.empty(), tracingFileSystemFactory, Optional.empty()),
                 new SchemaTableName("schema", "person"),
                 lastCheckpoint,
                 tableLocation,
@@ -345,6 +348,7 @@ public class TestTableSnapshot
                 true,
                 domainCompactionThreshold,
                 DEFAULT_TRANSACTION_LOG_MAX_CACHED_SIZE,
+                Optional.empty(),
                 Optional.empty());
         assertThat(tableSnapshot.getVersion()).isEqualTo(13L);
     }

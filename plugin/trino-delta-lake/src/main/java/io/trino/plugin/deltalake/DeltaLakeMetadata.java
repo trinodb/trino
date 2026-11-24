@@ -79,12 +79,12 @@ import io.trino.plugin.deltalake.transactionlog.RemoveFileEntry;
 import io.trino.plugin.deltalake.transactionlog.TableSnapshot;
 import io.trino.plugin.deltalake.transactionlog.Transaction;
 import io.trino.plugin.deltalake.transactionlog.TransactionLogAccess;
+import io.trino.plugin.deltalake.transactionlog.TransactionLogCommits;
 import io.trino.plugin.deltalake.transactionlog.TransactionLogEntries;
 import io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointWriterManager;
 import io.trino.plugin.deltalake.transactionlog.checkpoint.LastCheckpoint;
 import io.trino.plugin.deltalake.transactionlog.checkpoint.MetadataAndProtocolEntries;
 import io.trino.plugin.deltalake.transactionlog.checkpoint.TransactionLogTail;
-import io.trino.plugin.deltalake.transactionlog.reader.FileSystemTransactionLogReader;
 import io.trino.plugin.deltalake.transactionlog.reader.TransactionLogReader;
 import io.trino.plugin.deltalake.transactionlog.reader.TransactionLogReaderFactory;
 import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeFileStatistics;
@@ -312,8 +312,8 @@ import static io.trino.plugin.deltalake.transactionlog.MetadataEntry.DELTA_CHANG
 import static io.trino.plugin.deltalake.transactionlog.MetadataEntry.DELTA_RANDOMIZE_FILE_PREFIXES_PROPERTY;
 import static io.trino.plugin.deltalake.transactionlog.MetadataEntry.configurationForNewTable;
 import static io.trino.plugin.deltalake.transactionlog.TemporalTimeTravelUtil.findLatestVersionUsingTemporal;
-import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.findLatestCommitVersion;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.getMandatoryCurrentVersion;
+import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.listCommits;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.readLastCheckpoint;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.readVersionChecksumFile;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogUtil.getTransactionLogDir;
@@ -493,6 +493,8 @@ public class DeltaLakeMetadata
     // Populated when loadDescriptorFromChecksum or getSnapshot resolves the checkpoint, and consulted by
     // subsequent snapshot loads in the same transaction.
     private final Map<SchemaTableName, Optional<LastCheckpoint>> latestCheckpoints = new ConcurrentHashMap<>();
+    // Commits listed while resolving the latest version, so the snapshot load does not list the transaction log again
+    private final Map<SchemaTableName, TransactionLogCommits> latestCommits = new ConcurrentHashMap<>();
     private final Map<QueriedTable, TableSnapshot> queriedSnapshots = new ConcurrentHashMap<>();
     private final Executor metadataFetchingExecutor;
     private final TransactionLogReaderFactory transactionLogReaderFactory;
@@ -576,7 +578,8 @@ public class DeltaLakeMetadata
                         metastoreTable,
                         tableCredentials,
                         atVersion,
-                        resolveLastCheckpoint(tableName, fileSystemFactory.create(session, tableCredentials), metastoreTable.location())));
+                        resolveLastCheckpoint(tableName, fileSystemFactory.create(session, tableCredentials), metastoreTable.location()),
+                        Optional.ofNullable(latestCommits.get(tableName))));
     }
 
     public TableSnapshot getSnapshot(ConnectorSession session, DeltaLakeTableHandle tableHandle, Optional<Long> atVersion)
@@ -594,7 +597,8 @@ public class DeltaLakeMetadata
                         resolveLastCheckpoint(
                                 tableName,
                                 fileSystemFactory.create(session, tableCredentials),
-                                tableHandle.getLocation())));
+                                tableHandle.getLocation()),
+                        Optional.ofNullable(latestCommits.get(tableName))));
     }
 
     private Optional<LastCheckpoint> resolveLastCheckpoint(SchemaTableName tableName, TrinoFileSystem fileSystem, String tableLocation)
@@ -915,6 +919,10 @@ public class DeltaLakeMetadata
         long latestCommitVersion = endTableVersion.orElseGet(() -> resolveLatestCommitVersion(tableName, fileSystem, tableLocation));
 
         return transactionLogAccess.loadDescriptor(tableName, tableLocation, latestCommitVersion, () -> {
+            TransactionLogCommits commits = latestCommits.get(tableName);
+            if (commits != null && commits.lastVersion() == latestCommitVersion && !commits.lastVersionChecksum()) {
+                return Optional.empty();
+            }
             Optional<DeltaLakeVersionChecksum> versionChecksum;
             try {
                 versionChecksum = readVersionChecksumFile(fileSystem, tableLocation, latestCommitVersion);
@@ -941,19 +949,20 @@ public class DeltaLakeMetadata
             return knownVersion;
         }
         Optional<LastCheckpoint> lastCheckpoint;
-        OptionalLong commit;
+        Optional<TransactionLogCommits> commits;
         try {
             lastCheckpoint = readLastCheckpoint(fileSystem, tableLocation);
-            commit = findLatestCommitVersion(fileSystem, tableLocation, lastCheckpoint);
+            commits = listCommits(fileSystem, tableLocation, lastCheckpoint);
         }
         catch (IOException | UncheckedIOException e) {
             throw new TrinoException(DELTA_LAKE_FILESYSTEM_ERROR, format("Failed to determine latest commit version for %s", tableName), e);
         }
-        if (commit.isEmpty()) {
+        if (commits.isEmpty()) {
             throw new TrinoException(DELTA_LAKE_INVALID_SCHEMA, format("Delta table %s has no commits", tableName));
         }
         latestCheckpoints.put(tableName, lastCheckpoint);
-        return commit.orElseThrow();
+        latestCommits.put(tableName, commits.get());
+        return commits.get().lastVersion();
     }
 
     private DeltaLakeTableDescriptor loadDescriptorFromTransactionLog(
@@ -2815,7 +2824,7 @@ public class DeltaLakeMetadata
         try {
             // The clone commit is the first commit of the cloned table, so set the endVersion to 0
             TransactionLogReader transactionLogReader = transactionLogReaderFactory.createReader(handle, tableCredentials);
-            TransactionLogTail transactionLogTail = transactionLogReader.loadNewTail(session, Optional.empty(), Optional.of(0L), DataSize.ofBytes(0));
+            TransactionLogTail transactionLogTail = transactionLogReader.loadNewTail(session, Optional.empty(), Optional.of(0L), DataSize.ofBytes(0), Optional.ofNullable(latestCommits.get(handle.getSchemaTableName())));
             List<Transaction> transactions = transactionLogTail.getTransactions();
             if (transactions.isEmpty()) {
                 return Optional.empty();
@@ -3450,7 +3459,7 @@ public class DeltaLakeMetadata
     private void writeCheckpoint(ConnectorSession session, SchemaTableName table, String tableLocation, Optional<DeltaLakeTableCredentials> tableCredentials, long newVersion)
             throws IOException
     {
-        TransactionLogReader transactionLogReader = new FileSystemTransactionLogReader(tableLocation, tableCredentials, fileSystemFactory);
+        TransactionLogReader transactionLogReader = transactionLogReaderFactory.createReader(tableLocation, tableCredentials);
         TableSnapshot snapshot = transactionLogAccess.loadSnapshot(session, transactionLogReader, table, tableLocation, Optional.of(newVersion), tableCredentials);
         checkpointWriterManager.writeCheckpoint(session, snapshot, tableCredentials);
     }
