@@ -537,6 +537,20 @@ public class TestShowStats
                     ('_col0', null, 3, 0, null, 1, 3),
                     (null, null, null, null, 3, null, null)
                 """);
+        assertQuery(
+                "SHOW STATS FOR (VALUES 'ab', NULL, 'abcd')",
+                """
+                VALUES
+                    ('_col0', 6, 2, 0.3333333333333333, null, null, null),
+                    (null, null, null, null, 3, null, null)
+                """);
+        assertQuery(
+                "SHOW STATS FOR (VALUES CAST('ab' AS char(10)), CAST('abcd  ' AS char(10)))",
+                """
+                VALUES
+                    ('_col0', 6, 2, 0, null, null, null),
+                    (null, null, null, null, 2, null, null)
+                """);
     }
 
     @Test
