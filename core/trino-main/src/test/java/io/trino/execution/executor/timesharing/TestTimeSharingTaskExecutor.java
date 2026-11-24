@@ -437,6 +437,89 @@ public class TestTimeSharingTaskExecutor
 
     @Test
     @Timeout(30)
+    public void testLeafSplitsAboveGuaranteedDriversStartInRoundRobinOrder()
+    {
+        TestingTicker ticker = new TestingTicker();
+        TimeSharingTaskExecutor taskExecutor = new TimeSharingTaskExecutor(3, 3, 1, 4, ticker);
+
+        taskExecutor.start();
+        try {
+            TaskHandle firstTask = taskExecutor.addTask(new TaskId(new StageId("first", 0), 0, 0), () -> 0, 10, new Duration(1, MILLISECONDS), OptionalInt.empty(), NO_TASK_MEMORY);
+            TaskHandle secondTask = taskExecutor.addTask(new TaskId(new StageId("second", 0), 0, 0), () -> 0, 10, new Duration(1, MILLISECONDS), OptionalInt.empty(), NO_TASK_MEMORY);
+
+            Phaser guaranteedSplitsPhaser = new Phaser(1);
+            TestingJob firstGuaranteed = new TestingJob(ticker, new Phaser(), new Phaser(), guaranteedSplitsPhaser, 1, 0);
+            TestingJob secondGuaranteed = new TestingJob(ticker, new Phaser(), new Phaser(), guaranteedSplitsPhaser, 1, 0);
+            taskExecutor.enqueueSplits(firstTask, false, ImmutableList.of(firstGuaranteed));
+            taskExecutor.enqueueSplits(secondTask, false, ImmutableList.of(secondGuaranteed));
+
+            Phaser firstExtraPhaser = new Phaser(1);
+            TestingJob firstExtra = new TestingJob(ticker, new Phaser(), new Phaser(), firstExtraPhaser, 1, 0);
+            taskExecutor.enqueueSplits(firstTask, false, ImmutableList.of(firstExtra));
+            waitUntilSplitsStart(ImmutableList.of(firstGuaranteed, secondGuaranteed, firstExtra));
+
+            Phaser firstQueuedPhaser = new Phaser(1);
+            Phaser secondQueuedPhaser = new Phaser(1);
+            TestingJob firstQueued = new TestingJob(ticker, new Phaser(), new Phaser(), firstQueuedPhaser, 1, 0);
+            TestingJob secondQueued = new TestingJob(ticker, new Phaser(), new Phaser(), secondQueuedPhaser, 1, 0);
+            taskExecutor.enqueueSplits(firstTask, false, ImmutableList.of(firstQueued));
+            taskExecutor.enqueueSplits(secondTask, false, ImmutableList.of(secondQueued));
+
+            firstExtraPhaser.arriveAndDeregister();
+            waitUntilSplitsStart(ImmutableList.of(secondQueued));
+            assertThat(firstQueued.isStarted()).isFalse();
+
+            secondQueuedPhaser.arriveAndDeregister();
+            waitUntilSplitsStart(ImmutableList.of(firstQueued));
+
+            firstQueuedPhaser.arriveAndDeregister();
+            guaranteedSplitsPhaser.arriveAndDeregister();
+        }
+        finally {
+            taskExecutor.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testTasksWithQueuedLeafSplits()
+    {
+        TestingTicker ticker = new TestingTicker();
+        TimeSharingTaskExecutor taskExecutor = new TimeSharingTaskExecutor(2, 2, 1, 2, ticker);
+
+        taskExecutor.start();
+        try {
+            TaskHandle firstTask = taskExecutor.addTask(new TaskId(new StageId("first", 0), 0, 0), () -> 0, 10, new Duration(1, MILLISECONDS), OptionalInt.empty(), NO_TASK_MEMORY);
+            TaskHandle secondTask = taskExecutor.addTask(new TaskId(new StageId("second", 0), 0, 0), () -> 0, 10, new Duration(1, MILLISECONDS), OptionalInt.empty(), NO_TASK_MEMORY);
+
+            Phaser runningSplitsPhaser = new Phaser(1);
+            TestingJob firstRunning = new TestingJob(ticker, new Phaser(), new Phaser(), runningSplitsPhaser, 1, 0);
+            TestingJob secondRunning = new TestingJob(ticker, new Phaser(), new Phaser(), runningSplitsPhaser, 1, 0);
+            taskExecutor.enqueueSplits(firstTask, false, ImmutableList.of(firstRunning));
+            taskExecutor.enqueueSplits(secondTask, false, ImmutableList.of(secondRunning));
+            waitUntilSplitsStart(ImmutableList.of(firstRunning, secondRunning));
+            assertThat(taskExecutor.getTasksWithQueuedLeafSplitsCount()).isZero();
+
+            Phaser queuedSplitsPhaser = new Phaser(1);
+            TestingJob firstQueued = new TestingJob(ticker, new Phaser(), new Phaser(), queuedSplitsPhaser, 1, 0);
+            TestingJob secondQueued = new TestingJob(ticker, new Phaser(), new Phaser(), queuedSplitsPhaser, 1, 0);
+            taskExecutor.enqueueSplits(firstTask, false, ImmutableList.of(firstQueued));
+            taskExecutor.enqueueSplits(secondTask, false, ImmutableList.of(secondQueued));
+            assertThat(taskExecutor.getTasksWithQueuedLeafSplitsCount()).isEqualTo(2);
+
+            taskExecutor.removeTask(firstTask);
+            assertThat(taskExecutor.getTasksWithQueuedLeafSplitsCount()).isZero();
+
+            runningSplitsPhaser.arriveAndDeregister();
+            queuedSplitsPhaser.arriveAndDeregister();
+        }
+        finally {
+            taskExecutor.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
     public void testUserSpecifiedMaxDriversPerTask()
     {
         MultilevelSplitQueue splitQueue = new MultilevelSplitQueue(2);
@@ -812,6 +895,50 @@ public class TestTimeSharingTaskExecutor
             buildSplit.release();
             taskExecutor.removeTask(probeTask);
             taskExecutor.removeTask(buildTask);
+        }
+        finally {
+            taskExecutor.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testLeafAdmissionStartsSplitsInRoundRobinOrder()
+    {
+        TimeSharingTaskExecutor taskExecutor = new TimeSharingTaskExecutor(3, 1, 1, 4, new TestingTicker());
+        taskExecutor.start();
+        try {
+            TaskHandle firstTask = addLeafAdmissionTask(taskExecutor, "first", new TestingTaskMemory(DataSize.of(1, MEGABYTE), DataSize.of(1, GIGABYTE), DataSize.of(1, GIGABYTE)));
+            TaskHandle secondTask = addLeafAdmissionTask(taskExecutor, "second", new TestingTaskMemory(DataSize.of(1, MEGABYTE), DataSize.of(1, GIGABYTE), DataSize.of(1, GIGABYTE)));
+            AdmissionSplit busySplit = new AdmissionSplit(BlockedReason.OUTPUT, true);
+            AdmissionSplit firstGuaranteedSplit = new AdmissionSplit(BlockedReason.SOURCE, true);
+            AdmissionSplit secondGuaranteedSplit = new AdmissionSplit(BlockedReason.SOURCE, true);
+            taskExecutor.enqueueSplits(firstTask, true, ImmutableList.of(busySplit));
+            taskExecutor.enqueueSplits(firstTask, false, ImmutableList.of(firstGuaranteedSplit));
+            taskExecutor.enqueueSplits(secondTask, false, ImmutableList.of(secondGuaranteedSplit));
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(busySplit.isStarted() && firstGuaranteedSplit.isStarted() && secondGuaranteedSplit.isStarted()).isTrue());
+
+            AdmissionSplit firstQueuedSplit = new AdmissionSplit(BlockedReason.SOURCE, true);
+            AdmissionSplit firstLaterQueuedSplit = new AdmissionSplit(BlockedReason.SOURCE, true);
+            AdmissionSplit secondQueuedSplit = new AdmissionSplit(BlockedReason.SOURCE, true);
+            taskExecutor.enqueueSplits(firstTask, false, ImmutableList.of(firstQueuedSplit, firstLaterQueuedSplit));
+            taskExecutor.enqueueSplits(secondTask, false, ImmutableList.of(secondQueuedSplit));
+
+            firstGuaranteedSplit.release();
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(firstQueuedSplit.isStarted()).isTrue());
+            assertThat(secondQueuedSplit.isStarted()).isFalse();
+
+            firstQueuedSplit.release();
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(secondQueuedSplit.isStarted()).isTrue());
+            assertThat(firstLaterQueuedSplit.isStarted()).isFalse();
+            assertThat(taskExecutor.getLeafSplitsAdmittedAboveMinDrivers()).isEqualTo(2);
+
+            busySplit.release();
+            secondGuaranteedSplit.release();
+            secondQueuedSplit.release();
+            firstLaterQueuedSplit.release();
+            taskExecutor.removeTask(firstTask);
+            taskExecutor.removeTask(secondTask);
         }
         finally {
             taskExecutor.stop();
