@@ -30,7 +30,9 @@ import io.trino.plugin.deltalake.transactionlog.MetadataEntry;
 import io.trino.plugin.deltalake.transactionlog.ProtocolEntry;
 import io.trino.plugin.deltalake.transactionlog.TableSnapshot;
 import io.trino.plugin.deltalake.transactionlog.TransactionLogAccess;
+import io.trino.plugin.deltalake.transactionlog.TransactionLogCommits;
 import io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointSchemaManager;
+import io.trino.plugin.deltalake.transactionlog.checkpoint.LastCheckpoint;
 import io.trino.plugin.deltalake.transactionlog.checkpoint.MetadataAndProtocolEntries;
 import io.trino.plugin.deltalake.transactionlog.reader.FileSystemTransactionLogReaderFactory;
 import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeFileStatistics;
@@ -82,6 +84,8 @@ import static io.trino.plugin.deltalake.TestingDeltaLakeUtils.createTable;
 import static io.trino.plugin.deltalake.metastore.DeltaTableType.MANAGED_TABLE;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractColumnMetadata;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.LAST_CHECKPOINT_FILENAME;
+import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.listCommits;
+import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.readLastCheckpoint;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogUtil.TRANSACTION_LOG_DIRECTORY;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.testing.MultisetAssertions.assertMultisetsEqual;
@@ -146,7 +150,7 @@ public class TestTransactionLogAccess
                 tracingFileSystemFactory,
                 new ParquetReaderConfig(),
                 newDirectExecutorService(),
-                new FileSystemTransactionLogReaderFactory(tracingFileSystemFactory));
+                new FileSystemTransactionLogReaderFactory(tracingFileSystemFactory, newDirectExecutorService(), new DeltaLakeConfig()));
 
         tableSnapshot = transactionLogAccess.loadSnapshot(SESSION, createTable(new SchemaTableName("schema", tableName), tableLocation), Optional.empty(), endVersion);
         this.tableLocation = requireNonNull(tableLocation, "tableLocation is null");
@@ -669,7 +673,6 @@ public class TestTransactionLogAccess
                         .addCopies(new FileOperation("00000000000000000013.json", "InputFile.newStream"), 1)
                         .addCopies(new FileOperation("00000000000000000012.json", "InputFile.length"), 1)
                         .addCopies(new FileOperation("00000000000000000013.json", "InputFile.length"), 1)
-                        .add(new FileOperation("00000000000000000014.json", "InputFile.length"))
                         .build());
     }
 
@@ -833,8 +836,6 @@ public class TestTransactionLogAccess
                         .add(new FileOperation("00000000000000000013.json", "InputFile.newStream"))
                         .add(new FileOperation("00000000000000000011.json", "InputFile.length"))
                         .add(new FileOperation("00000000000000000012.json", "InputFile.length"))
-                        .add(new FileOperation("00000000000000000013.json", "InputFile.length"))
-                        .add(new FileOperation("00000000000000000014.json", "InputFile.length"))
                         .build());
 
         // With the transaction log cache disabled, when loading the snapshot again, all the needed files will be opened again
@@ -849,8 +850,6 @@ public class TestTransactionLogAccess
                         .add(new FileOperation("00000000000000000013.json", "InputFile.newStream"))
                         .add(new FileOperation("00000000000000000011.json", "InputFile.length"))
                         .add(new FileOperation("00000000000000000012.json", "InputFile.length"))
-                        .add(new FileOperation("00000000000000000013.json", "InputFile.length"))
-                        .add(new FileOperation("00000000000000000014.json", "InputFile.length"))
                         .build());
     }
 
@@ -927,6 +926,43 @@ public class TestTransactionLogAccess
                         .add(new FileOperation("00000000000000000010.checkpoint.parquet", "InputFile.newInput"))
                         .add(new FileOperation("00000000000000000011.json", "InputFile.newStream"))
                         .add(new FileOperation("00000000000000000011.json", "InputFile.length"))
+                        .build());
+    }
+
+    @Test
+    public void testCachedSnapshotRefreshReusesListing()
+            throws Exception
+    {
+        String tableName = "person";
+        File tableDir = new File(Files.createTempDirectory(null).toFile(), tableName);
+        File transactionLogDir = new File(tableDir, TRANSACTION_LOG_DIRECTORY);
+        transactionLogDir.mkdirs();
+        String tableLocation = tableDir.toURI().toString();
+        File resourceDir = new File(getClass().getClassLoader().getResource("databricks73/person/_delta_log").toURI());
+        copyTransactionLogEntry(0, 8, resourceDir, transactionLogDir);
+        setupTransactionLogAccess(tableName, tableLocation);
+        TrinoFileSystem fileSystem = tracingFileSystemFactory.create(SESSION, tableLocation);
+        DeltaLakeTableHandle table = createTable(new SchemaTableName("schema", tableName), tableLocation);
+
+        // New commits after the cached snapshot
+        copyTransactionLogEntry(8, 10, resourceDir, transactionLogDir);
+        TransactionLogCommits commits = listCommits(fileSystem, tableLocation, Optional.empty()).orElseThrow();
+        assertFileSystemAccesses(
+                () -> assertThat(transactionLogAccess.loadSnapshot(SESSION, table, Optional.empty(), Optional.empty(), Optional.empty(), Optional.of(commits)).getVersion()).isEqualTo(9),
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation("00000000000000000008.json", "InputFile.newStream"))
+                        .add(new FileOperation("00000000000000000009.json", "InputFile.newStream"))
+                        .build());
+
+        // New checkpoint after the cached snapshot
+        copyTransactionLogEntry(10, 12, resourceDir, transactionLogDir);
+        Files.copy(new File(resourceDir, LAST_CHECKPOINT_FILENAME).toPath(), new File(transactionLogDir, LAST_CHECKPOINT_FILENAME).toPath());
+        Optional<LastCheckpoint> lastCheckpoint = readLastCheckpoint(fileSystem, tableLocation);
+        TransactionLogCommits commitsFromCheckpoint = listCommits(fileSystem, tableLocation, lastCheckpoint).orElseThrow();
+        assertFileSystemAccesses(
+                () -> assertThat(transactionLogAccess.loadSnapshot(SESSION, table, Optional.empty(), Optional.empty(), lastCheckpoint, Optional.of(commitsFromCheckpoint)).getVersion()).isEqualTo(11),
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation("00000000000000000011.json", "InputFile.newStream"))
                         .build());
     }
 

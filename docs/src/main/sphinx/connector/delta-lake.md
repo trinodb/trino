@@ -198,8 +198,8 @@ values. Typical usage does not require you to configure them.
   - Set to `true` for enabling deletion vectors by default when creating new tables.
   - `false`
 * - `delta.metadata.parallelism`
-  - Number of threads used for retrieving metadata. Currently, only table loading 
-    is parallelized.
+  - Number of threads used for retrieving metadata. Currently, loading tables
+    and reading the transaction log commits of each table are parallelized.
   - `8`
 * - `delta.checkpoint-processing.parallelism`
   - Number of threads used for retrieving checkpoint files of each table. Currently, only 
@@ -211,6 +211,14 @@ values. Typical usage does not require you to configure them.
     available. Falls back to scanning the transaction log if the checksum
     file is missing, incomplete, or malformed. The equivalent catalog
     session property is `load_metadata_from_checksum_file`.
+  - `true`
+* - `delta.transaction-log.parallel-read.enabled`
+  - Speed up query planning for tables with many commits since the last
+    checkpoint. The connector finds those commits with a listing of the
+    `_delta_log` directory, reusing the listing made to find the latest version
+    when `delta.load-metadata-from-checksum-file` is enabled, and reads up to
+    `delta.metadata.parallelism` of them at once. When `false`, the connector
+    checks for each commit file in turn and reads them one at a time.
   - `true`
 :::
 

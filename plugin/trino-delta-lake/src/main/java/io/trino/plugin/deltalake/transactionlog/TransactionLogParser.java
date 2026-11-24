@@ -15,11 +15,13 @@ package io.trino.plugin.deltalake.transactionlog;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
+import com.google.common.collect.ImmutableMap;
 import dev.failsafe.Failsafe;
 import dev.failsafe.Fallback;
 import dev.failsafe.RetryPolicy;
 import io.airlift.json.JsonMapperProvider;
 import io.airlift.log.Logger;
+import io.trino.filesystem.FileEntry;
 import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
@@ -56,14 +58,20 @@ import java.time.format.DateTimeParseException;
 import java.time.format.ResolverStyle;
 import java.time.format.SignStyle;
 import java.time.temporal.ChronoField;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.function.Function;
+import java.util.function.LongConsumer;
 
 import static com.google.common.base.Verify.verify;
 import static com.google.common.math.LongMath.divide;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.plugin.deltalake.transactionlog.TransactionLogUtil.TRANSACTION_LOG_DIRECTORY;
+import static io.trino.plugin.deltalake.transactionlog.TransactionLogUtil.extractChecksumVersion;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogUtil.extractCommitVersion;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogUtil.getTransactionLogChecksumEntryPath;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogUtil.getTransactionLogDir;
@@ -334,25 +342,53 @@ public final class TransactionLogParser
     public static OptionalLong findLatestCommitVersion(TrinoFileSystem fileSystem, String tableLocation)
             throws IOException
     {
-        return findLatestCommitVersion(fileSystem, tableLocation, readLastCheckpoint(fileSystem, tableLocation));
+        return listCommits(fileSystem, tableLocation, readLastCheckpoint(fileSystem, tableLocation))
+                .map(commits -> OptionalLong.of(commits.lastVersion()))
+                .orElse(OptionalLong.empty());
     }
 
-    public static OptionalLong findLatestCommitVersion(TrinoFileSystem fileSystem, String tableLocation, Optional<LastCheckpoint> lastCheckpoint)
+    public static Optional<TransactionLogCommits> listCommits(TrinoFileSystem fileSystem, String tableLocation, Optional<LastCheckpoint> lastCheckpoint)
             throws IOException
     {
         // When a checkpoint exists, skip over commits older than the checkpoint: the latest commit
         // is either the checkpoint itself or a later commit, never an earlier one.
-        String startingFrom = lastCheckpoint.map(checkpoint -> "%020d".formatted(checkpoint.version())).orElse("");
-        long latestCommitVersion = lastCheckpoint.map(LastCheckpoint::version).orElse(-1L);
-
-        FileIterator files = fileSystem.listFilesStartingFrom(Location.of(getTransactionLogDir(tableLocation)), startingFrom);
-        while (files.hasNext()) {
-            OptionalLong commitVersion = extractCommitVersion(files.next().location().fileName());
-            if (commitVersion.isPresent() && commitVersion.orElseThrow() > latestCommitVersion) {
-                latestCommitVersion = commitVersion.orElseThrow();
-            }
+        long firstVersion = lastCheckpoint.map(LastCheckpoint::version).orElse(0L);
+        Set<Long> checksumVersions = new HashSet<>();
+        Map<Long, FileEntry> commitFiles = listCommitFiles(fileSystem, getTransactionLogDir(tableLocation), firstVersion, Long.MAX_VALUE, checksumVersions::add);
+        long lastVersion = commitFiles.keySet().stream().mapToLong(Long::longValue).max().orElse(lastCheckpoint.map(LastCheckpoint::version).orElse(-1L));
+        if (lastVersion == -1) {
+            return Optional.empty();
         }
-        return latestCommitVersion == -1 ? OptionalLong.empty() : OptionalLong.of(latestCommitVersion);
+        return Optional.of(new TransactionLogCommits(firstVersion, lastVersion, commitFiles, checksumVersions.contains(lastVersion)));
+    }
+
+    public static Map<Long, FileEntry> listCommitFiles(TrinoFileSystem fileSystem, String transactionLogDir, long firstVersion, long lastVersion)
+            throws IOException
+    {
+        return listCommitFiles(fileSystem, transactionLogDir, firstVersion, lastVersion, _ -> {});
+    }
+
+    private static Map<Long, FileEntry> listCommitFiles(TrinoFileSystem fileSystem, String transactionLogDir, long firstVersion, long lastVersion, LongConsumer checksumVersions)
+            throws IOException
+    {
+        ImmutableMap.Builder<Long, FileEntry> commitFiles = ImmutableMap.builder();
+        FileIterator files = fileSystem.listFilesStartingFrom(Location.of(transactionLogDir), "%020d".formatted(firstVersion));
+        // Stop once every version in a bounded range is found, so that reading an old version does not page through the rest of the log
+        long found = 0;
+        while (found <= lastVersion - firstVersion && files.hasNext()) {
+            FileEntry file = files.next();
+            // Listing is recursive, so skip files in subdirectories such as _sidecars
+            if (!file.location().parentDirectory().fileName().equals(TRANSACTION_LOG_DIRECTORY)) {
+                continue;
+            }
+            OptionalLong commitVersion = extractCommitVersion(file.location().fileName());
+            if (commitVersion.isPresent() && commitVersion.orElseThrow() >= firstVersion && commitVersion.orElseThrow() <= lastVersion) {
+                commitFiles.put(commitVersion.orElseThrow(), file);
+                found++;
+            }
+            extractChecksumVersion(file.location().fileName()).ifPresent(checksumVersions);
+        }
+        return commitFiles.buildOrThrow();
     }
 
     public static Optional<DeltaLakeVersionChecksum> readVersionChecksumFile(TrinoFileSystem fileSystem, String tableLocation, long version)

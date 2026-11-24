@@ -198,7 +198,7 @@ public class TestCheckpointWriterManager
     {
         return TableSnapshot.load(
                 SESSION,
-                new FileSystemTransactionLogReader(tableLocation, Optional.empty(), fileSystemFactory),
+                new FileSystemTransactionLogReader(tableLocation, Optional.empty(), fileSystemFactory, Optional.empty()),
                 new SchemaTableName("schema", "table"),
                 readLastCheckpoint(fileSystem, tableLocation),
                 tableLocation,
@@ -206,6 +206,7 @@ public class TestCheckpointWriterManager
                 true,
                 new DeltaLakeConfig().getDomainCompactionThreshold(),
                 DEFAULT_TRANSACTION_LOG_MAX_CACHED_SIZE,
+                Optional.empty(),
                 Optional.empty());
     }
 
@@ -219,7 +220,7 @@ public class TestCheckpointWriterManager
                 fileSystemFactory,
                 new ParquetReaderConfig(),
                 newDirectExecutorService(),
-                new FileSystemTransactionLogReaderFactory(fileSystemFactory));
+                new FileSystemTransactionLogReaderFactory(fileSystemFactory, newDirectExecutorService(), new DeltaLakeConfig()));
         return new CheckpointWriterManager(
                 TESTING_TYPE_MANAGER,
                 checkpointSchemaManager,
