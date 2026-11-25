@@ -16,7 +16,7 @@ package io.trino.execution.v2;
 import com.google.common.collect.ImmutableList;
 import io.trino.operator.DriverContext;
 import io.trino.operator.PagesIndex;
-import io.trino.operator.function.RegularTableFunctionPartition.PassThroughColumnSpecification;
+import io.trino.operator.function.PassThroughColumnSpecification;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.ByteArrayBlock;
