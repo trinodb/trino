@@ -932,12 +932,22 @@ public class TestUnwrapCastInComparison
         testUnwrap("smallint", "a BETWEEN DOUBLE '40000' AND DOUBLE '50000'", new Logical(AND, ImmutableList.of(new IsNull(new Reference(SMALLINT, "a")), new Constant(BOOLEAN, null))));
         // empty range (low above high): false for a non-null source
         testUnwrap("bigint", "a BETWEEN DOUBLE '5' AND DOUBLE '2'", new Logical(AND, ImmutableList.of(new IsNull(new Reference(BIGINT, "a")), new Constant(BOOLEAN, null))));
+
+        // CAST(real AS double) bounds tighten to adjacent reals: a range holding one real becomes an equality
+        testUnwrap("real", "a BETWEEN DOUBLE '1.00000001' AND DOUBLE '1.0000002'", comparison(EQUAL, new Reference(REAL, "a"), new Constant(REAL, toReal(Math.nextUp(1.0f)))));
+        // without function preimages, the BETWEEN unwrap tightens the bounds to an inclusive pair of reals
+        Session legacyUnwrap = Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty(FUNCTION_PREIMAGES_ENABLED, "false")
+                .build();
+        testUnwrap(legacyUnwrap, "real", "a BETWEEN DOUBLE '1.1' AND DOUBLE '2.2'", new Logical(AND, ImmutableList.of(
+                comparison(GREATER_THAN_OR_EQUAL, new Reference(REAL, "a"), new Constant(REAL, toReal(1.1f))),
+                comparison(LESS_THAN_OR_EQUAL, new Reference(REAL, "a"), new Constant(REAL, toReal(Math.nextDown(2.2f)))))));
     }
 
     @Test
     public void testBetweenDouble()
     {
-        // CAST(real AS double) bounds cannot tighten to an inclusive pair (a real source has no adjacent value),
+        // CAST(real AS double) bounds tighten to an inclusive pair of distinct reals,
         // so the two comparisons stay a conjunction: a non-trivial source is bound once via Let, a column stays inline.
         Expression nonTrivial = new Cast(new Call(RANDOM, ImmutableList.of()), REAL);
         Expression unwrappedNonTrivial = unwrapBetweenDouble(nonTrivial);
