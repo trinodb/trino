@@ -93,7 +93,7 @@ public class LocalExchangeSinkOperator
         this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
         this.sink = requireNonNull(sink, "sink is null");
         this.pagePreprocessor = requireNonNull(pagePreprocessor, "pagePreprocessor is null");
-        operatorContext.setFinishedFuture(sink.isFinished());
+        operatorContext.setMayHaveFinishedFuture(sink.isFinished());
     }
 
     @Override
