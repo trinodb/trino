@@ -38,6 +38,7 @@ import java.util.Comparator;
 import java.util.List;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.SystemSessionProperties.JOIN_SHORT_CIRCUIT_ENABLED;
 import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.BROADCAST;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -216,10 +217,23 @@ public class TestMemoryConnectorTest
             // Probe-side is not scanned at all, due to dynamic filtering:
             assertDynamicFiltering(
                     "SELECT * FROM lineitem JOIN orders ON lineitem.orderkey = orders.orderkey AND orders.totalprice < 0",
-                    noJoinReordering(joinDistributionType),
+                    withJoinShortCircuit(noJoinReordering(joinDistributionType), false),
                     0,
                     0,
                     0);
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testJoinDynamicFilteringNoneWithJoinShortCircuit()
+    {
+        for (JoinDistributionType joinDistributionType : JoinDistributionType.values()) {
+            MaterializedResultWithPlan result = getDistributedQueryRunner().executeWithPlan(
+                    withJoinShortCircuit(noJoinReordering(joinDistributionType), true),
+                    "SELECT * FROM lineitem JOIN orders ON lineitem.orderkey = orders.orderkey AND orders.totalprice < 0");
+            assertThat(result.result().getRowCount()).isEqualTo(0);
+            assertThat(getScanOutputPositions(getDistributedQueryRunner(), result.queryId())).containsOnly(0);
         }
     }
 
@@ -479,6 +493,13 @@ public class TestMemoryConnectorTest
 
         assertThat(result.result().getRowCount()).isEqualTo(expectedRowCount);
         assertThat(getScanOutputPositions(getDistributedQueryRunner(), result.queryId())).isEqualTo(Ints.asList(expectedScanOutputPositions));
+    }
+
+    private static Session withJoinShortCircuit(Session session, boolean enabled)
+    {
+        return Session.builder(session)
+                .setSystemProperty(JOIN_SHORT_CIRCUIT_ENABLED, Boolean.toString(enabled))
+                .build();
     }
 
     private static List<Integer> getScanOutputPositions(QueryRunner runner, QueryId queryId)

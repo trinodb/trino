@@ -124,6 +124,7 @@ public class FeaturesConfig
 
     private boolean hideInaccessibleColumns;
     private boolean forceSpillingJoin;
+    private boolean joinShortCircuitEnabled = true;
 
     private boolean columnarFilterEvaluationEnabled = true;
     private boolean adaptiveFilterReorderingEnabled = true;
@@ -506,6 +507,19 @@ public class FeaturesConfig
     public FeaturesConfig setForceSpillingJoin(boolean forceSpillingJoin)
     {
         this.forceSpillingJoin = forceSpillingJoin;
+        return this;
+    }
+
+    public boolean isJoinShortCircuitEnabled()
+    {
+        return joinShortCircuitEnabled;
+    }
+
+    @Config("join-short-circuit-enabled")
+    @ConfigDescription("Stop reading one side of a join once the other side turns out to be empty")
+    public FeaturesConfig setJoinShortCircuitEnabled(boolean joinShortCircuitEnabled)
+    {
+        this.joinShortCircuitEnabled = joinShortCircuitEnabled;
         return this;
     }
 
