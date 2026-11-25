@@ -298,6 +298,47 @@ public class TestJoin
     }
 
     @Test
+    public void testJoinOverUnionWithNonComparableType()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT a.id, cardinality(a.sketch)
+                FROM (
+                    SELECT 1 AS id, empty_approx_set() AS sketch
+                    UNION ALL
+                    SELECT 2 AS id, empty_approx_set() AS sketch
+                ) a
+                INNER JOIN (VALUES 1, 2) b(id) ON a.id = b.id
+                """))
+                .matches("VALUES (1, BIGINT '0'), (2, BIGINT '0')");
+
+        assertThat(assertions.query(
+                """
+                SELECT a.id, cardinality(a.sketch), b.id
+                FROM (
+                    SELECT 1 AS id, empty_approx_set() AS sketch
+                    UNION ALL
+                    SELECT 2 AS id, empty_approx_set() AS sketch
+                ) a
+                CROSS JOIN (VALUES 3) b(id)
+                """))
+                .matches("VALUES (1, BIGINT '0', 3), (2, BIGINT '0', 3)");
+
+        // the filters keep the sources from being folded, so their constants meet in an exchange
+        assertThat(assertions.query(
+                """
+                SELECT a.id, cardinality(a.sketch)
+                FROM (
+                    SELECT 1 AS id, empty_approx_set() AS sketch WHERE random() >= 0
+                    UNION ALL
+                    SELECT 2 AS id, empty_approx_set() AS sketch WHERE random() >= 0
+                ) a
+                INNER JOIN (SELECT * FROM (VALUES 1, 2) v(id) WHERE random() >= 0) b ON a.id = b.id
+                """))
+                .matches("VALUES (1, BIGINT '0'), (2, BIGINT '0')");
+    }
+
+    @Test
     public void testSubqueryPredicateOperandReferencingBothSidesOfOuterJoin()
     {
         assertThat(assertions.query("SELECT * FROM (VALUES 1, 2) t(x) JOIN (VALUES 1, 3) u(x) ON t.x + u.x IN (VALUES 2, 5)"))
