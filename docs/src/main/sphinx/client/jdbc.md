@@ -293,8 +293,10 @@ may not be specified using both methods.
 * - `disableCompression`
   -  Whether HTTP compression should be disabled. Defaults to `false`.
 * - `disallowLocalRedirect`
-  -  Whether client should reject redirects to localhost, link or site local
-     IP addresses. Defaults to `false`.
+  -  Deprecated, use `restrictHosts` instead. Whether client should reject
+     redirects to localhost, link or site local IP addresses. It does not check
+     the `nextUri` or segment URIs returned by the server. When set together
+     with `restrictHosts`, both checks apply. Defaults to `false`.
 * - `legacySendCredentialsOnAllRequests`
   - Deprecated, and will be removed in a future release. Whether to send
     credentials with all HTTP requests, including the requests for query
