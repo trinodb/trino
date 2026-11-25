@@ -96,7 +96,7 @@ public class OperatorContext
     private final AtomicReference<SettableFuture<Void>> memoryFuture;
     private final AtomicReference<SettableFuture<Void>> revocableMemoryFuture;
     private final AtomicReference<BlockedMonitor> blockedMonitor = new AtomicReference<>();
-    private final AtomicReference<ListenableFuture<Void>> finishedFuture = new AtomicReference<>();
+    private final AtomicReference<ListenableFuture<Void>> mayHaveFinishedFuture = new AtomicReference<>();
     private final AtomicLong blockedWallNanos = new AtomicLong();
 
     private final OperationTiming finishTiming = new OperationTiming(cpuTimeSeriesRecorder);
@@ -257,14 +257,14 @@ public class OperatorContext
         getDriverContext().getPipelineContext().setPipelineOperatorMetrics(operatorId, metrics);
     }
 
-    Optional<ListenableFuture<Void>> getFinishedFuture()
+    Optional<ListenableFuture<Void>> getMayHaveFinishedFuture()
     {
-        return Optional.ofNullable(finishedFuture.get());
+        return Optional.ofNullable(mayHaveFinishedFuture.get());
     }
 
-    public void setFinishedFuture(ListenableFuture<Void> finishedFuture)
+    public void setMayHaveFinishedFuture(ListenableFuture<Void> mayHaveFinishedFuture)
     {
-        checkState(this.finishedFuture.getAndSet(requireNonNull(finishedFuture, "finishedFuture is null")) == null, "finishedFuture already set");
+        checkState(this.mayHaveFinishedFuture.getAndSet(requireNonNull(mayHaveFinishedFuture, "mayHaveFinishedFuture is null")) == null, "mayHaveFinishedFuture already set");
     }
 
     public void recordWriterInputDataSize(long sizeInBytes)
