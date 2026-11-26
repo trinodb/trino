@@ -212,7 +212,7 @@
         <dep.takari.version>2.3.4</dep.takari.version>
         <dep.tcnative.version>2.0.86.Final</dep.tcnative.version>
         <dep.testng.version>7.8.0</dep.testng.version>
-        <dep.zookeeper.version>3.9.7</dep.zookeeper.version>
+        <dep.zookeeper.version>3.10.0</dep.zookeeper.version>
         <dep.zstd-jni.version>1.5.7-28</dep.zstd-jni.version>
         <extraJavaVectorArgs>--add-modules=jdk.incubator.vector</extraJavaVectorArgs>
         <!--
