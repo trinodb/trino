@@ -75,7 +75,7 @@ public class HashSemiJoinOperator
         }
 
         @Override
-        public WorkProcessorOperator create(OperatorContext operatorContext, WorkProcessor<Page> sourcePages)
+        public WorkProcessorOperator create(OperatorContext operatorContext, WorkProcessor<Page> sourcePages, ListenableFuture<Void> sourcePagesFinished)
         {
             checkState(!closed, "Factory is already closed");
             return new HashSemiJoinOperator(operatorContext, sourcePages, setSupplier, probeJoinChannel);

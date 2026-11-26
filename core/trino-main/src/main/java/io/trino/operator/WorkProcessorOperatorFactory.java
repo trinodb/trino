@@ -13,6 +13,7 @@
  */
 package io.trino.operator;
 
+import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.spi.Page;
 import io.trino.sql.planner.plan.PlanNodeId;
 
@@ -24,9 +25,13 @@ public interface WorkProcessorOperatorFactory
 
     String getOperatorType();
 
+    /**
+     * @param sourcePagesFinished completes once {@code sourcePages} will produce no more pages
+     */
     WorkProcessorOperator create(
             OperatorContext operatorContext,
-            WorkProcessor<Page> sourcePages);
+            WorkProcessor<Page> sourcePages,
+            ListenableFuture<Void> sourcePagesFinished);
 
     WorkProcessorOperatorFactory duplicate();
 
