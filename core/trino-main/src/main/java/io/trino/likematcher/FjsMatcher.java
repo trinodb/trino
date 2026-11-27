@@ -50,7 +50,8 @@ public class FjsMatcher
         return matcher.match(input, offset, length);
     }
 
-    private static class Fjs
+    // visible for the comparison with VectorizedSubstringSearch in tests and benchmarks
+    static class Fjs
     {
         private final boolean exact;
         private final List<byte[]> patterns = new ArrayList<>();
@@ -78,7 +79,7 @@ public class FjsMatcher
             }
         }
 
-        private static int[] computeKmpShifts(byte[] pattern)
+        static int[] computeKmpShifts(byte[] pattern)
         {
             int[] result = new int[pattern.length + 1];
             result[0] = -1;
@@ -95,7 +96,7 @@ public class FjsMatcher
             return result;
         }
 
-        private static int[] computeBmsShifts(byte[] pattern)
+        static int[] computeBmsShifts(byte[] pattern)
         {
             int[] result = new int[256];
 
@@ -106,7 +107,7 @@ public class FjsMatcher
             return result;
         }
 
-        private static int find(byte[] input, final int offset, final int length, byte[] pattern, int[] bmsShifts, int[] kmpShifts)
+        static int find(byte[] input, final int offset, final int length, byte[] pattern, int[] bmsShifts, int[] kmpShifts)
         {
             if (pattern.length > length || pattern.length == 0) {
                 return -1;
@@ -197,7 +198,13 @@ public class FjsMatcher
 
                 byte[] term = patterns.get(i);
 
-                int position = find(input, start, remaining, term, bmsShifts.get(i), kmpShifts.get(i));
+                int position;
+                if (VectorizedSubstringSearch.shouldUse(term.length, remaining)) {
+                    position = VectorizedSubstringSearch.find(input, start, remaining, term);
+                }
+                else {
+                    position = find(input, start, remaining, term, bmsShifts.get(i), kmpShifts.get(i));
+                }
                 if (position == -1) {
                     return false;
                 }
