@@ -75,6 +75,8 @@ public class OptimizerConfig
     private DistinctAggregationsStrategy distinctAggregationsStrategy;
     private boolean preferPartialAggregation = true;
     private boolean mergeCrossJoinedGlobalAggregations = true;
+    private boolean shareCommonFragments = true;
+    private DataSize shareCommonFragmentsMaxSize = DataSize.of(256, MEGABYTE);
     private boolean pushAggregationThroughOuterJoin = true;
     private boolean enableIntermediateAggregations;
     private boolean pushPartialAggregationThroughJoin = true;
@@ -532,6 +534,33 @@ public class OptimizerConfig
     public OptimizerConfig setMergeCrossJoinedGlobalAggregations(boolean mergeCrossJoinedGlobalAggregations)
     {
         this.mergeCrossJoinedGlobalAggregations = mergeCrossJoinedGlobalAggregations;
+        return this;
+    }
+
+    public boolean isShareCommonFragments()
+    {
+        return shareCommonFragments;
+    }
+
+    @Config("optimizer.share-common-fragments")
+    @ConfigDescription("Compute identical plan fragments, e.g. copies of a common table expression, once and share the output with all consumers")
+    public OptimizerConfig setShareCommonFragments(boolean shareCommonFragments)
+    {
+        this.shareCommonFragments = shareCommonFragments;
+        return this;
+    }
+
+    @NotNull
+    public DataSize getShareCommonFragmentsMaxSize()
+    {
+        return shareCommonFragmentsMaxSize;
+    }
+
+    @Config("optimizer.share-common-fragments-max-size")
+    @ConfigDescription("Maximum estimated output size of a fragment that is shared between consumers, as its output may be buffered in memory until the slowest consumer reads it")
+    public OptimizerConfig setShareCommonFragmentsMaxSize(DataSize shareCommonFragmentsMaxSize)
+    {
+        this.shareCommonFragmentsMaxSize = shareCommonFragmentsMaxSize;
         return this;
     }
 

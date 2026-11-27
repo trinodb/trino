@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.OptionalInt;
 import java.util.function.Function;
 
+import static io.trino.SystemSessionProperties.SHARE_COMMON_FRAGMENTS;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
 import static io.trino.sql.planner.plan.JoinType.INNER;
@@ -58,7 +59,11 @@ public class TestPlanFragmentPartitionCount
     @BeforeAll
     public void setUp()
     {
-        session = testSessionBuilder().setCatalog(TEST_CATALOG_NAME).build();
+        session = testSessionBuilder()
+                .setCatalog(TEST_CATALOG_NAME)
+                // the identical Values fragments below would otherwise be shared
+                .setSystemProperty(SHARE_COMMON_FRAGMENTS, "false")
+                .build();
         planTester = PlanTester.create(session);
         planTester.createCatalog(TEST_CATALOG_NAME, new TpchConnectorFactory(), ImmutableMap.of());
 

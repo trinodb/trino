@@ -130,6 +130,8 @@ public final class SystemSessionProperties
     public static final String DISTINCT_AGGREGATIONS_STRATEGY = "distinct_aggregations_strategy";
     public static final String PREFER_PARTIAL_AGGREGATION = "prefer_partial_aggregation";
     public static final String MERGE_CROSS_JOINED_GLOBAL_AGGREGATIONS = "merge_cross_joined_global_aggregations";
+    public static final String SHARE_COMMON_FRAGMENTS = "share_common_fragments";
+    public static final String SHARE_COMMON_FRAGMENTS_MAX_SIZE = "share_common_fragments_max_size";
     public static final String OPTIMIZE_TOP_N_RANKING = "optimize_top_n_ranking";
     public static final String MAX_GROUPING_SETS = "max_grouping_sets";
     public static final String ENABLE_STATS_CALCULATOR = "enable_stats_calculator";
@@ -623,6 +625,16 @@ public final class SystemSessionProperties
                         MERGE_CROSS_JOINED_GLOBAL_AGGREGATIONS,
                         "Compute global aggregations over the same table that are cross joined, e.g. scalar subqueries, with a single scan of the table",
                         optimizerConfig.isMergeCrossJoinedGlobalAggregations(),
+                        false),
+                booleanProperty(
+                        SHARE_COMMON_FRAGMENTS,
+                        "Compute identical plan fragments, e.g. copies of a common table expression, once and share the output with all consumers",
+                        optimizerConfig.isShareCommonFragments(),
+                        false),
+                dataSizeProperty(
+                        SHARE_COMMON_FRAGMENTS_MAX_SIZE,
+                        "Maximum estimated output size of a fragment that is shared between consumers",
+                        optimizerConfig.getShareCommonFragmentsMaxSize(),
                         false),
                 booleanProperty(
                         OPTIMIZE_TOP_N_RANKING,
@@ -1527,6 +1539,16 @@ public final class SystemSessionProperties
     public static boolean isMergeCrossJoinedGlobalAggregations(Session session)
     {
         return session.getSystemProperty(MERGE_CROSS_JOINED_GLOBAL_AGGREGATIONS, Boolean.class);
+    }
+
+    public static boolean isShareCommonFragments(Session session)
+    {
+        return session.getSystemProperty(SHARE_COMMON_FRAGMENTS, Boolean.class);
+    }
+
+    public static DataSize getShareCommonFragmentsMaxSize(Session session)
+    {
+        return session.getSystemProperty(SHARE_COMMON_FRAGMENTS_MAX_SIZE, DataSize.class);
     }
 
     public static boolean isOptimizeTopNRanking(Session session)
