@@ -192,6 +192,7 @@ import io.trino.sql.planner.iterative.rule.PushdownFilterIntoWindow;
 import io.trino.sql.planner.iterative.rule.PushdownLimitIntoRowNumber;
 import io.trino.sql.planner.iterative.rule.PushdownLimitIntoWindow;
 import io.trino.sql.planner.iterative.rule.RemoveAggregationInSemiJoin;
+import io.trino.sql.planner.iterative.rule.RemoveDependentGroupingKeys;
 import io.trino.sql.planner.iterative.rule.RemoveDuplicateConditions;
 import io.trino.sql.planner.iterative.rule.RemoveEmptyExceptBranches;
 import io.trino.sql.planner.iterative.rule.RemoveEmptyGlobalAggregation;
@@ -473,6 +474,7 @@ public class PlanOptimizers
                                         new SimplifyCountOverConstant(plannerContext),
                                         new PreAggregateCaseAggregations(plannerContext),
                                         new PullConstantOffsetOutOfSum(plannerContext),
+                                        new RemoveDependentGroupingKeys(plannerContext),
                                         new RemoveRedundantDistinctAggregation()))
                                 .build()),
                 // Union flattening must already be at fixpoint from InitialPlanCleanup before any
