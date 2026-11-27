@@ -24,10 +24,13 @@ import java.net.URI;
 import java.net.UnknownHostException;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.xml.XmlEscapers.xmlContentEscaper;
 import static java.util.Objects.requireNonNull;
+import static java.util.stream.Collectors.joining;
 import static org.testcontainers.utility.MountableFile.forHostPath;
 
 /**
@@ -63,6 +66,7 @@ public class HadoopContainer
     private boolean lzoCodecEnabled;
     private boolean trinoProxyUserEnabled;
     private GcsConfig gcsConfig;
+    private final Map<String, String> coreSiteProperties = new LinkedHashMap<>();
     private S3Config s3Config;
 
     private record GcsConfig(String endpoint, String projectId) {}
@@ -181,7 +185,11 @@ public class HadoopContainer
 
     private boolean shouldOverrideCoreSiteXml()
     {
-        return !kerberizedImage || lzoCodecEnabled || trinoProxyUserEnabled || s3Config != null;
+        return !kerberizedImage ||
+                lzoCodecEnabled ||
+                trinoProxyUserEnabled ||
+                s3Config != null ||
+                !coreSiteProperties.isEmpty();
     }
 
     private boolean shouldOverrideHiveSiteXml()
@@ -321,6 +329,16 @@ public class HadoopContainer
                   """
                 : "";
 
+        String additionalProperties = coreSiteProperties.entrySet().stream()
+                .map(property -> """
+
+                                 <property>
+                                     <name>%s</name>
+                                     <value>%s</value>
+                                 </property>
+                                 """.formatted(xmlContentEscaper().escape(property.getKey()), xmlContentEscaper().escape(property.getValue())))
+                .collect(joining());
+
         return """
                <?xml version="1.0" encoding="UTF-8"?>
                <configuration>
@@ -370,9 +388,9 @@ public class HadoopContainer
                    <property>
                        <name>hadoop.proxyuser.root.users</name>
                        <value>*</value>
-                   </property>%s%s%s%s
+                   </property>%s%s%s%s%s
                </configuration>
-               """.formatted(hostName, HDFS_NAMENODE_PORT, lzoCodecConfig, s3ConfigXml, getGcsConfigXml(), trinoProxyUserConfig);
+               """.formatted(hostName, HDFS_NAMENODE_PORT, lzoCodecConfig, s3ConfigXml, getGcsConfigXml(), trinoProxyUserConfig, additionalProperties);
     }
 
     private String getGcsConfigXml()
@@ -829,6 +847,17 @@ public class HadoopContainer
         withCopyToContainer(
                 Transferable.of(getHiveSiteXml(s3Config)),
                 "/opt/hive/conf/hive-site.xml");
+        return this;
+    }
+
+    /**
+     * Adds a property to the generated {@code core-site.xml} of the Hadoop services, such as the Hive Metastore.
+     * <p>
+     * This method must be called before {@link #start()}.
+     */
+    public HadoopContainer withCoreSiteProperty(String name, String value)
+    {
+        coreSiteProperties.put(requireNonNull(name, "name is null"), requireNonNull(value, "value is null"));
         return this;
     }
 
