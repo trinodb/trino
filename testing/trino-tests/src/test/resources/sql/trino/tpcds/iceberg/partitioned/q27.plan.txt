@@ -5,23 +5,25 @@ local exchange (GATHER, SINGLE, [])
                 final aggregation over (i_item_id_gid, s_state_gid, groupid)
                     local exchange (REPARTITION, HASH, [i_item_id_gid, s_state_gid, groupid])
                         remote exchange (REPARTITION, HASH, [i_item_id_gid, s_state_gid, groupid])
-                            partial aggregation over (i_item_id_gid, s_state_gid, groupid)
-                                join (INNER, PARTITIONED):
-                                    remote exchange (REPARTITION, HASH, [ss_item_sk])
-                                        join (INNER, REPLICATED):
-                                            join (INNER, REPLICATED):
+                            intermediate aggregation over (i_item_id_gid, s_state_gid, groupid)
+                                intermediate aggregation over (i_item_id, s_state)
+                                    join (INNER, PARTITIONED):
+                                        remote exchange (REPARTITION, HASH, [ss_item_sk])
+                                            partial aggregation over (s_state_23, ss_item_sk)
                                                 join (INNER, REPLICATED):
-                                                    dynamic filter (ss_item_sk::EQUAL, ss_sold_date_sk::EQUAL, ss_store_sk::EQUAL, ss_cdemo_sk::EQUAL)
-                                                        scan store_sales
+                                                    join (INNER, REPLICATED):
+                                                        join (INNER, REPLICATED):
+                                                            dynamic filter (ss_item_sk::EQUAL, ss_sold_date_sk::EQUAL, ss_store_sk::EQUAL, ss_cdemo_sk::EQUAL)
+                                                                scan store_sales
+                                                            local exchange (GATHER, SINGLE, [])
+                                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                                    scan customer_demographics
+                                                        local exchange (GATHER, SINGLE, [])
+                                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                                scan store
                                                     local exchange (GATHER, SINGLE, [])
                                                         remote exchange (REPLICATE, BROADCAST, [])
-                                                            scan customer_demographics
-                                                local exchange (GATHER, SINGLE, [])
-                                                    remote exchange (REPLICATE, BROADCAST, [])
-                                                        scan store
-                                            local exchange (GATHER, SINGLE, [])
-                                                remote exchange (REPLICATE, BROADCAST, [])
-                                                    scan date_dim
-                                    local exchange (GATHER, SINGLE, [])
-                                        remote exchange (REPARTITION, HASH, [i_item_sk])
-                                            scan item
+                                                            scan date_dim
+                                        local exchange (GATHER, SINGLE, [])
+                                            remote exchange (REPARTITION, HASH, [i_item_sk])
+                                                scan item
