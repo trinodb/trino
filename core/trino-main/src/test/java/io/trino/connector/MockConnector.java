@@ -181,6 +181,7 @@ public class MockConnector
     private final Function<SchemaTableName, List<List<?>>> data;
     private final Function<SchemaTableName, Metrics> metrics;
     private final Function<SchemaTableName, Metrics> splitSourceMetrics;
+    private final Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources;
     private final Set<Procedure> procedures;
     private final Set<TableProcedureMetadata> tableProcedures;
     private final Set<ConnectorTableFunction> tableFunctions;
@@ -237,6 +238,7 @@ public class MockConnector
             Function<SchemaTableName, List<List<?>>> data,
             Function<SchemaTableName, Metrics> metrics,
             Function<SchemaTableName, Metrics> splitSourceMetrics,
+            Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources,
             Set<Procedure> procedures,
             Set<TableProcedureMetadata> tableProcedures,
             Set<ConnectorTableFunction> tableFunctions,
@@ -292,6 +294,7 @@ public class MockConnector
         this.data = requireNonNull(data, "data is null");
         this.metrics = requireNonNull(metrics, "metrics is null");
         this.splitSourceMetrics = requireNonNull(splitSourceMetrics, "splitSourceMetrics is null");
+        this.splitSources = requireNonNull(splitSources, "splitSources is null");
         this.procedures = requireNonNull(procedures, "procedures is null");
         this.tableProcedures = requireNonNull(tableProcedures, "tableProcedures is null");
         this.tableFunctions = requireNonNull(tableFunctions, "tableFunctions is null");
@@ -353,6 +356,10 @@ public class MockConnector
                     Constraint constraint)
             {
                 SchemaTableName tableName = ((MockConnectorTableHandle) table).getTableName();
+                Optional<ConnectorSplitSource> splitSource = splitSources.apply(tableName);
+                if (splitSource.isPresent()) {
+                    return splitSource.get();
+                }
                 return new FixedSplitSource(MOCK_CONNECTOR_SPLIT)
                 {
                     @Override

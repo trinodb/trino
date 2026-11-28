@@ -15,6 +15,7 @@ package io.trino.execution;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.connector.MockConnectorColumnHandle;
 import io.trino.connector.MockConnectorFactory;
@@ -28,9 +29,12 @@ import io.trino.spi.connector.ConnectorNodePartitioningProvider;
 import io.trino.spi.connector.ConnectorPartitioningHandle;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorSplit;
+import io.trino.spi.connector.ConnectorSplitSource;
 import io.trino.spi.connector.ConnectorTablePartitioning;
 import io.trino.spi.connector.ConnectorTableProperties;
 import io.trino.spi.connector.ConnectorTransactionHandle;
+import io.trino.spi.connector.DynamicFilterSnapshot;
+import io.trino.spi.connector.FixedSplitSource;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.Type;
@@ -42,14 +46,20 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.ToIntFunction;
 
+import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
+import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.SystemSessionProperties.MAX_HASH_PARTITION_COUNT;
 import static io.trino.SystemSessionProperties.MIN_HASH_PARTITION_COUNT;
 import static io.trino.SystemSessionProperties.TABLE_SCAN_NODE_PARTITIONING_MIN_BUCKET_TO_TASK_RATIO;
+import static io.trino.connector.MockConnector.MockConnectorSplit.MOCK_CONNECTOR_SPLIT;
 import static io.trino.spi.connector.ConnectorBucketNodeMap.createBucketNodeMap;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestStageScheduler
@@ -59,7 +69,17 @@ final class TestStageScheduler
     private static final String TABLE_NAME = "test_table";
     private static final SchemaTableName SCHEMA_TABLE_NAME = new SchemaTableName("default", TABLE_NAME);
     private static final ConnectorPartitioningHandle PARTITIONING_HANDLE = new TestPartitionHandle();
+    private static final SchemaTableName DELAYED_BUCKETED_TABLE = new SchemaTableName("default", "delayed_bucketed_table");
+    private static final SchemaTableName PROBE_TABLE = new SchemaTableName("default", "probe_table");
+    private static final SchemaTableName BUILD_TABLE = new SchemaTableName("default", "build_table");
+    private static final SchemaTableName BUCKETED_PROBE_TABLE = new SchemaTableName("default", "bucketed_probe_table");
+    private static final SchemaTableName COLOCATED_PROBE_TABLE = new SchemaTableName("default", "colocated_probe_table");
+    private static final Set<SchemaTableName> BUCKETED_TABLES = ImmutableSet.of(SCHEMA_TABLE_NAME, DELAYED_BUCKETED_TABLE, BUCKETED_PROBE_TABLE, COLOCATED_PROBE_TABLE);
     private static final ColumnHandle KEY_COLUMN_HANDLE = new MockConnectorColumnHandle("key", BIGINT);
+
+    private final CompletableFuture<DynamicFilterSnapshot> probeDynamicFilterSnapshot = new CompletableFuture<>();
+    private final CompletableFuture<DynamicFilterSnapshot> bucketedProbeDynamicFilterSnapshot = new CompletableFuture<>();
+    private final CompletableFuture<DynamicFilterSnapshot> colocatedProbeDynamicFilterSnapshot = new CompletableFuture<>();
 
     @Override
     protected QueryRunner createQueryRunner()
@@ -80,8 +100,7 @@ final class TestStageScheduler
                                         new ColumnMetadata("key", BIGINT),
                                         new ColumnMetadata("value", BIGINT)))
                                 .withGetTableProperties((_, tableHandle) -> {
-                                    String tableName = ((MockConnectorTableHandle) tableHandle).getTableName().getTableName();
-                                    if (tableName.equals(TABLE_NAME)) {
+                                    if (BUCKETED_TABLES.contains(((MockConnectorTableHandle) tableHandle).getTableName())) {
                                         return new ConnectorTableProperties(
                                                 TupleDomain.all(),
                                                 Optional.of(new ConnectorTablePartitioning(PARTITIONING_HANDLE, ImmutableList.of(KEY_COLUMN_HANDLE), true)),
@@ -92,15 +111,26 @@ final class TestStageScheduler
                                 })
                                 .withPartitionProvider(new TestPartitioningProvider())
                                 .withData(schemaTableName -> {
-                                    if (schemaTableName.equals(SCHEMA_TABLE_NAME)) {
+                                    if (BUCKETED_TABLES.contains(schemaTableName)) {
                                         ImmutableList.Builder<List<?>> rows = ImmutableList.builder();
                                         for (int i = 0; i < 25; i++) {
                                             rows.add(ImmutableList.of((long) (i % 5), (long) i));
                                         }
                                         return rows.build();
                                     }
+                                    if (schemaTableName.equals(PROBE_TABLE)) {
+                                        ImmutableList.Builder<List<?>> rows = ImmutableList.builder();
+                                        for (int i = 0; i < 5; i++) {
+                                            rows.add(ImmutableList.of((long) i, (long) i));
+                                        }
+                                        return rows.build();
+                                    }
+                                    if (schemaTableName.equals(BUILD_TABLE)) {
+                                        return ImmutableList.of(ImmutableList.of(1L, 1L), ImmutableList.of(3L, 3L));
+                                    }
                                     return ImmutableList.of();
                                 })
+                                .withSplitSources(this::createSplitSource)
                                 .build()));
         queryRunner.createCatalog(MOCK_CATALOG, "mock", ImmutableMap.of());
         return queryRunner;
@@ -133,6 +163,88 @@ final class TestStageScheduler
                 .orElseThrow(() -> new AssertionError("No stage with connector partitioning found"));
 
         assertThat(partitionedStage.tasks()).hasSize(1);
+    }
+
+    @Test
+    void testDynamicFilterFromFixedSourceStageDuringSplitEnumeration()
+    {
+        assertThat(computeScalar(
+                joinSession("PARTITIONED"),
+                "SELECT count(*) FROM delayed_bucketed_table t JOIN probe_table p ON t.key = p.key JOIN build_table b ON t.key = b.key AND p.value = b.value"))
+                .isEqualTo(10L);
+
+        assertThat(probeDynamicFilterSnapshot.join()).isEqualTo(new DynamicFilterSnapshot(TupleDomain.all(), false));
+    }
+
+    @Test
+    void testBroadcastDynamicFilterInFixedSourceStageDuringSplitEnumeration()
+    {
+        assertThat(computeScalar(joinSession("BROADCAST"), "SELECT count(*) FROM bucketed_probe_table t JOIN build_table b ON t.value = b.value"))
+                .isEqualTo(2L);
+
+        assertThat(bucketedProbeDynamicFilterSnapshot.join()).isEqualTo(new DynamicFilterSnapshot(TupleDomain.all(), false));
+    }
+
+    @Test
+    void testColocatedDynamicFilterInFixedSourceStageDuringSplitEnumeration()
+    {
+        assertThat(computeScalar(joinSession("PARTITIONED"), "SELECT count(*) FROM colocated_probe_table t JOIN test_table b ON t.key = b.key WHERE b.value IN (1, 3)"))
+                .isEqualTo(10L);
+
+        assertThat(colocatedProbeDynamicFilterSnapshot.join()).isEqualTo(new DynamicFilterSnapshot(TupleDomain.all(), false));
+    }
+
+    private Session joinSession(String joinDistributionType)
+    {
+        return Session.builder(getSession())
+                .setSystemProperty(JOIN_DISTRIBUTION_TYPE, joinDistributionType)
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "NONE")
+                .setSystemProperty(TABLE_SCAN_NODE_PARTITIONING_MIN_BUCKET_TO_TASK_RATIO, "0")
+                .build();
+    }
+
+    private Optional<ConnectorSplitSource> createSplitSource(SchemaTableName tableName)
+    {
+        // Bucketed table splits are enumerated only after the probe table split source runs
+        if (tableName.equals(DELAYED_BUCKETED_TABLE)) {
+            return Optional.of(new FixedSplitSource(MOCK_CONNECTOR_SPLIT)
+            {
+                @Override
+                public CompletableFuture<List<ConnectorSplit>> getNextBatch(int maxSize, DynamicFilterSnapshot dynamicFilterSnapshot)
+                {
+                    return probeDynamicFilterSnapshot.thenCompose(_ -> super.getNextBatch(maxSize, dynamicFilterSnapshot));
+                }
+            });
+        }
+        if (tableName.equals(PROBE_TABLE)) {
+            return Optional.of(dynamicFilterRecordingSplitSource(probeDynamicFilterSnapshot));
+        }
+        if (tableName.equals(BUCKETED_PROBE_TABLE)) {
+            return Optional.of(dynamicFilterRecordingSplitSource(bucketedProbeDynamicFilterSnapshot));
+        }
+        if (tableName.equals(COLOCATED_PROBE_TABLE)) {
+            return Optional.of(dynamicFilterRecordingSplitSource(colocatedProbeDynamicFilterSnapshot));
+        }
+        return Optional.empty();
+    }
+
+    private static ConnectorSplitSource dynamicFilterRecordingSplitSource(CompletableFuture<DynamicFilterSnapshot> firstBatchDynamicFilter)
+    {
+        return new FixedSplitSource(MOCK_CONNECTOR_SPLIT)
+        {
+            @Override
+            public CompletableFuture<List<ConnectorSplit>> getNextBatch(int maxSize, DynamicFilterSnapshot dynamicFilterSnapshot)
+            {
+                firstBatchDynamicFilter.complete(dynamicFilterSnapshot);
+                return super.getNextBatch(maxSize, dynamicFilterSnapshot);
+            }
+
+            @Override
+            public long getRequestedDynamicFilterWaitTimeoutMillis()
+            {
+                return SECONDS.toMillis(10);
+            }
+        };
     }
 
     public record TestPartitionHandle()

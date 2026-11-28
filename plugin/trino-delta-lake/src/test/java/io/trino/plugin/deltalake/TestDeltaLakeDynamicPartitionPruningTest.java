@@ -25,6 +25,7 @@ import java.util.List;
 
 import static java.lang.String.format;
 import static java.util.stream.Collectors.joining;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.abort;
 
 public class TestDeltaLakeDynamicPartitionPruningTest
@@ -48,6 +49,14 @@ public class TestDeltaLakeDynamicPartitionPruningTest
     public void testJoinDynamicFilteringMultiJoinOnBucketedTables()
     {
         abort("Delta Lake does not support bucketing");
+    }
+
+    @Test
+    @Override
+    public void testJoinDynamicFilteringOnColocatedBucketedTables()
+    {
+        assertThatThrownBy(super::testJoinDynamicFilteringOnColocatedBucketedTables)
+                .isInstanceOf(UnsupportedOperationException.class);
     }
 
     @Override
