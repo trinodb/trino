@@ -45,6 +45,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static io.airlift.concurrent.MoreFutures.toListenableFuture;
+import static io.trino.operator.function.TableFunctionInput.checkChannelCount;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.function.table.TableFunctionProcessorState.Finished.FINISHED;
@@ -285,16 +286,7 @@ public class RegularTableFunctionPartition
      */
     private Page appendPassThroughColumns(Page page)
     {
-        if (page.getChannelCount() != properChannelsCount + passThroughSourcesCount) {
-            throw new TrinoException(
-                    FUNCTION_IMPLEMENTATION_ERROR,
-                    format(
-                            "Table function returned a page containing %s channels. Expected channel number: %s (%s proper columns, %s pass-through index columns)",
-                            page.getChannelCount(),
-                            properChannelsCount + passThroughSourcesCount,
-                            properChannelsCount,
-                            passThroughSourcesCount));
-        }
+        checkChannelCount(page, properChannelsCount, passThroughSourcesCount);
         // TODO is it possible to verify types of columns returned by TF?
 
         Block[] resultBlocks = new Block[properChannelsCount + passThroughProviders.length];
