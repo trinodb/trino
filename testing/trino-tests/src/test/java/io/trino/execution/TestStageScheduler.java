@@ -36,6 +36,7 @@ import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.DynamicFilterSnapshot;
 import io.trino.spi.connector.FixedSplitSource;
 import io.trino.spi.connector.SchemaTableName;
+import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.Type;
 import io.trino.testing.AbstractTestQueryFramework;
@@ -76,6 +77,7 @@ final class TestStageScheduler
     private static final SchemaTableName COLOCATED_PROBE_TABLE = new SchemaTableName("default", "colocated_probe_table");
     private static final Set<SchemaTableName> BUCKETED_TABLES = ImmutableSet.of(SCHEMA_TABLE_NAME, DELAYED_BUCKETED_TABLE, BUCKETED_PROBE_TABLE, COLOCATED_PROBE_TABLE);
     private static final ColumnHandle KEY_COLUMN_HANDLE = new MockConnectorColumnHandle("key", BIGINT);
+    private static final ColumnHandle VALUE_COLUMN_HANDLE = new MockConnectorColumnHandle("value", BIGINT);
 
     private final CompletableFuture<DynamicFilterSnapshot> probeDynamicFilterSnapshot = new CompletableFuture<>();
     private final CompletableFuture<DynamicFilterSnapshot> bucketedProbeDynamicFilterSnapshot = new CompletableFuture<>();
@@ -173,7 +175,11 @@ final class TestStageScheduler
                 "SELECT count(*) FROM delayed_bucketed_table t JOIN probe_table p ON t.key = p.key JOIN build_table b ON t.key = b.key AND p.value = b.value"))
                 .isEqualTo(10L);
 
-        assertThat(probeDynamicFilterSnapshot.join()).isEqualTo(new DynamicFilterSnapshot(TupleDomain.all(), false));
+        assertThat(probeDynamicFilterSnapshot.join()).isEqualTo(new DynamicFilterSnapshot(
+                TupleDomain.withColumnDomains(ImmutableMap.of(
+                        KEY_COLUMN_HANDLE, Domain.multipleValues(BIGINT, ImmutableList.of(1L, 3L)),
+                        VALUE_COLUMN_HANDLE, Domain.multipleValues(BIGINT, ImmutableList.of(1L, 3L)))),
+                true));
     }
 
     @Test
