@@ -112,6 +112,7 @@ public class IcebergConfig
     private boolean bucketExecutionEnabled = true;
     private ParquetFooterCacheType parquetFooterCacheType = NONE;
     private DataSize parquetFooterCacheMemoryMaxSize = DataSize.of(10, MEGABYTE);
+    private DataSize parquetMetadataCacheMaxSize = DataSize.of(64, MEGABYTE);
     private int domainCompactionThreshold = 1000;
 
     public CatalogType getCatalogType()
@@ -757,6 +758,20 @@ public class IcebergConfig
     public IcebergConfig setParquetFooterCacheMemoryMaxSize(DataSize parquetFooterCacheMemoryMaxSize)
     {
         this.parquetFooterCacheMemoryMaxSize = parquetFooterCacheMemoryMaxSize;
+        return this;
+    }
+
+    @NotNull
+    public DataSize getParquetMetadataCacheMaxSize()
+    {
+        return parquetMetadataCacheMaxSize;
+    }
+
+    @Config("iceberg.parquet-metadata-cache.max-size")
+    @ConfigDescription("Maximum estimated heap size of parsed Parquet footers cached per node, 0B disables the cache")
+    public IcebergConfig setParquetMetadataCacheMaxSize(DataSize parquetMetadataCacheMaxSize)
+    {
+        this.parquetMetadataCacheMaxSize = parquetMetadataCacheMaxSize;
         return this;
     }
 

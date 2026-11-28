@@ -31,8 +31,12 @@ import org.apache.parquet.format.ColumnMetaData;
 import org.apache.parquet.format.EncryptionWithColumnKey;
 import org.apache.parquet.format.FileMetaData;
 import org.apache.parquet.format.KeyValue;
+import org.apache.parquet.format.PageEncodingStats;
 import org.apache.parquet.format.RowGroup;
 import org.apache.parquet.format.SchemaElement;
+import org.apache.parquet.format.SizeStatistics;
+import org.apache.parquet.format.SortingColumn;
+import org.apache.parquet.format.Statistics;
 import org.apache.parquet.format.Util;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
@@ -44,6 +48,7 @@ import org.apache.parquet.schema.Types;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -56,6 +61,10 @@ import java.util.Set;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static io.airlift.slice.SizeOf.estimatedSizeOf;
+import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOfByteArray;
+import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.parquet.ParquetMetadataConverter.convertEncodingStats;
 import static io.trino.parquet.ParquetMetadataConverter.getEncoding;
 import static io.trino.parquet.ParquetMetadataConverter.getLogicalTypeAnnotation;
@@ -69,6 +78,24 @@ import static java.util.Objects.requireNonNull;
 public class ParquetMetadata
 {
     private static final Logger log = Logger.get(ParquetMetadata.class);
+
+    private static final long INSTANCE_SIZE = instanceSize(ParquetMetadata.class);
+    private static final long FILE_METADATA_INSTANCE_SIZE = instanceSize(FileMetadata.class);
+    private static final long THRIFT_FILE_METADATA_INSTANCE_SIZE = instanceSize(FileMetaData.class);
+    private static final long SCHEMA_ELEMENT_INSTANCE_SIZE = instanceSize(SchemaElement.class);
+    // MessageType field with its name, ColumnDescriptor caches and lists
+    private static final long CONVERTED_SCHEMA_FIELD_SIZE = 256;
+    private static final long ROW_GROUP_INSTANCE_SIZE = instanceSize(RowGroup.class);
+    private static final long SORTING_COLUMN_INSTANCE_SIZE = instanceSize(SortingColumn.class);
+    private static final long COLUMN_CHUNK_INSTANCE_SIZE = instanceSize(ColumnChunk.class);
+    private static final long COLUMN_METADATA_INSTANCE_SIZE = instanceSize(ColumnMetaData.class);
+    private static final long STATISTICS_INSTANCE_SIZE = instanceSize(Statistics.class);
+    private static final long PAGE_ENCODING_STATS_INSTANCE_SIZE = instanceSize(PageEncodingStats.class);
+    private static final long SIZE_STATISTICS_INSTANCE_SIZE = instanceSize(SizeStatistics.class);
+    private static final long KEY_VALUE_INSTANCE_SIZE = instanceSize(KeyValue.class);
+    private static final long ARRAY_LIST_INSTANCE_SIZE = instanceSize(ArrayList.class);
+    private static final long BYTE_BUFFER_INSTANCE_SIZE = instanceSize(ByteBuffer.wrap(new byte[0]).getClass());
+    private static final long LONG_INSTANCE_SIZE = instanceSize(Long.class);
 
     private final FileMetaData parquetMetadata;
     private final ParquetDataSourceId dataSourceId;
@@ -114,10 +141,7 @@ public class ParquetMetadata
     public List<BlockMetadata> getBlocks(long splitStart, long splitLength)
             throws IOException
     {
-        List<SchemaElement> schema = parquetMetadata.getSchema();
-        validateParquet(!schema.isEmpty(), dataSourceId, "Schema is empty");
-
-        MessageType messageType = readParquetSchema(schema);
+        MessageType messageType = fileMetadata.getSchema();
         List<BlockMetadata> blocks = new ArrayList<>();
         List<RowGroup> rowGroups = parquetMetadata.getRow_groups();
 
@@ -223,20 +247,122 @@ public class ParquetMetadata
         return parquetMetadata;
     }
 
+    /**
+     * Estimate of the heap retained by this object, for weighing cache entries.
+     * It counts the parsed Thrift footer, which dominates, and a fixed cost per
+     * schema element for the converted schema.
+     */
+    public long getEstimatedRetainedSizeInBytes()
+    {
+        long size = INSTANCE_SIZE + FILE_METADATA_INSTANCE_SIZE + THRIFT_FILE_METADATA_INSTANCE_SIZE + estimatedSizeOf(parquetMetadata.getCreated_by());
+        List<SchemaElement> schema = parquetMetadata.getSchema();
+        if (schema != null) {
+            size += estimatedListSize(schema.size());
+            for (SchemaElement element : schema) {
+                size += SCHEMA_ELEMENT_INSTANCE_SIZE + estimatedSizeOf(element.getName()) + CONVERTED_SCHEMA_FIELD_SIZE;
+            }
+        }
+        size += estimatedKeyValueSize(parquetMetadata.getKey_value_metadata());
+        List<RowGroup> rowGroups = parquetMetadata.getRow_groups();
+        if (rowGroups != null) {
+            size += estimatedListSize(rowGroups.size());
+            for (RowGroup rowGroup : rowGroups) {
+                size += ROW_GROUP_INSTANCE_SIZE;
+                if (rowGroup.sorting_columns != null) {
+                    size += estimatedListSize(rowGroup.sorting_columns.size()) + rowGroup.sorting_columns.size() * SORTING_COLUMN_INSTANCE_SIZE;
+                }
+                List<ColumnChunk> columns = rowGroup.getColumns();
+                if (columns != null) {
+                    size += estimatedListSize(columns.size());
+                    for (ColumnChunk columnChunk : columns) {
+                        size += estimatedColumnChunkSize(columnChunk);
+                    }
+                }
+            }
+        }
+        return size;
+    }
+
+    private static long estimatedColumnChunkSize(ColumnChunk columnChunk)
+    {
+        long size = COLUMN_CHUNK_INSTANCE_SIZE + estimatedSizeOf(columnChunk.file_path) + estimatedBufferSize(columnChunk.encrypted_column_metadata);
+        if (columnChunk.crypto_metadata != null) {
+            // rare, keep a rough constant
+            size += 256;
+        }
+        ColumnMetaData metaData = columnChunk.meta_data;
+        if (metaData == null) {
+            return size;
+        }
+        size += COLUMN_METADATA_INSTANCE_SIZE;
+        if (metaData.encodings != null) {
+            size += estimatedListSize(metaData.encodings.size());
+        }
+        if (metaData.path_in_schema != null) {
+            size += estimatedListSize(metaData.path_in_schema.size());
+            for (String name : metaData.path_in_schema) {
+                size += estimatedSizeOf(name);
+            }
+        }
+        size += estimatedKeyValueSize(metaData.key_value_metadata);
+        Statistics statistics = metaData.statistics;
+        if (statistics != null) {
+            size += STATISTICS_INSTANCE_SIZE
+                    + estimatedBufferSize(statistics.max)
+                    + estimatedBufferSize(statistics.min)
+                    + estimatedBufferSize(statistics.max_value)
+                    + estimatedBufferSize(statistics.min_value);
+        }
+        if (metaData.encoding_stats != null) {
+            size += estimatedListSize(metaData.encoding_stats.size()) + metaData.encoding_stats.size() * PAGE_ENCODING_STATS_INSTANCE_SIZE;
+        }
+        SizeStatistics sizeStatistics = metaData.size_statistics;
+        if (sizeStatistics != null) {
+            size += SIZE_STATISTICS_INSTANCE_SIZE;
+            if (sizeStatistics.repetition_level_histogram != null) {
+                size += estimatedListSize(sizeStatistics.repetition_level_histogram.size()) + sizeStatistics.repetition_level_histogram.size() * LONG_INSTANCE_SIZE;
+            }
+            if (sizeStatistics.definition_level_histogram != null) {
+                size += estimatedListSize(sizeStatistics.definition_level_histogram.size()) + sizeStatistics.definition_level_histogram.size() * LONG_INSTANCE_SIZE;
+            }
+        }
+        if (metaData.geospatial_statistics != null) {
+            // rare, keep a rough constant
+            size += 256;
+        }
+        return size;
+    }
+
+    private static long estimatedKeyValueSize(List<KeyValue> keyValues)
+    {
+        if (keyValues == null) {
+            return 0;
+        }
+        long size = estimatedListSize(keyValues.size());
+        for (KeyValue keyValue : keyValues) {
+            size += KEY_VALUE_INSTANCE_SIZE + estimatedSizeOf(keyValue.getKey()) + estimatedSizeOf(keyValue.getValue());
+        }
+        return size;
+    }
+
+    private static long estimatedListSize(int elements)
+    {
+        return ARRAY_LIST_INSTANCE_SIZE + sizeOfObjectArray(elements);
+    }
+
+    private static long estimatedBufferSize(ByteBuffer buffer)
+    {
+        if (buffer == null) {
+            return 0;
+        }
+        return BYTE_BUFFER_INSTANCE_SIZE + (buffer.hasArray() ? sizeOfByteArray(buffer.array().length) : buffer.capacity());
+    }
+
     private static long getRowGroupStart(ColumnChunkMetadata column)
     {
         // Note: Do not rely on org.apache.parquet.format.RowGroup.getFile_offset or org.apache.parquet.format.ColumnChunk.getFile_offset
         // because some versions of parquet-cpp-arrow (and potentially other writers) set it incorrectly
         return column.getStartingPos();
-    }
-
-    private static MessageType readParquetSchema(List<SchemaElement> schema)
-    {
-        Iterator<SchemaElement> schemaIterator = schema.iterator();
-        SchemaElement rootSchema = schemaIterator.next();
-        Types.MessageTypeBuilder builder = Types.buildMessage();
-        readTypeSchema(builder, schemaIterator, rootSchema.getNum_children());
-        return builder.named(rootSchema.name);
     }
 
     private static void readTypeSchema(Types.GroupBuilder<?> builder, Iterator<SchemaElement> schemaIterator, int typeCount)

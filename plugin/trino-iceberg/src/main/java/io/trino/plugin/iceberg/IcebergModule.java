@@ -24,7 +24,9 @@ import io.trino.filesystem.cache.CacheKeyProvider;
 import io.trino.metastore.HiveMetastoreFactory;
 import io.trino.metastore.RawHiveMetastoreFactory;
 import io.trino.parquet.cache.MemoryParquetFooterCache;
+import io.trino.parquet.cache.MemoryParquetMetadataCache;
 import io.trino.parquet.cache.ParquetFooterCache;
+import io.trino.parquet.cache.ParquetMetadataCache;
 import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorPageSinkProvider;
 import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorPageSourceProviderFactory;
 import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorSplitManager;
@@ -163,5 +165,15 @@ public class IcebergModule
             case NONE -> ParquetFooterCache.noop();
             case MEMORY -> new MemoryParquetFooterCache(config.getParquetFooterCacheMemoryMaxSize());
         };
+    }
+
+    @Provides
+    @Singleton
+    public static ParquetMetadataCache createParquetMetadataCache(IcebergConfig config)
+    {
+        if (config.getParquetMetadataCacheMaxSize().toBytes() == 0) {
+            return ParquetMetadataCache.noop();
+        }
+        return new MemoryParquetMetadataCache(config.getParquetMetadataCacheMaxSize());
     }
 }

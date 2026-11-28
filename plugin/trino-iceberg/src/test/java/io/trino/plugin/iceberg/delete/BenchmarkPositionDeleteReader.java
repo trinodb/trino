@@ -21,6 +21,7 @@ import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.hdfs.HdfsFileSystemFactory;
 import io.trino.filesystem.local.LocalInputFile;
 import io.trino.parquet.cache.ParquetFooterCache;
+import io.trino.parquet.cache.ParquetMetadataCache;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.orc.OrcReaderConfig;
 import io.trino.plugin.hive.orc.OrcWriterConfig;
@@ -161,6 +162,7 @@ public class BenchmarkPositionDeleteReader
                 PARQUET_READER_CONFIG.toParquetReaderOptions(),
                 TESTING_TYPE_MANAGER,
                 ParquetFooterCache.noop(),
+                ParquetMetadataCache.noop(),
                 BLOCKS_HASH_FACTORY,
                 ENCRYPTION_MANAGER_FACTORY,
                 MemoryContext.NO_LIMIT,

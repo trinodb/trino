@@ -25,6 +25,7 @@ import io.trino.filesystem.hdfs.HdfsFileSystemFactory;
 import io.trino.filesystem.local.LocalInputFile;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.parquet.cache.ParquetFooterCache;
+import io.trino.parquet.cache.ParquetMetadataCache;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.orc.OrcReaderConfig;
 import io.trino.plugin.hive.orc.OrcWriterConfig;
@@ -294,6 +295,7 @@ public class BenchmarkDeleteManagerParallelLoading
                 TESTING_TYPE_MANAGER,
                 // no footer caching, so that a measurement does not get the footers a previous one cached
                 ParquetFooterCache.noop(),
+                ParquetMetadataCache.noop(),
                 BLOCKS_HASH_FACTORY,
                 ENCRYPTION_MANAGER_FACTORY,
                 MemoryContext.NO_LIMIT,

@@ -22,7 +22,9 @@ import io.airlift.configuration.AbstractConfigurationAwareModule;
 import io.trino.metastore.HiveMetastoreFactory;
 import io.trino.metastore.RawHiveMetastoreFactory;
 import io.trino.parquet.cache.MemoryParquetFooterCache;
+import io.trino.parquet.cache.MemoryParquetMetadataCache;
 import io.trino.parquet.cache.ParquetFooterCache;
+import io.trino.parquet.cache.ParquetMetadataCache;
 import io.trino.plugin.hive.metastore.MetastoreTypeConfig;
 import io.trino.plugin.iceberg.CommitTaskData;
 import io.trino.plugin.iceberg.DefaultIcebergFileNameProvider;
@@ -132,5 +134,15 @@ public class LakehouseIcebergModule
             case NONE -> ParquetFooterCache.noop();
             case MEMORY -> new MemoryParquetFooterCache(config.getParquetFooterCacheMemoryMaxSize());
         };
+    }
+
+    @Provides
+    @Singleton
+    public static ParquetMetadataCache createParquetMetadataCache(IcebergConfig config)
+    {
+        if (config.getParquetMetadataCacheMaxSize().toBytes() == 0) {
+            return ParquetMetadataCache.noop();
+        }
+        return new MemoryParquetMetadataCache(config.getParquetMetadataCacheMaxSize());
     }
 }

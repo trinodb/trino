@@ -18,6 +18,7 @@ import io.airlift.concurrent.BoundedExecutor;
 import io.trino.orc.OrcReaderOptions;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.cache.ParquetFooterCache;
+import io.trino.parquet.cache.ParquetMetadataCache;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.orc.OrcReaderConfig;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
@@ -43,6 +44,7 @@ public class IcebergPageSourceProviderFactory
     private final ParquetReaderOptions parquetReaderOptions;
     private final TypeManager typeManager;
     private final ParquetFooterCache parquetFooterCache;
+    private final ParquetMetadataCache parquetMetadataCache;
     private final BlocksHashFactory blocksHashFactory;
     private final EncryptionManagerFactory encryptionManagerFactory;
     private final int domainCompactionThreshold;
@@ -57,6 +59,7 @@ public class IcebergPageSourceProviderFactory
             ParquetReaderConfig parquetReaderConfig,
             TypeManager typeManager,
             ParquetFooterCache parquetFooterCache,
+            ParquetMetadataCache parquetMetadataCache,
             BlocksHashFactory blocksHashFactory,
             IcebergConfig config,
             EncryptionManagerFactory encryptionManagerFactory,
@@ -69,6 +72,7 @@ public class IcebergPageSourceProviderFactory
         this.parquetReaderOptions = parquetReaderConfig.toParquetReaderOptions();
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
         this.parquetFooterCache = requireNonNull(parquetFooterCache, "parquetFooterCache is null");
+        this.parquetMetadataCache = requireNonNull(parquetMetadataCache, "parquetMetadataCache is null");
         this.blocksHashFactory = requireNonNull(blocksHashFactory, "blocksHashFactory is null");
         this.encryptionManagerFactory = requireNonNull(encryptionManagerFactory, "encryptionManagerFactory is null");
         this.domainCompactionThreshold = config.getDomainCompactionThreshold();
@@ -84,6 +88,6 @@ public class IcebergPageSourceProviderFactory
     @Override
     public IcebergPageSourceProvider createPageSourceProvider(MemoryContext memoryContext)
     {
-        return new IcebergPageSourceProvider(fileSystemFactory, fileIoFactory, fileFormatDataSourceStats, orcReaderOptions, parquetReaderOptions, typeManager, parquetFooterCache, blocksHashFactory, encryptionManagerFactory, memoryContext, domainCompactionThreshold, deleteLoadingExecutor);
+        return new IcebergPageSourceProvider(fileSystemFactory, fileIoFactory, fileFormatDataSourceStats, orcReaderOptions, parquetReaderOptions, typeManager, parquetFooterCache, parquetMetadataCache, blocksHashFactory, encryptionManagerFactory, memoryContext, domainCompactionThreshold, deleteLoadingExecutor);
     }
 }

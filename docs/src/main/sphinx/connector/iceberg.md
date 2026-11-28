@@ -216,6 +216,12 @@ implementation is used:
 * - `iceberg.parquet-footer-cache.memory.max-size`
   - Maximum size of the in-memory Parquet footer cache.
   - `10MB`
+* - `iceberg.parquet-metadata-cache.max-size`
+  - Maximum estimated memory size of the in-memory cache of parsed Parquet
+    footers on each node. Splits of the same file and later queries reuse the
+    parsed footer instead of reading and decoding it again. Footers of
+    encrypted files are not cached. Set to `0B` to disable the cache.
+  - `64MB`
 * - `iceberg.object-store-layout.enabled`
   - Set to `true` to enable Iceberg's [object store file layout](https://iceberg.apache.org/docs/latest/aws/#object-store-file-layout). 
     Enabling the object store file layout appends a deterministic hash directly 
