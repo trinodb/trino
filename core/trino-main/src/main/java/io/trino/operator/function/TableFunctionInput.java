@@ -15,8 +15,24 @@ package io.trino.operator.function;
 
 import io.trino.operator.WorkProcessor;
 import io.trino.spi.Page;
+import io.trino.spi.TrinoException;
+
+import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
 
 public interface TableFunctionInput
 {
     WorkProcessor<Page> toOutputPages();
+
+    static void checkChannelCount(Page result, int properChannelsCount, int passThroughSourcesCount)
+    {
+        if (result.getChannelCount() != properChannelsCount + passThroughSourcesCount) {
+            throw new TrinoException(
+                    FUNCTION_IMPLEMENTATION_ERROR,
+                    "Table function returned a page containing %s channels. Expected channel number: %s (%s proper columns, %s pass-through index columns)".formatted(
+                            result.getChannelCount(),
+                            properChannelsCount + passThroughSourcesCount,
+                            properChannelsCount,
+                            passThroughSourcesCount));
+        }
+    }
 }
