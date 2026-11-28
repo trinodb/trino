@@ -664,6 +664,20 @@ public class TestDynamicPageFilter
     }
 
     @Test
+    public void testRangeIsOneFilter()
+    {
+        for (Type type : ImmutableList.of(BIGINT, INTEGER, DATE, DOUBLE)) {
+            Object low = type.equals(DOUBLE) ? (Object) 1.0 : (Object) 1L;
+            Object high = type.equals(DOUBLE) ? (Object) 100.0 : (Object) 100L;
+            RecordingCompiler compiler = new RecordingCompiler();
+            createEvaluator(compiler, type, Domain.create(ValueSet.ofRanges(Range.range(type, low, true, high, true)), false));
+            // the two comparisons of the BETWEEN are evaluated in one pass
+            assertThat(compiler.rangeFilters).as("%s", type).isEqualTo(1);
+            assertThat(compiler.expressionFilters).as("%s", type).isEqualTo(1);
+        }
+    }
+
+    @Test
     public void testOptimizerDoesNotChangeEligibleDomains()
     {
         // the reason for the fast path to skip the optimizer
@@ -740,6 +754,7 @@ public class TestDynamicPageFilter
     {
         private int valuesFilters;
         private int expressionFilters;
+        private int rangeFilters;
 
         private RecordingCompiler()
         {
@@ -751,6 +766,20 @@ public class TestDynamicPageFilter
         {
             expressionFilters++;
             return super.generateFilter(charVarcharCoercion, filter, layout, dynamicFilter);
+        }
+
+        // the BETWEEN of a range domain is compiled as one filter on its comparisons
+        @Override
+        public Optional<Supplier<ColumnarFilter>> generateRangeFilter(List<Expression> conjuncts, Map<Symbol, Integer> layout)
+        {
+            Optional<Supplier<ColumnarFilter>> filter = super.generateRangeFilter(conjuncts, layout);
+            if (filter.isPresent()) {
+                rangeFilters++;
+                if (conjuncts.size() > 1) {
+                    expressionFilters++;
+                }
+            }
+            return filter;
         }
 
         @Override

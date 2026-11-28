@@ -13,6 +13,7 @@
  */
 package io.trino.sql.gen.columnar;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
@@ -91,7 +92,8 @@ public sealed interface FilterEvaluator
                     if (call.arguments().getFirst() instanceof Reference reference && reference.type().equals(BOOLEAN)) {
                         yield createReferenceExpressionEvaluator(charVarcharCoercion, compiler, call, layout, dynamicFilter);
                     }
-                    yield Optional.empty();
+                    // "not(equal(reference, constant))" on fixed-width numeric types
+                    yield createRangeFilterEvaluator(compiler, ImmutableList.of(call), layout);
                 }
                 yield createCallExpressionEvaluator(charVarcharCoercion, compiler, call, layout, dynamicFilter);
             }
@@ -157,6 +159,17 @@ public sealed interface FilterEvaluator
     private static Optional<Supplier<FilterEvaluator>> createIsNullExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, IsNull isNull, Map<Symbol, Integer> layout, boolean dynamicFilter)
     {
         Optional<Supplier<ColumnarFilter>> compiledFilter = compiler.generateFilter(charVarcharCoercion, isNull, layout, dynamicFilter);
+        return compiledFilter.map(filterSupplier -> () -> createDictionaryAwareEvaluator(filterSupplier.get()));
+    }
+
+    /**
+     * Returns a single evaluator for the conjunction of comparisons between one column of a
+     * fixed-width numeric type and constants, such as the two comparisons of a BETWEEN, or empty
+     * when the conjuncts are not such comparisons.
+     */
+    static Optional<Supplier<FilterEvaluator>> createRangeFilterEvaluator(ColumnarFilterCompiler compiler, List<Expression> conjuncts, Map<Symbol, Integer> layout)
+    {
+        Optional<Supplier<ColumnarFilter>> compiledFilter = compiler.generateRangeFilter(conjuncts, layout);
         return compiledFilter.map(filterSupplier -> () -> createDictionaryAwareEvaluator(filterSupplier.get()));
     }
 

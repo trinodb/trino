@@ -28,7 +28,9 @@ import java.util.Optional;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.sql.gen.columnar.FilterEvaluator.createRangeFilterEvaluator;
 import static io.trino.sql.gen.columnar.FilterEvaluator.isReorderingSafe;
+import static io.trino.sql.gen.columnar.RangeColumnarFilters.getRangeReference;
 import static java.util.Objects.requireNonNull;
 
 public final class AndFilterEvaluator
@@ -42,14 +44,31 @@ public final class AndFilterEvaluator
         checkArgument(terms.size() >= 2, "AND expression %s should have at least 2 arguments", logical);
 
         ImmutableList.Builder<Supplier<FilterEvaluator>> builder = ImmutableList.builderWithExpectedSize(terms.size());
-        for (Expression expression : terms) {
-            Optional<Supplier<FilterEvaluator>> subExpressionEvaluator = FilterEvaluator.createColumnarFilterEvaluator(charVarcharCoercion, expression, layout, compiler, filterReorderingEnabled, dynamicFilter);
+        int start = 0;
+        while (start < terms.size()) {
+            // Adjacent comparisons of one column with constants, such as the two terms of a BETWEEN,
+            // are evaluated in a single pass. They cannot fail, and the other terms stay in order.
+            int end = start + 1;
+            while (end < terms.size() && getRangeReference(terms.subList(start, end + 1)).isPresent()) {
+                end++;
+            }
+            Optional<Supplier<FilterEvaluator>> subExpressionEvaluator;
+            if (end - start > 1) {
+                subExpressionEvaluator = createRangeFilterEvaluator(compiler, terms.subList(start, end), layout);
+            }
+            else {
+                subExpressionEvaluator = FilterEvaluator.createColumnarFilterEvaluator(charVarcharCoercion, terms.get(start), layout, compiler, filterReorderingEnabled, dynamicFilter);
+            }
             if (subExpressionEvaluator.isEmpty()) {
                 return Optional.empty();
             }
             builder.add(subExpressionEvaluator.get());
+            start = end;
         }
         List<Supplier<FilterEvaluator>> subExpressionEvaluators = builder.build();
+        if (subExpressionEvaluators.size() == 1) {
+            return Optional.of(subExpressionEvaluators.getFirst());
+        }
         boolean reorderingSafe = filterReorderingEnabled && isReorderingSafe(compiler.getPlannerContext(), charVarcharCoercion, terms);
         return Optional.of(() -> {
             FilterEvaluator[] filterEvaluators = new FilterEvaluator[subExpressionEvaluators.size()];

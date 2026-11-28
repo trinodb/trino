@@ -193,6 +193,13 @@ public class ColumnarFilterCompiler
         Map<Symbol, Integer> compactLayout = result.compactLayout();
         InputChannels inputChannels = result.inputChannels();
 
+        if (filter instanceof Call) {
+            Optional<Supplier<ColumnarFilter>> rangeFilter = generateRangeFilter(ImmutableList.of(filter), layout);
+            if (rangeFilter.isPresent()) {
+                return rangeFilter;
+            }
+        }
+
         if (dynamicFilter && filter instanceof In in) {
             Optional<InSetDynamicFilterGenerator> generator = InSetDynamicFilterGenerator.tryCreate(in, compactLayout, metadata, charVarcharCoercion, functionManager, plannerContext.getTypeOperators());
             if (generator.isPresent()) {
@@ -240,6 +247,22 @@ public class ColumnarFilterCompiler
                 throw new TrinoException(COMPILER_ERROR, throwable);
             }
         });
+    }
+
+    /**
+     * Returns a hand-written filter for the conjunction of comparisons between one column of a
+     * fixed-width numeric type and constants, or empty when the conjuncts are not such comparisons.
+     * See {@link RangeColumnarFilters}.
+     */
+    public Optional<Supplier<ColumnarFilter>> generateRangeFilter(List<Expression> conjuncts, Map<Symbol, Integer> layout)
+    {
+        Optional<Function<InputChannels, ColumnarFilter>> factory = RangeColumnarFilters.createRangeFilter(conjuncts);
+        if (factory.isEmpty()) {
+            return Optional.empty();
+        }
+        InputChannels inputChannels = rewritePageFieldsToInputParameters(conjuncts.getFirst(), layout).inputChannels();
+        Function<InputChannels, ColumnarFilter> filterFactory = factory.get();
+        return Optional.of(() -> filterFactory.apply(inputChannels));
     }
 
     // The dynamic filter IN generated for the distinct non-null values of a discrete set, without an IN expression

@@ -65,13 +65,16 @@ public class TestColumnarFilterCompiler
 {
     private static final CharVarcharCoercion CHAR_VARCHAR_COERCION = getCharVarcharCoercion(TEST_SESSION);
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
-    private static final Expression FILTER = comparison(GREATER_THAN, new Reference(BIGINT, "$col_0"), new Constant(BIGINT, 2L));
+    // comparisons on fixed-width numeric types use hand-written filters, so the generated filter
+    // tests use a type without them
+    private static final DecimalType LONG_DECIMAL = createDecimalType(38);
+    private static final Expression FILTER = comparison(GREATER_THAN, new Reference(LONG_DECIMAL, "$col_0"), new Constant(LONG_DECIMAL, Int128.valueOf(2)));
 
     @Test
     public void testCache()
     {
         ColumnarFilterCompiler compiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler(100);
-        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 2);
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(LONG_DECIMAL, "$col_0"), 2);
 
         // First compile: cache miss
         compiler.generateFilter(CHAR_VARCHAR_COERCION, FILTER, layout);
@@ -85,15 +88,36 @@ public class TestColumnarFilterCompiler
 
         // Cached filter produces correct results
         ColumnarFilter filter = compiler.generateFilter(CHAR_VARCHAR_COERCION, FILTER, layout).orElseThrow().get();
-        Block block = createLongSequenceBlock(0, 5);
+        Block block = createLongDecimalSequenceBlock(0, 5, LONG_DECIMAL);
         SourcePage page = filter.getInputChannels().getInputChannels(SourcePage.create(new Page(
-                createLongSequenceBlock(0, 5),
-                createLongSequenceBlock(0, 5),
+                createLongDecimalSequenceBlock(0, 5, LONG_DECIMAL),
+                createLongDecimalSequenceBlock(0, 5, LONG_DECIMAL),
                 block)));
         int[] output = new int[5];
         int count = filter.filterPositionsRange(SESSION, output, 0, 5, page);
         // values > 2 at positions 3, 4
         assertThat(count).isEqualTo(2);
+    }
+
+    @Test
+    public void testRangeFilter()
+    {
+        ColumnarFilterCompiler compiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler(100);
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 2);
+
+        // comparisons of fixed-width numeric columns with constants use a hand-written filter, without compiling a class
+        Expression filter = comparison(GREATER_THAN, new Reference(BIGINT, "$col_0"), new Constant(BIGINT, 2L));
+        ColumnarFilter columnarFilter = compiler.generateFilter(CHAR_VARCHAR_COERCION, filter, layout).orElseThrow().get();
+        assertThat(columnarFilter).isInstanceOf(LongRangeColumnarFilter.class);
+        assertThat(compiler.getFilterCache().getRequestCount()).isEqualTo(0);
+
+        SourcePage page = columnarFilter.getInputChannels().getInputChannels(SourcePage.create(new Page(
+                createLongSequenceBlock(0, 5),
+                createLongSequenceBlock(0, 5),
+                createLongsBlock(5L, null, 1L, 3L, null, 2L))));
+        int[] output = new int[6];
+        assertThat(columnarFilter.filterPositionsRange(SESSION, output, 0, 6, page)).isEqualTo(2);
+        assertThat(Arrays.copyOf(output, 2)).containsExactly(0, 3);
     }
 
     @Test
@@ -198,8 +222,8 @@ public class TestColumnarFilterCompiler
     public void testCacheWithDifferentLayouts()
     {
         ColumnarFilterCompiler compiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler(100);
-        Map<Symbol, Integer> layout1 = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 2);
-        Map<Symbol, Integer> layout2 = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 3);
+        Map<Symbol, Integer> layout1 = ImmutableMap.of(new Symbol(LONG_DECIMAL, "$col_0"), 2);
+        Map<Symbol, Integer> layout2 = ImmutableMap.of(new Symbol(LONG_DECIMAL, "$col_0"), 3);
 
         Optional<Supplier<ColumnarFilter>> supplier1 = compiler.generateFilter(CHAR_VARCHAR_COERCION, FILTER, layout1);
         Optional<Supplier<ColumnarFilter>> supplier2 = compiler.generateFilter(CHAR_VARCHAR_COERCION, FILTER, layout2);
@@ -215,10 +239,10 @@ public class TestColumnarFilterCompiler
 
         // Source page with four columns: dummies at 0,1, data at 2 and 3
         SourcePage sourcePage = SourcePage.create(new Page(
-                createLongSequenceBlock(0, 5),
-                createLongSequenceBlock(0, 5),
-                createLongSequenceBlock(0, 5),
-                createLongSequenceBlock(10, 15)));
+                createLongDecimalSequenceBlock(0, 5, LONG_DECIMAL),
+                createLongDecimalSequenceBlock(0, 5, LONG_DECIMAL),
+                createLongDecimalSequenceBlock(0, 5, LONG_DECIMAL),
+                createLongDecimalSequenceBlock(10, 15, LONG_DECIMAL)));
 
         // filter1 reads source column 2: values > 2 at positions 3, 4
         SourcePage page1 = filter1.getInputChannels().getInputChannels(sourcePage);
@@ -238,12 +262,12 @@ public class TestColumnarFilterCompiler
         assertThat(compiler.getFilterCache()).isNull();
 
         // Still produces correct results
-        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 2);
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(LONG_DECIMAL, "$col_0"), 2);
         ColumnarFilter filter = compiler.generateFilter(CHAR_VARCHAR_COERCION, FILTER, layout).orElseThrow().get();
-        Block block = createLongSequenceBlock(0, 5);
+        Block block = createLongDecimalSequenceBlock(0, 5, LONG_DECIMAL);
         SourcePage page = filter.getInputChannels().getInputChannels(SourcePage.create(new Page(
-                createLongSequenceBlock(0, 5),
-                createLongSequenceBlock(0, 5),
+                createLongDecimalSequenceBlock(0, 5, LONG_DECIMAL),
+                createLongDecimalSequenceBlock(0, 5, LONG_DECIMAL),
                 block)));
         int[] output = new int[5];
         assertThat(filter.filterPositionsRange(SESSION, output, 0, 5, page)).isEqualTo(2);
@@ -253,7 +277,7 @@ public class TestColumnarFilterCompiler
     public void testCallFilterSharesClassAcrossConstants()
     {
         ColumnarFilterCompiler compiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler(100);
-        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0);
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(LONG_DECIMAL, "$col_0"), 0);
 
         // same structure with different constants shares one generated class
         assertThat(filterGreaterThan(compiler, layout, 2L)).isEqualTo(2);
@@ -262,17 +286,17 @@ public class TestColumnarFilterCompiler
         assertThat(compiler.getCallFilterCache().getRequestCount()).isEqualTo(3);
         assertThat(compiler.getCallFilterCache().getLoadCount()).isEqualTo(1);
 
-        ColumnarFilter first = compiler.generateFilter(CHAR_VARCHAR_COERCION, comparison(GREATER_THAN, new Reference(BIGINT, "$col_0"), new Constant(BIGINT, 42L)), layout).orElseThrow().get();
-        ColumnarFilter second = compiler.generateFilter(CHAR_VARCHAR_COERCION, comparison(GREATER_THAN, new Reference(BIGINT, "$col_0"), new Constant(BIGINT, 77L)), layout).orElseThrow().get();
+        ColumnarFilter first = compiler.generateFilter(CHAR_VARCHAR_COERCION, comparison(GREATER_THAN, new Reference(LONG_DECIMAL, "$col_0"), new Constant(LONG_DECIMAL, Int128.valueOf(42))), layout).orElseThrow().get();
+        ColumnarFilter second = compiler.generateFilter(CHAR_VARCHAR_COERCION, comparison(GREATER_THAN, new Reference(LONG_DECIMAL, "$col_0"), new Constant(LONG_DECIMAL, Int128.valueOf(77))), layout).orElseThrow().get();
         assertThat(second.getClass()).isEqualTo(first.getClass());
         assertThat(compiler.getCallFilterCache().getLoadCount()).isEqualTo(1);
 
         // the constant on the other side of the comparison is a different shape
-        ColumnarFilter swapped = compiler.generateFilter(CHAR_VARCHAR_COERCION, comparison(LESS_THAN_OR_EQUAL, new Constant(BIGINT, 3L), new Reference(BIGINT, "$col_0")), layout).orElseThrow().get();
+        ColumnarFilter swapped = compiler.generateFilter(CHAR_VARCHAR_COERCION, comparison(LESS_THAN_OR_EQUAL, new Constant(LONG_DECIMAL, Int128.valueOf(3)), new Reference(LONG_DECIMAL, "$col_0")), layout).orElseThrow().get();
         assertThat(swapped.getClass()).isNotEqualTo(first.getClass());
         // values >= 3 at positions 3, 4
-        assertMatchCount(swapped, createLongSequenceBlock(0, 5), 2);
-        assertMatchCount(swapped, createLongsBlock(5L, null, 1L, 3L, null), 2);
+        assertMatchCount(swapped, createLongDecimalSequenceBlock(0, 5, LONG_DECIMAL), 2);
+        assertMatchCount(swapped, createLongDecimalsBlock("5", null, "1", "3", null), 2);
     }
 
     @Test
@@ -331,18 +355,20 @@ public class TestColumnarFilterCompiler
     public void testGeneratedClassDescribesItself()
     {
         ColumnarFilterCompiler compiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler(100);
-        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0);
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(LONG_DECIMAL, "$col_0"), 0);
 
         ColumnarFilter filter = compiler.generateFilter(
-                CHAR_VARCHAR_COERCION, comparison(GREATER_THAN, new Reference(BIGINT, "$col_0"), new Constant(BIGINT, 42L)), layout).orElseThrow().get();
+                CHAR_VARCHAR_COERCION, comparison(GREATER_THAN, new Reference(LONG_DECIMAL, "$col_0"), new Constant(LONG_DECIMAL, Int128.valueOf(42))), layout).orElseThrow().get();
         // the class is shared by all constant values, so it describes the call shape only
         assertThat(filter.toString()).startsWith("ColumnarFilter{").contains("less_than");
     }
 
     private static int filterGreaterThan(ColumnarFilterCompiler compiler, Map<Symbol, Integer> layout, long value)
     {
-        Expression expression = comparison(GREATER_THAN, new Reference(BIGINT, "$col_0"), new Constant(BIGINT, value));
-        return filterPositions(compiler, layout, expression);
+        Expression expression = comparison(GREATER_THAN, new Reference(LONG_DECIMAL, "$col_0"), new Constant(LONG_DECIMAL, Int128.valueOf(value)));
+        ColumnarFilter filter = compiler.generateFilter(CHAR_VARCHAR_COERCION, expression, layout).orElseThrow().get();
+        SourcePage page = filter.getInputChannels().getInputChannels(SourcePage.create(new Page(createLongDecimalSequenceBlock(0, 5, LONG_DECIMAL))));
+        return filter.filterPositionsRange(SESSION, new int[5], 0, 5, page);
     }
 
     private static int filterIn(ColumnarFilterCompiler compiler, Map<Symbol, Integer> layout, Long... values)

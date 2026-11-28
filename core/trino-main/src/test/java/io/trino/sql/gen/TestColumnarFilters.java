@@ -301,7 +301,21 @@ public class TestColumnarFilters
                 ComparisonOperator.NOT_EQUAL,
                 new Constant(INTEGER, CONSTANT),
                 new Reference(INTEGER, COL_INT_A));
-        // NOT_EQUAL is not supported in columnar evaluation yet
+        // NOT_EQUAL is supported in columnar evaluation only against constants of fixed-width numeric types
+        assertThatColumnarFilterEvaluationIsSupported(notEqualFilter);
+        verifyFilter(inputPages, notEqualFilter);
+
+        notEqualFilter = comparison(
+                ComparisonOperator.NOT_EQUAL,
+                new Reference(DOUBLE, COL_DOUBLE),
+                new Constant(DOUBLE, (double) CONSTANT));
+        assertThatColumnarFilterEvaluationIsSupported(notEqualFilter);
+        verifyFilter(inputPages, notEqualFilter);
+
+        notEqualFilter = comparison(
+                ComparisonOperator.NOT_EQUAL,
+                new Reference(VARCHAR, COL_STRING),
+                new Constant(VARCHAR, Slices.utf8Slice(Long.toString(CONSTANT))));
         assertThatColumnarFilterEvaluationIsNotSupported(notEqualFilter);
         verifyFilter(inputPages, notEqualFilter);
     }
