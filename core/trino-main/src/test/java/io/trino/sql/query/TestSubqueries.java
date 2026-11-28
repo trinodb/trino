@@ -1582,6 +1582,55 @@ public class TestSubqueries
     }
 
     @Test
+    public void testQuantifiedEqualAllWithNullValue()
+    {
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS integer) = ALL (VALUES 2, 3)"))
+                .describedAs("Null value, distinct elements")
+                .matches("VALUES CAST(NULL AS boolean)");
+
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS integer) = ALL (VALUES 2, 3, NULL)"))
+                .describedAs("Null value, distinct elements and a null element")
+                .matches("VALUES CAST(NULL AS boolean)");
+
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS integer) = ALL (VALUES 2, 2)"))
+                .describedAs("Null value, equal elements")
+                .matches("VALUES CAST(NULL AS boolean)");
+
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS integer) = ALL (SELECT 2 WHERE false)"))
+                .describedAs("Null value, empty set")
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS integer) <> ANY (VALUES 2, 3)"))
+                .describedAs("Null value, distinct elements")
+                .matches("VALUES CAST(NULL AS boolean)");
+
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS integer) <> ANY (SELECT 2 WHERE false)"))
+                .describedAs("Null value, empty set")
+                .matches("VALUES false");
+
+        assertThat(assertions.query(
+                "SELECT 1 = ALL (VALUES 1, NULL), 1 = ALL (VALUES 2, NULL), 1 = ALL (VALUES 1, 2), 1 = ALL (VALUES 1, 1)"))
+                .describedAs("Non-null value")
+                .matches("VALUES (CAST(NULL AS boolean), false, false, true)");
+
+        assertThat(assertions.query(
+                "SELECT x FROM (VALUES CAST(NULL AS integer), 1, 2) t(x) WHERE x <> ANY (VALUES 2, 3)"))
+                .describedAs("A null value does not pass the filter")
+                .matches("VALUES 1, 2");
+
+        assertThat(assertions.query(
+                "SELECT x FROM (VALUES CAST(NULL AS integer), 1, 2) t(x) WHERE NOT (x = ALL (VALUES 2, 3))"))
+                .describedAs("A null value does not pass the filter")
+                .matches("VALUES 1, 2");
+    }
+
+    @Test
     public void testInPredicate()
     {
         assertThat(assertions.query(

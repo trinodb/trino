@@ -24,6 +24,7 @@ import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IrUtils;
+import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Match;
 import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.PlanNodeIdAllocator;
@@ -214,9 +215,13 @@ public class TransformQuantifiedComparisonApplyToCorrelatedJoin
         {
             if (mapOperator(quantifiedComparison) == EQUAL && quantifiedComparison.quantifier() == ALL) {
                 // A = ALL B <=> min B = max B && A = min B
-                return combineConjuncts(
-                        comparison(metadata, getCharVarcharCoercion(session), EQUAL, minValue.toSymbolReference(), maxValue.toSymbolReference()),
-                        comparison(metadata, getCharVarcharCoercion(session), EQUAL, quantifiedComparison.value().toSymbolReference(), maxValue.toSymbolReference()));
+                // A null A is unknown against every element, so it must not reach the min B = max B check, which could
+                // make the result false. The empty set is handled before this comparison is used.
+                return new Case(
+                        ImmutableList.of(new WhenClause(new IsNull(quantifiedComparison.value().toSymbolReference()), new Constant(BOOLEAN, null))),
+                        combineConjuncts(
+                                comparison(metadata, getCharVarcharCoercion(session), EQUAL, minValue.toSymbolReference(), maxValue.toSymbolReference()),
+                                comparison(metadata, getCharVarcharCoercion(session), EQUAL, quantifiedComparison.value().toSymbolReference(), maxValue.toSymbolReference())));
             }
 
             if (EnumSet.of(LESS_THAN, LESS_THAN_OR_EQUAL, GREATER_THAN, GREATER_THAN_OR_EQUAL).contains(mapOperator(quantifiedComparison))) {
