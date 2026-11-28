@@ -1251,9 +1251,12 @@ public class TestLogicalPlanner
                 noJoinReordering(),
                 anyTree(
                         aggregation(
-                                singleGroupingSet("n_name", "n_regionkey", "unique"),
-                                ImmutableMap.of(Optional.of("max"), aggregationFunction("max", ImmutableList.of("r_name"))),
-                                ImmutableList.of("n_name", "n_regionkey", "unique"),
+                                // the join is partitioned on n_regionkey, n_name is determined by unique
+                                singleGroupingSet("n_regionkey", "unique"),
+                                ImmutableMap.of(
+                                        Optional.of("max"), aggregationFunction("max", ImmutableList.of("r_name")),
+                                        Optional.of("n_name_value"), aggregationFunction("any_value", ImmutableList.of("n_name"))),
+                                ImmutableList.of("n_regionkey", "unique"),
                                 ImmutableList.of(),
                                 Optional.empty(),
                                 SINGLE,
@@ -1270,9 +1273,11 @@ public class TestLogicalPlanner
                 "SELECT name, (SELECT max(name) FROM region WHERE regionkey > nation.regionkey) FROM nation",
                 anyTree(
                         aggregation(
-                                singleGroupingSet("n_name", "n_regionkey", "unique"),
-                                ImmutableMap.of(Optional.of("max"), aggregationFunction("max", ImmutableList.of("r_name"))),
-                                ImmutableList.of("n_name", "n_regionkey", "unique"),
+                                singleGroupingSet("unique"),
+                                ImmutableMap.of(
+                                        Optional.of("max"), aggregationFunction("max", ImmutableList.of("r_name")),
+                                        Optional.of("n_name_value"), aggregationFunction("any_value", ImmutableList.of("n_name"))),
+                                ImmutableList.of("unique"),
                                 ImmutableList.of(),
                                 Optional.empty(),
                                 SINGLE,
@@ -2036,41 +2041,42 @@ public class TestLogicalPlanner
                 "SELECT name FROM region r WHERE regionkey IN (SELECT regionkey FROM nation WHERE name < r.name)",
                 output(
                         project(
-                                ImmutableMap.of("region_name", expression(new Reference(VARCHAR, "region_name"))),
+                                ImmutableMap.of("output", expression(new Reference(VARCHAR, "final_name"))),
                                 aggregation(
-                                        singleGroupingSet("region_regionkey", "region_name", "unique"),
-                                        ImmutableMap.of(),
+                                        singleGroupingSet("unique"),
+                                        ImmutableMap.of(Optional.of("final_name"), aggregationFunction("any_value", ImmutableList.of("partial_name"))),
                                         Optional.empty(),
                                         FINAL,
-                                        anyTree(project(
-                                                ImmutableMap.of(
-                                                        "region_regionkey", expression(new Reference(BIGINT, "region_regionkey")),
-                                                        "region_name", expression(new Reference(VARCHAR, "region_name")),
-                                                        "unique", expression(new Reference(BIGINT, "unique"))),
-                                                filter(
-                                                        new Logical(AND, ImmutableList.of(new Logical(OR, ImmutableList.of(new IsNull(new Reference(BIGINT, "region_regionkey")), comparison(EQUAL, new Reference(BIGINT, "region_regionkey"), new Reference(BIGINT, "nation_regionkey")), new IsNull(new Reference(BIGINT, "nation_regionkey")))), comparison(LESS_THAN, new Reference(VARCHAR, "nation_name"), new Reference(VARCHAR, "region_name")))),
-                                                        join(INNER, builder -> builder
-                                                                .addDynamicFilter("DF", "region_name")
-                                                                .left(
-                                                                        filter(
-                                                                                not(getPlanTester().getPlannerContext().getMetadata(), CHAR_VARCHAR_COERCION, new IsNull(new Reference(BIGINT, "nation_regionkey"))),
-                                                                                dynamicFilters -> dynamicFilters
-                                                                                        .addConsumer(consumer -> consumer
-                                                                                                .alias("DF")
-                                                                                                .expression(VARCHAR, "nation_name")
-                                                                                                .operator(LESS_THAN)),
-                                                                                tableScan("nation", ImmutableMap.of(
-                                                                                        "nation_name", "name",
-                                                                                        "nation_regionkey", "regionkey"))))
-                                                                .right(
-                                                                        any(
-                                                                                assignUniqueId(
-                                                                                        "unique",
-                                                                                        filter(
-                                                                                                not(getPlanTester().getPlannerContext().getMetadata(), CHAR_VARCHAR_COERCION, new IsNull(new Reference(BIGINT, "region_regionkey"))),
-                                                                                                tableScan("region", ImmutableMap.of(
-                                                                                                        "region_regionkey", "regionkey",
-                                                                                                        "region_name", "name"))))))))))))));
+                                        anyTree(aggregation(
+                                                singleGroupingSet("unique"),
+                                                ImmutableMap.of(Optional.of("partial_name"), aggregationFunction("any_value", ImmutableList.of("region_name"))),
+                                                Optional.empty(),
+                                                PARTIAL,
+                                                project(
+                                                        filter(
+                                                                new Logical(AND, ImmutableList.of(new Logical(OR, ImmutableList.of(new IsNull(new Reference(BIGINT, "region_regionkey")), comparison(EQUAL, new Reference(BIGINT, "region_regionkey"), new Reference(BIGINT, "nation_regionkey")), new IsNull(new Reference(BIGINT, "nation_regionkey")))), comparison(LESS_THAN, new Reference(VARCHAR, "nation_name"), new Reference(VARCHAR, "region_name")))),
+                                                                join(INNER, builder -> builder
+                                                                        .addDynamicFilter("DF", "region_name")
+                                                                        .left(
+                                                                                filter(
+                                                                                        not(getPlanTester().getPlannerContext().getMetadata(), CHAR_VARCHAR_COERCION, new IsNull(new Reference(BIGINT, "nation_regionkey"))),
+                                                                                        dynamicFilters -> dynamicFilters
+                                                                                                .addConsumer(consumer -> consumer
+                                                                                                        .alias("DF")
+                                                                                                        .expression(VARCHAR, "nation_name")
+                                                                                                        .operator(LESS_THAN)),
+                                                                                        tableScan("nation", ImmutableMap.of(
+                                                                                                "nation_name", "name",
+                                                                                                "nation_regionkey", "regionkey"))))
+                                                                        .right(
+                                                                                any(
+                                                                                        assignUniqueId(
+                                                                                                "unique",
+                                                                                                filter(
+                                                                                                        not(getPlanTester().getPlannerContext().getMetadata(), CHAR_VARCHAR_COERCION, new IsNull(new Reference(BIGINT, "region_regionkey"))),
+                                                                                                        tableScan("region", ImmutableMap.of(
+                                                                                                                "region_regionkey", "regionkey",
+                                                                                                                "region_name", "name")))))))))))))));
     }
 
     @Test
@@ -2081,7 +2087,7 @@ public class TestLogicalPlanner
                 output(
                         project(
                                 aggregation(
-                                        singleGroupingSet("region_regionkey", "region_name", "unique"),
+                                        singleGroupingSet("unique"),
                                         ImmutableMap.of(),
                                         Optional.empty(),
                                         FINAL,

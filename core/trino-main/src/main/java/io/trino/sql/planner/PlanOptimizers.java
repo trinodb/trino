@@ -200,6 +200,7 @@ import io.trino.sql.planner.iterative.rule.RemoveEmptyMergeWriterRuleSet;
 import io.trino.sql.planner.iterative.rule.RemoveEmptyTableExecute;
 import io.trino.sql.planner.iterative.rule.RemoveEmptyUnionBranches;
 import io.trino.sql.planner.iterative.rule.RemoveFullSample;
+import io.trino.sql.planner.iterative.rule.RemoveGroupingKeysDeterminedByUniqueId;
 import io.trino.sql.planner.iterative.rule.RemoveRedundantDateTrunc;
 import io.trino.sql.planner.iterative.rule.RemoveRedundantDistinctAggregation;
 import io.trino.sql.planner.iterative.rule.RemoveRedundantDistinctLimit;
@@ -895,6 +896,21 @@ public class PlanOptimizers
                         // Must run before AddExchanges and after ReplicateSemiJoinInDelete
                         // to avoid temporarily having an invalid plan
                         new DetermineSemiJoinDistributionType(costComparator, taskCountEstimator))));
+
+        builder.add(new IterativeOptimizer(
+                "RemoveGroupingKeysDeterminedByUniqueId",
+                plannerContext,
+                ruleStats,
+                statsCalculator,
+                costCalculator,
+                ImmutableSet.<Rule<?>>builder()
+                        // Must run after DetermineTableScanNodePartitioning and DetermineJoinDistributionType,
+                        // to keep grouping keys on which the source of the aggregation may be partitioned
+                        .add(new RemoveGroupingKeysDeterminedByUniqueId(plannerContext))
+                        .addAll(columnPruningRules)
+                        .add(new InlineProjections())
+                        .add(new RemoveRedundantIdentityProjections())
+                        .build()));
 
         builder.add(new IterativeOptimizer(
                 "PushJoinIntoTableScan",
