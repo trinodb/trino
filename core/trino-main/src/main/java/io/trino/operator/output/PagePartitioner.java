@@ -241,6 +241,40 @@ public class PagePartitioner
         return serializer.getAndResetMetrics();
     }
 
+    /**
+     * Moves the rows buffered in {@code source} into this partitioner and enqueues the partitions that become full.
+     * Both partitioners have been prepared for release, so their buffered bytes are already reported as output.
+     */
+    void mergeFrom(PagePartitioner source)
+    {
+        checkArgument(source != this && source.positionsAppenders.length == positionsAppenders.length, "source is not a sibling partitioner");
+        outputSizeReportedBeforeRelease += source.outputSizeReportedBeforeRelease;
+        source.outputSizeReportedBeforeRelease = 0;
+        for (int partition = 0; partition < positionsAppenders.length; partition++) {
+            PositionsAppenderPageBuilder sourcePageBuilder = source.positionsAppenders[partition];
+            if (sourcePageBuilder == null || sourcePageBuilder.isEmpty()) {
+                continue;
+            }
+            PositionsAppenderPageBuilder targetPageBuilder = positionsAppenders[partition];
+            // the smaller builder is appended into the larger one to limit how often a row is copied
+            if (targetPageBuilder == null || targetPageBuilder.getSizeInBytes() < sourcePageBuilder.getSizeInBytes()) {
+                positionsAppenders[partition] = sourcePageBuilder;
+                source.positionsAppenders[partition] = targetPageBuilder;
+                if (targetPageBuilder != null && !targetPageBuilder.isEmpty()) {
+                    sourcePageBuilder.appendToOutputPartition(targetPageBuilder.build());
+                }
+            }
+            else {
+                targetPageBuilder.appendToOutputPartition(sourcePageBuilder.build());
+            }
+        }
+        // the source releases the moved rows before the target reserves them
+        source.updateMemoryUsage();
+        // output size of both partitioners was reported when they were prepared for release
+        flushPositionsAppenders(false);
+        updateMemoryUsage();
+    }
+
     public void partitionPageByRow(Page page)
     {
         requireNonNull(page, "page is null");

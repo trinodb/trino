@@ -24,6 +24,7 @@ import io.trino.execution.buffer.OutputBuffer;
 import io.trino.execution.buffer.OutputBufferInfo;
 import io.trino.execution.buffer.OutputBufferStatus;
 import io.trino.execution.buffer.OutputBuffers;
+import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.operator.BucketPartitionFunction;
@@ -31,7 +32,9 @@ import io.trino.operator.DriverContext;
 import io.trino.operator.Operator;
 import io.trino.operator.output.PartitionedOutputOperator.PartitionedOutputOperatorFactory;
 import io.trino.spi.Page;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.TestingTaskContext;
 import io.trino.type.BlockTypeOperators;
@@ -41,25 +44,34 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static io.airlift.concurrent.Threads.threadsNamed;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
+import static java.util.concurrent.Executors.newSingleThreadExecutor;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -120,31 +132,287 @@ public class TestPagePartitionerPool
         assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(3);
         assertThat(memoryContext.getBytes()).isEqualTo(2 * flushedPartitionerBytes);
 
-        // max free buffers is set to 2 so 2 buffers are going to be retained but 2 will be flushed and released
+        // max free buffers is set to 2 so 2 buffers are retained and the other 2 merge into them, filling both
         processSplitsConcurrently(factory, memoryContext, split, split, split, split);
+        assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(5);
+        assertThat(memoryContext.getBytes()).isEqualTo(2 * flushedPartitionerBytes);
+
+        // another pair of splits stays buffered in the free partitioners
+        processSplitsConcurrently(factory, memoryContext, split, split);
         assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(5);
         assertThat(memoryContext.getBytes()).isGreaterThanOrEqualTo(2 * (flushedPartitionerBytes + split.getSizeInBytes()));
 
-        // another pair of splits should flush remaining buffers
-        processSplitsConcurrently(factory, memoryContext, split, split);
-        assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(7);
-        assertThat(memoryContext.getBytes()).isEqualTo(2 * flushedPartitionerBytes);
-
-        // noMoreOperators forces buffers to be flushed even though they are not full
-        processSplitsConcurrently(factory, memoryContext, split);
-        assertThat(memoryContext.getBytes()).isGreaterThanOrEqualTo(2 * flushedPartitionerBytes + split.getSizeInBytes());
         try (Operator operator = factory.createOperator(driverContext())) {
+            // noMoreOperators keeps the free buffer while an operator is outstanding
             factory.noMoreOperators();
-            assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(8);
-            assertThat(memoryContext.getBytes()).isEqualTo(flushedPartitionerBytes);
+            assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(5);
 
-            // noMoreOperators was called already so new split are flushed even though they are not full
-            operator.addInput(split);
+            // the last operator merges its buffer into the free one, which fills and is flushed
             operator.finish();
-            assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(9);
+            assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(6);
+            assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(12);
             // pool is closed, all operators are finished/flushed, the retained memory should be 0
             assertThat(memoryContext.getBytes()).isEqualTo(0);
         }
+    }
+
+    @Test
+    public void testLastPartitionerFlushedAfterNoMoreOperators()
+    {
+        OutputBufferMock outputBuffer = new OutputBufferMock();
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        PartitionedOutputOperatorFactory factory = createFactory(DataSize.of(1, MEGABYTE), outputBuffer, memoryContext);
+        Operator operator = factory.createOperator(driverContext());
+        factory.noMoreOperators();
+        operator.addInput(new Page(createLongsBlock(1)));
+        operator.finish();
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(1);
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    public void testNoPartitionerKeptWhenPoolDisabled()
+    {
+        OutputBufferMock outputBuffer = new OutputBufferMock();
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        PartitionedOutputOperatorFactory factory = createFactory(DataSize.of(1, MEGABYTE), outputBuffer, memoryContext, 0);
+        List<Operator> operators = createOperators(factory, 2);
+        factory.noMoreOperators();
+        // the first operator flushes its rows while the second is outstanding
+        operators.getFirst().addInput(new Page(createLongsBlock(1)));
+        operators.getFirst().finish();
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(1);
+
+        operators.getLast().finish();
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    public void testNoMoreOperatorsDuringMerge()
+            throws Exception
+    {
+        Page split = new Page(createLongsBlock(1));
+        // A page can fit one split, but not two.
+        DataSize maxPageSize = DataSize.ofBytes(split.getSizeInBytes() + 1);
+        CountDownLatch enqueueStarted = new CountDownLatch(1);
+        CountDownLatch enqueueUnblocked = new CountDownLatch(1);
+        OutputBufferMock outputBuffer = blockingOutputBuffer(enqueueStarted, enqueueUnblocked);
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        PartitionedOutputOperatorFactory factory = createFactory(maxPageSize, outputBuffer, memoryContext);
+        List<Operator> operators = createOperators(factory, 3);
+        for (Operator operator : operators) {
+            operator.addInput(split);
+        }
+        // max free buffers is set to 2, so the first two operators fill the free partitioners
+        operators.get(0).finish();
+        operators.get(1).finish();
+
+        ExecutorService executor = newSingleThreadExecutor(threadsNamed("TestPagePartitionerPool-merge-%s"));
+        try {
+            // the last operator merges into a free partitioner, which fills and blocks on enqueue
+            Future<?> merged = executor.submit(operators.get(2)::finish);
+            assertThat(enqueueStarted.await(10, SECONDS)).isTrue();
+            factory.noMoreOperators();
+            enqueueUnblocked.countDown();
+            merged.get(10, SECONDS);
+        }
+        finally {
+            enqueueUnblocked.countDown();
+            executor.shutdownNow();
+        }
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(3);
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    public void testMergedPartitionerClosedWhenFreePartitionersFull()
+            throws Exception
+    {
+        Page split = new Page(createLongsBlock(1));
+        // A page can fit one split, but not two.
+        DataSize maxPageSize = DataSize.ofBytes(split.getSizeInBytes() + 1);
+        AggregatedMemoryContext referenceMemoryContext = newSimpleAggregatedMemoryContext();
+        processSplitsConcurrently(createFactory(maxPageSize, new OutputBufferMock(), referenceMemoryContext), referenceMemoryContext, split);
+        long bufferedPartitionerBytes = referenceMemoryContext.getBytes();
+
+        CountDownLatch enqueueStarted = new CountDownLatch(1);
+        CountDownLatch enqueueUnblocked = new CountDownLatch(1);
+        OutputBufferMock outputBuffer = blockingOutputBuffer(enqueueStarted, enqueueUnblocked);
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        PartitionedOutputOperatorFactory factory = createFactory(maxPageSize, outputBuffer, memoryContext);
+        List<Operator> operators = createOperators(factory, 4);
+        for (Operator operator : operators) {
+            operator.addInput(split);
+        }
+        // max free buffers is set to 2, so the first two operators fill the free partitioners
+        operators.get(0).finish();
+        operators.get(1).finish();
+
+        ExecutorService executor = newSingleThreadExecutor(threadsNamed("TestPagePartitionerPool-merge-%s"));
+        try {
+            // the third operator merges into a free partitioner, which fills and blocks on enqueue
+            Future<?> merged = executor.submit(operators.get(2)::finish);
+            assertThat(enqueueStarted.await(10, SECONDS)).isTrue();
+            // the fourth operator takes the free slot left by the merge
+            operators.get(3).finish();
+            enqueueUnblocked.countDown();
+            merged.get(10, SECONDS);
+        }
+        finally {
+            enqueueUnblocked.countDown();
+            executor.shutdownNow();
+        }
+        // the merged partitioner is closed, so only the two buffered partitioners stay free
+        assertThat(memoryContext.getBytes()).isEqualTo(2 * bufferedPartitionerBytes);
+
+        factory.noMoreOperators();
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(4);
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    public void testMergedPartitionerClosedWhenFreePartitionersFullAfterNoMoreOperators()
+            throws Exception
+    {
+        Page split = new Page(createLongsBlock(1));
+        // A page can fit one split, but not two.
+        DataSize maxPageSize = DataSize.ofBytes(split.getSizeInBytes() + 1);
+        // one buffered free partitioner and one outstanding operator
+        AggregatedMemoryContext referenceMemoryContext = newSimpleAggregatedMemoryContext();
+        PartitionedOutputOperatorFactory referenceFactory = createFactory(maxPageSize, new OutputBufferMock(), referenceMemoryContext, 1);
+        List<Operator> referenceOperators = createOperators(referenceFactory, 2);
+        referenceFactory.noMoreOperators();
+        referenceOperators.getFirst().addInput(split);
+        referenceOperators.getFirst().finish();
+        long expectedBytes = referenceMemoryContext.getBytes();
+
+        CountDownLatch enqueueStarted = new CountDownLatch(1);
+        CountDownLatch enqueueUnblocked = new CountDownLatch(1);
+        OutputBufferMock outputBuffer = blockingOutputBuffer(enqueueStarted, enqueueUnblocked);
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        PartitionedOutputOperatorFactory factory = createFactory(maxPageSize, outputBuffer, memoryContext, 1);
+        List<Operator> operators = createOperators(factory, 4);
+        factory.noMoreOperators();
+        for (Operator operator : operators.subList(0, 3)) {
+            operator.addInput(split);
+        }
+        operators.get(0).finish();
+
+        ExecutorService executor = newSingleThreadExecutor(threadsNamed("TestPagePartitionerPool-merge-%s"));
+        try {
+            // the second operator merges into the free partitioner, which fills and blocks on enqueue
+            Future<?> merged = executor.submit(operators.get(1)::finish);
+            assertThat(enqueueStarted.await(10, SECONDS)).isTrue();
+            // the third operator finds no free partitioner and stays in the pool
+            operators.get(2).finish();
+            enqueueUnblocked.countDown();
+            merged.get(10, SECONDS);
+        }
+        finally {
+            enqueueUnblocked.countDown();
+            executor.shutdownNow();
+        }
+        // the merged partitioner is closed, so only the third operator's partitioner stays free
+        assertThat(memoryContext.getBytes()).isEqualTo(expectedBytes);
+
+        operators.get(3).finish();
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(3);
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    public void testOutputSizeCountedOnceAfterMerge()
+    {
+        Page split = new Page(createLongsBlock(1));
+        // A page can fit two splits, but not three.
+        DataSize maxPageSize = DataSize.ofBytes(2 * split.getSizeInBytes() + 1);
+        OutputBufferMock outputBuffer = new OutputBufferMock();
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        PartitionedOutputOperatorFactory factory = createFactory(maxPageSize, outputBuffer, memoryContext, 1);
+
+        // max free buffers is set to 1, so the second operator merges into the free partitioner
+        List<Operator> operators = new ArrayList<>(createOperators(factory, 2));
+        for (Operator operator : operators) {
+            operator.addInput(split);
+            operator.finish();
+        }
+        // the third operator reuses the merged partitioner and fills a page
+        Operator reusingOperator = factory.createOperator(driverContext());
+        operators.add(reusingOperator);
+        reusingOperator.addInput(split);
+        reusingOperator.finish();
+        factory.noMoreOperators();
+
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(3);
+        assertThat(totalOutputDataSize(operators)).isEqualTo(3 * split.getSizeInBytes());
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    public void testOutputSizeCountedOnceWhenMergeFillsPage()
+    {
+        Page split = new Page(createLongsBlock(1));
+        // A page can fit one split, but not two.
+        DataSize maxPageSize = DataSize.ofBytes(split.getSizeInBytes() + 1);
+        OutputBufferMock outputBuffer = new OutputBufferMock();
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        PartitionedOutputOperatorFactory factory = createFactory(maxPageSize, outputBuffer, memoryContext, 1);
+
+        // max free buffers is set to 1, so the second operator merges into the free partitioner and fills a page
+        List<Operator> operators = createOperators(factory, 2);
+        for (Operator operator : operators) {
+            operator.addInput(split);
+            operator.finish();
+        }
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(2);
+        factory.noMoreOperators();
+
+        assertThat(totalOutputDataSize(operators)).isEqualTo(2 * split.getSizeInBytes());
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    public void testRunLengthEncodedBuffersMerged()
+    {
+        List<Long> values = new ArrayList<>();
+        OutputBufferMock outputBuffer = recordingOutputBuffer(values);
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        PartitionedOutputOperatorFactory factory = createFactory(DataSize.of(1, MEGABYTE), outputBuffer, memoryContext);
+        List<Operator> operators = createOperators(factory, 3);
+        factory.noMoreOperators();
+
+        // the second run extends the first and the third has a different value
+        long[] runValues = {7, 7, 8};
+        for (int i = 0; i < operators.size(); i++) {
+            operators.get(i).addInput(new Page(RunLengthEncodedBlock.create(createLongsBlock(runValues[i]), 2)));
+            operators.get(i).finish();
+        }
+        assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(1);
+        assertThat(values).containsExactly(7L, 7L, 7L, 7L, 8L, 8L);
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    public void testSmallerBufferMergedIntoLarger()
+    {
+        List<Long> values = new ArrayList<>();
+        OutputBufferMock outputBuffer = recordingOutputBuffer(values);
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        PartitionedOutputOperatorFactory factory = createFactory(DataSize.of(1, MEGABYTE), outputBuffer, memoryContext, 1);
+        List<Operator> operators = createOperators(factory, 2);
+
+        Page smallPage = new Page(createLongsBlock(1));
+        Page largePage = new Page(createLongsBlock(2, 3));
+        operators.get(0).addInput(smallPage);
+        operators.get(0).finish();
+        // max free buffers is set to 1, so the second operator merges with the free partitioner
+        operators.get(1).addInput(largePage);
+        operators.get(1).finish();
+        factory.noMoreOperators();
+
+        assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(1);
+        assertThat(values).containsExactly(2L, 3L, 1L);
+        assertThat(memoryContext.getBytes()).isZero();
     }
 
     @Test
@@ -154,14 +422,7 @@ public class TestPagePartitionerPool
         // A page can fit one split, but not two.
         DataSize maxPageSize = DataSize.ofBytes(split.getSizeInBytes() + 1);
         RuntimeException exception = new RuntimeException();
-        OutputBufferMock outputBuffer = new OutputBufferMock()
-        {
-            @Override
-            public void enqueue(int partition, List<Slice> pages)
-            {
-                throw exception;
-            }
-        };
+        OutputBufferMock outputBuffer = failingOutputBuffer(exception);
         AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
         PartitionedOutputOperatorFactory factory = createFactory(maxPageSize, outputBuffer, memoryContext);
 
@@ -176,14 +437,7 @@ public class TestPagePartitionerPool
     public void testMemoryReleasedOnReleaseFailure()
     {
         RuntimeException exception = new RuntimeException();
-        OutputBufferMock outputBuffer = new OutputBufferMock()
-        {
-            @Override
-            public void enqueue(int partition, List<Slice> pages)
-            {
-                throw exception;
-            }
-        };
+        OutputBufferMock outputBuffer = failingOutputBuffer(exception);
         AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
         PartitionedOutputOperatorFactory factory = createFactory(DataSize.of(1, MEGABYTE), outputBuffer, memoryContext);
         Operator operator = factory.createOperator(driverContext());
@@ -195,7 +449,58 @@ public class TestPagePartitionerPool
         assertThat(memoryContext.getBytes()).isZero();
     }
 
+    @Test
+    public void testMemoryReleasedOnReleaseFailureAfterNoMoreOperators()
+    {
+        RuntimeException exception = new RuntimeException();
+        OutputBufferMock outputBuffer = failingOutputBuffer(exception);
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        PartitionedOutputOperatorFactory factory = createFactory(DataSize.of(1, MEGABYTE), outputBuffer, memoryContext);
+        List<Operator> operators = createOperators(factory, 2);
+        factory.noMoreOperators();
+
+        // the first operator's buffer stays in the pool until the last operator is released
+        operators.getFirst().addInput(new Page(createLongsBlock(0)));
+        operators.getFirst().finish();
+        assertThat(memoryContext.getBytes()).isPositive();
+
+        // repeated dictionary ids make release flush the buffered page
+        Operator operator = operators.getLast();
+        operator.addInput(new Page(DictionaryBlock.create(4, createLongsBlock(0, 1), new int[] {0, 1, 0, 1})));
+        assertThatThrownBy(operator::finish).isSameAs(exception);
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    public void testMemoryReleasedOnMergeFailure()
+    {
+        Page split = new Page(createLongsBlock(1));
+        // A page can fit one split, but not two.
+        DataSize maxPageSize = DataSize.ofBytes(split.getSizeInBytes() + 1);
+        RuntimeException exception = new RuntimeException();
+        OutputBufferMock outputBuffer = failingOutputBuffer(exception);
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        PartitionedOutputOperatorFactory factory = createFactory(maxPageSize, outputBuffer, memoryContext);
+        List<Operator> operators = createOperators(factory, 3);
+        // max free buffers is set to 2, so the first two operators fill the free partitioners
+        operators.get(0).addInput(split);
+        operators.get(0).finish();
+        operators.get(1).addInput(split);
+        operators.get(1).finish();
+        factory.noMoreOperators();
+
+        // merging the last buffer fills a free partitioner, whose flush fails
+        operators.get(2).addInput(split);
+        assertThatThrownBy(operators.get(2)::finish).isSameAs(exception);
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
     private static PartitionedOutputOperatorFactory createFactory(DataSize maxPageSize, OutputBufferMock outputBuffer, AggregatedMemoryContext memoryContext)
+    {
+        return createFactory(maxPageSize, outputBuffer, memoryContext, 2);
+    }
+
+    private static PartitionedOutputOperatorFactory createFactory(DataSize maxPageSize, OutputBufferMock outputBuffer, AggregatedMemoryContext memoryContext, int poolSize)
     {
         // Partition 0 stays unused across checkouts.
         BucketPartitionFunction partitionFunction = new BucketPartitionFunction((_, _) -> 1, new int[] {0, 1});
@@ -215,7 +520,7 @@ public class TestPagePartitionerPool
                 new PositionsAppenderFactory(new BlockTypeOperators()),
                 Optional.empty(),
                 memoryContext,
-                2,
+                poolSize,
                 Optional.empty());
     }
 
@@ -233,6 +538,22 @@ public class TestPagePartitionerPool
         return initialRetainedBytes;
     }
 
+    private List<Operator> createOperators(PartitionedOutputOperatorFactory factory, int count)
+    {
+        return IntStream.range(0, count)
+                .mapToObj(_ -> factory.createOperator(driverContext()))
+                .collect(toImmutableList());
+    }
+
+    private static long totalOutputDataSize(List<Operator> operators)
+    {
+        long outputDataSize = 0;
+        for (Operator operator : operators) {
+            outputDataSize += operator.getOperatorContext().getOutputDataSize();
+        }
+        return outputDataSize;
+    }
+
     private DriverContext driverContext()
     {
         return TestingTaskContext.builder(directExecutor(), driverYieldExecutor, TEST_SESSION)
@@ -241,10 +562,56 @@ public class TestPagePartitionerPool
                 .addDriverContext();
     }
 
+    private static OutputBufferMock failingOutputBuffer(RuntimeException exception)
+    {
+        return new OutputBufferMock()
+        {
+            @Override
+            public void enqueue(int partition, List<Slice> pages)
+            {
+                throw exception;
+            }
+        };
+    }
+
+    private static OutputBufferMock blockingOutputBuffer(CountDownLatch enqueueStarted, CountDownLatch enqueueUnblocked)
+    {
+        return new OutputBufferMock()
+        {
+            @Override
+            public void enqueue(int partition, List<Slice> pages)
+            {
+                enqueueStarted.countDown();
+                assertThat(awaitUninterruptibly(enqueueUnblocked, 10, SECONDS)).isTrue();
+                super.enqueue(partition, pages);
+            }
+        };
+    }
+
+    private static OutputBufferMock recordingOutputBuffer(List<Long> values)
+    {
+        PageDeserializer deserializer = createTestingPagesSerdeFactory().createDeserializer(Optional.empty());
+        return new OutputBufferMock()
+        {
+            @Override
+            public void enqueue(int partition, List<Slice> pages)
+            {
+                super.enqueue(partition, pages);
+                for (Slice page : pages) {
+                    Block block = deserializer.deserialize(page).getBlock(0);
+                    for (int position = 0; position < block.getPositionCount(); position++) {
+                        values.add(BIGINT.getLong(block, position));
+                    }
+                }
+            }
+        };
+    }
+
     private static class OutputBufferMock
             implements OutputBuffer
     {
         Map<Integer, Integer> partitionBufferPages = new HashMap<>();
+        private int enqueuedPositionCount;
 
         @Override
         public boolean usesExternalStorage()
@@ -252,15 +619,23 @@ public class TestPagePartitionerPool
             return false;
         }
 
-        public int totalEnqueuedPageCount()
+        public synchronized int totalEnqueuedPageCount()
         {
             return partitionBufferPages.values().stream().mapToInt(Integer::intValue).sum();
         }
 
+        public synchronized int totalEnqueuedPositionCount()
+        {
+            return enqueuedPositionCount;
+        }
+
         @Override
-        public void enqueue(int partition, List<Slice> pages)
+        public synchronized void enqueue(int partition, List<Slice> pages)
         {
             partitionBufferPages.compute(partition, (_, value) -> value == null ? pages.size() : value + pages.size());
+            for (Slice page : pages) {
+                enqueuedPositionCount += getSerializedPagePositionCount(page);
+            }
         }
 
         @Override
