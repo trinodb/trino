@@ -118,6 +118,8 @@ public class FixedSourcePartitionedScheduler
                 }
             }
             newTasks = newTasksBuilder.build();
+            // the stage has all its tasks, so listeners can learn the task count before splits are scheduled
+            stageExecution.transitionToSchedulingSplits();
         }
 
         ListenableFuture<Void> blocked = immediateFuture(null);
