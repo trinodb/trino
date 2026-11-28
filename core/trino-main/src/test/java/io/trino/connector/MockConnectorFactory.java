@@ -132,6 +132,7 @@ public class MockConnectorFactory
     private final Function<SchemaTableName, List<List<?>>> data;
     private final Function<SchemaTableName, Metrics> metrics;
     private final Function<SchemaTableName, Metrics> splitSourceMetrics;
+    private final Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources;
     private final Set<Procedure> procedures;
     private final Set<TableProcedureMetadata> tableProcedures;
     private final Set<ConnectorTableFunction> tableFunctions;
@@ -192,6 +193,7 @@ public class MockConnectorFactory
             Function<SchemaTableName, List<List<?>>> data,
             Function<SchemaTableName, Metrics> metrics,
             Function<SchemaTableName, Metrics> splitSourceMetrics,
+            Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources,
             Set<Procedure> procedures,
             Set<TableProcedureMetadata> tableProcedures,
             Set<ConnectorTableFunction> tableFunctions,
@@ -255,6 +257,7 @@ public class MockConnectorFactory
         this.data = requireNonNull(data, "data is null");
         this.metrics = requireNonNull(metrics, "metrics is null");
         this.splitSourceMetrics = requireNonNull(splitSourceMetrics, "splitSourceMetrics is null");
+        this.splitSources = requireNonNull(splitSources, "splitSources is null");
         this.procedures = requireNonNull(procedures, "procedures is null");
         this.tableProcedures = requireNonNull(tableProcedures, "tableProcedures is null");
         this.tableFunctions = requireNonNull(tableFunctions, "tableFunctions is null");
@@ -317,6 +320,7 @@ public class MockConnectorFactory
                 data,
                 metrics,
                 splitSourceMetrics,
+                splitSources,
                 procedures,
                 tableProcedures,
                 tableFunctions,
@@ -470,6 +474,7 @@ public class MockConnectorFactory
         private Function<SchemaTableName, List<List<?>>> data = _ -> ImmutableList.of();
         private Function<SchemaTableName, Metrics> metrics = _ -> EMPTY;
         private Function<SchemaTableName, Metrics> splitSourceMetrics = _ -> EMPTY;
+        private Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources = _ -> Optional.empty();
         private Set<Procedure> procedures = ImmutableSet.of();
         private Set<TableProcedureMetadata> tableProcedures = ImmutableSet.of();
         private Set<ConnectorTableFunction> tableFunctions = ImmutableSet.of();
@@ -736,6 +741,12 @@ public class MockConnectorFactory
             return this;
         }
 
+        public Builder withSplitSources(Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources)
+        {
+            this.splitSources = requireNonNull(splitSources, "splitSources is null");
+            return this;
+        }
+
         public Builder withProcedures(Iterable<Procedure> procedures)
         {
             this.procedures = ImmutableSet.copyOf(procedures);
@@ -905,6 +916,7 @@ public class MockConnectorFactory
                     data,
                     metrics,
                     splitSourceMetrics,
+                    splitSources,
                     procedures,
                     tableProcedures,
                     tableFunctions,

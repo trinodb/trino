@@ -25,6 +25,7 @@ import io.trino.spi.QueryId;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.sql.planner.OptimizerConfig.JoinDistributionType;
+import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.tpch.TpchTable;
 import org.intellij.lang.annotations.Language;
@@ -39,6 +40,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.trino.SystemSessionProperties.COLOCATED_JOIN;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.spi.predicate.Domain.none;
@@ -47,6 +49,9 @@ import static io.trino.spi.predicate.Range.range;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.PARTITIONED;
 import static io.trino.sql.planner.OptimizerConfig.JoinReorderingStrategy.NONE;
+import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
+import static io.trino.sql.planner.plan.ExchangeNode.Scope.REMOTE;
+import static io.trino.sql.planner.plan.ExchangeNode.Type.GATHER;
 import static io.trino.testing.QueryAssertions.assertEqualsIgnoreOrder;
 import static io.trino.tpch.TpchTable.LINE_ITEM;
 import static io.trino.tpch.TpchTable.ORDERS;
@@ -447,6 +452,35 @@ public abstract class BaseDynamicPartitionPruningTest
         assertUpdate("INSERT INTO t1_bucketed VALUES (2, 10), (2, 20)", 2);
         assertUpdate("INSERT INTO t2_bucketed VALUES (3, 1, 1), (3, 2, 2)", 2);
         testJoinDynamicFilteringMultiJoin(PARTITIONED, "t0_bucketed", "t1_bucketed", "t2_bucketed");
+    }
+
+    @Test
+    @Timeout(30)
+    public void testJoinDynamicFilteringOnColocatedBucketedTables()
+    {
+        assertUpdate("DROP TABLE IF EXISTS t0_colocated");
+        assertUpdate("DROP TABLE IF EXISTS t1_colocated");
+        createPartitionedAndBucketedTable("t0_colocated", ImmutableList.of("v0 bigint", "k0 integer"), ImmutableList.of("k0"), ImmutableList.of("v0"));
+        createPartitionedAndBucketedTable("t1_colocated", ImmutableList.of("v1 bigint", "k1 integer"), ImmutableList.of("k1"), ImmutableList.of("v1"));
+        assertUpdate("INSERT INTO t0_colocated SELECT v, 1 FROM UNNEST(sequence(0, 99)) t(v) UNION ALL SELECT v, 2 FROM UNNEST(sequence(1000, 1099)) t(v)", 200);
+        assertUpdate("INSERT INTO t1_colocated SELECT v, 1 FROM UNNEST(sequence(0, 99)) t(v)", 100);
+
+        Session session = Session.builder(getSession())
+                .setSystemProperty(COLOCATED_JOIN, "true")
+                .build();
+        @Language("SQL") String query = "SELECT v0, v1 FROM t0_colocated JOIN t1_colocated ON v0 = v1";
+        MaterializedResultWithPlan result = getDistributedQueryRunner().executeWithPlan(session, query);
+        assertThat(searchFrom(result.queryPlan().orElseThrow().getRoot())
+                .where(node -> node instanceof ExchangeNode exchange && exchange.getScope() == REMOTE && exchange.getType() != GATHER)
+                .matches())
+                .as("remote exchange below the output")
+                .isFalse();
+
+        long filteredInputPositions = getQueryInputPositions(session, query, 100);
+        long unfilteredInputPositions = getQueryInputPositions(withDynamicFilteringDisabled(session), query, 100);
+        assertThat(filteredInputPositions)
+                .as("filtered input positions")
+                .isLessThan(unfilteredInputPositions);
     }
 
     private void testJoinDynamicFilteringMultiJoin(JoinDistributionType joinDistributionType, String t0, String t1, String t2)
