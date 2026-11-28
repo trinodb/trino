@@ -68,6 +68,15 @@ public class LocalPartitionGenerator
         return hashGenerator.hashPosition(position, page);
     }
 
+    /**
+     * Computes the raw hashes of the first {@code length} positions of the page,
+     * equal to {@link #getRawHash} of each position.
+     */
+    public void getRawHashes(Page page, int length, long[] rawHashes)
+    {
+        hashGenerator.hash(page, 0, length, rawHashes);
+    }
+
     public int getPartition(long rawHash)
     {
         return processRawHash(rawHash) & hashMask;

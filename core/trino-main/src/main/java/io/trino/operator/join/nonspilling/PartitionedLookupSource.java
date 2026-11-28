@@ -151,6 +151,14 @@ public class PartitionedLookupSource
         int positionCount = positions.length;
         int partitionCount = partitionGenerator.partitionCount();
 
+        if (partitionCount == 1) {
+            lookupSources[0].getJoinPosition(positions, hashChannelsPage, allChannelsPage, rawHashes, result);
+            for (int position : positions) {
+                result[position] = encodePartitionedJoinPosition(0, (int) result[position]);
+            }
+            return;
+        }
+
         int[] partitions = new int[positionCount];
         int[] partitionPositionsCount = new int[partitionCount];
 
@@ -188,10 +196,11 @@ public class PartitionedLookupSource
     @Override
     public void getJoinPosition(int[] positions, Page hashChannelsPage, Page allChannelsPage, long[] result)
     {
-        int positionCount = positions.length;
         long[] rawHashes = new long[result.length];
-        for (int i = 0; i < positionCount; i++) {
-            rawHashes[positions[i]] = partitionGenerator.getRawHash(hashChannelsPage, positions[i]);
+        if (positions.length > 0) {
+            // positions are increasing, so hash the whole prefix of the page column by column,
+            // which is much cheaper than hashing position by position
+            partitionGenerator.getRawHashes(hashChannelsPage, positions[positions.length - 1] + 1, rawHashes);
         }
 
         getJoinPosition(positions, hashChannelsPage, allChannelsPage, rawHashes, result);
