@@ -72,16 +72,20 @@ final class TestStageScheduler
     private static final ConnectorPartitioningHandle PARTITIONING_HANDLE = new TestPartitionHandle();
     private static final SchemaTableName DELAYED_BUCKETED_TABLE = new SchemaTableName("default", "delayed_bucketed_table");
     private static final SchemaTableName PROBE_TABLE = new SchemaTableName("default", "probe_table");
+    private static final SchemaTableName REMOTE_PROBE_TABLE = new SchemaTableName("default", "remote_probe_table");
     private static final SchemaTableName BUILD_TABLE = new SchemaTableName("default", "build_table");
     private static final SchemaTableName BUCKETED_PROBE_TABLE = new SchemaTableName("default", "bucketed_probe_table");
     private static final SchemaTableName COLOCATED_PROBE_TABLE = new SchemaTableName("default", "colocated_probe_table");
-    private static final Set<SchemaTableName> BUCKETED_TABLES = ImmutableSet.of(SCHEMA_TABLE_NAME, DELAYED_BUCKETED_TABLE, BUCKETED_PROBE_TABLE, COLOCATED_PROBE_TABLE);
+    private static final SchemaTableName SHARED_FILTER_PROBE_TABLE = new SchemaTableName("default", "shared_filter_probe_table");
+    private static final Set<SchemaTableName> BUCKETED_TABLES = ImmutableSet.of(SCHEMA_TABLE_NAME, DELAYED_BUCKETED_TABLE, BUCKETED_PROBE_TABLE, COLOCATED_PROBE_TABLE, SHARED_FILTER_PROBE_TABLE);
     private static final ColumnHandle KEY_COLUMN_HANDLE = new MockConnectorColumnHandle("key", BIGINT);
     private static final ColumnHandle VALUE_COLUMN_HANDLE = new MockConnectorColumnHandle("value", BIGINT);
 
     private final CompletableFuture<DynamicFilterSnapshot> probeDynamicFilterSnapshot = new CompletableFuture<>();
     private final CompletableFuture<DynamicFilterSnapshot> bucketedProbeDynamicFilterSnapshot = new CompletableFuture<>();
     private final CompletableFuture<DynamicFilterSnapshot> colocatedProbeDynamicFilterSnapshot = new CompletableFuture<>();
+    private final CompletableFuture<DynamicFilterSnapshot> remoteProbeDynamicFilterSnapshot = new CompletableFuture<>();
+    private final CompletableFuture<DynamicFilterSnapshot> sharedFilterProbeDynamicFilterSnapshot = new CompletableFuture<>();
 
     @Override
     protected QueryRunner createQueryRunner()
@@ -120,7 +124,7 @@ final class TestStageScheduler
                                         }
                                         return rows.build();
                                     }
-                                    if (schemaTableName.equals(PROBE_TABLE)) {
+                                    if (schemaTableName.equals(PROBE_TABLE) || schemaTableName.equals(REMOTE_PROBE_TABLE)) {
                                         ImmutableList.Builder<List<?>> rows = ImmutableList.builder();
                                         for (int i = 0; i < 5; i++) {
                                             rows.add(ImmutableList.of((long) i, (long) i));
@@ -188,7 +192,25 @@ final class TestStageScheduler
         assertThat(computeScalar(joinSession("BROADCAST"), "SELECT count(*) FROM bucketed_probe_table t JOIN build_table b ON t.value = b.value"))
                 .isEqualTo(2L);
 
-        assertThat(bucketedProbeDynamicFilterSnapshot.join()).isEqualTo(new DynamicFilterSnapshot(TupleDomain.all(), false));
+        assertThat(bucketedProbeDynamicFilterSnapshot.join()).isEqualTo(new DynamicFilterSnapshot(
+                TupleDomain.withColumnDomains(ImmutableMap.of(VALUE_COLUMN_HANDLE, Domain.multipleValues(BIGINT, ImmutableList.of(1L, 3L)))),
+                true));
+    }
+
+    @Test
+    void testBroadcastDynamicFilterConsumedInsideAndOutsideFixedSourceStage()
+    {
+        assertThat(computeScalar(
+                joinSession("BROADCAST"),
+                "SELECT count(*) FROM shared_filter_probe_table t JOIN remote_probe_table p ON t.value = p.value JOIN build_table b ON t.value = b.value"))
+                .isEqualTo(2L);
+
+        assertThat(sharedFilterProbeDynamicFilterSnapshot.join()).isEqualTo(new DynamicFilterSnapshot(
+                TupleDomain.withColumnDomains(ImmutableMap.of(VALUE_COLUMN_HANDLE, Domain.multipleValues(BIGINT, ImmutableList.of(1L, 3L)))),
+                true));
+        assertThat(remoteProbeDynamicFilterSnapshot.join()).isEqualTo(new DynamicFilterSnapshot(
+                TupleDomain.withColumnDomains(ImmutableMap.of(VALUE_COLUMN_HANDLE, Domain.multipleValues(BIGINT, ImmutableList.of(1L, 3L)))),
+                true));
     }
 
     @Test
@@ -228,8 +250,14 @@ final class TestStageScheduler
         if (tableName.equals(BUCKETED_PROBE_TABLE)) {
             return Optional.of(dynamicFilterRecordingSplitSource(bucketedProbeDynamicFilterSnapshot));
         }
+        if (tableName.equals(REMOTE_PROBE_TABLE)) {
+            return Optional.of(dynamicFilterRecordingSplitSource(remoteProbeDynamicFilterSnapshot));
+        }
         if (tableName.equals(COLOCATED_PROBE_TABLE)) {
             return Optional.of(dynamicFilterRecordingSplitSource(colocatedProbeDynamicFilterSnapshot));
+        }
+        if (tableName.equals(SHARED_FILTER_PROBE_TABLE)) {
+            return Optional.of(dynamicFilterRecordingSplitSource(sharedFilterProbeDynamicFilterSnapshot));
         }
         return Optional.empty();
     }
