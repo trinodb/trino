@@ -369,7 +369,7 @@ final class TestFakerQueries
                     rnd_integer INTEGER NOT NULL WITH (generator = '#{Number.numberBetween ''1'',''10''}'),
                     rnd_decimal DECIMAL(5,2) NOT NULL WITH (generator = '#{Commerce.price}'),
                     rnd_boolean BOOLEAN NOT NULL WITH (generator = '#{Bool.bool}'),
-                    rnd_date DATE NOT NULL WITH (generator = '#{Date.birthday ''yyyy-MM-dd''}'),
+                    rnd_date DATE NOT NULL WITH (generator = '#{TimeAndDate.birthday ''yyyy-MM-dd''}'),
                     rnd_ipaddress IPADDRESS NOT NULL WITH (generator = '#{Internet.ipV4Address}'),
                     rnd_uuid UUID NOT NULL WITH (generator = '#{Internet.uuid}')
                 )
