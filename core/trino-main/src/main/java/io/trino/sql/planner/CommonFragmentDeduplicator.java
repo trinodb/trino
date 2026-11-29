@@ -57,6 +57,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
@@ -93,6 +94,9 @@ public final class CommonFragmentDeduplicator
     private final Map<PlanFragmentId, SubPlan> subPlans = new HashMap<>();
     private final Map<PlanFragmentId, PlanFragmentId> parents = new HashMap<>();
     private final Map<PlanFragmentId, Set<DynamicFilterId>> producedDynamicFilters = new HashMap<>();
+    // fragment -> hash of everything equivalent subtrees have in common, see fingerprint
+    private final Map<PlanFragmentId, Integer> fingerprints = new HashMap<>();
+    private final Map<PlanFragmentId, Double> maxScanRows = new HashMap<>();
 
     // duplicate fragment -> kept fragment
     private final Map<PlanFragmentId, PlanFragmentId> replacements = new HashMap<>();
@@ -118,7 +122,8 @@ public final class CommonFragmentDeduplicator
     {
         index(root, Optional.empty());
 
-        List<SubPlan> candidates = new ArrayList<>();
+        // only fragments with the same fingerprint can be equivalent, so a fragment is compared with these only
+        Map<Integer, List<SubPlan>> candidates = new HashMap<>();
         Queue<SubPlan> queue = new ArrayDeque<>();
         queue.add(root);
         while (!queue.isEmpty()) {
@@ -127,7 +132,7 @@ public final class CommonFragmentDeduplicator
             boolean eligible = isEligible(current);
             Optional<SubPlan> equivalent = Optional.empty();
             if (eligible) {
-                for (SubPlan candidate : candidates) {
+                for (SubPlan candidate : candidates.getOrDefault(fingerprint(currentId), ImmutableList.of())) {
                     if (!isCompatible(current, candidate)) {
                         continue;
                     }
@@ -149,7 +154,7 @@ public final class CommonFragmentDeduplicator
                 continue;
             }
             if (eligible) {
-                candidates.add(current);
+                candidates.computeIfAbsent(fingerprint(currentId), _ -> new ArrayList<>()).add(current);
                 consumers.computeIfAbsent(currentId, _ -> new ArrayList<>()).add(parents.get(currentId));
             }
             queue.addAll(current.getChildren());
@@ -185,6 +190,70 @@ public final class CommonFragmentDeduplicator
             produced.addAll(producedDynamicFilters.get(child.getFragment().getId()));
         }
         producedDynamicFilters.put(id, produced);
+    }
+
+    /**
+     * A hash that is equal for fragment subtrees that the {@link Matcher} may find equivalent. It covers the shape of
+     * the whole subtree (node types and sizes, partitioning, remote sources in order) and ignores symbol names, ids,
+     * filters and expressions. Comparing fragments is expensive on plans with hundreds of fragments, e.g. expanded
+     * recursive queries, where most pairs differ in the number of levels below them.
+     */
+    private int fingerprint(PlanFragmentId id)
+    {
+        Integer cached = fingerprints.get(id);
+        if (cached != null) {
+            return cached;
+        }
+        SubPlan subPlan = subPlans.get(id);
+        PlanFragment fragment = subPlan.getFragment();
+        PartitioningScheme output = fragment.getOutputPartitioningScheme();
+        int hash = Objects.hash(
+                fragment.getPartitioning(),
+                fragment.getPartitionCount(),
+                fragment.getOutputSkewedBucketCount(),
+                fragment.getPartitionedSources().size(),
+                subPlan.getChildren().size(),
+                output.getPartitioning().getHandle(),
+                output.getOutputLayout().size());
+        hash = 31 * hash + nodeFingerprint(fragment.getRoot());
+        fingerprints.put(id, hash);
+        return hash;
+    }
+
+    private int nodeFingerprint(PlanNode node)
+    {
+        // filters made only of dynamic filters from outside of a subtree are ignored by the matcher
+        while (node instanceof FilterNode filter) {
+            node = filter.getSource();
+        }
+        int hash = node.getClass().getSimpleName().hashCode();
+        hash = 31 * hash + switch (node) {
+            case TableScanNode scan -> Objects.hash(scan.getTable().catalogHandle(), scan.getOutputSymbols().size());
+            case JoinNode join -> Objects.hash(join.getType(), join.getDistributionType(), join.getCriteria().size(), join.getDynamicFilters().size());
+            case SemiJoinNode semiJoin -> Objects.hash(semiJoin.getDistributionType());
+            case AggregationNode aggregation -> Objects.hash(aggregation.getStep(), aggregation.getGroupingSetCount(), aggregation.getGroupingKeys().size(), aggregation.getAggregations().size());
+            case ProjectNode project -> project.getAssignments().size();
+            case ExchangeNode exchange -> Objects.hash(exchange.getScope(), exchange.getType());
+            case WindowNode window -> window.getWindowFunctions().size();
+            case ValuesNode values -> values.getRowCount();
+            case RemoteSourceNode remoteSource -> {
+                int sourcesHash = Objects.hash(remoteSource.getExchangeType(), remoteSource.getRetryPolicy());
+                for (PlanFragmentId sourceId : remoteSource.getSourceFragmentIds()) {
+                    sourcesHash = 31 * sourcesHash + fingerprint(sourceId);
+                }
+                yield sourcesHash;
+            }
+            default -> 0;
+        };
+        for (PlanNode source : node.getSources()) {
+            hash = 31 * hash + nodeFingerprint(source);
+        }
+        return hash;
+    }
+
+    private double maxScanRows(PlanFragmentId id)
+    {
+        return maxScanRows.computeIfAbsent(id, _ -> maxScanRows(subPlans.get(id)));
     }
 
     private static double maxScanRows(SubPlan subPlan)
@@ -416,7 +485,6 @@ public final class CommonFragmentDeduplicator
         private final Map<DynamicFilterId, DynamicFilterId> consumerPairs = new HashMap<>();
         private final Map<PlanNodeId, PlanNodeId> nodePairs = new HashMap<>();
         private final Set<DynamicFilterId> commonExternal = new HashSet<>();
-        private final double maxScanRows;
         private PlanFragment currentLeftFragment;
         // whether the left or right copy loses a dynamic filter on a scan that is not small
         private boolean leftLosesFilter;
@@ -428,7 +496,6 @@ public final class CommonFragmentDeduplicator
             this.right = right;
             this.leftProduced = producedDynamicFilters.get(left.getFragment().getId());
             this.rightProduced = producedDynamicFilters.get(right.getFragment().getId());
-            this.maxScanRows = maxScanRows(left);
         }
 
         Set<DynamicFilterId> getCommonExternalDynamicFilters()
@@ -624,7 +691,8 @@ public final class CommonFragmentDeduplicator
                 node = node.getSources().getFirst();
             }
             double rows = estimatedRows(currentLeftFragment, node);
-            return !isNaN(rows) && !isNaN(maxScanRows) && rows * SMALL_SCAN_FRACTION <= maxScanRows;
+            double maxRows = maxScanRows(left.getFragment().getId());
+            return !isNaN(rows) && !isNaN(maxRows) && rows * SMALL_SCAN_FRACTION <= maxRows;
         }
 
         private boolean tableScan(TableScanNode left, TableScanNode right, SymbolMapping mapping)
