@@ -102,7 +102,6 @@ import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.ir.IrUtils.filterDeterministicConjuncts;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
-import static io.trino.sql.planner.DomainTranslator.isStructural;
 import static io.trino.sql.planner.EqualityInference.isInferenceCandidate;
 import static io.trino.sql.planner.ExpressionSymbolInliner.inlineSymbols;
 import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
@@ -1230,7 +1229,7 @@ public class PredicatePushDown
 
         private static boolean mayBeUnequalToItself(Type type)
         {
-            return typeHasNaN(type) || isStructural(type);
+            return typeHasNaN(type) || type.isStructural();
         }
 
         @Override

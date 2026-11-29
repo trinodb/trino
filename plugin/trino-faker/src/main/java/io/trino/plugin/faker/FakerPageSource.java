@@ -628,7 +628,7 @@ class FakerPageSource
                 type instanceof VarbinaryType || type instanceof VarcharType || type instanceof CharType ||
                 type.getBaseName().equals(StandardTypes.IPADDRESS) ||
                 type instanceof UuidType ||
-                type instanceof RowType || type instanceof ArrayType || type instanceof MapType ||
+                type.isStructural() ||
                 type.getBaseName().equals(StandardTypes.JSON);
     }
 

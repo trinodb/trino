@@ -70,6 +70,14 @@ public interface Type
     boolean isOrderable();
 
     /**
+     * True if the type is an array, map or row. Other types must not override this method.
+     */
+    default boolean isStructural()
+    {
+        return false;
+    }
+
+    /**
      * Gets the declared type specific operators for this type.
      */
     default TypeOperatorDeclaration getTypeOperatorDeclaration(TypeOperators typeOperators)

@@ -224,6 +224,12 @@ public class ArrayType
     }
 
     @Override
+    public boolean isStructural()
+    {
+        return true;
+    }
+
+    @Override
     public boolean isComparable()
     {
         return elementType.isComparable();

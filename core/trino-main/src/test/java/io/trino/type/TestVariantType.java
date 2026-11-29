@@ -70,6 +70,12 @@ class TestVariantType
     }
 
     @Test
+    public void testIsStructural()
+    {
+        assertThat(VARIANT.isStructural()).isFalse();
+    }
+
+    @Test
     public void testRange()
     {
         assertThat(type.getRange())

@@ -233,7 +233,7 @@ public class JsonDeserializer
         public Decoder(Type type)
         {
             this.type = requireNonNull(type, "type is null");
-            this.isScalarType = isScalarType(type);
+            this.isScalarType = !type.isStructural();
         }
 
         public final void decode(JsonParser parser, BlockBuilder builder)
@@ -251,11 +251,6 @@ public class JsonDeserializer
         }
 
         abstract void decodeValue(JsonParser parser, BlockBuilder builder);
-
-        private static boolean isScalarType(Type type)
-        {
-            return !(type instanceof ArrayType || type instanceof MapType || type instanceof RowType);
-        }
     }
 
     private static class BooleanDecoder

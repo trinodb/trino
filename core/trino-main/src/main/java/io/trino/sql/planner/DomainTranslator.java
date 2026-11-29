@@ -32,10 +32,7 @@ import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.SortedRangeSet;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
-import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.CharType;
-import io.trino.spi.type.MapType;
-import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spi.type.VarcharType;
@@ -178,11 +175,6 @@ public final class DomainTranslator
     {
         // This is a limited type analyzer for the simple expressions used in this method
         return new Visitor(plannerContext, session).process(predicate, false);
-    }
-
-    public static boolean isStructural(Type type)
-    {
-        return type instanceof ArrayType || type instanceof MapType || type instanceof RowType;
     }
 
     /**
@@ -821,7 +813,7 @@ public final class DomainTranslator
                     }
                 };
             }
-            if (isStructural(type) && ((comparisonOperator != EQUAL && comparisonOperator != IDENTICAL) || complement || !equalToItself(plannerContext.getTypeOperators(), type).test(value))) {
+            if (type.isStructural() && ((comparisonOperator != EQUAL && comparisonOperator != IDENTICAL) || complement || !equalToItself(plannerContext.getTypeOperators(), type).test(value))) {
                 // A domain treats nested nulls and NaN as ordinary values, while SQL comparisons of them are NULL or
                 // false. Equality or identity with a value without them selects exactly that value, as does the
                 // equality the domain translates back to. Other domains contain values the comparison is NULL for, or
@@ -1037,10 +1029,10 @@ public final class DomainTranslator
             }
             Symbol symbol = Symbol.from(reference);
             Type type = reference.type();
-            if (isStructural(type) && complement) {
+            if (type.isStructural() && complement) {
                 return Optional.empty();
             }
-            Predicate<Object> isEqualToItself = isStructural(type) ? equalToItself(plannerContext.getTypeOperators(), type) : _ -> true;
+            Predicate<Object> isEqualToItself = type.isStructural() ? equalToItself(plannerContext.getTypeOperators(), type) : _ -> true;
             List<Object> inValues = new ArrayList<>(node.valueList().size());
             List<Expression> excludedExpressions = new ArrayList<>();
 

@@ -32,4 +32,11 @@ final class TestMapType
         mapType = new MapType(BIGINT, VARCHAR, typeOperators);
         assertThat(mapType.getDisplayName()).isEqualTo("map(bigint, varchar)");
     }
+
+    @Test
+    public void testIsStructural()
+    {
+        assertThat(new MapType(BIGINT, VARCHAR, new TypeOperators()).isStructural()).isTrue();
+        assertThat(BIGINT.isStructural()).isFalse();
+    }
 }

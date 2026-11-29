@@ -23,7 +23,6 @@ import io.trino.plugin.deltalake.DeltaLakeColumnHandle;
 import io.trino.plugin.deltalake.DeltaLakeColumnMetadata;
 import io.trino.plugin.deltalake.DeltaLakeTable;
 import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeFileStatistics;
-import io.trino.plugin.hive.util.HiveUtil;
 import io.trino.spi.Location;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnMetadata;
@@ -412,7 +411,7 @@ public final class DeltaLakeSchemaSupport
 
     private static void validateType(Optional<Type> rootType, Type type)
     {
-        if (HiveUtil.isStructuralType(type)) {
+        if (type.isStructural()) {
             validateStructuralType(Optional.of(rootType.orElse(type)), type);
         }
         else {

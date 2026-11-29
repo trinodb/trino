@@ -61,6 +61,12 @@ public class TestJsonType
     }
 
     @Test
+    public void testIsStructural()
+    {
+        assertThat(JSON.isStructural()).isFalse();
+    }
+
+    @Test
     public void testFlatPayloads()
             throws Throwable
     {

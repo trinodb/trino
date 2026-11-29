@@ -27,9 +27,6 @@ import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.operator.project.InputChannels;
-import io.trino.spi.type.ArrayType;
-import io.trino.spi.type.MapType;
-import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.CallSiteBinder;
@@ -102,7 +99,7 @@ public final class InSetDynamicFilterGenerator
     {
         Type valueType = valueReference.type();
         // FastutilSetHelper does not handle indeterminate values in structural types
-        if (valueType instanceof ArrayType || valueType instanceof MapType || valueType instanceof RowType) {
+        if (valueType.isStructural()) {
             return Optional.empty();
         }
         if (distinctNonNullValues.isEmpty()) {

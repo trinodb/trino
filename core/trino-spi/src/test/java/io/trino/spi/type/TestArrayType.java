@@ -26,4 +26,11 @@ final class TestArrayType
         ArrayType type = new ArrayType(BOOLEAN);
         assertThat(type.getDisplayName()).isEqualTo("array(boolean)");
     }
+
+    @Test
+    public void testIsStructural()
+    {
+        assertThat(new ArrayType(BOOLEAN).isStructural()).isTrue();
+        assertThat(BOOLEAN.isStructural()).isFalse();
+    }
 }

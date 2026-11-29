@@ -360,6 +360,12 @@ public class RowType
     }
 
     @Override
+    public boolean isStructural()
+    {
+        return true;
+    }
+
+    @Override
     public boolean isComparable()
     {
         return comparable;

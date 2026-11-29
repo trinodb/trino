@@ -23,12 +23,9 @@ import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.ValueSet;
-import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
-import io.trino.spi.type.MapType;
-import io.trino.spi.type.RowType;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.TimeType;
 import io.trino.spi.type.TimeWithTimeZoneType;
@@ -163,7 +160,7 @@ public record FakerColumnHandle(
     // Generated text is parsed like other property values, which is not supported for these types
     private static boolean supportsGenerator(Type type)
     {
-        return !(type instanceof RowType || type instanceof ArrayType || type instanceof MapType || type.getBaseName().equals(StandardTypes.JSON));
+        return !(type.isStructural() || type.getBaseName().equals(StandardTypes.JSON));
     }
 
     private static void checkDistribution(ColumnMetadata column, Distribution distribution, Object min, Object max, boolean hasAllowedValues)

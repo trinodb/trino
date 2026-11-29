@@ -19,13 +19,10 @@ import io.trino.orc.metadata.ColumnMetadata;
 import io.trino.orc.metadata.OrcColumnId;
 import io.trino.orc.metadata.statistics.BloomFilter;
 import io.trino.orc.metadata.statistics.ColumnStatistics;
-import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
-import io.trino.spi.type.MapType;
-import io.trino.spi.type.RowType;
 import io.trino.spi.type.SqlDate;
 import io.trino.spi.type.SqlDecimal;
 import io.trino.spi.type.SqlTime;
@@ -135,7 +132,7 @@ public final class TestingOrcPredicate
                     LongTimestampWithTimeZone.class);
         }
 
-        if (type instanceof ArrayType || type instanceof MapType || type instanceof RowType) {
+        if (type.isStructural()) {
             return new BasicOrcPredicate<>(expectedValues, Object.class);
         }
         throw new IllegalArgumentException("Unsupported type " + type);

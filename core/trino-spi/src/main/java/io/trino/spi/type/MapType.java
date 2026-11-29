@@ -279,6 +279,12 @@ public class MapType
     }
 
     @Override
+    public boolean isStructural()
+    {
+        return true;
+    }
+
+    @Override
     public boolean isComparable()
     {
         return valueType.isComparable();

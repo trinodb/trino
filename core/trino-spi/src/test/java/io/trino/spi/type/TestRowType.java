@@ -38,6 +38,13 @@ final class TestRowType
     private final TypeOperators typeOperators = new TypeOperators();
 
     @Test
+    public void testIsStructural()
+    {
+        assertThat(RowType.anonymousRow(BOOLEAN).isStructural()).isTrue();
+        assertThat(BOOLEAN.isStructural()).isFalse();
+    }
+
+    @Test
     public void testEmptyRowType()
             throws Throwable
     {

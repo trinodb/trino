@@ -388,7 +388,7 @@ public class EffectivePredicateExtractor
             List<ImmutableList.Builder<Object>> valuesBuilders = builders.build();
             List<Predicate<Object>> equalToItself = node.getOutputSymbols().stream()
                     .map(Symbol::type)
-                    .<Predicate<Object>>map(type -> DomainTranslator.isStructural(type) && type.isComparable() ? DomainTranslator.equalToItself(plannerContext.getTypeOperators(), type) : _ -> true)
+                    .<Predicate<Object>>map(type -> type.isStructural() && type.isComparable() ? DomainTranslator.equalToItself(plannerContext.getTypeOperators(), type) : _ -> true)
                     .collect(toImmutableList());
 
             for (Expression expression : node.getRows().get()) {

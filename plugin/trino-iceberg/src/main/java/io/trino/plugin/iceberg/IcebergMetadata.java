@@ -3439,8 +3439,7 @@ public class IcebergMetadata
                 .filter(column -> {
                     io.trino.spi.type.Type type = column.getType();
                     // Geometry and Geography are excluded because Iceberg doesn't support geospatial statistics
-                    return !(type instanceof MapType || type instanceof ArrayType || type instanceof RowType
-                            || isGeospatialType(type));
+                    return !(type.isStructural() || isGeospatialType(type));
                 })
                 .filter(column -> column.getType() != VARIANT) // variant does not support NDV statistics
                 .map(ColumnMetadata::getName)

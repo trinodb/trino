@@ -63,7 +63,6 @@ import java.util.Properties;
 import static io.trino.hive.formats.FormatTestUtils.assertColumnValueEquals;
 import static io.trino.hive.formats.FormatTestUtils.createLineBuffer;
 import static io.trino.hive.formats.FormatTestUtils.decodeRecordReaderValue;
-import static io.trino.hive.formats.FormatTestUtils.isScalarType;
 import static io.trino.hive.formats.FormatTestUtils.readTrinoValues;
 import static io.trino.hive.formats.FormatTestUtils.toSingleRowPage;
 import static io.trino.hive.formats.FormatTestUtils.toSqlTimestamp;
@@ -947,7 +946,7 @@ public class TestJsonFormat
                 "{ \"1234\" : " + jsonValue + " }",
                 singletonMap(1234L, expectedValue),
                 timestampFormats);
-        if (expectedValue != null && isScalarType(type)) {
+        if (expectedValue != null && !type.isStructural()) {
             if (testMapKey) {
                 internalAssertValueTrino(toMapKeyType(type), toMapKeyJson(jsonValue), toMapKeyExpectedValue(expectedValue), timestampFormats);
             }
@@ -1037,7 +1036,7 @@ public class TestJsonFormat
             else {
                 internalAssertValueFailsHive(type, jsonValue, false);
             }
-            if (expectedValue != null && isScalarType(type)) {
+            if (expectedValue != null && !type.isStructural()) {
                 if (testMapKey) {
                     internalAssertValueHive(toMapKeyType(type), toMapKeyJson(jsonValue), toMapKeyExpectedValue(expectedValue), timestampFormats, hcatalog);
                 }
@@ -1126,7 +1125,7 @@ public class TestJsonFormat
         internalAssertValueFailsTrino(type, jsonValue);
 
         // ignore array and object json
-        if (testMapKey && isScalarType(type)) {
+        if (testMapKey && !type.isStructural()) {
             internalAssertValueFailsTrino(toMapKeyType(type), toMapKeyJson(jsonValue));
         }
     }
@@ -1143,7 +1142,7 @@ public class TestJsonFormat
     {
         for (boolean hcatalog : ImmutableList.of(true, false)) {
             internalAssertValueFailsHive(type, jsonValue, hcatalog);
-            if (testMapKey && isScalarType(type)) {
+            if (testMapKey && !type.isStructural()) {
                 internalAssertValueFailsHive(toMapKeyType(type), toMapKeyJson(jsonValue), hcatalog);
             }
         }
@@ -1168,7 +1167,7 @@ public class TestJsonFormat
 
     private static MapType toMapKeyType(Type type)
     {
-        assertThat(isScalarType(type)).isTrue();
+        assertThat(type.isStructural()).isFalse();
         return new MapType(type, BIGINT, TYPE_OPERATORS);
     }
 
