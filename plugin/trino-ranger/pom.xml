@@ -16,7 +16,7 @@
 
     <properties>
         <dep.aws-sdk.version>1.12.797</dep.aws-sdk.version>
-        <dep.graalvm.version>25.5.5.0.3</dep.graalvm.version>
+        <dep.graalvm.version>25.6.5.1</dep.graalvm.version>
         <dep.ranger.version>2.9.0</dep.ranger.version>
         <dep.solr.version>8.11.4</dep.solr.version>
     </properties>
