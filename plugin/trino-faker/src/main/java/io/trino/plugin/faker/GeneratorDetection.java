@@ -39,7 +39,7 @@ final class GeneratorDetection
             new NamedGenerator(List.of("first_name", "given_name"), "#{Name.first_name}", 30),
             new NamedGenerator(List.of("last_name", "family_name", "surname"), "#{Name.last_name}", 50),
             new NamedGenerator(List.of("full_name"), "#{Name.first_name} #{Name.last_name}", 60),
-            new NamedGenerator(List.of("username"), "#{Internet.username}", 60),
+            new NamedGenerator(List.of("username"), "#{Credentials.username}", 60),
             new NamedGenerator(List.of("street_address"), "#{Address.streetAddress}", 100),
             new NamedGenerator(List.of("city"), "#{Address.city}", 60),
             new NamedGenerator(List.of("country"), "#{Address.country}", 60),

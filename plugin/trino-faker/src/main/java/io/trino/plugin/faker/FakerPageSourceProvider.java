@@ -66,6 +66,6 @@ public class FakerPageSourceProvider
 
     public void validateGenerator(String generator)
     {
-        faker.expression(generator);
+        String _ = faker.expression(generator);
     }
 }
