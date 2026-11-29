@@ -71,11 +71,8 @@ import io.trino.spi.security.PrincipalType;
 import io.trino.spi.security.RoleGrant;
 import io.trino.spi.security.SelectedRole;
 import io.trino.spi.security.TrinoPrincipal;
-import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalType;
-import io.trino.spi.type.MapType;
-import io.trino.spi.type.RowType;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
@@ -156,6 +153,7 @@ import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.StandardTypes.TIMESTAMP;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_SECOND;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static java.lang.Math.ceilDiv;
 import static java.lang.Math.floorDiv;
@@ -963,7 +961,7 @@ public final class ThriftMetastoreUtil
         if (type.equals(VARBINARY)) {
             return ImmutableSet.of(NUMBER_OF_NON_NULL_VALUES, TOTAL_SIZE_IN_BYTES, MAX_VALUE_SIZE_IN_BYTES);
         }
-        if (type instanceof ArrayType || type instanceof RowType || type instanceof MapType) {
+        if (isStructural(type)) {
             return ImmutableSet.of();
         }
         // Throwing here to make sure this method is updated when a new type is added in Hive connector

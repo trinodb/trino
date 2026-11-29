@@ -26,9 +26,6 @@ import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.ColumnarScalarFunction;
 import io.trino.spi.function.SelectedPositions;
-import io.trino.spi.type.ArrayType;
-import io.trino.spi.type.MapType;
-import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 
 import java.util.Optional;
@@ -36,6 +33,7 @@ import java.util.Optional;
 import static io.trino.operator.scalar.BlockProjectionUtil.isNonNullRun;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 
@@ -46,7 +44,7 @@ final class ArrayElementBlockProjection
     public static Optional<ColumnarScalarFunction> specialize(BoundSignature boundSignature, Selection selection)
     {
         Type returnType = boundSignature.getReturnType();
-        if (!(returnType instanceof ArrayType || returnType instanceof MapType || returnType instanceof RowType)) {
+        if (!isStructural(returnType)) {
             return Optional.empty();
         }
         if (selection == Selection.FIRST || selection == Selection.LAST) {
