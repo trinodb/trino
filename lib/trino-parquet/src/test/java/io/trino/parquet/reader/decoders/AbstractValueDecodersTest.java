@@ -80,7 +80,7 @@ public abstract class AbstractValueDecodersTest
             .collect(toDataProvider());
 
     private static final Object[][] LARGE_SIZE_RUNNERS = Stream.of(
-                    ImmutableList.of(fullDecoder()),
+                    ImmutableList.of(fullDecoder(), skipToBlockStart()),
                     generateRunnerForBatchSize(AbstractValueDecodersTest::batchDecode, 7, 8, 9, 31, 32, 33, 1024),
                     generateRunnerForBatchSize(AbstractValueDecodersTest::skippedBatchDecode, 7, 8, 9, 31, 32, 33, 1024))
             .flatMap(List::stream)
@@ -267,6 +267,27 @@ public abstract class AbstractValueDecodersTest
             public String toString()
             {
                 return "full";
+            }
+        };
+    }
+
+    private static <T> Runner<T> skipToBlockStart()
+    {
+        return new Runner<>()
+        {
+            @Override
+            public void run(ValueDecoder<T> decoder, T data, int size)
+            {
+                // The skip ends where the second block of the delta encoding starts
+                decoder.read(data, 0, 1);
+                decoder.skip(128);
+                decoder.read(data, 129, size - 129);
+            }
+
+            @Override
+            public String toString()
+            {
+                return "skipToBlockStart";
             }
         };
     }
