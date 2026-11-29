@@ -54,6 +54,7 @@ import org.locationtech.jts.geom.Point;
 import org.locationtech.jts.geom.Polygon;
 import org.locationtech.jts.geom.PrecisionModel;
 import org.locationtech.jts.geom.TopologyException;
+import org.locationtech.jts.geom.impl.CoordinateArraySequence;
 import org.locationtech.jts.geom.util.GeometryFixer;
 import org.locationtech.jts.io.ParseException;
 import org.locationtech.jts.io.WKTReader;
@@ -86,6 +87,8 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
@@ -282,31 +285,46 @@ public final class GeoFunctions
     {
         validateFiniteZ(z);
 
-        Geometry result = geometry.copy();
-        result.apply(new CoordinateSequenceFilter()
-        {
-            @Override
-            public void filter(CoordinateSequence sequence, int index)
-            {
-                if (isNaN(sequence.getZ(index))) {
-                    sequence.setOrdinate(index, CoordinateSequence.Z, z);
-                }
-            }
-
-            @Override
-            public boolean isDone()
-            {
-                return false;
-            }
-
-            @Override
-            public boolean isGeometryChanged()
-            {
-                return true;
-            }
-        });
+        Geometry result = withMissingZ(geometry, z);
         result.setSRID(geometry.getSRID());
         return result;
+    }
+
+    // Coordinate sequences of geometries read from WKB may have no Z slot, so they cannot be updated in place
+    private static Geometry withMissingZ(Geometry geometry, double z)
+    {
+        GeometryFactory factory = geometry.getFactory();
+        return switch (geometry) {
+            case Point point -> factory.createPoint(withMissingZ(point.getCoordinateSequence(), z));
+            case LinearRing ring -> factory.createLinearRing(withMissingZ(ring.getCoordinateSequence(), z));
+            case LineString lineString -> factory.createLineString(withMissingZ(lineString.getCoordinateSequence(), z));
+            case Polygon polygon -> factory.createPolygon(
+                    (LinearRing) withMissingZ(polygon.getExteriorRing(), z),
+                    IntStream.range(0, polygon.getNumInteriorRing())
+                            .mapToObj(i -> (LinearRing) withMissingZ(polygon.getInteriorRingN(i), z))
+                            .toArray(LinearRing[]::new));
+            case MultiPoint multiPoint -> factory.createMultiPoint(partsWithMissingZ(multiPoint, z).toArray(Point[]::new));
+            case MultiLineString multiLineString -> factory.createMultiLineString(partsWithMissingZ(multiLineString, z).toArray(LineString[]::new));
+            case MultiPolygon multiPolygon -> factory.createMultiPolygon(partsWithMissingZ(multiPolygon, z).toArray(Polygon[]::new));
+            case GeometryCollection collection -> factory.createGeometryCollection(partsWithMissingZ(collection, z).toArray(Geometry[]::new));
+            default -> throw new IllegalArgumentException("Unsupported geometry type: " + geometry.getGeometryType());
+        };
+    }
+
+    private static Stream<Geometry> partsWithMissingZ(GeometryCollection collection, double z)
+    {
+        return IntStream.range(0, collection.getNumGeometries())
+                .mapToObj(i -> withMissingZ(collection.getGeometryN(i), z));
+    }
+
+    private static CoordinateSequence withMissingZ(CoordinateSequence sequence, double z)
+    {
+        Coordinate[] coordinates = new Coordinate[sequence.size()];
+        for (int i = 0; i < coordinates.length; i++) {
+            double currentZ = sequence.getZ(i);
+            coordinates[i] = new Coordinate(sequence.getX(i), sequence.getY(i), isNaN(currentZ) ? z : currentZ);
+        }
+        return new CoordinateArraySequence(coordinates, 3);
     }
 
     @Description("Returns a Geometry collection from an array of geometries")
