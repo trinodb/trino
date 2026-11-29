@@ -82,7 +82,6 @@ import static io.trino.hive.formats.FormatTestUtils.assertColumnValueEquals;
 import static io.trino.hive.formats.FormatTestUtils.assertColumnValuesEquals;
 import static io.trino.hive.formats.FormatTestUtils.createLineBuffer;
 import static io.trino.hive.formats.FormatTestUtils.decodeRecordReaderValue;
-import static io.trino.hive.formats.FormatTestUtils.isScalarType;
 import static io.trino.hive.formats.FormatTestUtils.readTrinoValues;
 import static io.trino.hive.formats.FormatTestUtils.toHiveWriteValue;
 import static io.trino.hive.formats.FormatTestUtils.toSingleRowPage;
@@ -107,6 +106,7 @@ import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_SECONDS;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
@@ -1262,7 +1262,7 @@ public class TestOpenxJsonFormat
                     options,
                     readOnly);
         }
-        if (expectedValue != null && isScalarType(type)) {
+        if (expectedValue != null && !isStructural(type)) {
             if (testMapKey) {
                 internalAssertValueTrino(toMapKeyType(type), toMapKeyJson(jsonValue), toMapKeyExpectedValue(expectedValue), options, readOnly);
             }
@@ -1380,7 +1380,7 @@ public class TestOpenxJsonFormat
     {
         // The non-hcatalog version of JsonSerDe has a broken implementation of ordinal fields that always fails
         internalAssertValueHive(type, jsonValue, expectedValue, options);
-        if (expectedValue != null && isScalarType(type)) {
+        if (expectedValue != null && !isStructural(type)) {
             if (testMapKey) {
                 internalAssertValueHive(toMapKeyType(type), toMapKeyJson(jsonValue), toMapKeyExpectedValue(expectedValue), options);
             }
@@ -1558,7 +1558,7 @@ public class TestOpenxJsonFormat
         internalAssertValueFailsTrino(type, jsonValue, options);
 
         // ignore array and object json
-        if (testMapKey && isScalarType(type)) {
+        if (testMapKey && !isStructural(type)) {
             internalAssertValueFailsTrino(toMapKeyType(type), toMapKeyJson(jsonValue), options);
         }
     }
@@ -1580,7 +1580,7 @@ public class TestOpenxJsonFormat
     private static void assertValueFailsHive(Type type, String jsonValue, OpenXJsonOptions options, boolean testMapKey)
     {
         internalAssertValueFailsHive(type, jsonValue, options);
-        if (testMapKey && isScalarType(type)) {
+        if (testMapKey && !isStructural(type)) {
             internalAssertValueFailsHive(toMapKeyType(type), toMapKeyJson(jsonValue), options);
         }
     }
@@ -1618,7 +1618,7 @@ public class TestOpenxJsonFormat
 
     private static MapType toMapKeyType(Type type)
     {
-        assertThat(isScalarType(type)).isTrue();
+        assertThat(isStructural(type)).isFalse();
         return new MapType(type, BIGINT, TYPE_OPERATORS);
     }
 
