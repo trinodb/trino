@@ -70,6 +70,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
@@ -388,7 +389,7 @@ public class EffectivePredicateExtractor
             List<ImmutableList.Builder<Object>> valuesBuilders = builders.build();
             List<Predicate<Object>> equalToItself = node.getOutputSymbols().stream()
                     .map(Symbol::type)
-                    .<Predicate<Object>>map(type -> DomainTranslator.isStructural(type) && type.isComparable() ? DomainTranslator.equalToItself(plannerContext.getTypeOperators(), type) : _ -> true)
+                    .<Predicate<Object>>map(type -> isStructural(type) && type.isComparable() ? DomainTranslator.equalToItself(plannerContext.getTypeOperators(), type) : _ -> true)
                     .collect(toImmutableList());
 
             for (Expression expression : node.getRows().get()) {

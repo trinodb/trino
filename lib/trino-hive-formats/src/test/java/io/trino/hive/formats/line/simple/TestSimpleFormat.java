@@ -74,7 +74,6 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.hive.formats.FormatTestUtils.assertColumnValueEquals;
 import static io.trino.hive.formats.FormatTestUtils.createLineBuffer;
 import static io.trino.hive.formats.FormatTestUtils.decodeRecordReaderValue;
-import static io.trino.hive.formats.FormatTestUtils.isScalarType;
 import static io.trino.hive.formats.FormatTestUtils.readTrinoValues;
 import static io.trino.hive.formats.FormatTestUtils.toHiveWriteValue;
 import static io.trino.hive.formats.FormatTestUtils.toSingleRowPage;
@@ -96,6 +95,7 @@ import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
@@ -1422,7 +1422,7 @@ public class TestSimpleFormat
     private static boolean hasComplexMapKey(Type type)
     {
         if (type instanceof MapType mapType) {
-            if (!isScalarType(mapType.getKeyType())) {
+            if (isStructural(mapType.getKeyType())) {
                 // hive can not read complex map keys (but can write them)
                 return false;
             }
