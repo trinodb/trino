@@ -470,12 +470,12 @@ public class DynamicFilterService
         // 1. it's consumed by different stage from where it's produced
         // 2. or it's produced by replicated join in non-fixed source stage. Such stage creates
         //    an extra task that collects the dynamic filter.
-        // 3. or it's produced by replicated join in fixed stage. Such stage creates all its
-        //    tasks first and schedules build side splits before probe side splits.
-        Set<DynamicFilterId> interStageDynamicFilters = difference(getProducedDynamicFilters(plan.getRoot()), getConsumedDynamicFilters(plan.getRoot()));
+        // 3. or it's produced in fixed stage. Such stage creates all its tasks first and
+        //    schedules build side splits before probe side splits.
         if (!plan.getPartitioning().equals(SOURCE_DISTRIBUTION)) {
-            return ImmutableSet.copyOf(union(interStageDynamicFilters, getReplicatedDynamicFilters(plan.getRoot())));
+            return getProducedDynamicFilters(plan.getRoot());
         }
+        Set<DynamicFilterId> interStageDynamicFilters = difference(getProducedDynamicFilters(plan.getRoot()), getConsumedDynamicFilters(plan.getRoot()));
         return ImmutableSet.copyOf(union(interStageDynamicFilters, getSourceStageInnerLazyDynamicFilters(plan)));
     }
 

@@ -832,7 +832,7 @@ public class TestDynamicFilterService
         DynamicFilterId dynamicFilterId = new DynamicFilterId("filterId");
         assertThat(getLazyDynamicFilters(createPlan(dynamicFilterId, SOURCE_DISTRIBUTION, REPLICATE))).isEqualTo(ImmutableSet.of(dynamicFilterId));
         assertThat(getLazyDynamicFilters(createPlan(dynamicFilterId, FIXED_HASH_DISTRIBUTION, REPLICATE))).isEqualTo(ImmutableSet.of(dynamicFilterId));
-        assertThat(getLazyDynamicFilters(createPlan(dynamicFilterId, FIXED_HASH_DISTRIBUTION, REPARTITION))).isEqualTo(ImmutableSet.of());
+        assertThat(getLazyDynamicFilters(createPlan(dynamicFilterId, FIXED_HASH_DISTRIBUTION, REPARTITION))).isEqualTo(ImmutableSet.of(dynamicFilterId));
         assertThat(getLazyDynamicFilters(createPlan(dynamicFilterId, SOURCE_DISTRIBUTION, REPARTITION))).isEqualTo(ImmutableSet.of());
     }
 
@@ -846,7 +846,7 @@ public class TestDynamicFilterService
         assertThat(isStageSchedulingNeededToCollectDynamicFilters(createPlan(filterId1, FIXED_HASH_DISTRIBUTION, REPLICATE))).isFalse();
         assertThat(isStageSchedulingNeededToCollectDynamicFilters(createPlan(filterId2, filterId1, FIXED_HASH_DISTRIBUTION, REPLICATE), consumerOfFilterId1)).isTrue();
         assertThat(isStageSchedulingNeededToCollectDynamicFilters(createPlan(filterId1, FIXED_HASH_DISTRIBUTION, REPLICATE), consumerOfFilterId1)).isTrue();
-        assertThat(isStageSchedulingNeededToCollectDynamicFilters(createPlan(filterId1, FIXED_HASH_DISTRIBUTION, REPARTITION), consumerOfFilterId1)).isFalse();
+        assertThat(isStageSchedulingNeededToCollectDynamicFilters(createPlan(filterId1, FIXED_HASH_DISTRIBUTION, REPARTITION), consumerOfFilterId1)).isTrue();
         assertThat(isStageSchedulingNeededToCollectDynamicFilters(createPlan(filterId2, filterId1, SOURCE_DISTRIBUTION, REPLICATE), consumerOfFilterId1)).isFalse();
     }
 
