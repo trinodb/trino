@@ -451,6 +451,7 @@ import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.TypeUtils.containsTimestampWithTimeZone;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.Boolean.parseBoolean;
@@ -3458,8 +3459,7 @@ public class IcebergMetadata
                 .filter(column -> {
                     io.trino.spi.type.Type type = column.getType();
                     // Geometry and Geography are excluded because Iceberg doesn't support geospatial statistics
-                    return !(type instanceof MapType || type instanceof ArrayType || type instanceof RowType
-                            || isGeospatialType(type));
+                    return !(isStructural(type) || isGeospatialType(type));
                 })
                 .filter(column -> column.getType() != VARIANT) // variant does not support NDV statistics
                 .map(ColumnMetadata::getName)
