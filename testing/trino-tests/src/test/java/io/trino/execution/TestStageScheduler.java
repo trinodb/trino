@@ -219,7 +219,9 @@ final class TestStageScheduler
         assertThat(computeScalar(joinSession("PARTITIONED"), "SELECT count(*) FROM colocated_probe_table t JOIN test_table b ON t.key = b.key WHERE b.value IN (1, 3)"))
                 .isEqualTo(10L);
 
-        assertThat(colocatedProbeDynamicFilterSnapshot.join()).isEqualTo(new DynamicFilterSnapshot(TupleDomain.all(), false));
+        assertThat(colocatedProbeDynamicFilterSnapshot.join()).isEqualTo(new DynamicFilterSnapshot(
+                TupleDomain.withColumnDomains(ImmutableMap.of(KEY_COLUMN_HANDLE, Domain.multipleValues(BIGINT, ImmutableList.of(1L, 3L)))),
+                true));
     }
 
     private Session joinSession(String joinDistributionType)
