@@ -437,7 +437,6 @@ public abstract class BaseDynamicPartitionPruningTest
         }
     }
 
-    // TODO: use joinDistributionTypeProvider when https://github.com/trinodb/trino/issues/4713 is done as currently waiting for BROADCAST DFs doesn't work for bucketed tables
     @Test
     @Timeout(30)
     public void testJoinDynamicFilteringMultiJoinOnBucketedTables()
@@ -451,7 +450,9 @@ public abstract class BaseDynamicPartitionPruningTest
         assertUpdate("INSERT INTO t0_bucketed VALUES (1, 1), (1, 2)", 2);
         assertUpdate("INSERT INTO t1_bucketed VALUES (2, 10), (2, 20)", 2);
         assertUpdate("INSERT INTO t2_bucketed VALUES (3, 1, 1), (3, 2, 2)", 2);
-        testJoinDynamicFilteringMultiJoin(PARTITIONED, "t0_bucketed", "t1_bucketed", "t2_bucketed");
+        for (JoinDistributionType joinDistributionType : JoinDistributionType.values()) {
+            testJoinDynamicFilteringMultiJoin(joinDistributionType, "t0_bucketed", "t1_bucketed", "t2_bucketed");
+        }
     }
 
     @Test

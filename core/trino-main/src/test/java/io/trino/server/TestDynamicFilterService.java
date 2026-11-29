@@ -39,6 +39,7 @@ import io.trino.sql.planner.Partitioning;
 import io.trino.sql.planner.PartitioningHandle;
 import io.trino.sql.planner.PartitioningScheme;
 import io.trino.sql.planner.PlanFragment;
+import io.trino.sql.planner.SubPlan;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.plan.DynamicFilterId;
@@ -56,6 +57,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -64,6 +66,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
@@ -73,6 +76,7 @@ import static io.trino.SystemSessionProperties.FUNCTION_PREIMAGES_ENABLED;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.metadata.TestingMetadataManager.createTestingMetadataManager;
+import static io.trino.server.DynamicFilterService.getLazyDynamicFilters;
 import static io.trino.server.DynamicFilterService.getOutboundDynamicFilters;
 import static io.trino.server.DynamicFilterService.getSourceStageInnerLazyDynamicFilters;
 import static io.trino.spi.predicate.Domain.multipleValues;
@@ -823,6 +827,30 @@ public class TestDynamicFilterService
     }
 
     @Test
+    public void testLazyDynamicFilters()
+    {
+        DynamicFilterId dynamicFilterId = new DynamicFilterId("filterId");
+        assertThat(getLazyDynamicFilters(createPlan(dynamicFilterId, SOURCE_DISTRIBUTION, REPLICATE))).isEqualTo(ImmutableSet.of(dynamicFilterId));
+        assertThat(getLazyDynamicFilters(createPlan(dynamicFilterId, FIXED_HASH_DISTRIBUTION, REPLICATE))).isEqualTo(ImmutableSet.of(dynamicFilterId));
+        assertThat(getLazyDynamicFilters(createPlan(dynamicFilterId, FIXED_HASH_DISTRIBUTION, REPARTITION))).isEqualTo(ImmutableSet.of());
+        assertThat(getLazyDynamicFilters(createPlan(dynamicFilterId, SOURCE_DISTRIBUTION, REPARTITION))).isEqualTo(ImmutableSet.of());
+    }
+
+    @Test
+    public void testStageSchedulingNeededToCollectDynamicFilters()
+    {
+        DynamicFilterId filterId1 = new DynamicFilterId("filterId1");
+        DynamicFilterId filterId2 = new DynamicFilterId("filterId2");
+        PlanFragment consumerOfFilterId1 = createPlan(filterId1, filterId2, SOURCE_DISTRIBUTION, REPLICATE);
+
+        assertThat(isStageSchedulingNeededToCollectDynamicFilters(createPlan(filterId1, FIXED_HASH_DISTRIBUTION, REPLICATE))).isFalse();
+        assertThat(isStageSchedulingNeededToCollectDynamicFilters(createPlan(filterId2, filterId1, FIXED_HASH_DISTRIBUTION, REPLICATE), consumerOfFilterId1)).isTrue();
+        assertThat(isStageSchedulingNeededToCollectDynamicFilters(createPlan(filterId1, FIXED_HASH_DISTRIBUTION, REPLICATE), consumerOfFilterId1)).isTrue();
+        assertThat(isStageSchedulingNeededToCollectDynamicFilters(createPlan(filterId1, FIXED_HASH_DISTRIBUTION, REPARTITION), consumerOfFilterId1)).isFalse();
+        assertThat(isStageSchedulingNeededToCollectDynamicFilters(createPlan(filterId2, filterId1, SOURCE_DISTRIBUTION, REPLICATE), consumerOfFilterId1)).isFalse();
+    }
+
+    @Test
     public void testOutboundDynamicFilters()
     {
         DynamicFilterId filterId1 = new DynamicFilterId("filterId1");
@@ -1052,6 +1080,16 @@ public class TestDynamicFilterService
         assertThat(stats.getDynamicFilterDomainStats()).isEqualTo(ImmutableList.of(new DynamicFilterDomainStats(
                 filterId,
                 getSimplifiedDomainString(1L, 6L, 3, INTEGER))));
+    }
+
+    private static boolean isStageSchedulingNeededToCollectDynamicFilters(PlanFragment stage, PlanFragment... otherStages)
+    {
+        DynamicFilterService dynamicFilterService = createDynamicFilterService();
+        List<SubPlan> children = Stream.of(otherStages)
+                .map(otherStage -> new SubPlan(otherStage, ImmutableList.of()))
+                .collect(toImmutableList());
+        dynamicFilterService.registerQuery(session, stage.getRoot(), new SubPlan(stage, children));
+        return dynamicFilterService.isStageSchedulingNeededToCollectDynamicFilters(session.getQueryId(), stage);
     }
 
     private static DynamicFilterService createDynamicFilterService()
