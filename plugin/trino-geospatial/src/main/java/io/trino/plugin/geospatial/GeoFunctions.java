@@ -54,6 +54,7 @@ import org.locationtech.jts.geom.Point;
 import org.locationtech.jts.geom.Polygon;
 import org.locationtech.jts.geom.PrecisionModel;
 import org.locationtech.jts.geom.TopologyException;
+import org.locationtech.jts.geom.impl.CoordinateArraySequence;
 import org.locationtech.jts.geom.util.GeometryFixer;
 import org.locationtech.jts.io.ParseException;
 import org.locationtech.jts.io.WKTReader;
@@ -282,31 +283,57 @@ public final class GeoFunctions
     {
         validateFiniteZ(z);
 
-        Geometry result = geometry.copy();
-        result.apply(new CoordinateSequenceFilter()
-        {
-            @Override
-            public void filter(CoordinateSequence sequence, int index)
-            {
-                if (isNaN(sequence.getZ(index))) {
-                    sequence.setOrdinate(index, CoordinateSequence.Z, z);
-                }
-            }
-
-            @Override
-            public boolean isDone()
-            {
-                return false;
-            }
-
-            @Override
-            public boolean isGeometryChanged()
-            {
-                return true;
-            }
-        });
+        Geometry result = fillMissingZ(geometry, z);
         result.setSRID(geometry.getSRID());
         return result;
+    }
+
+    // Coordinate sequences of geometries read from WKB may have no Z slot, so they cannot be updated in place.
+    // GeometryEditor is not used for the rebuild because it drops empty collection members.
+    private static Geometry fillMissingZ(Geometry geometry, double z)
+    {
+        GeometryFactory geometryFactory = geometry.getFactory();
+        return switch (geometry) {
+            case Point point -> geometryFactory.createPoint(fillMissingZ(point.getCoordinateSequence(), z));
+            case LinearRing ring -> geometryFactory.createLinearRing(fillMissingZ(ring.getCoordinateSequence(), z));
+            case LineString lineString -> geometryFactory.createLineString(fillMissingZ(lineString.getCoordinateSequence(), z));
+            case Polygon polygon -> {
+                LinearRing shell = geometryFactory.createLinearRing(fillMissingZ(polygon.getExteriorRing().getCoordinateSequence(), z));
+                LinearRing[] holes = new LinearRing[polygon.getNumInteriorRing()];
+                for (int i = 0; i < holes.length; i++) {
+                    holes[i] = geometryFactory.createLinearRing(fillMissingZ(polygon.getInteriorRingN(i).getCoordinateSequence(), z));
+                }
+                yield geometryFactory.createPolygon(shell, holes);
+            }
+            case MultiPoint multiPoint -> geometryFactory.createMultiPoint(fillMissingZInParts(multiPoint, z, new Point[multiPoint.getNumGeometries()]));
+            case MultiLineString multiLineString -> geometryFactory.createMultiLineString(fillMissingZInParts(multiLineString, z, new LineString[multiLineString.getNumGeometries()]));
+            case MultiPolygon multiPolygon -> geometryFactory.createMultiPolygon(fillMissingZInParts(multiPolygon, z, new Polygon[multiPolygon.getNumGeometries()]));
+            case GeometryCollection collection -> geometryFactory.createGeometryCollection(fillMissingZInParts(collection, z, new Geometry[collection.getNumGeometries()]));
+            default -> throw new VerifyException("Unsupported geometry type: " + geometry.getGeometryType());
+        };
+    }
+
+    private static <T extends Geometry> T[] fillMissingZInParts(GeometryCollection collection, double z, T[] parts)
+    {
+        Geometry[] filled = parts;
+        for (int i = 0; i < filled.length; i++) {
+            filled[i] = fillMissingZ(collection.getGeometryN(i), z);
+        }
+        return parts;
+    }
+
+    private static CoordinateSequence fillMissingZ(CoordinateSequence sequence, double z)
+    {
+        // Rebuilding the coordinates would silently drop the measure values
+        if (sequence.hasM()) {
+            throw new TrinoException(NOT_SUPPORTED, "Geospatial values with measure coordinates are not supported");
+        }
+        Coordinate[] coordinates = new Coordinate[sequence.size()];
+        for (int i = 0; i < coordinates.length; i++) {
+            double currentZ = sequence.getZ(i);
+            coordinates[i] = new Coordinate(sequence.getX(i), sequence.getY(i), isNaN(currentZ) ? z : currentZ);
+        }
+        return new CoordinateArraySequence(coordinates, 3);
     }
 
     @Description("Returns a Geometry collection from an array of geometries")
