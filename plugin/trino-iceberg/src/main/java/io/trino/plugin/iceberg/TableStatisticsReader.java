@@ -281,7 +281,8 @@ public final class TableStatisticsReader
             Object min = summary.minValues().get(fieldId);
             Object max = summary.maxValues().get(fieldId);
             if (min != null && max != null) {
-                columnBuilder.setRange(DoubleRange.from(columnHandle.getType(), min, max));
+                // The values are typed by the current schema, unlike a time travel column handle
+                columnBuilder.setRange(DoubleRange.from(toTrinoType(idToType.get(fieldId), typeManager), min, max));
             }
             columnBuilder.setDistinctValuesCount(
                     Optional.ofNullable(ndvs.get(fieldId))

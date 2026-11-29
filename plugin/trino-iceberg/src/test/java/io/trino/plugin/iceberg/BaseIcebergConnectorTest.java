@@ -9864,6 +9864,33 @@ public abstract class BaseIcebergConnectorTest
         }
     }
 
+    @Test // regression test for https://github.com/trinodb/trino/issues/32466
+    public void testColumnTypeEvolutionTimeTravelWithStatistics()
+    {
+        testColumnTypeEvolutionTimeTravelWithStatistics("INT", "BIGINT", "1", "2");
+        testColumnTypeEvolutionTimeTravelWithStatistics("DECIMAL(5, 3)", "DECIMAL(38, 3)", "1.0", "2.0");
+        testColumnTypeEvolutionTimeTravelWithStatistics("REAL", "DOUBLE", "1.0", "2.0");
+    }
+
+    private void testColumnTypeEvolutionTimeTravelWithStatistics(String initialType, String newType, String lowValue, String highValue)
+    {
+        try (TestTable table = newTrinoTable("test_stats_type_change_time_travel", "(x %s)".formatted(initialType), List.of("1", "2"))) {
+            String snapshot = table.getName() + " FOR VERSION AS OF " + getCurrentSnapshotId(table.getName());
+            assertUpdate("ALTER TABLE " + table.getName() + " ALTER COLUMN x SET DATA TYPE " + newType);
+
+            // Avro files have no column bounds
+            assertThat(query("SHOW STATS FOR (SELECT * FROM " + snapshot + ")"))
+                    .result()
+                    .projected("column_name", "low_value", "high_value")
+                    .skippingTypesCheck()
+                    .matches(format == AVRO ?
+                            "VALUES ('x', NULL, NULL), (NULL, NULL, NULL)" :
+                            "VALUES ('x', '%s', '%s'), (NULL, NULL, NULL)".formatted(lowValue, highValue));
+            assertThat(query("SELECT a.x FROM " + snapshot + " a JOIN " + snapshot + " b ON a.x = b.x"))
+                    .matches("VALUES CAST(1 AS %1$s), CAST(2 AS %1$s)".formatted(initialType));
+        }
+    }
+
     @Test
     public void testAlterTableWithUnsupportedProperties()
     {
