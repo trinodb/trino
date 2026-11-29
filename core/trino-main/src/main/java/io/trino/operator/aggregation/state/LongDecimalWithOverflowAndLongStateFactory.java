@@ -40,7 +40,7 @@ public class LongDecimalWithOverflowAndLongStateFactory
 
     private static final class GroupedLongDecimalWithOverflowAndLongState
             extends AbstractGroupedAccumulatorState
-            implements LongDecimalWithOverflowAndLongState
+            implements LongDecimalWithOverflowAndLongState, PrefetchableGroupedState
     {
         private static final int INSTANCE_SIZE = instanceSize(GroupedLongDecimalWithOverflowAndLongState.class);
         private final LongBigArray longs = new LongBigArray();
@@ -50,6 +50,8 @@ public class LongDecimalWithOverflowAndLongStateFactory
         private final LongBigArray unscaledDecimals = new LongBigArray();
         @Nullable
         private LongBigArray overflows; // lazily initialized on the first overflow
+        // keeps the loads of prefetch from being optimized away
+        private long prefetchSink;
 
         @Override
         public void ensureCapacity(int size)
@@ -132,6 +134,12 @@ public class LongDecimalWithOverflowAndLongStateFactory
         public long getEstimatedSize()
         {
             return INSTANCE_SIZE + longs.sizeOf() + unscaledDecimals.sizeOf() + (overflows == null ? 0 : overflows.sizeOf());
+        }
+
+        @Override
+        public void prefetch(int[] groupIds, int positionCount)
+        {
+            prefetchSink += PrefetchableGroupedState.prefetch(longs, groupIds, positionCount) + PrefetchableGroupedState.prefetchPairs(unscaledDecimals, groupIds, positionCount);
         }
     }
 

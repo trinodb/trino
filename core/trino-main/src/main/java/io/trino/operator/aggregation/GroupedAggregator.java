@@ -13,7 +13,9 @@
  */
 package io.trino.operator.aggregation;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.primitives.Ints;
+import io.airlift.units.DataSize;
 import io.trino.operator.AggregationMetrics;
 import io.trino.operator.UpdateMemory;
 import io.trino.spi.Page;
@@ -28,10 +30,15 @@ import java.util.Optional;
 import java.util.OptionalInt;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 
 public class GroupedAggregator
 {
+    private static final long PREFETCH_MIN_STATE_SIZE_IN_BYTES = DataSize.of(8, MEGABYTE).toBytes();
+    private static final int PREFETCH_BATCH_SIZE = 128;
+
     private final GroupedAccumulator accumulator;
     private AggregationNode.Step step;
     private final Type intermediateType;
@@ -40,6 +47,8 @@ public class GroupedAggregator
     private final OptionalInt maskChannel;
     private final AggregationMaskBuilder maskBuilder;
     private final AggregationMetrics metrics;
+    private final boolean prefetchSupported;
+    private int[] prefetchGroupIds;
 
     public GroupedAggregator(
             GroupedAccumulator accumulator,
@@ -52,6 +61,7 @@ public class GroupedAggregator
             AggregationMetrics metrics)
     {
         this.accumulator = requireNonNull(accumulator, "accumulator is null");
+        this.prefetchSupported = accumulator.isPrefetchSupported();
         this.step = requireNonNull(step, "step is null");
         this.intermediateType = requireNonNull(intermediateType, "intermediateType is null");
         this.finalType = requireNonNull(finalType, "finalType is null");
@@ -91,14 +101,62 @@ public class GroupedAggregator
                 return;
             }
             long start = System.nanoTime();
-            accumulator.addInput(groupIds, arguments, mask);
+            if (mask.isSelectAll() && shouldPrefetch()) {
+                int positionCount = arguments.getPositionCount();
+                for (int offset = 0; offset < positionCount; offset += PREFETCH_BATCH_SIZE) {
+                    int length = min(PREFETCH_BATCH_SIZE, positionCount - offset);
+                    int[] batchGroupIds = prefetchBatch(groupIds, offset, length);
+                    accumulator.addInput(batchGroupIds, arguments.getRegion(offset, length), AggregationMask.createSelectAll(length));
+                }
+            }
+            else {
+                accumulator.addInput(groupIds, arguments, mask);
+            }
             metrics.recordAccumulatorUpdateTimeSince(start);
         }
         else {
             long start = System.nanoTime();
-            accumulator.addIntermediate(groupIds, page.getBlock(inputChannels[0]));
+            Block block = page.getBlock(inputChannels[0]);
+            if (shouldPrefetch()) {
+                int positionCount = block.getPositionCount();
+                for (int offset = 0; offset < positionCount; offset += PREFETCH_BATCH_SIZE) {
+                    int length = min(PREFETCH_BATCH_SIZE, positionCount - offset);
+                    int[] batchGroupIds = prefetchBatch(groupIds, offset, length);
+                    accumulator.addIntermediate(batchGroupIds, block.getRegion(offset, length));
+                }
+            }
+            else {
+                accumulator.addIntermediate(groupIds, block);
+            }
             metrics.recordAccumulatorUpdateTimeSince(start);
         }
+    }
+
+    @VisibleForTesting
+    boolean isPrefetchSupported()
+    {
+        return prefetchSupported;
+    }
+
+    private boolean shouldPrefetch()
+    {
+        return prefetchSupported && accumulator.getEstimatedSize() >= PREFETCH_MIN_STATE_SIZE_IN_BYTES;
+    }
+
+    /**
+     * The update loops of the accumulators are too long for the CPU to overlap the cache misses of
+     * many rows. When the states are larger than the CPU caches, the rows are therefore processed in
+     * small batches, and the states of a batch are first loaded in a tight loop, which overlaps
+     * the misses, so that the update loop finds them in the cache.
+     */
+    private int[] prefetchBatch(int[] groupIds, int offset, int length)
+    {
+        if (prefetchGroupIds == null) {
+            prefetchGroupIds = new int[PREFETCH_BATCH_SIZE];
+        }
+        System.arraycopy(groupIds, offset, prefetchGroupIds, 0, length);
+        accumulator.prefetch(prefetchGroupIds, length);
+        return prefetchGroupIds;
     }
 
     public void prepareFinal(UpdateMemory updateMemory)

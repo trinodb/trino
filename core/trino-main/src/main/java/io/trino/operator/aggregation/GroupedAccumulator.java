@@ -28,6 +28,20 @@ public interface GroupedAccumulator
 
     void addIntermediate(int[] groupIds, Block block);
 
+    /**
+     * Whether {@link #prefetch} loads any state.
+     */
+    default boolean isPrefetchSupported()
+    {
+        return false;
+    }
+
+    /**
+     * Loads the states of the specified groups into the CPU caches before they are updated.
+     * Only worth it when the states are too large for the caches.
+     */
+    default void prefetch(int[] groupIds, int positionCount) {}
+
     void evaluateIntermediate(int groupId, BlockBuilder output);
 
     /**

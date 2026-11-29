@@ -26,6 +26,7 @@ import io.airlift.bytecode.control.IfStatement;
 import io.airlift.bytecode.expression.BytecodeExpression;
 import io.airlift.bytecode.expression.BytecodeExpressions;
 import io.trino.operator.UpdateMemory;
+import io.trino.operator.aggregation.state.PrefetchableGroupedState;
 import io.trino.operator.window.InternalWindowIndex;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
@@ -74,6 +75,7 @@ import static io.airlift.bytecode.expression.BytecodeExpressions.constantString;
 import static io.airlift.bytecode.expression.BytecodeExpressions.constantTrue;
 import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
 import static io.airlift.bytecode.expression.BytecodeExpressions.newInstance;
+import static io.airlift.bytecode.expression.BytecodeExpressions.or;
 import static io.trino.operator.aggregation.AggregationLoopBuilder.buildLoop;
 import static io.trino.operator.aggregation.AggregationMaskCompiler.generateAggregationMaskBuilder;
 import static io.trino.sql.gen.BytecodeUtils.invoke;
@@ -192,6 +194,7 @@ public final class AccumulatorCompiler
 
         if (grouped) {
             generateSetGroupCount(definition, stateFields);
+            generatePrefetch(definition, stateFields);
         }
 
         generateAddIntermediateAsCombine(
@@ -386,6 +389,28 @@ public final class AccumulatorCompiler
         for (FieldDefinition stateField : stateFields) {
             BytecodeExpression state = method.getScope().getThis().getField(stateField);
             body.append(state.invoke("ensureCapacity", void.class, groupCount));
+        }
+        body.ret();
+    }
+
+    private static void generatePrefetch(ClassDefinition definition, List<FieldDefinition> stateFields)
+    {
+        MethodDefinition supported = definition.declareMethod(a(PUBLIC), "isPrefetchSupported", type(boolean.class));
+        BytecodeExpression anyPrefetchable = constantFalse();
+        for (FieldDefinition stateField : stateFields) {
+            anyPrefetchable = or(anyPrefetchable, supported.getThis().getField(stateField).instanceOf(PrefetchableGroupedState.class));
+        }
+        supported.getBody().append(anyPrefetchable.ret());
+
+        Parameter groupIds = arg("groupIds", int[].class);
+        Parameter positionCount = arg("positionCount", int.class);
+        MethodDefinition method = definition.declareMethod(a(PUBLIC), "prefetch", type(void.class), groupIds, positionCount);
+        BytecodeBlock body = method.getBody();
+        for (FieldDefinition stateField : stateFields) {
+            BytecodeExpression state = method.getThis().getField(stateField);
+            body.append(new IfStatement()
+                    .condition(state.instanceOf(PrefetchableGroupedState.class))
+                    .ifTrue(state.cast(PrefetchableGroupedState.class).invoke("prefetch", void.class, groupIds, positionCount)));
         }
         body.ret();
     }
