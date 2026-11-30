@@ -28,6 +28,7 @@ import io.trino.execution.scheduler.StableHostAddressProviderConfig;
 import io.trino.metadata.Split;
 import io.trino.node.TestingInternalNodeManager;
 import io.trino.spi.HostAddress;
+import io.trino.spi.SplitWeight;
 import io.trino.sql.planner.plan.PlanNodeId;
 import org.junit.jupiter.api.Test;
 
@@ -52,6 +53,7 @@ import static io.trino.execution.scheduler.faulttolerant.SplitAssigner.SINGLE_SO
 import static io.trino.node.TestingInternalNodeManager.CURRENT_NODE;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
 import static java.util.Collections.shuffle;
+import static java.util.Comparator.comparingInt;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -611,6 +613,94 @@ public class TestArbitraryDistributionSplitAssigner
                         .build());
     }
 
+    @Test
+    public void testStageSmallerThanTargetTaskSize()
+    {
+        // the input of the whole stage fits into a single task
+        List<SplitBatch> batches = ImmutableList.of(
+                new SplitBatch(PARTITIONED_1, createSplits(1, 4, SplitWeight.standard()), false),
+                new SplitBatch(PARTITIONED_1, createSplits(5, 8, SplitWeight.standard()), true));
+
+        assertThat(assignSplitIds(ImmutableSet.of(), batches))
+                .containsExactly(splitIdRange(1, 8));
+    }
+
+    @Test
+    public void testStageOfSmallSplits()
+    {
+        // each split is a tenth of the standard split size
+        List<SplitBatch> batches = ImmutableList.of(
+                new SplitBatch(PARTITIONED_1, createSplits(1, 20, SplitWeight.fromProportion(0.1)), true));
+
+        assertThat(assignSplitIds(ImmutableSet.of(), batches))
+                .containsExactly(splitIdRange(1, 20));
+    }
+
+    @Test
+    public void testStageLargerThanTargetTaskSize()
+    {
+        List<SplitBatch> batches = ImmutableList.of(
+                new SplitBatch(PARTITIONED_1, createSplits(1, 40, SplitWeight.standard()), true));
+
+        assertThat(assignSplitIds(ImmutableSet.of(), batches))
+                .containsExactly(splitIdRange(1, 8), splitIdRange(9, 16), splitIdRange(17, 24), splitIdRange(25, 32), splitIdRange(33, 40));
+    }
+
+    @Test
+    public void testStageWithReplicatedSource()
+    {
+        List<SplitBatch> batches = ImmutableList.of(
+                new SplitBatch(REPLICATED_1, ImmutableList.of(createSplit(101), createSplit(102)), true),
+                new SplitBatch(PARTITIONED_1, createSplits(1, 8, SplitWeight.standard()), true));
+
+        assertThat(assignSplitIds(ImmutableSet.of(REPLICATED_1), batches))
+                .containsExactly(ImmutableSet.of(1, 2, 3, 4, 5, 6, 7, 8, 101, 102));
+    }
+
+    /**
+     * Assigns the batches to a stage whose task is full with 8 standard splits and returns the split ids of each task, ordered by partition id.
+     */
+    private static List<Set<Integer>> assignSplitIds(Set<PlanNodeId> replicatedSources, List<SplitBatch> batches)
+    {
+        long standardSplitSizeInBytes = 100;
+        long targetPartitionSizeInBytes = 8 * standardSplitSizeInBytes;
+        SplitAssigner splitAssigner = new ArbitraryDistributionSplitAssigner(
+                Optional.of(TEST_CATALOG_HANDLE),
+                ImmutableSet.of(PARTITIONED_1),
+                replicatedSources,
+                Integer.MAX_VALUE,
+                1.0,
+                targetPartitionSizeInBytes,
+                targetPartitionSizeInBytes,
+                standardSplitSizeInBytes,
+                Integer.MAX_VALUE,
+                CONSISTENT_HASHING_ADDRESS_PROVIDER);
+        SplitAssignerTester tester = new SplitAssignerTester();
+        for (SplitBatch batch : batches) {
+            tester.update(splitAssigner.assign(batch.getPlanNodeId(), createSplitsMultimap(batch.getSplits()), batch.isNoMoreSplits()));
+            tester.checkContainsSplits(batch.getPlanNodeId(), batch.getSplits(), replicatedSources.contains(batch.getPlanNodeId()));
+        }
+        tester.update(splitAssigner.finish());
+        return tester.getTaskDescriptors().orElseThrow().stream()
+                .sorted(comparingInt(TaskDescriptor::getPartitionId))
+                .map(TestArbitraryDistributionSplitAssigner::splitIds)
+                .collect(toImmutableList());
+    }
+
+    private static Set<Integer> splitIds(TaskDescriptor taskDescriptor)
+    {
+        return taskDescriptor.getSplits().getSplitsFlat().values().stream()
+                .map(TestingConnectorSplit::getSplitId)
+                .collect(toImmutableSet());
+    }
+
+    private static Set<Integer> splitIdRange(int firstId, int lastId)
+    {
+        return IntStream.rangeClosed(firstId, lastId)
+                .boxed()
+                .collect(toImmutableSet());
+    }
+
     private void fuzzTesting(boolean withHostRequirements)
     {
         Set<PlanNodeId> partitionedSources = new HashSet<>();
@@ -775,6 +865,25 @@ public class TestArbitraryDistributionSplitAssigner
     private static Split createSplit(int id, List<HostAddress> addresses)
     {
         return new Split(TEST_CATALOG_HANDLE, new TestingConnectorSplit(id, OptionalInt.empty(), Optional.of(addresses)));
+    }
+
+    private static List<Split> createSplits(int firstId, int lastId, SplitWeight splitWeight)
+    {
+        return IntStream.rangeClosed(firstId, lastId)
+                .mapToObj(id -> createSplit(id, splitWeight))
+                .collect(toImmutableList());
+    }
+
+    private static Split createSplit(int id, SplitWeight splitWeight)
+    {
+        return new Split(TEST_CATALOG_HANDLE, new TestingConnectorSplit(id, OptionalInt.empty(), Optional.empty())
+        {
+            @Override
+            public SplitWeight getSplitWeight()
+            {
+                return splitWeight;
+            }
+        });
     }
 
     private static Split createRemoteAccessibleSplit(int id, List<HostAddress> addresses)
