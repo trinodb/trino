@@ -1554,31 +1554,6 @@ public class TestSubqueries
                 "SELECT ROW(1) = ALL (SELECT BIGINT '1')"))
                 .describedAs("Explicit row type for value side w/ coercion on value side")
                 .matches("VALUES true");
-
-        assertThat(assertions.query(
-                "SELECT ROW(1, 2) = ALL (SELECT 1, 2)"))
-                .describedAs("Multi-column row type")
-                .matches("VALUES true");
-
-        assertThat(assertions.query(
-                "SELECT ROW(1, 2) = ALL (SELECT BIGINT '1', BIGINT '2')"))
-                .describedAs("Multi-column row type with coercion on value side")
-                .matches("VALUES true");
-
-        assertThat(assertions.query(
-                "SELECT ROW(BIGINT '1', BIGINT '2') = ALL (SELECT 1, 2)"))
-                .describedAs("Multi-column row type with coercion on subquery side")
-                .matches("VALUES true");
-
-        assertThat(assertions.query(
-                "SELECT ROW(BIGINT '1', 2) = ALL (SELECT 1, BIGINT '2')"))
-                .describedAs("Multi-column row type with coercion on both sides")
-                .matches("VALUES true");
-
-        assertThat(assertions.query(
-                "SELECT NULL = ALL (SELECT 1, BIGINT '2')"))
-                .describedAs("Multi-column row type, null value")
-                .matches("VALUES CAST(NULL AS boolean)");
     }
 
     @Test
@@ -1701,6 +1676,35 @@ public class TestSubqueries
 
         assertThat(assertions.query(
                 "SELECT NULL IN (SELECT 1, BIGINT '2')"))
+                .describedAs("Multi-column row type, null value")
+                .matches("VALUES CAST(NULL AS boolean)");
+    }
+
+    @Test
+    public void testQuantifiedComparisonWithRow()
+    {
+        assertThat(assertions.query(
+                "SELECT ROW(1, 2) = ALL (SELECT 1, 2)"))
+                .describedAs("Multi-column row type")
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT ROW(1, 2) = ALL (SELECT BIGINT '1', BIGINT '2')"))
+                .describedAs("Multi-column row type with coercion on value side")
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT ROW(BIGINT '1', BIGINT '2') = ALL (SELECT 1, 2)"))
+                .describedAs("Multi-column row type with coercion on subquery side")
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT ROW(BIGINT '1', 2) = ALL (SELECT 1, BIGINT '2')"))
+                .describedAs("Multi-column row type with coercion on both sides")
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT NULL = ALL (SELECT 1, BIGINT '2')"))
                 .describedAs("Multi-column row type, null value")
                 .matches("VALUES CAST(NULL AS boolean)");
     }
