@@ -52,6 +52,7 @@ import io.trino.sql.ir.optimizer.rule.EvaluateMatch;
 import io.trino.sql.ir.optimizer.rule.EvaluateReference;
 import io.trino.sql.ir.optimizer.rule.EvaluateRow;
 import io.trino.sql.ir.optimizer.rule.ExtractCommonConjunctFromCase;
+import io.trino.sql.ir.optimizer.rule.FlattenCase;
 import io.trino.sql.ir.optimizer.rule.FlattenCoalesce;
 import io.trino.sql.ir.optimizer.rule.FlattenConcat;
 import io.trino.sql.ir.optimizer.rule.FlattenLogical;
@@ -127,6 +128,7 @@ public class IrExpressionOptimizer
                 new SimplifyCharLength(context),
                 new SimplifyStackedNot(),
                 new SimplifyStackedArithmeticNegation(),
+                new FlattenCase(),
                 new FlattenCoalesce(),
                 new FlattenConcat(context),
                 new RemoveRedundantCoalesceArguments(context),

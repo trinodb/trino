@@ -845,6 +845,37 @@ public class TestConditions
     }
 
     @Test
+    public void testNestedSearchCase()
+    {
+        String nestedInDefault =
+                """
+                case
+                    when value = 0 then 0
+                    else case
+                        when 10 / value > 1 then 1
+                        else 2
+                    end
+                end
+                """;
+
+        assertThat(assertions.expression(nestedInDefault)
+                .binding("value", "0"))
+                .matches("0");
+
+        assertThat(assertions.expression(nestedInDefault)
+                .binding("value", "5"))
+                .matches("1");
+
+        assertThat(assertions.expression(nestedInDefault)
+                .binding("value", "20"))
+                .matches("2");
+
+        assertThat(assertions.expression(nestedInDefault)
+                .binding("value", "CAST(NULL AS integer)"))
+                .matches("2");
+    }
+
+    @Test
     public void testSimpleCase()
     {
         assertThat(assertions.expression(

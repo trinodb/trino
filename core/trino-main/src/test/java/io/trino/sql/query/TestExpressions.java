@@ -249,4 +249,14 @@ public class TestExpressions
         assertThat(assertions.query("SELECT x FROM UNNEST(ARRAY[true, false, NULL]) t(x) WHERE IF(x, false, true)"))
                 .matches("VALUES false, CAST(NULL AS boolean)");
     }
+
+    @Test
+    public void testNestedIfSkipsInnerConditionOnNullOuterCondition()
+    {
+        assertThat(assertions.query("SELECT IF(x > 0 AND 10 / z > 1, 'v') FROM (VALUES (CAST(NULL AS integer), 0)) t(x, z)"))
+                .failure().hasMessage("Division by zero");
+        // 10 / z in the inner condition would fail if evaluated eagerly (e.g. by flattening IF)
+        assertThat(assertions.query("SELECT IF(x > 0, IF(10 / z > 1, 'v')) FROM (VALUES (CAST(NULL AS integer), 0)) t(x, z)"))
+                .matches("VALUES CAST(NULL AS varchar(1))");
+    }
 }
