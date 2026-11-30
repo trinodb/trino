@@ -23,6 +23,7 @@ import static io.airlift.configuration.testing.ConfigAssertions.assertFullMappin
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class TestMongoClientConfig
@@ -34,6 +35,7 @@ public class TestMongoClientConfig
         assertRecordedDefaults(recordDefaults(MongoClientConfig.class)
                 .setConnectionUrl(null)
                 .setSchemaCollection("_schema")
+                .setTableCacheTtl(new Duration(1, MINUTES))
                 .setCaseInsensitiveNameMatching(false)
                 .setMinConnectionsPerHost(0)
                 .setConnectionsPerHost(100)
@@ -60,6 +62,7 @@ public class TestMongoClientConfig
     {
         Map<String, String> properties = ImmutableMap.<String, String>builder()
                 .put("mongodb.schema-collection", "_my_schema")
+                .put("mongodb.table-cache-ttl", "2m")
                 .put("mongodb.case-insensitive-name-matching", "true")
                 .put("mongodb.connection-url", "mongodb://router1.example.com:27017,router2.example2.com:27017,router3.example3.com:27017/")
                 .put("mongodb.min-connections-per-host", "1")
@@ -82,6 +85,7 @@ public class TestMongoClientConfig
 
         MongoClientConfig expected = new MongoClientConfig()
                 .setSchemaCollection("_my_schema")
+                .setTableCacheTtl(new Duration(2, MINUTES))
                 .setCaseInsensitiveNameMatching(true)
                 .setConnectionUrl("mongodb://router1.example.com:27017,router2.example2.com:27017,router3.example3.com:27017/")
                 .setMinConnectionsPerHost(1)
