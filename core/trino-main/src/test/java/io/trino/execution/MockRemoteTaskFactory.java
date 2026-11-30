@@ -74,6 +74,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -204,6 +205,11 @@ public class MockRemoteTaskFactory
         @GuardedBy("this")
         private SettableFuture<Void> whenSplitQueueHasSpace = SettableFuture.create();
 
+        @GuardedBy("this")
+        private Set<PlanNodeId> abandonedRemoteSources = ImmutableSet.of();
+
+        private final List<StateChangeListener<TaskStatus>> taskStatusListeners = new CopyOnWriteArrayList<>();
+
         private final PartitionedSplitCountTracker partitionedSplitCountTracker;
 
         public MockRemoteTask(
@@ -318,7 +324,25 @@ public class MockRemoteTaskFactory
                     INITIAL_DYNAMIC_FILTERS_VERSION,
                     queuedSplitsInfo.getWeightSum(),
                     combinedSplitsInfo.getWeightSum() - queuedSplitsInfo.getWeightSum(),
-                    ImmutableSet.of());
+                    abandonedRemoteSources);
+        }
+
+        /**
+         * Reports that the task stopped reading the given remote sources before it learned about all their tasks.
+         */
+        public void abandonRemoteSources(Set<PlanNodeId> remoteSources)
+        {
+            setAbandonedRemoteSources(remoteSources);
+            TaskStatus taskStatus = getTaskStatus();
+            taskStatusListeners.forEach(listener -> listener.stateChanged(taskStatus));
+        }
+
+        /**
+         * Sets the remote sources reported by the next task status, without notifying the listeners.
+         */
+        public synchronized void setAbandonedRemoteSources(Set<PlanNodeId> remoteSources)
+        {
+            abandonedRemoteSources = ImmutableSet.copyOf(remoteSources);
         }
 
         private synchronized void updateSplitQueueSpace()
@@ -435,6 +459,7 @@ public class MockRemoteTaskFactory
         @Override
         public void addStateChangeListener(StateChangeListener<TaskStatus> stateChangeListener)
         {
+            taskStatusListeners.add(stateChangeListener);
             taskStateMachine.addStateChangeListener(_ -> stateChangeListener.stateChanged(getTaskStatus()));
         }
 
