@@ -20,6 +20,7 @@ import io.trino.plugin.deltalake.DeltaLakeMetadata;
 import io.trino.plugin.deltalake.DeltaLakeMetadataFactory;
 import io.trino.plugin.deltalake.DeltaLakeTableCredentials;
 import io.trino.plugin.deltalake.LocatedTableHandle;
+import io.trino.plugin.deltalake.statistics.CachingTableStatisticsProvider;
 import io.trino.plugin.deltalake.statistics.ExtendedStatisticsAccess;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorAccessControl;
@@ -55,12 +56,14 @@ public class DropExtendedStatsProcedure
 
     private final DeltaLakeMetadataFactory metadataFactory;
     private final ExtendedStatisticsAccess statsAccess;
+    private final CachingTableStatisticsProvider tableStatisticsProvider;
 
     @Inject
-    public DropExtendedStatsProcedure(DeltaLakeMetadataFactory metadataFactory, ExtendedStatisticsAccess statsAccess)
+    public DropExtendedStatsProcedure(DeltaLakeMetadataFactory metadataFactory, ExtendedStatisticsAccess statsAccess, CachingTableStatisticsProvider tableStatisticsProvider)
     {
         this.metadataFactory = requireNonNull(metadataFactory, "metadataFactory");
         this.statsAccess = requireNonNull(statsAccess, "statsAccess");
+        this.tableStatisticsProvider = requireNonNull(tableStatisticsProvider, "tableStatisticsProvider is null");
     }
 
     @Override
@@ -90,6 +93,7 @@ public class DropExtendedStatsProcedure
             }
             accessControl.checkCanInsertIntoTable(null, name, Optional.empty());
             statsAccess.deleteExtendedStatistics(session, name, tableHandle.location(), metadata.getTableCredentials(session, tableHandle).map(DeltaLakeTableCredentials.class::cast));
+            tableStatisticsProvider.invalidateCache(name, Optional.of(tableHandle.location()));
         }
     }
 }
