@@ -91,6 +91,7 @@ final class TestDeltaLakeJmx
                     'io.trino.plugin.hive.metastore.thrift:name=delta_thrift,type=thriftmetastorestats',
                     'io.trino.plugin.base.metrics:catalog=delta_thrift,name=delta_thrift,type=fileformatdatasourcestats',
                     'trino.plugin.deltalake.metastore:catalog=delta_thrift,name=delta_thrift,type=deltalaketablemetadatascheduler',
+                    'trino.plugin.deltalake.statistics:catalog=delta_thrift,name=delta_thrift,type=cachingtablestatisticsprovider',
                     'trino.plugin.deltalake.transactionlog:catalog=delta_thrift,name=delta_thrift,type=transactionlogaccess'
                 """);
     }
@@ -109,6 +110,7 @@ final class TestDeltaLakeJmx
                     'io.trino.plugin.hive.metastore.glue:name=delta_glue,type=gluemetastorestats',
                     'io.trino.plugin.base.metrics:catalog=delta_glue,name=delta_glue,type=fileformatdatasourcestats',
                     'trino.plugin.deltalake.metastore:catalog=delta_glue,name=delta_glue,type=deltalaketablemetadatascheduler',
+                    'trino.plugin.deltalake.statistics:catalog=delta_glue,name=delta_glue,type=cachingtablestatisticsprovider',
                     'trino.plugin.deltalake.transactionlog:catalog=delta_glue,name=delta_glue,type=transactionlogaccess'
                 """);
     }
