@@ -13,7 +13,6 @@
  */
 package io.trino.plugin.deltalake;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.google.common.base.Throwables;
 import com.google.common.base.VerifyException;
 import com.google.common.collect.Comparators;
@@ -171,6 +170,7 @@ import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.VarcharType;
+import tools.jackson.core.JacksonException;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -179,6 +179,7 @@ import java.net.URISyntaxException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Collection;
 import java.util.Collections;
@@ -212,7 +213,6 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Sets.difference;
-import static com.google.common.primitives.Ints.max;
 import static io.airlift.units.DataSize.Unit.BYTE;
 import static io.trino.filesystem.Locations.appendPath;
 import static io.trino.filesystem.Locations.areDirectoryLocationsEquivalent;
@@ -559,11 +559,6 @@ public class DeltaLakeMetadata
         this.tableCredentialsProvider = requireNonNull(tableCredentialsProvider, "tableCredentialsProvider is null");
     }
 
-    private TableSnapshot getSnapshot(ConnectorSession session, DeltaLakeTableHandle table)
-    {
-        return getSnapshot(session, table, Optional.of(table.getReadVersion()));
-    }
-
     public TableSnapshot getSnapshot(ConnectorSession session, DeltaMetastoreTable metastoreTable, Optional<Long> atVersion)
     {
         SchemaTableName tableName = metastoreTable.schemaTableName();
@@ -579,22 +574,29 @@ public class DeltaLakeMetadata
                         resolveLastCheckpoint(tableName, fileSystemFactory.create(session, tableCredentials), metastoreTable.location())));
     }
 
-    public TableSnapshot getSnapshot(ConnectorSession session, DeltaLakeTableHandle tableHandle, Optional<Long> atVersion)
+    public TableSnapshot getSnapshot(ConnectorSession session, DeltaLakeTableHandle tableHandle)
     {
         SchemaTableName tableName = tableHandle.getSchemaTableName();
         Optional<DeltaLakeTableCredentials> tableCredentials = getTableCredentials(tableHandle.toCredentialsHandle());
+        long readVersion = tableHandle.getReadVersion();
         return getSnapshot(
                 tableName,
-                atVersion,
-                () -> transactionLogAccess.loadSnapshot(
-                        session,
-                        tableHandle,
-                        tableCredentials,
-                        atVersion,
-                        resolveLastCheckpoint(
-                                tableName,
-                                fileSystemFactory.create(session, tableCredentials),
-                                tableHandle.getLocation())));
+                Optional.of(readVersion),
+                () -> {
+                    Optional<LastCheckpoint> lastCheckpoint = resolveLastCheckpoint(
+                            tableName,
+                            fileSystemFactory.create(session, tableCredentials),
+                            tableHandle.getLocation());
+                    if (!tableHandle.isTimeTravel()) {
+                        // The read version is the latest version at analysis time, so the cached latest snapshot
+                        // can serve it, unless the table changed since then
+                        TableSnapshot latestSnapshot = transactionLogAccess.loadSnapshot(session, tableHandle, tableCredentials, Optional.empty(), lastCheckpoint);
+                        if (latestSnapshot.getVersion() == readVersion) {
+                            return latestSnapshot;
+                        }
+                    }
+                    return transactionLogAccess.loadSnapshot(session, tableHandle, tableCredentials, Optional.of(readVersion), lastCheckpoint);
+                });
     }
 
     private Optional<LastCheckpoint> resolveLastCheckpoint(SchemaTableName tableName, TrinoFileSystem fileSystem, String tableLocation)
@@ -658,9 +660,8 @@ public class DeltaLakeMetadata
                     ? (long) version.getVersion()
                     : ((LongTimestamp) version.getVersion()).getEpochMicros();
             long epochMillisUtc = floorDiv(epochMicrosUtc, MICROSECONDS_PER_MILLISECOND);
-            long epochMillis = Instant.ofEpochMilli(epochMillisUtc)
-                    .atOffset(ZoneOffset.UTC)
-                    .atZoneSameInstant(session.getTimeZoneKey().getZoneId())
+            long epochMillis = LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMillisUtc), ZoneOffset.UTC)
+                    .atZone(session.getTimeZoneKey().getZoneId())
                     .toInstant()
                     .toEpochMilli();
             return findSnapshotIdAsOfTime(fileSystem, tableLocation, epochMillis, executor);
@@ -827,7 +828,6 @@ public class DeltaLakeMetadata
             return null;
         }
         DeltaMetastoreTable table = convertToDeltaMetastoreTable(metastoreTable.get());
-        boolean managed = table.managed();
 
         String tableLocation = table.location();
         Optional<DeltaLakeTableCredentials> tableCredentials = getTableCredentials(table);
@@ -839,7 +839,7 @@ public class DeltaLakeMetadata
         }
         catch (TrinoException e) {
             if (e.getErrorCode().equals(DELTA_LAKE_INVALID_SCHEMA.toErrorCode())) {
-                return new CorruptedDeltaLakeTableHandle(tableName, table.catalogOwned(), table.managed(), tableLocation, e);
+                return new CorruptedDeltaLakeTableHandle(tableName, table.catalogOwned(), table.tableType(), tableLocation, e);
             }
             throw e;
         }
@@ -866,7 +866,7 @@ public class DeltaLakeMetadata
         return new DeltaLakeTableHandle(
                 tableName.getSchemaName(),
                 tableName.getTableName(),
-                managed,
+                table.tableType(),
                 tableLocation,
                 metadataEntry,
                 protocolEntry,
@@ -1114,7 +1114,7 @@ public class DeltaLakeMetadata
 
     private Stream<TableInfo> streamTables(ConnectorSession session, Optional<String> optionalSchemaName)
     {
-        List<Callable<List<TableInfo>>> tasks = optionalSchemaName.map(Collections::singletonList)
+        List<Callable<List<TableInfo>>> tasks = optionalSchemaName.map(List::of)
                 .orElseGet(() -> listSchemaNames(session))
                 .stream()
                 .map(schemaName -> (Callable<List<TableInfo>>) () -> metastore.getAllTables(schemaName))
@@ -1508,7 +1508,7 @@ public class DeltaLakeMetadata
                 throw new TrinoException(GENERIC_USER_ERROR, format("The provided location '%s' does not match the existing table location '%s'", location, currentLocation));
             }
             location = currentLocation;
-            external = !tableHandle.isManaged();
+            external = !tableHandle.tableType().isManaged();
         }
 
         if (location == null) {
@@ -1703,7 +1703,7 @@ public class DeltaLakeMetadata
                 throw new TrinoException(GENERIC_USER_ERROR, format("The provided location '%s' does not match the existing table location '%s'", location, currentLocation));
             }
             location = currentLocation;
-            external = !handle.isManaged();
+            external = !handle.tableType().isManaged();
         }
         if (location == null) {
             location = getTableLocation(schema, tableName);
@@ -1839,6 +1839,9 @@ public class DeltaLakeMetadata
 
     private void validateTableForReplaceOperation(DeltaLakeTableHandle tableHandle, ConnectorTableMetadata existingTableMetadata, ConnectorTableMetadata newTableMetadata)
     {
+        // Replace keeps the table's existing protocol, so the existing table must be writable
+        checkWriteSupported(tableHandle);
+
         if (isAppendOnly(tableHandle.getMetadataEntry(), tableHandle.getProtocolEntry())) {
             throw new TrinoException(NOT_SUPPORTED, "Cannot replace a table when '" + APPEND_ONLY_CONFIGURATION_KEY + "' is set to true");
         }
@@ -2233,6 +2236,9 @@ public class DeltaLakeMetadata
         checkUnsupportedWriterFeatures(protocolEntry);
 
         checkSupportedWriterVersion(table);
+        if (!getGeneratedColumnExpressions(metadataEntry).isEmpty()) {
+            throw new TrinoException(NOT_SUPPORTED, "Cannot drop column from table with generated columns");
+        }
         ColumnMappingMode columnMappingMode = getColumnMappingMode(metadataEntry, protocolEntry);
         if (columnMappingMode != ColumnMappingMode.NAME && columnMappingMode != ColumnMappingMode.ID) {
             throw new TrinoException(NOT_SUPPORTED, "Cannot drop column from table using column mapping mode " + columnMappingMode);
@@ -2318,6 +2324,9 @@ public class DeltaLakeMetadata
         checkSupportedWriterVersion(table);
         if (changeDataFeedEnabled(table.getMetadataEntry(), protocolEntry).orElse(false)) {
             throw new TrinoException(NOT_SUPPORTED, "Cannot rename column when change data feed is enabled");
+        }
+        if (!getGeneratedColumnExpressions(table.getMetadataEntry()).isEmpty()) {
+            throw new TrinoException(NOT_SUPPORTED, "Cannot rename column in table with generated columns");
         }
 
         MetadataEntry metadataEntry = table.getMetadataEntry();
@@ -2411,7 +2420,6 @@ public class DeltaLakeMetadata
     }
 
     private static void appendAddFileEntries(TransactionLogWriter transactionLogWriter, List<DataFileInfo> dataFileInfos, List<String> partitionColumnNames, List<String> originalColumnNames, boolean dataChange)
-            throws JsonProcessingException
     {
         appendAddFileEntries(transactionLogWriter, dataFileInfos, partitionColumnNames, originalColumnNames, dataChange, Optional.empty());
     }
@@ -2423,7 +2431,6 @@ public class DeltaLakeMetadata
             List<String> originalColumnNames,
             boolean dataChange,
             Optional<String> cloneSourceLocation)
-            throws JsonProcessingException
     {
         Map<String, String> toOriginalColumnNames = originalColumnNames.stream()
                 .collect(toImmutableMap(name -> name.toLowerCase(ENGLISH), identity()));
@@ -3539,7 +3546,7 @@ public class DeltaLakeMetadata
         DeltaLakeTableHandle handle = checkValidTableHandle(tableHandle);
         DeltaMetastoreTable table = metastore.getTable(handle.getSchemaName(), handle.getTableName())
                 .orElseThrow(() -> new TableNotFoundException(handle.getSchemaTableName()));
-        if (table.managed() && !allowManagedTableRename) {
+        if (table.tableType().isManaged() && !allowManagedTableRename) {
             throw new TrinoException(NOT_SUPPORTED, "Renaming managed tables is not allowed with current metastore configuration");
         }
         metastore.renameTable(handle.getSchemaTableName(), newTableName);
@@ -3579,12 +3586,14 @@ public class DeltaLakeMetadata
         if (!unsupportedProperties.isEmpty()) {
             throw new TrinoException(NOT_SUPPORTED, "The following properties cannot be updated: " + String.join(", ", unsupportedProperties));
         }
+        checkSupportedWriterVersion(handle);
+        checkUnsupportedWriterFeatures(handle.getProtocolEntry());
 
         ProtocolEntry currentProtocolEntry = handle.getProtocolEntry();
+        ProtocolEntry.Builder protocolEntryBuilder = ProtocolEntry.builder(currentProtocolEntry);
 
         long createdTime = Instant.now().toEpochMilli();
 
-        int requiredWriterVersion = currentProtocolEntry.minWriterVersion();
         Map<String, String> configuration = new HashMap<>(handle.getMetadataEntry().getConfiguration());
         boolean metadataUpdated = false;
         if (properties.containsKey(CHANGE_DATA_FEED_ENABLED_PROPERTY)) {
@@ -3596,7 +3605,7 @@ public class DeltaLakeMetadata
                 if (!conflicts.isEmpty()) {
                     throw new TrinoException(NOT_SUPPORTED, "Unable to enable change data feed because table contains %s columns".formatted(conflicts));
                 }
-                requiredWriterVersion = max(requiredWriterVersion, CDF_SUPPORTED_WRITER_VERSION);
+                protocolEntryBuilder.enableChangeDataFeed();
             }
             configuration.put(DELTA_CHANGE_DATA_FEED_ENABLED_PROPERTY, String.valueOf(changeDataFeedEnabled));
             metadataUpdated = true;
@@ -3614,10 +3623,8 @@ public class DeltaLakeMetadata
         long readVersion = handle.getReadVersion();
         long commitVersion = readVersion + 1;
 
-        Optional<ProtocolEntry> protocolEntry = Optional.empty();
-        if (requiredWriterVersion != currentProtocolEntry.minWriterVersion()) {
-            protocolEntry = Optional.of(new ProtocolEntry(currentProtocolEntry.minReaderVersion(), requiredWriterVersion, currentProtocolEntry.readerFeatures(), currentProtocolEntry.writerFeatures()));
-        }
+        ProtocolEntry newProtocolEntry = protocolEntryBuilder.build();
+        Optional<ProtocolEntry> protocolEntry = newProtocolEntry.equals(currentProtocolEntry) ? Optional.empty() : Optional.of(newProtocolEntry);
 
         try {
             TransactionLogWriter transactionLogWriter = transactionLogWriterFactory.createWriter(session, handle, getTableCredentials(handle.toCredentialsHandle()));
@@ -3799,7 +3806,7 @@ public class DeltaLakeMetadata
         DeltaLakeTableHandle newHandle = new DeltaLakeTableHandle(
                 tableName.getSchemaName(),
                 tableName.getTableName(),
-                tableHandle.isManaged(),
+                tableHandle.tableType(),
                 tableHandle.getLocation(),
                 tableHandle.getMetadataEntry(),
                 tableHandle.getProtocolEntry(),
@@ -4097,7 +4104,7 @@ public class DeltaLakeMetadata
         DeltaLakeTableHandle newHandle = new DeltaLakeTableHandle(
                 handle.getSchemaTableName().getSchemaName(),
                 handle.getSchemaTableName().getTableName(),
-                handle.isManaged(),
+                handle.tableType(),
                 handle.getLocation(),
                 metadata,
                 handle.getProtocolEntry(),
@@ -4319,7 +4326,7 @@ public class DeltaLakeMetadata
                     addFileEntry.getTags(),
                     addFileEntry.getDeletionVector());
         }
-        catch (JsonProcessingException e) {
+        catch (JacksonException e) {
             throw new TrinoException(GENERIC_INTERNAL_ERROR, "Statistics serialization error", e);
         }
     }

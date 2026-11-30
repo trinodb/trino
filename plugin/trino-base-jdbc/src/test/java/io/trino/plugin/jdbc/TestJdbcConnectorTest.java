@@ -20,6 +20,7 @@ import io.trino.testing.QueryRunner;
 import io.trino.testing.TestingConnectorBehavior;
 import io.trino.testing.sql.JdbcSqlExecutor;
 import io.trino.testing.sql.TestTable;
+import org.assertj.core.error.AssertJMultipleFailuresError;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
@@ -34,6 +35,7 @@ import static io.trino.plugin.jdbc.H2QueryRunner.createH2QueryRunner;
 import static io.trino.plugin.jdbc.TypeHandlingJdbcSessionProperties.UNSUPPORTED_TYPE_HANDLING;
 import static io.trino.plugin.jdbc.UnsupportedTypeHandling.CONVERT_TO_VARCHAR;
 import static io.trino.plugin.jdbc.UnsupportedTypeHandling.IGNORE;
+import static io.trino.spi.StandardErrorCode.AMBIGUOUS_COLUMN_NAME;
 import static io.trino.spi.connector.ConnectorMetadata.MODIFYING_ROWS_MESSAGE;
 import static java.lang.String.format;
 import static java.util.Locale.ENGLISH;
@@ -139,10 +141,59 @@ public class TestJdbcConnectorTest
 
     @Test
     @Override
+    public void testCharPushdownCorrectness()
+    {
+        // TODO Correctness issue: char ranges are pushed down, but H2 compares char values without padding
+        assertThatThrownBy(super::testCharPushdownCorrectness)
+                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(4))
+                .hasMessageContaining("[Incorrect results for v <= CHAR 'a']")
+                .hasMessageContaining("[Incorrect results for v > CHAR 'a']")
+                .hasMessageContaining("[Incorrect results for v >= CHAR 'a']")
+                .hasMessageContaining("[Incorrect results for v BETWEEN CHAR 'a' AND CHAR 'b']");
+    }
+
+    @Test
+    @Override
+    public void testDeleteWithCharPushdownCorrectness()
+    {
+        // TODO Correctness issue: char ranges are pushed down, but H2 compares char values without padding
+        assertThatThrownBy(super::testDeleteWithCharPushdownCorrectness)
+                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(4))
+                .hasMessageContaining("[Incorrect results for v <= CHAR 'a']")
+                .hasMessageContaining("[Incorrect results for v > CHAR 'a']")
+                .hasMessageContaining("[Incorrect results for v >= CHAR 'a']")
+                .hasMessageContaining("[Incorrect results for v BETWEEN CHAR 'a' AND CHAR 'b']");
+    }
+
+    @Test
+    @Override
     public void testDeleteWithLike()
     {
         assertThatThrownBy(super::testDeleteWithLike)
                 .hasStackTraceContaining("TrinoException: " + MODIFYING_ROWS_MESSAGE);
+    }
+
+    @Test
+    public void testColumnsDifferingOnlyInCase()
+    {
+        try (TestTable table = new TestTable(
+                onRemoteDatabase(),
+                "tpch.test_columns_differing_only_in_case",
+                "(\"Foo\" bigint, \"foo\" bigint)",
+                ImmutableList.of("1, 2"))) {
+            for (String sql : ImmutableList.of(
+                    "SELECT * FROM " + table.getName(),
+                    "ALTER TABLE " + table.getName() + " DROP COLUMN \"Foo\"",
+                    "ALTER TABLE " + table.getName() + " RENAME COLUMN \"Foo\" TO bar")) {
+                assertThat(query(sql))
+                        .failure()
+                        .hasErrorCode(AMBIGUOUS_COLUMN_NAME)
+                        .hasMessage("Table %s has multiple columns with the same name after lower-case normalization: 'Foo' and 'foo'", table.getName());
+            }
+
+            onRemoteDatabase().execute("ALTER TABLE " + table.getName() + " RENAME COLUMN \"Foo\" TO bar");
+            assertQuery("SELECT bar, foo FROM " + table.getName(), "VALUES (1, 2)");
+        }
     }
 
     @Test

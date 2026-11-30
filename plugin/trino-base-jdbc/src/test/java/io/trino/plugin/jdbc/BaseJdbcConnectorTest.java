@@ -1068,6 +1068,19 @@ public abstract class BaseJdbcConnectorTest
     }
 
     @Test
+    public void testProjectionPushdownWithLocalBinding()
+    {
+        // NULLIF with a non-trivial first operand binds the operand to a local variable
+        assertQuery(
+                "SELECT NULLIF(CASE WHEN regionkey = 0 THEN nationkey ELSE regionkey END, 1) FROM nation",
+                "SELECT NULLIF(CASE WHEN regionkey = 0 THEN nationkey ELSE regionkey END, 1) FROM nation");
+        // BETWEEN SYMMETRIC binds a non-trivial value to a local variable
+        assertQuery(
+                "SELECT nationkey + 1 BETWEEN SYMMETRIC regionkey AND 10 FROM nation",
+                "SELECT (nationkey + 1 BETWEEN regionkey AND 10) OR (nationkey + 1 BETWEEN 10 AND regionkey) FROM nation");
+    }
+
+    @Test
     public void testCaseSensitiveTopNPushdown()
     {
         if (!hasBehavior(SUPPORTS_TOPN_PUSHDOWN)) {
@@ -2343,13 +2356,16 @@ public abstract class BaseJdbcConnectorTest
 
         assertUpdate("CREATE TABLE " + schemaTableName + "(a int)");
         try {
-            assertUpdate("CALL system.execute('INSERT INTO " + schemaTableName + " VALUES (1)')");
+            assertThat(query("CALL system.execute('INSERT INTO " + schemaTableName + " VALUES (1)')"))
+                    .matches("VALUES (VARCHAR 'row_count', BIGINT '1')");
             assertQuery("SELECT * FROM " + schemaTableName, "VALUES 1");
 
-            assertUpdate("CALL system.execute('UPDATE " + schemaTableName + " SET a = 2')");
+            assertThat(query("CALL system.execute('UPDATE " + schemaTableName + " SET a = 2')"))
+                    .matches("VALUES (VARCHAR 'row_count', BIGINT '1')");
             assertQuery("SELECT * FROM " + schemaTableName, "VALUES 2");
 
-            assertUpdate("CALL system.execute('DELETE FROM " + schemaTableName + "')");
+            assertThat(query("CALL system.execute('DELETE FROM " + schemaTableName + "')"))
+                    .matches("VALUES (VARCHAR 'row_count', BIGINT '1')");
             assertQueryReturnsEmptyResult("SELECT * FROM " + schemaTableName);
 
             assertUpdate("EXECUTE IMMEDIATE 'CALL system.execute(?)' USING 'DROP TABLE " + schemaTableName + "'");

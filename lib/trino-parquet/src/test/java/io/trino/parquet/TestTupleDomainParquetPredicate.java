@@ -15,6 +15,7 @@ package io.trino.parquet;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.math.LongMath;
 import io.airlift.log.Logging;
 import io.airlift.slice.Slice;
@@ -48,6 +49,7 @@ import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.internal.column.columnindex.BoundaryOrder;
 import org.apache.parquet.internal.column.columnindex.ColumnIndex;
 import org.apache.parquet.internal.column.columnindex.ColumnIndexBuilder;
+import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit;
 import org.apache.parquet.schema.PrimitiveType;
@@ -57,6 +59,7 @@ import org.joda.time.DateTimeZone;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.nio.ByteBuffer;
@@ -67,7 +70,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
+import java.util.Random;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.log.Level.ERROR;
@@ -93,7 +96,9 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimeType.TIME_MICROS;
 import static io.trino.spi.type.TimestampType.MAX_SHORT_PRECISION;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
 import static io.trino.spi.type.TimestampType.createTimestampType;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_SECOND;
@@ -101,6 +106,9 @@ import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
 import static io.trino.spi.type.Timestamps.round;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.UuidType.UUID;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static java.lang.Float.NaN;
@@ -109,8 +117,6 @@ import static java.lang.Math.toIntExact;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.time.temporal.ChronoField.MICRO_OF_SECOND;
 import static java.util.Arrays.asList;
-import static java.util.Collections.singletonList;
-import static java.util.Collections.singletonMap;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.decimalType;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
@@ -136,9 +142,34 @@ public class TestTupleDomainParquetPredicate
     private static final ParquetDataSourceId ID = new ParquetDataSourceId("testFile");
 
     @Test
+    public void testBinaryBloomFilterMembership()
+    {
+        Random random = new Random(0);
+        BloomFilter bloomFilter = new BlockSplitBloomFilter(16 * 1024);
+        for (int length = 0; length <= 1024; length++) {
+            byte[] bytes = new byte[length + 11];
+            random.nextBytes(bytes);
+            Slice value = Slices.wrappedBuffer(bytes, 7, length);
+            long hash = bloomFilter.hash(Binary.fromConstantByteArray(value.getBytes()));
+            for (Type type : List.of(VARCHAR, VARBINARY)) {
+                assertThat(checkInBloomFilter(bloomFilter, value, type)).isEqualTo(bloomFilter.findHash(hash));
+            }
+            if (length == 16) {
+                assertThat(checkInBloomFilter(bloomFilter, value, UUID)).isEqualTo(bloomFilter.findHash(hash));
+            }
+            bloomFilter.insertHash(hash);
+            assertThat(checkInBloomFilter(bloomFilter, value, VARCHAR)).isTrue();
+            assertThat(checkInBloomFilter(bloomFilter, value, VARBINARY)).isTrue();
+            if (length == 16) {
+                assertThat(checkInBloomFilter(bloomFilter, value, UUID)).isTrue();
+            }
+        }
+    }
+
+    @Test
     public void testNaNBloomFilterMembership()
     {
-        BlockSplitBloomFilter bloom = new BlockSplitBloomFilter(1024);
+        BloomFilter bloom = new BlockSplitBloomFilter(1024);
         // Empty bits cannot prove NaN absence: producers may hash a different payload.
         assertThat(checkInBloomFilter(bloom, Double.NaN, DOUBLE)).isTrue();
         assertThat(checkInBloomFilter(bloom, Double.longBitsToDouble(0x7FF0000000000001L), DOUBLE)).isTrue();
@@ -161,19 +192,7 @@ public class TestTupleDomainParquetPredicate
             ColumnDescriptor nanColumn = new ColumnDescriptor(new String[] {"nan"}, Types.required(type.equals(DOUBLE) ? PrimitiveTypeName.DOUBLE : FLOAT).named("nan"), 0, 0);
             ColumnDescriptor otherColumn = new ColumnDescriptor(new String[] {"other"}, Types.required(INT64).named("other"), 0, 0);
             List<ColumnPath> requested = new ArrayList<>();
-            BloomFilterStore store = new BloomFilterStore(
-                    new TestingParquetDataSource(EMPTY_SLICE, ParquetReaderOptions.defaultOptions()),
-                    new BlockMetadata(0, 10, List.of()),
-                    Set.of(),
-                    Optional.empty())
-            {
-                @Override
-                public Optional<BloomFilter> getBloomFilter(ColumnPath columnPath)
-                {
-                    requested.add(columnPath);
-                    return Optional.of(new BlockSplitBloomFilter(1024));
-                }
-            };
+            BloomFilterStore store = recordingBloomFilterStore(requested, new BlockSplitBloomFilter(1024));
             TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(
                     withColumnDomains(ImmutableMap.of(nanColumn, domain)), List.of(nanColumn), UTC);
             assertThat(predicate.matches(store, 256)).isTrue();
@@ -185,6 +204,62 @@ public class TestTupleDomainParquetPredicate
             assertThat(predicate.matches(store, 256)).isFalse();
             assertThat(requested).containsExactly(ColumnPath.get(otherColumn.getPath()));
         }
+    }
+
+    @Test
+    public void testBloomFilterForExpandedDateRange()
+            throws Exception
+    {
+        ColumnDescriptor column = new ColumnDescriptor(new String[] {"date"}, Types.required(INT32).named("date"), 0, 0);
+        TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(
+                withColumnDomains(ImmutableMap.of(column, create(ValueSet.ofRanges(range(DATE, 10L, true, 12L, true)), false))), ImmutableList.of(column), UTC);
+        List<ColumnPath> requested = new ArrayList<>();
+        assertThat(predicate.matches(recordingBloomFilterStore(requested, intBloomFilter(11)), 256)).isTrue();
+        assertThat(predicate.matches(recordingBloomFilterStore(requested, intBloomFilter(20)), 256)).isFalse();
+        assertThat(requested).hasSize(2);
+    }
+
+    @Test
+    public void testSkipBloomFilterForUnsupportedType()
+            throws Exception
+    {
+        ColumnDescriptor column = new ColumnDescriptor(new String[] {"column"}, Types.required(INT64).named("column"), 0, 0);
+        for (Domain domain : ImmutableList.of(
+                singleValue(TIMESTAMP_MICROS, 42L),
+                singleValue(TIME_MICROS, 42_000_000L),
+                singleValue(createDecimalType(10, 2), 42L),
+                singleValue(BOOLEAN, true))) {
+            List<ColumnPath> requested = new ArrayList<>();
+            TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(
+                    withColumnDomains(ImmutableMap.of(column, domain)), ImmutableList.of(column), UTC);
+            assertThat(predicate.matches(recordingBloomFilterStore(requested, new BlockSplitBloomFilter(1024)), 256)).isTrue();
+            assertThat(requested).isEmpty();
+        }
+    }
+
+    private static BloomFilterStore recordingBloomFilterStore(List<ColumnPath> requested, BloomFilter bloomFilter)
+            throws IOException
+    {
+        return new BloomFilterStore(
+                new TestingParquetDataSource(EMPTY_SLICE, ParquetReaderOptions.defaultOptions()),
+                new BlockMetadata(0, 10, ImmutableList.of()),
+                ImmutableSet.of(),
+                Optional.empty())
+        {
+            @Override
+            public Optional<BloomFilter> getBloomFilter(ColumnPath columnPath)
+            {
+                requested.add(columnPath);
+                return Optional.of(bloomFilter);
+            }
+        };
+    }
+
+    private static BloomFilter intBloomFilter(int value)
+    {
+        BloomFilter bloomFilter = new BlockSplitBloomFilter(1024);
+        bloomFilter.insertHash(bloomFilter.hash(value));
+        return bloomFilter;
     }
 
     @Test
@@ -751,7 +826,7 @@ public class TestTupleDomainParquetPredicate
         String value = "Test";
         ColumnDescriptor column = createColumnDescriptor(BINARY, "VarcharColumn");
         TupleDomain<ColumnDescriptor> effectivePredicate = getEffectivePredicate(column, createVarcharType(255), utf8Slice(value));
-        TupleDomainParquetPredicate parquetPredicate = new TupleDomainParquetPredicate(effectivePredicate, singletonList(column), UTC);
+        TupleDomainParquetPredicate parquetPredicate = new TupleDomainParquetPredicate(effectivePredicate, List.of(column), UTC);
         PrimitiveType type = column.getPrimitiveType();
         Statistics<?> stats = Statistics.getBuilderForReading(type)
                 .withMin(value.getBytes(UTF_8))
@@ -777,7 +852,7 @@ public class TestTupleDomainParquetPredicate
         ColumnDescriptor column = createColumnDescriptor(INT32, "Test column");
         TupleDomain<ColumnDescriptor> effectivePredicate = TupleDomain.withColumnDomains(ImmutableMap.of(
                 column, Domain.create(ValueSet.of(typeForParquetInt32, 42L, 43L, 44L, 112L), false)));
-        TupleDomainParquetPredicate parquetPredicate = new TupleDomainParquetPredicate(effectivePredicate, singletonList(column), UTC);
+        TupleDomainParquetPredicate parquetPredicate = new TupleDomainParquetPredicate(effectivePredicate, List.of(column), UTC);
 
         assertThat(parquetPredicate.getIndexLookupCandidates(ImmutableMap.of(column, 2L), ImmutableMap.of(column, intColumnStats(32, 42)), ID))
                 .isEqualTo(Optional.of(ImmutableList.of(column)));
@@ -793,7 +868,7 @@ public class TestTupleDomainParquetPredicate
         ColumnDescriptor column = new ColumnDescriptor(new String[] {"path"}, Types.optional(INT64).named("Test column"), 0, 0);
         TupleDomain<ColumnDescriptor> effectivePredicate = TupleDomain.withColumnDomains(ImmutableMap.of(
                 column, Domain.create(ValueSet.of(BIGINT, 42L, 43L, 44L, 404L), false)));
-        TupleDomainParquetPredicate parquetPredicate = new TupleDomainParquetPredicate(effectivePredicate, singletonList(column), UTC);
+        TupleDomainParquetPredicate parquetPredicate = new TupleDomainParquetPredicate(effectivePredicate, List.of(column), UTC);
 
         assertThat(parquetPredicate.getIndexLookupCandidates(ImmutableMap.of(column, 2L), ImmutableMap.of(column, longColumnStats(32, 42)), ID))
                 .isEqualTo(Optional.of(ImmutableList.of(column)));
@@ -806,14 +881,14 @@ public class TestTupleDomainParquetPredicate
     {
         ColumnDescriptor column = new ColumnDescriptor(new String[] {"path"}, Types.optional(BINARY).named("Test column"), 0, 0);
         TupleDomain<ColumnDescriptor> effectivePredicate = getEffectivePredicate(column, createVarcharType(255), EMPTY_SLICE);
-        TupleDomainParquetPredicate parquetPredicate = new TupleDomainParquetPredicate(effectivePredicate, singletonList(column), UTC);
+        TupleDomainParquetPredicate parquetPredicate = new TupleDomainParquetPredicate(effectivePredicate, List.of(column), UTC);
         DictionaryPage page = new DictionaryPage(Slices.wrappedBuffer(new byte[] {0, 0, 0, 0}), 1, PLAIN_DICTIONARY);
         assertThat(parquetPredicate.matches(new DictionaryDescriptor(column, true, Optional.of(page)))).isTrue();
         assertThat(parquetPredicate.matches(new DictionaryDescriptor(column, false, Optional.of(page)))).isTrue();
 
         effectivePredicate = withColumnDomains(ImmutableMap.of(
                 column, singleValue(createVarcharType(255), Slices.utf8Slice("abc"), true)));
-        parquetPredicate = new TupleDomainParquetPredicate(effectivePredicate, singletonList(column), UTC);
+        parquetPredicate = new TupleDomainParquetPredicate(effectivePredicate, List.of(column), UTC);
         assertThat(parquetPredicate.matches(new DictionaryDescriptor(column, true, Optional.of(page)))).isTrue();
         assertThat(parquetPredicate.matches(new DictionaryDescriptor(column, false, Optional.of(page)))).isFalse();
     }
@@ -830,24 +905,24 @@ public class TestTupleDomainParquetPredicate
 
         // only non-nulls allowed
         predicate = new TupleDomainParquetPredicate(
-                withColumnDomains(singletonMap(descriptor, notNull(type))),
-                singletonList(column),
+                withColumnDomains(Map.of(descriptor, notNull(type))),
+                List.of(column),
                 UTC);
         assertThat(predicate.matches(new DictionaryDescriptor(column, true, Optional.of(dictionary)))).isFalse();
         assertThat(predicate.matches(new DictionaryDescriptor(column, false, Optional.of(dictionary)))).isFalse();
 
         // only nulls allowed
         predicate = new TupleDomainParquetPredicate(
-                withColumnDomains(singletonMap(descriptor, onlyNull(type))),
-                singletonList(column),
+                withColumnDomains(Map.of(descriptor, onlyNull(type))),
+                List.of(column),
                 UTC);
         assertThat(predicate.matches(new DictionaryDescriptor(column, true, Optional.of(dictionary)))).isTrue();
         assertThat(predicate.matches(new DictionaryDescriptor(column, false, Optional.of(dictionary)))).isFalse();
 
         // mixed non-nulls and nulls allowed
         predicate = new TupleDomainParquetPredicate(
-                withColumnDomains(singletonMap(descriptor, singleValue(type, EMPTY_SLICE, true))),
-                singletonList(column),
+                withColumnDomains(Map.of(descriptor, singleValue(type, EMPTY_SLICE, true))),
+                List.of(column),
                 UTC);
         assertThat(predicate.matches(new DictionaryDescriptor(column, true, Optional.of(dictionary)))).isTrue();
         assertThat(predicate.matches(new DictionaryDescriptor(column, false, Optional.of(dictionary)))).isFalse();
@@ -863,7 +938,7 @@ public class TestTupleDomainParquetPredicate
                 columnA, Domain.create(ValueSet.of(BIGINT, 42L, 43L, 44L, 404L), false),
                 columnB, Domain.create(ValueSet.ofRanges(range(BIGINT, 42L, true, 404L, true)), false)));
 
-        TupleDomainParquetPredicate parquetPredicate = new TupleDomainParquetPredicate(effectivePredicate, singletonList(columnA), UTC);
+        TupleDomainParquetPredicate parquetPredicate = new TupleDomainParquetPredicate(effectivePredicate, List.of(columnA), UTC);
         assertThat(parquetPredicate.getIndexLookupCandidates(
                 ImmutableMap.of(columnA, 2L, columnB, 2L),
                 ImmutableMap.of(columnA, longColumnStats(32, 42), columnB, longColumnStats(42, 500)),
@@ -931,6 +1006,22 @@ public class TestTupleDomainParquetPredicate
                         true));
     }
 
+    @Test
+    public void testColumnIndexWithOnlyNullPagesAndNoNullsCount()
+            throws Exception
+    {
+        ColumnIndex columnIndex = ColumnIndexBuilder.build(
+                Types.required(INT64).named("test_int64"),
+                BoundaryOrder.UNORDERED,
+                asList(true, true, true),
+                null,
+                toByteBufferList(null, null, null),
+                toByteBufferList(null, null, null));
+        ColumnDescriptor column = new ColumnDescriptor(new String[] {"path"}, Types.optional(INT64).named("Test column"), 0, 0);
+        assertThat(getDomain(BIGINT, 200, columnIndex, new ParquetDataSourceId("test"), column, UTC))
+                .isEqualTo(Domain.onlyNull(BIGINT));
+    }
+
     private ColumnDescriptor createColumnDescriptor(PrimitiveTypeName typeName, String columnName)
     {
         return new ColumnDescriptor(new String[] {}, new PrimitiveType(REQUIRED, typeName, columnName), 0, 0);
@@ -945,7 +1036,7 @@ public class TestTupleDomainParquetPredicate
     {
         ColumnDescriptor predicateColumn = new ColumnDescriptor(column.getPath(), column.getPrimitiveType(), 0, 0);
         Domain predicateDomain = singleValue(type, value);
-        Map<ColumnDescriptor, Domain> predicateColumns = singletonMap(predicateColumn, predicateDomain);
+        Map<ColumnDescriptor, Domain> predicateColumns = Map.of(predicateColumn, predicateDomain);
         return withColumnDomains(predicateColumns);
     }
 

@@ -15,6 +15,7 @@ package io.trino.parquet.writer;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import io.airlift.slice.DynamicSliceOutput;
 import io.trino.parquet.ParquetMetadataConverter;
 import io.trino.parquet.writer.repdef.DefLevelWriterProvider;
 import io.trino.parquet.writer.repdef.DefLevelWriterProvider.DefinitionLevelWriter;
@@ -26,15 +27,12 @@ import io.trino.parquet.writer.valuewriter.ColumnDescriptorValuesWriter;
 import io.trino.parquet.writer.valuewriter.PrimitiveValueWriter;
 import io.trino.plugin.base.io.ChunkedSliceOutput;
 import jakarta.annotation.Nullable;
-import org.apache.parquet.bytes.ByteBufferReleaser;
 import org.apache.parquet.bytes.BytesInput;
-import org.apache.parquet.bytes.HeapByteBufferAllocator;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.EncodingStats;
 import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.statistics.Statistics;
-import org.apache.parquet.column.values.bloomfilter.BloomFilter;
 import org.apache.parquet.format.ColumnMetaData;
 import org.apache.parquet.format.CompressionCodec;
 import org.apache.parquet.format.DataPageHeader;
@@ -99,7 +97,7 @@ public class PrimitiveColumnWriter
     private final Map<org.apache.parquet.format.Encoding, Integer> dataPagesWithEncoding = new HashMap<>();
     private final Map<org.apache.parquet.format.Encoding, Integer> dictionaryPagesWithEncoding = new HashMap<>();
     private final Statistics<?> columnStatistics;
-    private final Optional<BloomFilter> bloomFilter;
+    private final Optional<FoldingBloomFilter> bloomFilter;
     private long totalCompressedSize;
     private long totalUnCompressedSize;
     private long dictionaryPageCompressedSize;
@@ -112,6 +110,7 @@ public class PrimitiveColumnWriter
 
     @Nullable
     private final ParquetCompressor compressor;
+    private final CompressionBuffers compressionBuffers;
 
     private final int pageSizeThreshold;
     private final int pageValueCountLimit;
@@ -119,15 +118,16 @@ public class PrimitiveColumnWriter
     // Total size of compressed parquet pages
     private long pageBufferedBytes;
 
-    public PrimitiveColumnWriter(
+    PrimitiveColumnWriter(
             ColumnDescriptor columnDescriptor,
             PrimitiveValueWriter primitiveValueWriter,
             ColumnDescriptorValuesWriter definitionLevelWriter,
             ColumnDescriptorValuesWriter repetitionLevelWriter,
             CompressionCodec compressionCodec,
+            CompressionBuffers compressionBuffers,
             int pageSizeThreshold,
             int pageValueCountLimit,
-            Optional<BloomFilter> bloomFilter)
+            Optional<FoldingBloomFilter> bloomFilter)
     {
         this.columnDescriptor = requireNonNull(columnDescriptor, "columnDescriptor is null");
         this.maxDefinitionLevel = columnDescriptor.getMaxDefinitionLevel();
@@ -136,6 +136,7 @@ public class PrimitiveColumnWriter
         this.primitiveValueWriter = requireNonNull(primitiveValueWriter, "primitiveValueWriter is null");
         this.compressionCodec = requireNonNull(compressionCodec, "compressionCodec is null");
         this.compressor = getCompressor(compressionCodec);
+        this.compressionBuffers = requireNonNull(compressionBuffers, "compressionBuffers is null");
         this.pageSizeThreshold = pageSizeThreshold;
         this.pageValueCountLimit = pageValueCountLimit;
         this.columnStatistics = createStatistics(columnDescriptor.getPrimitiveType());
@@ -197,7 +198,7 @@ public class PrimitiveColumnWriter
         return ImmutableList.of(new BufferData(
                 dataStreams.data(),
                 dataStreams.dictionaryPageSize(),
-                isOnlyDictionaryEncodingPages ? Optional.empty() : dataStreams.bloomFilter(),
+                isOnlyDictionaryEncodingPages ? Optional.empty() : bloomFilter.map(FoldingBloomFilter::fold),
                 columnMetaData));
     }
 
@@ -244,10 +245,6 @@ public class PrimitiveColumnWriter
                 : createDataOutput(bytesInput);
         int compressedSize = pageData.size();
 
-        Statistics<?> statistics = primitiveValueWriter.getStatistics();
-        statistics.incrementNumNulls(currentPageNullCounts);
-        columnStatistics.mergeStatistics(statistics);
-
         int writtenBytesSoFar = compressedOutputStream.size();
         PageHeader header = dataPageV1Header(
                 uncompressedSize,
@@ -275,13 +272,16 @@ public class PrimitiveColumnWriter
         encodings.add(definitionLevelWriter.getEncoding());
         encodings.add(primitiveValueWriter.getEncoding());
 
+        Statistics<?> statistics = primitiveValueWriter.resetAndGetStatistics();
+        statistics.incrementNumNulls(currentPageNullCounts);
+        columnStatistics.mergeStatistics(statistics);
+
         // reset page stats
         valueCount = 0;
         currentPageNullCounts = 0;
 
         repetitionLevelWriter.reset();
         definitionLevelWriter.reset();
-        primitiveValueWriter.reset();
     }
 
     private DataStreams getDataStreams()
@@ -297,9 +297,18 @@ public class PrimitiveColumnWriter
         if (dictionaryPage != null) {
             int uncompressedSize = dictionaryPage.getUncompressedSize();
             BytesInput dictionaryBytes = dictionaryPage.getBytes();
-            ParquetDataOutput pageData = compressor != null
-                    ? compress(dictionaryBytes)
-                    : createDataOutput(dictionaryBytes);
+            ParquetDataOutput pageData;
+            if (compressor != null) {
+                // the dictionary page is written after the pages of the other columns, by which time the shared
+                // compression buffers have been reused, so the compressed dictionary is copied out
+                ParquetDataOutput compressedDictionary = compress(dictionaryBytes);
+                DynamicSliceOutput dictionaryData = new DynamicSliceOutput(compressedDictionary.size());
+                compressedDictionary.writeData(dictionaryData);
+                pageData = createDataOutput(dictionaryData.slice());
+            }
+            else {
+                pageData = createDataOutput(dictionaryBytes);
+            }
             int compressedSize = pageData.size();
 
             ByteArrayOutputStream dictStream = new ByteArrayOutputStream();
@@ -324,17 +333,13 @@ public class PrimitiveColumnWriter
         getDataStreamsCalled = true;
 
         outputs.add(createDataOutput(compressedOutputStream));
-        return new DataStreams(outputs.build(), dictionaryPageSize, bloomFilter);
+        return new DataStreams(outputs.build(), dictionaryPageSize);
     }
 
     private ParquetDataOutput compress(BytesInput bytesInput)
             throws IOException
     {
-        // toByteBuffer references the input data without copying when it is backed by a single buffer; the releaser frees
-        // the temporary buffer that is allocated only when the input has to be materialized (e.g. concatenated pages)
-        try (ByteBufferReleaser releaser = new ByteBufferReleaser(HeapByteBufferAllocator.getInstance())) {
-            return compressor.compress(bytesInput.toByteBuffer(releaser));
-        }
+        return compressor.compress(bytesInput.toByteBuffer(compressionBuffers, _ -> {}), compressionBuffers);
     }
 
     @Override
@@ -447,5 +452,5 @@ public class PrimitiveColumnWriter
         return header;
     }
 
-    private record DataStreams(List<ParquetDataOutput> data, OptionalInt dictionaryPageSize, Optional<BloomFilter> bloomFilter) {}
+    private record DataStreams(List<ParquetDataOutput> data, OptionalInt dictionaryPageSize) {}
 }

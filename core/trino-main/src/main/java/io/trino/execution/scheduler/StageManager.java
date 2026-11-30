@@ -34,6 +34,7 @@ import io.trino.execution.StagesInfo;
 import io.trino.execution.TableInfo;
 import io.trino.execution.TaskId;
 import io.trino.metadata.Metadata;
+import io.trino.node.InternalNodeManager;
 import io.trino.spi.QueryId;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.SubPlan;
@@ -57,7 +58,6 @@ class StageManager
 {
     private final QueryStateMachine queryStateMachine;
     private final Map<StageId, SqlStage> stages;
-    private final List<SqlStage> stagesInTopologicalOrder;
     private final List<SqlStage> coordinatorStagesInTopologicalOrder;
     private final List<SqlStage> distributedStagesInTopologicalOrder;
     private final StageId rootStageId;
@@ -69,6 +69,7 @@ class StageManager
             Metadata metadata,
             RemoteTaskFactory taskFactory,
             NodeTaskMap nodeTaskMap,
+            InternalNodeManager nodeManager,
             Tracer tracer,
             Span schedulerSpan,
             SplitSchedulerStats schedulerStats,
@@ -78,7 +79,6 @@ class StageManager
     {
         Session session = queryStateMachine.getSession();
         ImmutableMap.Builder<StageId, SqlStage> stages = ImmutableMap.builder();
-        ImmutableList.Builder<SqlStage> stagesInTopologicalOrder = ImmutableList.builder();
         ImmutableList.Builder<SqlStage> coordinatorStagesInTopologicalOrder = ImmutableList.builder();
         ImmutableList.Builder<SqlStage> distributedStagesInTopologicalOrder = ImmutableList.builder();
         StageId rootStageId = null;
@@ -95,6 +95,7 @@ class StageManager
                     session,
                     summarizeTaskInfo,
                     nodeTaskMap,
+                    nodeManager,
                     queryStateMachine.getStateMachineExecutor(),
                     tracer,
                     schedulerSpan,
@@ -102,7 +103,6 @@ class StageManager
                     bucketCountProvider);
             StageId stageId = stage.getStageId();
             stages.put(stageId, stage);
-            stagesInTopologicalOrder.add(stage);
             if (fragment.getPartitioning().isCoordinatorOnly()) {
                 // Coordinator stages are scheduled with no connector splits, so a split source here would be dropped and the stage would produce no rows.
                 verify(fragment.getPartitionedSources().isEmpty(), "Coordinator only fragment %s has partitioned sources: %s", fragment.getId(), fragment.getPartitionedSources());
@@ -123,7 +123,6 @@ class StageManager
         StageManager stageManager = new StageManager(
                 queryStateMachine,
                 stages.buildOrThrow(),
-                stagesInTopologicalOrder.build(),
                 coordinatorStagesInTopologicalOrder.build(),
                 distributedStagesInTopologicalOrder.build(),
                 rootStageId,
@@ -142,7 +141,6 @@ class StageManager
     private StageManager(
             QueryStateMachine queryStateMachine,
             Map<StageId, SqlStage> stages,
-            List<SqlStage> stagesInTopologicalOrder,
             List<SqlStage> coordinatorStagesInTopologicalOrder,
             List<SqlStage> distributedStagesInTopologicalOrder,
             StageId rootStageId,
@@ -151,7 +149,6 @@ class StageManager
     {
         this.queryStateMachine = requireNonNull(queryStateMachine, "queryStateMachine is null");
         this.stages = ImmutableMap.copyOf(requireNonNull(stages, "stages is null"));
-        this.stagesInTopologicalOrder = ImmutableList.copyOf(requireNonNull(stagesInTopologicalOrder, "stagesInTopologicalOrder is null"));
         this.coordinatorStagesInTopologicalOrder = ImmutableList.copyOf(requireNonNull(coordinatorStagesInTopologicalOrder, "coordinatorStagesInTopologicalOrder is null"));
         this.distributedStagesInTopologicalOrder = ImmutableList.copyOf(requireNonNull(distributedStagesInTopologicalOrder, "distributedStagesInTopologicalOrder is null"));
         this.rootStageId = requireNonNull(rootStageId, "rootStageId is null");
@@ -183,11 +180,6 @@ class StageManager
         sqlStage.failTaskRemotely(taskId, failureCause);
     }
 
-    public List<SqlStage> getStagesInTopologicalOrder()
-    {
-        return stagesInTopologicalOrder;
-    }
-
     public List<SqlStage> getCoordinatorStagesInTopologicalOrder()
     {
         return coordinatorStagesInTopologicalOrder;
@@ -213,21 +205,11 @@ class StageManager
         return requireNonNull(stages.get(stageId), () -> "stage not found: " + stageId);
     }
 
-    public Set<SqlStage> getChildren(PlanFragmentId fragmentId)
-    {
-        return getChildren(getStageId(queryStateMachine.getQueryId(), fragmentId));
-    }
-
     public Set<SqlStage> getChildren(StageId stageId)
     {
         return children.get(stageId).stream()
                 .map(this::get)
                 .collect(toImmutableSet());
-    }
-
-    public Optional<SqlStage> getParent(PlanFragmentId fragmentId)
-    {
-        return getParent(getStageId(queryStateMachine.getQueryId(), fragmentId));
     }
 
     public Optional<SqlStage> getParent(StageId stageId)

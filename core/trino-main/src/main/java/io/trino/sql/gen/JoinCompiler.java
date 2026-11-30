@@ -39,6 +39,7 @@ import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.cache.CacheStatsMBean;
 import io.trino.cache.NonEvictableLoadingCache;
 import io.trino.operator.HashArraySizeSupplier;
+import io.trino.operator.InterpretedHashGenerator;
 import io.trino.operator.PagesHashStrategy;
 import io.trino.operator.join.BigintPagesHash;
 import io.trino.operator.join.DefaultPagesHash;
@@ -56,6 +57,7 @@ import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import org.weakref.jmx.Managed;
@@ -77,6 +79,7 @@ import static io.airlift.bytecode.Access.PRIVATE;
 import static io.airlift.bytecode.Access.PUBLIC;
 import static io.airlift.bytecode.Access.STATIC;
 import static io.airlift.bytecode.Access.a;
+import static io.airlift.bytecode.BytecodeUtils.estimateMaxCodeSize;
 import static io.airlift.bytecode.Parameter.arg;
 import static io.airlift.bytecode.ParameterizedType.type;
 import static io.airlift.bytecode.expression.BytecodeExpressions.add;
@@ -98,6 +101,7 @@ import static io.trino.spi.function.InvocationConvention.InvocationArgumentConve
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.DEFAULT_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
+import static io.trino.sql.gen.BytecodeUtils.fitsJitCompilableMethod;
 import static io.trino.sql.gen.BytecodeUtils.invoke;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
 import static io.trino.util.CompilerUtils.isClassDumpEnabled;
@@ -107,6 +111,9 @@ import static java.util.Objects.requireNonNull;
 
 public class JoinCompiler
 {
+    // The default HugeMethodLimit, so each helper is JIT compilable
+    private static final int MAX_HELPER_CODE_SIZE = 8000;
+
     private final TypeOperators typeOperators;
     private final boolean enableSingleChannelBigintLookupSource;
 
@@ -257,7 +264,6 @@ public class JoinCompiler
         generateGetChannelCountMethod(classDefinition, outputChannels.size());
         generateGetSizeInBytesMethod(classDefinition, sizeField);
         generateAppendToMethod(classDefinition, outputChannels, channelFields);
-        generateHashPositionMethod(classDefinition, callSiteBinder, joinChannelTypes, joinChannelFields);
         generateHashRowMethod(classDefinition, callSiteBinder, joinChannelTypes);
         generateRowIdenticalToRowMethod(classDefinition, callSiteBinder, joinChannelTypes);
         generatePositionEqualsRowMethod(classDefinition, callSiteBinder, joinChannelTypes, joinChannelFields);
@@ -265,7 +271,6 @@ public class JoinCompiler
         generatePositionIdenticalToRowWithPageMethod(classDefinition, callSiteBinder, joinChannelTypes, joinChannelFields);
         generatePositionEqualsPositionMethod(classDefinition, callSiteBinder, joinChannelTypes, joinChannelFields);
         generatePositionIdenticalToPositionMethod(classDefinition, callSiteBinder, joinChannelTypes, joinChannelFields);
-        generateIsPositionNull(classDefinition, joinChannelFields);
         generateCompareSortChannelPositionsMethod(classDefinition, callSiteBinder, types, channelFields, sortChannel);
         generateIsSortChannelPositionNull(classDefinition, channelFields, sortChannel);
 
@@ -344,104 +349,101 @@ public class JoinCompiler
         Parameter blockPosition = arg("blockPosition", int.class);
         Parameter pageBuilder = arg("pageBuilder", PageBuilder.class);
         Parameter outputChannelOffset = arg("outputChannelOffset", int.class);
-        MethodDefinition appendToMethod = classDefinition.declareMethod(a(PUBLIC), "appendTo", type(void.class), blockIndex, blockPosition, pageBuilder, outputChannelOffset);
 
-        Variable thisVariable = appendToMethod.getThis();
-        BytecodeBlock appendToBody = appendToMethod.getBody();
+        generateOutputChannelsMethod(
+                classDefinition,
+                "appendTo",
+                ImmutableList.of(blockIndex, blockPosition, pageBuilder, outputChannelOffset),
+                outputChannels.size(),
+                (thisVariable, block, pageBuilderOutputChannel) -> {
+                    BytecodeBlock appendToBody = new BytecodeBlock();
+                    appendToBody.append(block.set(
+                            thisVariable.getField(channelFields.get(outputChannels.get(pageBuilderOutputChannel)))
+                                    .invoke("get", Object.class, blockIndex)
+                                    .cast(Block.class)));
 
-        int pageBuilderOutputChannel = 0;
-        Variable block = appendToMethod.getScope().declareVariable(Block.class, "block");
-        for (int outputChannel : outputChannels) {
-            appendToBody.append(block.set(
-                    thisVariable.getField(channelFields.get(outputChannel))
-                            .invoke("get", Object.class, blockIndex)
-                            .cast(Block.class)));
+                    BytecodeExpression blockBuilderExpression = pageBuilder
+                            .invoke("getBlockBuilder", BlockBuilder.class, add(outputChannelOffset, constantInt(pageBuilderOutputChannel)));
+                    if (isClassDumpEnabled()) {
+                        appendToBody.comment("pageBuilder.getBlockBuilder(outputChannelOffset + %s).append(block.getUnderlyingValueBlock(), block.getUnderlyingValuePosition(blockPosition));", pageBuilderOutputChannel);
+                    }
+                    appendToBody
+                            .append(blockBuilderExpression.invoke(
+                                    "append",
+                                    void.class,
+                                    block.invoke("getUnderlyingValueBlock", ValueBlock.class),
+                                    block.invoke("getUnderlyingValuePosition", int.class, blockPosition)));
+                    return appendToBody;
+                });
+    }
 
-            BytecodeExpression blockBuilderExpression = pageBuilder
-                    .invoke("getBlockBuilder", BlockBuilder.class, add(outputChannelOffset, constantInt(pageBuilderOutputChannel)));
-            if (isClassDumpEnabled()) {
-                appendToBody.comment("pageBuilder.getBlockBuilder(outputChannelOffset + %s).append(block.getUnderlyingValueBlock(), block.getUnderlyingValuePosition(blockPosition));", pageBuilderOutputChannel);
+    /**
+     * Generates a public method running the code of every output channel, split into private helpers when it does not fit one JIT compilable method.
+     * A wide build side gets helpers named after their first output channel:
+     * <pre>
+     *     public void appendTo(int blockIndex, int blockPosition, PageBuilder pageBuilder, int outputChannelOffset) {
+     *         this.appendTo_0(blockIndex, blockPosition, pageBuilder, outputChannelOffset);
+     *         this.appendTo_180(blockIndex, blockPosition, pageBuilder, outputChannelOffset);
+     *         ...
+     *     }
+     * </pre>
+     */
+    private static void generateOutputChannelsMethod(
+            ClassDefinition classDefinition,
+            String methodName,
+            List<Parameter> parameters,
+            int outputChannelCount,
+            OutputChannelCodeGenerator outputChannelCode)
+    {
+        MethodDefinition method = classDefinition.declareMethod(a(PUBLIC), methodName, type(void.class), parameters);
+        Variable thisVariable = method.getThis();
+        BytecodeBlock body = method.getBody();
+
+        BytecodeBlock allOutputChannels = new BytecodeBlock();
+        Variable block = method.getScope().declareVariable(Block.class, "block");
+        for (int outputChannel = 0; outputChannel < outputChannelCount; outputChannel++) {
+            allOutputChannels.append(outputChannelCode.generate(thisVariable, block, outputChannel));
+        }
+        if (fitsJitCompilableMethod(allOutputChannels, method.getScope())) {
+            body.append(allOutputChannels).ret();
+            return;
+        }
+
+        int outputChannel = 0;
+        while (outputChannel < outputChannelCount) {
+            MethodDefinition helper = classDefinition.declareMethod(a(PRIVATE), methodName + "_" + outputChannel, type(void.class), parameters);
+            int nextOutputChannel = generateOutputChannelsHelper(helper, outputChannel, outputChannelCount, outputChannelCode);
+            body.append(thisVariable.invoke(helper, parameters));
+            outputChannel = nextOutputChannel;
+        }
+        body.ret();
+    }
+
+    private static int generateOutputChannelsHelper(MethodDefinition helper, int start, int outputChannelCount, OutputChannelCodeGenerator outputChannelCode)
+    {
+        Variable thisVariable = helper.getThis();
+        Variable block = helper.getScope().declareVariable(Block.class, "block");
+        BytecodeBlock body = new BytecodeBlock();
+        int outputChannel = start;
+        int size = 0;
+        while (outputChannel < outputChannelCount) {
+            BytecodeNode code = outputChannelCode.generate(thisVariable, block, outputChannel);
+            int codeSize = estimateMaxCodeSize(code, helper.getScope());
+            // always emit at least one output channel, so an oversized one still makes progress
+            if (outputChannel > start && size + codeSize > MAX_HELPER_CODE_SIZE) {
+                break;
             }
-            appendToBody
-                    .append(blockBuilderExpression.invoke(
-                            "append",
-                            void.class,
-                            block.invoke("getUnderlyingValueBlock", ValueBlock.class),
-                            block.invoke("getUnderlyingValuePosition", int.class, blockPosition)));
-            pageBuilderOutputChannel++;
+            size += codeSize;
+            body.append(code);
+            outputChannel++;
         }
-        appendToBody.ret();
+        helper.getBody().append(body).ret();
+        return outputChannel;
     }
 
-    private static void generateIsPositionNull(ClassDefinition classDefinition, List<FieldDefinition> joinChannelFields)
+    private interface OutputChannelCodeGenerator
     {
-        Parameter blockIndex = arg("blockIndex", int.class);
-        Parameter blockPosition = arg("blockPosition", int.class);
-        MethodDefinition isPositionNullMethod = classDefinition.declareMethod(
-                a(PUBLIC),
-                "isPositionNull",
-                type(boolean.class),
-                blockIndex,
-                blockPosition);
-
-        for (FieldDefinition joinChannelField : joinChannelFields) {
-            BytecodeExpression block = isPositionNullMethod
-                    .getThis()
-                    .getField(joinChannelField)
-                    .invoke("get", Object.class, blockIndex)
-                    .cast(Block.class);
-
-            IfStatement ifStatement = new IfStatement();
-            ifStatement.condition(block.invoke(
-                    "isNull",
-                    boolean.class,
-                    blockPosition));
-            ifStatement.ifTrue(constantTrue().ret());
-            isPositionNullMethod.getBody().append(ifStatement);
-        }
-
-        isPositionNullMethod
-                .getBody()
-                .append(constantFalse().ret());
-    }
-
-    private void generateHashPositionMethod(ClassDefinition classDefinition, CallSiteBinder callSiteBinder, List<Type> joinChannelTypes, List<FieldDefinition> joinChannelFields)
-    {
-        Parameter blockIndex = arg("blockIndex", int.class);
-        Parameter blockPosition = arg("blockPosition", int.class);
-        MethodDefinition hashPositionMethod = classDefinition.declareMethod(
-                a(PUBLIC),
-                "hashPosition",
-                type(long.class),
-                blockIndex,
-                blockPosition);
-
-        Variable resultVariable = hashPositionMethod.getScope().declareVariable(long.class, "result");
-        hashPositionMethod.getBody().push(0L).putVariable(resultVariable);
-
-        for (int index = 0; index < joinChannelTypes.size(); index++) {
-            Type type = joinChannelTypes.get(index);
-
-            BytecodeExpression block = hashPositionMethod
-                    .getThis()
-                    .getField(joinChannelFields.get(index))
-                    .invoke("get", Object.class, blockIndex)
-                    .cast(Block.class);
-
-            hashPositionMethod
-                    .getBody()
-                    .getVariable(resultVariable)
-                    .push(31L)
-                    .append(OpCode.LMUL)
-                    .append(typeHashCode(callSiteBinder, type, block, blockPosition))
-                    .append(OpCode.LADD)
-                    .putVariable(resultVariable);
-        }
-
-        hashPositionMethod
-                .getBody()
-                .getVariable(resultVariable)
-                .retLong();
+        BytecodeNode generate(Variable thisVariable, Variable block, int outputIndex);
     }
 
     private void generateHashRowMethod(ClassDefinition classDefinition, CallSiteBinder callSiteBinder, List<Type> joinChannelTypes)
@@ -949,7 +951,7 @@ public class JoinCompiler
         {
             this.pagesHashStrategyFactory = pagesHashStrategyFactory;
             try {
-                constructor = joinHashSupplierClass.getConstructor(Session.class, PagesHashStrategy.class, LongArrayList.class, List.class, Optional.class, OptionalInt.class, List.class, HashArraySizeSupplier.class, OptionalInt.class);
+                constructor = joinHashSupplierClass.getConstructor(Session.class, PagesHashStrategy.class, LongArrayList.class, List.class, IntArrayList.class, Optional.class, OptionalInt.class, List.class, HashArraySizeSupplier.class, OptionalInt.class, List.class, InterpretedHashGenerator.class);
             }
             catch (NoSuchMethodException e) {
                 throw new RuntimeException(e);
@@ -961,14 +963,17 @@ public class JoinCompiler
                 Session session,
                 LongArrayList addresses,
                 List<ObjectArrayList<Block>> channels,
+                IntArrayList positionCounts,
                 Optional<JoinFilterFunctionFactory> filterFunctionFactory,
                 OptionalInt sortChannel,
                 List<JoinFilterFunctionFactory> searchFunctionFactories,
-                HashArraySizeSupplier hashArraySizeSupplier)
+                HashArraySizeSupplier hashArraySizeSupplier,
+                List<Integer> joinChannels,
+                InterpretedHashGenerator hashGenerator)
         {
             PagesHashStrategy pagesHashStrategy = pagesHashStrategyFactory.createPagesHashStrategy(channels);
             try {
-                return constructor.newInstance(session, pagesHashStrategy, addresses, channels, filterFunctionFactory, sortChannel, searchFunctionFactories, hashArraySizeSupplier, singleBigintJoinChannel);
+                return constructor.newInstance(session, pagesHashStrategy, addresses, channels, positionCounts, filterFunctionFactory, sortChannel, searchFunctionFactories, hashArraySizeSupplier, singleBigintJoinChannel, joinChannels, hashGenerator);
             }
             catch (ReflectiveOperationException e) {
                 throw new RuntimeException(e);

@@ -53,8 +53,8 @@ record S3Location(Location location)
         return location.toString();
     }
 
-    public Location baseLocation()
+    public Location objectLocation(String key)
     {
-        return Location.of("%s://%s/".formatted(scheme(), bucket()));
+        return Location.of("%s://%s/%s".formatted(scheme(), bucket(), key));
     }
 }

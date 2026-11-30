@@ -110,7 +110,6 @@ import static java.lang.String.format;
 import static java.lang.String.join;
 import static java.sql.DatabaseMetaData.columnNoNulls;
 import static java.util.Collections.emptyIterator;
-import static java.util.Collections.emptyMap;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
 import static java.util.stream.Collectors.joining;
@@ -1177,10 +1176,9 @@ public abstract class BaseJdbcClient
                 handle.getTemporaryTableName().orElseThrow());
 
         // We conditionally create more than the one table, so keep a list of the tables that need to be dropped.
-        Closer closer = Closer.create();
-        closer.register(() -> dropTable(session, temporaryTable, true));
-
-        try (Connection connection = getConnection(session, handle)) {
+        try (Closer closer = Closer.create();
+                Connection connection = getConnection(session, handle)) {
+            closer.register(() -> dropTable(session, temporaryTable, true));
             verify(connection.getAutoCommit());
             String columns = handle.getColumnNames().stream()
                     .map(this::quoted)
@@ -1205,16 +1203,8 @@ public abstract class BaseJdbcClient
 
             execute(session, connection, insertSql);
         }
-        catch (SQLException e) {
+        catch (SQLException | IOException e) {
             throw new TrinoException(JDBC_ERROR, e);
-        }
-        finally {
-            try {
-                closer.close();
-            }
-            catch (IOException e) {
-                throw new TrinoException(JDBC_ERROR, e);
-            }
         }
     }
 
@@ -1742,7 +1732,7 @@ public abstract class BaseJdbcClient
     public Map<String, Object> getTableProperties(ConnectorSession session, JdbcTableHandle tableHandle)
     {
         verify(tableHandle.getAuthorization().isEmpty(), "Unexpected authorization is required for table: %s", tableHandle);
-        return emptyMap();
+        return ImmutableMap.of();
     }
 
     @Override

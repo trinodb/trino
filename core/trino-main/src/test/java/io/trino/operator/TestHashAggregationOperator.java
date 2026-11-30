@@ -22,6 +22,9 @@ import io.airlift.units.DataSize;
 import io.airlift.units.DataSize.Unit;
 import io.trino.ExceededMemoryLimitException;
 import io.trino.RowPagesBuilder;
+import io.trino.execution.StageId;
+import io.trino.execution.TaskId;
+import io.trino.memory.MemoryPool;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.GroupByHashYieldAssertion.GroupByHashYieldResult;
@@ -70,6 +73,7 @@ import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.slice.SizeOf.SIZE_OF_DOUBLE;
 import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
+import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.airlift.units.DataSize.succinctBytes;
@@ -78,11 +82,13 @@ import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
+import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
 import static io.trino.operator.AggregationMetrics.INPUT_ROWS_WITH_PARTIAL_AGGREGATION_DISABLED_METRIC_NAME;
 import static io.trino.operator.GroupByHashYieldAssertion.createPages;
 import static io.trino.operator.GroupByHashYieldAssertion.finishOperatorWithYieldingGroupByHash;
 import static io.trino.operator.OperatorAssertion.assertOperatorEqualsIgnoreOrder;
 import static io.trino.operator.OperatorAssertion.assertPagesEqualIgnoreOrder;
+import static io.trino.operator.OperatorAssertion.finishOperator;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.operator.OperatorAssertion.toPages;
 import static io.trino.operator.SpillMetrics.SPILL_COUNT_METRIC_NAME;
@@ -184,7 +190,8 @@ public class TestHashAggregationOperator
                 succinctBytes(memoryLimitForMergeWithMemory),
                 spillerFactory,
                 hashStrategyCompiler,
-                Optional.empty());
+                Optional.empty(),
+                DEFAULT_GRANULARITY);
 
         DriverContext driverContext = createDriverContext(memoryLimitForMerge);
 
@@ -251,7 +258,8 @@ public class TestHashAggregationOperator
                 succinctBytes(memoryLimitForMergeWithMemory),
                 spillerFactory,
                 hashStrategyCompiler,
-                Optional.empty());
+                Optional.empty(),
+                DEFAULT_GRANULARITY);
 
         DriverContext driverContext = createDriverContext(memoryLimitForMerge);
         MaterializedResult expected = resultBuilder(VARCHAR, BIGINT, BIGINT, BIGINT, DOUBLE, VARCHAR, BIGINT, BIGINT)
@@ -311,7 +319,8 @@ public class TestHashAggregationOperator
                 succinctBytes(memoryLimitForMergeWithMemory),
                 spillerFactory,
                 hashStrategyCompiler,
-                Optional.empty());
+                Optional.empty(),
+                DEFAULT_GRANULARITY);
 
         try (Operator operator = operatorFactory.createOperator(driverContext)) {
             toPages(operator, input.iterator(), revokeMemoryWhenAddingPages);
@@ -377,7 +386,8 @@ public class TestHashAggregationOperator
                 succinctBytes(0),
                 new DummySpillerFactory(),
                 hashStrategyCompiler,
-                Optional.empty());
+                Optional.empty(),
+                DEFAULT_GRANULARITY);
 
         // while the buffered rows are replayed into the distinct hash, the buffered values,
         // the pages index addresses and the hash entries must all be reserved at the same time
@@ -449,7 +459,8 @@ public class TestHashAggregationOperator
                 succinctBytes(0),
                 spillerFactory,
                 hashStrategyCompiler,
-                Optional.empty());
+                Optional.empty(),
+                DEFAULT_GRANULARITY);
 
         DriverContext driverContext = createDriverContext();
         List<Page> pages = toPages(operatorFactory, driverContext, input, true);
@@ -546,7 +557,8 @@ public class TestHashAggregationOperator
                 succinctBytes(memoryLimitForMergeWithMemory),
                 spillerFactory,
                 hashStrategyCompiler,
-                Optional.empty());
+                Optional.empty(),
+                DEFAULT_GRANULARITY);
 
         toPages(operatorFactory, driverContext, input, revokeMemoryWhenAddingPages);
     }
@@ -559,7 +571,7 @@ public class TestHashAggregationOperator
         testMemoryReservationYield(BIGINT);
     }
 
-    public void testMemoryReservationYield(Type type)
+    private void testMemoryReservationYield(Type type)
             throws Exception
     {
         List<Page> input = createPages(type, 6_000, 600);
@@ -570,12 +582,20 @@ public class TestHashAggregationOperator
                 ImmutableList.of(0),
                 ImmutableList.of(),
                 SINGLE,
+                false,
                 ImmutableList.of(COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(0), OptionalInt.empty())),
                 OptionalInt.of(1),
                 1,
                 Optional.of(DataSize.of(16, MEGABYTE)),
+                false,
+                DataSize.of(0, MEGABYTE),
+                DataSize.of(0, MEGABYTE),
+                (_, _, _) -> {
+                    throw new UnsupportedOperationException();
+                },
                 hashStrategyCompiler,
-                Optional.empty());
+                Optional.empty(),
+                1);
 
         // get result with yield; pick a relatively small buffer for aggregator's memory usage
         GroupByHashYieldResult result;
@@ -593,6 +613,81 @@ public class TestHashAggregationOperator
             }
         }
         assertThat(count).isEqualTo(6_000 * 600);
+    }
+
+    @Test
+    public void testNeedsInputResumesYieldedWork()
+            throws Exception
+    {
+        OperatorFactory operatorFactory = new HashAggregationOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(0),
+                ImmutableList.of(),
+                SINGLE,
+                ImmutableList.of(COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(0), OptionalInt.empty())),
+                OptionalInt.of(1),
+                1,
+                Optional.of(DataSize.of(16, MEGABYTE)),
+                hashStrategyCompiler,
+                Optional.empty());
+        DriverContext driverContext = createDriverContext(DataSize.of(1, GIGABYTE).toBytes());
+        MemoryPool memoryPool = driverContext.getPipelineContext().getTaskContext().getQueryContext().getMemoryPool();
+        TaskId otherTaskId = new TaskId(new StageId("other_query", 0), 0, 0);
+
+        try (Operator operator = operatorFactory.createOperator(driverContext)) {
+            assertThat(operator.needsInput()).isTrue();
+
+            // another task holds the memory that the hash table growth needs
+            memoryPool.reserve(otherTaskId, "test", memoryPool.getFreeBytes());
+            operator.addInput(getOnlyElement(createPages(BIGINT, 1, 6_000)));
+            assertThat(operator.getOperatorContext().isWaitingForMemory().isDone()).isFalse();
+            assertThat(operator.needsInput()).isFalse();
+
+            memoryPool.free(otherTaskId, "test", memoryPool.getTaskMemoryReservations().get(otherTaskId));
+            assertThat(operator.needsInput()).isTrue();
+
+            long groupCount = finishOperator(operator).stream()
+                    .mapToLong(Page::getPositionCount)
+                    .sum();
+            assertThat(groupCount).isEqualTo(6_000);
+        }
+    }
+
+    @Test
+    public void testNeedsInputWaitsForMemoryOfResumedWork()
+            throws Exception
+    {
+        OperatorFactory operatorFactory = new HashAggregationOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                ImmutableList.of(VARCHAR),
+                ImmutableList.of(0),
+                ImmutableList.of(),
+                SINGLE,
+                ImmutableList.of(COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(0), OptionalInt.empty())),
+                OptionalInt.of(1),
+                1,
+                Optional.of(DataSize.of(16, MEGABYTE)),
+                hashStrategyCompiler,
+                Optional.empty());
+        DriverContext driverContext = createDriverContext(DataSize.of(1, GIGABYTE).toBytes());
+        MemoryPool memoryPool = driverContext.getPipelineContext().getTaskContext().getQueryContext().getMemoryPool();
+        TaskId otherTaskId = new TaskId(new StageId("other_query", 0), 0, 0);
+
+        try (Operator operator = operatorFactory.createOperator(driverContext)) {
+            // another task holds the memory that the hash table growth needs
+            memoryPool.reserve(otherTaskId, "test", memoryPool.getFreeBytes());
+            operator.addInput(getOnlyElement(createPages(VARCHAR, 1, 6_000)));
+
+            // each round frees only the memory that the operator already waits for
+            while (!operator.needsInput()) {
+                assertThat(operator.getOperatorContext().isWaitingForMemory().isDone()).isFalse();
+                memoryPool.free(otherTaskId, "test", 1 - memoryPool.getFreeBytes());
+            }
+            assertThat(operator.getOperatorContext().isWaitingForMemory().isDone()).isTrue();
+        }
     }
 
     @Test
@@ -774,7 +869,8 @@ public class TestHashAggregationOperator
                 succinctBytes(Integer.MAX_VALUE),
                 spillerFactory,
                 hashStrategyCompiler,
-                Optional.empty());
+                Optional.empty(),
+                DEFAULT_GRANULARITY);
 
         DriverContext driverContext = createDriverContext(smallPagesSpillThresholdSize);
 
@@ -820,7 +916,8 @@ public class TestHashAggregationOperator
                 /* memoryLimitForMergeWithMemory */ succinctBytes(Integer.MAX_VALUE),
                 spillerFactory,
                 hashStrategyCompiler,
-                Optional.empty());
+                Optional.empty(),
+                DEFAULT_GRANULARITY);
 
         DriverContext context = createDriverContext(8);
 
@@ -888,7 +985,8 @@ public class TestHashAggregationOperator
                 succinctBytes(Integer.MAX_VALUE),
                 new FailingSpillerFactory(),
                 hashStrategyCompiler,
-                Optional.empty());
+                Optional.empty(),
+                DEFAULT_GRANULARITY);
 
         assertThatThrownBy(() -> toPages(operatorFactory, driverContext, input))
                 .isInstanceOf(RuntimeException.class)
@@ -1105,7 +1203,8 @@ public class TestHashAggregationOperator
                         succinctBytes(memoryLimitForMergeWithMemory),
                         spillerFactory,
                         hashStrategyCompiler,
-                        Optional.empty());
+                        Optional.empty(),
+                        DEFAULT_GRANULARITY);
 
         DriverContext context = createDriverContext(memoryLimitForMerge);
 
@@ -1170,7 +1269,8 @@ public class TestHashAggregationOperator
                 DataSize.ofBytes(memoryLimitForMergeWithMemory),
                 slowSpillerFactory,
                 hashStrategyCompiler,
-                Optional.empty());
+                Optional.empty(),
+                DEFAULT_GRANULARITY);
 
         DriverContext context = createDriverContext(memoryLimitForMerge);
 

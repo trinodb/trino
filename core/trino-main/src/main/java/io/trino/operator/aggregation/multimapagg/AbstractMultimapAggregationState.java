@@ -208,7 +208,10 @@ public abstract class AbstractMultimapAggregationState
                 sizeOf(control) +
                 (sizeOf(recordGroups[0]) * recordGroups.length) +
                 (variableWidthData == null ? 0 : variableWidthData.getRetainedSizeBytes()) +
-                sizeOf(groupRecordIndex);
+                sizeOf(groupRecordIndex) +
+                valueArrayBuilder.getEstimatedSize() +
+                sizeOf(keyHeadPositions) +
+                sizeOf(keyTailPositions);
     }
 
     public void setMaxGroupId(int maxGroupId)
@@ -328,7 +331,7 @@ public abstract class AbstractMultimapAggregationState
 
         long hash = keyHashCode(groupId, keyBlock, keyPosition);
 
-        byte hashPrefix = (byte) (hash & 0x7F | 0x80);
+        byte hashPrefix = (byte) ((hash & 0x7F) | 0x80);
         int bucket = bucket((int) (hash >> 7));
 
         int step = 1;
@@ -490,7 +493,7 @@ public abstract class AbstractMultimapAggregationState
                 }
 
                 long hash = keyHashCode(groupId, oldRecords, oldIndex);
-                byte hashPrefix = (byte) (hash & 0x7F | 0x80);
+                byte hashPrefix = (byte) ((hash & 0x7F) | 0x80);
                 int bucket = bucket((int) (hash >> 7));
 
                 int step = 1;

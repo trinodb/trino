@@ -41,6 +41,7 @@ import io.trino.plugin.deltalake.metastore.DeltaLakeMetastoreModule;
 import io.trino.plugin.deltalake.metastore.HiveMetastoreBackedDeltaLakeMetastore;
 import io.trino.plugin.deltalake.transactionlog.MetadataEntry;
 import io.trino.plugin.deltalake.transactionlog.ProtocolEntry;
+import io.trino.plugin.deltalake.transactionlog.TableSnapshot;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
 import io.trino.plugin.hive.parquet.ParquetWriterConfig;
 import io.trino.spi.TrinoException;
@@ -76,6 +77,7 @@ import org.junit.jupiter.api.parallel.Execution;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -101,6 +103,7 @@ import static io.trino.plugin.deltalake.DeltaLakeTableProperties.LOCATION_PROPER
 import static io.trino.plugin.deltalake.DeltaLakeTableProperties.PARTITIONED_BY_PROPERTY;
 import static io.trino.plugin.deltalake.DeltaTestingConnectorSession.SESSION;
 import static io.trino.plugin.deltalake.TestingDeltaLakeUtils.copyDirectoryContents;
+import static io.trino.plugin.deltalake.metastore.DeltaTableType.MANAGED_TABLE;
 import static io.trino.plugin.deltalake.metastore.HiveMetastoreBackedDeltaLakeMetastore.TABLE_PROVIDER_PROPERTY;
 import static io.trino.plugin.deltalake.metastore.HiveMetastoreBackedDeltaLakeMetastore.TABLE_PROVIDER_VALUE;
 import static io.trino.plugin.hive.TableType.EXTERNAL_TABLE;
@@ -549,6 +552,35 @@ public class TestDeltaLakeMetadata
     }
 
     /**
+     * @see deltalake.checksum
+     */
+    @Test
+    public void testGetSnapshotAtReadVersionAfterNewCommit()
+            throws Exception
+    {
+        ConnectorSession session = loadMetadataFromChecksumFileSession(true);
+        DeltaLakeMetadata deltaLakeMetadata = deltaLakeMetadataFactory.create(session.getIdentity());
+        SchemaTableName tableName = registerFixtureTable("deltalake/checksum");
+
+        DeltaLakeTableHandle tableHandle = (DeltaLakeTableHandle) deltaLakeMetadata.getTableHandle(session, tableName, Optional.empty(), Optional.empty());
+        assertThat(tableHandle.getReadVersion()).isEqualTo(1);
+
+        // Commit a new version after the table handle was created
+        Path transactionLogDirectory = Path.of(URI.create(tableHandle.getLocation())).resolve("_delta_log");
+        Files.writeString(
+                transactionLogDirectory.resolve("00000000000000000002.json"),
+                """
+                {"commitInfo":{"timestamp":1771884422000,"operation":"MANUAL UPDATE","operationParameters":{},"readVersion":1,"isolationLevel":"Serializable","isBlindAppend":false,"operationMetrics":{}}}
+                """);
+
+        // The snapshot stays at the read version of the table handle, not the newer latest version
+        TableSnapshot snapshot = deltaLakeMetadata.getSnapshot(session, tableHandle);
+        assertThat(snapshot.getVersion()).isEqualTo(1);
+
+        deltaLakeMetadata.cleanupQuery(session);
+    }
+
+    /**
      * @see deltalake.checksum_invalid_json
      * @see deltalake.checksum_trailing_json_content
      * @see deltalake.checksum_invalid_json_mapping
@@ -603,7 +635,7 @@ public class TestDeltaLakeMetadata
         return new DeltaLakeTableHandle(
                 "test_schema_name",
                 "test_table_name",
-                true,
+                MANAGED_TABLE,
                 "test_location",
                 createMetadataEntry(),
                 new ProtocolEntry(1, 2, Optional.empty(), Optional.empty()),

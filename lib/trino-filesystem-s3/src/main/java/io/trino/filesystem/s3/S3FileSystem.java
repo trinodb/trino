@@ -38,7 +38,6 @@ import software.amazon.awssdk.services.s3.model.OptionalObjectAttributes;
 import software.amazon.awssdk.services.s3.model.RequestPayer;
 import software.amazon.awssdk.services.s3.model.S3Error;
 import software.amazon.awssdk.services.s3.model.S3Object;
-import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 import software.amazon.awssdk.services.s3.presigner.model.GetObjectPresignRequest;
 import software.amazon.awssdk.services.s3.presigner.model.PresignedGetObjectRequest;
 
@@ -77,11 +76,11 @@ final class S3FileSystem
 
     private final Executor uploadExecutor;
     private final S3Client client;
-    private final S3Presigner preSigner;
+    private final S3GetObjectPresigner preSigner;
     private final S3Context context;
     private final RequestPayer requestPayer;
 
-    public S3FileSystem(Executor uploadExecutor, S3Client client, S3Presigner preSigner, S3Context context)
+    public S3FileSystem(Executor uploadExecutor, S3Client client, S3GetObjectPresigner preSigner, S3Context context)
     {
         this.uploadExecutor = requireNonNull(uploadExecutor, "uploadExecutor is null");
         this.client = requireNonNull(client, "client is null");
@@ -283,7 +282,6 @@ final class S3FileSystem
             throws IOException
     {
         S3Location s3Location = new S3Location(location);
-        Location baseLocation = s3Location.baseLocation();
 
         ListObjectsV2Request request = listObjectsRequest(s3Location, directoryKey(s3Location.key()))
                 .delimiter("/")
@@ -293,7 +291,7 @@ final class S3FileSystem
             return client.listObjectsV2Paginator(request)
                     .commonPrefixes().stream()
                     .map(CommonPrefix::prefix)
-                    .map(baseLocation::appendPath)
+                    .map(prefix -> s3Location.objectLocation(prefix))
                     .collect(toImmutableSet());
         }
         catch (SdkException e) {

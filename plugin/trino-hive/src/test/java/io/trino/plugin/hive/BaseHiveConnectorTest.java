@@ -13,7 +13,6 @@
  */
 package io.trino.plugin.hive;
 
-import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -78,6 +77,7 @@ import org.assertj.core.api.AbstractLongAssert;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -89,7 +89,6 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -632,6 +631,29 @@ public abstract class BaseHiveConnectorTest
     }
 
     @Test
+    public void testPartitionValuesWithNonPositiveYears()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_partition_non_positive_years_",
+                "(x int, d date, ts timestamp(3)) WITH (partitioned_by = ARRAY['d', 'ts'])")) {
+            assertUpdate(
+                    "INSERT INTO " + table.getName() + " VALUES " +
+                            "(1, DATE '-0001-01-01', TIMESTAMP '-0001-01-01 01:02:03.123'), " +
+                            "(2, DATE '0000-06-01', TIMESTAMP '0000-06-01 00:00:00')",
+                    2);
+
+            assertThat(query("SELECT x, CAST(d AS varchar), CAST(ts AS varchar) FROM " + table.getName()))
+                    .skippingTypesCheck()
+                    .matches("VALUES " +
+                            "(1, '-0001-01-01', '-0001-01-01 01:02:03.123'), " +
+                            "(2, '0000-06-01', '0000-06-01 00:00:00.000')");
+            assertThat(query("SELECT x FROM " + table.getName() + " WHERE d = DATE '-0001-01-01'"))
+                    .isFullyPushedDown()
+                    .matches("VALUES 1");
+        }
+    }
+
+    @Test
     public void testIsNotNullWithNestedData()
     {
         Session admin = Session.builder(getSession())
@@ -844,7 +866,7 @@ public abstract class BaseHiveConnectorTest
                 .setCatalog(getSession().getCatalog())
                 .setSchema("test_createschema_authorization_role")
                 .setIdentity(Identity.forUser("user")
-                        .withConnectorRoles(Collections.emptyMap())
+                        .withConnectorRoles(ImmutableMap.of())
                         .build())
                 .build();
 
@@ -3991,7 +4013,7 @@ public abstract class BaseHiveConnectorTest
         testMaps(HiveTimestampPrecision.NANOSECONDS);
     }
 
-    public void testMaps(HiveTimestampPrecision timestampPrecision)
+    private void testMaps(HiveTimestampPrecision timestampPrecision)
     {
         Session session = withTimestampPrecision(getSession(), timestampPrecision);
         assertUpdate("DROP TABLE IF EXISTS tmp_map1");
@@ -5709,6 +5731,25 @@ public abstract class BaseHiveConnectorTest
         }
         finally {
             assertUpdate("DROP TABLE test_bucket_filtering");
+        }
+    }
+
+    @Test
+    void testBucketFilteringByRange()
+    {
+        String tableName = "test_bucket_filtering_by_range_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " WITH (bucketed_by = ARRAY['key'], bucket_count = 10) AS SELECT key FROM UNNEST(sequence(0, 99)) t(key)", 100);
+        try {
+            // splits cover only the files of buckets holding the values
+            long bucketFiles = (long) computeScalar("SELECT count(DISTINCT \"$path\") FROM " + tableName + " WHERE \"$bucket\" IN (SELECT \"$bucket\" FROM " + tableName + " WHERE key IN (10, 11, 12))");
+            assertQueryStats(
+                    getSession(),
+                    "SELECT * FROM " + tableName + " WHERE key IN (10, 11, 12)",
+                    queryStats -> assertThat((long) queryStats.getTotalDrivers()).isEqualTo(bucketFiles),
+                    results -> assertThat(results.getRowCount()).isEqualTo(3));
+        }
+        finally {
+            assertUpdate("DROP TABLE " + tableName);
         }
     }
 
@@ -9302,14 +9343,14 @@ public abstract class BaseHiveConnectorTest
                                 Optional.of(tableLocation),
                                 Optional.empty(),
                                 false,
-                                Collections.emptyMap()),
+                                ImmutableMap.of()),
                         List.of(new Column("t", HiveType.HIVE_TIMESTAMPLOCALTZ, Optional.empty(), Map.of())),
                         List.of(),
-                        Collections.emptyMap(),
+                        ImmutableMap.of(),
                         Optional.empty(),
                         Optional.empty(),
                         OptionalLong.empty()),
-                PrincipalPrivileges.fromHivePrivilegeInfos(Collections.emptySet()));
+                PrincipalPrivileges.fromHivePrivilegeInfos(ImmutableSet.of()));
 
         long microsFraction = switch (timestampPrecision) {
             case MILLISECONDS -> 123;

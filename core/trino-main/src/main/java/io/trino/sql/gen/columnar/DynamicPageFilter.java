@@ -21,6 +21,8 @@ import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.SortedRangeSet;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Expression;
@@ -40,7 +42,9 @@ import java.util.function.Supplier;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.sql.DynamicFilters.collapseConsecutiveValues;
 import static io.trino.sql.gen.columnar.FilterEvaluator.createColumnarFilterEvaluator;
+import static io.trino.sql.gen.columnar.FilterEvaluator.createInSetDynamicFilterEvaluator;
 import static java.util.Objects.requireNonNull;
 
 public final class DynamicPageFilter
@@ -128,7 +132,12 @@ public final class DynamicPageFilter
                 .entrySet().stream()
                 .map(entry -> {
                     Symbol symbol = columnHandles.get(entry.getKey());
-                    Expression expression = domainTranslator.toPredicate(getCharVarcharCoercion(session), entry.getValue(), symbol.toSymbolReference());
+                    Domain domain = collapseConsecutiveValues(entry.getValue());
+                    Optional<Supplier<FilterEvaluator>> inSetEvaluator = createInSetEvaluator(compiler, charVarcharCoercion, symbol, domain);
+                    if (inSetEvaluator.isPresent()) {
+                        return inSetEvaluator;
+                    }
+                    Expression expression = domainTranslator.toPredicate(getCharVarcharCoercion(session), domain, symbol.toSymbolReference());
                     // Run the expression derived from TupleDomain through IR optimizer to simplify predicates. E.g. SimplifyContinuousInValues
                     expression = irExpressionOptimizer.process(expression, session, symbolAllocator, ImmutableMap.of()).orElse(expression);
                     return createColumnarFilterEvaluator(charVarcharCoercion, expression, sourceLayout, compiler, filterReorderingEnabled, true);
@@ -143,6 +152,21 @@ public final class DynamicPageFilter
             }
             return new DynamicFilterEvaluator(filterEvaluators, selectivityThreshold);
         };
+    }
+
+    // Builds the filter from the values of a discrete set of non-null values, which is what an equi-join produces
+    // and which the IR optimizer only changes when they are continuous.
+    private Optional<Supplier<FilterEvaluator>> createInSetEvaluator(ColumnarFilterCompiler compiler, CharVarcharCoercion charVarcharCoercion, Symbol symbol, Domain domain)
+    {
+        if (domain.isNullAllowed() || !(domain.getValues() instanceof SortedRangeSet values) || !values.isDiscreteSet()) {
+            return Optional.empty();
+        }
+        List<Object> discreteValues = values.getDiscreteSet();
+        // a single value is translated to a comparison
+        if (discreteValues.size() < 2) {
+            return Optional.empty();
+        }
+        return createInSetDynamicFilterEvaluator(charVarcharCoercion, compiler, symbol.toSymbolReference(), discreteValues, sourceLayout);
     }
 
     static final class DynamicFilterEvaluator

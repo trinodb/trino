@@ -22,6 +22,7 @@ import io.trino.testing.QueryRunner;
 import io.trino.testing.TestingConnectorBehavior;
 import io.trino.testing.sql.SqlExecutor;
 import io.trino.testing.sql.TestTable;
+import org.assertj.core.error.AssertJMultipleFailuresError;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
@@ -38,7 +39,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.abort;
 
-@Isolated
+@Isolated("Dropping a table in Ignite interrupts schema changes on other tables")
 public class TestIgniteConnectorTest
         extends BaseJdbcConnectorTest
 {
@@ -123,6 +124,28 @@ public class TestIgniteConnectorTest
                         .isFullyPushedDown();
             }
         }
+    }
+
+    @Test
+    @Override
+    public void testVarcharPushdownCorrectness()
+    {
+        // TODO https://github.com/trinodb/trino/issues/32256 Correctness issue: Ignite treats \ in LIKE patterns as an escape character
+        assertThatThrownBy(super::testVarcharPushdownCorrectness)
+                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(2))
+                .hasMessageContaining("[Incorrect results for v LIKE '%\\_%']")
+                .hasMessageContaining("[Incorrect results for v LIKE '%a\\%b%']");
+    }
+
+    @Test
+    @Override
+    public void testDeleteWithVarcharPushdownCorrectness()
+    {
+        // TODO https://github.com/trinodb/trino/issues/32256 Correctness issue: Ignite treats \ in LIKE patterns as an escape character
+        assertThatThrownBy(super::testDeleteWithVarcharPushdownCorrectness)
+                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(2))
+                .hasMessageContaining("[Incorrect results for v LIKE '%\\_%']")
+                .hasMessageContaining("[Incorrect results for v LIKE '%a\\%b%']");
     }
 
     @Test
@@ -424,47 +447,13 @@ public class TestIgniteConnectorTest
     public void testDropAndAddColumnWithSameName()
     {
         // Override because Ignite can access old data after dropping and adding a column with same name
-        executeExclusively(() -> {
-            try (TestTable table = newTrinoTable("test_drop_add_column", "AS SELECT 1 x, 2 y, 3 z")) {
-                assertUpdate("ALTER TABLE " + table.getName() + " DROP COLUMN y");
-                assertQuery("SELECT * FROM " + table.getName(), "VALUES (1, 3)");
+        try (TestTable table = newTrinoTable("test_drop_add_column", "AS SELECT 1 x, 2 y, 3 z")) {
+            assertUpdate("ALTER TABLE " + table.getName() + " DROP COLUMN y");
+            assertQuery("SELECT * FROM " + table.getName(), "VALUES (1, 3)");
 
-                assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN y int");
-                assertQuery("SELECT * FROM " + table.getName(), "VALUES (1, 3, 2)");
-            }
-        });
-    }
-
-    @Test
-    @Override
-    public void testAddColumn()
-    {
-        // Isolate this test to avoid problem described in https://github.com/trinodb/trino/issues/16671
-        executeExclusively(super::testAddColumn);
-    }
-
-    @Test
-    @Override
-    public void testDropColumn()
-    {
-        // Isolate this test to avoid problem described in https://github.com/trinodb/trino/issues/16671
-        executeExclusively(super::testDropColumn);
-    }
-
-    @Test
-    @Override
-    public void testAlterTableAddLongColumnName()
-    {
-        // Isolate this test to avoid problem described in https://github.com/trinodb/trino/issues/16671
-        executeExclusively(super::testAlterTableAddLongColumnName);
-    }
-
-    @Test
-    @Override
-    public void testAddAndDropColumnName()
-    {
-        // Isolate this test to avoid problem described in https://github.com/trinodb/trino/issues/16671
-        executeExclusively(super::testAddAndDropColumnName);
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN y int");
+            assertQuery("SELECT * FROM " + table.getName(), "VALUES (1, 3, 2)");
+        }
     }
 
     @Override
@@ -542,14 +531,6 @@ public class TestIgniteConnectorTest
     private String errorMessageForDateOutOfRange(String date)
     {
         return "Date must be between 1970-01-01 and 9999-12-31 in Ignite: " + date;
-    }
-
-    @Test
-    @Override
-    public void testSelectInformationSchemaColumns()
-    {
-        // Isolate this test to avoid problem described in https://github.com/trinodb/trino/issues/16671
-        executeExclusively(super::testSelectInformationSchemaColumns);
     }
 
     @Test

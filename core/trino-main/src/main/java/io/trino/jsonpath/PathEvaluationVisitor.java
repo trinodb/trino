@@ -13,7 +13,6 @@
  */
 package io.trino.jsonpath;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Range;
@@ -53,7 +52,6 @@ import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.BigintType;
 import io.trino.spi.type.BooleanType;
 import io.trino.spi.type.CharType;
-import io.trino.spi.type.Chars;
 import io.trino.spi.type.DateType;
 import io.trino.spi.type.DecimalConversions;
 import io.trino.spi.type.DecimalType;
@@ -82,6 +80,7 @@ import io.trino.type.RealOperators;
 import io.trino.type.SmallintOperators;
 import io.trino.type.TinyintOperators;
 import io.trino.type.VarcharOperators;
+import tools.jackson.databind.JsonNode;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -645,18 +644,6 @@ class PathEvaluationVisitor
             return new TypedValue(createTimeType(precision), parseTime(value));
         }
         return new TypedValue(DATE, parseDate(slice));
-    }
-
-    private static String getText(TypedValue typedValue)
-    {
-        Type type = typedValue.type();
-        if (type instanceof CharType charType) {
-            return Chars.padSpaces((Slice) typedValue.getObjectValue(), charType).toStringUtf8();
-        }
-        if (type instanceof VarcharType) {
-            return ((Slice) typedValue.getObjectValue()).toStringUtf8();
-        }
-        throw itemTypeError("TEXT", type.getDisplayName());
     }
 
     @Override

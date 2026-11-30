@@ -65,6 +65,7 @@ import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.collect.Sets.union;
 import static io.trino.plugin.deltalake.DeltaLakeCdfPageSink.CHANGE_DATA_FOLDER_NAME;
 import static io.trino.plugin.deltalake.DeltaLakeMetadata.CHANGE_DATA_FEED_COLUMN_NAMES;
@@ -518,7 +519,7 @@ public class TestDeltaLakeConnectorTest
         testDropPartitionColumn(ColumnMappingMode.NAME);
     }
 
-    public void testDropPartitionColumn(ColumnMappingMode mode)
+    private void testDropPartitionColumn(ColumnMappingMode mode)
     {
         String tableName = "test_drop_partition_column_" + randomNameSuffix();
         assertUpdate("CREATE TABLE " + tableName + "(data int, part int) WITH (partitioned_by = ARRAY['part'], column_mapping_mode = '" + mode + "')");
@@ -696,6 +697,30 @@ public class TestDeltaLakeConnectorTest
                 "SELECT * FROM " + tableName + " WHERE t = TIMESTAMP '" + value + "'",
                 queryStats -> assertThat(queryStats.getProcessedInputDataSize().toBytes()).isGreaterThan(0),
                 _ -> {});
+    }
+
+    @Test
+    public void testPartitionOnlyDeletePhysicalInputDataSize()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_partition_only_delete_input",
+                "WITH (partitioned_by = ARRAY['part']) AS SELECT x, x % 3 part FROM UNNEST(sequence(1, 100)) t(x)")) {
+            // Deleting by partition columns only generates row ids without reading data files
+            assertQueryStats(
+                    getSession(),
+                    "DELETE FROM " + table.getName() + " WHERE part % 3 = 0",
+                    queryStats -> {
+                        assertThat(queryStats.getPhysicalInputPositions()).isPositive();
+                        assertThat(queryStats.getPhysicalInputDataSize().toBytes()).isZero();
+                    },
+                    result -> assertThat(result.getOnlyValue()).isEqualTo(33L));
+
+            assertQueryStats(
+                    getSession(),
+                    "DELETE FROM " + table.getName() + " WHERE x % 2 = 0",
+                    queryStats -> assertThat(queryStats.getPhysicalInputDataSize().toBytes()).isPositive(),
+                    _ -> {});
+        }
     }
 
     @Test
@@ -880,6 +905,29 @@ public class TestDeltaLakeConnectorTest
                             // The negative timestamp is discarded by TransactionLogParser.START_OF_MODERN_ERA_DATE
                             "('x', '+10000-01-02 12:34:56.123 UTC', '+10000-01-02 12:34:56.123 UTC')," +
                             "(null, null, null)");
+        }
+    }
+
+    @Test
+    public void testPartitionValuesWithNonPositiveYears()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_partition_non_positive_years_",
+                "(x int, d date, ts timestamp(6), tstz timestamp(6) with time zone) WITH (partitioned_by = ARRAY['d', 'ts', 'tstz'])")) {
+            assertUpdate(
+                    "INSERT INTO " + table.getName() + " VALUES " +
+                            "(1, DATE '-0001-01-01', TIMESTAMP '-0001-01-01 01:02:03.123456', TIMESTAMP '-0001-01-01 01:02:03.123456 UTC'), " +
+                            "(2, DATE '0000-06-01', TIMESTAMP '0000-06-01 00:00:00', TIMESTAMP '0000-06-01 00:00:00 UTC')",
+                    2);
+
+            assertThat(query("SELECT x, CAST(d AS varchar), CAST(ts AS varchar), CAST(tstz AS varchar) FROM " + table.getName()))
+                    .skippingTypesCheck()
+                    .matches("VALUES " +
+                            "(1, '-0001-01-01', '-0001-01-01 01:02:03.123456', '-0001-01-01 01:02:03.123456 UTC'), " +
+                            "(2, '0000-06-01', '0000-06-01 00:00:00.000000', '0000-06-01 00:00:00.000000 UTC')");
+            assertThat(query("SELECT x FROM " + table.getName() + " WHERE d = DATE '-0001-01-01'"))
+                    .isFullyPushedDown()
+                    .matches("VALUES 1");
         }
     }
 
@@ -1812,6 +1860,19 @@ public class TestDeltaLakeConnectorTest
     }
 
     @Test
+    public void testEnableChangeDataFeedOnTableFeaturesProtocol()
+    {
+        try (TestTable table = newTrinoTable("test_cdf_table_features", "(x int) WITH (deletion_vectors_enabled = true)")) {
+            assertThat(getTableProperties(table.getName())).doesNotContainKey("delta.feature.changeDataFeed");
+
+            assertUpdate("ALTER TABLE " + table.getName() + " SET PROPERTIES change_data_feed_enabled = true");
+            assertThat(getTableProperties(table.getName()))
+                    .containsEntry("delta.minWriterVersion", "7")
+                    .containsEntry("delta.feature.changeDataFeed", "supported");
+        }
+    }
+
+    @Test
     public void testChangeDataFeedWithDeletionVectors()
     {
         try (TestTable table = newTrinoTable(
@@ -1916,7 +1977,7 @@ public class TestDeltaLakeConnectorTest
         testCreateTableWithColumnMappingMode(ColumnMappingMode.NONE);
     }
 
-    public void testCreateTableWithColumnMappingMode(ColumnMappingMode mode)
+    private void testCreateTableWithColumnMappingMode(ColumnMappingMode mode)
     {
         testCreateTableColumnMappingMode(mode, tableName -> {
             assertUpdate("CREATE TABLE " + tableName + "(a_int integer, a_row row(x integer)) WITH (column_mapping_mode='" + mode + "')");
@@ -2763,7 +2824,7 @@ public class TestDeltaLakeConnectorTest
         testTableOperationWithChangeInColumnMappingMode("name");
     }
 
-    public void testTableOperationWithChangeInColumnMappingMode(String columnMappingMode)
+    private void testTableOperationWithChangeInColumnMappingMode(String columnMappingMode)
     {
         try (TestTable table = newTrinoTable(
                 "create_or_replace_with_change_column_mapping_",
@@ -3964,13 +4025,30 @@ public class TestDeltaLakeConnectorTest
     }
 
     @Test
+    public void testTableChangesReportsMemoryUsage()
+    {
+        try (TestTable table = newTrinoTable("test_table_changes_memory_", "(id integer, value varchar) WITH (change_data_feed_enabled = true)")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 'a'), (2, 'b')", 2);
+            assertQueryStats(
+                    getSession(),
+                    "SELECT * FROM TABLE(system.table_changes(CURRENT_SCHEMA, '" + table.getName() + "'))",
+                    queryStats -> assertThat(queryStats.getOperatorSummaries().stream()
+                            .filter(summary -> summary.getOperatorType().equals("LeafTableFunctionOperator"))
+                            .collect(onlyElement())
+                            .getPeakUserMemoryReservation().toBytes())
+                            .isGreaterThan(0),
+                    _ -> {});
+        }
+    }
+
+    @Test
     public void testTableWithTrailingSlashLocation()
     {
         testTableWithTrailingSlashLocation(true);
         testTableWithTrailingSlashLocation(false);
     }
 
-    public void testTableWithTrailingSlashLocation(boolean partitioned)
+    private void testTableWithTrailingSlashLocation(boolean partitioned)
     {
         String tableName = "test_table_with_trailing_slash_location_" + randomNameSuffix();
         String location = format("s3://%s/%s/", bucketName, tableName);
@@ -4635,12 +4713,16 @@ public class TestDeltaLakeConnectorTest
 
             assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN ts TIMESTAMP");
 
-            // CDF is enabled in this table. 'delta.feature.changeDataFeed' must be added when updating the table to versions supporting table features
+            // Features implied by writer version 4 must be added when updating the table to versions supporting table features
             assertThat(getTableProperties(table.getName()))
                     .containsExactlyInAnyOrderEntriesOf(ImmutableMap.<String, String>builder()
                             .put("delta.enableChangeDataFeed", "true")
                             .put("delta.enableDeletionVectors", "false")
+                            .put("delta.feature.appendOnly", "supported")
+                            .put("delta.feature.invariants", "supported")
+                            .put("delta.feature.checkConstraints", "supported")
                             .put("delta.feature.changeDataFeed", "supported")
+                            .put("delta.feature.generatedColumns", "supported")
                             .put("delta.feature.timestampNtz", "supported")
                             .put("delta.minReaderVersion", "3")
                             .put("delta.minWriterVersion", "7")
@@ -5714,7 +5796,7 @@ public class TestDeltaLakeConnectorTest
 
         // precision 0
         DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-        assertQuery("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timeAfterInsert.plusSeconds(1).format(formatter) + "'", "VALUES (1, 'aa'), (2, 'bb'), (3, 'bb')");
+        assertQuery("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timeAfterInsert.plusSeconds(1).withZoneSameInstant(getSession().getTimeZoneKey().getZoneId()).format(formatter) + "'", "VALUES (1, 'aa'), (2, 'bb'), (3, 'bb')");
 
         // precision 10
         String timestampWithPrecision10 = timeAfterInsert.plusSeconds(1).format(formatter) + "." + "0".repeat(10) + " UTC";

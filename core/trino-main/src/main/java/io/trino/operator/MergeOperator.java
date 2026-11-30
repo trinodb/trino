@@ -129,6 +129,7 @@ public class MergeOperator
 
     private final List<WorkProcessor<Page>> pageProducers = new ArrayList<>();
     private final Closer closer = Closer.create();
+    private final LocalMemoryContext memoryContext;
 
     private WorkProcessor<Page> mergedPages;
     private boolean closed;
@@ -150,8 +151,7 @@ public class MergeOperator
         this.outputChannels = requireNonNull(outputChannels, "outputChannels is null");
         this.outputTypes = requireNonNull(outputTypes, "outputTypes is null");
 
-        LocalMemoryContext memoryContext = operatorContext.newLocalUserMemoryContext(MergeOperator.class.getSimpleName());
-        // memory footprint of deserializer does not change over time
+        memoryContext = operatorContext.newLocalUserMemoryContext(MergeOperator.class.getSimpleName());
         memoryContext.setBytes(deserializer.getRetainedSizeInBytes());
         closer.register(memoryContext::close);
     }
@@ -181,11 +181,12 @@ public class MergeOperator
         // Only fault tolerant execution mode is expected to execute external exchanges.
         // MergeOperator is used for distributed sort only and it is not compatible (and disabled) with fault tolerant execution mode.
         DirectExchangeInput exchangeInput = (DirectExchangeInput) remoteSplit.getExchangeInput();
-        client.addLocation(exchangeInput.getTaskId(), URI.create(exchangeInput.getLocation()));
+        client.addLocation(exchangeInput.getTaskId(), URI.create(exchangeInput.getLocation()), exchangeInput.getNodeInstanceId());
         client.noMoreLocations();
         pageProducers.add(client.pages()
                 .map(serializedPage -> {
                     Page page = deserializer.deserialize(serializedPage);
+                    memoryContext.setBytes(deserializer.getRetainedSizeInBytes());
                     operatorContext.recordNetworkInput(serializedPage.length(), page.getPositionCount());
                     return page;
                 }));
