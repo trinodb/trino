@@ -3116,6 +3116,9 @@ public class TestArrayOperators
         assertThat(assertions.function("element_at", "ARRAY[1, 2, 3]", "-4"))
                 .isNull(INTEGER);
 
+        assertThat(assertions.function("element_at", "ARRAY[1, 2, 3]", "BIGINT '-9223372036854775808'"))
+                .isNull(INTEGER);
+
         assertThat(assertions.function("element_at", "ARRAY[NULL]", "1"))
                 .isNull(UNKNOWN);
 
