@@ -502,7 +502,7 @@ public final class MetadataManager
                         tableHandle.connectorHandle(),
                         partitioning.map(PartitioningHandle::getConnectorHandle),
                         columns)
-                .map(handle -> new TableHandle(catalogHandle, handle, tableHandle.transaction()));
+                .map(tableHandle::withConnectorHandle);
     }
 
     @Override
@@ -1324,7 +1324,7 @@ public final class MetadataManager
         ConnectorMetadata metadata = catalogMetadata.getMetadata(session);
 
         ConnectorAnalyzeMetadata analyze = metadata.getStatisticsCollectionMetadata(session.toConnectorSession(catalogHandle), tableHandle.connectorHandle(), analyzeProperties);
-        return new AnalyzeMetadata(analyze.getStatisticsMetadata(), new TableHandle(catalogHandle, analyze.getTableHandle(), tableHandle.transaction()));
+        return new AnalyzeMetadata(analyze.getStatisticsMetadata(), tableHandle.withConnectorHandle(analyze.getTableHandle()));
     }
 
     @Override
@@ -1535,7 +1535,7 @@ public final class MetadataManager
 
         ConnectorSession connectorSession = session.toConnectorSession(catalogHandle);
         return metadata.applyUpdate(connectorSession, table.connectorHandle(), assignments)
-                .map(newHandle -> new TableHandle(catalogHandle, newHandle, table.transaction()));
+                .map(table::withConnectorHandle);
     }
 
     @Override
@@ -1556,7 +1556,7 @@ public final class MetadataManager
 
         ConnectorSession connectorSession = session.toConnectorSession(catalogHandle);
         return metadata.applyDelete(connectorSession, table.connectorHandle())
-                .map(newHandle -> new TableHandle(catalogHandle, newHandle, table.transaction()));
+                .map(table::withConnectorHandle);
     }
 
     @Override
@@ -2265,7 +2265,7 @@ public final class MetadataManager
         ConnectorSession connectorSession = session.toConnectorSession(catalogHandle);
         return metadata.applyLimit(connectorSession, table.connectorHandle(), limit)
                 .map(result -> new LimitApplicationResult<>(
-                        new TableHandle(catalogHandle, result.getHandle(), table.transaction()),
+                        table.withConnectorHandle(result.getHandle()),
                         result.isLimitGuaranteed(),
                         result.isPrecalculateStatistics()));
     }
@@ -2278,10 +2278,8 @@ public final class MetadataManager
 
         ConnectorSession connectorSession = session.toConnectorSession(catalogHandle);
         return metadata.applySample(connectorSession, table.connectorHandle(), sampleType, sampleRatio)
-                .map(result -> new SampleApplicationResult<>(new TableHandle(
-                        catalogHandle,
-                        result.getHandle(),
-                        table.transaction()),
+                .map(result -> new SampleApplicationResult<>(
+                        table.withConnectorHandle(result.getHandle()),
                         result.isPrecalculateStatistics()));
     }
 
@@ -2305,7 +2303,7 @@ public final class MetadataManager
                     verifyProjection(table, result.getProjections(), result.getAssignments(), aggregations.size());
 
                     return new AggregationApplicationResult<>(
-                            new TableHandle(catalogHandle, result.getHandle(), table.transaction()),
+                            table.withConnectorHandle(result.getHandle()),
                             result.getProjections(),
                             result.getAssignments(),
                             result.getGroupingColumnMapping(),
@@ -2367,7 +2365,8 @@ public final class MetadataManager
                     new TableHandle(
                             catalogHandle,
                             result.getTableHandle(),
-                            transaction),
+                            transaction,
+                            left.fromTableFunction() || right.fromTableFunction()),
                     result.getLeftColumnHandles(),
                     result.getRightColumnHandles(),
                     result.isPrecalculateStatistics());
@@ -2388,7 +2387,7 @@ public final class MetadataManager
         ConnectorSession connectorSession = session.toConnectorSession(catalogHandle);
         return metadata.applyTopN(connectorSession, table.connectorHandle(), topNCount, sortItems, assignments)
                 .map(result -> new TopNApplicationResult<>(
-                        new TableHandle(catalogHandle, result.getHandle(), table.transaction()),
+                        table.withConnectorHandle(result.getHandle()),
                         result.isTopNGuaranteed(),
                         result.isPrecalculateStatistics()));
     }
@@ -2401,7 +2400,7 @@ public final class MetadataManager
 
         return metadata.applyTableFunction(session.toConnectorSession(catalogHandle), handle.functionHandle())
                 .map(result -> new TableFunctionApplicationResult<>(
-                        new TableHandle(catalogHandle, result.getTableHandle(), handle.transactionHandle()),
+                        new TableHandle(catalogHandle, result.getTableHandle(), handle.transactionHandle(), true),
                         result.getColumnHandles()));
     }
 
@@ -2443,7 +2442,7 @@ public final class MetadataManager
 
         ConnectorSession connectorSession = session.toConnectorSession(catalogHandle);
         return metadata.applyFilter(connectorSession, table.connectorHandle(), constraint)
-                .map(result -> result.transform(handle -> new TableHandle(catalogHandle, handle, table.transaction())));
+                .map(result -> result.transform(table::withConnectorHandle));
     }
 
     @Override
@@ -2458,7 +2457,7 @@ public final class MetadataManager
                     verifyProjection(table, result.getProjections(), result.getAssignments(), projections.size());
 
                     return new ProjectionApplicationResult<>(
-                            new TableHandle(catalogHandle, result.getHandle(), table.transaction()),
+                            table.withConnectorHandle(result.getHandle()),
                             result.getProjections(),
                             result.getAssignments(),
                             result.isPrecalculateStatistics());

@@ -1006,7 +1006,7 @@ public class TestHttpRemoteTask
         RuntimeConstraintPayloadStore payloadStore = new RuntimeConstraintPayloadStore(new BaseTestSqlTaskManager.MockLocationFactory());
         RuntimeConstraintService runtimeConstraintService = new RuntimeConstraintService(new DynamicFilterConfig(), payloadStore);
         Session session = bloomFilterSession();
-        runtimeConstraintService.registerQuery(session);
+        runtimeConstraintService.registerQuery(session, ImmutableSet.of());
         HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(
                 testingTaskResource,
                 dynamicFilterService,
@@ -1175,11 +1175,11 @@ public class TestHttpRemoteTask
                 .setSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, "true")
                 .setSystemProperty(RETRY_POLICY, "TASK")
                 .build();
-        service.registerQuery(retrySession);
+        service.registerQuery(retrySession, ImmutableSet.of());
         assertThat(createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(), retrySession).getRuntimeConstraintFetcher()).isEmpty();
 
         Session session = bloomFilterSession();
-        service.registerQuery(session);
+        service.registerQuery(session, ImmutableSet.of());
         HttpRemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(), session);
         testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
         remoteTask.start();
@@ -1257,7 +1257,7 @@ public class TestHttpRemoteTask
         RuntimeConstraintPayloadStore payloadStore = new RuntimeConstraintPayloadStore(new BaseTestSqlTaskManager.MockLocationFactory());
         RuntimeConstraintService service = new RuntimeConstraintService(new DynamicFilterConfig(), payloadStore);
         Session session = bloomFilterSession();
-        service.registerQuery(session);
+        service.registerQuery(session, ImmutableSet.of());
 
         // the join's task reports its build side as the source of a Bloom filter, and asks the tasks producing its probe
         // side, those of the fragment under test, to apply it

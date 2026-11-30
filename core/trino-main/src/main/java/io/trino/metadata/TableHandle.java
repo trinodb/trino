@@ -19,7 +19,11 @@ import io.trino.spi.connector.ConnectorTransactionHandle;
 
 import static java.util.Objects.requireNonNull;
 
-public record TableHandle(CatalogHandle catalogHandle, ConnectorTableHandle connectorHandle, ConnectorTransactionHandle transaction)
+/**
+ * @param fromTableFunction whether the connector replaced a table function with this table, or with one that this table was derived from.
+ *         The engine does not know what such a table reads.
+ */
+public record TableHandle(CatalogHandle catalogHandle, ConnectorTableHandle connectorHandle, ConnectorTransactionHandle transaction, boolean fromTableFunction)
 {
     public TableHandle
     {
@@ -28,12 +32,18 @@ public record TableHandle(CatalogHandle catalogHandle, ConnectorTableHandle conn
         requireNonNull(transaction, "transaction is null");
     }
 
+    public TableHandle(CatalogHandle catalogHandle, ConnectorTableHandle connectorHandle, ConnectorTransactionHandle transaction)
+    {
+        this(catalogHandle, connectorHandle, transaction, false);
+    }
+
     public TableHandle withConnectorHandle(ConnectorTableHandle connectorHandle)
     {
         return new TableHandle(
                 catalogHandle,
                 connectorHandle,
-                transaction);
+                transaction,
+                fromTableFunction);
     }
 
     @Override

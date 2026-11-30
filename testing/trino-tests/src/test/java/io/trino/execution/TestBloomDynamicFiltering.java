@@ -17,12 +17,14 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMultiset;
 import com.google.common.collect.Multiset;
 import io.trino.Session;
+import io.trino.execution.scheduler.ExchangeConsumers;
 import io.trino.operator.OperatorStats;
 import io.trino.operator.output.PartitionedOutputOperator;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.memory.MemoryQueryRunner;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
+import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.MaterializedRow;
@@ -32,10 +34,13 @@ import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.testing.Closeables.closeAllSuppress;
 import static io.trino.SystemSessionProperties.BLOOM_DYNAMIC_FILTERING_WAIT_TIMEOUT;
+import static io.trino.SystemSessionProperties.DEFAULT_FILTER_FACTOR_ENABLED;
 import static io.trino.SystemSessionProperties.ENABLE_BLOOM_DYNAMIC_FILTERING;
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_ROW_FILTERING;
@@ -43,6 +48,7 @@ import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.SystemSessionProperties.MAX_HASH_PARTITION_COUNT;
 import static io.trino.SystemSessionProperties.MIN_HASH_PARTITION_COUNT;
+import static io.trino.SystemSessionProperties.SHARE_COMMON_FRAGMENTS;
 import static io.trino.execution.StagesInfo.getAllStages;
 import static io.trino.tpch.TpchTable.CUSTOMER;
 import static io.trino.tpch.TpchTable.LINE_ITEM;
@@ -146,6 +152,32 @@ final class TestBloomDynamicFiltering
     }
 
     @Test
+    void testSharedFragments()
+    {
+        Session session = Session.builder(getSession())
+                .setSystemProperty(SHARE_COMMON_FRAGMENTS, "true")
+                // only fragments with a known output size are shared
+                .setSystemProperty(DEFAULT_FILTER_FACTOR_ENABLED, "true")
+                .build();
+        // Both joins probe with the same rows, and the filter of the selective join does not hold for the other one. The
+        // window function reads all of its input first, so a request would arrive before the first row is sent.
+        QueryInfo queryInfo = assertSameResults(getDistributedQueryRunner(), session,
+                "WITH l AS (SELECT partkey, count(*) OVER (PARTITION BY orderkey) AS lines FROM lineitem) " +
+                        "SELECT 'selective', count(*), sum(lines) FROM l JOIN (" + SELECTIVE_PART + ") p ON l.partkey = p.partkey " +
+                        "UNION ALL SELECT 'all', count(*), sum(lines) FROM l LEFT JOIN part p ON l.partkey = p.partkey");
+        assertThat(sharedFragments(queryInfo)).hasSize(1);
+        assertThat(remoteRequestCount(queryInfo)).isPositive();
+        assertThat(bloomMetrics(queryInfo)).isEmpty();
+
+        // a join in the shared fragment still filters its own probe side
+        queryInfo = assertSameResults(getDistributedQueryRunner(), session,
+                "WITH l AS (SELECT orderkey, linenumber FROM lineitem WHERE partkey IN (" + SELECTIVE_PART + ")) " +
+                        "SELECT a.orderkey, a.linenumber, b.linenumber FROM l a JOIN l b ON a.orderkey = b.orderkey");
+        assertThat(sharedFragments(queryInfo)).hasSize(1);
+        assertThat(longMetric(bloomMetrics(queryInfo), "Bloom rows dropped")).isPositive();
+    }
+
+    @Test
     void testExplainAnalyzeCountsEveryOutputPipeline()
     {
         // The orders no lineitem matches leave the right join through a pipeline of their own, whose first operator has the
@@ -230,16 +262,29 @@ final class TestBloomDynamicFiltering
 
     private static QueryInfo assertSameResults(DistributedQueryRunner queryRunner, @Language("SQL") String sql)
     {
-        Session disabled = Session.builder(queryRunner.getDefaultSession())
+        return assertSameResults(queryRunner, queryRunner.getDefaultSession(), sql);
+    }
+
+    private static QueryInfo assertSameResults(DistributedQueryRunner queryRunner, Session session, @Language("SQL") String sql)
+    {
+        Session disabled = Session.builder(session)
                 .setSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, "false")
                 .build();
-        Session enabled = Session.builder(queryRunner.getDefaultSession())
+        Session enabled = Session.builder(session)
                 .setSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, "true")
                 .build();
         Multiset<MaterializedRow> expected = ImmutableMultiset.copyOf(queryRunner.execute(disabled, sql).getMaterializedRows());
         MaterializedResultWithPlan result = queryRunner.executeWithPlan(enabled, sql);
         assertThat(ImmutableMultiset.copyOf(result.result().getMaterializedRows())).isEqualTo(expected);
         return queryRunner.getCoordinator().getFullQueryInfo(result.queryId());
+    }
+
+    private static Set<PlanFragmentId> sharedFragments(QueryInfo queryInfo)
+    {
+        return ExchangeConsumers.create(getAllStages(queryInfo.getStages()).stream()
+                        .map(StageInfo::plan)
+                        .collect(toImmutableList()))
+                .getSharedFragments();
     }
 
     /// The requests for filters the query's tasks reported. A join's tasks report its request when they start, so the count
