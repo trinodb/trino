@@ -214,51 +214,8 @@ class ArbitraryDistributionSplitAssigner
 
         for (Split split : splits) {
             NodeRequirements nodeRequirements = getNodeRequirements(split);
-            PartitionAssignment partitionAssignment = openAssignments.get(nodeRequirements);
             long splitSizeInBytes = getSplitSizeInBytes(split);
-            if (partitionAssignment != null && ((partitionAssignment.getAssignedDataSizeInBytes() + splitSizeInBytes > roundedTargetPartitionSizeInBytes)
-                    || (partitionAssignment.getAssignedSplitCount() + 1 > maxTaskSplitCount))) {
-                partitionAssignment.setFull(true);
-                for (PlanNodeId partitionedSourceNodeId : partitionedSources) {
-                    assignment.updatePartition(new PartitionUpdate(
-                            partitionAssignment.getPartitionId(),
-                            partitionedSourceNodeId,
-                            false,
-                            ImmutableListMultimap.of(),
-                            true));
-                }
-                if (completedSources.containsAll(replicatedSources)) {
-                    assignment.sealPartition(partitionAssignment.getPartitionId());
-                }
-                partitionAssignment = null;
-                openAssignments.remove(nodeRequirements);
-
-                adaptiveCounter++;
-                if (adaptiveCounter >= adaptiveGrowthPeriod) {
-                    targetPartitionSizeInBytes = (long) min(maxTargetPartitionSizeInBytes, ceil(targetPartitionSizeInBytes * adaptiveGrowthFactor));
-                    // round to a multiple of minTargetPartitionSizeInBytes so work will be evenly distributed among drivers of a task
-                    roundedTargetPartitionSizeInBytes = round(targetPartitionSizeInBytes * 1.0 / minTargetPartitionSizeInBytes) * minTargetPartitionSizeInBytes;
-                    verify(roundedTargetPartitionSizeInBytes > 0, "roundedTargetPartitionSizeInBytes %s not positive", roundedTargetPartitionSizeInBytes);
-                    adaptiveCounter = 0;
-                }
-            }
-            if (partitionAssignment == null) {
-                partitionAssignment = new PartitionAssignment(nextPartitionId++);
-                allAssignments.add(partitionAssignment);
-                openAssignments.put(nodeRequirements, partitionAssignment);
-                assignment.addPartition(new Partition(
-                        partitionAssignment.getPartitionId(),
-                        nodeRequirements));
-
-                for (PlanNodeId replicatedSourceId : replicatedSources) {
-                    assignment.updatePartition(new PartitionUpdate(
-                            partitionAssignment.getPartitionId(),
-                            replicatedSourceId,
-                            false,
-                            singleSourcePartition(replicatedSplits.get(replicatedSourceId)),
-                            completedSources.contains(replicatedSourceId)));
-                }
-            }
+            PartitionAssignment partitionAssignment = selectPartition(assignment, nodeRequirements, splitSizeInBytes);
             assignment.updatePartition(new PartitionUpdate(
                     partitionAssignment.getPartitionId(),
                     planNodeId,
@@ -298,17 +255,7 @@ class ArbitraryDistributionSplitAssigner
             }
             else {
                 for (PartitionAssignment partitionAssignment : openAssignments.values()) {
-                    // set noMoreSplits for partitioned sources
-                    for (PlanNodeId partitionedSourceNodeId : partitionedSources) {
-                        assignment.updatePartition(new PartitionUpdate(
-                                partitionAssignment.getPartitionId(),
-                                partitionedSourceNodeId,
-                                false,
-                                ImmutableListMultimap.of(),
-                                true));
-                    }
-                    // seal partition
-                    assignment.sealPartition(partitionAssignment.getPartitionId());
+                    closePartition(assignment, partitionAssignment);
                 }
                 openAssignments.clear();
             }
@@ -318,6 +265,71 @@ class ArbitraryDistributionSplitAssigner
         }
 
         return assignment.build();
+    }
+
+    private PartitionAssignment selectPartition(AssignmentResult.Builder assignment, NodeRequirements nodeRequirements, long splitSizeInBytes)
+    {
+        PartitionAssignment partitionAssignment = openAssignments.get(nodeRequirements);
+        if (partitionAssignment != null && partitionAssignment.canAccept(splitSizeInBytes, roundedTargetPartitionSizeInBytes, maxTaskSplitCount)) {
+            return partitionAssignment;
+        }
+        if (partitionAssignment != null) {
+            closePartition(assignment, partitionAssignment);
+            openAssignments.remove(nodeRequirements);
+            recordFullPartition();
+        }
+        return createPartition(assignment, nodeRequirements);
+    }
+
+    private PartitionAssignment createPartition(AssignmentResult.Builder assignment, NodeRequirements nodeRequirements)
+    {
+        PartitionAssignment partitionAssignment = new PartitionAssignment(nextPartitionId++);
+        allAssignments.add(partitionAssignment);
+        openAssignments.put(nodeRequirements, partitionAssignment);
+        assignment.addPartition(new Partition(
+                partitionAssignment.getPartitionId(),
+                nodeRequirements));
+
+        for (PlanNodeId replicatedSourceId : replicatedSources) {
+            assignment.updatePartition(new PartitionUpdate(
+                    partitionAssignment.getPartitionId(),
+                    replicatedSourceId,
+                    false,
+                    singleSourcePartition(replicatedSplits.get(replicatedSourceId)),
+                    completedSources.contains(replicatedSourceId)));
+        }
+        return partitionAssignment;
+    }
+
+    /**
+     * Sets noMoreSplits for the partitioned sources of the partition. The partition is sealed once the replicated sources are complete.
+     */
+    private void closePartition(AssignmentResult.Builder assignment, PartitionAssignment partitionAssignment)
+    {
+        partitionAssignment.setFull(true);
+        for (PlanNodeId partitionedSourceNodeId : partitionedSources) {
+            assignment.updatePartition(new PartitionUpdate(
+                    partitionAssignment.getPartitionId(),
+                    partitionedSourceNodeId,
+                    false,
+                    ImmutableListMultimap.of(),
+                    true));
+        }
+        if (completedSources.containsAll(replicatedSources)) {
+            assignment.sealPartition(partitionAssignment.getPartitionId());
+        }
+    }
+
+    private void recordFullPartition()
+    {
+        adaptiveCounter++;
+        if (adaptiveCounter >= adaptiveGrowthPeriod) {
+            targetPartitionSizeInBytes = (long) min(maxTargetPartitionSizeInBytes, ceil(targetPartitionSizeInBytes * adaptiveGrowthFactor));
+            // round to a multiple of minTargetPartitionSizeInBytes so work will be evenly distributed among drivers of a task
+            roundedTargetPartitionSizeInBytes = round(targetPartitionSizeInBytes * 1.0 / minTargetPartitionSizeInBytes) * minTargetPartitionSizeInBytes;
+            verify(roundedTargetPartitionSizeInBytes > 0, "roundedTargetPartitionSizeInBytes %s not positive", roundedTargetPartitionSizeInBytes);
+            adaptiveCounter = 0;
+        }
     }
 
     @Override
@@ -427,6 +439,12 @@ class ArbitraryDistributionSplitAssigner
         public int getAssignedSplitCount()
         {
             return assignedSplitCount;
+        }
+
+        public boolean canAccept(long splitSizeInBytes, long targetPartitionSizeInBytes, int maxTaskSplitCount)
+        {
+            return assignedDataSizeInBytes + splitSizeInBytes <= targetPartitionSizeInBytes
+                    && assignedSplitCount + 1 <= maxTaskSplitCount;
         }
 
         public boolean isFull()
