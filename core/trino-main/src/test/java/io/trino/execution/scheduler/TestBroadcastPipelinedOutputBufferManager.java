@@ -41,7 +41,7 @@ public class TestBroadcastPipelinedOutputBufferManager
         assertThat(newOutputBuffers.getAbandonedBufferIds()).containsExactly(new OutputBufferId(1));
         outputBuffers.checkValidTransition(newOutputBuffers);
 
-        PipelinedOutputBuffers withoutAbandonedBuffer = new PipelinedOutputBuffers(newOutputBuffers.getVersion() + 1, BROADCAST, newOutputBuffers.getBuffers(), true, ImmutableSet.of());
+        PipelinedOutputBuffers withoutAbandonedBuffer = new PipelinedOutputBuffers(newOutputBuffers.getVersion() + 1, BROADCAST, newOutputBuffers.getBuffers(), true, ImmutableSet.of(), false);
         assertThatThrownBy(() -> newOutputBuffers.checkValidTransition(withoutAbandonedBuffer))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("newOutputBuffers no longer contains abandoned buffers");
@@ -80,5 +80,61 @@ public class TestBroadcastPipelinedOutputBufferManager
         // and output buffers should not change
         hashOutputBufferManager.noMoreBuffers();
         assertThat(hashOutputBufferManager.getOutputBuffers()).isEqualTo(expectedOutputBuffers);
+    }
+
+    @Test
+    public void testMultipleConsumers()
+    {
+        BroadcastPipelinedOutputBufferManager outputBufferManager = new BroadcastPipelinedOutputBufferManager(2);
+        assertThat(outputBufferManager.getOutputBuffers().isNoBlockOnFull()).isTrue();
+
+        outputBufferManager.addOutputBuffer(new OutputBufferId(0));
+        outputBufferManager.addOutputBuffer(new OutputBufferId(1));
+        // the first consumer is done adding buffers
+        outputBufferManager.noMoreBuffers();
+        assertThat(outputBufferManager.getOutputBuffers().isNoMoreBufferIds()).isFalse();
+
+        // the second consumer still adds buffers
+        outputBufferManager.addOutputBuffer(new OutputBufferId(3));
+        outputBufferManager.noMoreBuffers();
+        PipelinedOutputBuffers outputBuffers = outputBufferManager.getOutputBuffers();
+        assertThat(outputBuffers.isNoMoreBufferIds()).isTrue();
+        assertThat(outputBuffers.getBuffers().keySet()).containsExactlyInAnyOrder(new OutputBufferId(0), new OutputBufferId(1), new OutputBufferId(3));
+    }
+
+    @Test
+    public void testAbandonBufferOfOneOfMultipleConsumers()
+    {
+        BroadcastPipelinedOutputBufferManager outputBufferManager = new BroadcastPipelinedOutputBufferManager(2);
+        outputBufferManager.addOutputBuffer(new OutputBufferId(0));
+        outputBufferManager.addOutputBuffer(new OutputBufferId(1));
+        PipelinedOutputBuffers outputBuffers = outputBufferManager.getOutputBuffers();
+
+        // a task of the first consumer stops reading before the second consumer is done adding buffers
+        outputBufferManager.abandonBuffer(new OutputBufferId(1));
+        PipelinedOutputBuffers newOutputBuffers = outputBufferManager.getOutputBuffers();
+        assertThat(newOutputBuffers.getAbandonedBufferIds()).containsExactly(new OutputBufferId(1));
+        assertThat(newOutputBuffers.isNoBlockOnFull()).isTrue();
+        outputBuffers.checkValidTransition(newOutputBuffers);
+
+        outputBufferManager.addOutputBuffer(new OutputBufferId(2));
+        outputBufferManager.noMoreBuffers();
+        outputBufferManager.noMoreBuffers();
+        PipelinedOutputBuffers finalOutputBuffers = outputBufferManager.getOutputBuffers();
+        assertThat(finalOutputBuffers.isNoMoreBufferIds()).isTrue();
+        assertThat(finalOutputBuffers.isNoBlockOnFull()).isTrue();
+        assertThat(finalOutputBuffers.getAbandonedBufferIds()).containsExactly(new OutputBufferId(1));
+        newOutputBuffers.checkValidTransition(finalOutputBuffers);
+
+        PipelinedOutputBuffers blockingOutputBuffers = new PipelinedOutputBuffers(
+                finalOutputBuffers.getVersion() + 1,
+                BROADCAST,
+                finalOutputBuffers.getBuffers(),
+                true,
+                finalOutputBuffers.getAbandonedBufferIds(),
+                false);
+        assertThatThrownBy(() -> finalOutputBuffers.checkValidTransition(blockingOutputBuffers))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("noBlockOnFull cannot be unset");
     }
 }
