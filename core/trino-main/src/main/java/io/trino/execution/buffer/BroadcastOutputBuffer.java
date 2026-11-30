@@ -202,6 +202,9 @@ public class BroadcastOutputBuffer
             // verify this is valid state change
             outputBuffers.checkValidTransition(newOutputBuffers);
             PipelinedOutputBuffers nextOutputBuffers = (PipelinedOutputBuffers) newOutputBuffers;
+            if (nextOutputBuffers.isNoBlockOnFull()) {
+                memoryManager.setNoBlockOnFull();
+            }
 
             // add the new buffers
             Set<OutputBufferId> newBufferIds = Sets.difference(nextOutputBuffers.getBuffers().keySet(), buffers.keySet());
