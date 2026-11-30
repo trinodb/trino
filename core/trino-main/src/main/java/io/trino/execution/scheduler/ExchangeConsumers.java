@@ -35,7 +35,7 @@ import static java.util.Objects.requireNonNull;
  * e.g. a common table expression, has one consumer per remote source reading it. Consumer {@code c}
  * of a fragment with {@code n} consumers reads partition {@code p} from output buffer {@code p * n + c}.
  */
-final class ExchangeConsumers
+public final class ExchangeConsumers
 {
     static final ExchangeConsumers EMPTY = new ExchangeConsumers(ImmutableMap.of());
 
@@ -50,7 +50,7 @@ final class ExchangeConsumers
     /**
      * Consumers are numbered in the order of the fragments and of their remote sources.
      */
-    static ExchangeConsumers create(Collection<PlanFragment> fragments)
+    public static ExchangeConsumers create(Collection<PlanFragment> fragments)
     {
         Map<PlanFragmentId, Map<PlanNodeId, Integer>> consumers = new LinkedHashMap<>();
         for (PlanFragment fragment : fragments) {
@@ -76,6 +76,16 @@ final class ExchangeConsumers
             return 1;
         }
         return fragmentConsumers.size();
+    }
+
+    /**
+     * Returns the fragments that several remote sources read.
+     */
+    public Set<PlanFragmentId> getSharedFragments()
+    {
+        return consumers.keySet().stream()
+                .filter(fragmentId -> getConsumerCount(fragmentId) > 1)
+                .collect(toImmutableSet());
     }
 
     OutputBufferId getOutputBufferId(PlanFragmentId fragmentId, PlanNodeId remoteSourceId, int partition)

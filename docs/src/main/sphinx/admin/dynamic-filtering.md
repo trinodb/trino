@@ -282,7 +282,9 @@ and to `IN` predicates on keys of the same type that filter the rows of a
 query. Inner joins do not use Bloom filters when [spilling to disk](/admin/spill)
 is enabled, even if they never spill. Bloom filters require dynamic filtering to be enabled, and
 are not used for queries with a retry policy other than `NONE`, such as queries
-that run with [](/admin/fault-tolerant-execution).
+that run with [](/admin/fault-tolerant-execution). They are not applied to rows
+that several parts of a query share, because the other parts need every row. See
+`optimizer.share-common-fragments` in [](/admin/properties-optimizer).
 
 Bloom filters are disabled by default. They can be enabled by setting either
 the `dynamic-filtering.bloom-filter.enabled` configuration property, or the

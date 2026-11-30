@@ -56,6 +56,7 @@ import static java.util.Objects.requireNonNull;
 /// The coordinator's end of the runtime constraints by which a partitioned join's Bloom filter reaches the tasks producing
 /// its probe side. Each registered query has a hub, which unions the contributions of the join's tasks, and a broker, which
 /// sends the join's request to the tasks of the fragments producing its probe side; those tasks then receive the union.
+/// A fragment whose output several consumers share gets no request, because its other consumers need every row.
 ///
 /// Only a query with Bloom filters enabled and without retries is registered. The tasks of every other query exchange
 /// nothing, and every entry point treats a task of an unregistered query, or of a fragment with no constraint, as having
@@ -83,20 +84,26 @@ public class RuntimeConstraintService
     /// Registers the query when it filters partitioned joins with Bloom filters and runs without retries, so its tasks
     /// exchange runtime constraints. A query with retries never registers, since its attempts would need separate
     /// generations of constraints.
-    public void registerQuery(Session session)
+    ///
+    /// @param sharedFragments fragments whose output several exchanges read. A filter holds for the join that requested it,
+    ///         and would drop rows that the other consumers need, so the output of these fragments is not filtered.
+    public void registerQuery(Session session, Set<PlanFragmentId> sharedFragments)
     {
+        requireNonNull(sharedFragments, "sharedFragments is null");
         if (!isBloomFilterJoinEnabled(session)) {
             return;
         }
         QueryId queryId = session.getQueryId();
         queries.computeIfAbsent(queryId, _ -> {
             payloadStore.registerQuery(queryId);
-            return new QueryRuntimeConstraints(new RuntimeConstraintHub(
-                    maxSizePerFilter,
-                    maxTotalSizePerQuery,
-                    coordinatorLimit,
-                    stats,
-                    RuntimeConstraintPayloadStore::publishedForm));
+            return new QueryRuntimeConstraints(
+                    new RuntimeConstraintHub(
+                            maxSizePerFilter,
+                            maxTotalSizePerQuery,
+                            coordinatorLimit,
+                            stats,
+                            RuntimeConstraintPayloadStore::publishedForm),
+                    sharedFragments);
         });
     }
 
@@ -154,7 +161,7 @@ public class RuntimeConstraintService
     }
 
     /// Applies a task's wiring report: registers its sources, sends its remote requests to the tasks of the fragments
-    /// producing their rows, and records the requests its output applied.
+    /// producing their rows, except shared ones, and records the requests its output applied.
     public void addTaskRuntimeConstraintWiring(TaskId taskId, PlanFragmentId fragmentId, RuntimeConstraintWiringReport report)
     {
         requireNonNull(report, "report is null");
@@ -165,7 +172,9 @@ public class RuntimeConstraintService
             query.broker().recordApplied(fragmentId, report.appliedOutputRequests());
             for (RuntimeConstraintWiringReport.RemoteRequest remoteRequest : report.remoteRequests()) {
                 for (PlanFragmentId sourceFragmentId : remoteRequest.sourceFragmentIds()) {
-                    query.broker().add(sourceFragmentId, remoteRequest.request());
+                    if (!query.sharedFragments().contains(sourceFragmentId)) {
+                        query.broker().add(sourceFragmentId, remoteRequest.request());
+                    }
                 }
             }
         });
@@ -221,11 +230,11 @@ public class RuntimeConstraintService
         return Optional.ofNullable(queries.get(requireNonNull(taskId, "taskId is null").queryId()));
     }
 
-    private record QueryRuntimeConstraints(RuntimeConstraintHub hub, RuntimeConstraintWiringBroker broker)
+    private record QueryRuntimeConstraints(RuntimeConstraintHub hub, Set<PlanFragmentId> sharedFragments, RuntimeConstraintWiringBroker broker)
     {
-        private QueryRuntimeConstraints(RuntimeConstraintHub hub)
+        private QueryRuntimeConstraints(RuntimeConstraintHub hub, Set<PlanFragmentId> sharedFragments)
         {
-            this(hub, new RuntimeConstraintWiringBroker());
+            this(hub, ImmutableSet.copyOf(sharedFragments), new RuntimeConstraintWiringBroker());
         }
     }
 

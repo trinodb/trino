@@ -62,13 +62,13 @@ final class TestRuntimeConstraintService
                 session("dynamic_filtering_disabled", ENABLE_DYNAMIC_FILTERING, "false"),
                 session("task_retries", RETRY_POLICY, "TASK"),
                 session("query_retries", RETRY_POLICY, "QUERY"))) {
-            service.registerQuery(session);
+            service.registerQuery(session, ImmutableSet.of());
             assertThat(service.isQueryRegistered(session.getQueryId())).isFalse();
             assertThat(payloadStore.publish(session.getQueryId(), snapshot)).isEmpty();
         }
 
         Session session = session("enabled");
-        service.registerQuery(session);
+        service.registerQuery(session, ImmutableSet.of());
         assertThat(service.isQueryRegistered(session.getQueryId())).isTrue();
         assertThat(payloadStore.publish(session.getQueryId(), snapshot)).isPresent();
 
@@ -108,13 +108,44 @@ final class TestRuntimeConstraintService
 
         // a fragment whose tasks reported no sources has no constraint, and a request for its output waits for one
         Session session = session("registered");
-        service.registerQuery(session);
+        service.registerQuery(session, ImmutableSet.of());
         TaskId task = new TaskId(new StageId(session.getQueryId(), 1), 0, 0);
         service.addTaskRuntimeConstraintWiring(task, new PlanFragmentId("1"), report);
         assertThat(service.findAppliedRuntimeConstraints(task, unknownFragment)).isEmpty();
         service.registerTaskRuntimeConstraintWiring(new TaskId(new StageId(session.getQueryId(), 99), 0, 0), unknownFragment, requests::addAll);
         assertThat(requests).containsExactly(request);
         service.stageCannotScheduleMoreTasks(new StageId(session.getQueryId(), 98), 1);
+    }
+
+    @Test
+    void testIgnoresRequestsForSharedFragments()
+    {
+        RuntimeConstraintService service = new RuntimeConstraintService(new DynamicFilterConfig(), new RuntimeConstraintPayloadStore(new MockLocationFactory()));
+        PlanFragmentId joinFragment = new PlanFragmentId("1");
+        PlanFragmentId sharedFragment = new PlanFragmentId("2");
+        PlanFragmentId otherFragment = new PlanFragmentId("3");
+        Session session = session("shared");
+        service.registerQuery(session, ImmutableSet.of(sharedFragment));
+        List<RuntimeConstraintRequest> sharedRequests = new CopyOnWriteArrayList<>();
+        List<RuntimeConstraintRequest> otherRequests = new CopyOnWriteArrayList<>();
+        service.registerTaskRuntimeConstraintWiring(new TaskId(new StageId(session.getQueryId(), 2), 0, 0), sharedFragment, sharedRequests::addAll);
+        service.registerTaskRuntimeConstraintWiring(new TaskId(new StageId(session.getQueryId(), 3), 0, 0), otherFragment, otherRequests::addAll);
+
+        // the join reads both fragments through one exchange
+        RuntimeConstraintRequest request = RuntimeConstraintRequest.bloomFilter(new PlanNodeId("join"), ImmutableList.of(0));
+        service.addTaskRuntimeConstraintWiring(
+                new TaskId(new StageId(session.getQueryId(), 1), 0, 0),
+                joinFragment,
+                new RuntimeConstraintWiringReport(
+                        ImmutableList.of(),
+                        ImmutableList.of(new RemoteRequest(ImmutableList.of(sharedFragment, otherFragment), request)),
+                        ImmutableList.of(),
+                        ImmutableList.of()));
+        // tasks that start after the request
+        service.registerTaskRuntimeConstraintWiring(new TaskId(new StageId(session.getQueryId(), 2), 1, 0), sharedFragment, sharedRequests::addAll);
+        service.registerTaskRuntimeConstraintWiring(new TaskId(new StageId(session.getQueryId(), 3), 1, 0), otherFragment, otherRequests::addAll);
+        assertThat(sharedRequests).isEmpty();
+        assertThat(otherRequests).containsExactly(request, request);
     }
 
     private static Session session(String queryId, String... properties)

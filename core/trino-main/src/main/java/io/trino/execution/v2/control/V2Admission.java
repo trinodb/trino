@@ -220,7 +220,8 @@ public final class V2Admission
                     if (fragmentConsumers.putIfAbsent(remoteSource.getId(), fragmentConsumers.size()) != null) {
                         return new Rejected(PLAN, "Duplicate remote source " + remoteSource.getId());
                     }
-                    // the output buffers serve every partition to exactly one consumer
+                    // the output buffers of V2 tasks wait for their slowest consumer, so consumers that wait for each other
+                    // would never finish
                     if (fragmentConsumers.size() > 1) {
                         return new Rejected(PLAN, "Fragment " + sourceFragment + " has multiple consumers");
                     }

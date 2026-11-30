@@ -33,6 +33,7 @@ import io.trino.exchange.ExchangeMetricsCollector;
 import io.trino.execution.QueryPreparer.PreparedQuery;
 import io.trino.execution.StateMachine.StateChangeListener;
 import io.trino.execution.querystats.PlanOptimizersStatsCollector;
+import io.trino.execution.scheduler.ExchangeConsumers;
 import io.trino.execution.scheduler.NodeScheduler;
 import io.trino.execution.scheduler.PipelinedQueryScheduler;
 import io.trino.execution.scheduler.QueryScheduler;
@@ -283,10 +284,14 @@ public class SqlQueryExecution
         // The service registers only queries that use Bloom filters without retries. Check the session first, so other
         // queries skip the plan scan; a query with no join that drops its unmatched probe rows has no filter to exchange.
         Session session = getSession();
-        if (!isBloomFilterJoinEnabled(session) || plan.getRoot().getAllFragments().stream().noneMatch(fragment -> hasBloomFilterJoin(fragment.getRoot()))) {
+        if (!isBloomFilterJoinEnabled(session)) {
             return;
         }
-        runtimeConstraintService.registerQuery(session);
+        List<PlanFragment> fragments = plan.getRoot().getAllFragments();
+        if (fragments.stream().noneMatch(fragment -> hasBloomFilterJoin(fragment.getRoot()))) {
+            return;
+        }
+        runtimeConstraintService.registerQuery(session, ExchangeConsumers.create(fragments).getSharedFragments());
     }
 
     private synchronized void unregisterRuntimeConstraintQuery()

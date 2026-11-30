@@ -59,6 +59,7 @@ final class TestExchangeConsumers
         assertThat(exchangeConsumers.getConsumerCount(BUILD)).isEqualTo(1);
         // not read by any of the fragments
         assertThat(exchangeConsumers.getConsumerCount(OTHER)).isEqualTo(1);
+        assertThat(exchangeConsumers.getSharedFragments()).containsExactly(SHARED);
 
         // consumer c of n reads partition p from buffer p * n + c
         assertThat(exchangeConsumers.getOutputBufferId(SHARED, new PlanNodeId("self_join_probe"), 0)).isEqualTo(new OutputBufferId(0));
