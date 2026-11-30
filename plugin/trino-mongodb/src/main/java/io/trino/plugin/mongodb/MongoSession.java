@@ -128,7 +128,6 @@ import static java.lang.String.format;
 import static java.time.ZoneOffset.UTC;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
-import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.stream.Collectors.toList;
 import static java.util.stream.Collectors.toSet;
 
@@ -196,7 +195,8 @@ public class MongoSession
         this.implicitPrefix = requireNonNull(config.getImplicitRowFieldPrefix(), "config.getImplicitRowFieldPrefix() is null");
 
         this.tableCache = EvictableCacheBuilder.newBuilder()
-                .expireAfterWrite(1, MINUTES)  // TODO: Configure
+                .expireAfterWrite(config.getTableCacheTtl().toJavaTime())
+                .shareNothingWhenDisabled()
                 .build();
     }
 
