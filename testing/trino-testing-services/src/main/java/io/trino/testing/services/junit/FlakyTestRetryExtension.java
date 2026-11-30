@@ -19,6 +19,7 @@ import org.junit.jupiter.api.extension.InvocationInterceptor;
 import org.junit.jupiter.api.extension.ReflectiveInvocationContext;
 
 import java.lang.reflect.Method;
+import java.util.List;
 import java.util.Optional;
 import java.util.regex.Pattern;
 
@@ -39,6 +40,15 @@ public class FlakyTestRetryExtension
 
     private static final String ENABLED_SYSTEM_PROPERTY = "io.trino.testing.services.junit.FlakyTestRetryExtension.enabled";
     private static final int MAX_RETRIES = 2;
+
+    private static final List<String> TOO_BROAD_MATCH_EVIDENCE = List.of(
+            "",
+            "xxx",
+            "Exception",
+            "TrinoException",
+            "io.trino.spi.TrinoException",
+            "io.trino.spi.TrinoException: query engine failed",
+            "java.lang.NullPointerException: analysis is null");
 
     @Override
     public void interceptTestMethod(
@@ -82,6 +92,12 @@ public class FlakyTestRetryExtension
         }
 
         Pattern matchPattern = Pattern.compile(flaky.match());
+        for (String candidate : TOO_BROAD_MATCH_EVIDENCE) {
+            if (matchPattern.matcher(candidate).find()) {
+                throw new IllegalArgumentException("Flaky test retry pattern is too broad and may mask real production issues.");
+            }
+        }
+
         Throwable lastFailure = null;
 
         for (int attempt = 1; attempt <= MAX_RETRIES + 1; attempt++) {
