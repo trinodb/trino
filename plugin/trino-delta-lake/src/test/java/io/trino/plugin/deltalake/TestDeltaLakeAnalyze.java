@@ -21,6 +21,7 @@ import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeFileStatisti
 import io.trino.plugin.tpcds.TpcdsPlugin;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
+import io.trino.testing.MaterializedResult;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.sql.TestTable;
 import org.junit.jupiter.api.Test;
@@ -86,6 +87,74 @@ public class TestDeltaLakeAnalyze
     public void testAnalyze()
     {
         testAnalyze(Optional.empty());
+    }
+
+    @Test
+    public void testShowStatsWithExtendedStatisticsDisabled()
+    {
+        String tableName = "test_show_stats_extended_disabled_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " AS SELECT nationkey FROM tpch.sf1.nation", 25);
+        assertQuery(
+                "SHOW STATS FOR " + tableName,
+                "VALUES ('nationkey', null, 25.0, 0.0, null, 0, 24), (null, null, null, null, 25.0, null, null)");
+
+        Session extendedStatisticsDisabled = Session.builder(getSession())
+                .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "extended_statistics_enabled", "false")
+                .build();
+        assertQuery(
+                extendedStatisticsDisabled,
+                "SHOW STATS FOR " + tableName,
+                "VALUES ('nationkey', null, null, 0.0, null, 0, 24), (null, null, null, null, 25.0, null, null)");
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    public void testShowStatsAfterMergingCachedColumns()
+    {
+        String tableName = "test_show_stats_merged_columns_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " AS SELECT nationkey, name, regionkey FROM tpch.tiny.nation", 25);
+        computeActual("SHOW STATS FOR (SELECT nationkey FROM " + tableName + ")");
+        computeActual("SHOW STATS FOR (SELECT regionkey FROM " + tableName + ")");
+        assertQuery(
+                "SHOW STATS FOR (SELECT nationkey, regionkey FROM " + tableName + ")",
+                "VALUES ('nationkey', null, 25.0, 0.0, null, 0, 24), ('regionkey', null, 5.0, 0.0, null, 0, 4), (null, null, null, null, 25.0, null, null)");
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    public void testShowStatsAfterUnprojectedScan()
+    {
+        String tableName = "test_show_stats_unprojected_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + "(a integer, b integer) WITH (checkpoint_interval = 2)");
+        for (int value = 1; value <= 4; value++) {
+            assertUpdate("INSERT INTO " + tableName + " VALUES (" + value + ", " + value + ")", 1);
+        }
+        String flushCache = "CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '" + tableName + "')";
+
+        assertUpdate(flushCache);
+        MaterializedResult expected = computeActual("SHOW STATS FOR (SELECT a FROM " + tableName + ")");
+        assertUpdate(flushCache);
+        computeActual("SHOW STATS FOR (SELECT a, b, \"$path\", \"$file_size\", \"$file_modified_time\" FROM " + tableName + ")");
+        assertThat(computeActual("SHOW STATS FOR (SELECT a FROM " + tableName + ")")).isEqualTo(expected);
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    public void testShowStatsAfterMergingCachedColumnsWithFilter()
+    {
+        String tableName = "test_show_stats_merged_filter_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + "(a integer, b integer) WITH (checkpoint_interval = 2)");
+        assertUpdate("INSERT INTO " + tableName + " VALUES (1, 1)", 1);
+        assertUpdate("INSERT INTO " + tableName + " VALUES (2, 2)", 1);
+        String flushCache = "CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '" + tableName + "')";
+        String query = "SHOW STATS FOR (SELECT a, b FROM " + tableName + " WHERE b = 1)";
+
+        assertUpdate(flushCache);
+        MaterializedResult expected = computeActual(query);
+        assertUpdate(flushCache);
+        computeActual("SHOW STATS FOR (SELECT b FROM " + tableName + " WHERE b = 1)");
+        assertThat(computeActual(query)).isEqualTo(expected);
+        assertUpdate("DROP TABLE " + tableName);
     }
 
     @Test

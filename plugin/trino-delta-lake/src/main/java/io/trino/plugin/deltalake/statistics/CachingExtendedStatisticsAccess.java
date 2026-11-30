@@ -18,6 +18,7 @@ import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.BindingAnnotation;
 import com.google.inject.Inject;
 import io.trino.cache.EvictableCacheBuilder;
+import io.trino.plugin.deltalake.DeltaLakeConfig;
 import io.trino.plugin.deltalake.DeltaLakeTableCredentials;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
@@ -25,7 +26,6 @@ import io.trino.spi.connector.SchemaTableName;
 
 import java.lang.annotation.Retention;
 import java.lang.annotation.Target;
-import java.time.Duration;
 import java.util.Optional;
 
 import static com.google.common.base.Throwables.throwIfInstanceOf;
@@ -36,25 +36,26 @@ import static java.lang.annotation.ElementType.FIELD;
 import static java.lang.annotation.ElementType.METHOD;
 import static java.lang.annotation.ElementType.PARAMETER;
 import static java.lang.annotation.RetentionPolicy.RUNTIME;
-import static java.time.temporal.ChronoUnit.HOURS;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 public class CachingExtendedStatisticsAccess
         implements ExtendedStatisticsAccess
 {
-    private static final Duration CACHE_EXPIRATION = Duration.of(1, HOURS);
     private static final long CACHE_MAX_SIZE = 1000;
 
     private final ExtendedStatisticsAccess delegate;
-    private final Cache<CacheKey, Optional<ExtendedStatistics>> cache = EvictableCacheBuilder.newBuilder()
-            .expireAfterWrite(CACHE_EXPIRATION)
-            .maximumSize(CACHE_MAX_SIZE)
-            .build();
+    private final Cache<CacheKey, Optional<ExtendedStatistics>> cache;
 
     @Inject
-    public CachingExtendedStatisticsAccess(@ForCachingExtendedStatisticsAccess ExtendedStatisticsAccess delegate)
+    public CachingExtendedStatisticsAccess(@ForCachingExtendedStatisticsAccess ExtendedStatisticsAccess delegate, DeltaLakeConfig config)
     {
         this.delegate = requireNonNull(delegate, "delegate is null");
+        this.cache = EvictableCacheBuilder.newBuilder()
+                .expireAfterWrite(config.getTableStatisticsCacheTtl().toMillis(), MILLISECONDS)
+                .maximumSize(CACHE_MAX_SIZE)
+                .shareNothingWhenDisabled()
+                .build();
     }
 
     @Override
