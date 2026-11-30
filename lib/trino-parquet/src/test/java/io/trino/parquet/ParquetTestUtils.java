@@ -243,7 +243,7 @@ public class ParquetTestUtils
                 exceptionTransform,
                 Optional.of(parquetPredicate),
                 Optional.empty(),
-                Optional.empty(),
+                parquetMetadata.getDecryptionContext(),
                 forceSelectedPositionsPushdown);
     }
 

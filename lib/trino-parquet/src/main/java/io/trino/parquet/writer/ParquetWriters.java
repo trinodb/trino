@@ -15,6 +15,7 @@ package io.trino.parquet.writer;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ObjectArrays;
+import io.trino.parquet.crypto.FileEncryptionContext;
 import io.trino.parquet.writer.valuewriter.BigintValueWriter;
 import io.trino.parquet.writer.valuewriter.BinaryValueWriter;
 import io.trino.parquet.writer.valuewriter.BooleanValueWriter;
@@ -184,7 +185,9 @@ final class ParquetWriters
             CompressionCodec compressionCodec,
             CompressionBuffers compressionBuffers,
             ParquetWriterOptions writerOptions,
-            Optional<DateTimeZone> parquetTimeZone)
+            Optional<DateTimeZone> parquetTimeZone,
+            Optional<FileEncryptionContext> encryptionContext,
+            int rowGroupOrdinal)
     {
         TrinoValuesWriterFactory valuesWriterFactory = new TrinoValuesWriterFactory(writerOptions, DEFAULT_DICTIONARY_PAGE_SIZE);
         WriteBuilder writeBuilder = new WriteBuilder(
@@ -194,7 +197,9 @@ final class ParquetWriters
                 compressionCodec,
                 compressionBuffers,
                 writerOptions,
-                parquetTimeZone);
+                parquetTimeZone,
+                encryptionContext,
+                rowGroupOrdinal);
         ParquetTypeVisitor.visit(messageType, writeBuilder);
         return writeBuilder.build();
     }
@@ -214,6 +219,10 @@ final class ParquetWriters
         private final ImmutableList.Builder<ColumnWriter> builder = ImmutableList.builder();
         private final int maxBloomFilterSize;
         private final double bloomFilterFpp;
+        private final Optional<FileEncryptionContext> encryptionContext;
+        private final int rowGroupOrdinal;
+        // Leaf writers are created in column chunk order, so a counter gives the column ordinal
+        private int nextColumnOrdinal;
 
         WriteBuilder(
                 MessageType messageType,
@@ -222,7 +231,9 @@ final class ParquetWriters
                 CompressionCodec compressionCodec,
                 CompressionBuffers compressionBuffers,
                 ParquetWriterOptions writerOptions,
-                Optional<DateTimeZone> parquetTimeZone)
+                Optional<DateTimeZone> parquetTimeZone,
+                Optional<FileEncryptionContext> encryptionContext,
+                int rowGroupOrdinal)
         {
             this.type = requireNonNull(messageType, "messageType is null");
             this.trinoTypes = requireNonNull(trinoTypes, "trinoTypes is null");
@@ -235,6 +246,8 @@ final class ParquetWriters
             this.bloomFilterColumns = requireNonNull(writerOptions.getBloomFilterColumns(), "bloomFilterColumns is null");
             this.bloomFilterFpp = writerOptions.getBLoomFilterFpp();
             this.parquetTimeZone = requireNonNull(parquetTimeZone, "parquetTimeZone is null");
+            this.encryptionContext = requireNonNull(encryptionContext, "encryptionContext is null");
+            this.rowGroupOrdinal = rowGroupOrdinal;
         }
 
         List<ColumnWriter> build()
@@ -343,7 +356,10 @@ final class ParquetWriters
                     compressionBuffers,
                     maxPageSize,
                     pageValueCountLimit,
-                    bloomFilter);
+                    bloomFilter,
+                    encryptionContext,
+                    rowGroupOrdinal,
+                    nextColumnOrdinal++);
         }
 
         private String[] currentPath()
