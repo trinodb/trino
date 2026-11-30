@@ -13,12 +13,14 @@
  */
 package io.trino.execution.scheduler;
 
+import com.google.common.collect.ImmutableMap;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
 
+import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -70,6 +72,64 @@ public class TestPartitionedPipelinedOutputBufferManager
         assertThatThrownBy(() -> outputBuffers.checkValidTransition(initialOutputBuffers))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("newOutputBuffers version is older");
+    }
+
+    @Test
+    public void testMultipleConsumers()
+    {
+        PartitionedPipelinedOutputBufferManager outputBufferManager = new PartitionedPipelinedOutputBufferManager(FIXED_HASH_DISTRIBUTION, 3, 2);
+
+        PipelinedOutputBuffers outputBuffers = outputBufferManager.getOutputBuffers();
+        assertThat(outputBuffers.isNoMoreBufferIds()).isTrue();
+        assertThat(outputBuffers.isNoBlockOnFull()).isTrue();
+        // consumer c reads partition p from buffer p * 2 + c
+        assertThat(outputBuffers.getBuffers()).isEqualTo(ImmutableMap.of(
+                new OutputBufferId(0), 0,
+                new OutputBufferId(1), 0,
+                new OutputBufferId(2), 1,
+                new OutputBufferId(3), 1,
+                new OutputBufferId(4), 2,
+                new OutputBufferId(5), 2));
+
+        outputBufferManager.addOutputBuffer(new OutputBufferId(5));
+        assertThatThrownBy(() -> outputBufferManager.addOutputBuffer(new OutputBufferId(6)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Unexpected new output buffer 6");
+    }
+
+    @Test
+    public void testSingleConsumerBlocksOnFull()
+    {
+        assertThat(new PartitionedPipelinedOutputBufferManager(FIXED_HASH_DISTRIBUTION, 3).getOutputBuffers().isNoBlockOnFull()).isFalse();
+        assertThat(new PartitionedPipelinedOutputBufferManager(FIXED_HASH_DISTRIBUTION, 3, 1).getOutputBuffers().isNoBlockOnFull()).isFalse();
+    }
+
+    @Test
+    public void testArbitraryOutputWithMultipleConsumers()
+    {
+        assertThatThrownBy(() -> new PartitionedPipelinedOutputBufferManager(FIXED_ARBITRARY_DISTRIBUTION, 3, 2))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Arbitrary output cannot have several consumers");
+    }
+
+    @Test
+    public void testAbandonBufferOfOneOfMultipleConsumers()
+    {
+        PartitionedPipelinedOutputBufferManager outputBufferManager = new PartitionedPipelinedOutputBufferManager(FIXED_HASH_DISTRIBUTION, 3, 2);
+        PipelinedOutputBuffers initialOutputBuffers = outputBufferManager.getOutputBuffers();
+
+        // consumer 1 stops reading partition 2
+        outputBufferManager.abandonBuffer(new OutputBufferId(5));
+        PipelinedOutputBuffers outputBuffers = outputBufferManager.getOutputBuffers();
+        assertThat(outputBuffers.getAbandonedBufferIds()).containsExactly(new OutputBufferId(5));
+        assertThat(outputBuffers.getBuffers()).isEqualTo(initialOutputBuffers.getBuffers());
+        assertThat(outputBuffers.isNoMoreBufferIds()).isTrue();
+        assertThat(outputBuffers.isNoBlockOnFull()).isTrue();
+        initialOutputBuffers.checkValidTransition(outputBuffers);
+
+        assertThatThrownBy(() -> outputBufferManager.abandonBuffer(new OutputBufferId(6)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Unknown buffer 6");
     }
 
     private static void assertOutputBuffers(PipelinedOutputBuffers outputBuffers)

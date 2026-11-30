@@ -15,6 +15,7 @@ package io.trino.execution.buffer;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
@@ -26,12 +27,15 @@ import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.plugin.base.util.Lazy;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.execution.buffer.BufferState.FLUSHING;
 import static io.trino.execution.buffer.BufferState.NO_MORE_BUFFERS;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
@@ -47,7 +51,10 @@ public class PartitionedOutputBuffer
     private final OutputBufferMemoryManager memoryManager;
     private final PagesReleasedListener onPagesReleased;
 
-    private final List<ClientBuffer> partitions;
+    // indexed by output buffer id
+    private final List<ClientBuffer> clientBuffers;
+    // indexed by partition; a partition read by several consumers has one client buffer per consumer
+    private final List<List<ClientBuffer>> partitionClientBuffers;
 
     private final LongAdder totalPagesAdded = new LongAdder();
     private final LongAdder totalRowsAdded = new LongAdder();
@@ -72,12 +79,25 @@ public class PartitionedOutputBuffer
                 requireNonNull(notificationExecutor, "notificationExecutor is null"));
         this.onPagesReleased = PagesReleasedListener.forOutputBufferMemoryManager(memoryManager);
 
-        ImmutableList.Builder<ClientBuffer> partitions = ImmutableList.builderWithExpectedSize(outputBuffers.getBuffers().keySet().size());
-        for (OutputBufferId bufferId : outputBuffers.getBuffers().keySet()) {
-            ClientBuffer partition = new ClientBuffer(taskInstanceId, bufferId, onPagesReleased);
-            partitions.add(partition);
+        ClientBuffer[] clientBuffers = new ClientBuffer[outputBuffers.getBuffers().size()];
+        ImmutableListMultimap.Builder<Integer, ClientBuffer> clientBuffersByPartition = ImmutableListMultimap.builder();
+        for (Map.Entry<OutputBufferId, Integer> entry : outputBuffers.getBuffers().entrySet()) {
+            int id = entry.getKey().id();
+            checkArgument(id < clientBuffers.length, "Output buffer ids must be dense: %s", outputBuffers.getBuffers());
+            clientBuffers[id] = new ClientBuffer(taskInstanceId, entry.getKey(), onPagesReleased);
+            clientBuffersByPartition.put(entry.getValue(), clientBuffers[id]);
         }
-        this.partitions = partitions.build();
+        this.clientBuffers = ImmutableList.copyOf(clientBuffers);
+        ImmutableListMultimap<Integer, ClientBuffer> partitions = clientBuffersByPartition.build();
+        this.partitionClientBuffers = IntStream.range(0, partitions.keySet().size())
+                .mapToObj(partition -> {
+                    checkArgument(partitions.containsKey(partition), "Partitions must be dense: %s", outputBuffers.getBuffers());
+                    return partitions.get(partition);
+                })
+                .collect(toImmutableList());
+        if (outputBuffers.isNoBlockOnFull()) {
+            memoryManager.setNoBlockOnFull();
+        }
 
         stateMachine.noMoreBuffers();
         checkFlushComplete();
@@ -120,9 +140,9 @@ public class PartitionedOutputBuffer
         BufferState state = stateMachine.getState();
 
         int totalBufferedPages = 0;
-        ImmutableList.Builder<PipelinedBufferInfo> infos = ImmutableList.builderWithExpectedSize(partitions.size());
-        for (ClientBuffer partition : partitions) {
-            PipelinedBufferInfo bufferInfo = partition.getInfo();
+        ImmutableList.Builder<PipelinedBufferInfo> infos = ImmutableList.builderWithExpectedSize(clientBuffers.size());
+        for (ClientBuffer clientBuffer : clientBuffers) {
+            PipelinedBufferInfo bufferInfo = clientBuffer.getInfo();
             infos.add(bufferInfo);
             totalBufferedPages += bufferInfo.bufferedPages();
         }
@@ -153,8 +173,8 @@ public class PartitionedOutputBuffer
         BufferState state = stateMachine.getState();
 
         int totalBufferedPages = 0;
-        for (ClientBuffer partition : partitions) {
-            totalBufferedPages += partition.getBufferedPages();
+        for (ClientBuffer clientBuffer : clientBuffers) {
+            totalBufferedPages += clientBuffer.getBufferedPages();
         }
 
         return new OutputBufferInfo(
@@ -202,7 +222,7 @@ public class PartitionedOutputBuffer
     @Override
     public void enqueue(List<Slice> pages)
     {
-        checkState(partitions.size() == 1, "Expected exactly one partition");
+        checkState(partitionClientBuffers.size() == 1, "Expected exactly one partition");
         enqueue(0, pages);
     }
 
@@ -236,8 +256,10 @@ public class PartitionedOutputBuffer
         // reserve memory
         memoryManager.updateMemoryUsage(bytesAdded);
 
-        // add pages to the buffer (this will increase the reference count by one)
-        partitions.get(partitionNumber).enqueuePages(serializedPageReferences);
+        // add pages to the buffers (this will increase the reference count by one for each buffer)
+        for (ClientBuffer buffer : partitionClientBuffers.get(partitionNumber)) {
+            buffer.enqueuePages(serializedPageReferences);
+        }
 
         // drop the initial reference
         dereferencePages(serializedPageReferences, onPagesReleased);
@@ -249,7 +271,7 @@ public class PartitionedOutputBuffer
         requireNonNull(outputBufferId, "outputBufferId is null");
         checkArgument(maxSize.toBytes() > 0, "maxSize must be at least 1 byte");
 
-        return partitions.get(outputBufferId.id()).getPages(startingSequenceId, maxSize);
+        return clientBuffers.get(outputBufferId.id()).getPages(startingSequenceId, maxSize);
     }
 
     @Override
@@ -258,7 +280,7 @@ public class PartitionedOutputBuffer
         requireNonNull(outputBufferId, "outputBufferId is null");
         checkArgument(maxBytes > 0, "maxBytes must be at least 1 byte");
 
-        return partitions.get(outputBufferId.id()).readAhead(readerId, sequenceId, maxBytes);
+        return clientBuffers.get(outputBufferId.id()).readAhead(readerId, sequenceId, maxBytes);
     }
 
     @Override
@@ -266,7 +288,7 @@ public class PartitionedOutputBuffer
     {
         requireNonNull(outputBufferId, "outputBufferId is null");
 
-        partitions.get(outputBufferId.id()).acknowledgePages(sequenceId);
+        clientBuffers.get(outputBufferId.id()).acknowledgePages(sequenceId);
     }
 
     @Override
@@ -274,7 +296,7 @@ public class PartitionedOutputBuffer
     {
         requireNonNull(bufferId, "bufferId is null");
 
-        partitions.get(bufferId.id()).destroy();
+        clientBuffers.get(bufferId.id()).destroy();
 
         checkFlushComplete();
     }
@@ -285,7 +307,7 @@ public class PartitionedOutputBuffer
         stateMachine.noMorePages();
         memoryManager.setNoBlockOnFull();
 
-        partitions.forEach(ClientBuffer::setNoMorePages);
+        clientBuffers.forEach(ClientBuffer::setNoMorePages);
 
         checkFlushComplete();
     }
@@ -295,7 +317,7 @@ public class PartitionedOutputBuffer
     {
         // ignore destroy if the buffer already in a terminal state.
         if (stateMachine.finish()) {
-            partitions.forEach(ClientBuffer::destroy);
+            clientBuffers.forEach(ClientBuffer::destroy);
             memoryManager.setNoBlockOnFull();
             forceFreeMemory();
         }
@@ -337,7 +359,7 @@ public class PartitionedOutputBuffer
             return;
         }
 
-        if (partitions.stream().allMatch(ClientBuffer::isDestroyed)) {
+        if (clientBuffers.stream().allMatch(ClientBuffer::isDestroyed)) {
             destroy();
         }
     }
