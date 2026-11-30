@@ -37,6 +37,7 @@ import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.MongoIterable;
 import com.mongodb.client.model.Collation;
+import com.mongodb.client.model.DeleteOptions;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.IndexOptions;
 import com.mongodb.client.model.Updates;
@@ -523,7 +524,7 @@ public class MongoSession
         Document filter = buildQuery(constraint);
         log.debug("Delete documents: collection: %s, filter: %s", remoteTableName, filter);
 
-        DeleteResult result = getCollection(remoteTableName).deleteMany(filter);
+        DeleteResult result = getCollection(remoteTableName).deleteMany(filter, new DeleteOptions().collation(SIMPLE_COLLATION));
         return result.getDeletedCount();
     }
 
