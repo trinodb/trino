@@ -61,7 +61,6 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.util.Failures.checkCondition;
 import static java.lang.Character.MAX_CODE_POINT;
 import static java.lang.Character.SURROGATE;
-import static java.lang.Math.abs;
 import static java.lang.Math.max;
 import static java.lang.Math.toIntExact;
 
@@ -235,7 +234,10 @@ public final class StringFunctions
     public static long stringPosition(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice substring, @SqlType(StandardTypes.BIGINT) long instance)
     {
         if (instance < 0) {
-            return stringPositionFromEnd(string, substring, abs(instance));
+            // Negate, clamping Long.MIN_VALUE, whose negation overflows. No string has Long.MAX_VALUE
+            // occurrences of a substring, so the clamp does not change the result.
+            long instanceFromEnd = -max(instance, -Long.MAX_VALUE);
+            return stringPositionFromEnd(string, substring, instanceFromEnd);
         }
         return stringPositionFromStart(string, substring, instance);
     }

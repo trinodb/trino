@@ -937,6 +937,12 @@ public class TestStringFunctions
 
         assertThat(assertions.function("strpos", "'\u4FE1\u5FF5,\u7231,\u5E0C\u671B'", "'nice'", "-1"))
                 .isEqualTo(0L);
+
+        assertThat(assertions.function("strpos", "'abc/xyz/foo/bar'", "'/'", "BIGINT '-9223372036854775808'"))
+                .isEqualTo(0L);
+
+        assertThat(assertions.function("strpos", "'abc'", "''", "BIGINT '-9223372036854775808'"))
+                .isEqualTo(1L);
     }
 
     @Test
