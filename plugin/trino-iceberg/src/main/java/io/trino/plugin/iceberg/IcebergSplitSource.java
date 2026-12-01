@@ -70,6 +70,7 @@ import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Scan;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.encryption.EncryptedInputFile;
@@ -326,16 +327,18 @@ public class IcebergSplitSource
                 return ImmutableList.of();
             }
 
-            Expression filterExpression = toIcebergExpression(effectivePredicate);
+            // The schema of the scan has the projected columns only
+            Schema tableSchema = SchemaParser.fromJson(tableHandle.getTableSchemaJson());
+            Expression filterExpression = toIcebergExpression(effectivePredicate, tableSchema);
             TupleDomain<IcebergColumnHandle> partitionDynamicFilterSpans = partitionDynamicFilterPredicate.simplify(ICEBERG_IN_PREDICATE_LIMIT);
             if (!partitionDynamicFilterSpans.equals(partitionDynamicFilterPredicate)) {
                 // Spans of large partition value sets let Iceberg prune by manifest summaries and file statistics
-                filterExpression = and(filterExpression, toIcebergExpression(partitionDynamicFilterSpans));
+                filterExpression = and(filterExpression, toIcebergExpression(partitionDynamicFilterSpans, tableSchema));
             }
             TupleDomain<IcebergColumnHandle> bucketColumnValues = getBucketColumnValues(effectivePredicate, specsById.values());
             if (!bucketColumnValues.isAll()) {
                 // Iceberg prunes buckets by values of bucket source columns but not by their ranges
-                filterExpression = and(filterExpression, toIcebergExpression(bucketColumnValues));
+                filterExpression = and(filterExpression, toIcebergExpression(bucketColumnValues, tableSchema));
             }
             Scan scan = (Scan) tableScan.filter(filterExpression);
             // Use stats to populate fileStatisticsDomain if there are predicated columns. Otherwise, skip them.
