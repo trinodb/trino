@@ -19,6 +19,7 @@ import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.sql.query.QueryAssertions;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.StandaloneQueryRunner;
+import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -74,12 +75,12 @@ public class TestTablesample
                 .result().satisfies(result -> assertThat((Long) result.getOnlyValue()).isBetween(50L, 450L));
 
         // 0.1%
-        assertThat(assertions.query("SELECT count(*) FROM tpch.tiny.orders TABLESAMPLE BERNOULLI (1e-1)"))
-                .result().satisfies(result -> assertThat((Long) result.getOnlyValue()).isBetween(3L, 45L));
+        assertThat(sumOfCountsOverFiveRuns("SELECT count(*) FROM tpch.tiny.orders TABLESAMPLE BERNOULLI (1e-1)"))
+                .isBetween(30L, 150L);
 
         // 0.1% as decimal
-        assertThat(assertions.query("SELECT count(*) FROM tpch.tiny.orders TABLESAMPLE BERNOULLI (0.1)"))
-                .result().satisfies(result -> assertThat((Long) result.getOnlyValue()).isBetween(3L, 45L));
+        assertThat(sumOfCountsOverFiveRuns("SELECT count(*) FROM tpch.tiny.orders TABLESAMPLE BERNOULLI (0.1)"))
+                .isBetween(30L, 150L);
 
         // fraction as long decimal
         assertThat(assertions.query("SELECT count(*) FROM tpch.tiny.orders TABLESAMPLE BERNOULLI (0.000000000000000000001)"))
@@ -139,15 +140,24 @@ public class TestTablesample
                 .result().satisfies(result -> assertThat((Long) result.getOnlyValue()).isBetween(50L, 450L));
 
         // 0.1%
-        assertThat(assertions.query("SELECT count(*) FROM tpch.tiny.orders WHERE orderkey IN (SELECT orderkey FROM tpch.tiny.orders TABLESAMPLE BERNOULLI (1e-1))"))
-                .result().satisfies(result -> assertThat((Long) result.getOnlyValue()).isBetween(3L, 45L));
+        assertThat(sumOfCountsOverFiveRuns("SELECT count(*) FROM tpch.tiny.orders WHERE orderkey IN (SELECT orderkey FROM tpch.tiny.orders TABLESAMPLE BERNOULLI (1e-1))"))
+                .isBetween(30L, 150L);
 
         // 0.1% as decimal
-        assertThat(assertions.query("SELECT count(*) FROM tpch.tiny.orders WHERE orderkey IN (SELECT orderkey FROM tpch.tiny.orders TABLESAMPLE BERNOULLI (0.1))"))
-                .result().satisfies(result -> assertThat((Long) result.getOnlyValue()).isBetween(3L, 45L));
+        assertThat(sumOfCountsOverFiveRuns("SELECT count(*) FROM tpch.tiny.orders WHERE orderkey IN (SELECT orderkey FROM tpch.tiny.orders TABLESAMPLE BERNOULLI (0.1))"))
+                .isBetween(30L, 150L);
 
         // fraction as long decimal
         assertThat(assertions.query("SELECT count(*) FROM tpch.tiny.orders WHERE orderkey IN (SELECT orderkey FROM tpch.tiny.orders TABLESAMPLE BERNOULLI (0.000000000000000000001))"))
                 .result().satisfies(result -> assertThat((Long) result.getOnlyValue()).isBetween(0L, 5L));
+    }
+
+    private long sumOfCountsOverFiveRuns(@Language("SQL") String query)
+    {
+        long sum = 0;
+        for (int i = 0; i < 5; i++) {
+            sum += (long) queryRunner.execute(query).getOnlyValue();
+        }
+        return sum;
     }
 }
