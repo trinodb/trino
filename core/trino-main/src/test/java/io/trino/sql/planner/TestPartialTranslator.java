@@ -110,13 +110,19 @@ public class TestPartialTranslator
     @Test
     public void testCollatedComparisonRequestsItsColumn()
     {
-        // the engine evaluates a collated comparison, so the connector supplies its column
+        // for a connector that ignores collations the engine evaluates a collated comparison, so the
+        // connector supplies its operands, while one that applies them receives the comparison
         Type collated = VARCHAR.withCollation(collationRegistry().getCollation("unicode_ci"));
         Reference name = new Reference(collated, "name");
-        Expression comparison = comparison(EQUAL, name, new Constant(collated, utf8Slice("alice")));
+        Constant alice = new Constant(collated, utf8Slice("alice"));
+        Expression comparison = comparison(EQUAL, name, alice);
 
         assertThat(extractPartialTranslations(comparison, TEST_SESSION))
-                .containsExactly(Map.entry(NodeRef.of(name), new Variable("name", collated)));
+                .containsOnly(
+                        Map.entry(NodeRef.of(name), new Variable("name", collated)),
+                        Map.entry(NodeRef.of(alice), new io.trino.spi.expression.Constant(utf8Slice("alice"), collated)));
+        assertThat(extractPartialTranslations(comparison, TEST_SESSION, true))
+                .containsOnlyKeys(NodeRef.of(comparison));
     }
 
     @Test
