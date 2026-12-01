@@ -585,4 +585,218 @@ public class TestSpatialJoins
                             (NULL, 2, 2)
                         """);
     }
+
+    @Test
+    public void testSpatialJoinWithinBothOrders()
+    {
+        // ST_Within(probe, build) - canonicalized to BUILD_CONTAINS_PROBE
+        assertQuery(
+                "SELECT b.name, a.name " +
+                        "FROM (" + POINTS_SQL + ") AS a (latitude, longitude, name, id), (" + POLYGONS_SQL + ") AS b (wkt, name, id) " +
+                        "WHERE ST_Within(ST_Point(longitude, latitude), ST_GeometryFromText(wkt))",
+                "VALUES ('a', 'x'), ('b', 'y'), ('c', 'y'), ('d', 'z')");
+
+        // ST_Within(build, probe) - BUILD_WITHIN_PROBE
+        assertQuery(
+                "SELECT b.name, a.name " +
+                        "FROM (" + POLYGONS_SQL + ") AS a (wkt, name, id), (" + POLYGONS_SQL + ") AS b (wkt, name, id) " +
+                        "WHERE ST_Within(ST_GeometryFromText(b.wkt), ST_GeometryFromText(a.wkt))",
+                "VALUES ('a', 'a'), ('b', 'b'), ('c', 'c'), ('d', 'd'), ('b', 'c')");
+    }
+
+    @Test
+    public void testSpatialJoinHighVertexPolygonBoundaryAndHole()
+    {
+        String circleWithHole =
+                """
+                SELECT
+                    'ring' AS name,
+                    ST_GeometryFromText(
+                        'POLYGON(('
+                        || array_join(transform(sequence(0, 199) || ARRAY[0], k ->
+                            format('%.9f %.9f', 10 * cos(2 * pi() * k / 200), 10 * sin(2 * pi() * k / 200))), ',')
+                        || '),('
+                        || array_join(transform(sequence(0, 99) || ARRAY[0], k ->
+                            format('%.9f %.9f', 4 * cos(2 * pi() * k / 100), 4 * sin(2 * pi() * k / 100))), ',')
+                        || '))') AS geom
+                """;
+        String probePoints =
+                """
+                VALUES
+                    ('in_ring', ST_Point(7.0, 0.0)),
+                    ('in_hole', ST_Point(0.0, 0.0)),
+                    ('on_outer_boundary', ST_Point(10.0, 0.0)),
+                    ('on_hole_boundary', ST_Point(4.0, 0.0)),
+                    ('outside', ST_Point(15.0, 0.0))
+                """;
+
+        assertQuery(
+                "SELECT p.name FROM (" + probePoints + ") AS p(name, g) JOIN (" + circleWithHole + ") AS b ON ST_Contains(b.geom, p.g)",
+                "VALUES ('in_ring')");
+        assertQuery(
+                "SELECT p.name FROM (" + probePoints + ") AS p(name, g) JOIN (" + circleWithHole + ") AS b ON ST_Within(p.g, b.geom)",
+                "VALUES ('in_ring')");
+        assertQuery(
+                "SELECT p.name FROM (" + probePoints + ") AS p(name, g) JOIN (" + circleWithHole + ") AS b ON ST_Intersects(b.geom, p.g)",
+                "VALUES ('in_ring'), ('on_outer_boundary'), ('on_hole_boundary')");
+    }
+
+    @Test
+    public void testSpatialJoinGeometryCollectionAndLineString()
+    {
+        String buildGeometries =
+                """
+                VALUES
+                    ('gc', ST_GeometryFromText('GEOMETRYCOLLECTION (POLYGON ((0 0, 0 4, 4 4, 4 0, 0 0)), POINT (10 10))')),
+                    ('line', ST_GeometryFromText('LINESTRING (20 0, 21 0, 22 0, 23 0, 24 0, 25 0, 26 0, 27 0, 28 0, 29 0, 30 0, 31 0, 32 0, 33 0, 34 0, 35 0, 36 0, 37 0)'))
+                """;
+        String probePoints =
+                """
+                VALUES
+                    ('in_poly', ST_Point(2, 2)),
+                    ('on_gc_point', ST_Point(10, 10)),
+                    ('on_line', ST_Point(25, 0)),
+                    ('outside', ST_Point(50, 50))
+                """;
+
+        assertQuery(
+                "SELECT b.name, p.name FROM (" + probePoints + ") AS p(name, g) JOIN (" + buildGeometries + ") AS b(name, g) ON ST_Intersects(b.g, p.g)",
+                "VALUES ('gc', 'in_poly'), ('gc', 'on_gc_point'), ('line', 'on_line')");
+        assertQuery(
+                "SELECT b.name, p.name FROM (" + probePoints + ") AS p(name, g) JOIN (" + buildGeometries + ") AS b(name, g) ON ST_Contains(b.g, p.g)",
+                "VALUES ('gc', 'in_poly'), ('gc', 'on_gc_point'), ('line', 'on_line')");
+        assertQuery(
+                "SELECT b.name, p.name FROM (" + probePoints + ") AS p(name, g) JOIN (" + buildGeometries + ") AS b(name, g) ON ST_Within(p.g, b.g)",
+                "VALUES ('gc', 'in_poly'), ('gc', 'on_gc_point'), ('line', 'on_line')");
+    }
+
+    @Test
+    public void testSpatialJoinNegativeZeroPoint()
+    {
+        String buildGeometries = "VALUES ('point', ST_Point(0, 1)), ('multipoint', ST_GeometryFromText('MULTIPOINT ((0 1), (3 3))')), ('line', ST_GeometryFromText('LINESTRING (0 1, 5 5)'))";
+        String probePoints = "VALUES ('negative_zero', ST_Point(-DOUBLE '0', 1)), ('far', ST_Point(50, 50))";
+        assertQuery(
+                "SELECT b.name FROM (" + probePoints + ") AS p(name, g) JOIN (" + buildGeometries + ") AS b(name, g) ON ST_Intersects(b.g, p.g)",
+                "VALUES ('point'), ('multipoint'), ('line')");
+        assertQuery(
+                "SELECT b.name FROM (" + probePoints + ") AS p(name, g) JOIN (" + buildGeometries + ") AS b(name, g) ON ST_Contains(b.g, p.g)",
+                "VALUES ('point'), ('multipoint')");
+    }
+
+    @Test
+    public void testSpatialJoinOverlappingMultiPolygonNonPointProbes()
+    {
+        String buildGeometries = "VALUES ST_GeometryFromText('MULTIPOLYGON (((0 0, 0 5, 0 10, 5 10, 10 10, 10 5, 10 0, 5 0, 0 0)), ((5 0, 5 5, 5 10, 10 10, 15 10, 15 5, 15 0, 10 0, 5 0)))'), ST_GeometryFromText('POLYGON ((200 200, 200 201, 201 201, 201 200, 200 200))')";
+        String probeLines = "VALUES ST_GeometryFromText('LINESTRING (6 6, 8 8)'), ST_GeometryFromText('LINESTRING (6 8, 8 6)'), ST_GeometryFromText('LINESTRING (7 6, 7 9)'), ST_GeometryFromText('LINESTRING (6 7, 9 7)'), ST_Point(500, 500)";
+        assertQuery("SELECT count(*) FROM (" + probeLines + ") AS p(g) JOIN (" + buildGeometries + ") AS b(g) ON ST_Intersects(b.g, p.g)", "VALUES 4");
+        assertQuery("SELECT count(*) FROM (" + probeLines + ") AS p(g) JOIN (" + buildGeometries + ") AS b(g) ON ST_Contains(b.g, p.g)", "VALUES 4");
+    }
+
+    @Test
+    public void testSpatialJoinSmallNonRectangularPolygon()
+    {
+        String buildGeometries = "VALUES ('triangle', ST_GeometryFromText('POLYGON ((0 0, 10 0, 0 10, 0 0))')), ('far', ST_GeometryFromText('POLYGON ((200 200, 200 201, 201 201, 201 200, 200 200))'))";
+        String probePoints = "VALUES ('inside', ST_Point(2, 2)), ('edge', ST_Point(5, 5)), ('outside', ST_Point(8, 8))";
+        assertQuery(
+                "SELECT p.name FROM (" + probePoints + ") AS p(name, g) JOIN (" + buildGeometries + ") AS b(name, g) ON ST_Contains(b.g, p.g)",
+                "VALUES ('inside')");
+        assertQuery(
+                "SELECT p.name FROM (" + probePoints + ") AS p(name, g) JOIN (" + buildGeometries + ") AS b(name, g) ON ST_Intersects(b.g, p.g)",
+                "VALUES ('inside'), ('edge')");
+    }
+
+    @Test
+    public void testSpatialJoinOverlappingMultiPolygonPoints()
+    {
+        String buildGeometries = "VALUES ('overlapping', ST_GeometryFromText('MULTIPOLYGON (((0 0, 0 10, 10 10, 10 0, 0 0)), ((5 0, 5 10, 15 10, 15 0, 5 0)))')), ('shared_edge', ST_GeometryFromText('MULTIPOLYGON (((100 0, 100 10, 110 10, 110 0, 100 0)), ((110 0, 110 10, 120 10, 120 0, 110 0)))'))";
+        String probePoints = "VALUES ('in_overlap', ST_Point(7, 5)), ('on_shared_edge', ST_Point(110, 5))";
+        assertQuery(
+                "SELECT b.name, p.name FROM (" + probePoints + ") AS p(name, g) JOIN (" + buildGeometries + ") AS b(name, g) ON ST_Contains(b.g, p.g)",
+                "VALUES ('overlapping', 'in_overlap')");
+        assertQuery(
+                "SELECT b.name, p.name FROM (" + probePoints + ") AS p(name, g) JOIN (" + buildGeometries + ") AS b(name, g) ON ST_Intersects(b.g, p.g)",
+                "VALUES ('overlapping', 'in_overlap'), ('shared_edge', 'on_shared_edge')");
+    }
+
+    @Test
+    public void testSpatialJoinNonFiniteVertices()
+    {
+        String buildGeometries =
+                """
+                VALUES
+                    ('nan_part', ST_GeometryFromText('MULTIPOLYGON (((0 0, 1 0, NaN 0.5, 1 1, 0 1, 0 0)), ((5 0, 9 0, 9 9, 5 9, 5 0)))')),
+                    ('nan_hole', ST_GeometryFromText('POLYGON ((20 0, 30 0, 30 10, 20 10, 20 0), (22 2, 23 2, NaN 2.5, 23 3, 22 3, 22 2))')),
+                    ('inf_part', ST_GeometryFromText('MULTIPOLYGON (((45 5, Infinity Infinity, 40 0, 41 0, 40 3, 45 5)), ((-10 -10, -5 -10, -5 10, -10 10, -10 -10)))'))
+                """;
+        String probePoints = "VALUES ('between_parts', ST_Point(3, 0.5)), ('beside_hole', ST_Point(25, 2.5)), ('in_second_part', ST_Point(-7.5, 5))";
+        // Expected rows are those of the scalar functions
+        assertQuery(
+                "SELECT p.name, b.name FROM (" + probePoints + ") AS p(name, g) JOIN (" + buildGeometries + ") AS b(name, g) ON ST_Intersects(b.g, p.g)",
+                "VALUES ('beside_hole', 'nan_hole'), ('in_second_part', 'inf_part')");
+        assertQuery(
+                "SELECT p.name, b.name FROM (" + probePoints + ") AS p(name, g) JOIN (" + buildGeometries + ") AS b(name, g) ON ST_Contains(b.g, p.g)",
+                "VALUES ('beside_hole', 'nan_hole'), ('in_second_part', 'inf_part')");
+    }
+
+    @Test
+    public void testSpatialJoinRectangles()
+    {
+        String rectangles =
+                """
+                VALUES
+                    ('square', ST_GeometryFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))')),
+                    ('degenerate', ST_GeometryFromText('POLYGON ((20 0, 30 0, 30 10, 30 0, 20 0))'))
+                """;
+        String probes =
+                """
+                VALUES
+                    ('crossing_line', ST_GeometryFromText('LINESTRING (5 -1, 5 11)')),
+                    ('inner_line', ST_GeometryFromText('LINESTRING (2 2, 3 3)')),
+                    ('edge_line', ST_GeometryFromText('LINESTRING (0 2, 0 8)')),
+                    ('inner_box', ST_GeometryFromText('POLYGON ((1 1, 2 1, 2 2, 1 2, 1 1))')),
+                    ('zero_area_on_edge', ST_GeometryFromText('POLYGON ((0 0, 5 0, 5 5, 5 0, 0 0))')),
+                    ('degenerate_line', ST_GeometryFromText('LINESTRING (25 -1, 25 1)')),
+                    ('far_box', ST_GeometryFromText('POLYGON ((50 50, 51 50, 51 51, 50 51, 50 50))'))
+                """;
+        assertQuery(
+                "SELECT p.name, b.name FROM (" + probes + ") AS p(name, g) JOIN (" + rectangles + ") AS b(name, g) ON ST_Intersects(b.g, p.g)",
+                "VALUES ('crossing_line', 'square'), ('inner_line', 'square'), ('edge_line', 'square'), ('inner_box', 'square'), ('zero_area_on_edge', 'square'), ('degenerate_line', 'degenerate')");
+        assertQuery(
+                "SELECT p.name, b.name FROM (" + probes + ") AS p(name, g) JOIN (" + rectangles + ") AS b(name, g) ON ST_Contains(b.g, p.g)",
+                "VALUES ('inner_line', 'square'), ('inner_box', 'square')");
+
+        // Rectangle probes
+        String polygons = "VALUES ('triangle', ST_GeometryFromText('POLYGON ((1 1, 3 1, 1 3, 1 1))')), ('far', ST_GeometryFromText('POLYGON ((50 50, 51 50, 50 51, 50 50))'))";
+        String boxes = "VALUES ('big_box', ST_GeometryFromText('POLYGON ((0 0, 5 0, 5 5, 0 5, 0 0))')), ('touching_box', ST_GeometryFromText('POLYGON ((3 1, 4 1, 4 2, 3 2, 3 1))'))";
+        assertQuery(
+                "SELECT p.name, b.name FROM (" + boxes + ") AS p(name, g) JOIN (" + polygons + ") AS b(name, g) ON ST_Intersects(b.g, p.g)",
+                "VALUES ('big_box', 'triangle'), ('touching_box', 'triangle')");
+        assertQuery(
+                "SELECT p.name, b.name FROM (" + boxes + ") AS p(name, g) JOIN (" + polygons + ") AS b(name, g) ON ST_Within(b.g, p.g)",
+                "VALUES ('big_box', 'triangle')");
+    }
+
+    @Test
+    public void testSpatialJoinRectangleEmptyMemberAndNaN()
+    {
+        String rectangle = "('rectangle', ST_GeometryFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'))";
+        String far = "('far', ST_GeometryFromText('POLYGON ((200 200, 200 201, 201 201, 201 200, 200 200))'))";
+        String others = "('empty_member', ST_GeometryFromText('MULTIPOINT (EMPTY, (2 2))')), ('nan_vertex', ST_GeometryFromText('LINESTRING (2 2, 3 3, NaN NaN)'))";
+        assertQuery(
+                "SELECT p.name FROM (VALUES " + others + ") AS p(name, g) JOIN (VALUES " + rectangle + ", " + far + ") AS b(name, g) ON ST_Contains(b.g, p.g)",
+                "VALUES ('empty_member')");
+        assertQuery(
+                "SELECT b.name FROM (VALUES " + rectangle + ", " + far + ") AS p(name, g) JOIN (VALUES " + others + ") AS b(name, g) ON ST_Within(b.g, p.g)",
+                "VALUES ('empty_member')");
+        // Matches the scalar function
+        assertQuery(
+                "SELECT p.name FROM (VALUES " + others + ") AS p(name, g) WHERE ST_Intersects(ST_GeometryFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'), p.g)",
+                "VALUES ('empty_member'), ('nan_vertex')");
+        assertQuery(
+                "SELECT p.name FROM (VALUES " + others + ") AS p(name, g) JOIN (VALUES " + rectangle + ", " + far + ") AS b(name, g) ON ST_Intersects(b.g, p.g)",
+                "VALUES ('empty_member'), ('nan_vertex')");
+        assertQuery(
+                "SELECT b.name FROM (VALUES " + rectangle + ", " + far + ") AS p(name, g) JOIN (VALUES " + others + ") AS b(name, g) ON ST_Intersects(b.g, p.g)",
+                "VALUES ('empty_member'), ('nan_vertex')");
+    }
 }

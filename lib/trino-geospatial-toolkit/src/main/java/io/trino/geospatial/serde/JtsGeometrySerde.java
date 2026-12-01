@@ -371,6 +371,32 @@ public final class JtsGeometrySerde
     }
 
     /**
+     * Read the X coordinate of a WKB or EWKB point without full deserialization.
+     */
+    public static double readPointX(Slice point)
+    {
+        return readPointOrdinate(point, 0);
+    }
+
+    /**
+     * Read the Y coordinate of a WKB or EWKB point without full deserialization.
+     */
+    public static double readPointY(Slice point)
+    {
+        return readPointOrdinate(point, 1);
+    }
+
+    private static double readPointOrdinate(Slice point, int ordinate)
+    {
+        boolean bigEndian = isBigEndian(point.getByte(0));
+        int type = readType(point, bigEndian);
+        checkArgument((type & 0xFFFF) % 1000 == WKB_POINT, "not a point: %s", type);
+        int offset = ((type & EWKB_SRID_FLAG) == 0 ? 5 : 9) + ordinate * Double.BYTES;
+        long bits = point.getLong(offset);
+        return Double.longBitsToDouble(bigEndian ? Long.reverseBytes(bits) : bits);
+    }
+
+    /**
      * Strip SRID from EWKB to produce standard WKB.
      * If the input is already standard WKB (no SRID flag), returns it unchanged.
      */
