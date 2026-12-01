@@ -14,16 +14,27 @@
 package io.trino.plugin.deltalake.transactionlog;
 
 import java.util.Optional;
+import java.util.OptionalLong;
 
 import static java.util.Objects.requireNonNull;
 
 // Ref. https://github.com/delta-io/delta/blob/master/PROTOCOL.md#version-checksum-file
-// Only the fields currently read by Trino are modeled. The spec marks both as required, but
+// Only the fields required by the specification are modeled. The spec marks all of them as required, but
 // non-compliant writers may omit them; absent entries trigger fallback to the transaction log.
-public record DeltaLakeVersionChecksum(Optional<MetadataEntry> metadata, Optional<ProtocolEntry> protocol)
+public record DeltaLakeVersionChecksum(
+        OptionalLong tableSizeBytes,
+        OptionalLong numFiles,
+        OptionalLong numMetadata,
+        OptionalLong numProtocol,
+        Optional<MetadataEntry> metadata,
+        Optional<ProtocolEntry> protocol)
 {
     public DeltaLakeVersionChecksum
     {
+        requireNonNull(tableSizeBytes, "tableSizeBytes is null");
+        requireNonNull(numFiles, "numFiles is null");
+        requireNonNull(numMetadata, "numMetadata is null");
+        requireNonNull(numProtocol, "numProtocol is null");
         requireNonNull(metadata, "metadata is null");
         requireNonNull(protocol, "protocol is null");
     }
