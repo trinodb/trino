@@ -190,6 +190,33 @@ public final class GeometryUtils
     }
 
     /**
+     * Returns whether the geometry is a polygon covering its whole envelope with a positive area.
+     * Unlike {@link Polygon#isRectangle()}, rejects degenerate rings such as
+     * {@code (0 0, 10 0, 10 10, 10 0, 0 0)}, whose consecutive edges run along the same axis.
+     */
+    public static boolean isProperRectangle(Geometry geometry)
+    {
+        if (!(geometry instanceof Polygon polygon) || !polygon.isRectangle()) {
+            return false;
+        }
+        Envelope envelope = polygon.getEnvelopeInternal();
+        if (!(envelope.getMinX() < envelope.getMaxX() && envelope.getMinY() < envelope.getMaxY())) {
+            return false;
+        }
+        // Edges must alternate between horizontal and vertical, so that all four corners are visited
+        CoordinateSequence coordinates = polygon.getExteriorRing().getCoordinateSequence();
+        boolean previousXChanged = coordinates.getX(1) != coordinates.getX(0);
+        for (int i = 2; i <= 4; i++) {
+            boolean xChanged = coordinates.getX(i) != coordinates.getX(i - 1);
+            if (xChanged == previousXChanged) {
+                return false;
+            }
+            previousXChanged = xChanged;
+        }
+        return true;
+    }
+
+    /**
      * Unions two geometries, handling GeometryCollection inputs that JTS's
      * standard union method doesn't support.
      * <p>

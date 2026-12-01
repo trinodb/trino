@@ -17,6 +17,7 @@ import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.Session;
 import io.trino.geospatial.Rectangle;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.PagesRTreeIndex.GeometryWithPosition;
 import io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate;
 import io.trino.spi.block.Block;
@@ -40,12 +41,14 @@ import java.util.function.Supplier;
 
 import static com.google.common.base.Verify.verifyNotNull;
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.trino.geospatial.GeometryUtils.normalizeSignedZeros;
 import static io.trino.geospatial.serde.JtsGeometrySerde.deserialize;
 import static io.trino.operator.PagesSpatialIndex.EMPTY_INDEX;
 import static io.trino.operator.SyntheticAddress.decodePosition;
 import static io.trino.operator.SyntheticAddress.decodeSliceIndex;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static java.util.Objects.requireNonNull;
 
 public class PagesSpatialIndexSupplier
         implements Supplier<PagesSpatialIndex>
@@ -67,6 +70,7 @@ public class PagesSpatialIndexSupplier
     private final AbstractNode rtreeRoot;
     private final SpatialIndexSridState sridState;
     private final Map<Integer, Rectangle> partitions;
+    private final LocalMemoryContext pointLocatorMemoryContext;
     private final long memorySizeInBytes;
 
     public PagesSpatialIndexSupplier(
@@ -80,7 +84,8 @@ public class PagesSpatialIndexSupplier
             OptionalInt partitionChannel,
             SpatialPredicate spatialPredicate,
             Optional<JoinFilterFunctionCompiler.JoinFilterFunctionFactory> filterFunctionFactory,
-            Map<Integer, Rectangle> partitions)
+            Map<Integer, Rectangle> partitions,
+            LocalMemoryContext pointLocatorMemoryContext)
     {
         this.session = session;
         this.addresses = addresses;
@@ -89,6 +94,7 @@ public class PagesSpatialIndexSupplier
         this.spatialPredicate = spatialPredicate;
         this.filterFunctionFactory = filterFunctionFactory;
         this.partitions = partitions;
+        this.pointLocatorMemoryContext = requireNonNull(pointLocatorMemoryContext, "pointLocatorMemoryContext is null");
 
         RTreeBuildResult rtreeBuildResult = buildRTree(addresses, channels, geometryChannel, radiusChannel, constantRadius, partitionChannel);
         this.rtreeRoot = rtreeBuildResult.rtreeRoot();
@@ -126,7 +132,7 @@ public class PagesSpatialIndexSupplier
             }
 
             Slice slice = block.getSlice(valueBlockPosition);
-            Geometry geometry = deserialize(slice);
+            Geometry geometry = normalizeSignedZeros(deserialize(slice));
             verifyNotNull(geometry);
             if (geometry.isEmpty()) {
                 continue;
@@ -212,6 +218,6 @@ public class PagesSpatialIndexSupplier
         if (rtreeRoot == null) {
             return EMPTY_INDEX;
         }
-        return new PagesRTreeIndex(session, addresses, outputChannels, channels, rtreeRoot, sridState, radiusChannel, constantRadius, spatialPredicate, filterFunctionFactory, partitions);
+        return new PagesRTreeIndex(session, addresses, outputChannels, channels, rtreeRoot, sridState, radiusChannel, constantRadius, spatialPredicate, filterFunctionFactory, partitions, pointLocatorMemoryContext);
     }
 }

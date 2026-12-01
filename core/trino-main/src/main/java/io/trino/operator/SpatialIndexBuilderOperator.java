@@ -147,6 +147,8 @@ public class SpatialIndexBuilderOperator
 
     private final OperatorContext operatorContext;
     private final LocalMemoryContext localUserMemoryContext;
+    // Point locators that probe operators build and share, which live as long as the index
+    private final LocalMemoryContext pointLocatorMemoryContext;
     private final PagesSpatialIndexFactory pagesSpatialIndexFactory;
 
     private final List<Integer> outputChannels;
@@ -180,6 +182,7 @@ public class SpatialIndexBuilderOperator
     {
         this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
         this.localUserMemoryContext = operatorContext.localUserMemoryContext();
+        this.pointLocatorMemoryContext = operatorContext.newLocalUserMemoryContext(SpatialIndexBuilderOperator.class.getSimpleName());
         this.spatialPredicate = requireNonNull(spatialPredicate, "spatialPredicate is null");
         this.filterFunctionFactory = filterFunctionFactory;
 
@@ -246,7 +249,7 @@ public class SpatialIndexBuilderOperator
         }
 
         finishing = true;
-        PagesSpatialIndexSupplier spatialIndex = index.createPagesSpatialIndex(operatorContext.getSession(), indexChannel, radiusChannel, constantRadius, partitionChannel, spatialPredicate, filterFunctionFactory, outputChannels, partitions);
+        PagesSpatialIndexSupplier spatialIndex = index.createPagesSpatialIndex(operatorContext.getSession(), indexChannel, radiusChannel, constantRadius, partitionChannel, spatialPredicate, filterFunctionFactory, outputChannels, partitions, pointLocatorMemoryContext);
         localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes() + spatialIndex.getEstimatedSize().toBytes());
         indexNotNeeded = pagesSpatialIndexFactory.lendPagesSpatialIndex(spatialIndex);
     }
@@ -261,6 +264,7 @@ public class SpatialIndexBuilderOperator
         if (finishing && indexNotNeeded.isDone()) {
             index.clear();
             localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes());
+            pointLocatorMemoryContext.close();
             finished = true;
         }
 
@@ -272,5 +276,6 @@ public class SpatialIndexBuilderOperator
     {
         index.clear();
         localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes());
+        pointLocatorMemoryContext.close();
     }
 }
