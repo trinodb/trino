@@ -190,8 +190,9 @@ public class PagesRTreeIndex
         if (node.getLevel() == 0) {
             for (int i = 0; i < children.size(); i++) {
                 ItemBoundable child = (ItemBoundable) children.get(i);
-                if (((Envelope) child.getBounds()).intersects(probeEnvelope)) {
-                    visitCandidate((GeometryWithPosition) child.getItem(), probeEnvelope, probeGeometry, probeIsPoint, probePartition);
+                Envelope searchEnvelope = (Envelope) child.getBounds();
+                if (searchEnvelope.intersects(probeEnvelope)) {
+                    visitCandidate((GeometryWithPosition) child.getItem(), searchEnvelope, probeEnvelope, probeGeometry, probeIsPoint, probePartition);
                 }
             }
         }
@@ -202,13 +203,20 @@ public class PagesRTreeIndex
         }
     }
 
-    private void visitCandidate(GeometryWithPosition geometryWithPosition, Envelope probeEnvelope, Geometry probeGeometry, boolean probeIsPoint, int probePartition)
+    private void visitCandidate(GeometryWithPosition geometryWithPosition, Envelope searchEnvelope, Envelope probeEnvelope, Geometry probeGeometry, boolean probeIsPoint, int probePartition)
     {
-        Geometry buildGeometry = geometryWithPosition.getGeometry();
-        if (partitions.isEmpty() || (probePartition == geometryWithPosition.getPartition() && (probeIsPoint || (buildGeometry instanceof Point) || testReferencePoint(probeEnvelope, geometryWithPosition.getEnvelope(), probePartition)))) {
-            if (matchesPredicate(geometryWithPosition, probeGeometry)) {
-                matchingPositions.add(geometryWithPosition.getPosition());
+        if (!partitions.isEmpty()) {
+            if (probePartition != geometryWithPosition.getPartition()) {
+                return;
             }
+            // A distance join assigns a build point to every partition within the radius, so it needs the reference point too
+            boolean inSinglePartition = probeIsPoint || (geometryWithPosition.getGeometry() instanceof Point && !spatialPredicate.isDistance());
+            if (!inSinglePartition && !testReferencePoint(probeEnvelope, searchEnvelope, probePartition)) {
+                return;
+            }
+        }
+        if (matchesPredicate(geometryWithPosition, probeGeometry)) {
+            matchingPositions.add(geometryWithPosition.getPosition());
         }
     }
 
@@ -225,9 +233,9 @@ public class PagesRTreeIndex
         };
     }
 
-    private boolean testReferencePoint(Envelope probeEnvelope, Envelope buildEnvelope, int partition)
+    private boolean testReferencePoint(Envelope probeEnvelope, Envelope searchEnvelope, int partition)
     {
-        Envelope intersection = buildEnvelope.intersection(probeEnvelope);
+        Envelope intersection = searchEnvelope.intersection(probeEnvelope);
         if (intersection.isNull()) {
             return false;
         }
