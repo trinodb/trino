@@ -15,6 +15,7 @@ package io.trino.sql.planner.iterative.rule;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slices;
 import io.trino.Session;
 import io.trino.connector.CatalogHandle;
@@ -28,6 +29,7 @@ import io.trino.plugin.tpch.TpchColumnHandle;
 import io.trino.plugin.tpch.TpchTableHandle;
 import io.trino.plugin.tpch.TpchTransactionHandle;
 import io.trino.spi.connector.ColumnHandle;
+import io.trino.spi.connector.ConnectorCapabilities;
 import io.trino.spi.connector.ConnectorPartitioningHandle;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTablePartitioning;
@@ -45,9 +47,11 @@ import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.VarcharType;
 import io.trino.sql.ir.Bind;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Case;
+import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -65,9 +69,16 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.UnaryOperator;
 
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.spi.connector.ConnectorCapabilities.COLLATED_PREDICATES;
+import static io.trino.spi.expression.StandardFunctions.CAST_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.EQUAL_OPERATOR_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.GREATER_THAN_OPERATOR_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.GREATER_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.LESS_THAN_OPERATOR_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.LESS_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME;
 import static io.trino.spi.predicate.Domain.singleValue;
@@ -80,6 +91,11 @@ import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
+import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
+import static io.trino.sql.ir.IrUtils.and;
+import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.ir.Logical.Operator.OR;
 import static io.trino.sql.ir.TestingIr.comparison;
@@ -89,6 +105,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -117,6 +134,21 @@ public class TestPushPredicateIntoTableScan
     private static final ConnectorPartitioningHandle PARTITIONING_HANDLE = new ConnectorPartitioningHandle() {};
     private static final ColumnHandle MOCK_COLUMN_HANDLE = new MockConnectorColumnHandle("col", VARCHAR);
 
+    private static final String COLLATED_PREDICATES_CATALOG = "collated_predicates_catalog";
+    private static final String PLAIN_PREDICATES_CATALOG = "plain_predicates_catalog";
+    private static final String ACCEPTING_CATALOG = "accepting_collated_predicates_catalog";
+    private static final String BETWEEN_CATALOG = "between_collated_predicates_catalog";
+    private static final ConnectorTableHandle ACCEPTED_TABLE_HANDLE = new MockConnectorTableHandle(new SchemaTableName("schema", "accepted"));
+    private static final ConnectorTableHandle COLLATED_TABLE_HANDLE = new MockConnectorTableHandle(new SchemaTableName("schema", "collated"));
+    private static final VarcharType UNICODE_CI = VARCHAR.withCollation(collationRegistry().getCollation("unicode_ci"));
+
+    private final AtomicReference<ConnectorExpression> collatedPredicatesExpression = new AtomicReference<>();
+    private final AtomicReference<ConnectorExpression> plainPredicatesExpression = new AtomicReference<>();
+    // what the accepting connector returns as the remaining expression, given the one it receives
+    private final AtomicReference<UnaryOperator<ConnectorExpression>> remainingExpression = new AtomicReference<>(UnaryOperator.identity());
+    private final AtomicReference<ConnectorExpression> acceptedExpression = new AtomicReference<>();
+    // each test records into its own connector, as tests run concurrently
+    private final AtomicReference<ConnectorExpression> betweenExpression = new AtomicReference<>();
     private PushPredicateIntoTableScanWithoutProject pushPredicateIntoTableScan;
     private CatalogHandle mockCatalogHandle;
     private TableHandle nationTableHandle;
@@ -131,6 +163,20 @@ public class TestPushPredicateIntoTableScan
         CatalogHandle catalogHandle = tester().getCurrentCatalogHandle();
         tester().getPlanTester().createCatalog(MOCK_CATALOG, createMockFactory(), ImmutableMap.of());
         mockCatalogHandle = tester().getPlanTester().getCatalogHandle(MOCK_CATALOG);
+        tester().getPlanTester().createCatalog(COLLATED_PREDICATES_CATALOG, recordingFilterFactory("recording_collated", ImmutableSet.of(COLLATED_PREDICATES), collatedPredicatesExpression), ImmutableMap.of());
+        tester().getPlanTester().createCatalog(PLAIN_PREDICATES_CATALOG, recordingFilterFactory("recording_plain", ImmutableSet.of(), plainPredicatesExpression), ImmutableMap.of());
+        tester().getPlanTester().createCatalog(BETWEEN_CATALOG, recordingFilterFactory("recording_between", ImmutableSet.of(COLLATED_PREDICATES), betweenExpression), ImmutableMap.of());
+        tester().getPlanTester().createCatalog(ACCEPTING_CATALOG, MockConnectorFactory.builder()
+                .withName("accepting")
+                .withCapabilities(() -> ImmutableSet.of(COLLATED_PREDICATES))
+                .withApplyFilter((_, handle, constraint) -> {
+                    if (handle.equals(ACCEPTED_TABLE_HANDLE)) {
+                        return Optional.empty();
+                    }
+                    acceptedExpression.set(constraint.getExpression());
+                    return Optional.of(new ConstraintApplicationResult<>(ACCEPTED_TABLE_HANDLE, TupleDomain.all(), remainingExpression.get().apply(constraint.getExpression()), false));
+                })
+                .build(), ImmutableMap.of());
 
         TpchTableHandle nation = new TpchTableHandle("sf1", "nation", 1.0);
         nationTableHandle = new TableHandle(
@@ -405,6 +451,114 @@ public class TestPushPredicateIntoTableScan
                                         "orders",
                                         ImmutableMap.of("orderstatus", singleValue(orderStatusType, utf8Slice("O"))),
                                         ImmutableMap.of("orderstatus", "orderstatus"))));
+    }
+
+    @Test
+    public void testCollatedPredicatesReachOnlyOptedInConnectors()
+    {
+        // a comparison of collated strings reaches applyFilter only for a connector with
+        // COLLATED_PREDICATES, with the operands' collated type
+        ColumnHandle column = new MockConnectorColumnHandle("col", VARCHAR);
+        for (String catalog : ImmutableList.of(COLLATED_PREDICATES_CATALOG, PLAIN_PREDICATES_CATALOG)) {
+            TableHandle table = new TableHandle(tester().getPlanTester().getCatalogHandle(catalog), COLLATED_TABLE_HANDLE, TestingTransactionHandle.create());
+            tester().assertThat(pushPredicateIntoTableScan)
+                    .withSession(Session.builder(tester().getSession()).setCatalog(catalog).build())
+                    .on(p -> {
+                        Symbol symbol = p.symbol("col", VARCHAR);
+                        return p.filter(
+                                comparison(EQUAL, new Cast(new Reference(VARCHAR, "col"), UNICODE_CI), new Constant(UNICODE_CI, utf8Slice("a"))),
+                                p.tableScan(table, ImmutableList.of(symbol), ImmutableMap.of(symbol, column)));
+                    })
+                    .doesNotFire();
+        }
+        assertThat(collatedPredicatesExpression.get()).isEqualTo(new io.trino.spi.expression.Call(BOOLEAN, EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(
+                new io.trino.spi.expression.Call(UNICODE_CI, CAST_FUNCTION_NAME, ImmutableList.of(new Variable("col", VARCHAR))),
+                new io.trino.spi.expression.Constant(utf8Slice("a"), UNICODE_CI))));
+        // without the capability, the connector receives no expression for it, if it is called at all
+        assertThat(plainPredicatesExpression.get()).isIn(null, io.trino.spi.expression.Constant.TRUE);
+    }
+
+    @Test
+    public void testConnectorAcceptingCollatedPredicates()
+    {
+        // what a connector returns as remaining decides what Trino still filters: an unchanged or
+        // rewritten residual is evaluated by the engine, and an empty one is enforced by the connector
+        ColumnHandle column = new MockConnectorColumnHandle("name", UNICODE_CI);
+        ColumnHandle id = new MockConnectorColumnHandle("id", BIGINT);
+        Expression collated = comparison(EQUAL, new Reference(UNICODE_CI, "name"), new Constant(UNICODE_CI, utf8Slice("alice")));
+        Expression numeric = comparison(GREATER_THAN, new Reference(BIGINT, "id"), new Constant(BIGINT, 1L));
+        Expression untranslatable = comparison(EQUAL, new Cast(new Call(FUNCTIONS.resolveFunction("upper", fromTypes(VARCHAR)), ImmutableList.of(new Cast(new Reference(UNICODE_CI, "name"), VARCHAR))), UNICODE_CI), new Constant(UNICODE_CI, utf8Slice("ALICE")));
+        Session session = Session.builder(tester().getSession()).setCatalog(ACCEPTING_CATALOG).build();
+        TableHandle table = new TableHandle(tester().getPlanTester().getCatalogHandle(ACCEPTING_CATALOG), COLLATED_TABLE_HANDLE, TestingTransactionHandle.create());
+
+        for (String mode : ImmutableList.of("unchanged", "rewritten", "enforced")) {
+            remainingExpression.set(switch (mode) {
+                case "unchanged" -> UnaryOperator.identity();
+                // a connector may return a residual of its own, which the engine evaluates
+                case "rewritten" -> _ -> new io.trino.spi.expression.Call(BOOLEAN, EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(new Variable("name", UNICODE_CI), new io.trino.spi.expression.Constant(utf8Slice("ALICE"), UNICODE_CI)));
+                default -> _ -> io.trino.spi.expression.Constant.TRUE;
+            });
+            Expression expectedFilter = switch (mode) {
+                case "unchanged" -> and(collated, untranslatable);
+                case "rewritten" -> and(comparison(EQUAL, new Reference(UNICODE_CI, "name"), new Constant(UNICODE_CI, utf8Slice("ALICE"))), untranslatable);
+                default -> untranslatable;
+            };
+            tester().assertThat(pushPredicateIntoTableScan)
+                    .withSession(session)
+                    .on(p -> {
+                        Symbol name = p.symbol("name", UNICODE_CI);
+                        Symbol idSymbol = p.symbol("id", BIGINT);
+                        return p.filter(
+                                and(collated, numeric, untranslatable),
+                                p.tableScan(table, ImmutableList.of(name, idSymbol), ImmutableMap.of(name, column, idSymbol, id)));
+                    })
+                    .matches(node(FilterNode.class, tableScan("accepted"))
+                            .with(FilterNode.class, filter -> extractConjuncts(filter.getPredicate()).containsAll(extractConjuncts(expectedFilter))
+                                    && extractConjuncts(expectedFilter).containsAll(extractConjuncts(filter.getPredicate()))));
+            // the numeric condition travels as a domain, and the computation over the collated column is not offered
+            assertThat(acceptedExpression.get()).as(mode).isEqualTo(new io.trino.spi.expression.Call(BOOLEAN, EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(
+                    new Variable("name", UNICODE_CI),
+                    new io.trino.spi.expression.Constant(utf8Slice("alice"), UNICODE_CI))));
+        }
+    }
+
+    @Test
+    public void testBetweenBoundsKeepTheirCollations()
+    {
+        // each bound of BETWEEN is a comparison of its own, so the translated comparisons keep
+        // their own collations
+        ColumnHandle column = new MockConnectorColumnHandle("col", VARCHAR);
+        TableHandle table = new TableHandle(tester().getPlanTester().getCatalogHandle(BETWEEN_CATALOG), COLLATED_TABLE_HANDLE, TestingTransactionHandle.create());
+        tester().assertThat(pushPredicateIntoTableScan)
+                .withSession(Session.builder(tester().getSession()).setCatalog(BETWEEN_CATALOG).build())
+                .on(p -> {
+                    Symbol symbol = p.symbol("col", VARCHAR);
+                    return p.filter(
+                            and(
+                                    comparison(GREATER_THAN_OR_EQUAL, new Cast(new Reference(VARCHAR, "col"), UNICODE_CI), new Constant(UNICODE_CI, utf8Slice("a"))),
+                                    comparison(LESS_THAN_OR_EQUAL, new Reference(VARCHAR, "col"), new Constant(VARCHAR, utf8Slice("B")))),
+                            p.tableScan(table, ImmutableList.of(symbol), ImmutableMap.of(symbol, column)));
+                })
+                .doesNotFire();
+        // the bound under the default collation is a domain on the column; the collated bound is
+        // translated with its own collation, in either operand order
+        ConnectorExpression cast = new io.trino.spi.expression.Call(UNICODE_CI, CAST_FUNCTION_NAME, ImmutableList.of(new Variable("col", VARCHAR)));
+        ConnectorExpression bound = new io.trino.spi.expression.Constant(utf8Slice("a"), UNICODE_CI);
+        assertThat(betweenExpression.get()).isIn(
+                new io.trino.spi.expression.Call(BOOLEAN, GREATER_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(cast, bound)),
+                new io.trino.spi.expression.Call(BOOLEAN, LESS_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(bound, cast)));
+    }
+
+    private static MockConnectorFactory recordingFilterFactory(String name, Set<ConnectorCapabilities> capabilities, AtomicReference<ConnectorExpression> expression)
+    {
+        return MockConnectorFactory.builder()
+                .withName(name)
+                .withCapabilities(() -> capabilities)
+                .withApplyFilter((_, _, constraint) -> {
+                    expression.set(constraint.getExpression());
+                    return Optional.empty();
+                })
+                .build();
     }
 
     @Test
