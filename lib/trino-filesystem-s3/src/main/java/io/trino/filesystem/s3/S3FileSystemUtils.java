@@ -38,13 +38,13 @@ final class S3FileSystemUtils
 {
     private S3FileSystemUtils() {}
 
-    public static S3GetObjectPresigner createS3PreSigner(S3PresignerSettings settings, S3Client s3Client)
+    public static S3ObjectPresigner createS3PreSigner(S3PresignerSettings settings, S3Client s3Client)
     {
         if (settings.lifetimeValidation()) {
             return createValidatingS3PreSigner(settings, s3Client);
         }
         S3Presigner presigner = createLegacyS3PreSigner(settings, s3Client);
-        return new S3GetObjectPresigner()
+        return new S3ObjectPresigner()
         {
             @Override
             public PresignedGetObjectRequest presignGetObject(GetObjectPresignRequest request)

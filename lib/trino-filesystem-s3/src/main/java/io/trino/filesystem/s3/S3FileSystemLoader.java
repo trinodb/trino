@@ -82,7 +82,7 @@ final class S3FileSystemLoader
     private final ExecutorService uploadExecutor = newCachedThreadPool(daemonThreadsNamed("s3-upload-%s"));
     private final ExecutorService dnsRefreshExecutor = newCachedThreadPool(daemonThreadsNamed("s3-dns-refresh-%s"));
     private final Map<Optional<S3SecurityMappingResult>, S3Client> clients = new ConcurrentHashMap<>();
-    private final Map<Optional<S3SecurityMappingResult>, S3GetObjectPresigner> preSigners = new ConcurrentHashMap<>();
+    private final Map<Optional<S3SecurityMappingResult>, S3ObjectPresigner> preSigners = new ConcurrentHashMap<>();
 
     @Inject
     public S3FileSystemLoader(S3SecurityMappingProvider mappingProvider, OpenTelemetry openTelemetry, S3FileSystemConfig config, S3FileSystemStats stats)
@@ -143,7 +143,7 @@ final class S3FileSystemLoader
         Optional<S3SecurityMappingResult> mapping = mappingProvider.orElseThrow().getMapping(identity, location);
 
         S3Client client = clients.computeIfAbsent(mapping, _ -> clientFactory.create(mapping));
-        S3GetObjectPresigner preSigner = preSigners.computeIfAbsent(mapping, _ -> createS3PreSigner(presignerSettings, client));
+        S3ObjectPresigner preSigner = preSigners.computeIfAbsent(mapping, _ -> createS3PreSigner(presignerSettings, client));
 
         if (mapping.isPresent() && mapping.get().kmsKeyId().isPresent()) {
             checkState(mapping.get().sseCustomerKey().isEmpty(), "Both SSE-C and KMS-managed keys cannot be used at the same time");

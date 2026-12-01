@@ -22,7 +22,7 @@ import java.io.IOException;
  * Creates presigned URIs for reading objects. Either the plain AWS SDK presigner, or
  * {@link S3PresignedUriGenerator} when {@code s3.presigned-uri.lifetime-validation.enabled} is set.
  */
-interface S3GetObjectPresigner
+interface S3ObjectPresigner
         extends AutoCloseable
 {
     PresignedGetObjectRequest presignGetObject(GetObjectPresignRequest request)
