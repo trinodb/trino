@@ -1706,6 +1706,114 @@ public class TestSubqueries
     }
 
     @Test
+    public void testQuantifiedComparisonWithNan()
+    {
+        assertThat(assertions.query(
+                "SELECT 1e0 < ALL (VALUES 2e0, nan()), 1e0 <= ALL (VALUES 2e0, nan()), 3e0 > ALL (VALUES 2e0, nan()), 3e0 >= ALL (VALUES 2e0, nan())"))
+                .matches("VALUES (false, false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT 2e0 = ALL (VALUES 2e0, nan()), 2e0 <> ANY (VALUES 2e0, nan())"))
+                .matches("VALUES (false, true)");
+
+        assertThat(assertions.query(
+                "SELECT 1e0 < ALL (VALUES nan()), nan() < ALL (VALUES 2e0), nan() = ALL (VALUES nan())"))
+                .matches("VALUES (false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT 1e0 < ANY (VALUES 2e0, nan()), 3e0 < ANY (VALUES 2e0, nan())"))
+                .matches("VALUES (true, false)");
+
+        assertThat(assertions.query(
+                "SELECT 1e0 < ALL (VALUES nan(), NULL), 3e0 < ANY (VALUES nan(), NULL)"))
+                .matches("VALUES (false, CAST(NULL AS boolean))");
+
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS double) < ALL (VALUES 2e0, nan()), CAST(NULL AS double) < ALL (VALUES nan())"))
+                .matches("VALUES (CAST(NULL AS boolean), CAST(NULL AS boolean))");
+
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS double) = ALL (VALUES 2e0, nan()), CAST(NULL AS double) <> ANY (VALUES 2e0, nan())"))
+                .matches("VALUES (CAST(NULL AS boolean), CAST(NULL AS boolean))");
+
+        assertThat(assertions.query(
+                "SELECT 1e0 < ALL (SELECT nan() WHERE false)"))
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT REAL '1' < ALL (VALUES REAL '2', CAST(nan() AS real)), REAL '2' = ALL (VALUES REAL '2', CAST(nan() AS real))"))
+                .matches("VALUES (false, false)");
+
+        assertThat(assertions.query(
+                "SELECT x < ALL (VALUES 2e0, nan()) FROM (VALUES 1e0, nan(), NULL) t(x)"))
+                .matches("VALUES false, false, CAST(NULL AS boolean)");
+
+        assertThat(assertions.query(
+                "SELECT k, 1e0 < ALL (SELECT v FROM (VALUES (1, 2e0), (1, nan()), (2, 2e0)) u(k, v) WHERE u.k = t.k) FROM (VALUES 1, 2, 3) t(k)"))
+                .matches("VALUES (1, false), (2, true), (3, true)");
+
+        assertThat(assertions.query(
+                "SELECT 1e0 > ALL (VALUES 0e0, nan()), 1e0 >= ALL (VALUES 0e0, nan()), 1e0 <= ALL (VALUES 2e0, nan())"))
+                .matches("VALUES (false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT 1e0 < ANY (VALUES nan()), 1e0 > ANY (VALUES nan()), CAST(NULL AS double) < ANY (VALUES nan())"))
+                .matches("VALUES (false, false, CAST(NULL AS boolean))");
+
+        assertThat(assertions.query(
+                "SELECT nan() < ANY (VALUES 2e0, nan()), nan() > ANY (VALUES 2e0), nan() = ALL (VALUES 2e0), nan() < ALL (VALUES 2e0, nan())"))
+                .matches("VALUES (false, false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT " +
+                        "NUMBER '1' < ALL (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '1' <= ALL (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '3' > ALL (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '3' >= ALL (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '2' = ALL (VALUES NUMBER '2', NUMBER 'NaN')"))
+                .matches("VALUES (false, false, false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT " +
+                        "NUMBER '1' < ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '1' <= ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '3' > ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '3' >= ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '2' <> ANY (VALUES NUMBER '2', NUMBER 'NaN')"))
+                .matches("VALUES (true, true, true, true, true)");
+
+        assertThat(assertions.query(
+                "SELECT " +
+                        "NUMBER '3' < ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '3' <= ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '1' > ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '1' >= ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '2' <> ANY (VALUES NUMBER '2', NUMBER '2')"))
+                .matches("VALUES (false, false, false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT " +
+                        "NUMBER '1' < ALL (VALUES NUMBER 'NaN'), " +
+                        "NUMBER '1' > ALL (VALUES NUMBER 'NaN'), " +
+                        "NUMBER '1' < ANY (VALUES NUMBER 'NaN'), " +
+                        "NUMBER '1' > ANY (VALUES NUMBER 'NaN'), " +
+                        "NUMBER 'NaN' = ALL (VALUES NUMBER 'NaN')"))
+                .matches("VALUES (false, false, false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT " +
+                        "NUMBER 'NaN' < ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER 'NaN' > ANY (VALUES NUMBER '2'), " +
+                        "NUMBER 'NaN' = ALL (VALUES NUMBER '2'), " +
+                        "NUMBER 'NaN' < ALL (VALUES NUMBER '2', NUMBER 'NaN')"))
+                .matches("VALUES (false, false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT NUMBER '1' < ALL (VALUES NUMBER 'NaN', NULL), NUMBER '3' < ANY (VALUES NUMBER 'NaN', NULL), CAST(NULL AS number) < ANY (VALUES NUMBER 'NaN')"))
+                .matches("VALUES (false, CAST(NULL AS boolean), CAST(NULL AS boolean))");
+    }
+
+    @Test
     public void testRowSubquery()
     {
         // ISO 9075-2 2016 7.19 <subquery>

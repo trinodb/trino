@@ -19,11 +19,13 @@ import io.trino.Session;
 import io.trino.metadata.Metadata;
 import io.trino.spi.type.BigintType;
 import io.trino.spi.type.Type;
+import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IrUtils;
+import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Match;
 import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.PlanNodeIdAllocator;
@@ -48,6 +50,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.TypeUtils.typeHasNaN;
 import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
@@ -59,6 +62,7 @@ import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
 import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrExpressions.equalityClause;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
+import static io.trino.sql.ir.IrUtils.or;
 import static io.trino.sql.planner.plan.AggregationNode.globalAggregation;
 import static io.trino.sql.planner.plan.AggregationNode.singleAggregation;
 import static io.trino.sql.planner.plan.ApplyNode.Quantifier.ALL;
@@ -128,6 +132,23 @@ public class TransformQuantifiedComparisonApplyToCorrelatedJoin
             List<Expression> outputColumnReferences = ImmutableList.of(outputColumn.toSymbolReference());
 
             ImmutableMap.Builder<Symbol, Aggregation> aggregations = ImmutableMap.builder();
+            Optional<Symbol> countNanValue = Optional.empty();
+            if (typeHasNaN(outputColumnType) && quantifiedComparison.quantifier() == ALL) {
+                // NaN compares false with every value, but min and max skip it unless all elements are NaN
+                Symbol isNan = symbolAllocator.newSymbol("is_nan", BOOLEAN);
+                subqueryPlan = new ProjectNode(
+                        idAllocator.getNextId(),
+                        subqueryPlan,
+                        Assignments.builder()
+                                .putIdentity(outputColumn)
+                                .put(isNan, new Call(
+                                        metadata.resolveBuiltinFunction(getCharVarcharCoercion(session), "is_nan", ImmutableList.of(outputColumnType)),
+                                        outputColumnReferences))
+                                .build());
+                countNanValue = Optional.of(symbolAllocator.newSymbol("count_nan", BIGINT));
+                aggregations.put(countNanValue.get(), countWithMask(isNan));
+            }
+
             aggregations
                     .put(minValue, new Aggregation(
                             metadata.resolveBuiltinFunction(getCharVarcharCoercion(session), "min", ImmutableList.of(outputColumnType)),
@@ -173,14 +194,14 @@ public class TransformQuantifiedComparisonApplyToCorrelatedJoin
                     TRUE,
                     node.getOriginSubquery());
 
-            Expression valueComparedToSubquery = rewriteUsingBounds(quantifiedComparison, minValue, maxValue, countAllValue, countNonNullValue);
+            Expression valueComparedToSubquery = rewriteUsingBounds(quantifiedComparison, minValue, maxValue, countAllValue, countNonNullValue, countNanValue);
 
             Symbol quantifiedComparisonSymbol = getOnlyElement(node.getSubqueryAssignments().keySet());
 
             return projectExpressions(join, Assignments.of(quantifiedComparisonSymbol, valueComparedToSubquery));
         }
 
-        public Expression rewriteUsingBounds(ApplyNode.QuantifiedComparison quantifiedComparison, Symbol minValue, Symbol maxValue, Symbol countAllValue, Symbol countNonNullValue)
+        public Expression rewriteUsingBounds(ApplyNode.QuantifiedComparison quantifiedComparison, Symbol minValue, Symbol maxValue, Symbol countAllValue, Symbol countNonNullValue, Optional<Symbol> countNanValue)
         {
             Constant emptySetResult;
             Function<List<Expression>, Expression> quantifier;
@@ -193,6 +214,14 @@ public class TransformQuantifiedComparisonApplyToCorrelatedJoin
                 quantifier = IrUtils::combineDisjuncts;
             }
             Expression comparisonWithExtremeValue = getBoundComparisons(quantifiedComparison, minValue, maxValue);
+            if (countNanValue.isPresent()) {
+                // For a non-null value, ALL is false if any element is NaN
+                comparisonWithExtremeValue = combineConjuncts(
+                        comparisonWithExtremeValue,
+                        or(
+                                comparison(metadata, getCharVarcharCoercion(session), EQUAL, countNanValue.get().toSymbolReference(), new Constant(BIGINT, 0L)),
+                                new IsNull(quantifiedComparison.value().toSymbolReference())));
+            }
 
             Symbol matchOperand = symbolAllocator.newSymbol("match_operand", BIGINT);
             return new Match(
@@ -271,6 +300,17 @@ public class TransformQuantifiedComparisonApplyToCorrelatedJoin
                     idAllocator.getNextId(),
                     input,
                     assignments);
+        }
+
+        private Aggregation countWithMask(Symbol mask)
+        {
+            return new Aggregation(
+                    metadata.resolveBuiltinFunction(getCharVarcharCoercion(session), "count", ImmutableList.of()),
+                    ImmutableList.of(),
+                    false,
+                    Optional.empty(),
+                    Optional.empty(),
+                    Optional.of(mask));
         }
     }
 }
