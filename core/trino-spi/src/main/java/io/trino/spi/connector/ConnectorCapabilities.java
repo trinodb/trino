@@ -21,6 +21,20 @@ public enum ConnectorCapabilities
     /// strings equal under it are in the same partition or group. Layouts computed from the bytes
     /// of collated strings are not reported as table properties.
     COLLATED_COLUMNS,
+    /// The connector receives operations over collated character strings wherever it receives
+    /// operations over other values: filters and projections as
+    /// [io.trino.spi.expression.ConnectorExpression]s that compare, compute on, or cast collated
+    /// strings, and joins, aggregations, TopN, and index lookups whose keys are collated strings.
+    /// It must apply each string's collation, pad attribute included, wherever it compares,
+    /// groups, orders, or looks up strings, or leave the operation to the engine: return a filter
+    /// in the remaining expression, including when it selects the rows of a delegated `DELETE`,
+    /// `UPDATE`, or `MERGE`, and decline any other operation. Statistics prune with a filter only
+    /// when they are ordered by its collation. Without this capability, operations over collated
+    /// strings are evaluated by the engine, and a connector receives a collated string only where
+    /// it is passed: as a column or a constant, a field of a row whose other fields it reads, or
+    /// the operand of `IS NULL`. Domains never contain collated strings: the type operators that
+    /// value sets use have no collation comparisons.
+    COLLATED_OPERATIONS,
     DEFAULT_COLUMN_VALUE,
     NOT_NULL_COLUMN_CONSTRAINT,
     MATERIALIZED_VIEW_GRACE_PERIOD,

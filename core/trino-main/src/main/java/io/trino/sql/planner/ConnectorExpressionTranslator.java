@@ -19,7 +19,9 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.Session;
+import io.trino.connector.CatalogHandle;
 import io.trino.connector.system.GlobalSystemConnector;
+import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.operator.scalar.JsonPath;
 import io.trino.operator.scalar.TryCastFunction;
@@ -82,6 +84,7 @@ import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
 import static io.trino.metadata.LanguageFunctionManager.isInlineFunction;
 import static io.trino.operator.scalar.JsonStringToArrayCast.JSON_STRING_TO_ARRAY_NAME;
 import static io.trino.operator.scalar.JsonStringToMapCast.JSON_STRING_TO_MAP_NAME;
+import static io.trino.spi.connector.ConnectorCapabilities.COLLATED_OPERATIONS;
 import static io.trino.spi.expression.StandardFunctions.ADD_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.AND_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.ARRAY_CONSTRUCTOR_FUNCTION_NAME;
@@ -154,8 +157,23 @@ public final class ConnectorExpressionTranslator
 
     public static Optional<ConnectorExpression> translate(Session session, Expression expression)
     {
-        return new SqlToConnectorExpressionTranslator(session)
+        return translate(session, expression, false);
+    }
+
+    /// As [#translate(Session,Expression)], also translating expressions over collated strings
+    /// when `collatedOperations`, for a connector with
+    /// [io.trino.spi.connector.ConnectorCapabilities#COLLATED_OPERATIONS].
+    public static Optional<ConnectorExpression> translate(Session session, Expression expression, boolean collatedOperations)
+    {
+        return new SqlToConnectorExpressionTranslator(session, collatedOperations)
                 .process(expression);
+    }
+
+    /// Whether the connector of a catalog applies the collations of the collated strings it
+    /// receives, so that operations over them may be pushed to it.
+    public static boolean supportsCollatedOperations(Metadata metadata, Session session, CatalogHandle catalogHandle)
+    {
+        return metadata.getConnectorCapabilities(session, catalogHandle).contains(COLLATED_OPERATIONS);
     }
 
     /**
@@ -172,7 +190,19 @@ public final class ConnectorExpressionTranslator
             Expression expression,
             Set<String> columnNames)
     {
-        SqlToConnectorExpressionTranslator translator = new SqlToConnectorExpressionTranslator(session);
+        return translateConjuncts(session, expression, columnNames, false);
+    }
+
+    /// As [#translateConjuncts(Session,Expression,Set)], also translating expressions over
+    /// collated strings when `collatedOperations`, for a connector with
+    /// [io.trino.spi.connector.ConnectorCapabilities#COLLATED_OPERATIONS].
+    public static ConnectorExpressionTranslation translateConjuncts(
+            Session session,
+            Expression expression,
+            Set<String> columnNames,
+            boolean collatedOperations)
+    {
+        SqlToConnectorExpressionTranslator translator = new SqlToConnectorExpressionTranslator(session, collatedOperations);
 
         List<Expression> conjuncts = extractConjuncts(expression);
         List<Expression> remaining = new ArrayList<>();
@@ -663,32 +693,51 @@ public final class ConnectorExpressionTranslator
             extends IrVisitor<Optional<ConnectorExpression>, SqlToConnectorExpressionTranslator.Context>
     {
         private final Session session;
+        private final boolean collatedOperations;
 
         public SqlToConnectorExpressionTranslator(Session session)
         {
+            this(session, false);
+        }
+
+        /// With `collatedOperations`, expressions over collated strings are translated as any
+        /// other, for a connector that evaluates them under their collations or leaves them to the
+        /// engine. Without it, a collated string is translated only where it is passed, not
+        /// computed on or compared: as a column, a field of one, or the operand of `IS NULL`.
+        public SqlToConnectorExpressionTranslator(Session session, boolean collatedOperations)
+        {
             this.session = requireNonNull(session, "session is null");
+            this.collatedOperations = collatedOperations;
         }
 
         @Override
         public Optional<ConnectorExpression> process(Expression node)
         {
-            if (node instanceof Reference reference && hasNonDefaultCollation(reference.type())) {
-                // a bare column compares nothing, so the connector supplies it for an expression the
-                // engine evaluates over it, such as a collated comparison
-                return visitReference(reference, Context.empty());
-            }
             return process(node, Context.empty());
         }
 
         @Override
         public Optional<ConnectorExpression> process(Expression node, Context context)
         {
-            // Connectors compare strings by their own rules, which need not be the collation's, so
-            // an expression over a collated string is evaluated by the engine
-            if (hasNonDefaultCollation(node.type())) {
+            if (!collatedOperations && !passesCollatedStrings(node)) {
+                // Connectors compare strings by their own rules, which need not be the collation's,
+                // so an expression that computes on or compares a collated string is evaluated by the engine
                 return Optional.empty();
             }
             return super.process(node, context);
+        }
+
+        // whether an expression only passes the collated strings it contains, so a connector that
+        // ignores collations evaluates it as the engine does: a column or a constant, a field of a
+        // row that is not itself a collated string, a test for null, or an expression over no
+        // collated string
+        private static boolean passesCollatedStrings(Expression node)
+        {
+            return switch (node) {
+                case Reference _, Constant _ -> true;
+                case FieldReference _, IsNull _ -> !hasNonDefaultCollation(node.type());
+                default -> !hasNonDefaultCollation(node.type()) && node.children().stream().noneMatch(child -> hasNonDefaultCollation(child.type()));
+            };
         }
 
         @Override
@@ -749,9 +798,9 @@ public final class ConnectorExpressionTranslator
             // shape, since duplicating a Reference or Constant on the connector side is harmless.
             IrExpressions.Between between = matchBetween(node);
             if (between != null) {
-                Optional<ConnectorExpression> translated = process(between.value(), context).flatMap(value ->
-                        process(between.min(), context).flatMap(min ->
-                                process(between.max(), context).map(max ->
+                Optional<ConnectorExpression> translated = processOperand(between.value(), context).flatMap(value ->
+                        processOperand(between.min(), context).flatMap(min ->
+                                processOperand(between.max(), context).map(max ->
                                         new io.trino.spi.expression.Call(BOOLEAN, BETWEEN_FUNCTION_NAME, ImmutableList.of(value, min, max)))));
                 if (translated.isPresent()) {
                     return translated;
@@ -766,8 +815,18 @@ public final class ConnectorExpressionTranslator
 
         private Optional<ConnectorExpression> translateComparison(Type type, Comparison comparison, Context context)
         {
-            return process(comparison.left(), context).flatMap(left -> process(comparison.right(), context).map(right ->
+            return processOperand(comparison.left(), context).flatMap(left -> processOperand(comparison.right(), context).map(right ->
                     new io.trino.spi.expression.Call(type, functionNameForComparisonOperator(comparison.operator()), ImmutableList.of(left, right))));
+        }
+
+        /// An operand of a comparison or `IN`. A collated string, or a value that contains one, is
+        /// compared under its collation, so it is translated only for a connector that applies it.
+        private Optional<ConnectorExpression> processOperand(Expression operand, Context context)
+        {
+            if (hasNonDefaultCollation(operand.type()) && !collatedOperations) {
+                return Optional.empty();
+            }
+            return process(operand, context);
         }
 
         protected Optional<ConnectorExpression> translateNegation(Call node, Context context)
@@ -1047,7 +1106,7 @@ public final class ConnectorExpressionTranslator
         @Override
         protected Optional<ConnectorExpression> visitIn(In node, Context context)
         {
-            Optional<ConnectorExpression> valueExpression = process(node.value(), context);
+            Optional<ConnectorExpression> valueExpression = processOperand(node.value(), context);
 
             if (valueExpression.isEmpty()) {
                 return Optional.empty();
@@ -1060,7 +1119,7 @@ public final class ConnectorExpressionTranslator
                     return Optional.empty();
                 }
 
-                Optional<ConnectorExpression> processedValue = process(value, context);
+                Optional<ConnectorExpression> processedValue = processOperand(value, context);
 
                 if (processedValue.isEmpty()) {
                     return Optional.empty();

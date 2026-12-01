@@ -15,12 +15,14 @@ package io.trino.sql.planner.iterative.rule;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.MockConnectorTableHandle;
 import io.trino.plugin.tpch.TpchColumnHandle;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
+import io.trino.spi.connector.ConnectorCapabilities;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TopNApplicationResult;
 import io.trino.spi.predicate.TupleDomain;
@@ -34,9 +36,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Predicate;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.spi.connector.ConnectorCapabilities.COLLATED_COLUMNS;
+import static io.trino.spi.connector.ConnectorCapabilities.COLLATED_OPERATIONS;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.sort;
@@ -260,10 +265,11 @@ public class TestPushTopNIntoTableScan
     }
 
     @Test
-    public void testCollatedSortKeysAreNotPushed()
+    public void testCollatedSortKeys()
     {
-        // a connector would order a collated string by its own rules, so a TopN ordered by one
-        // stays in Trino, while one ordered by other columns still returns the collated column
+        // a connector that ignores collations would order a collated string by its own rules, so a
+        // TopN ordered by one stays in Trino, while one ordered by other columns still returns the
+        // collated column
         Type padSpace = VARCHAR.withCollation(collationRegistry().getCollation("ucs_basic_pad"));
         String collatedName = "name";
         ColumnHandle collatedColumn = new TpchColumnHandle(collatedName, padSpace);
@@ -294,9 +300,29 @@ public class TestPushTopNIntoTableScan
                     })
                     .matches(tableScan(connectorHandle::equals, TupleDomain.all(), ImmutableMap.<String, Predicate<ColumnHandle>>of(collatedName, collatedColumn::equals)));
         }
+        // a connector that applies collations receives the TopN
+        MockConnectorFactory collatedFactory = createMockFactory(ImmutableMap.of(collatedName, collatedColumn, metricName, metricColumn), Optional.of(applyTopN), ImmutableSet.of(COLLATED_COLUMNS, COLLATED_OPERATIONS));
+        try (RuleTester ruleTester = RuleTester.builder().withDefaultCatalogConnectorFactory(collatedFactory).build()) {
+            ruleTester.assertThat(new PushTopNIntoTableScan(ruleTester.getMetadata()))
+                    .withSession(MOCK_SESSION)
+                    .on(p -> {
+                        Symbol name = p.symbol(collatedName, padSpace);
+                        Symbol metric = p.symbol(metricName, BIGINT);
+                        return p.topN(1, ImmutableList.of(metric, name),
+                                p.tableScan(ruleTester.getCurrentCatalogTableHandle(TEST_SCHEMA, TEST_TABLE),
+                                        ImmutableList.of(name, metric),
+                                        ImmutableMap.of(name, collatedColumn, metric, metricColumn)));
+                    })
+                    .matches(tableScan(connectorHandle::equals, TupleDomain.all(), ImmutableMap.<String, Predicate<ColumnHandle>>of(collatedName, collatedColumn::equals)));
+        }
     }
 
     private MockConnectorFactory createMockFactory(Map<String, ColumnHandle> assignments, Optional<MockConnectorFactory.ApplyTopN> applyTopN)
+    {
+        return createMockFactory(assignments, applyTopN, ImmutableSet.of());
+    }
+
+    private MockConnectorFactory createMockFactory(Map<String, ColumnHandle> assignments, Optional<MockConnectorFactory.ApplyTopN> applyTopN, Set<ConnectorCapabilities> capabilities)
     {
         List<ColumnMetadata> metadata = assignments.entrySet().stream()
                 .map(entry -> new ColumnMetadata(entry.getKey(), ((TpchColumnHandle) entry.getValue()).type()))
@@ -305,7 +331,8 @@ public class TestPushTopNIntoTableScan
         MockConnectorFactory.Builder builder = MockConnectorFactory.builder()
                 .withListSchemaNames(_ -> ImmutableList.of(TEST_SCHEMA))
                 .withListTables((_, schema) -> TEST_SCHEMA.equals(schema) ? ImmutableList.of(TEST_TABLE) : ImmutableList.of())
-                .withGetColumns(_ -> metadata);
+                .withGetColumns(_ -> metadata)
+                .withCapabilities(() -> capabilities);
 
         if (applyTopN.isPresent()) {
             builder = builder.withApplyTopN(applyTopN.get());
