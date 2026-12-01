@@ -449,8 +449,8 @@ true for a collated `varchar` and for any type containing one. The rewrites that
 | `OptimizeDuplicateInsensitiveJoins` | Declines a join with a collated key: rows matching one probe row can hold different strings. |
 | `PreAggregateCaseAggregations` | Declines a collated case operand: grouping by it merges strings the conditions tell apart. |
 | `PushPartialAggregationThroughJoin` | Declines when the join filter reads a collated string of the side the aggregation would move to: the filter runs above the partial aggregation and could tell apart strings it grouped. |
-| TopN, aggregation, join, and index-lookup pushdown | Declines when the connector would order, group, deduplicate, or match collated strings; `count` of a collated column is pushed. |
-| Connector expression translation | Does not translate, except a bare column, which compares nothing. Collated expressions are evaluated by the engine. |
+| TopN, aggregation, join, and index-lookup pushdown | Declines when the connector would order, group, deduplicate, or match collated strings, unless it declares `COLLATED_OPERATIONS`; the built-in `count` of a collated column, identified by its function id, is pushed. |
+| Connector expression translation | Translates an operation over a collated string only for a connector with `COLLATED_OPERATIONS`; any connector receives collated strings where they are only passed (see Connectors and clients). |
 
 A missed guard fails in one of two ways. Where it hands collated strings to type
 operators without collation comparisons, the query fails with an error. Where it
@@ -538,6 +538,38 @@ output columns are unchanged, a view's query is analyzed with its sources' curre
 collations, as for any other change to its sources: if a source column changes from
 `varchar` to `varchar COLLATE unicode_ci`, a view counting the distinct names counts `alice`
 and `ALICE` as one, without being stale.
+
+A connector receives operations over collated strings only if it declares the
+`COLLATED_OPERATIONS` capability, because a connector that ignores a type's collation would
+compare, order, and group under its own rules: base-jdbc's comparison rewrite, for one, pushes
+any comparison whose operands it can render. For such a connector the engine offers collated
+strings wherever it offers other values: `ConnectorExpressionTranslator` translates filters,
+projections, and join criteria over them as over any other string, and TopN, aggregation, join,
+and index-lookup pushdown consider collated keys. The connector must apply each string's
+collation, as its type carries it, or leave the operation to the engine; the capability makes
+no connector do so, and no connector declares it.
+
+Without the capability, a connector receives a collated string only where it is passed rather
+than operated on: as a column or a constant, a field of a row whose other fields it reads, or
+the operand of `IS NULL`. Every other expression over a collated string, a cast to or from a
+collated type included, stays with the engine, and so does every TopN, aggregation, join, or
+index lookup that would order, group, deduplicate, or match collated strings. The opaque
+`$engine_expression` that carries the whole filter for the connector to ask Trino to evaluate
+reaches every connector, as before. With or without the capability, domains never contain
+collated strings: an `IS NULL` or `IS NOT NULL` restriction on a collated column, and domains
+over other columns, such as `id >= 1`, accompany the expression as usual.
+
+A connector that only prunes with such a filter returns it in the remaining expression, and
+it compares under the collation with `TypeOperators.collationComparison`. An absent remaining
+expression means the connector did not apply the expression, and Trino keeps the whole
+filter. A connector that returns `Constant.TRUE` as the remaining expression enforces the
+translated expressions exactly, under each operation's
+collation, which may be a `COLLATE` override of the column's; the same applies when the
+filter selects rows for a delegated `DELETE`, `UPDATE`, or `MERGE`, where no engine filter
+can correct the rows written. A connector may use statistics only when they are ordered by
+the comparison's collation, or are proved conservative for it: byte-order bounds are valid
+for `ucs_basic` and not for `ucs_basic_pad`, under which `a` sorts after `a` followed by a
+tab.
 
 Clients parse type names, so a collated column is reported as its type without the
 collation, including in nested types, wherever a client reads a type:
@@ -627,8 +659,10 @@ a `MATCH_RECOGNIZE` partitioning column (7.7).
 - `LIKE` supports only the default collation.
 - Joins, `IN` lists, and comparisons apply the collation per comparison and are several
   times slower than byte comparisons.
-- Predicates on collated columns are not pushed to connectors and produce no domains.
-  The strings equal to a value under a collation form an equivalence class, not a
-  code-point range. Collated domains would need domains that compare under the
-  collation, values that mean equal rather than identical, and pushdown only to a
-  connector with the same collation.
+- Predicates on collated columns produce no collated value-comparison domains (an `IS NULL`
+  or `IS NOT NULL` restriction is still a domain), and operations over collated strings reach
+  as native expressions only connectors with `COLLATED_OPERATIONS`; the opaque
+  `$engine_expression` reaches every connector. The strings equal to a value under a
+  collation form an equivalence class, not a code-point range. Collated domains would need
+  domains that compare under the collation, and values that mean equal rather than
+  identical.

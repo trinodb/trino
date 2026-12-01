@@ -43,11 +43,21 @@ public final class PartialTranslator
             Expression inputExpression,
             Session session)
     {
+        return extractPartialTranslations(inputExpression, session, false);
+    }
+
+    /// As [#extractPartialTranslations(Expression,Session)], also translating expressions over
+    /// collated strings when `collatedOperations`, for a connector that applies their collations.
+    public static Map<NodeRef<Expression>, ConnectorExpression> extractPartialTranslations(
+            Expression inputExpression,
+            Session session,
+            boolean collatedOperations)
+    {
         requireNonNull(inputExpression, "inputExpression is null");
         requireNonNull(session, "session is null");
 
         Map<NodeRef<Expression>, ConnectorExpression> partialTranslations = new HashMap<>();
-        new Visitor(session, partialTranslations).process(inputExpression, ImmutableSet.of());
+        new Visitor(session, collatedOperations, partialTranslations).process(inputExpression, ImmutableSet.of());
         return ImmutableMap.copyOf(partialTranslations);
     }
 
@@ -57,10 +67,10 @@ public final class PartialTranslator
         private final Map<NodeRef<Expression>, ConnectorExpression> translatedSubExpressions;
         private final ConnectorExpressionTranslator.SqlToConnectorExpressionTranslator translator;
 
-        Visitor(Session session, Map<NodeRef<Expression>, ConnectorExpression> translatedSubExpressions)
+        Visitor(Session session, boolean collatedOperations, Map<NodeRef<Expression>, ConnectorExpression> translatedSubExpressions)
         {
             this.translatedSubExpressions = requireNonNull(translatedSubExpressions, "translatedSubExpressions is null");
-            this.translator = new ConnectorExpressionTranslator.SqlToConnectorExpressionTranslator(session);
+            this.translator = new ConnectorExpressionTranslator.SqlToConnectorExpressionTranslator(session, collatedOperations);
         }
 
         @Override

@@ -20,6 +20,7 @@ import io.airlift.json.JsonCodec;
 import io.airlift.log.Logger;
 import io.opentelemetry.api.trace.Span;
 import io.trino.Session;
+import io.trino.metadata.Metadata;
 import io.trino.metadata.TableHandle;
 import io.trino.plugin.base.expression.ConnectorExpressions;
 import io.trino.server.DynamicFilterService;
@@ -87,6 +88,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.spi.connector.DynamicFilter.EMPTY;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.IrUtils.filterConjuncts;
+import static io.trino.sql.planner.ConnectorExpressionTranslator.supportsCollatedOperations;
 import static java.util.Objects.requireNonNull;
 
 public class SplitSourceFactory
@@ -96,10 +98,12 @@ public class SplitSourceFactory
     private final SplitManager splitManager;
     private final DynamicFilterService dynamicFilterService;
     private final JsonCodec<Expression> serializer;
+    private final Metadata metadata;
 
     @Inject
-    public SplitSourceFactory(SplitManager splitManager, DynamicFilterService dynamicFilterService, JsonCodec<Expression> serializer)
+    public SplitSourceFactory(SplitManager splitManager, DynamicFilterService dynamicFilterService, JsonCodec<Expression> serializer, Metadata metadata)
     {
+        this.metadata = requireNonNull(metadata, "metadata is null");
         this.splitManager = requireNonNull(splitManager, "splitManager is null");
         this.dynamicFilterService = requireNonNull(dynamicFilterService, "dynamicFilterService is null");
         this.serializer = requireNonNull(serializer, "serializer is null");
@@ -180,7 +184,7 @@ public class SplitSourceFactory
             Map<String, ColumnHandle> columnHandlesByName = assignments.entrySet().stream()
                     .collect(toImmutableMap(entry -> entry.getKey().name(), Entry::getValue));
             ConnectorExpression expression = ConnectorExpressions.and(
-                    ConnectorExpressionTranslator.translateConjuncts(session, nonDynamicFilter, columnHandlesByName.keySet()).connectorExpression(),
+                    ConnectorExpressionTranslator.translateConjuncts(session, nonDynamicFilter, columnHandlesByName.keySet(), supportsCollatedOperations(metadata, session, table.catalogHandle())).connectorExpression(),
                     EngineExpressions.buildEngineExpression(nonDynamicFilter, serializer));
             // we are interested only in functional predicate here, so we set the summary to ALL.
             Constraint constraint = new Constraint(

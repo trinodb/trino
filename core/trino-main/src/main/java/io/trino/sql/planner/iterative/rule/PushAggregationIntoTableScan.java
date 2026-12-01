@@ -61,6 +61,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.SystemSessionProperties.isAllowPushdownIntoConnectors;
 import static io.trino.matching.Capture.newCapture;
 import static io.trino.operator.aggregation.AggregationFromAnnotationsParser.parseFunctionDefinitions;
+import static io.trino.sql.planner.ConnectorExpressionTranslator.supportsCollatedOperations;
 import static io.trino.sql.planner.iterative.rule.Rules.deriveTableStatisticsForPushdown;
 import static io.trino.sql.planner.plan.Patterns.Aggregation.step;
 import static io.trino.sql.planner.plan.Patterns.aggregation;
@@ -143,9 +144,10 @@ public class PushAggregationIntoTableScan
             return Optional.empty();
         }
 
-        if (groupingKeys.stream().anyMatch(symbol -> hasNonDefaultCollation(symbol.type()))
-                || aggregations.values().stream().anyMatch(aggregation -> comparesCollatedStrings(aggregation))) {
-            // a connector would group, deduplicate, or order collated strings by their bytes
+        if ((groupingKeys.stream().anyMatch(symbol -> hasNonDefaultCollation(symbol.type()))
+                || aggregations.values().stream().anyMatch(aggregation -> comparesCollatedStrings(aggregation)))
+                && !supportsCollatedOperations(plannerContext.getMetadata(), session, tableScan.getTable().catalogHandle())) {
+            // a connector that ignores collations would group, deduplicate, or order collated strings by their bytes
             return Optional.empty();
         }
 

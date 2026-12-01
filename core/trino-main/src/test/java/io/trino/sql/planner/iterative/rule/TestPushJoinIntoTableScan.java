@@ -15,6 +15,7 @@ package io.trino.sql.planner.iterative.rule;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.connector.CatalogHandle;
 import io.trino.connector.MockConnectorColumnHandle;
@@ -25,6 +26,7 @@ import io.trino.metadata.TableHandle;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
+import io.trino.spi.connector.ConnectorCapabilities;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.JoinApplicationResult;
@@ -39,9 +41,11 @@ import io.trino.spi.function.OperatorType;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.type.Type;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.planner.Symbol;
+import io.trino.sql.planner.iterative.rule.test.RuleAssert;
 import io.trino.sql.planner.iterative.rule.test.RuleTester;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.TableScanNode;
@@ -53,17 +57,21 @@ import org.junit.jupiter.params.provider.MethodSource;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Predicates.equalTo;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.spi.connector.ConnectorCapabilities.COLLATED_COLUMNS;
+import static io.trino.spi.connector.ConnectorCapabilities.COLLATED_OPERATIONS;
 import static io.trino.spi.expression.StandardFunctions.LESS_THAN_OPERATOR_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.LESS_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.MULTIPLY_FUNCTION_NAME;
 import static io.trino.spi.predicate.Domain.onlyNull;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
@@ -75,6 +83,7 @@ import static io.trino.sql.planner.plan.JoinType.RIGHT;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
 import static io.trino.testing.TestingHandles.createTestCatalogHandle;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -607,6 +616,82 @@ public class TestPushJoinIntoTableScan
                 catalogHandle,
                 tableHandle,
                 new ConnectorTransactionHandle() {});
+    }
+
+    @Test
+    public void testCollatedJoinConditions()
+    {
+        // a join comparing collated strings is delegated to a connector that applies their
+        // collations, and stays in Trino for one that would match them by its own rules
+        testCollatedJoinConditions(ImmutableSet.of(COLLATED_COLUMNS, COLLATED_OPERATIONS), true);
+        testCollatedJoinConditions(ImmutableSet.of(COLLATED_COLUMNS), false);
+    }
+
+    private static void testCollatedJoinConditions(Set<ConnectorCapabilities> capabilities, boolean delegated)
+    {
+        // a join on other columns is delegated either way, and returns the collated column
+        Type collated = VARCHAR.withCollation(collationRegistry().getCollation("unicode_ci"));
+        SchemaTableName tableA = new SchemaTableName(SCHEMA, "collated_a");
+        SchemaTableName tableB = new SchemaTableName(SCHEMA, "collated_b");
+        ColumnHandle nameA = new MockConnectorColumnHandle("namea", collated);
+        ColumnHandle nameB = new MockConnectorColumnHandle("nameb", collated);
+        ColumnHandle joinNameA = new MockConnectorColumnHandle("join_namea", collated);
+        ColumnHandle joinNameB = new MockConnectorColumnHandle("join_nameb", collated);
+        MockConnectorTableHandle joined = new MockConnectorTableHandle(JOIN_PUSHDOWN_SCHEMA_TABLE_NAME, TupleDomain.all(), Optional.of(ImmutableList.of(JOIN_COLUMN_A1_HANDLE, joinNameA, JOIN_COLUMN_B1_HANDLE, joinNameB)));
+        MockConnectorFactory connectorFactory = MockConnectorFactory.builder()
+                .withCapabilities(() -> capabilities)
+                .withListSchemaNames(_ -> ImmutableList.of(SCHEMA))
+                .withListTables((_, schema) -> SCHEMA.equals(schema) ? ImmutableList.of(tableA.getTableName(), tableB.getTableName()) : ImmutableList.of())
+                .withApplyJoin((_, _, _, _, _, _, _, _) -> Optional.of(new JoinApplicationResult<>(
+                        joined,
+                        ImmutableMap.of(COLUMN_A1_HANDLE, JOIN_COLUMN_A1_HANDLE, nameA, joinNameA),
+                        ImmutableMap.of(COLUMN_B1_HANDLE, JOIN_COLUMN_B1_HANDLE, nameB, joinNameB),
+                        false)))
+                .withGetColumns(schemaTableName -> {
+                    if (schemaTableName.equals(tableA)) {
+                        return ImmutableList.of(new ColumnMetadata(COLUMN_A1, BIGINT), new ColumnMetadata("namea", collated));
+                    }
+                    if (schemaTableName.equals(tableB)) {
+                        return ImmutableList.of(new ColumnMetadata(COLUMN_B1, BIGINT), new ColumnMetadata("nameb", collated));
+                    }
+                    return ImmutableList.of(new ColumnMetadata("join_" + COLUMN_A1, BIGINT), new ColumnMetadata("join_namea", collated), new ColumnMetadata("join_" + COLUMN_B1, BIGINT), new ColumnMetadata("join_nameb", collated));
+                })
+                .build();
+        try (RuleTester ruleTester = RuleTester.builder().withDefaultCatalogConnectorFactory(connectorFactory).build()) {
+            RuleAssert collatedCondition = ruleTester.assertThat(new PushJoinIntoTableScan(ruleTester.getPlannerContext()))
+                    .withSession(MOCK_SESSION)
+                    .on(p -> {
+                        Symbol a1 = p.symbol(COLUMN_A1);
+                        Symbol a = p.symbol("namea", collated);
+                        Symbol b1 = p.symbol(COLUMN_B1);
+                        Symbol b = p.symbol("nameb", collated);
+                        return p.join(
+                                LEFT,
+                                p.tableScan(ruleTester.getCurrentCatalogTableHandle(SCHEMA, tableA.getTableName()), ImmutableList.of(a1, a), ImmutableMap.of(a1, COLUMN_A1_HANDLE, a, nameA)),
+                                p.tableScan(ruleTester.getCurrentCatalogTableHandle(SCHEMA, tableB.getTableName()), ImmutableList.of(b1, b), ImmutableMap.of(b1, COLUMN_B1_HANDLE, b, nameB)),
+                                comparison(ComparisonOperator.EQUAL, a.toSymbolReference(), b.toSymbolReference()),
+                                new JoinNode.EquiJoinClause(a1, b1));
+                    });
+            if (delegated) {
+                collatedCondition.matches(project(tableScan(JOIN_PUSHDOWN_SCHEMA_TABLE_NAME.getTableName())));
+            }
+            else {
+                collatedCondition.doesNotFire();
+            }
+            ruleTester.assertThat(new PushJoinIntoTableScan(ruleTester.getPlannerContext()))
+                    .withSession(MOCK_SESSION)
+                    .on(p -> {
+                        Symbol a1 = p.symbol(COLUMN_A1);
+                        Symbol a = p.symbol("namea", collated);
+                        Symbol b1 = p.symbol(COLUMN_B1);
+                        return p.join(
+                                LEFT,
+                                p.tableScan(ruleTester.getCurrentCatalogTableHandle(SCHEMA, tableA.getTableName()), ImmutableList.of(a1, a), ImmutableMap.of(a1, COLUMN_A1_HANDLE, a, nameA)),
+                                p.tableScan(ruleTester.getCurrentCatalogTableHandle(SCHEMA, tableB.getTableName()), ImmutableList.of(b1), ImmutableMap.of(b1, COLUMN_B1_HANDLE)),
+                                new JoinNode.EquiJoinClause(a1, b1));
+                    })
+                    .matches(project(tableScan(JOIN_PUSHDOWN_SCHEMA_TABLE_NAME.getTableName())));
+        }
     }
 
     private MockConnectorFactory createMockConnectorFactory(MockConnectorFactory.ApplyJoin applyJoin)

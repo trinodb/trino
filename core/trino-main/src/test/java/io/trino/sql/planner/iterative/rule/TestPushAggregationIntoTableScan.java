@@ -15,6 +15,7 @@ package io.trino.sql.planner.iterative.rule;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slice;
 import io.trino.Session;
 import io.trino.connector.MockConnectorColumnHandle;
@@ -58,6 +59,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.spi.connector.ConnectorCapabilities.COLLATED_COLUMNS;
+import static io.trino.spi.connector.ConnectorCapabilities.COLLATED_OPERATIONS;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
@@ -77,9 +80,12 @@ public class TestPushAggregationIntoTableScan
     private static final Type COLLATED = VARCHAR.withCollation(collationRegistry().getCollation("unicode_ci"));
     private static final MockConnectorColumnHandle NAME = new MockConnectorColumnHandle("name", COLLATED);
 
+    private static final String COLLATED_CATALOG = "mock_collated";
+
     private final AtomicInteger applyCalls = new AtomicInteger();
     private ApplyAggregation applyAggregation;
     private TableHandle tableHandle;
+    private TableHandle collatedTableHandle;
 
     @Override
     protected Optional<PlanTester> createPlanTester()
@@ -98,6 +104,17 @@ public class TestPushAggregationIntoTableScan
                         })
                         .build(),
                 Map.of());
+        planTester.createCatalog(
+                COLLATED_CATALOG,
+                MockConnectorFactory.builder()
+                        .withName("mock_collated")
+                        .withApplyAggregation((connectorSession, handle, aggregates, assignments, groupingSets) -> {
+                            applyCalls.incrementAndGet();
+                            return applyAggregation.apply(connectorSession, handle, aggregates, assignments, groupingSets);
+                        })
+                        .withCapabilities(() -> ImmutableSet.of(COLLATED_COLUMNS, COLLATED_OPERATIONS))
+                        .build(),
+                Map.of());
         planTester.addFunctions(InternalFunctionBundle.extractFunctions(PluginCount.class));
         return Optional.of(planTester);
     }
@@ -106,6 +123,7 @@ public class TestPushAggregationIntoTableScan
     public void init()
     {
         tableHandle = tester().getCurrentCatalogTableHandle("mock_schema", "mock_nation");
+        collatedTableHandle = tester().getPlanTester().getTableHandle(COLLATED_CATALOG, "mock_schema", "mock_nation");
         applyAggregation = (_, _, aggregates, _, _) -> Optional.of(new AggregationApplicationResult<>(
                 new MockConnectorTableHandle(new SchemaTableName("mock_schema", "mock_nation_aggregated")),
                 aggregates.stream().map(_ -> new Variable("result", BIGINT)).collect(toImmutableList()),
@@ -176,6 +194,26 @@ public class TestPushAggregationIntoTableScan
     }
 
     @Test
+    public void testComparingAggregationsAreOfferedToCollatingConnectors()
+    {
+        // a connector that applies collations receives grouping and comparing aggregations
+        assertOffered(p -> {
+            Symbol name = p.symbol("name", COLLATED);
+            return p.aggregation(ab -> ab
+                    .source(scan(p, name, collatedTableHandle))
+                    .addAggregation(p.symbol("c", BIGINT), aggregation("count", ImmutableList.of(name.toSymbolReference())), ImmutableList.of(COLLATED))
+                    .singleGroupingSet(name));
+        });
+        assertOffered(p -> {
+            Symbol name = p.symbol("name", COLLATED);
+            return p.aggregation(ab -> ab
+                    .source(scan(p, name, collatedTableHandle))
+                    .addAggregation(p.symbol("m", COLLATED), aggregation("min", ImmutableList.of(name.toSymbolReference())), ImmutableList.of(COLLATED))
+                    .globalGrouping());
+        });
+    }
+
+    @Test
     public void testBuiltinCountIsOffered()
     {
         // the built-in count only tests its argument for null
@@ -201,9 +239,36 @@ public class TestPushAggregationIntoTableScan
         assertThat(applyCalls).hasValue(0);
     }
 
+    // offered to the catalog that applies collations, which the rule's transaction reaches as the
+    // session's catalog; the connector declines, so only the offer is checked
+    private void assertOffered(Function<PlanBuilder, PlanNode> plan)
+    {
+        applyCalls.set(0);
+        ApplyAggregation accepting = applyAggregation;
+        applyAggregation = (_, _, _, _, _) -> Optional.empty();
+        try {
+            tester().assertThat(new PushAggregationIntoTableScan(tester().getPlannerContext()))
+                    .withSession(TestingSession.testSessionBuilder()
+                            .setCatalog(COLLATED_CATALOG)
+                            .setSchema("tiny")
+                            .build())
+                    .on(plan)
+                    .doesNotFire();
+        }
+        finally {
+            applyAggregation = accepting;
+        }
+        assertThat(applyCalls).hasValue(1);
+    }
+
     private PlanNode scan(PlanBuilder p, Symbol name)
     {
-        return p.tableScan(tableHandle, ImmutableList.of(name), ImmutableMap.of(name, NAME));
+        return scan(p, name, tableHandle);
+    }
+
+    private static PlanNode scan(PlanBuilder p, Symbol name, TableHandle table)
+    {
+        return p.tableScan(table, ImmutableList.of(name), ImmutableMap.of(name, NAME));
     }
 
     @AggregationFunction("count")

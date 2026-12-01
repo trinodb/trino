@@ -63,6 +63,7 @@ import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.function.FunctionKind.AGGREGATE;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
+import static io.trino.sql.planner.ConnectorExpressionTranslator.supportsCollatedOperations;
 import static io.trino.sql.planner.plan.WindowFrameType.RANGE;
 import static io.trino.type.collation.Collations.hasNonDefaultCollation;
 import static java.util.Objects.requireNonNull;
@@ -294,8 +295,10 @@ public class IndexJoinOptimizer
 
             Set<ColumnHandle> outputColumns = node.getOutputSymbols().stream().map(node.getAssignments()::get).collect(toImmutableSet());
 
-            if (context.getLookupSymbols().stream().anyMatch(symbol -> hasNonDefaultCollation(symbol.type()))) {
-                // an index looks up keys by their bytes, and would miss keys equal under the collation
+            if (context.getLookupSymbols().stream().anyMatch(symbol -> hasNonDefaultCollation(symbol.type()))
+                    && !supportsCollatedOperations(plannerContext.getMetadata(), session, node.getTable().catalogHandle())) {
+                // an index that ignores collations looks up keys by their bytes, and would miss keys
+                // equal under the collation
                 return node;
             }
 
