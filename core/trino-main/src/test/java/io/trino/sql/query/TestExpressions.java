@@ -244,6 +244,51 @@ public class TestExpressions
     }
 
     @Test
+    public void testNegatedArrayComparisonWithNaN()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT id, NOT (a < b), NOT (a <= b), NOT (a > b), NOT (a >= b)
+                FROM (VALUES (1, ARRAY[nan()], ARRAY[1e0]), (2, ARRAY[1e0], ARRAY[2e0])) t(id, a, b)
+                """))
+                .matches("VALUES (1, true, true, true, true), (2, false, false, true, true)");
+    }
+
+    @Test
+    public void testNegatedRowComparisonWithNaN()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT id, NOT (a < b), NOT (a <= b), NOT (a > b), NOT (a >= b)
+                FROM (VALUES (1, ROW(nan()), ROW(1e0)), (2, ROW(1e0), ROW(2e0))) t(id, a, b)
+                """))
+                .matches("VALUES (1, true, true, true, true), (2, false, false, true, true)");
+    }
+
+    @Test
+    public void testFilterOnNegatedComparisonWithNaN()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT id FROM (VALUES (1, ARRAY[nan()], ARRAY[1e0]), (2, ARRAY[1e0], ARRAY[2e0]), (3, ARRAY[2e0], ARRAY[1e0])) t(id, a, b)
+                WHERE NOT (a < b)
+                """))
+                .matches("VALUES 1, 3");
+        assertThat(assertions.query(
+                """
+                SELECT id FROM (VALUES (1, ROW(nan()), ROW(1e0)), (2, ROW(1e0), ROW(2e0)), (3, ROW(2e0), ROW(1e0))) t(id, a, b)
+                WHERE NOT (a < b)
+                """))
+                .matches("VALUES 1, 3");
+        assertThat(assertions.query(
+                """
+                SELECT id FROM (VALUES (1, ROW(nan())), (2, ROW(1e0)), (3, ROW(2e0))) t(id, a)
+                WHERE NOT (a < ROW(1.5e0))
+                """))
+                .matches("VALUES 1, 3");
+    }
+
+    @Test
     public void testNullableIfConditionInFilter()
     {
         assertThat(assertions.query("SELECT x FROM UNNEST(ARRAY[true, false, NULL]) t(x) WHERE IF(x, false, true)"))

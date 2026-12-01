@@ -106,6 +106,19 @@ public final class TypeUtils
     }
 
     /**
+     * Returns whether {@code type} has NaN values, or is a ROW, ARRAY or MAP with such a type nested in it.
+     */
+    public static boolean containsTypeWithNaN(Type type)
+    {
+        return switch (type) {
+            case ArrayType arrayType -> containsTypeWithNaN(arrayType.getElementType());
+            case MapType mapType -> containsTypeWithNaN(mapType.getKeyType()) || containsTypeWithNaN(mapType.getValueType());
+            case RowType rowType -> rowType.getTypeParameters().stream().anyMatch(TypeUtils::containsTypeWithNaN);
+            default -> typeHasNaN(type);
+        };
+    }
+
+    /**
      * Returns whether values of {@code type} are equal exactly when their {@code long} representations
      * are equal, and are ordered like their {@code long} representations. Such values can be compared,
      * hashed and sorted directly as {@code long}, instead of going through the type specific operators.
