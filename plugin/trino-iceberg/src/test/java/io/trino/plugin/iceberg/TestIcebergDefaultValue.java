@@ -353,6 +353,13 @@ final class TestIcebergDefaultValue
         testInitialDefaultValue(format, Types.BinaryType.get(), Literal.of(ByteBuffer.wrap("eh?".getBytes(UTF_8))), "X'65683F'");
     }
 
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testFixedInitialDefault(IcebergFileFormat format)
+    {
+        testInitialDefaultValue(format, Types.FixedType.ofLength(3), Literal.of("eh?".getBytes(UTF_8)), "X'65683F'");
+    }
+
     @Test
     void testUnsupportedDefaultColumnValueWriteDefault()
     {
