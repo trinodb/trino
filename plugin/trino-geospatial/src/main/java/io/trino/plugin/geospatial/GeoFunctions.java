@@ -45,6 +45,7 @@ import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.GeometryCollection;
 import org.locationtech.jts.geom.GeometryFactory;
+import org.locationtech.jts.geom.IntersectionMatrix;
 import org.locationtech.jts.geom.LineString;
 import org.locationtech.jts.geom.LinearRing;
 import org.locationtech.jts.geom.MultiLineString;
@@ -100,6 +101,7 @@ import static io.trino.geospatial.GeometryUtils.invalidInputGeometryException;
 import static io.trino.geospatial.GeometryUtils.jsonFromJtsGeometry;
 import static io.trino.geospatial.GeometryUtils.jtsGeometryFromJson;
 import static io.trino.geospatial.GeometryUtils.legacyLenientOverlay;
+import static io.trino.geospatial.GeometryUtils.normalizeSignedZeros;
 import static io.trino.geospatial.serde.JtsGeometrySerde.hasZ;
 import static io.trino.geospatial.serde.JtsGeometrySerde.serializeWithoutSrid;
 import static io.trino.geospatial.serde.JtsGeometrySerde.validateAndGetSrid;
@@ -1988,7 +1990,7 @@ public final class GeoFunctions
             return false;
         }
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry).isContains();
+        return relate(leftGeometry, rightGeometry).isContains();
     }
 
     @SqlNullable
@@ -2002,7 +2004,7 @@ public final class GeoFunctions
             return false;
         }
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry).isCrosses(leftGeometry.getDimension(), rightGeometry.getDimension());
+        return relate(leftGeometry, rightGeometry).isCrosses(leftGeometry.getDimension(), rightGeometry.getDimension());
     }
 
     @SqlNullable
@@ -2016,7 +2018,7 @@ public final class GeoFunctions
             return true;
         }
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry).isDisjoint();
+        return relate(leftGeometry, rightGeometry).isDisjoint();
     }
 
     @SqlNullable
@@ -2027,7 +2029,7 @@ public final class GeoFunctions
     {
         validateAndGetSrid(leftGeometry, rightGeometry);
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry).isEquals(leftGeometry.getDimension(), rightGeometry.getDimension());
+        return relate(leftGeometry, rightGeometry).isEquals(leftGeometry.getDimension(), rightGeometry.getDimension());
     }
 
     @SqlNullable
@@ -2041,7 +2043,7 @@ public final class GeoFunctions
             return false;
         }
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry).isIntersects();
+        return relate(leftGeometry, rightGeometry).isIntersects();
     }
 
     @SqlNullable
@@ -2055,7 +2057,7 @@ public final class GeoFunctions
             return false;
         }
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry).isOverlaps(leftGeometry.getDimension(), rightGeometry.getDimension());
+        return relate(leftGeometry, rightGeometry).isOverlaps(leftGeometry.getDimension(), rightGeometry.getDimension());
     }
 
     @SqlNullable
@@ -2066,7 +2068,7 @@ public final class GeoFunctions
     {
         validateAndGetSrid(leftGeometry, rightGeometry);
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry, relation.toStringUtf8());
+        return RelateNG.relate(normalizeSignedZeros(leftGeometry), normalizeSignedZeros(rightGeometry), relation.toStringUtf8());
     }
 
     @SqlNullable
@@ -2080,7 +2082,7 @@ public final class GeoFunctions
             return false;
         }
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry).isTouches(leftGeometry.getDimension(), rightGeometry.getDimension());
+        return relate(leftGeometry, rightGeometry).isTouches(leftGeometry.getDimension(), rightGeometry.getDimension());
     }
 
     @SqlNullable
@@ -2094,7 +2096,12 @@ public final class GeoFunctions
             return false;
         }
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry).isWithin();
+        return relate(leftGeometry, rightGeometry).isWithin();
+    }
+
+    private static IntersectionMatrix relate(Geometry leftGeometry, Geometry rightGeometry)
+    {
+        return RelateNG.relate(normalizeSignedZeros(leftGeometry), normalizeSignedZeros(rightGeometry));
     }
 
     @Description("Returns the type of the geometry")

@@ -29,6 +29,7 @@ import static io.trino.geospatial.GeometryUtils.contains;
 import static io.trino.geospatial.GeometryUtils.estimateMemorySize;
 import static io.trino.geospatial.GeometryUtils.invalidInputGeometryException;
 import static io.trino.geospatial.GeometryUtils.jsonFromJtsGeometry;
+import static io.trino.geospatial.GeometryUtils.normalizeSignedZeros;
 import static io.trino.geospatial.GeometryUtils.parseLegacyLenientOverlay;
 import static io.trino.geospatial.GeometryUtils.safeUnion;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
@@ -207,5 +208,24 @@ final class TestGeometryUtils
             }
             return super.getFactory();
         }
+    }
+
+    @Test
+    void testNormalizeSignedZeros()
+            throws ParseException
+    {
+        WKTReader reader = new WKTReader();
+        Geometry withoutNegativeZero = reader.read("LINESTRING (0 1, 2 3)");
+        assertThat(normalizeSignedZeros(withoutNegativeZero)).isSameAs(withoutNegativeZero);
+
+        Geometry withNegativeZero = reader.read("LINESTRING (-0.0 1, 2 -0.0)");
+        withNegativeZero.setSRID(4326);
+        Geometry normalized = normalizeSignedZeros(withNegativeZero);
+        assertThat(normalized).isNotSameAs(withNegativeZero);
+        assertThat(normalized.getSRID()).isEqualTo(4326);
+        assertThat(Double.doubleToRawLongBits(normalized.getCoordinates()[0].getX())).isZero();
+        assertThat(Double.doubleToRawLongBits(normalized.getCoordinates()[1].getY())).isZero();
+        // the input may be shared, so it must stay unchanged
+        assertThat(Double.doubleToRawLongBits(withNegativeZero.getCoordinates()[0].getX())).isEqualTo(Long.MIN_VALUE);
     }
 }

@@ -16,6 +16,7 @@ package io.trino.geospatial;
 import io.trino.spi.TrinoException;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.CoordinateSequence;
+import org.locationtech.jts.geom.CoordinateSequenceFilter;
 import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.GeometryCollection;
@@ -309,6 +310,76 @@ public final class GeometryUtils
             return error.getMessage();
         }
         return "%s at or near (%s %s)".formatted(error.getMessage(), coordinate.getX(), coordinate.getY());
+    }
+
+    /**
+     * Returns the geometry with -0.0 X and Y ordinates replaced by 0.0, or the geometry itself
+     * when it has none. {@code RelateNG} keys points by {@link Coordinate#hashCode()}, which
+     * tells -0.0 from 0.0, so equal points would otherwise compare as different.
+     */
+    public static Geometry normalizeSignedZeros(Geometry geometry)
+    {
+        NegativeZeroFilter finder = NegativeZeroFilter.finder();
+        geometry.apply(finder);
+        if (!finder.found) {
+            return geometry;
+        }
+        // Copy, since the input may be a constant shared across threads
+        Geometry normalized = geometry.copy();
+        normalized.apply(NegativeZeroFilter.replacer());
+        return normalized;
+    }
+
+    private static final class NegativeZeroFilter
+            implements CoordinateSequenceFilter
+    {
+        private final boolean replace;
+        private boolean found;
+
+        private NegativeZeroFilter(boolean replace)
+        {
+            this.replace = replace;
+        }
+
+        private static NegativeZeroFilter finder()
+        {
+            return new NegativeZeroFilter(false);
+        }
+
+        private static NegativeZeroFilter replacer()
+        {
+            return new NegativeZeroFilter(true);
+        }
+
+        @Override
+        public void filter(CoordinateSequence sequence, int index)
+        {
+            for (int ordinate = 0; ordinate < 2; ordinate++) {
+                if (isNegativeZero(sequence.getOrdinate(index, ordinate))) {
+                    found = true;
+                    if (replace) {
+                        sequence.setOrdinate(index, ordinate, 0.0);
+                    }
+                }
+            }
+        }
+
+        @Override
+        public boolean isDone()
+        {
+            return found && !replace;
+        }
+
+        @Override
+        public boolean isGeometryChanged()
+        {
+            return replace && found;
+        }
+
+        private static boolean isNegativeZero(double value)
+        {
+            return Double.doubleToRawLongBits(value) == Long.MIN_VALUE;
+        }
     }
 
     /**
