@@ -14,6 +14,7 @@
 package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.spi.connector.ColumnMetadata;
 import org.apache.iceberg.Schema;
@@ -24,10 +25,12 @@ import org.junit.jupiter.api.Test;
 import java.util.Optional;
 
 import static io.trino.plugin.iceberg.IcebergUtil.getColumnMetadatas;
+import static io.trino.plugin.iceberg.IcebergUtil.getParquetDictionaryDisabledColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.getProjectedColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.parseVersion;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
+import static org.apache.iceberg.TableProperties.PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.groups.Tuple.tuple;
@@ -135,5 +138,18 @@ public class TestIcebergUtil
                         tuple(1, "id", 1, ImmutableList.of()),
                         tuple(4, "list", 2, ImmutableList.of(4)),
                         tuple(5, "element", 2, ImmutableList.of(4, 5)));
+    }
+
+    @Test
+    public void testParquetDictionaryDisabledColumnsWithVariant()
+    {
+        Schema schema = new Schema(
+                NestedField.optional(1, "plain", Types.StringType.get()),
+                NestedField.optional(2, "payload", Types.VariantType.get()));
+
+        assertThat(getParquetDictionaryDisabledColumns(schema, ImmutableMap.of(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "plain", "false")))
+                .containsExactly("plain");
+        assertThat(getParquetDictionaryDisabledColumns(schema, ImmutableMap.of(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "plain", "true")))
+                .isEmpty();
     }
 }

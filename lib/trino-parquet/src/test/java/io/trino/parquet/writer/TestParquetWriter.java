@@ -802,6 +802,38 @@ public class TestParquetWriter
     }
 
     @Test
+    public void testDictionaryDisabledColumns()
+            throws IOException
+    {
+        List<String> columnNames = ImmutableList.of("dictionary", "plain");
+        List<Type> types = ImmutableList.of(INTEGER, INTEGER);
+
+        ParquetDataSource dataSource = new TestingParquetDataSource(
+                writeParquetFile(
+                        ParquetWriterOptions.builder()
+                                .setDictionaryDisabledColumns(ImmutableSet.of("plain"))
+                                .build(),
+                        types,
+                        columnNames,
+                        generateInputPages(types, 100, 100)),
+                ParquetReaderOptions.defaultOptions());
+
+        ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, Optional.empty());
+        assertThat(parquetMetadata.getBlocks().size()).isGreaterThanOrEqualTo(1);
+        for (BlockMetadata blockMetaData : parquetMetadata.getBlocks()) {
+            ColumnChunkMetadata dictionaryChunk = blockMetaData.columns().get(0);
+            assertThat(dictionaryChunk.getEncodingStats().hasDictionaryPages()).isTrue();
+            assertThat(dictionaryChunk.getEncodingStats().hasNonDictionaryEncodedPages()).isFalse();
+
+            ColumnChunkMetadata plainChunk = blockMetaData.columns().get(1);
+            assertThat(plainChunk.getDictionaryPageOffset()).isEqualTo(0);
+            assertThat(plainChunk.getEncodingStats().hasDictionaryPages()).isFalse();
+            assertThat(plainChunk.getEncodingStats().hasDictionaryEncodedPages()).isFalse();
+            assertThat(plainChunk.getEncodingStats().hasNonDictionaryEncodedPages()).isTrue();
+        }
+    }
+
+    @Test
     void testRowGroupOffset()
             throws IOException
     {

@@ -50,6 +50,8 @@ public class ParquetWriterOptions
     private final double bloomFilterFpp;
     // Set of column dot paths to columns with bloom filters
     private final Set<String> bloomFilterColumns;
+    // Set of column dot paths to columns written without dictionary encoding
+    private final Set<String> dictionaryDisabledColumns;
     private final boolean useDeltaLengthByteArrayEncoding;
 
     private ParquetWriterOptions(
@@ -61,6 +63,7 @@ public class ParquetWriterOptions
             DataSize maxBloomFilterSize,
             double bloomFilterFpp,
             Set<String> bloomFilterColumns,
+            Set<String> dictionaryDisabledColumns,
             boolean useDeltaLengthByteArrayEncoding)
     {
         this.maxRowGroupSize = Ints.saturatedCast(maxBlockSize.toBytes());
@@ -71,6 +74,7 @@ public class ParquetWriterOptions
         this.maxBloomFilterSize = Ints.saturatedCast(maxBloomFilterSize.toBytes());
         this.bloomFilterFpp = bloomFilterFpp;
         this.bloomFilterColumns = ImmutableSet.copyOf(bloomFilterColumns);
+        this.dictionaryDisabledColumns = ImmutableSet.copyOf(dictionaryDisabledColumns);
         this.useDeltaLengthByteArrayEncoding = useDeltaLengthByteArrayEncoding;
         checkArgument(this.maxRowGroupRowCount >= 1, "maxRowGroupRowCount must be at least 1");
         checkArgument(this.bloomFilterFpp > 0.0 && this.bloomFilterFpp < 1.0, "bloomFilterFpp should be > 0.0 & < 1.0");
@@ -111,6 +115,11 @@ public class ParquetWriterOptions
         return bloomFilterColumns;
     }
 
+    public Set<String> getDictionaryDisabledColumns()
+    {
+        return dictionaryDisabledColumns;
+    }
+
     public double getBLoomFilterFpp()
     {
         return bloomFilterFpp;
@@ -130,6 +139,7 @@ public class ParquetWriterOptions
         private int batchSize = DEFAULT_BATCH_SIZE;
         private DataSize maxBloomFilterSize = DEFAULT_MAX_BLOOM_FILTER_SIZE;
         private Set<String> bloomFilterColumns = ImmutableSet.of();
+        private Set<String> dictionaryDisabledColumns = ImmutableSet.of();
         private double bloomFilterFpp = DEFAULT_BLOOM_FILTER_FPP;
         private boolean useDeltaLengthByteArrayEncoding = DEFAULT_USE_DELTA_LENGTH_BYTE_ARRAY_ENCODING;
 
@@ -169,6 +179,12 @@ public class ParquetWriterOptions
             return this;
         }
 
+        public Builder setDictionaryDisabledColumns(Set<String> columns)
+        {
+            this.dictionaryDisabledColumns = columns;
+            return this;
+        }
+
         public Builder setUseDeltaLengthByteArrayEncoding(boolean useDeltaLengthByteArrayEncoding)
         {
             this.useDeltaLengthByteArrayEncoding = useDeltaLengthByteArrayEncoding;
@@ -186,6 +202,7 @@ public class ParquetWriterOptions
                     maxBloomFilterSize,
                     bloomFilterFpp,
                     bloomFilterColumns,
+                    dictionaryDisabledColumns,
                     useDeltaLengthByteArrayEncoding);
         }
     }

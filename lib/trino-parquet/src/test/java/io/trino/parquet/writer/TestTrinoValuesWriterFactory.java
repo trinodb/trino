@@ -13,6 +13,7 @@
  */
 package io.trino.parquet.writer;
 
+import com.google.common.collect.ImmutableSet;
 import io.airlift.units.DataSize;
 import io.trino.parquet.writer.valuewriter.BloomFilterValuesWriter;
 import io.trino.parquet.writer.valuewriter.DeltaLengthByteArrayValuesWriter;
@@ -91,6 +92,20 @@ public class TestTrinoValuesWriterFactory
                 true,
                 PlainBinaryDictionaryValuesWriter.class,
                 DeltaLengthByteArrayValuesWriter.class);
+    }
+
+    @Test
+    public void testBinaryWithDictionaryDisabled()
+    {
+        ColumnDescriptor path = createColumnDescriptor(PrimitiveTypeName.BINARY, "plain");
+        TrinoValuesWriterFactory factory = new TrinoValuesWriterFactory(
+                ParquetWriterOptions.builder()
+                        .setMaxPageSize(DataSize.ofBytes(1024))
+                        .setDictionaryDisabledColumns(ImmutableSet.of("plain"))
+                        .build(),
+                1024);
+
+        validateWriterType(factory.newValuesWriter(path, Optional.empty()), DeltaLengthByteArrayValuesWriter.class);
     }
 
     @Test

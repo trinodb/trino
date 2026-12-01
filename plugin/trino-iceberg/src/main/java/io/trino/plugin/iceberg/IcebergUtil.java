@@ -183,6 +183,7 @@ import static io.trino.plugin.iceberg.TrinoMetricsReporter.TRINO_METRICS_REPORTE
 import static io.trino.plugin.iceberg.TypeConverter.toIcebergType;
 import static io.trino.plugin.iceberg.TypeConverter.toIcebergTypeForNewColumn;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
+import static io.trino.plugin.iceberg.util.IcebergParquetSchemaConverter.convert;
 import static io.trino.plugin.iceberg.util.SystemTableUtil.getAllPartitionFields;
 import static io.trino.plugin.iceberg.util.SystemTableUtil.getPartitionColumnType;
 import static io.trino.plugin.iceberg.util.Timestamps.timestampFromNanos;
@@ -240,6 +241,7 @@ import static org.apache.iceberg.TableProperties.ORC_BLOOM_FILTER_FPP;
 import static org.apache.iceberg.TableProperties.ORC_COMPRESSION;
 import static org.apache.iceberg.TableProperties.PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX;
 import static org.apache.iceberg.TableProperties.PARQUET_COMPRESSION;
+import static org.apache.iceberg.TableProperties.PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX;
 import static org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES;
 import static org.apache.iceberg.TableProperties.WRITE_DATA_LOCATION;
 import static org.apache.iceberg.TableProperties.WRITE_LOCATION_PROVIDER_IMPL;
@@ -468,6 +470,24 @@ public final class IcebergUtil
         return properties.entrySet().stream()
                 .filter(entry -> entry.getKey().startsWith(PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX) && "true".equals(entry.getValue()))
                 .map(entry -> entry.getKey().substring(PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX.length()))
+                .collect(toImmutableSet());
+    }
+
+    public static Set<String> getParquetDictionaryDisabledColumns(Schema schema, Map<String, String> properties)
+    {
+        Set<String> columnNames = properties.entrySet().stream()
+                .filter(entry -> entry.getKey().startsWith(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX) && !parseBoolean(entry.getValue()))
+                .map(entry -> entry.getKey().substring(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX.length()))
+                .collect(toImmutableSet());
+        if (columnNames.isEmpty()) {
+            return ImmutableSet.of();
+        }
+        // The property names Iceberg columns, so match each Parquet column by its field id, as Iceberg does
+        return convert(schema, "table").getColumns().stream()
+                // Variant metadata and value columns have no field id
+                .filter(column -> column.getPrimitiveType().getId() != null)
+                .filter(column -> columnNames.contains(schema.findColumnName(column.getPrimitiveType().getId().intValue())))
+                .map(column -> String.join(".", column.getPath()))
                 .collect(toImmutableSet());
     }
 
