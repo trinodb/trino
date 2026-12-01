@@ -21,6 +21,7 @@ import io.trino.spi.function.TypeParameter;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.Type;
 
+import static com.google.common.math.LongMath.saturatedAdd;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.util.Failures.checkCondition;
 
@@ -50,7 +51,7 @@ public final class ArraySliceFunction
             fromIndex = size + fromIndex + 1;
         }
 
-        long toIndex = Math.min(fromIndex + length, size + 1);
+        long toIndex = Math.min(saturatedAdd(fromIndex, length), size + 1L);
 
         if (fromIndex >= toIndex || fromIndex < 1) {
             return type.createBlockBuilder(null, 0).build();

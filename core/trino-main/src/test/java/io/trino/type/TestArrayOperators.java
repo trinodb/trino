@@ -3832,6 +3832,14 @@ public class TestArrayOperators
 
         assertTrinoExceptionThrownBy(assertions.function("slice", "ARRAY[1, 2, 3, 4]", "0", "1")::evaluate)
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+
+        assertThat(assertions.function("slice", "ARRAY[1, 2, 3]", "2", "9223372036854775807"))
+                .hasType(new ArrayType(INTEGER))
+                .isEqualTo(ImmutableList.of(2, 3));
+
+        assertThat(assertions.function("slice", "ARRAY[1, 2, 3]", "-2", "9223372036854775807"))
+                .hasType(new ArrayType(INTEGER))
+                .isEqualTo(ImmutableList.of(2, 3));
     }
 
     @Test
