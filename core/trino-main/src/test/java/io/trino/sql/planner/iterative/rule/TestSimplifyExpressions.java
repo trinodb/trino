@@ -18,7 +18,9 @@ import io.airlift.slice.Slices;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.function.OperatorType;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Decimals;
+import io.trino.spi.type.RowType;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Constant;
@@ -647,6 +649,20 @@ public class TestSimplifyExpressions
         assertSimplifiesNumericTypes(
                 not(comparison(LESS_THAN_OR_EQUAL, new Reference(REAL, "R1"), new Reference(REAL, "R2"))),
                 not(comparison(LESS_THAN_OR_EQUAL, new Reference(REAL, "R1"), new Reference(REAL, "R2"))));
+
+        // Nested NaN: no negation pushdown for inequalities
+        ArrayType doubleArray = new ArrayType(DOUBLE);
+        assertSimplifiesNumericTypes(
+                not(comparison(LESS_THAN, new Reference(doubleArray, "A1"), new Reference(doubleArray, "A2"))),
+                not(comparison(LESS_THAN, new Reference(doubleArray, "A1"), new Reference(doubleArray, "A2"))));
+        RowType realRow = RowType.anonymous(ImmutableList.of(INTEGER, REAL));
+        assertSimplifiesNumericTypes(
+                not(comparison(GREATER_THAN_OR_EQUAL, new Reference(realRow, "W1"), new Reference(realRow, "W2"))),
+                not(comparison(GREATER_THAN_OR_EQUAL, new Reference(realRow, "W1"), new Reference(realRow, "W2"))));
+        ArrayType integerArray = new ArrayType(INTEGER);
+        assertSimplifiesNumericTypes(
+                not(comparison(LESS_THAN, new Reference(integerArray, "A1"), new Reference(integerArray, "A2"))),
+                comparison(GREATER_THAN_OR_EQUAL, new Reference(integerArray, "A1"), new Reference(integerArray, "A2")));
 
         // Multiple negations
         assertSimplifiesNumericTypes(
