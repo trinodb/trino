@@ -156,7 +156,7 @@ public class TestTransformCorrelatedGlobalAggregationWithoutProjection
     @Test
     public void skipsMaskForNullInsensitiveMin()
     {
-        // min({}) == min({NULL}) == NULL, so the synthetic non_null mask added to compensate for LEFT-join NULL rows
+        // min({}) == min({NULL}) == NULL, so the synthetic right_matched mask added to compensate for LEFT-join NULL rows
         // is redundant. This is the TPC-H Q02 case.
         tester().assertThat(new TransformCorrelatedGlobalAggregationWithoutProjection(tester().getPlannerContext()))
                 .on(p -> p.correlatedJoin(
@@ -301,7 +301,7 @@ public class TestTransformCorrelatedGlobalAggregationWithoutProjection
                                                 .left(assignUniqueId(
                                                         "unique",
                                                         values(ImmutableMap.of("corr", 0))))
-                                                .right(project(ImmutableMap.of("non_null", expression(TRUE)),
+                                                .right(project(ImmutableMap.of("right_matched", expression(TRUE)),
                                                         values(ImmutableMap.of("a", 0, "b", 1))))))));
     }
 
@@ -327,11 +327,11 @@ public class TestTransformCorrelatedGlobalAggregationWithoutProjection
                                         singleGroupingSet("corr", "unique"),
                                         ImmutableMap.of(Optional.of("sum_agg"), aggregationFunction("sum", ImmutableList.of("a")), Optional.of("count_agg"), aggregationFunction("count", ImmutableList.of())),
                                         ImmutableList.of(),
-                                        ImmutableList.of("non_null"),
+                                        ImmutableList.of("right_matched"),
                                         Optional.empty(),
                                         SINGLE,
                                         aggregation(
-                                                singleGroupingSet("corr", "unique", "non_null", "a"),
+                                                singleGroupingSet("corr", "unique", "right_matched", "a"),
                                                 ImmutableMap.of(),
                                                 Optional.empty(),
                                                 SINGLE,
@@ -343,7 +343,7 @@ public class TestTransformCorrelatedGlobalAggregationWithoutProjection
                                                                         values("corr")))
                                                         .right(
                                                                 project(
-                                                                        ImmutableMap.of("non_null", expression(TRUE)),
+                                                                        ImmutableMap.of("right_matched", expression(TRUE)),
                                                                         filter(
                                                                                 TRUE,
                                                                                 values("a", "b")))))))));
@@ -373,7 +373,7 @@ public class TestTransformCorrelatedGlobalAggregationWithoutProjection
                                         singleGroupingSet("corr", "unique"),
                                         ImmutableMap.of(Optional.of("sum_agg"), aggregationFunction("sum", ImmutableList.of("a")), Optional.of("count_agg"), aggregationFunction("count", ImmutableList.of())),
                                         ImmutableList.of(),
-                                        ImmutableList.of("non_null"),
+                                        ImmutableList.of("right_matched"),
                                         Optional.empty(),
                                         SINGLE,
                                         join(LEFT, builder -> builder
@@ -384,7 +384,7 @@ public class TestTransformCorrelatedGlobalAggregationWithoutProjection
                                                                 values("corr")))
                                                 .right(
                                                         project(
-                                                                ImmutableMap.of("non_null", expression(TRUE)),
+                                                                ImmutableMap.of("right_matched", expression(TRUE)),
                                                                 aggregation(
                                                                         singleGroupingSet("a", "b"),
                                                                         ImmutableMap.of(),
