@@ -174,8 +174,8 @@ public class TestPythonFunctions
                         line 1:6: Invalid function 'my_func': Python error:
                         File "/guest/guest.py", line 1
                             defxxx twice(x):
-                                   ^^^^^
-                        SyntaxError: invalid syntax
+                            ^^^^^^
+                        SyntaxError: invalid syntax. Did you mean 'def'?
                         Failed to load Python module 'guest'
                         """.stripTrailing());
     }
@@ -372,6 +372,7 @@ public class TestPythonFunctions
     @Test
     public void testMemoryLimitNoTraceback()
     {
+        // fill memory with ever smaller chunks held by a global, so that nothing is left for formatting the traceback
         assertThat(assertions.query(
                 """
                 WITH FUNCTION huge(n bigint)
@@ -379,10 +380,15 @@ public class TestPythonFunctions
                 LANGUAGE PYTHON
                 WITH (handler = 'huge')
                 AS $$
+                x = []
                 def huge(n):
-                    x = []
-                    for i in range(0, 40):
-                        x.append(bytearray(1024 * 1024))
+                    for size in (1024 * 1024, 1024, 1):
+                        try:
+                            while True:
+                                x.append(bytearray(size))
+                        except MemoryError:
+                            pass
+                    raise MemoryError
                 $$
                 SELECT huge(nationkey)
                 FROM nation
