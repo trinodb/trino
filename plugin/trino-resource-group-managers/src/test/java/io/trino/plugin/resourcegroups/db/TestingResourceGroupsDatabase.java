@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableMap;
 import org.jdbi.v3.core.Jdbi;
 import org.jdbi.v3.sqlobject.SqlObjectPlugin;
 import org.testcontainers.mysql.MySQLContainer;
+import org.testcontainers.oracle.OracleContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import java.sql.Connection;
@@ -25,6 +26,7 @@ import java.sql.Statement;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.google.common.base.Preconditions.checkState;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static org.testcontainers.mysql.MySQLContainer.MYSQL_PORT;
@@ -35,10 +37,12 @@ public final class TestingResourceGroupsDatabase
     public enum DatabaseType
     {
         MYSQL,
+        ORACLE,
         POSTGRESQL,
     }
 
     private static final AtomicInteger DATABASE_COUNTER = new AtomicInteger();
+    private static final String ORACLE_MIGRATION_ONLY = "Oracle is supported only by the migration tests";
 
     private final DatabaseType databaseType;
     private final String jdbcUrl;
@@ -62,6 +66,7 @@ public final class TestingResourceGroupsDatabase
         return switch (databaseType) {
             case POSTGRESQL -> Postgresql.create(name);
             case MYSQL -> Mysql.create(name);
+            case ORACLE -> Oracle.create(name);
         };
     }
 
@@ -70,6 +75,7 @@ public final class TestingResourceGroupsDatabase
         return switch (databaseType) {
             case POSTGRESQL -> "23505".equals(exception.getSQLState());
             case MYSQL -> exception.getErrorCode() == 1062;
+            case ORACLE -> throw new IllegalStateException(ORACLE_MIGRATION_ONLY);
         };
     }
 
@@ -78,6 +84,7 @@ public final class TestingResourceGroupsDatabase
         return switch (databaseType) {
             case POSTGRESQL -> "23514".equals(exception.getSQLState());
             case MYSQL -> exception.getErrorCode() == 3819;
+            case ORACLE -> throw new IllegalStateException(ORACLE_MIGRATION_ONLY);
         };
     }
 
@@ -93,28 +100,36 @@ public final class TestingResourceGroupsDatabase
 
     ResourceGroupsDao createDao()
     {
+        checkNotOracle();
         return new DaoProvider(createJdbi()).get();
     }
 
     public TestingResourceGroupsDao createTestingDao()
     {
+        checkNotOracle();
         return createJdbi()
                 .installPlugin(new SqlObjectPlugin())
                 .onDemand(TestingResourceGroupsDao.class);
     }
 
-    private Jdbi createJdbi()
+    Jdbi createJdbi()
     {
         return Jdbi.create(ClassLoaderAwareConnectionFactory.create(jdbcUrl, user, password));
     }
 
     public Map<String, String> getConfigurationProperties()
     {
+        checkNotOracle();
         return ImmutableMap.<String, String>builder()
                 .put("resource-groups.config-db-url", jdbcUrl)
                 .put("resource-groups.config-db-user", user)
                 .put("resource-groups.config-db-password", password)
                 .buildOrThrow();
+    }
+
+    private void checkNotOracle()
+    {
+        checkState(databaseType != DatabaseType.ORACLE, ORACLE_MIGRATION_ONLY);
     }
 
     private static void execute(String jdbcUrl, String user, String password, String... statements)
@@ -185,6 +200,30 @@ public final class TestingResourceGroupsDatabase
                     CONTAINER.getMappedPort(MYSQL_PORT),
                     database);
             return new TestingResourceGroupsDatabase(DatabaseType.MYSQL, jdbcUrl, user, password, CONTAINER.getContainerId());
+        }
+    }
+
+    private static final class Oracle
+    {
+        private static final OracleContainer CONTAINER = new OracleContainer("gvenzl/oracle-free:23.9-slim");
+
+        static {
+            CONTAINER.start();
+        }
+
+        private Oracle() {}
+
+        // Oracle schemas are users, so each database is a new user
+        public static TestingResourceGroupsDatabase create(String user)
+        {
+            String password = CONTAINER.getPassword();
+            execute(CONTAINER.getJdbcUrl(),
+                    "system",
+                    password,
+                    format("CREATE USER %s IDENTIFIED BY \"%s\" QUOTA UNLIMITED ON USERS", user, password),
+                    "GRANT CREATE SESSION, CREATE TABLE, CREATE SEQUENCE TO " + user);
+
+            return new TestingResourceGroupsDatabase(DatabaseType.ORACLE, CONTAINER.getJdbcUrl(), user, password, CONTAINER.getContainerId());
         }
     }
 }
