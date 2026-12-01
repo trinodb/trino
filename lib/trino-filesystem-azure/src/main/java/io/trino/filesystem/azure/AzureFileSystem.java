@@ -542,7 +542,7 @@ public class AzureFileSystem
             throws IOException
     {
         return switch (azureAuth) {
-            case AzureAuthOauth _ -> oauth2PresignedUri(location, ttl, Optional.empty());
+            case AzureAuthOauth _, AzureAuthDefault _ -> oauth2PresignedUri(location, ttl, Optional.empty());
             case AzureAuthAccessKey _ -> accessKeyPresignedUri(location, ttl, Optional.empty());
             default -> throw new UnsupportedOperationException("Unsupported azure auth: " + azureAuth);
         };
@@ -553,7 +553,7 @@ public class AzureFileSystem
             throws IOException
     {
         return switch (azureAuth) {
-            case AzureAuthOauth _ -> oauth2PresignedUri(location, ttl, Optional.of(key));
+            case AzureAuthOauth _, AzureAuthDefault _ -> oauth2PresignedUri(location, ttl, Optional.of(key));
             case AzureAuthAccessKey _ -> accessKeyPresignedUri(location, ttl, Optional.of(key));
             default -> throw new UnsupportedOperationException("Unsupported azure auth: " + azureAuth);
         };
