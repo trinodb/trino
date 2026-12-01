@@ -30,7 +30,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
 
 final class S3PresignedUriGenerator
-        implements S3GetObjectPresigner
+        implements S3ObjectPresigner
 {
     private final S3Presigner presigner;
     private final S3PresigningCredentials clientCredentials;
