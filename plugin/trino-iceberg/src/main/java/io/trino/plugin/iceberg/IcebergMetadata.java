@@ -1050,9 +1050,10 @@ public class IcebergMetadata
                     .collect(toImmutableMap(IcebergColumnHandle::getId, identity()));
 
             Supplier<Map<StructLikeWrapperWithFieldIdToIndex, PartitionSpec>> lazyUniquePartitions = Suppliers.memoize(() -> {
+                long snapshotId = table.getSnapshotId().orElseThrow();
                 TableScan tableScan = icebergTable.newScan()
-                        .useSnapshot(table.getSnapshotId().orElseThrow())
-                        .filter(toIcebergExpression(enforcedPredicate))
+                        .useSnapshot(snapshotId)
+                        .filter(toIcebergExpression(enforcedPredicate, schemaFor(icebergTable, snapshotId)))
                         .planWith(icebergPlanningExecutor);
 
                 Map<Integer, PartitionSpec> specsById = icebergTable.specs();
@@ -3723,7 +3724,7 @@ public class IcebergMetadata
         effectivePredicate = effectivePredicate.filter((_, domain) -> isConvertibleToIcebergExpression(domain));
 
         if (!effectivePredicate.isAll()) {
-            rowDelta.conflictDetectionFilter(toIcebergExpression(effectivePredicate));
+            rowDelta.conflictDetectionFilter(toIcebergExpression(effectivePredicate, icebergTable.schema()));
         }
 
         // dropped (fully-deleted) files must be excluded below: Iceberg rejects removing a data file
@@ -3888,7 +3889,7 @@ public class IcebergMetadata
         Table icebergTable = catalog.loadTable(session, handle.getSchemaTableName());
 
         DeleteFiles deleteFiles = icebergTable.newDelete()
-                .deleteFromRowFilter(toIcebergExpression(handle.getEnforcedPredicate()))
+                .deleteFromRowFilter(toIcebergExpression(handle.getEnforcedPredicate(), icebergTable.schema()))
                 .scanManifestsWith(icebergScanExecutor);
         commitUpdate(deleteFiles, session, "delete");
 

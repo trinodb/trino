@@ -16,6 +16,7 @@ package io.trino.plugin.iceberg;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import io.airlift.concurrent.MoreFutures;
 import io.trino.Session;
 import io.trino.filesystem.FileEntry;
 import io.trino.filesystem.FileIterator;
@@ -94,6 +95,9 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -128,6 +132,8 @@ import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.lang.String.format;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.concurrent.Executors.newFixedThreadPool;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.stream.Collectors.joining;
 import static org.apache.iceberg.FileContent.EQUALITY_DELETES;
 import static org.apache.iceberg.FileContent.POSITION_DELETES;
@@ -2194,6 +2200,200 @@ public class TestIcebergV2
                 .matches("VALUES 2");
 
         catalog.dropTable(SESSION, schemaTableName);
+    }
+
+    @Test // regression test for https://github.com/trinodb/trino/issues/32496
+    void testFixedType()
+    {
+        testFixedType("PARQUET");
+        testFixedType("ORC");
+        testFixedType("AVRO");
+    }
+
+    private void testFixedType(String fileFormat)
+    {
+        String table = "test_fixed_type" + randomNameSuffix();
+        SchemaTableName schemaTableName = new SchemaTableName("tpch", table);
+
+        // Trino cannot create a fixed column
+        catalog.newCreateTableTransaction(
+                        SESSION,
+                        schemaTableName,
+                        new Schema(
+                                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                                Types.NestedField.optional(2, "fixed_value", Types.FixedType.ofLength(4))),
+                        PartitionSpec.unpartitioned(),
+                        SortOrder.unsorted(),
+                        Optional.ofNullable(catalog.defaultTableLocation(SESSION, schemaTableName)),
+                        ImmutableMap.of(TableProperties.DEFAULT_FILE_FORMAT, fileFormat))
+                .commitTransaction();
+
+        assertUpdate("INSERT INTO " + table + " VALUES (1, X'00000001'), (2, X'00000002'), (3, NULL)", 3);
+
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value = X'00000002'"))
+                .matches("VALUES 2");
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value = X'00000003'"))
+                .returnsEmptyResult();
+        assertThat(query("SELECT a.id FROM " + table + " a JOIN " + table + " b ON a.fixed_value = b.fixed_value"))
+                .matches("VALUES 1, 2");
+        assertFixedTypeFilterWithOtherLength(table);
+
+        // a column added after the last write is only in the current schema, not in the schema of the snapshot
+        loadTable(table).updateSchema()
+                .addColumn("added", Types.FixedType.ofLength(2))
+                .commit();
+        assertThat(query("EXPLAIN SELECT id FROM " + table + " WHERE added > X'01'")).succeeds();
+
+        catalog.dropTable(SESSION, schemaTableName);
+    }
+
+    @Test
+    void testFixedTypeIdentityPartitioning()
+    {
+        String table = "test_fixed_type_identity_partitioning" + randomNameSuffix();
+        SchemaTableName schemaTableName = new SchemaTableName("tpch", table);
+
+        // Trino cannot create a fixed column
+        Schema schema = new Schema(
+                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "fixed_value", Types.FixedType.ofLength(4)));
+        catalog.newCreateTableTransaction(
+                        SESSION,
+                        schemaTableName,
+                        schema,
+                        PartitionSpec.builderFor(schema).identity("fixed_value").build(),
+                        SortOrder.unsorted(),
+                        Optional.ofNullable(catalog.defaultTableLocation(SESSION, schemaTableName)),
+                        ImmutableMap.of())
+                .commitTransaction();
+
+        assertUpdate("INSERT INTO " + table + " VALUES (1, X'00000001'), (2, X'00000002'), (3, NULL)", 3);
+
+        assertThat(query("SELECT * FROM " + table))
+                .matches("VALUES (1, X'00000001'), (2, X'00000002'), (3, NULL)");
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value = X'00000002'"))
+                .matches("VALUES 2");
+        assertFixedTypeFilterWithOtherLength(table);
+        assertThat(query("SELECT id, \"$partition\".fixed_value FROM " + table))
+                .matches("VALUES (1, X'00000001'), (2, X'00000002'), (3, NULL)");
+        assertThat(query("SELECT partition.fixed_value FROM \"" + table + "$partitions\""))
+                .matches("VALUES X'00000001', X'00000002', NULL");
+        assertThat(query("SELECT partition.fixed_value FROM \"" + table + "$files\""))
+                .matches("VALUES X'00000001', X'00000002', NULL");
+        assertThat(query("SELECT data_file.partition.fixed_value FROM \"" + table + "$entries\""))
+                .matches("VALUES X'00000001', X'00000002', NULL");
+        assertThat(query("SELECT lower_bounds.\"2\", upper_bounds.\"2\" FROM \"" + table + "$files\""))
+                .matches("VALUES (X'00000001', X'00000001'), (X'00000002', X'00000002'), (NULL, NULL)");
+        assertQuerySucceeds("SHOW STATS FOR (SELECT * FROM " + table + " WHERE fixed_value > X'0000')");
+        Session metadataQueries = Session.builder(getSession())
+                .setSystemProperty("optimize_metadata_queries", "true")
+                .build();
+        assertThat(query(metadataQueries, "SELECT DISTINCT fixed_value FROM " + table + " WHERE fixed_value > X'0000'"))
+                .matches("VALUES X'00000001', X'00000002'");
+        // the build side has more than 200 values, so the dynamic filter is a span with a high bound shorter than the column
+        Session dynamicFilterSpans = Session.builder(getSession())
+                .setSystemProperty("join_reordering_strategy", "NONE")
+                .setSystemProperty("join_distribution_type", "BROADCAST")
+                .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "dynamic_filtering_wait_timeout", "10s")
+                .build();
+        assertThat(query(dynamicFilterSpans, "SELECT a.id FROM " + table + " a JOIN (SELECT to_big_endian_32(CAST(x AS integer)) v FROM UNNEST(sequence(1, 300)) t(x) UNION ALL SELECT X'01') b ON a.fixed_value = b.v"))
+                .matches("VALUES 1, 2");
+
+        assertUpdate("DELETE FROM " + table + " WHERE fixed_value > X'0000000100'", 1);
+        assertThat(query("SELECT id FROM " + table))
+                .matches("VALUES 1, 3");
+
+        catalog.dropTable(SESSION, schemaTableName);
+    }
+
+    @Test
+    void testFixedTypeConcurrentUpdate()
+    {
+        String table = "test_fixed_type_concurrent_update" + randomNameSuffix();
+        SchemaTableName schemaTableName = new SchemaTableName("tpch", table);
+        Schema schema = new Schema(
+                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "fixed_value", Types.FixedType.ofLength(4)));
+        catalog.newCreateTableTransaction(
+                        SESSION,
+                        schemaTableName,
+                        schema,
+                        PartitionSpec.builderFor(schema).identity("id").build(),
+                        SortOrder.unsorted(),
+                        Optional.ofNullable(catalog.defaultTableLocation(SESSION, schemaTableName)),
+                        ImmutableMap.of())
+                .commitTransaction();
+        assertUpdate("INSERT INTO " + table + " VALUES (1, X'00000001'), (2, X'00000002'), (3, X'00000003')", 3);
+
+        int threads = 3;
+        CyclicBarrier barrier = new CyclicBarrier(threads);
+        ExecutorService executor = newFixedThreadPool(threads);
+        try {
+            // Iceberg binds the conflict detection filter when another commit lands first
+            List<Future<MaterializedResult>> updates = IntStream.rangeClosed(1, threads)
+                    .mapToObj(id -> executor.submit(() -> {
+                        barrier.await(10, SECONDS);
+                        return getQueryRunner().execute("UPDATE " + table + " SET fixed_value = X'000000FF' WHERE id = " + id + " AND fixed_value > X'0000'");
+                    }))
+                    .collect(toImmutableList());
+            updates.forEach(MoreFutures::getFutureValue);
+            assertThat(query("SELECT id, fixed_value FROM " + table))
+                    .matches("VALUES (1, X'000000FF'), (2, X'000000FF'), (3, X'000000FF')");
+        }
+        finally {
+            executor.shutdownNow();
+            catalog.dropTable(SESSION, schemaTableName);
+        }
+    }
+
+    @Test
+    void testFixedTypeNestedField()
+    {
+        String table = "test_fixed_type_nested_field" + randomNameSuffix();
+        SchemaTableName schemaTableName = new SchemaTableName("tpch", table);
+
+        // Trino cannot create a fixed column
+        catalog.newCreateTableTransaction(
+                        SESSION,
+                        schemaTableName,
+                        new Schema(
+                                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                                Types.NestedField.optional(2, "row_value", Types.StructType.of(
+                                        Types.NestedField.optional(3, "fixed_value", Types.FixedType.ofLength(4))))),
+                        PartitionSpec.unpartitioned(),
+                        SortOrder.unsorted(),
+                        Optional.ofNullable(catalog.defaultTableLocation(SESSION, schemaTableName)),
+                        ImmutableMap.of())
+                .commitTransaction();
+
+        assertUpdate("INSERT INTO " + table + " VALUES (1, ROW(X'00000001')), (2, ROW(X'00000002'))", 2);
+        assertThat(query("SELECT id FROM " + table + " WHERE row_value.fixed_value IN (X'01', X'00000002')"))
+                .matches("VALUES 2");
+        assertThat(query("SELECT id FROM " + table + " WHERE row_value.fixed_value > X'00'"))
+                .matches("VALUES 1, 2");
+
+        catalog.dropTable(SESSION, schemaTableName);
+    }
+
+    private void assertFixedTypeFilterWithOtherLength(String table)
+    {
+        // Trino reads a fixed column as varbinary, so a filter can have a value with a different length than the column
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value = X'01'"))
+                .returnsEmptyResult();
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value <> X'01'"))
+                .matches("VALUES 1, 2");
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value IN (X'01', X'00000002')"))
+                .matches("VALUES 2");
+        // a shorter value is before each value that starts with it
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value > X'0000'"))
+                .matches("VALUES 1, 2");
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value <= X'000000'"))
+                .returnsEmptyResult();
+        // a longer value is after the value that it starts with
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value < X'0000000100'"))
+                .matches("VALUES 1");
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value >= X'0000000100'"))
+                .matches("VALUES 2");
     }
 
     @Test
