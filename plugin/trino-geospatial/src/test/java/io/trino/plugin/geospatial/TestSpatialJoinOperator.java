@@ -66,6 +66,9 @@ import static io.trino.geospatial.KdbTree.Node.newInternal;
 import static io.trino.geospatial.KdbTree.Node.newLeaf;
 import static io.trino.operator.OperatorAssertion.assertOperatorEquals;
 import static io.trino.operator.OperatorAssertion.toPages;
+import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.BUILD_CONTAINS_PROBE;
+import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.DISTANCE_LESS_THAN_OR_EQUAL;
+import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.INTERSECTS;
 import static io.trino.plugin.geospatial.GeoFunctions.stGeometryFromText;
 import static io.trino.plugin.geospatial.GeoFunctions.stPoint;
 import static io.trino.plugin.geospatial.GeoFunctions.stSetSrid;
@@ -196,7 +199,7 @@ public class TestSpatialJoinOperator
 
         RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR))
                 .row(srid("POLYGON ((0 0, 0 5, 5 5, 5 0, 0 0))"), "A");
-        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, (build, probe, _) -> build.contains(probe), OptionalInt.empty(), Optional.empty(), buildPages);
+        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, BUILD_CONTAINS_PROBE, OptionalInt.empty(), Optional.empty(), buildPages);
 
         MaterializedResult expected = resultBuilder(ImmutableList.of(VARCHAR, VARCHAR)).build();
         RowPagesBuilder mismatchedProbePages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR))
@@ -236,7 +239,7 @@ public class TestSpatialJoinOperator
         RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR))
                 .row(srid("POLYGON ((0 0, 0 5, 5 5, 5 0, 0 0))", TEST_SRID), "A")
                 .row(srid("POLYGON ((10 10, 10 15, 15 15, 15 10, 10 10))", OTHER_TEST_SRID), "B");
-        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, (build, probe, _) -> build.contains(probe), OptionalInt.empty(), Optional.empty(), buildPages);
+        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, BUILD_CONTAINS_PROBE, OptionalInt.empty(), Optional.empty(), buildPages);
 
         MaterializedResult expected = resultBuilder(ImmutableList.of(VARCHAR, VARCHAR)).build();
         RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR))
@@ -296,7 +299,7 @@ public class TestSpatialJoinOperator
     private void assertSpatialJoin(TaskContext taskContext, Type joinType, RowPagesBuilder buildPages, RowPagesBuilder probePages, MaterializedResult expected)
     {
         DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
-        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, (build, probe, _) -> build.contains(probe), OptionalInt.empty(), Optional.empty(), buildPages);
+        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, BUILD_CONTAINS_PROBE, OptionalInt.empty(), Optional.empty(), buildPages);
         OperatorFactory joinOperatorFactory = new SpatialJoinOperatorFactory(2, new PlanNodeId("test"), joinType, probePages.getTypes(), Ints.asList(1), 0, OptionalInt.empty(), pagesSpatialIndexFactory);
         assertOperatorEquals(joinOperatorFactory, driverContext, probePages.build(), expected);
     }
@@ -386,7 +389,7 @@ public class TestSpatialJoinOperator
                 .row(POLYGON_A, "A")
                 .pageBreak()
                 .row(POLYGON_B, "B");
-        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, (build, probe, _) -> build.contains(probe), OptionalInt.empty(), Optional.of(filterFunction), buildPages);
+        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, BUILD_CONTAINS_PROBE, OptionalInt.empty(), Optional.of(filterFunction), buildPages);
 
         // 10 points in polygon A (x0...x9)
         // 10 points in polygons A and B (y0...y9)
@@ -444,7 +447,7 @@ public class TestSpatialJoinOperator
 
         RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR, DOUBLE))
                 .row(stPoint(0, 0), "0_0", 1.5);
-        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(buildDriver, (build, probe, r) -> build.distance(probe) <= r.orElseThrow(), OptionalInt.of(2), Optional.empty(), buildPages);
+        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(buildDriver, DISTANCE_LESS_THAN_OR_EQUAL, OptionalInt.of(2), Optional.empty(), buildPages);
 
         RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR))
                 .row(stPoint(0, 1), "0_1");
@@ -487,7 +490,7 @@ public class TestSpatialJoinOperator
                 OptionalInt.empty(),
                 OptionalDouble.empty(),
                 OptionalInt.empty(),
-                (build, probe, _) -> build.contains(probe),
+                BUILD_CONTAINS_PROBE,
                 Optional.empty(),
                 Optional.empty(),
                 10_000,
@@ -534,7 +537,7 @@ public class TestSpatialJoinOperator
                 .row(stPoint(3, 0), "3_0", 1.5)
                 .pageBreak()
                 .row(stPoint(10, 0), "10_0", 1.5);
-        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, (build, probe, r) -> build.distance(probe) <= r.orElseThrow(), OptionalInt.of(2), Optional.empty(), buildPages);
+        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, DISTANCE_LESS_THAN_OR_EQUAL, OptionalInt.of(2), Optional.empty(), buildPages);
 
         RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR))
                 .row(stPoint(0, 1), "0_1")
@@ -569,7 +572,7 @@ public class TestSpatialJoinOperator
                 .row(srid("POINT Z (1 0 200)"), "1_0", 1.5)
                 .row(srid("POINT Z (3 0 300)"), "3_0", 1.5)
                 .row(srid("POINT Z (10 0 400)"), "10_0", 1.5);
-        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, (build, probe, r) -> build.distance(probe) <= r.orElseThrow(), OptionalInt.of(2), Optional.empty(), buildPages);
+        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, DISTANCE_LESS_THAN_OR_EQUAL, OptionalInt.of(2), Optional.empty(), buildPages);
 
         RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR))
                 .row(srid("POINT Z (0 1 -100)"), "0_1")
@@ -618,7 +621,7 @@ public class TestSpatialJoinOperator
                 .row("z", "B")
                 .build();
 
-        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, (build, probe, _) -> build.contains(probe), OptionalInt.empty(), OptionalInt.of(2), Optional.of(KDB_TREE_JSON), Optional.empty(), buildPages);
+        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, BUILD_CONTAINS_PROBE, OptionalInt.empty(), OptionalInt.of(2), Optional.of(KDB_TREE_JSON), Optional.empty(), buildPages);
         OperatorFactory joinOperatorFactory = new SpatialJoinOperatorFactory(2, new PlanNodeId("test"), INNER, probePages.getTypes(), Ints.asList(1), 0, OptionalInt.of(2), pagesSpatialIndexFactory);
         assertOperatorEquals(joinOperatorFactory, driverContext, probePages.build(), expected);
     }
@@ -647,7 +650,7 @@ public class TestSpatialJoinOperator
                 .row("z", "B")
                 .build();
 
-        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, (build, probe, _) -> build.contains(probe), OptionalInt.empty(), OptionalInt.of(2), Optional.of(KDB_TREE_JSON), Optional.empty(), buildPages);
+        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, BUILD_CONTAINS_PROBE, OptionalInt.empty(), OptionalInt.of(2), Optional.of(KDB_TREE_JSON), Optional.empty(), buildPages);
         OperatorFactory joinOperatorFactory = new SpatialJoinOperatorFactory(2, new PlanNodeId("test"), INNER, probePages.getTypes(), Ints.asList(1), 0, OptionalInt.of(2), pagesSpatialIndexFactory);
         assertOperatorEquals(joinOperatorFactory, driverContext, probePages.build(), expected);
     }
@@ -673,17 +676,17 @@ public class TestSpatialJoinOperator
                 .row("B", "B")
                 .build();
 
-        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, (build, probe, _) -> build.intersects(probe), OptionalInt.empty(), OptionalInt.of(2), Optional.of(KDB_TREE_JSON), Optional.empty(), pages);
+        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, INTERSECTS, OptionalInt.empty(), OptionalInt.of(2), Optional.of(KDB_TREE_JSON), Optional.empty(), pages);
         OperatorFactory joinOperatorFactory = new SpatialJoinOperatorFactory(2, new PlanNodeId("test"), INNER, pages.getTypes(), Ints.asList(1), 0, OptionalInt.of(2), pagesSpatialIndexFactory);
         assertOperatorEquals(joinOperatorFactory, driverContext, pages.build(), expected);
     }
 
-    private PagesSpatialIndexFactory buildIndex(DriverContext driverContext, SpatialPredicate spatialRelationshipTest, OptionalInt radiusChannel, Optional<InternalJoinFilterFunction> filterFunction, RowPagesBuilder buildPages)
+    private PagesSpatialIndexFactory buildIndex(DriverContext driverContext, SpatialPredicate spatialPredicate, OptionalInt radiusChannel, Optional<InternalJoinFilterFunction> filterFunction, RowPagesBuilder buildPages)
     {
-        return buildIndex(driverContext, spatialRelationshipTest, radiusChannel, OptionalInt.empty(), Optional.empty(), filterFunction, buildPages);
+        return buildIndex(driverContext, spatialPredicate, radiusChannel, OptionalInt.empty(), Optional.empty(), filterFunction, buildPages);
     }
 
-    private PagesSpatialIndexFactory buildIndex(DriverContext driverContext, SpatialPredicate spatialRelationshipTest, OptionalInt radiusChannel, OptionalInt partitionChannel, Optional<Slice> kdbTreeJson, Optional<InternalJoinFilterFunction> filterFunction, RowPagesBuilder buildPages)
+    private PagesSpatialIndexFactory buildIndex(DriverContext driverContext, SpatialPredicate spatialPredicate, OptionalInt radiusChannel, OptionalInt partitionChannel, Optional<Slice> kdbTreeJson, Optional<InternalJoinFilterFunction> filterFunction, RowPagesBuilder buildPages)
     {
         Optional<JoinFilterFunctionCompiler.JoinFilterFunctionFactory> filterFunctionFactory = filterFunction
                 .map(function -> (_, addresses, pages) -> new StandardJoinFilterFunction(function, addresses, pages));
@@ -698,7 +701,7 @@ public class TestSpatialJoinOperator
                 radiusChannel,
                 OptionalDouble.empty(),
                 partitionChannel,
-                spatialRelationshipTest,
+                spatialPredicate,
                 kdbTreeJson,
                 filterFunctionFactory,
                 10_000,

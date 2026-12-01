@@ -23,7 +23,6 @@ import io.trino.spi.Page;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import io.trino.sql.planner.plan.PlanNodeId;
-import org.locationtech.jts.geom.Geometry;
 
 import java.util.HashMap;
 import java.util.List;
@@ -39,10 +38,18 @@ import static java.util.Objects.requireNonNull;
 public class SpatialIndexBuilderOperator
         implements Operator
 {
-    @FunctionalInterface
-    public interface SpatialPredicate
+    public enum SpatialPredicate
     {
-        boolean apply(Geometry probe, Geometry build, OptionalDouble radius);
+        BUILD_CONTAINS_PROBE,
+        BUILD_WITHIN_PROBE,
+        INTERSECTS,
+        DISTANCE_LESS_THAN,
+        DISTANCE_LESS_THAN_OR_EQUAL;
+
+        public boolean isDistance()
+        {
+            return this == DISTANCE_LESS_THAN || this == DISTANCE_LESS_THAN_OR_EQUAL;
+        }
     }
 
     public static final class SpatialIndexBuilderOperatorFactory
@@ -56,7 +63,7 @@ public class SpatialIndexBuilderOperator
         private final OptionalInt radiusChannel;
         private final OptionalDouble constantRadius;
         private final OptionalInt partitionChannel;
-        private final SpatialPredicate spatialRelationshipTest;
+        private final SpatialPredicate spatialPredicate;
         private final Optional<JoinFilterFunctionFactory> filterFunctionFactory;
         private final PagesIndex.Factory pagesIndexFactory;
         private final Map<Integer, Rectangle> spatialPartitions = new HashMap<>();
@@ -74,7 +81,7 @@ public class SpatialIndexBuilderOperator
                 OptionalInt radiusChannel,
                 OptionalDouble constantRadius,
                 OptionalInt partitionChannel,
-                SpatialPredicate spatialRelationshipTest,
+                SpatialPredicate spatialPredicate,
                 Optional<Slice> kdbTreeJson,
                 Optional<JoinFilterFunctionFactory> filterFunctionFactory,
                 int expectedPositions,
@@ -93,7 +100,7 @@ public class SpatialIndexBuilderOperator
             this.radiusChannel = radiusChannel;
             this.constantRadius = constantRadius;
             this.partitionChannel = requireNonNull(partitionChannel, "partitionChannel is null");
-            this.spatialRelationshipTest = spatialRelationshipTest;
+            this.spatialPredicate = spatialPredicate;
             this.filterFunctionFactory = requireNonNull(filterFunctionFactory, "filterFunctionFactory is null");
             this.pagesIndexFactory = pagesIndexFactory;
             this.expectedPositions = expectedPositions;
@@ -118,7 +125,7 @@ public class SpatialIndexBuilderOperator
                     radiusChannel,
                     constantRadius,
                     partitionChannel,
-                    spatialRelationshipTest,
+                    spatialPredicate,
                     filterFunctionFactory,
                     expectedPositions,
                     pagesIndexFactory,
@@ -147,7 +154,7 @@ public class SpatialIndexBuilderOperator
     private final OptionalInt radiusChannel;
     private final OptionalDouble constantRadius;
     private final OptionalInt partitionChannel;
-    private final SpatialPredicate spatialRelationshipTest;
+    private final SpatialPredicate spatialPredicate;
     private final Optional<JoinFilterFunctionFactory> filterFunctionFactory;
     private final Map<Integer, Rectangle> partitions;
 
@@ -165,7 +172,7 @@ public class SpatialIndexBuilderOperator
             OptionalInt radiusChannel,
             OptionalDouble constantRadius,
             OptionalInt partitionChannel,
-            SpatialPredicate spatialRelationshipTest,
+            SpatialPredicate spatialPredicate,
             Optional<JoinFilterFunctionFactory> filterFunctionFactory,
             int expectedPositions,
             PagesIndex.Factory pagesIndexFactory,
@@ -173,7 +180,7 @@ public class SpatialIndexBuilderOperator
     {
         this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
         this.localUserMemoryContext = operatorContext.localUserMemoryContext();
-        this.spatialRelationshipTest = requireNonNull(spatialRelationshipTest, "spatialRelationshipTest is null");
+        this.spatialPredicate = requireNonNull(spatialPredicate, "spatialPredicate is null");
         this.filterFunctionFactory = filterFunctionFactory;
 
         this.pagesSpatialIndexFactory = requireNonNull(pagesSpatialIndexFactory, "pagesSpatialIndexFactory is null");
@@ -239,7 +246,7 @@ public class SpatialIndexBuilderOperator
         }
 
         finishing = true;
-        PagesSpatialIndexSupplier spatialIndex = index.createPagesSpatialIndex(operatorContext.getSession(), indexChannel, radiusChannel, constantRadius, partitionChannel, spatialRelationshipTest, filterFunctionFactory, outputChannels, partitions);
+        PagesSpatialIndexSupplier spatialIndex = index.createPagesSpatialIndex(operatorContext.getSession(), indexChannel, radiusChannel, constantRadius, partitionChannel, spatialPredicate, filterFunctionFactory, outputChannels, partitions);
         localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes() + spatialIndex.getEstimatedSize().toBytes());
         indexNotNeeded = pagesSpatialIndexFactory.lendPagesSpatialIndex(spatialIndex);
     }
