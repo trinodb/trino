@@ -1912,6 +1912,31 @@ public class TestGeoFunctions
     }
 
     @Test
+    public void testRelateNegativeZero()
+    {
+        assertThat(assertions.function("ST_Intersects", "ST_Point(-DOUBLE '0', 1)", "ST_Point(0, 1)"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Equals", "ST_Point(-DOUBLE '0', 1)", "ST_Point(0, 1)"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Contains", "ST_GeometryFromText('MULTIPOINT ((0 1), (3 3))')", "ST_Point(-DOUBLE '0', 1)"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Contains", "ST_GeometryFromText('LINESTRING (0 1, 5 5)')", "ST_Point(-DOUBLE '0', 1)"))
+                .isEqualTo(false);
+        assertThat(assertions.function("ST_Touches", "ST_GeometryFromText('LINESTRING (0 1, 5 5)')", "ST_Point(-DOUBLE '0', 1)"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Relate", "ST_Point(-DOUBLE '0', 1)", "ST_Point(0, 1)", "'0FFFFFFF2'"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Disjoint", "ST_Point(-DOUBLE '0', 1)", "ST_Point(0, 1)"))
+                .isEqualTo(false);
+        assertThat(assertions.function("ST_Within", "ST_Point(-DOUBLE '0', 1)", "ST_GeometryFromText('MULTIPOINT ((0 1), (3 3))')"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Crosses", "ST_GeometryFromText('MULTIPOINT ((-0.0 1), (9 9))')", "ST_GeometryFromText('LINESTRING (0 0, 0 2)')"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Overlaps", "ST_GeometryFromText('MULTIPOINT ((-0.0 1), (9 9))')", "ST_GeometryFromText('MULTIPOINT ((0 1), (5 5))')"))
+                .isEqualTo(true);
+    }
+
+    @Test
     public void testSTIntersects()
     {
         assertThat(assertions.function("ST_Intersects", "ST_GeometryFromText('POINT (50 100)')", "ST_GeometryFromText('POINT (150 150)')"))
