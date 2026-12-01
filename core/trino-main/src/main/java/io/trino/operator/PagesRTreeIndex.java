@@ -29,7 +29,8 @@ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.Point;
-import org.locationtech.jts.index.strtree.STRtree;
+import org.locationtech.jts.index.strtree.AbstractNode;
+import org.locationtech.jts.index.strtree.ItemBoundable;
 
 import java.util.List;
 import java.util.Map;
@@ -42,7 +43,6 @@ import static com.google.common.base.Verify.verifyNotNull;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.trino.geospatial.GeometryUtils.estimateMemorySize;
 import static io.trino.geospatial.serde.JtsGeometrySerde.deserialize;
-import static io.trino.geospatial.serde.JtsGeometrySerde.validateAndGetSrid;
 import static io.trino.operator.SyntheticAddress.decodePosition;
 import static io.trino.operator.SyntheticAddress.decodeSliceIndex;
 import static io.trino.operator.join.JoinUtils.channelsToPages;
@@ -58,25 +58,29 @@ public class PagesRTreeIndex
     private final LongArrayList addresses;
     private final List<Integer> outputChannels;
     private final List<ObjectArrayList<Block>> channels;
-    private final STRtree rtree;
+    private final AbstractNode rtreeRoot;
     private final SpatialIndexSridState sridState;
     private final int radiusChannel;
     private final OptionalDouble constantRadius;
-    private final SpatialPredicate spatialRelationshipTest;
+    private final SpatialPredicate spatialPredicate;
     private final JoinFilterFunction filterFunction;
     private final Map<Integer, Rectangle> partitions;
+    private final IntArrayList matchingPositions = new IntArrayList();
 
     public static final class GeometryWithPosition
     {
         private static final int INSTANCE_SIZE = instanceSize(GeometryWithPosition.class);
+        private static final int ENVELOPE_INSTANCE_SIZE = instanceSize(Envelope.class);
 
         private final Geometry geometry;
+        private final Envelope envelope;
         private final int partition;
         private final int position;
 
-        public GeometryWithPosition(Geometry geometry, int partition, int position)
+        public GeometryWithPosition(Geometry geometry, Envelope envelope, int partition, int position)
         {
             this.geometry = requireNonNull(geometry, "geometry is null");
+            this.envelope = requireNonNull(envelope, "envelope is null");
             this.partition = partition;
             this.position = position;
         }
@@ -84,6 +88,11 @@ public class PagesRTreeIndex
         public Geometry getGeometry()
         {
             return geometry;
+        }
+
+        public Envelope getEnvelope()
+        {
+            return envelope;
         }
 
         public int getPartition()
@@ -98,7 +107,7 @@ public class PagesRTreeIndex
 
         public long getEstimatedMemorySizeInBytes()
         {
-            return INSTANCE_SIZE + estimateMemorySize(geometry);
+            return INSTANCE_SIZE + ENVELOPE_INSTANCE_SIZE + estimateMemorySize(geometry);
         }
     }
 
@@ -107,31 +116,28 @@ public class PagesRTreeIndex
             LongArrayList addresses,
             List<Integer> outputChannels,
             List<ObjectArrayList<Block>> channels,
-            STRtree rtree,
+            AbstractNode rtreeRoot,
             SpatialIndexSridState sridState,
             OptionalInt radiusChannel,
             OptionalDouble constantRadius,
-            SpatialPredicate spatialRelationshipTest,
+            SpatialPredicate spatialPredicate,
             Optional<JoinFilterFunctionFactory> filterFunctionFactory,
             Map<Integer, Rectangle> partitions)
     {
         this.addresses = requireNonNull(addresses, "addresses is null");
         this.outputChannels = outputChannels;
         this.channels = requireNonNull(channels, "channels is null");
-        this.rtree = requireNonNull(rtree, "rtree is null");
+        this.rtreeRoot = requireNonNull(rtreeRoot, "rtreeRoot is null");
         this.sridState = requireNonNull(sridState, "sridState is null");
         this.radiusChannel = radiusChannel.orElse(-1);
         this.constantRadius = requireNonNull(constantRadius, "constantRadius is null");
-        this.spatialRelationshipTest = requireNonNull(spatialRelationshipTest, "spatialRelationshipTest is null");
+        this.spatialPredicate = requireNonNull(spatialPredicate, "spatialPredicate is null");
         this.filterFunction = filterFunctionFactory.map(factory -> factory.create(session.toConnectorSession(), addresses, channelsToPages(channels))).orElse(null);
         this.partitions = requireNonNull(partitions, "partitions is null");
 
         checkArgument(!(constantRadius.isPresent() && radiusChannel.isPresent()), "Radius channel and constant radius are mutually exclusive");
-    }
-
-    private static Envelope getEnvelope(Geometry geometry)
-    {
-        return geometry.getEnvelopeInternal();
+        checkArgument(spatialPredicate.isDistance() == (constantRadius.isPresent() || radiusChannel.isPresent()),
+                "Radius must be present if and only if spatial predicate is a distance predicate");
     }
 
     /**
@@ -163,38 +169,64 @@ public class PagesRTreeIndex
         sridState.validateProbe(probeGeometry.getSRID());
 
         boolean probeIsPoint = probeGeometry instanceof Point;
+        Envelope probeEnvelope = probeGeometry.getEnvelopeInternal();
 
-        IntArrayList matchingPositions = new IntArrayList();
+        matchingPositions.clear();
+        queryRTree(rtreeRoot, probeEnvelope, probeGeometry, probeIsPoint, probePartition);
 
-        Envelope envelope = getEnvelope(probeGeometry);
-        rtree.query(envelope, item -> {
-            GeometryWithPosition geometryWithPosition = (GeometryWithPosition) item;
-            Geometry buildGeometry = geometryWithPosition.getGeometry();
-            if (partitions.isEmpty() || (probePartition == geometryWithPosition.getPartition() && (probeIsPoint || (buildGeometry instanceof Point) || testReferencePoint(envelope, buildGeometry, probePartition)))) {
-                validateAndGetSrid(buildGeometry, probeGeometry);
-                if (radiusChannel == -1 && constantRadius.isEmpty()) {
-                    if (spatialRelationshipTest.apply(buildGeometry, probeGeometry, OptionalDouble.empty())) {
-                        matchingPositions.add(geometryWithPosition.getPosition());
-                    }
-                }
-                else {
-                    OptionalDouble radius = constantRadius;
-                    if (radius.isEmpty()) {
-                        radius = OptionalDouble.of(getRadius(geometryWithPosition.getPosition()));
-                    }
-                    if (spatialRelationshipTest.apply(buildGeometry, probeGeometry, radius)) {
-                        matchingPositions.add(geometryWithPosition.getPosition());
-                    }
-                }
-            }
-        });
-
+        if (matchingPositions.isEmpty()) {
+            return EMPTY_ADDRESSES;
+        }
         return matchingPositions.toIntArray();
     }
 
-    private boolean testReferencePoint(Envelope probeEnvelope, Geometry buildGeometry, int partition)
+    private void queryRTree(AbstractNode node, Envelope probeEnvelope, Geometry probeGeometry, boolean probeIsPoint, int probePartition)
     {
-        Envelope buildEnvelope = getEnvelope(buildGeometry);
+        Envelope nodeBounds = (Envelope) node.getBounds();
+        if (!nodeBounds.intersects(probeEnvelope)) {
+            return;
+        }
+        List<?> children = node.getChildBoundables();
+        if (node.getLevel() == 0) {
+            for (int i = 0; i < children.size(); i++) {
+                ItemBoundable child = (ItemBoundable) children.get(i);
+                if (((Envelope) child.getBounds()).intersects(probeEnvelope)) {
+                    visitCandidate((GeometryWithPosition) child.getItem(), probeEnvelope, probeGeometry, probeIsPoint, probePartition);
+                }
+            }
+        }
+        else {
+            for (int i = 0; i < children.size(); i++) {
+                queryRTree((AbstractNode) children.get(i), probeEnvelope, probeGeometry, probeIsPoint, probePartition);
+            }
+        }
+    }
+
+    private void visitCandidate(GeometryWithPosition geometryWithPosition, Envelope probeEnvelope, Geometry probeGeometry, boolean probeIsPoint, int probePartition)
+    {
+        Geometry buildGeometry = geometryWithPosition.getGeometry();
+        if (partitions.isEmpty() || (probePartition == geometryWithPosition.getPartition() && (probeIsPoint || (buildGeometry instanceof Point) || testReferencePoint(probeEnvelope, geometryWithPosition.getEnvelope(), probePartition)))) {
+            if (matchesPredicate(geometryWithPosition, probeGeometry)) {
+                matchingPositions.add(geometryWithPosition.getPosition());
+            }
+        }
+    }
+
+    private boolean matchesPredicate(GeometryWithPosition geometryWithPosition, Geometry probeGeometry)
+    {
+        Geometry buildGeometry = geometryWithPosition.getGeometry();
+
+        return switch (spatialPredicate) {
+            case BUILD_CONTAINS_PROBE -> buildGeometry.contains(probeGeometry);
+            case BUILD_WITHIN_PROBE -> buildGeometry.within(probeGeometry);
+            case INTERSECTS -> buildGeometry.intersects(probeGeometry);
+            case DISTANCE_LESS_THAN -> buildGeometry.distance(probeGeometry) < getRadius(geometryWithPosition.getPosition());
+            case DISTANCE_LESS_THAN_OR_EQUAL -> buildGeometry.distance(probeGeometry) <= getRadius(geometryWithPosition.getPosition());
+        };
+    }
+
+    private boolean testReferencePoint(Envelope probeEnvelope, Envelope buildEnvelope, int partition)
+    {
         Envelope intersection = buildEnvelope.intersection(probeEnvelope);
         if (intersection.isNull()) {
             return false;
@@ -209,6 +241,10 @@ public class PagesRTreeIndex
 
     private double getRadius(int joinPosition)
     {
+        if (constantRadius.isPresent()) {
+            return constantRadius.orElseThrow();
+        }
+
         long joinAddress = addresses.getLong(joinPosition);
         int blockIndex = decodeSliceIndex(joinAddress);
         int blockPosition = decodePosition(joinAddress);

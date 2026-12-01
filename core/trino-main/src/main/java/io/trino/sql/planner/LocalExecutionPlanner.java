@@ -2665,26 +2665,20 @@ public class LocalExecutionPlanner
         {
             CatalogSchemaFunctionName functionName = call.function().name();
             if (functionName.equals(builtinFunctionName(ST_CONTAINS))) {
-                if (probeFirst) {
-                    return (buildGeometry, probeGeometry, _) -> probeGeometry.contains(buildGeometry);
-                }
-                return (buildGeometry, probeGeometry, _) -> buildGeometry.contains(probeGeometry);
+                return probeFirst ? SpatialPredicate.BUILD_WITHIN_PROBE : SpatialPredicate.BUILD_CONTAINS_PROBE;
             }
             if (functionName.equals(builtinFunctionName(ST_WITHIN))) {
-                if (probeFirst) {
-                    return (buildGeometry, probeGeometry, _) -> probeGeometry.within(buildGeometry);
-                }
-                return (buildGeometry, probeGeometry, _) -> buildGeometry.within(probeGeometry);
+                return probeFirst ? SpatialPredicate.BUILD_CONTAINS_PROBE : SpatialPredicate.BUILD_WITHIN_PROBE;
             }
             if (functionName.equals(builtinFunctionName(ST_INTERSECTS))) {
-                return (buildGeometry, probeGeometry, _) -> buildGeometry.intersects(probeGeometry);
+                return SpatialPredicate.INTERSECTS;
             }
             if (functionName.equals(builtinFunctionName(ST_DISTANCE))) {
                 if (comparisonOperator.orElseThrow() == LESS_THAN) {
-                    return (buildGeometry, probeGeometry, radius) -> buildGeometry.distance(probeGeometry) < radius.orElseThrow();
+                    return SpatialPredicate.DISTANCE_LESS_THAN;
                 }
                 if (comparisonOperator.get() == LESS_THAN_OR_EQUAL) {
-                    return (buildGeometry, probeGeometry, radius) -> buildGeometry.distance(probeGeometry) <= radius.orElseThrow();
+                    return SpatialPredicate.DISTANCE_LESS_THAN_OR_EQUAL;
                 }
                 throw new UnsupportedOperationException("Unsupported comparison operator: " + comparisonOperator.get());
             }
@@ -2758,7 +2752,7 @@ public class LocalExecutionPlanner
                 Symbol buildSymbol,
                 Optional<Symbol> radiusSymbol,
                 OptionalDouble constantRadius,
-                SpatialPredicate spatialRelationshipTest,
+                SpatialPredicate spatialPredicate,
                 Optional<Expression> joinFilter,
                 LocalExecutionPlanContext context)
         {
@@ -2773,7 +2767,7 @@ public class LocalExecutionPlanner
                     radiusSymbol,
                     constantRadius,
                     probeSource.getLayout(),
-                    spatialRelationshipTest,
+                    spatialPredicate,
                     joinFilter,
                     context);
 
@@ -2827,7 +2821,7 @@ public class LocalExecutionPlanner
                 Optional<Symbol> radiusSymbol,
                 OptionalDouble constantRadius,
                 Map<Symbol, Integer> probeLayout,
-                SpatialPredicate spatialRelationshipTest,
+                SpatialPredicate spatialPredicate,
                 Optional<Expression> joinFilter,
                 LocalExecutionPlanContext context)
         {
@@ -2862,7 +2856,7 @@ public class LocalExecutionPlanner
                     radiusChannel,
                     constantRadius,
                     partitionChannel,
-                    spatialRelationshipTest,
+                    spatialPredicate,
                     node.getKdbTree(),
                     filterFunctionFactory,
                     10_000,
