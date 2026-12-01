@@ -3410,6 +3410,63 @@ public class TestNumberOperators
     }
 
     @Test
+    void testMinMaxSkipNaN()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT min(n), max(n), min_by(k, n), max_by(k, n)
+                FROM (VALUES (NUMBER '2', 'two'), (NUMBER 'NaN', 'nan'), (NUMBER '1', 'one')) t(n, k)
+                """))
+                .matches("VALUES (NUMBER '1', NUMBER '2', 'one', 'two')");
+
+        assertThat(assertions.query(
+                """
+                SELECT min(n, 3), max(n, 3)
+                FROM (VALUES NUMBER '2', NUMBER 'NaN', NUMBER '1') t(n)
+                """))
+                .matches("VALUES (ARRAY[NUMBER '1', NUMBER '2', NUMBER 'NaN'], ARRAY[NUMBER '2', NUMBER '1', NUMBER 'NaN'])");
+
+        assertThat(assertions.query(
+                """
+                SELECT
+                    array_min(ARRAY[NUMBER '2', NUMBER 'NaN', NUMBER '1']),
+                    array_max(ARRAY[NUMBER '2', NUMBER 'NaN', NUMBER '1']),
+                    least(NUMBER '2', NUMBER 'NaN', NUMBER '1'),
+                    greatest(NUMBER '2', NUMBER 'NaN', NUMBER '1')
+                """))
+                .matches("VALUES (NUMBER '1', NUMBER '2', NUMBER '1', NUMBER '2')");
+
+        assertThat(assertions.query(
+                """
+                SELECT min(n), max(n)
+                FROM (VALUES NUMBER 'NaN', NUMBER 'NaN') t(n)
+                """))
+                .matches("VALUES (NUMBER 'NaN', NUMBER 'NaN')");
+    }
+
+    @Test
+    void testOrderByNaN()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT
+                    array_agg(n ORDER BY n ASC NULLS FIRST),
+                    array_agg(n ORDER BY n ASC NULLS LAST),
+                    array_agg(n ORDER BY n DESC NULLS FIRST),
+                    array_agg(n ORDER BY n DESC NULLS LAST)
+                FROM (VALUES NUMBER '2', NUMBER 'NaN', NULL, NUMBER '1') t(n)
+                """))
+                .matches(
+                        """
+                        VALUES (
+                            ARRAY[NULL, NUMBER 'NaN', NUMBER '1', NUMBER '2'],
+                            ARRAY[NUMBER '1', NUMBER '2', NUMBER 'NaN', NULL],
+                            ARRAY[NULL, NUMBER '2', NUMBER '1', NUMBER 'NaN'],
+                            ARRAY[NUMBER 'NaN', NUMBER '2', NUMBER '1', NULL])
+                        """);
+    }
+
+    @Test
     void testNullIf()
     {
         assertThat(assertions.function("nullif", "NUMBER '-2'", "NUMBER '-3'"))
