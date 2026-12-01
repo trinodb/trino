@@ -3976,6 +3976,25 @@ public abstract class BaseIcebergConnectorTest
     }
 
     @Test
+    public void testTruncateVarcharStrictRange()
+    {
+        assertUpdate("CREATE TABLE test_truncate_varchar_strict_range (d VARCHAR, b BIGINT) WITH (partitioning = ARRAY['truncate(d, 30)'])");
+        assertUpdate("INSERT INTO test_truncate_varchar_strict_range VALUES ('abcdefghijklmnopqrst', 1), ('abcdefghijklmnopqrstu', 2), ('x', 3)", 3);
+
+        assertThat(query("SELECT b FROM test_truncate_varchar_strict_range WHERE d > 'abcdefghijklmnopqrst'"))
+                .isNotFullyPushedDown(FilterNode.class)
+                .matches("VALUES BIGINT '2', BIGINT '3'");
+        assertThat(query("SELECT b FROM test_truncate_varchar_strict_range WHERE d < 'abcdefghijklmnopqrstu'"))
+                .isNotFullyPushedDown(FilterNode.class)
+                .matches("VALUES BIGINT '1'");
+        assertThat(query("SELECT b FROM test_truncate_varchar_strict_range WHERE d <= 'abcdefghijklmnopqrst'"))
+                .isFullyPushedDown()
+                .matches("VALUES BIGINT '1'");
+
+        assertUpdate("DROP TABLE test_truncate_varchar_strict_range");
+    }
+
+    @Test
     public void testTruncateTextTransform()
     {
         assertUpdate("CREATE TABLE test_truncate_text_transform (d VARCHAR, b BIGINT) WITH (partitioning = ARRAY['truncate(d, 2)'])");
