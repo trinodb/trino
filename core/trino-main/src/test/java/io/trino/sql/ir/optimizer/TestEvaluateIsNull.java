@@ -15,11 +15,16 @@ package io.trino.sql.ir.optimizer;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.MapType;
+import io.trino.spi.type.RowType;
+import io.trino.spi.type.TypeOperators;
 import io.trino.sql.ir.Array;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.In;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
@@ -74,6 +79,29 @@ public class TestEvaluateIsNull
 
         assertThat(optimize(new IsNull(comparison(EQUAL, new Reference(BIGINT, "a"), new Reference(BIGINT, "b")))))
                 .isEqualTo(Optional.of(new Logical(OR, ImmutableList.of(new IsNull(new Reference(BIGINT, "a")), new IsNull(new Reference(BIGINT, "b"))))));
+
+        RowType rowType = RowType.anonymous(ImmutableList.of(BIGINT, BIGINT));
+        assertThat(optimize(new IsNull(comparison(EQUAL, new Reference(rowType, "a"), new Reference(rowType, "b")))))
+                .isEqualTo(Optional.empty());
+
+        ArrayType arrayType = new ArrayType(BIGINT);
+        assertThat(optimize(new IsNull(comparison(EQUAL, new Reference(arrayType, "a"), new Reference(arrayType, "b")))))
+                .isEqualTo(Optional.empty());
+
+        MapType mapType = new MapType(BIGINT, BIGINT, new TypeOperators());
+        assertThat(optimize(new IsNull(comparison(EQUAL, new Reference(mapType, "a"), new Reference(mapType, "b")))))
+                .isEqualTo(Optional.empty());
+
+        assertThat(optimize(new IsNull(comparison(EQUAL, new Row(ImmutableList.of(new Reference(BIGINT, "a"))), new Row(ImmutableList.of(new Constant(BIGINT, 1L)))))))
+                .isEqualTo(Optional.empty());
+
+        assertThat(optimize(new IsNull(new In(new Constant(BIGINT, 1L), ImmutableList.of(new Constant(BIGINT, 2L), new Constant(BIGINT, 3L))))))
+                .isEqualTo(Optional.of(FALSE));
+
+        assertThat(optimize(new IsNull(new In(
+                new Row(ImmutableList.of(new Reference(BIGINT, "a"))),
+                ImmutableList.of(new Row(ImmutableList.of(new Constant(BIGINT, 1L))), new Row(ImmutableList.of(new Constant(BIGINT, 2L))))))))
+                .isEqualTo(Optional.empty());
 
         assertThat(optimize(new IsNull(comparison(IDENTICAL, new Reference(BIGINT, "a"), new Reference(BIGINT, "b")))))
                 .isEqualTo(Optional.of(FALSE));

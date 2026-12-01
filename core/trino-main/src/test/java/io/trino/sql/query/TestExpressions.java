@@ -259,4 +259,58 @@ public class TestExpressions
         assertThat(assertions.query("SELECT IF(x > 0, IF(10 / z > 1, 'v')) FROM (VALUES (CAST(NULL AS integer), 0)) t(x, z)"))
                 .matches("VALUES CAST(NULL AS varchar(1))");
     }
+
+    @Test
+    public void testIsNullOfComparisonWithNestedNull()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT
+                    (r = ROW(1, 2)) IS NULL,
+                    (r <> ROW(1, 2)) IS NULL,
+                    (r IN (ROW(1, 2))) IS NULL,
+                    (r = ROW(1, 2)) IS NOT DISTINCT FROM NULL,
+                    (r = ROW(1, 2)) IS NOT NULL,
+                    (a = ARRAY[2]) IS NULL,
+                    (a <> ARRAY[2]) IS NULL,
+                    (a IN (ARRAY[2])) IS NULL,
+                    (a = ARRAY[2]) IS NOT DISTINCT FROM NULL,
+                    (a = ARRAY[2]) IS NOT NULL,
+                    (m = MAP(ARRAY[1], ARRAY[2])) IS NULL,
+                    (m <> MAP(ARRAY[1], ARRAY[2])) IS NULL,
+                    (m IN (MAP(ARRAY[1], ARRAY[2]))) IS NULL,
+                    (m = MAP(ARRAY[1], ARRAY[2])) IS NOT DISTINCT FROM NULL,
+                    (m = MAP(ARRAY[1], ARRAY[2])) IS NOT NULL
+                FROM (VALUES (ROW(1, CAST(NULL AS integer)), ARRAY[CAST(NULL AS integer)], MAP(ARRAY[1], ARRAY[CAST(NULL AS integer)]))) t(r, a, m)
+                """))
+                .matches("VALUES (true, true, true, true, false, true, true, true, true, false, true, true, true, true, false)");
+    }
+
+    @Test
+    public void testFilterOnIsNullOfComparisonWithNestedNull()
+    {
+        assertThat(assertions.query("SELECT x FROM (VALUES (1, ROW(1, CAST(NULL AS integer)))) t(x, r) WHERE (r = ROW(1, 2)) IS NULL"))
+                .matches("VALUES 1");
+        assertThat(assertions.query("SELECT x FROM (VALUES (1, ARRAY[CAST(NULL AS integer)])) t(x, a) WHERE (a = ARRAY[2]) IS NULL"))
+                .matches("VALUES 1");
+        assertThat(assertions.query("SELECT x FROM (VALUES (1, MAP(ARRAY[1], ARRAY[CAST(NULL AS integer)]))) t(x, m) WHERE (m = MAP(ARRAY[1], ARRAY[2])) IS NULL"))
+                .matches("VALUES 1");
+    }
+
+    @Test
+    public void testCoalesceOfComparisonWithNestedNull()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT
+                    coalesce(ROW(x, y) = ROW(1, 2), true),
+                    coalesce(ROW(x, y) IN (ROW(1, 2), ROW(3, 4)), true),
+                    coalesce(ARRAY[x, y] = ARRAY[1, 2], true),
+                    coalesce(ARRAY[x, y] IN (ARRAY[1, 2], ARRAY[3, 4]), true),
+                    coalesce(MAP(ARRAY[x], ARRAY[y]) = MAP(ARRAY[1], ARRAY[2]), true),
+                    coalesce(MAP(ARRAY[x], ARRAY[y]) IN (MAP(ARRAY[1], ARRAY[2]), MAP(ARRAY[3], ARRAY[4])), true)
+                FROM (VALUES (1, CAST(NULL AS integer))) t(x, y)
+                """))
+                .matches("VALUES (true, true, true, true, true, true)");
+    }
 }
