@@ -38,6 +38,7 @@ import java.util.Arrays;
 import java.util.stream.LongStream;
 
 import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.trino.spi.function.OperatorType.COMPARISON_UNORDERED_FIRST;
 import static io.trino.spi.function.OperatorType.COMPARISON_UNORDERED_LAST;
 import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.function.OperatorType.IDENTICAL;
@@ -486,6 +487,84 @@ public class NumberType
             @FlatVariableOffset int rightVariableSizeOffset)
     {
         return -comparisonOperator(rightFixedSizeSlice, rightFixedSizeOffset, rightVariableSizeSlice, rightVariableSizeOffset, leftBlock, leftPosition);
+    }
+
+    @ScalarOperator(COMPARISON_UNORDERED_FIRST)
+    private static long comparisonUnorderedFirstOperator(TrinoNumber left, TrinoNumber right)
+    {
+        boolean leftNaN = left.isNaN();
+        boolean rightNaN = right.isNaN();
+        if (leftNaN || rightNaN) {
+            return Boolean.compare(rightNaN, leftNaN);
+        }
+        return compareNaNLast(left, right);
+    }
+
+    @ScalarOperator(COMPARISON_UNORDERED_FIRST)
+    private static long comparisonUnorderedFirstOperator(@BlockPosition VariableWidthBlock leftBlock, @BlockIndex int leftPosition, @BlockPosition VariableWidthBlock rightBlock, @BlockIndex int rightPosition)
+    {
+        boolean leftNaN = isNaN(leftBlock, leftPosition);
+        boolean rightNaN = isNaN(rightBlock, rightPosition);
+        if (leftNaN || rightNaN) {
+            return Boolean.compare(rightNaN, leftNaN);
+        }
+        return compareNaNLast(leftBlock, leftPosition, rightBlock, rightPosition);
+    }
+
+    @ScalarOperator(COMPARISON_UNORDERED_FIRST)
+    private static long comparisonUnorderedFirstOperator(
+            @FlatFixed byte[] leftFixedSizeSlice,
+            @FlatFixedOffset int leftFixedSizeOffset,
+            @FlatVariableWidth byte[] leftVariableSizeSlice,
+            @FlatVariableOffset int leftVariableSizeOffset,
+            @FlatFixed byte[] rightFixedSizeSlice,
+            @FlatFixedOffset int rightFixedSizeOffset,
+            @FlatVariableWidth byte[] rightVariableSizeSlice,
+            @FlatVariableOffset int rightVariableSizeOffset)
+    {
+        boolean leftNaN = isNaN(leftFixedSizeSlice, leftFixedSizeOffset, leftVariableSizeSlice, leftVariableSizeOffset);
+        boolean rightNaN = isNaN(rightFixedSizeSlice, rightFixedSizeOffset, rightVariableSizeSlice, rightVariableSizeOffset);
+        if (leftNaN || rightNaN) {
+            return Boolean.compare(rightNaN, leftNaN);
+        }
+        return comparisonOperator(
+                leftFixedSizeSlice,
+                leftFixedSizeOffset,
+                leftVariableSizeSlice,
+                leftVariableSizeOffset,
+                rightFixedSizeSlice,
+                rightFixedSizeOffset,
+                rightVariableSizeSlice,
+                rightVariableSizeOffset);
+    }
+
+    @ScalarOperator(COMPARISON_UNORDERED_FIRST)
+    private static long comparisonUnorderedFirstOperator(
+            @FlatFixed byte[] leftFixedSizeSlice,
+            @FlatFixedOffset int leftFixedSizeOffset,
+            @FlatVariableWidth byte[] leftVariableSizeSlice,
+            @FlatVariableOffset int leftVariableSizeOffset,
+            @BlockPosition VariableWidthBlock rightBlock,
+            @BlockIndex int rightPosition)
+    {
+        boolean leftNaN = isNaN(leftFixedSizeSlice, leftFixedSizeOffset, leftVariableSizeSlice, leftVariableSizeOffset);
+        boolean rightNaN = isNaN(rightBlock, rightPosition);
+        if (leftNaN || rightNaN) {
+            return Boolean.compare(rightNaN, leftNaN);
+        }
+        return comparisonOperator(leftFixedSizeSlice, leftFixedSizeOffset, leftVariableSizeSlice, leftVariableSizeOffset, rightBlock, rightPosition);
+    }
+
+    @ScalarOperator(COMPARISON_UNORDERED_FIRST)
+    private static long comparisonUnorderedFirstOperator(
+            @BlockPosition VariableWidthBlock leftBlock,
+            @BlockIndex int leftPosition,
+            @FlatFixed byte[] rightFixedSizeSlice,
+            @FlatFixedOffset int rightFixedSizeOffset,
+            @FlatVariableWidth byte[] rightVariableSizeSlice,
+            @FlatVariableOffset int rightVariableSizeOffset)
+    {
+        return -comparisonUnorderedFirstOperator(rightFixedSizeSlice, rightFixedSizeOffset, rightVariableSizeSlice, rightVariableSizeOffset, leftBlock, leftPosition);
     }
 
     private static int compareNaNLast(TrinoNumber left, TrinoNumber right)
