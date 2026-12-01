@@ -127,38 +127,41 @@ public class TransformQuantifiedComparisonApplyToCorrelatedJoin
 
             List<Expression> outputColumnReferences = ImmutableList.of(outputColumn.toSymbolReference());
 
+            ImmutableMap.Builder<Symbol, Aggregation> aggregations = ImmutableMap.builder();
+            aggregations
+                    .put(minValue, new Aggregation(
+                            metadata.resolveBuiltinFunction(getCharVarcharCoercion(session), "min", ImmutableList.of(outputColumnType)),
+                            outputColumnReferences,
+                            false,
+                            Optional.empty(),
+                            Optional.empty(),
+                            Optional.empty()))
+                    .put(maxValue, new Aggregation(
+                            metadata.resolveBuiltinFunction(getCharVarcharCoercion(session), "max", ImmutableList.of(outputColumnType)),
+                            outputColumnReferences,
+                            false,
+                            Optional.empty(),
+                            Optional.empty(),
+                            Optional.empty()))
+                    .put(countAllValue, new Aggregation(
+                            metadata.resolveBuiltinFunction(getCharVarcharCoercion(session), "count", ImmutableList.of()),
+                            ImmutableList.of(),
+                            false,
+                            Optional.empty(),
+                            Optional.empty(),
+                            Optional.empty()))
+                    .put(countNonNullValue, new Aggregation(
+                            metadata.resolveBuiltinFunction(getCharVarcharCoercion(session), "count", ImmutableList.of(outputColumnType)),
+                            outputColumnReferences,
+                            false,
+                            Optional.empty(),
+                            Optional.empty(),
+                            Optional.empty()));
+
             subqueryPlan = singleAggregation(
                     idAllocator.getNextId(),
                     subqueryPlan,
-                    ImmutableMap.of(
-                            minValue, new Aggregation(
-                                    metadata.resolveBuiltinFunction(getCharVarcharCoercion(session), "min", ImmutableList.of(outputColumnType)),
-                                    outputColumnReferences,
-                                    false,
-                                    Optional.empty(),
-                                    Optional.empty(),
-                                    Optional.empty()),
-                            maxValue, new Aggregation(
-                                    metadata.resolveBuiltinFunction(getCharVarcharCoercion(session), "max", ImmutableList.of(outputColumnType)),
-                                    outputColumnReferences,
-                                    false,
-                                    Optional.empty(),
-                                    Optional.empty(),
-                                    Optional.empty()),
-                            countAllValue, new Aggregation(
-                                    metadata.resolveBuiltinFunction(getCharVarcharCoercion(session), "count", ImmutableList.of()),
-                                    ImmutableList.of(),
-                                    false,
-                                    Optional.empty(),
-                                    Optional.empty(),
-                                    Optional.empty()),
-                            countNonNullValue, new Aggregation(
-                                    metadata.resolveBuiltinFunction(getCharVarcharCoercion(session), "count", ImmutableList.of(outputColumnType)),
-                                    outputColumnReferences,
-                                    false,
-                                    Optional.empty(),
-                                    Optional.empty(),
-                                    Optional.empty())),
+                    aggregations.buildOrThrow(),
                     globalAggregation());
 
             PlanNode join = new CorrelatedJoinNode(
