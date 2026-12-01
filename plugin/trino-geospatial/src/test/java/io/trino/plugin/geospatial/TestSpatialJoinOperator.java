@@ -681,6 +681,34 @@ public class TestSpatialJoinOperator
         assertOperatorEquals(joinOperatorFactory, driverContext, pages.build(), expected);
     }
 
+    @Test
+    public void testDistributedDistanceJoinAcrossPartitions()
+    {
+        TaskContext taskContext = createTaskContext();
+        DriverContext driverContext = taskContext.addPipelineContext(0, true, true, true).addDriverContext();
+
+        // Build rows are assigned to every partition their envelope expanded by the radius reaches
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR, DOUBLE, INTEGER))
+                .row(stGeometryFromText(Slices.utf8Slice("POLYGON ((4 4, 5 4, 5 5, 4 5, 4 4))")), "box", 2.0, 2)
+                .row(stGeometryFromText(Slices.utf8Slice("POLYGON ((4 4, 5 4, 5 5, 4 5, 4 4))")), "box", 2.0, 0)
+                .row(stPoint(5.5, 5), "point", 0.9, 2)
+                .row(stPoint(5.5, 5), "point", 0.9, 0);
+        RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR, INTEGER))
+                // envelope disjoint from the box, but within its radius
+                .row(stGeometryFromText(Slices.utf8Slice("POLYGON ((6.5 4.5, 7 4.5, 7 5, 6.5 5, 6.5 4.5))")), "near_box", 0)
+                // spans two partitions, as the point within the radius does
+                .row(stGeometryFromText(Slices.utf8Slice("POLYGON ((5.8 4.6, 6.2 4.6, 6.2 5.4, 5.8 5.4, 5.8 4.6))")), "near_point", 2)
+                .row(stGeometryFromText(Slices.utf8Slice("POLYGON ((5.8 4.6, 6.2 4.6, 6.2 5.4, 5.8 5.4, 5.8 4.6))")), "near_point", 0);
+
+        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, DISTANCE_LESS_THAN_OR_EQUAL, OptionalInt.of(2), OptionalInt.of(3), Optional.of(KDB_TREE_JSON), Optional.empty(), buildPages);
+        OperatorFactory joinOperatorFactory = new SpatialJoinOperatorFactory(2, new PlanNodeId("test"), INNER, probePages.getTypes(), Ints.asList(1), 0, OptionalInt.of(2), pagesSpatialIndexFactory);
+        assertOperatorEquals(joinOperatorFactory, driverContext, probePages.build(), resultBuilder(ImmutableList.of(VARCHAR, VARCHAR))
+                .row("near_box", "box")
+                .row("near_point", "box")
+                .row("near_point", "point")
+                .build());
+    }
+
     private PagesSpatialIndexFactory buildIndex(DriverContext driverContext, SpatialPredicate spatialPredicate, OptionalInt radiusChannel, Optional<InternalJoinFilterFunction> filterFunction, RowPagesBuilder buildPages)
     {
         return buildIndex(driverContext, spatialPredicate, radiusChannel, OptionalInt.empty(), Optional.empty(), filterFunction, buildPages);
