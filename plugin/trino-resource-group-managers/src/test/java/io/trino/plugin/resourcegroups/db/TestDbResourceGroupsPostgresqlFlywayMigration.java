@@ -13,17 +13,13 @@
  */
 package io.trino.plugin.resourcegroups.db;
 
-import org.testcontainers.containers.JdbcDatabaseContainer;
-import org.testcontainers.postgresql.PostgreSQLContainer;
+import static io.trino.plugin.resourcegroups.db.TestingResourceGroupsDatabase.DatabaseType.POSTGRESQL;
 
 public class TestDbResourceGroupsPostgresqlFlywayMigration
         extends BaseTestDbResourceGroupsFlywayMigration
 {
-    @Override
-    protected final JdbcDatabaseContainer<?> startContainer()
+    public TestDbResourceGroupsPostgresqlFlywayMigration()
     {
-        JdbcDatabaseContainer<?> container = new PostgreSQLContainer("postgres:18");
-        container.start();
-        return container;
+        super(POSTGRESQL);
     }
 }
