@@ -13,6 +13,7 @@
  */
 package io.trino.execution.scheduler.faulttolerant;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableListMultimap;
@@ -32,6 +33,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -60,6 +62,8 @@ class ArbitraryDistributionSplitAssigner
     private final long maxTargetPartitionSizeInBytes;
     private final long standardSplitSizeInBytes;
     private final int maxTaskSplitCount;
+    // the number of partitions the stage is spread over before partitions are filled up to the target size; 1 disables spreading
+    private final int minTaskCount;
     private final StableHostAddressProvider stableHostAddressProvider;
 
     private int nextPartitionId;
@@ -67,7 +71,7 @@ class ArbitraryDistributionSplitAssigner
     private long targetPartitionSizeInBytes;
     private long roundedTargetPartitionSizeInBytes;
     private final List<PartitionAssignment> allAssignments = new ArrayList<>();
-    private final Map<NodeRequirements, PartitionAssignment> openAssignments = new HashMap<>();
+    private final Map<NodeRequirements, List<PartitionAssignment>> openAssignments = new HashMap<>();
 
     private final Set<PlanNodeId> completedSources = new HashSet<>();
 
@@ -84,6 +88,7 @@ class ArbitraryDistributionSplitAssigner
             long maxTargetPartitionSizeInBytes,
             long standardSplitSizeInBytes,
             int maxTaskSplitCount,
+            int minTaskCount,
             StableHostAddressProvider stableHostAddressProvider)
     {
         this.catalogRequirement = requireNonNull(catalogRequirement, "catalogRequirement is null");
@@ -99,6 +104,8 @@ class ArbitraryDistributionSplitAssigner
         this.maxTargetPartitionSizeInBytes = maxTargetPartitionSizeInBytes;
         this.standardSplitSizeInBytes = standardSplitSizeInBytes;
         this.maxTaskSplitCount = maxTaskSplitCount;
+        checkArgument(minTaskCount > 0, "minTaskCount must be positive: %s", minTaskCount);
+        this.minTaskCount = minTaskCount;
         this.stableHostAddressProvider = requireNonNull(stableHostAddressProvider, "stableHostAddressProvider is null");
 
         this.targetPartitionSizeInBytes = minTargetPartitionSizeInBytes;
@@ -254,8 +261,10 @@ class ArbitraryDistributionSplitAssigner
                 assignment.sealPartition(0);
             }
             else {
-                for (PartitionAssignment partitionAssignment : openAssignments.values()) {
-                    closePartition(assignment, partitionAssignment);
+                for (List<PartitionAssignment> openPartitions : openAssignments.values()) {
+                    for (PartitionAssignment partitionAssignment : openPartitions) {
+                        closePartition(assignment, partitionAssignment);
+                    }
                 }
                 openAssignments.clear();
             }
@@ -269,23 +278,57 @@ class ArbitraryDistributionSplitAssigner
 
     private PartitionAssignment selectPartition(AssignmentResult.Builder assignment, NodeRequirements nodeRequirements, long splitSizeInBytes)
     {
-        PartitionAssignment partitionAssignment = openAssignments.get(nodeRequirements);
-        if (partitionAssignment != null && partitionAssignment.canAccept(splitSizeInBytes, roundedTargetPartitionSizeInBytes, maxTaskSplitCount)) {
-            return partitionAssignment;
+        List<PartitionAssignment> openPartitions = openAssignments.computeIfAbsent(nodeRequirements, _ -> new ArrayList<>());
+        boolean spreading = allAssignments.size() < minTaskCount;
+        Optional<PartitionAssignment> openPartition = selectOpenPartition(openPartitions, splitSizeInBytes, roundedTargetPartitionSizeInBytes, maxTaskSplitCount, spreading, standardSplitSizeInBytes);
+        if (openPartition.isPresent()) {
+            return openPartition.get();
         }
-        if (partitionAssignment != null) {
-            closePartition(assignment, partitionAssignment);
-            openAssignments.remove(nodeRequirements);
-            recordFullPartition();
+        // open partitions which cannot accept the split are full
+        Iterator<PartitionAssignment> iterator = openPartitions.iterator();
+        while (iterator.hasNext()) {
+            PartitionAssignment partitionAssignment = iterator.next();
+            if (!partitionAssignment.canAccept(splitSizeInBytes, roundedTargetPartitionSizeInBytes, maxTaskSplitCount)) {
+                closePartition(assignment, partitionAssignment);
+                iterator.remove();
+                recordFullPartition();
+            }
         }
-        return createPartition(assignment, nodeRequirements);
+        return createPartition(assignment, nodeRequirements, openPartitions);
     }
 
-    private PartitionAssignment createPartition(AssignmentResult.Builder assignment, NodeRequirements nodeRequirements)
+    /**
+     * Selects the open partition to assign a split to: the least loaded one which can accept the split, the first one on a tie.
+     * Returns empty if the split goes to a new partition, either because no open partition can accept the split, or because
+     * the stage is spreading and the least loaded open partition already holds a standard split worth of data.
+     */
+    @VisibleForTesting
+    static Optional<PartitionAssignment> selectOpenPartition(
+            List<PartitionAssignment> openPartitions,
+            long splitSizeInBytes,
+            long targetPartitionSizeInBytes,
+            int maxTaskSplitCount,
+            boolean spreading,
+            long standardSplitSizeInBytes)
+    {
+        PartitionAssignment leastLoaded = null;
+        for (PartitionAssignment partitionAssignment : openPartitions) {
+            if (partitionAssignment.canAccept(splitSizeInBytes, targetPartitionSizeInBytes, maxTaskSplitCount)
+                    && (leastLoaded == null || partitionAssignment.getAssignedDataSizeInBytes() < leastLoaded.getAssignedDataSizeInBytes())) {
+                leastLoaded = partitionAssignment;
+            }
+        }
+        if (leastLoaded == null || (spreading && leastLoaded.getAssignedDataSizeInBytes() >= standardSplitSizeInBytes)) {
+            return Optional.empty();
+        }
+        return Optional.of(leastLoaded);
+    }
+
+    private PartitionAssignment createPartition(AssignmentResult.Builder assignment, NodeRequirements nodeRequirements, List<PartitionAssignment> openPartitions)
     {
         PartitionAssignment partitionAssignment = new PartitionAssignment(nextPartitionId++);
         allAssignments.add(partitionAssignment);
-        openAssignments.put(nodeRequirements, partitionAssignment);
+        openPartitions.add(partitionAssignment);
         assignment.addPartition(new Partition(
                 partitionAssignment.getPartitionId(),
                 nodeRequirements));
@@ -346,6 +389,7 @@ class ArbitraryDistributionSplitAssigner
                 .add("maxTargetPartitionSizeInBytes", maxTargetPartitionSizeInBytes)
                 .add("standardSplitSizeInBytes", standardSplitSizeInBytes)
                 .add("maxTaskSplitCount", maxTaskSplitCount)
+                .add("minTaskCount", minTaskCount)
                 .add("nextPartitionId", nextPartitionId)
                 .add("adaptiveCounter", adaptiveCounter)
                 .add("targetPartitionSizeInBytes", targetPartitionSizeInBytes)
@@ -364,19 +408,22 @@ class ArbitraryDistributionSplitAssigner
     private long rank(HostAddress address)
     {
         // The node-to-split map can have two entries for this address: one for remotely accessible splits and one for non remotely accessible splits.
-        PartitionAssignment flexEntry = openAssignments.get(new NodeRequirements(catalogRequirement, Optional.of(address), true));
-        PartitionAssignment rigidEntry = openAssignments.get(new NodeRequirements(catalogRequirement, Optional.of(address), false));
-        if (flexEntry == null && rigidEntry == null) {
+        List<PartitionAssignment> flexEntries = openAssignments.getOrDefault(new NodeRequirements(catalogRequirement, Optional.of(address), true), ImmutableList.of());
+        List<PartitionAssignment> rigidEntries = openAssignments.getOrDefault(new NodeRequirements(catalogRequirement, Optional.of(address), false), ImmutableList.of());
+        if (flexEntries.isEmpty() && rigidEntries.isEmpty()) {
             return -1; // Most desirable: an unassigned node.
         }
         // The more data assigned to this node, the less desirable it is.
-        if (flexEntry == null) {
-            return rigidEntry.getAssignedDataSizeInBytes();
+        return assignedDataSizeInBytes(flexEntries) + assignedDataSizeInBytes(rigidEntries);
+    }
+
+    private static long assignedDataSizeInBytes(List<PartitionAssignment> partitionAssignments)
+    {
+        long result = 0;
+        for (PartitionAssignment partitionAssignment : partitionAssignments) {
+            result += partitionAssignment.getAssignedDataSizeInBytes();
         }
-        if (rigidEntry == null) {
-            return flexEntry.getAssignedDataSizeInBytes();
-        }
-        return flexEntry.getAssignedDataSizeInBytes() + rigidEntry.getAssignedDataSizeInBytes();
+        return result;
     }
 
     private NodeRequirements getNodeRequirements(Split split)
@@ -408,14 +455,15 @@ class ArbitraryDistributionSplitAssigner
         return round(((split.getSplitWeight().getRawValue() * 1.0) / SplitWeight.standard().getRawValue()) * standardSplitSizeInBytes);
     }
 
-    private static class PartitionAssignment
+    @VisibleForTesting
+    static class PartitionAssignment
     {
         private final int partitionId;
         private long assignedDataSizeInBytes;
         private int assignedSplitCount;
         private boolean full;
 
-        private PartitionAssignment(int partitionId)
+        PartitionAssignment(int partitionId)
         {
             this.partitionId = partitionId;
         }

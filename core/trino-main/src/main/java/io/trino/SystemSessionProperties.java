@@ -176,6 +176,7 @@ public final class SystemSessionProperties
     public static final String FAULT_TOLERANT_EXECUTION_ARBITRARY_DISTRIBUTION_COMPUTE_TASK_TARGET_SIZE_GROWTH_FACTOR = "fault_tolerant_execution_arbitrary_distribution_compute_task_target_size_growth_factor";
     public static final String FAULT_TOLERANT_EXECUTION_ARBITRARY_DISTRIBUTION_COMPUTE_TASK_TARGET_SIZE_MIN = "fault_tolerant_execution_arbitrary_distribution_compute_task_target_size_min";
     public static final String FAULT_TOLERANT_EXECUTION_ARBITRARY_DISTRIBUTION_COMPUTE_TASK_TARGET_SIZE_MAX = "fault_tolerant_execution_arbitrary_distribution_compute_task_target_size_max";
+    public static final String FAULT_TOLERANT_EXECUTION_ARBITRARY_DISTRIBUTION_SPREAD_SMALL_STAGES_ENABLED = "fault_tolerant_execution_arbitrary_distribution_spread_small_stages_enabled";
     public static final String FAULT_TOLERANT_EXECUTION_ARBITRARY_DISTRIBUTION_WRITE_TASK_TARGET_SIZE_GROWTH_PERIOD = "fault_tolerant_execution_arbitrary_distribution_write_task_target_size_growth_period";
     public static final String FAULT_TOLERANT_EXECUTION_ARBITRARY_DISTRIBUTION_WRITE_TASK_TARGET_SIZE_GROWTH_FACTOR = "fault_tolerant_execution_arbitrary_distribution_write_task_target_size_growth_factor";
     public static final String FAULT_TOLERANT_EXECUTION_ARBITRARY_DISTRIBUTION_WRITE_TASK_TARGET_SIZE_MIN = "fault_tolerant_execution_arbitrary_distribution_write_task_target_size_min";
@@ -897,6 +898,11 @@ public final class SystemSessionProperties
                         FAULT_TOLERANT_EXECUTION_ARBITRARY_DISTRIBUTION_COMPUTE_TASK_TARGET_SIZE_MAX,
                         "Max target input size for non-writer task of arbitrary distribution of fault-tolerant execution",
                         queryManagerConfig.getFaultTolerantExecutionArbitraryDistributionComputeTaskTargetSizeMax(),
+                        true),
+                booleanProperty(
+                        FAULT_TOLERANT_EXECUTION_ARBITRARY_DISTRIBUTION_SPREAD_SMALL_STAGES_ENABLED,
+                        "Spread small non-writer stages of arbitrary distribution of fault-tolerant execution over the worker nodes",
+                        queryManagerConfig.isFaultTolerantExecutionArbitraryDistributionSpreadSmallStagesEnabled(),
                         true),
                 integerProperty(
                         FAULT_TOLERANT_EXECUTION_ARBITRARY_DISTRIBUTION_WRITE_TASK_TARGET_SIZE_GROWTH_PERIOD,
@@ -1843,6 +1849,11 @@ public final class SystemSessionProperties
     public static DataSize getFaultTolerantExecutionArbitraryDistributionComputeTaskTargetSizeMax(Session session)
     {
         return session.getSystemProperty(FAULT_TOLERANT_EXECUTION_ARBITRARY_DISTRIBUTION_COMPUTE_TASK_TARGET_SIZE_MAX, DataSize.class);
+    }
+
+    public static boolean isFaultTolerantExecutionArbitraryDistributionSpreadSmallStagesEnabled(Session session)
+    {
+        return session.getSystemProperty(FAULT_TOLERANT_EXECUTION_ARBITRARY_DISTRIBUTION_SPREAD_SMALL_STAGES_ENABLED, Boolean.class);
     }
 
     public static int getFaultTolerantExecutionArbitraryDistributionWriteTaskTargetSizeGrowthPeriod(Session session)

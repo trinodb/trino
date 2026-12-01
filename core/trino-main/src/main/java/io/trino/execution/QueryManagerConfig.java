@@ -133,6 +133,7 @@ public class QueryManagerConfig
     private double faultTolerantExecutionArbitraryDistributionComputeTaskTargetSizeGrowthFactor = 1.26;
     private DataSize faultTolerantExecutionArbitraryDistributionComputeTaskTargetSizeMin = DataSize.of(512, MEGABYTE);
     private DataSize faultTolerantExecutionArbitraryDistributionComputeTaskTargetSizeMax = DataSize.of(50, GIGABYTE);
+    private boolean faultTolerantExecutionArbitraryDistributionSpreadSmallStagesEnabled = true;
 
     private int faultTolerantExecutionArbitraryDistributionWriteTaskTargetSizeGrowthPeriod = 64;
     private double faultTolerantExecutionArbitraryDistributionWriteTaskTargetSizeGrowthFactor = 1.26;
@@ -885,6 +886,19 @@ public class QueryManagerConfig
     public QueryManagerConfig setFaultTolerantExecutionArbitraryDistributionComputeTaskTargetSizeMax(DataSize faultTolerantExecutionArbitraryDistributionComputeTaskTargetSizeMax)
     {
         this.faultTolerantExecutionArbitraryDistributionComputeTaskTargetSizeMax = faultTolerantExecutionArbitraryDistributionComputeTaskTargetSizeMax;
+        return this;
+    }
+
+    public boolean isFaultTolerantExecutionArbitraryDistributionSpreadSmallStagesEnabled()
+    {
+        return faultTolerantExecutionArbitraryDistributionSpreadSmallStagesEnabled;
+    }
+
+    @Config("fault-tolerant-execution-arbitrary-distribution-spread-small-stages-enabled")
+    @ConfigDescription("Spread small non-writer stages of arbitrary distribution of fault-tolerant execution over the worker nodes")
+    public QueryManagerConfig setFaultTolerantExecutionArbitraryDistributionSpreadSmallStagesEnabled(boolean faultTolerantExecutionArbitraryDistributionSpreadSmallStagesEnabled)
+    {
+        this.faultTolerantExecutionArbitraryDistributionSpreadSmallStagesEnabled = faultTolerantExecutionArbitraryDistributionSpreadSmallStagesEnabled;
         return this;
     }
 

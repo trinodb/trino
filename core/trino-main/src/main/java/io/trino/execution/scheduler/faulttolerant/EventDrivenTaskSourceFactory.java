@@ -13,6 +13,7 @@
  */
 package io.trino.execution.scheduler.faulttolerant;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSetMultimap;
 import com.google.inject.Inject;
@@ -31,10 +32,13 @@ import io.trino.sql.planner.MergePartitioningHandle;
 import io.trino.sql.planner.PartitioningHandle;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.SplitSourceFactory;
+import io.trino.sql.planner.plan.MergeWriterNode;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.RemoteSourceNode;
+import io.trino.sql.planner.plan.TableExecuteNode;
+import io.trino.sql.planner.plan.TableWriterNode;
 
 import java.util.Map;
 import java.util.Optional;
@@ -60,6 +64,7 @@ import static io.trino.SystemSessionProperties.getFaultTolerantExecutionHashDist
 import static io.trino.SystemSessionProperties.getFaultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio;
 import static io.trino.SystemSessionProperties.getFaultTolerantExecutionMaxTaskSplitCount;
 import static io.trino.SystemSessionProperties.getFaultTolerantExecutionStandardSplitSize;
+import static io.trino.SystemSessionProperties.isFaultTolerantExecutionArbitraryDistributionSpreadSmallStagesEnabled;
 import static io.trino.sql.planner.SystemPartitioningHandle.COORDINATOR_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
@@ -67,7 +72,9 @@ import static io.trino.sql.planner.SystemPartitioningHandle.SCALED_WRITER_HASH_D
 import static io.trino.sql.planner.SystemPartitioningHandle.SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SOURCE_DISTRIBUTION;
+import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPLICATE;
+import static java.lang.Math.max;
 import static java.lang.Math.round;
 import static java.lang.StrictMath.toIntExact;
 import static java.util.Objects.requireNonNull;
@@ -213,6 +220,12 @@ public class EventDrivenTaskSourceFactory
                 arbitraryDistributionWriteTaskTargetSizeInBytesMin);
 
         if (partitioning.equals(FIXED_ARBITRARY_DISTRIBUTION) || partitioning.equals(SOURCE_DISTRIBUTION)) {
+            // Writers can use ordinary arbitrary partitioning (for example, when writer scaling is disabled).
+            boolean spreadSmallStages = isFaultTolerantExecutionArbitraryDistributionSpreadSmallStagesEnabled(session)
+                    && searchFrom(fragment.getRoot())
+                    .whereIsInstanceOfAny(TableWriterNode.class, TableExecuteNode.class, MergeWriterNode.class)
+                    .findFirst()
+                    .isEmpty();
             return new ArbitraryDistributionSplitAssigner(
                     partitioning.getCatalogHandle(),
                     partitionedSources,
@@ -223,6 +236,7 @@ public class EventDrivenTaskSourceFactory
                     arbitraryDistributionComputeTaskTargetSizeInBytesMax,
                     standardSplitSizeInBytes,
                     maxArbitraryDistributionTaskSplitCount,
+                    arbitraryDistributionComputeTaskMinCount(spreadSmallStages, nodeManager.getAllNodes().activeNodes()),
                     stableHostAddressProvider);
         }
 
@@ -237,6 +251,7 @@ public class EventDrivenTaskSourceFactory
                     arbitraryDistributionWriteTaskTargetSizeInBytesMax,
                     standardSplitSizeInBytes,
                     maxArbitraryDistributionTaskSplitCount,
+                    1,
                     stableHostAddressProvider);
         }
         if (partitioning.equals(FIXED_HASH_DISTRIBUTION)) {
@@ -268,5 +283,17 @@ public class EventDrivenTaskSourceFactory
 
         // other partitioning handles are not expected to be set as a fragment partitioning
         throw new IllegalArgumentException("Unexpected partitioning: " + partitioning);
+    }
+
+    @VisibleForTesting
+    static int arbitraryDistributionComputeTaskMinCount(boolean spreadSmallStagesEnabled, Set<InternalNode> activeNodes)
+    {
+        if (!spreadSmallStagesEnabled) {
+            return 1;
+        }
+        long workerCount = activeNodes.stream()
+                .filter(node -> !node.isCoordinator())
+                .count();
+        return toIntExact(max(1, workerCount));
     }
 }

@@ -265,6 +265,17 @@ properties only apply to a `TASK` retry policy.
   - Maximum target input [data size](prop-type-data-size) for each non-writer
     task of arbitrary distribution of fault-tolerant execution.
   - `50GB`
+* - `fault-tolerant-execution-arbitrary-distribution-spread-small-stages-enabled`
+  - Spread non-writer stages of arbitrary distribution over up to one task per
+    worker node, as long as there are enough splits for each task to get at
+    least `fault-tolerant-execution-standard-split-size` of input data. When
+    disabled, a stage gets a task per target task size of input data, so a
+    stage smaller than the target task size is processed by a single task.
+
+    May be overridden for the current session with the
+    `fault_tolerant_execution_arbitrary_distribution_spread_small_stages_enabled`
+    [session property](session-properties-definition).
+  - `true`
 * - `fault-tolerant-execution-arbitrary-distribution-write-task-target-size-growth-period`
   - The number of tasks created for any given writer stage of arbitrary
     distribution before task size is increased.
