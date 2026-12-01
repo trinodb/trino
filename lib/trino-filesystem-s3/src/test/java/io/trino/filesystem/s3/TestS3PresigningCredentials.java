@@ -32,6 +32,8 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -49,19 +51,27 @@ class TestS3PresigningCredentials
     private static final Clock CLOCK = Clock.fixed(NOW, UTC);
 
     @Test
-    void testReuseUntilRequestedLifetimeExceedsRemainingValidity()
+    void testRefreshOnlyWhenProviderCredentialsDoNotCoverLifetime()
             throws Exception
     {
         AtomicInteger calls = new AtomicInteger();
         AwsSessionCredentials first = session("first", NOW.plusSeconds(3600));
-        AwsSessionCredentials second = session("second", NOW.plusSeconds(7200));
-        S3PresigningCredentials credentials = new S3PresigningCredentials(() -> calls.incrementAndGet() == 1 ? first : second, CLOCK);
+        AwsSessionCredentials refreshed = session("refreshed", NOW.plusSeconds(7200));
+        // The provider keeps returning its own credentials, except for the refresh, which is the fourth call
+        S3PresigningCredentials credentials = new S3PresigningCredentials(() -> calls.incrementAndGet() == 4 ? refreshed : first, CLOCK);
         assertThat(credentials.resolve(Duration.ofMinutes(30))).isSameAs(first);
         assertThat(credentials.resolve(Duration.ofMinutes(60))).isSameAs(first);
-        assertThat(calls.get()).isEqualTo(1);
-        assertThat(credentials.resolve(Duration.ofMinutes(60).plusNanos(1))).isSameAs(second);
-        assertThat(credentials.resolve(Duration.ofMinutes(30))).isSameAs(second);
         assertThat(calls.get()).isEqualTo(2);
+
+        assertThat(credentials.resolve(Duration.ofMinutes(60).plusNanos(1))).isSameAs(refreshed);
+        assertThat(calls.get()).isEqualTo(4);
+
+        // The refreshed credentials are reused without another refresh
+        assertThat(credentials.resolve(Duration.ofMinutes(60).plusNanos(1))).isSameAs(refreshed);
+        assertThat(calls.get()).isEqualTo(5);
+
+        // The provider's own credentials are used again while they cover the lifetime
+        assertThat(credentials.resolve(Duration.ofMinutes(30))).isSameAs(first);
     }
 
     @Test
@@ -151,10 +161,15 @@ class TestS3PresigningCredentials
     void testConcurrentRefreshIsShared()
             throws Exception
     {
-        AtomicInteger calls = new AtomicInteger();
+        // The first resolution in each thread returns credentials too short for the URI, so any later one is a refresh
+        Set<Thread> resolved = ConcurrentHashMap.newKeySet();
+        AtomicInteger refreshes = new AtomicInteger();
         S3PresigningCredentials credentials = new S3PresigningCredentials(() -> {
-            calls.incrementAndGet();
-            return session("shared", NOW.plusSeconds(3600));
+            if (resolved.add(Thread.currentThread())) {
+                return session("short", NOW.plusSeconds(600));
+            }
+            refreshes.incrementAndGet();
+            return session("refreshed", NOW.plusSeconds(3600));
         }, CLOCK);
         CountDownLatch ready = new CountDownLatch(8);
         CountDownLatch start = new CountDownLatch(1);
@@ -170,10 +185,49 @@ class TestS3PresigningCredentials
             assertThat(ready.await(10, SECONDS)).isTrue();
             start.countDown();
             AwsCredentials first = futures.getFirst().get(10, SECONDS);
+            assertThat(first.accessKeyId()).isEqualTo("refreshed");
             for (Future<AwsCredentials> future : futures) {
                 assertThat(future.get(10, SECONDS)).isSameAs(first);
             }
-            assertThat(calls.get()).isEqualTo(1);
+            assertThat(refreshes.get()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void testResolutionDoesNotWaitForRefresh()
+            throws Exception
+    {
+        CountDownLatch refreshStarted = new CountDownLatch(1);
+        CountDownLatch releaseRefresh = new CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
+        S3PresigningCredentials credentials = new S3PresigningCredentials(() -> switch (calls.incrementAndGet()) {
+            case 1 -> session("short", NOW.plusSeconds(600));
+            case 2 -> {
+                refreshStarted.countDown();
+                try {
+                    assertThat(releaseRefresh.await(10, SECONDS)).isTrue();
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
+                yield session("refreshed", NOW.plusSeconds(3600));
+            }
+            default -> AwsBasicCredentials.create("static", "secret");
+        }, CLOCK);
+
+        try (var executor = newFixedThreadPool(2)) {
+            // Needs longer credentials than the provider returns, so it refreshes and blocks in the provider
+            Future<AwsCredentials> refreshing = executor.submit(() -> credentials.resolve(Duration.ofMinutes(30)));
+            assertThat(refreshStarted.await(10, SECONDS)).isTrue();
+
+            // The provider returns credentials that need no refresh, so resolving them must not wait for the lock
+            Future<AwsCredentials> resolving = executor.submit(() -> credentials.resolve(Duration.ofMinutes(30)));
+            assertThat(resolving.get(5, SECONDS).accessKeyId()).isEqualTo("static");
+            assertThat(refreshing.isDone()).isFalse();
+
+            releaseRefresh.countDown();
+            assertThat(refreshing.get(10, SECONDS).accessKeyId()).isEqualTo("refreshed");
         }
     }
 
@@ -184,34 +238,37 @@ class TestS3PresigningCredentials
         CountDownLatch refreshStarted = new CountDownLatch(1);
         CountDownLatch releaseRefresh = new CountDownLatch(1);
         AtomicInteger calls = new AtomicInteger();
-        S3PresigningCredentials credentials = new S3PresigningCredentials(() -> {
-            if (calls.incrementAndGet() == 1) {
-                return session("first", NOW.plusSeconds(3600));
+        // Every other call is a refresh: the provider itself only returns credentials too short for the requests
+        S3PresigningCredentials credentials = new S3PresigningCredentials(() -> switch (calls.incrementAndGet()) {
+            case 2 -> session("refreshed", NOW.plusSeconds(3600));
+            case 4 -> {
+                refreshStarted.countDown();
+                try {
+                    assertThat(releaseRefresh.await(10, SECONDS)).isTrue();
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
+                yield session("longer", NOW.plusSeconds(10800));
             }
-            refreshStarted.countDown();
-            try {
-                assertThat(releaseRefresh.await(10, SECONDS)).isTrue();
-            }
-            catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new RuntimeException(e);
-            }
-            return session("second", NOW.plusSeconds(10800));
+            default -> session("short", NOW.plusSeconds(600));
         }, CLOCK);
-        AwsCredentials first = credentials.resolve(Duration.ofMinutes(10));
+        AwsCredentials refreshed = credentials.resolve(Duration.ofMinutes(30));
+        assertThat(refreshed.accessKeyId()).isEqualTo("refreshed");
 
         try (var executor = newFixedThreadPool(2)) {
-            // Needs longer credentials, so it refreshes and blocks in the provider
+            // Needs longer credentials than the refreshed ones, so it refreshes again and blocks in the provider
             Future<AwsCredentials> refreshing = executor.submit(() -> credentials.resolve(Duration.ofHours(2)));
             assertThat(refreshStarted.await(10, SECONDS)).isTrue();
 
-            // Covered by the cached credentials, so it must not wait for the refresh
+            // Covered by the refreshed credentials, so it must not wait for the refresh
             Future<AwsCredentials> covered = executor.submit(() -> credentials.resolve(Duration.ofMinutes(30)));
-            assertThat(covered.get(5, SECONDS)).isSameAs(first);
+            assertThat(covered.get(5, SECONDS)).isSameAs(refreshed);
             assertThat(refreshing.isDone()).isFalse();
 
             releaseRefresh.countDown();
-            assertThat(refreshing.get(10, SECONDS).accessKeyId()).isEqualTo("second");
+            assertThat(refreshing.get(10, SECONDS).accessKeyId()).isEqualTo("longer");
         }
     }
 
