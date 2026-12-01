@@ -20,6 +20,7 @@ import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.values.bloomfilter.BloomFilter;
 
 import java.util.Optional;
+import java.util.Set;
 
 import static io.trino.parquet.writer.valuewriter.BloomFilterValuesWriter.createBloomFilterValuesWriter;
 import static org.apache.parquet.column.Encoding.PLAIN_DICTIONARY;
@@ -34,12 +35,14 @@ public class TrinoValuesWriterFactory
     private final int maxPageSize;
     private final int maxDictionaryPageSize;
     private final boolean useDeltaLengthByteArrayEncoding;
+    private final Set<String> dictionaryDisabledColumns;
 
     public TrinoValuesWriterFactory(ParquetWriterOptions writerOptions, int maxDictionaryPageSize)
     {
         this.maxPageSize = writerOptions.getMaxPageSize();
         this.maxDictionaryPageSize = maxDictionaryPageSize;
         this.useDeltaLengthByteArrayEncoding = writerOptions.isUseDeltaLengthByteArrayEncoding();
+        this.dictionaryDisabledColumns = writerOptions.getDictionaryDisabledColumns();
     }
 
     public ValuesWriter newValuesWriter(ColumnDescriptor descriptor, Optional<BloomFilter> bloomFilter)
@@ -132,6 +135,9 @@ public class TrinoValuesWriterFactory
 
     private ValuesWriter dictWriterWithFallBack(ColumnDescriptor path, Encoding dictPageEncoding, Encoding dataPageEncoding, ValuesWriter writerToFallBackTo)
     {
+        if (dictionaryDisabledColumns.contains(String.join(".", path.getPath()))) {
+            return writerToFallBackTo;
+        }
         return new DictionaryFallbackValuesWriter(dictionaryWriter(path, dictPageEncoding, dataPageEncoding), writerToFallBackTo);
     }
 }

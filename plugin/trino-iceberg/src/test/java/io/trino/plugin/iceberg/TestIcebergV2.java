@@ -27,6 +27,7 @@ import io.trino.metastore.HiveMetastore;
 import io.trino.metastore.HiveType;
 import io.trino.metastore.PrincipalPrivileges;
 import io.trino.metastore.Storage;
+import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.plugin.hive.HivePlugin;
 import io.trino.plugin.hive.HiveStorageFormat;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
@@ -110,6 +111,7 @@ import static io.trino.plugin.iceberg.IcebergTestUtils.SESSION;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getFileSystemFactory;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getHiveMetastore;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getMetadataFileAndUpdatedMillis;
+import static io.trino.plugin.iceberg.IcebergTestUtils.getParquetFileMetadata;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getTrinoCatalog;
 import static io.trino.plugin.iceberg.util.EqualityDeleteUtils.writeEqualityDeleteForTable;
 import static io.trino.plugin.iceberg.util.EqualityDeleteUtils.writeEqualityDeleteForTableWithSchema;
@@ -135,6 +137,7 @@ import static org.apache.iceberg.Files.localOutput;
 import static org.apache.iceberg.TableProperties.DEFAULT_NAME_MAPPING;
 import static org.apache.iceberg.TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED;
 import static org.apache.iceberg.TableProperties.METADATA_PREVIOUS_VERSIONS_MAX;
+import static org.apache.iceberg.TableProperties.PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX;
 import static org.apache.iceberg.TableProperties.SPLIT_SIZE;
 import static org.apache.iceberg.TableUtil.formatVersion;
 import static org.apache.iceberg.encryption.EncryptedFiles.encryptedOutput;
@@ -2114,6 +2117,53 @@ public class TestIcebergV2
         testRequiredField(false);
     }
 
+    @Test
+    public void testParquetDictionaryDisabledColumn()
+            throws IOException
+    {
+        String tableName = "test_dictionary_disabled_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " (dictionary varchar, plain varchar) WITH (format = 'PARQUET')");
+        loadTable(tableName).updateProperties()
+                .set(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "plain", "FALSE")
+                .commit();
+        assertUpdate("INSERT INTO " + tableName + " SELECT CAST(x % 5 AS varchar), CAST(x % 5 AS varchar) FROM UNNEST(sequence(1, 1000)) AS t(x)", 1000);
+
+        assertThat(columnsWithDictionary(tableName, 0)).containsExactly("dictionary");
+        assertQuery("SELECT plain, count(*) FROM " + tableName + " GROUP BY plain", "VALUES ('0', 200), ('1', 200), ('2', 200), ('3', 200), ('4', 200)");
+    }
+
+    @Test
+    public void testParquetDictionaryDisabledNestedColumn()
+            throws IOException
+    {
+        String tableName = "test_dictionary_disabled_nested_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " (dictionary varchar, \"a-b\" varchar, tags array(varchar), attributes map(varchar, integer)) WITH (format = 'PARQUET')");
+        loadTable(tableName).updateProperties()
+                .set(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "a-b", "false")
+                .set(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "tags.element", "false")
+                .set(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "attributes.key", "false")
+                .set(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "attributes.value", "false")
+                .commit();
+        assertUpdate("INSERT INTO " + tableName + " SELECT CAST(x % 5 AS varchar), CAST(x % 5 AS varchar), ARRAY[CAST(x % 5 AS varchar)], MAP(ARRAY[CAST(x % 5 AS varchar)], ARRAY[x % 5]) FROM UNNEST(sequence(1, 1000)) AS t(x)", 1000);
+
+        assertThat(columnsWithDictionary(tableName, 0)).containsExactly("dictionary");
+    }
+
+    @Test
+    public void testParquetDictionarySettingSkipsPositionDeletes()
+            throws IOException
+    {
+        String tableName = "test_dictionary_disabled_deletes_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " (file_path varchar, v integer) WITH (format = 'PARQUET', format_version = 2)");
+        loadTable(tableName).updateProperties()
+                .set(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "file_path", "false")
+                .commit();
+        assertUpdate("INSERT INTO " + tableName + " SELECT 'a', x FROM UNNEST(sequence(1, 1000)) AS t(x)", 1000);
+        assertUpdate("DELETE FROM " + tableName + " WHERE v % 2 = 0", 500);
+
+        assertThat(columnsWithDictionary(tableName, 1)).contains("file_path");
+    }
+
     private void testRequiredField(boolean projectionPushdown)
     {
         Session projectionPushdownEnabled = Session.builder(getSession())
@@ -2245,6 +2295,18 @@ public class TestIcebergV2
     private BaseTable loadTable(String tableName)
     {
         return IcebergTestUtils.loadTable(tableName, metastore, fileSystemFactory, "hive", "tpch");
+    }
+
+    private List<String> columnsWithDictionary(String tableName, int content)
+            throws IOException
+    {
+        String path = (String) computeScalar("SELECT file_path FROM \"" + tableName + "$files\" WHERE content = " + content);
+        ParquetMetadata metadata = getParquetFileMetadata(fileSystemFactory.create(SESSION).newInputFile(Location.of(path)));
+        return metadata.getBlocks().stream()
+                .flatMap(block -> block.columns().stream())
+                .filter(column -> column.getEncodingStats().hasDictionaryPages())
+                .map(column -> column.getPath().toDotString())
+                .collect(toImmutableList());
     }
 
     private List<String> getActiveFiles(String tableName)
