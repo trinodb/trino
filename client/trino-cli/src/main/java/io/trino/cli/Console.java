@@ -265,9 +265,9 @@ public class Console
             boolean decimalDataSize,
             Theme theme)
     {
-        try (TableNameCompleter tableNameCompleter = new TableNameCompleter(queryRunner);
-                InputReader reader = new InputReader(editingMode, historyFile, disableAutoSuggestion, theme, commandCompleter(), tableNameCompleter)) {
-            tableNameCompleter.populateCache();
+        try (MetadataCompleter metadataCompleter = new MetadataCompleter(queryRunner);
+                InputReader reader = new InputReader(editingMode, historyFile, disableAutoSuggestion, theme, commandCompleter(), metadataCompleter)) {
+            metadataCompleter.populateCache();
             String remaining = "";
             while (!exiting.get()) {
                 // setup prompt
@@ -330,7 +330,7 @@ public class Console
                         currentOutputFormat = OutputFormat.VERTICAL;
                     }
 
-                    process(queryRunner, split.statement(), currentOutputFormat, tableNameCompleter::populateCache, pager, progress, decimalDataSize, reader.getTerminal(), System.out, System.out);
+                    process(queryRunner, split.statement(), currentOutputFormat, metadataCompleter::populateCache, pager, progress, decimalDataSize, reader.getTerminal(), System.out, System.out);
                 }
 
                 // replace remaining with trailing partial statement

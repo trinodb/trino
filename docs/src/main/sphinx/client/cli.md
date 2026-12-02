@@ -532,6 +532,30 @@ By default, you can locate the Trino history file in `~/.trino_history`.
 Use the `--history-file` option or the `TRINO_HISTORY_FILE` environment variable
 to change the default.
 
+### Auto completion
+
+Press {kbd}`Tab` to complete the word at the cursor. The CLI completes the
+following names, regardless of the case you type:
+
+- Catalog and schema names, including in the {doc}`/sql/use` statement.
+- Table names in the current schema, or in the schema qualifying the word, for
+  example `tpch.tiny.`.
+- Column names of the tables referenced in the current statement, including
+  columns qualified with a table name or alias, for example `n.` in
+  `SELECT n. FROM nation n`.
+- Function names.
+
+Names that are not plain identifiers, such as `sales-orders`, are completed as
+quoted identifiers. The CLI does not complete quoted identifiers or text inside
+string literals.
+
+The CLI loads the catalog, schema, table, and function names for the current
+catalog and schema when it starts, and after a {doc}`/sql/use` statement. It
+loads other names when a completion first needs them, and waits at most two
+seconds for them. Names that take longer are available for the next
+completion. A completion that uses names loaded more than two minutes earlier
+reloads them in the background.
+
 ### Auto suggestion
 
 The CLI generates autocomplete suggestions based on command history.
