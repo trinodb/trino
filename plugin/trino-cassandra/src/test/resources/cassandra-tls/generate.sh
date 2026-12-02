@@ -29,4 +29,11 @@ openssl x509 -req -in iponly.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 
     -extfile <(printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n') -out iponly.crt
 cat iponly.key iponly.crt > iponly.pem
 
+# self-signed client certificate, for a server which requires client authentication
+openssl genrsa -out client.key 2048
+openssl req -x509 -new -nodes -key client.key -sha256 -days $DAYS -subj "/CN=Trino Cassandra Test Client" \
+    -addext 'extendedKeyUsage=clientAuth' -out client.crt
+cat client.key client.crt > client.pem
+
+rm -f client.key client.crt
 rm -f ca.key ca.srl localhost.key localhost.crt localhost.csr differenthost.key differenthost.crt differenthost.csr iponly.key iponly.crt iponly.csr
