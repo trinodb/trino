@@ -66,6 +66,7 @@ import static io.trino.plugin.deltalake.TestDeltaLakeFileOperations.FileType.DAT
 import static io.trino.plugin.deltalake.TestDeltaLakeFileOperations.FileType.DELETION_VECTOR;
 import static io.trino.plugin.deltalake.TestDeltaLakeFileOperations.FileType.LAST_CHECKPOINT;
 import static io.trino.plugin.deltalake.TestDeltaLakeFileOperations.FileType.STARBURST_EXTENDED_STATS_JSON;
+import static io.trino.plugin.deltalake.TestDeltaLakeFileOperations.FileType.TRANSACTION_LOG_DIRECTORY;
 import static io.trino.plugin.deltalake.TestDeltaLakeFileOperations.FileType.TRANSACTION_LOG_JSON;
 import static io.trino.plugin.deltalake.TestDeltaLakeFileOperations.FileType.TRINO_EXTENDED_STATS_JSON;
 import static io.trino.plugin.deltalake.TestingDeltaLakeUtils.copyDirectoryContents;
@@ -228,6 +229,7 @@ public class TestDeltaLakeFileOperations
     {
         assertFileSystemAccesses("CREATE OR REPLACE TABLE test_create_or_replace (id VARCHAR, age INT)",
                 ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFiles"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "OutputFile.create"))
                         .build());
 
@@ -241,6 +243,8 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.exists"))
                         .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.exists"))
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFiles"))
                         .build());
         assertUpdate("DROP TABLE test_create_or_replace");
     }
@@ -272,6 +276,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.exists"))
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(DATA, "no partition", "OutputFile.create"))
                         .build());
 
@@ -298,6 +303,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -315,6 +321,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -340,6 +347,7 @@ public class TestDeltaLakeFileOperations
                 ImmutableMultiset.<FileOperation>builder()
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.length"), 2) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.newInput"), 2) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
@@ -372,6 +380,8 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "OutputFile.createOrOverwrite"))
                         .add(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "OutputFile.create"))
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "OutputFile.createOrOverwrite"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFiles"))
                         .add(new FileOperation(STARBURST_EXTENDED_STATS_JSON, "extendeded_stats.json", "InputFile.exists"))
                         .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.newStream"))
                         .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "OutputFile.createOrOverwrite"))
@@ -396,6 +406,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000004.json", "OutputFile.createOrOverwrite"))
                         .add(new FileOperation(CHECKPOINT, "00000000000000000004.checkpoint.parquet", "OutputFile.create"))
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "OutputFile.createOrOverwrite"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(STARBURST_EXTENDED_STATS_JSON, "extendeded_stats.json", "InputFile.exists"))
                         .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.newStream"))
                         .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "OutputFile.createOrOverwrite"))
@@ -420,6 +431,7 @@ public class TestDeltaLakeFileOperations
                 ImmutableMultiset.<FileOperation>builder()
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.length"), 2) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.newInput"), 2) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
@@ -450,6 +462,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -468,6 +481,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -486,6 +500,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -502,6 +517,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -518,6 +534,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -534,6 +551,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -572,6 +590,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000001.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -587,6 +606,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000001.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -611,6 +631,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000000.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                         .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.newStream"))
@@ -634,6 +655,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000000.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFiles"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.exists"))
                         .build());
@@ -643,6 +665,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000001.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFiles"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.exists"))
@@ -655,6 +678,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFiles"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -674,6 +698,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000007.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000008.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000008.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFiles"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -695,6 +720,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000012.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000013.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000013.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFiles"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000011.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000012.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000013.json", "InputFile.length"))
@@ -760,6 +786,7 @@ public class TestDeltaLakeFileOperations
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000000.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFiles"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000020.json", "InputFile.length"))
                         .build());
@@ -770,6 +797,7 @@ public class TestDeltaLakeFileOperations
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFiles"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000020.json", "InputFile.length"))
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 2)
@@ -781,6 +809,7 @@ public class TestDeltaLakeFileOperations
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000003.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFiles"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000020.json", "InputFile.length"))
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 3)
@@ -792,6 +821,7 @@ public class TestDeltaLakeFileOperations
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000009.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000009.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFiles"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000009.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000020.json", "InputFile.length"))
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 9)
@@ -803,6 +833,7 @@ public class TestDeltaLakeFileOperations
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000014.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000014.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFiles"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000014.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000020.json", "InputFile.length"))
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000010.checkpoint.parquet", "InputFile.length"), 2)
@@ -865,6 +896,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.exists"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "OutputFile.createOrOverwrite"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
@@ -895,6 +927,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.exists"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "OutputFile.createOrOverwrite"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
@@ -926,6 +959,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000003.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000004.json", "InputFile.exists"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000004.json", "OutputFile.createOrOverwrite"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
@@ -1084,6 +1118,7 @@ public class TestDeltaLakeFileOperations
                         .addCopies(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000006.json", "InputFile.length"), 2)
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000007.json", "InputFile.length"))
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(CDF_DATA, "key=domain1/", "InputFile.newInput"))
                         .addCopies(new FileOperation(CDF_DATA, "key=domain2/", "InputFile.newInput"), cdfFilesForDomain2)
                         .addCopies(new FileOperation(CDF_DATA, "key=domain3/", "InputFile.newInput"), cdfFilesForDomain3)
@@ -1172,6 +1207,7 @@ public class TestDeltaLakeFileOperations
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
                             .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                            .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -1195,6 +1231,7 @@ public class TestDeltaLakeFileOperations
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
                             .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                            .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -1296,6 +1333,7 @@ public class TestDeltaLakeFileOperations
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
                             .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                            .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -1342,6 +1380,7 @@ public class TestDeltaLakeFileOperations
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000006.checkpoint.0000000002.0000000002.parquet", "InputFile.newInput"), 2) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000007.json", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000007.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000007.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000008.json", "InputFile.length"))
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 7)
@@ -1370,6 +1409,7 @@ public class TestDeltaLakeFileOperations
                 ImmutableMultiset.<FileOperation>builder()
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000001.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .build());
 
         assertUpdate(session, "DROP TABLE " + tableName);
@@ -1458,14 +1498,16 @@ public class TestDeltaLakeFileOperations
         assertQuery(session, "SELECT * FROM " + tableName, "VALUES 1");
 
         // The first query cached the table snapshot, so a repeated query does not read the transaction log entries again
-        assertFileSystemAccessesWithoutFlush(session, "SELECT * FROM " + tableName,
-                ImmutableMultiset.<FileOperation>builder()
-                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
-                        .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.length"))
-                        .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.newInput"))
-                        .add(new FileOperation(DATA, "no partition", "InputFile.newInput"))
-                        .build());
+        ImmutableMultiset.Builder<FileOperation> cachedAccesses = ImmutableMultiset.<FileOperation>builder()
+                .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.length"))
+                .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.newInput"))
+                .add(new FileOperation(DATA, "no partition", "InputFile.newInput"));
+        if (loadMetadataFromChecksumFile) {
+            cachedAccesses.add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"));
+        }
+        assertFileSystemAccessesWithoutFlush(session, "SELECT * FROM " + tableName, cachedAccesses.build());
 
         // Time travel reads the requested version, not the cached latest snapshot
         assertQueryReturnsEmptyResult(session, "SELECT * FROM " + tableName + " FOR VERSION AS OF 0");
@@ -1497,6 +1539,7 @@ public class TestDeltaLakeFileOperations
                 .add(new FileOperation(DATA, "no partition", "InputFile.newInput"));
         if (loadMetadataFromChecksumFile) {
             newCommitAccesses
+                    .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                     .add(new FileOperation(CHECKSUM, "00000000000000000003.crc", "InputFile.newStream"))
                     .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.length"))
                     .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.newInput"));
@@ -1537,6 +1580,7 @@ public class TestDeltaLakeFileOperations
                 ImmutableMultiset.<FileOperation>builder()
                         .add(new FileOperation(CHECKSUM, "00000000000000000001.crc", "InputFile.newStream"))
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.length"))
                         .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.newInput"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -1567,6 +1611,7 @@ public class TestDeltaLakeFileOperations
                 ImmutableMultiset.<FileOperation>builder()
                         .add(new FileOperation(CHECKSUM, "00000000000000000001.crc", "InputFile.newStream"))
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.length"))
                         .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.newInput"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
@@ -1588,6 +1633,7 @@ public class TestDeltaLakeFileOperations
                 ImmutableMultiset.<FileOperation>builder()
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000004.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000004.checkpoint.42f48375-5c72-4d2f-8dcc-7ce4d45e2d8c.json", "InputFile.length"), 2) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000004.checkpoint.42f48375-5c72-4d2f-8dcc-7ce4d45e2d8c.json", "InputFile.newStream"), 2) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000005.json", "InputFile.length"))
@@ -1614,6 +1660,7 @@ public class TestDeltaLakeFileOperations
         assertFileSystemAccesses("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()),
                 ImmutableMultiset.<FileOperation>builder()
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFiles"))
                         .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.73a4ddb8-2bfc-40d8-b09f-1b6a0abdfb04.json", "InputFile.length"))
                         .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.73a4ddb8-2bfc-40d8-b09f-1b6a0abdfb04.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length")) // TransactionLogTail.getEntriesFromJson access non-existing file as end of tail
@@ -1623,6 +1670,7 @@ public class TestDeltaLakeFileOperations
                 ImmutableMultiset.<FileOperation>builder()
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000001.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.73a4ddb8-2bfc-40d8-b09f-1b6a0abdfb04.json", "InputFile.length"), 2) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.73a4ddb8-2bfc-40d8-b09f-1b6a0abdfb04.json", "InputFile.newStream"), 2) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
                         .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.0000000001.0000000001.90cf4e21-dbaa-41d6-8ae5-6709cfbfbfe0.parquet", "InputFile.length"))
@@ -1645,6 +1693,7 @@ public class TestDeltaLakeFileOperations
         assertFileSystemAccesses("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()),
                 ImmutableMultiset.<FileOperation>builder()
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFiles"))
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.156b3304-76b2-49c3-a9a1-626f07df27c9.parquet", "InputFile.length"), 2)
                         .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.156b3304-76b2-49c3-a9a1-626f07df27c9.parquet", "InputFile.newInput"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length")) // TransactionLogTail.getEntriesFromJson access non-existing file as end of tail
@@ -1654,6 +1703,7 @@ public class TestDeltaLakeFileOperations
                 ImmutableMultiset.<FileOperation>builder()
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000001.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.156b3304-76b2-49c3-a9a1-626f07df27c9.parquet", "InputFile.length"), 4) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.156b3304-76b2-49c3-a9a1-626f07df27c9.parquet", "InputFile.newInput"), 2) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
                         .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.0000000001.0000000001.03288d7e-af16-44ed-829c-196064a71812.parquet", "InputFile.length"))
@@ -1683,6 +1733,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(DELETION_VECTOR, "deletion_vector_a52eda8c-0a57-4636-814b-9c165388f7ca.bin", "InputFile.newInput"))
                         .add(new FileOperation(DATA, "no partition", "InputFile.newInput"))
                         .build());
@@ -1700,6 +1751,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(STARBURST_EXTENDED_STATS_JSON, "extendeded_stats.json", "InputFile.newStream"))
                         .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.newStream"))
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(DELETION_VECTOR, "deletion_vector_a52eda8c-0a57-4636-814b-9c165388f7ca.bin", "InputFile.newInput"))
                         .add(new FileOperation(DATA, "no partition", "InputFile.newInput"))
                         .build());
@@ -1733,6 +1785,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000005.json", "InputFile.length"))
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000004.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 3)
                         .build());
 
@@ -1753,6 +1806,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000005.json", "InputFile.length"))
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000004.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(DATA, "no partition", "InputFile.newInput"))
                         .build());
 
@@ -1773,6 +1827,7 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000005.json", "InputFile.length"))
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000004.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                         .add(new FileOperation(DATA, "no partition", "InputFile.newInput"))
                         .build());
 
@@ -1791,6 +1846,7 @@ public class TestDeltaLakeFileOperations
                             .add(new FileOperation(CHECKSUM, "00000000000000000000.crc", "InputFile.newStream"))
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.length"))
                             .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                            .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                             .build());
 
             // read all files
@@ -1808,6 +1864,7 @@ public class TestDeltaLakeFileOperations
                             .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
                             .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                            .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                             .build());
 
             // generate a new checkpoint
@@ -1823,6 +1880,7 @@ public class TestDeltaLakeFileOperations
                             .add(new FileOperation(CHECKPOINT, "00000000000000000003.checkpoint.parquet", "InputFile.newInput"))
                             .add(new FileOperation(CHECKPOINT, "00000000000000000003.checkpoint.parquet", "InputFile.length"))
                             .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                            .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                             .build());
 
             // generate metadata entry and protocol entry in a transaction log after the latest checkpoint
@@ -1839,6 +1897,7 @@ public class TestDeltaLakeFileOperations
                             .add(new FileOperation(CHECKSUM, "00000000000000000005.crc", "InputFile.newStream"))
                             .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000006.json", "InputFile.length"))
                             .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                            .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFilesStartingFrom"))
                             .build());
         }
     }
@@ -1862,6 +1921,7 @@ public class TestDeltaLakeFileOperations
                 "SELECT * FROM " + tableName + " FOR VERSION AS OF 2",
                 ImmutableMultiset.<FileOperation>builder()
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", "FileSystem.listFiles"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.newStream"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
@@ -1959,13 +2019,21 @@ public class TestDeltaLakeFileOperations
     private Multiset<FileOperation> getOperations(List<SpanData> spanData)
     {
         return spanData.stream()
-                .filter(span -> span.getName().startsWith("InputFile.") || span.getName().startsWith("OutputFile."))
+                .filter(span -> span.getName().startsWith("InputFile.") || span.getName().startsWith("OutputFile.") || span.getName().startsWith("FileSystem.listFiles"))
                 .filter(span -> {
                     String path = requireNonNull(span.getAttributes().get(FILE_LOCATION), "FILE_LOCATION attribute is empty");
+                    if (span.getName().startsWith("FileSystem.")) {
+                        return isTransactionLogDirectory(path);
+                    }
                     return !path.endsWith(".trinoSchema") && !path.contains(".trinoPermissions");
                 })
                 .map(span -> FileOperation.create(span.getAttributes().get(FILE_LOCATION), span.getName()))
                 .collect(toCollection(HashMultiset::create));
+    }
+
+    private static boolean isTransactionLogDirectory(String path)
+    {
+        return path.matches(".*/_delta_log/?");
     }
 
     private record FileOperation(FileType fileType, String fileId, String operationType)
@@ -1973,6 +2041,9 @@ public class TestDeltaLakeFileOperations
         public static FileOperation create(String path, String operationType)
         {
             String fileName = path.replaceFirst(".*/", "");
+            if (isTransactionLogDirectory(path)) {
+                return new FileOperation(TRANSACTION_LOG_DIRECTORY, "_delta_log", operationType);
+            }
             if (path.matches(".*/_delta_log/_last_checkpoint")) {
                 return new FileOperation(LAST_CHECKPOINT, fileName, operationType);
             }
@@ -2020,6 +2091,7 @@ public class TestDeltaLakeFileOperations
 
     enum FileType
     {
+        TRANSACTION_LOG_DIRECTORY,
         LAST_CHECKPOINT,
         CHECKPOINT,
         TRANSACTION_LOG_JSON,
