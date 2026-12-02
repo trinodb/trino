@@ -15,12 +15,18 @@ package io.trino.sql.planner.iterative.rule;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.trino.sql.ir.Case;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.WhenClause;
+import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Aggregation;
+import io.trino.sql.planner.plan.Assignments;
 import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.ProjectNode;
 
 import java.util.List;
 import java.util.Map;
@@ -28,6 +34,7 @@ import java.util.Map.Entry;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 
 final class AggregationDecorrelation
@@ -93,6 +100,37 @@ final class AggregationDecorrelation
         }
 
         return rewritten.buildOrThrow();
+    }
+
+    /**
+     * Returns the node if it is a projection using the correlation. Such a projection cannot be decorrelated,
+     * but it can be applied after the subquery is joined with the input.
+     */
+    public static Optional<ProjectNode> extractCorrelatedProjection(PlanNode node, List<Symbol> correlation)
+    {
+        if (node instanceof ProjectNode projection && extractUnique(projection.getAssignments().expressions()).stream().anyMatch(correlation::contains)) {
+            return Optional.of(projection);
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Applies a projection extracted with {@link #extractCorrelatedProjection} to the subquery joined with the input.
+     * The projection is evaluated only for rows matched in the subquery, and produces nulls for other rows.
+     * Symbols of the join, such as the correlation, which the projection passes through, are retained.
+     */
+    public static ProjectNode restoreCorrelatedProjection(ProjectNode projection, PlanNode join, Symbol rightMatched, PlanNodeIdAllocator idAllocator)
+    {
+        Assignments.Builder assignments = Assignments.builder()
+                .putIdentities(join.getOutputSymbols());
+        projection.getAssignments().forEach((symbol, expression) -> {
+            if (!join.getOutputSymbols().contains(symbol)) {
+                assignments.put(symbol, new Case(
+                        ImmutableList.of(new WhenClause(rightMatched.toSymbolReference(), expression)),
+                        new Constant(symbol.type(), null)));
+            }
+        });
+        return new ProjectNode(idAllocator.getNextId(), join, assignments.build());
     }
 
     /**

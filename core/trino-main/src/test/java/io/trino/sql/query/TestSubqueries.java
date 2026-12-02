@@ -741,6 +741,23 @@ public class TestSubqueries
     }
 
     @Test
+    public void testCorrelatedGlobalAggregationOverCorrelatedProjection()
+    {
+        assertThat(assertions.query(
+                "SELECT x, (SELECT max(x) FROM (VALUES 1, 2) u(y) WHERE y > x) FROM (VALUES 1, 2) t(x)"))
+                .matches("VALUES (1, 1), (2, NULL)");
+        assertThat(assertions.query(
+                "SELECT x, (SELECT max(y + x) FROM (VALUES 1, 2) u(y) WHERE y > x) FROM (VALUES 1, 2) t(x)"))
+                .matches("VALUES (1, 3), (2, NULL)");
+        assertThat(assertions.query(
+                "SELECT x, (SELECT count(x) FROM (VALUES 1, 2) u(y) WHERE y > x) FROM (VALUES 1, 2) t(x)"))
+                .matches("VALUES (1, BIGINT '1'), (2, BIGINT '0')");
+        assertThat(assertions.query(
+                "SELECT x, (SELECT array_agg(x) FROM (VALUES 1, 2) u(y) WHERE y > x) FROM (VALUES 1, 2) t(x)"))
+                .matches("VALUES (1, ARRAY[1]), (2, NULL)");
+    }
+
+    @Test
     public void testCorrelatedJoin()
     {
         assertThat(assertions.query(
