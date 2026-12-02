@@ -16,6 +16,11 @@ package io.trino.cli;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.util.Locale;
 
 import static io.airlift.units.DataSize.ofBytes;
 import static io.trino.cli.FormatUtils.formatCount;
@@ -24,12 +29,14 @@ import static io.trino.cli.FormatUtils.formatDataRate;
 import static io.trino.cli.FormatUtils.formatDataSize;
 import static io.trino.cli.FormatUtils.formatFinalTime;
 import static io.trino.cli.FormatUtils.formatProgressBar;
+import static io.trino.cli.FormatUtils.formatTime;
 import static java.lang.Double.NEGATIVE_INFINITY;
 import static java.lang.Double.NaN;
 import static java.lang.Double.POSITIVE_INFINITY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+@Isolated("Changes the default locale")
 public class TestFormatUtils
 {
     @Test
@@ -454,6 +461,23 @@ public class TestFormatUtils
         assertThat(formatFinalTime(Duration.valueOf("61m"))).isEqualTo("61:00");
         assertThat(formatFinalTime(Duration.valueOf("1d"))).isEqualTo("1440:00");
         assertThat(formatFinalTime(Duration.valueOf("25h"))).isEqualTo("1500:00");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"en-US", "ar-EG", "fa-IR"})
+    public void testFormatTimeIsLocaleIndependent(String languageTag)
+    {
+        Locale previousLocale = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag(languageTag));
+
+            assertThat(formatTime(Duration.valueOf("61s"))).isEqualTo("1:01");
+            assertThat(formatTime(Duration.valueOf("5s"))).isEqualTo("0:05");
+            assertThat(formatFinalTime(Duration.valueOf("10ms"))).isEqualTo("0.01");
+        }
+        finally {
+            Locale.setDefault(Locale.Category.FORMAT, previousLocale);
+        }
     }
 
     @Test
