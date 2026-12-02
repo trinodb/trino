@@ -46,6 +46,7 @@ import static io.trino.plugin.iceberg.util.Timestamps.timestampTzFromMicros;
 import static io.trino.plugin.iceberg.util.Timestamps.timestampTzFromNanos;
 import static io.trino.plugin.iceberg.util.Timestamps.timestampTzToNanos;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
@@ -114,6 +115,31 @@ public class TestExpressionConverter
                         row.setField("x", icebergValue);
                         assertThat(evaluator.eval(row)).as("%s contains %s", domain, nativeValue).isEqualTo(domain.includesNullableValue(nativeValue));
                     }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testNullMembership()
+    {
+        IcebergColumnHandle column = IcebergColumnHandle.optional(primitiveColumnIdentity(1, "x")).columnType(INTEGER).build();
+        Schema schema = new Schema(Types.NestedField.optional(1, "x", Types.IntegerType.get()));
+        ValueSet one = ValueSet.of(INTEGER, 1L);
+        for (ValueSet values : List.of(
+                one,
+                one.complement(),
+                ValueSet.ofRanges(Range.lessThan(INTEGER, 1L)),
+                ValueSet.ofRanges(Range.lessThanOrEqual(INTEGER, 1L)),
+                ValueSet.ofRanges(Range.greaterThan(INTEGER, 1L)),
+                ValueSet.ofRanges(Range.greaterThanOrEqual(INTEGER, 1L)))) {
+            for (boolean nullAllowed : List.of(false, true)) {
+                Domain domain = Domain.create(values, nullAllowed);
+                Evaluator evaluator = new Evaluator(schema.asStruct(), toIcebergExpression(column, domain), true);
+                for (Integer value : Arrays.asList(null, 0, 1, 2)) {
+                    GenericRecord row = GenericRecord.create(schema);
+                    row.setField("x", value);
+                    assertThat(evaluator.eval(row)).as("%s contains %s", domain, value).isEqualTo(domain.includesNullableValue(value == null ? null : value.longValue()));
                 }
             }
         }
@@ -273,21 +299,26 @@ public class TestExpressionConverter
 
     private static String predicate(Expression.Operation operation, String columnName, LongTimestamp timestamp)
     {
-        return Expressions.predicate(operation, columnName, Expressions.nanos(timestampToNanos(timestamp))).toString();
+        return nonNull(columnName, Expressions.predicate(operation, columnName, Expressions.nanos(timestampToNanos(timestamp))));
     }
 
     private static String predicate(Expression.Operation operation, String columnName, LongTimestampWithTimeZone timestamp)
     {
-        return Expressions.predicate(operation, columnName, Expressions.nanos(timestampTzToNanos(timestamp))).toString();
+        return nonNull(columnName, Expressions.predicate(operation, columnName, Expressions.nanos(timestampTzToNanos(timestamp))));
     }
 
     private static String singleValueExpression(String columnName, LongTimestamp timestamp)
     {
-        return Expressions.in(columnName, ImmutableList.of(timestampToNanos(timestamp))).toString();
+        return nonNull(columnName, Expressions.in(columnName, ImmutableList.of(timestampToNanos(timestamp))));
     }
 
     private static String singleValueExpression(String columnName, LongTimestampWithTimeZone timestamp)
     {
-        return Expressions.in(columnName, ImmutableList.of(timestampTzToNanos(timestamp))).toString();
+        return nonNull(columnName, Expressions.in(columnName, ImmutableList.of(timestampTzToNanos(timestamp))));
+    }
+
+    private static String nonNull(String columnName, Expression expression)
+    {
+        return Expressions.and(Expressions.not(Expressions.isNull(columnName)), expression).toString();
     }
 }

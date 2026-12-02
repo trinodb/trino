@@ -395,6 +395,19 @@ public abstract class BaseIcebergConnectorTest
     }
 
     @Test
+    public void testFilterOnPartitionColumnWithNull()
+    {
+        try (TestTable table = newTrinoTable("test_partition_filter_null_", "(id integer, part integer) WITH (partitioning = ARRAY['part'])")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 1), (2, 2), (3, NULL)", 3);
+            for (String filter : List.of("part < 2", "part <= 1", "part <> 2", "part NOT IN (2)")) {
+                assertQuery("SELECT id FROM " + table.getName() + " WHERE " + filter, "VALUES 1");
+            }
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE part < 2", 1);
+            assertQuery("SELECT id FROM " + table.getName(), "VALUES 2, 3");
+        }
+    }
+
+    @Test
     @Override
     public void testCharVarcharComparison()
     {
