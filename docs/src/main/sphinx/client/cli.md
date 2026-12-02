@@ -102,7 +102,7 @@ allows you to query tables directly without specifying catalog and schema.
 ```text
 ./trino http://trino.example.com:8080/tpch/tiny
 
-trino:tiny> SHOW TABLES;
+trino:tpch.tiny> SHOW TABLES;
 
   Table
 ----------
@@ -123,8 +123,10 @@ statement.
 ```text
 trino> USE tpch.tiny;
 USE
-trino:tiny>
+trino:tpch.tiny>
 ```
+
+The prompt shows the current catalog and schema.
 
 Many other options are available to further configure the CLI in interactive
 mode:
