@@ -53,9 +53,9 @@ import static io.trino.sql.planner.iterative.rule.AggregationDecorrelation.isDis
 import static io.trino.sql.planner.iterative.rule.AggregationDecorrelation.isNullRowInsensitiveAggregation;
 import static io.trino.sql.planner.iterative.rule.AggregationDecorrelation.restoreCorrelatedProjection;
 import static io.trino.sql.planner.iterative.rule.AggregationDecorrelation.restoreDistinctAggregation;
+import static io.trino.sql.planner.iterative.rule.AggregationDecorrelation.restoreGlobalAggregation;
 import static io.trino.sql.planner.iterative.rule.AggregationDecorrelation.rewriteWithMasks;
 import static io.trino.sql.planner.iterative.rule.Util.restrictOutputs;
-import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
 import static io.trino.sql.planner.plan.Patterns.Aggregation.groupingColumns;
@@ -269,23 +269,19 @@ public class TransformCorrelatedGlobalAggregationWithoutProjection
             aggregations = rewriteWithMasks(globalAggregation.getAggregations(), masks.buildOrThrow());
         }
 
-        // restore global aggregation
-        globalAggregation = new AggregationNode(
-                globalAggregation.getId(),
+        PlanNode aggregation = restoreGlobalAggregation(
+                plannerContext.getMetadata(),
+                getCharVarcharCoercion(context.getSession()),
+                context.getIdAllocator(),
+                context.getSymbolAllocator(),
+                globalAggregation,
                 root,
                 aggregations,
-                singleGroupingSet(ImmutableList.<Symbol>builder()
-                        .addAll(join.getLeftOutputSymbols())
-                        .addAll(globalAggregation.getGroupingKeys())
-                        .build()),
-                ImmutableList.of(),
-                globalAggregation.getStep(),
-                Optional.empty(),
-                Optional.empty());
+                join.getLeftOutputSymbols());
 
         // restrict outputs
-        Optional<PlanNode> project = restrictOutputs(context.getIdAllocator(), globalAggregation, ImmutableSet.copyOf(correlatedJoinNode.getOutputSymbols()));
+        Optional<PlanNode> project = restrictOutputs(context.getIdAllocator(), aggregation, ImmutableSet.copyOf(correlatedJoinNode.getOutputSymbols()));
 
-        return Result.ofPlanNode(project.orElse(globalAggregation));
+        return Result.ofPlanNode(project.orElse(aggregation));
     }
 }

@@ -15,6 +15,7 @@ package io.trino.sql.planner.iterative.rule;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.trino.metadata.Metadata;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -22,11 +23,13 @@ import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
+import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Aggregation;
 import io.trino.sql.planner.plan.Assignments;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.ProjectNode;
+import io.trino.type.CharVarcharCoercion;
 
 import java.util.List;
 import java.util.Map;
@@ -131,6 +134,64 @@ final class AggregationDecorrelation
             }
         });
         return new ProjectNode(idAllocator.getNextId(), join, assignments.build());
+    }
+
+    /**
+     * Restores the global aggregation over the subquery joined with the input, per input row. The input contains
+     * a unique id, so an input symbol of a type that is not comparable is not needed as a grouping key, and its
+     * value is retained using any_value.
+     */
+    public static PlanNode restoreGlobalAggregation(
+            Metadata metadata,
+            CharVarcharCoercion charVarcharCoercion,
+            PlanNodeIdAllocator idAllocator,
+            SymbolAllocator symbolAllocator,
+            AggregationNode globalAggregation,
+            PlanNode source,
+            Map<Symbol, Aggregation> aggregations,
+            List<Symbol> inputSymbols)
+    {
+        checkArgument(globalAggregation.getGroupingKeys().isEmpty(), "Expected global aggregation, got %s", globalAggregation.getGroupingKeys());
+        ImmutableMap.Builder<Symbol, Aggregation> allAggregations = ImmutableMap.<Symbol, Aggregation>builder()
+                .putAll(aggregations);
+        ImmutableList.Builder<Symbol> groupingKeys = ImmutableList.builder();
+        Assignments.Builder outputs = Assignments.builder();
+        boolean hasNonComparableInput = false;
+        for (Symbol symbol : inputSymbols) {
+            if (symbol.type().isComparable()) {
+                groupingKeys.add(symbol);
+                outputs.putIdentity(symbol);
+            }
+            else {
+                Symbol value = symbolAllocator.newSymbol(symbol);
+                allAggregations.put(value, new Aggregation(
+                        metadata.resolveBuiltinFunction(charVarcharCoercion, "any_value", ImmutableList.of(symbol.type())),
+                        ImmutableList.of(symbol.toSymbolReference()),
+                        false,
+                        Optional.empty(),
+                        Optional.empty(),
+                        Optional.empty()));
+                outputs.put(symbol, value.toSymbolReference());
+                hasNonComparableInput = true;
+            }
+        }
+
+        AggregationNode aggregation = new AggregationNode(
+                globalAggregation.getId(),
+                source,
+                allAggregations.buildOrThrow(),
+                AggregationNode.singleGroupingSet(groupingKeys.build()),
+                ImmutableList.of(),
+                globalAggregation.getStep(),
+                Optional.empty(),
+                Optional.empty());
+        if (!hasNonComparableInput) {
+            return aggregation;
+        }
+        return new ProjectNode(
+                idAllocator.getNextId(),
+                aggregation,
+                outputs.putIdentities(aggregations.keySet()).build());
     }
 
     /**

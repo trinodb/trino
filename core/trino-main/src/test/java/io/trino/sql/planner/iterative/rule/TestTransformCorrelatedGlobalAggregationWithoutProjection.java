@@ -33,6 +33,7 @@ import java.util.Optional;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.HyperLogLogType.HYPER_LOG_LOG;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
@@ -502,5 +503,36 @@ public class TestTransformCorrelatedGlobalAggregationWithoutProjection
                                                         .right(project(
                                                                 ImmutableMap.of("right_matched", expression(TRUE)),
                                                                 values(ImmutableMap.of("a", 0)))))))));
+    }
+
+    @Test
+    public void rewritesWithNonComparableInput()
+    {
+        tester().assertThat(new TransformCorrelatedGlobalAggregationWithoutProjection(tester().getPlannerContext()))
+                .on(p -> p.correlatedJoin(
+                        ImmutableList.of(p.symbol("corr")),
+                        p.values(p.symbol("corr"), p.symbol("hll", HYPER_LOG_LOG)),
+                        p.aggregation(ab -> ab
+                                .source(p.values(p.symbol("a")))
+                                .addAggregation(p.symbol("sum"), PlanBuilder.aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
+                                .globalGrouping())))
+                .matches(
+                        project(
+                                project(
+                                        ImmutableMap.of("hll_output", expression(new Reference(HYPER_LOG_LOG, "hll_value"))),
+                                        aggregation(
+                                                singleGroupingSet("corr", "unique"),
+                                                ImmutableMap.of(
+                                                        Optional.of("sum"), aggregationFunction("sum", ImmutableList.of("a")),
+                                                        Optional.of("hll_value"), aggregationFunction("any_value", ImmutableList.of("hll"))),
+                                                ImmutableList.of(),
+                                                ImmutableList.of(),
+                                                Optional.empty(),
+                                                SINGLE,
+                                                join(LEFT, builder -> builder
+                                                        .left(assignUniqueId(
+                                                                "unique",
+                                                                values(ImmutableMap.of("corr", 0, "hll", 1))))
+                                                        .right(values(ImmutableMap.of("a", 0))))))));
     }
 }

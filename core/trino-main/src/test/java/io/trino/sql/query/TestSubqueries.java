@@ -758,6 +758,23 @@ public class TestSubqueries
     }
 
     @Test
+    public void testCorrelatedGlobalAggregationWithNonComparableInput()
+    {
+        assertThat(assertions.query(
+                "SELECT cardinality(h), x < ALL (SELECT y FROM (VALUES 1, 2) u(y) WHERE y <> x) " +
+                        "FROM (SELECT approx_set(x) h, x FROM (VALUES 1, 2) v(x) GROUP BY x)"))
+                .matches("VALUES (BIGINT '1', true), (BIGINT '1', false)");
+        assertThat(assertions.query(
+                "SELECT cardinality(h), ARRAY[x] < ALL (SELECT ARRAY[y] FROM (VALUES 1, 2) u(y) WHERE y <> x) " +
+                        "FROM (SELECT approx_set(x) h, x FROM (VALUES 1, 2) v(x) GROUP BY x)"))
+                .matches("VALUES (BIGINT '1', true), (BIGINT '1', false)");
+        assertThat(assertions.query(
+                "SELECT cardinality(h), (SELECT count(*) FROM (VALUES 1, 2, 3) u(y) WHERE y > x) " +
+                        "FROM (SELECT approx_set(x) h, x FROM (VALUES 1, 2) v(x) GROUP BY x)"))
+                .matches("VALUES (BIGINT '1', BIGINT '2'), (BIGINT '1', BIGINT '1')");
+    }
+
+    @Test
     public void testCorrelatedJoin()
     {
         assertThat(assertions.query(
