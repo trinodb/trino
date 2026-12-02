@@ -184,6 +184,15 @@ Hive connector documentation.
   - Specifies the number of partitions to analyze when computing table
     statistics.
   - 100
+* - `hive.file-metadata-statistics-enabled`
+  - Derive statistics missing from the metastore from Parquet and ORC file
+    footers. See [](hive-file-metadata-statistics) for details. The equivalent
+    catalog session property is `file_metadata_statistics_enabled`.
+  - `false`
+* - `hive.file-metadata-statistics-max-files`
+  - Maximum number of file footers read to derive statistics for a table. The
+    equivalent catalog session property is `file_metadata_statistics_max_files`.
+  - 100
 * - `hive.max-partitions-per-writers`
   - Maximum number of partitions per writer.
   - 100
@@ -1413,6 +1422,37 @@ and by default will also collect column level statistics:
 * - `BOOLEAN`
   - Number of nulls, number of true/false values
 :::
+
+(hive-file-metadata-statistics)=
+#### Statistics from file metadata
+
+Tables written by other engines often have no statistics in the metastore. With
+`hive.file-metadata-statistics-enabled`, the connector derives the missing
+statistics from Parquet and ORC file footers while planning a query. It does so
+for each sampled partition that has no row count in the metastore, or that has
+no metastore statistics for a column used by the query. The following
+statistics are derived:
+
+* Row count.
+* Number of nulls, for columns of primitive types.
+* Min/max values, for `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `REAL`,
+  `DOUBLE`, `DECIMAL`, and `DATE` columns, when the files record them.
+* Average value length, for `CHAR`, `VARCHAR`, and `VARBINARY` columns. Parquet
+  files only record the uncompressed size of each column, so for Parquet the
+  length is approximate.
+
+The number of distinct values, and min/max values of other types, such as
+`TIMESTAMP` or `VARCHAR`, are not derived. Statistics in the metastore take
+precedence: a metastore row count is always used when present, and derived
+values only fill in columns without metastore statistics. Transactional tables,
+and partitions in other file formats, are skipped.
+
+The connector reads at most `hive.file-metadata-statistics-max-files` footers
+for each table, spread evenly across the sampled partitions. When a partition
+has more files than its share, the connector reads a subset of them and scales
+the row and null counts by the size of all files in the partition. Derived
+statistics are cached for each file, so repeated queries on unchanged files do
+not read the footers again.
 
 (hive-analyze)=
 #### Updating table and partition statistics

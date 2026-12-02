@@ -15,6 +15,7 @@ package io.trino.plugin.hive.statistics;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.metastore.DateStatistics;
 import io.trino.metastore.DecimalStatistics;
 import io.trino.metastore.DoubleStatistics;
@@ -25,6 +26,7 @@ import io.trino.metastore.IntegerStatistics;
 import io.trino.metastore.PartitionStatistics;
 import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hive.HiveConfig;
+import io.trino.plugin.hive.fs.TrinoFileStatus;
 import io.trino.plugin.hive.statistics.AbstractHiveStatisticsProvider.PartitionsRowCount;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
@@ -45,12 +47,15 @@ import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.metastore.HiveColumnStatistics.createBooleanColumnStatistics;
 import static io.trino.metastore.HiveColumnStatistics.createDateColumnStatistics;
 import static io.trino.metastore.HiveColumnStatistics.createDecimalColumnStatistics;
 import static io.trino.metastore.HiveColumnStatistics.createDoubleColumnStatistics;
 import static io.trino.metastore.HiveColumnStatistics.createIntegerColumnStatistics;
+import static io.trino.metastore.HiveColumnStatistics.createStringColumnStatistics;
 import static io.trino.metastore.HivePartition.UNPARTITIONED_ID;
 import static io.trino.metastore.HiveType.HIVE_LONG;
 import static io.trino.metastore.HiveType.HIVE_STRING;
@@ -76,6 +81,10 @@ import static io.trino.plugin.hive.statistics.AbstractHiveStatisticsProvider.cre
 import static io.trino.plugin.hive.statistics.AbstractHiveStatisticsProvider.getDistinctValuesCount;
 import static io.trino.plugin.hive.statistics.AbstractHiveStatisticsProvider.getPartitionsSample;
 import static io.trino.plugin.hive.statistics.AbstractHiveStatisticsProvider.validatePartitionStatistics;
+import static io.trino.plugin.hive.statistics.MetastoreHiveStatisticsProvider.mergeWithMetastoreStatistics;
+import static io.trino.plugin.hive.statistics.MetastoreHiveStatisticsProvider.needsFileStatistics;
+import static io.trino.plugin.hive.statistics.MetastoreHiveStatisticsProvider.scaleStatistics;
+import static io.trino.plugin.hive.statistics.MetastoreHiveStatisticsProvider.selectFiles;
 import static io.trino.plugin.hive.util.HiveUtil.parsePartitionValue;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
@@ -833,6 +842,119 @@ public class TestMetastoreHiveStatisticsProvider
                         partition(partitionName6)))).isEqualTo(expected);
     }
 
+    @Test
+    public void testNeedsFileStatistics()
+    {
+        Set<String> columns = ImmutableSet.of(COLUMN);
+        assertThat(needsFileStatistics(rowsCountAndNullsCount(1000, 10), columns)).isFalse();
+        assertThat(needsFileStatistics(rowsCountAndNullsCount(1000, 10), ImmutableSet.of())).isFalse();
+        assertThat(needsFileStatistics(rowsCount(1000), ImmutableSet.of())).isFalse();
+        assertThat(needsFileStatistics(rowsCount(0), ImmutableSet.of())).isFalse();
+        assertThat(needsFileStatistics(rowsCount(1000), columns)).isTrue();
+        assertThat(needsFileStatistics(rowsCountAndNullsCount(1000, 10), ImmutableSet.of(COLUMN, "other"))).isTrue();
+        assertThat(needsFileStatistics(nullsCount(10), columns)).isTrue();
+        assertThat(needsFileStatistics(PartitionStatistics.empty(), ImmutableSet.of())).isTrue();
+    }
+
+    @Test
+    public void testSelectFiles()
+    {
+        List<TrinoFileStatus> files = IntStream.range(0, 10)
+                .mapToObj(i -> file("hdfs://warehouse/table/file" + i, 100))
+                .collect(toImmutableList());
+        assertThat(selectFiles(files, 10)).isEqualTo(files);
+        assertThat(selectFiles(files, 20)).isEqualTo(files);
+
+        List<TrinoFileStatus> selected = selectFiles(files, 3);
+        assertThat(selected)
+                .hasSize(3)
+                .doesNotHaveDuplicates()
+                .isSubsetOf(files)
+                .isEqualTo(selectFiles(files.reversed(), 3));
+        assertThat(selectFiles(files, 5)).startsWith(selected.toArray(TrinoFileStatus[]::new));
+        assertThat(selectFiles(files, 1)).containsExactly(selected.getFirst());
+
+        TrinoFileStatus emptyFile = file("hdfs://warehouse/table/empty", 0);
+        assertThat(selectFiles(ImmutableList.of(emptyFile, files.getFirst()), 1)).containsExactly(files.getFirst());
+        assertThat(selectFiles(ImmutableList.of(emptyFile), 1)).isEmpty();
+        assertThat(selectFiles(ImmutableList.of(), 1)).isEmpty();
+        assertThatThrownBy(() -> selectFiles(files, 0))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("maxFiles must be greater than zero");
+    }
+
+    @Test
+    public void testScaleStatistics()
+    {
+        HiveColumnStatistics range = createIntegerColumnStatistics(OptionalLong.of(1), OptionalLong.of(5), OptionalLong.of(100), OptionalLong.empty());
+        HiveColumnStatistics width = createStringColumnStatistics(OptionalLong.empty(), OptionalDouble.of(7), OptionalLong.empty(), OptionalLong.empty());
+        HiveColumnStatistics allNulls = HiveColumnStatistics.builder().setNullsCount(1000).build();
+        HiveColumnStatistics tooManyNulls = HiveColumnStatistics.builder().setNullsCount(1200).build();
+        PartitionStatistics sampled = new PartitionStatistics(
+                new HiveBasicStatistics(2, 1000, 0, 100),
+                ImmutableMap.of(COLUMN, range, "width", width, "all_nulls", allNulls, "too_many_nulls", tooManyNulls));
+
+        assertThat(scaleStatistics(sampled, 100, 100)).isEqualTo(sampled);
+        assertThat(scaleStatistics(sampled, 100, 250)).isEqualTo(new PartitionStatistics(
+                new HiveBasicStatistics(2, 2500, 0, 100),
+                ImmutableMap.of(
+                        COLUMN, createIntegerColumnStatistics(OptionalLong.of(1), OptionalLong.of(5), OptionalLong.of(250), OptionalLong.empty()),
+                        "width", width,
+                        "all_nulls", HiveColumnStatistics.builder().setNullsCount(2500).build(),
+                        "too_many_nulls", HiveColumnStatistics.builder().setNullsCount(2500).build())));
+        assertThat(scaleStatistics(sampled, 300, 1000).basicStatistics().getRowCount()).hasValue(3333);
+
+        assertThatThrownBy(() -> scaleStatistics(sampled, 0, 100))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("sampledBytes must be greater than zero");
+        assertThatThrownBy(() -> scaleStatistics(sampled, 200, 100))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("totalBytes must be greater than or equal to sampledBytes");
+    }
+
+    @Test
+    public void testMergeWithMetastoreStatistics()
+    {
+        HiveColumnStatistics fileColumn = createIntegerColumnStatistics(OptionalLong.of(0), OptionalLong.of(9), OptionalLong.of(200), OptionalLong.empty());
+        HiveColumnStatistics fileOtherColumn = createStringColumnStatistics(OptionalLong.empty(), OptionalDouble.of(4), OptionalLong.of(500), OptionalLong.empty());
+        PartitionStatistics fileStatistics = new PartitionStatistics(
+                new HiveBasicStatistics(OptionalLong.of(2), OptionalLong.of(2000), OptionalLong.empty(), OptionalLong.of(300)),
+                ImmutableMap.of(COLUMN, fileColumn, "other", fileOtherColumn));
+
+        // without metastore statistics, only the row count and the columns are taken from the files
+        assertThat(mergeWithMetastoreStatistics(PartitionStatistics.empty(), fileStatistics)).isEqualTo(new PartitionStatistics(
+                new HiveBasicStatistics(OptionalLong.empty(), OptionalLong.of(2000), OptionalLong.empty(), OptionalLong.empty()),
+                ImmutableMap.of(COLUMN, fileColumn, "other", fileOtherColumn)));
+
+        // the metastore row count wins, and the null counts are rescaled to it
+        HiveColumnStatistics rescaledOtherColumn = createStringColumnStatistics(OptionalLong.empty(), OptionalDouble.of(4), OptionalLong.of(250), OptionalLong.empty());
+        assertThat(mergeWithMetastoreStatistics(rowsCount(1000), fileStatistics)).isEqualTo(new PartitionStatistics(
+                new HiveBasicStatistics(0, 1000, 0, 0),
+                ImmutableMap.of(
+                        COLUMN, createIntegerColumnStatistics(OptionalLong.of(0), OptionalLong.of(9), OptionalLong.of(100), OptionalLong.empty()),
+                        "other", rescaledOtherColumn)));
+
+        // the metastore column statistics win, and only the missing columns are filled
+        HiveColumnStatistics metastoreColumn = createIntegerColumnStatistics(OptionalLong.of(1), OptionalLong.of(5), OptionalLong.of(10), OptionalLong.of(5));
+        PartitionStatistics metastoreStatistics = new PartitionStatistics(new HiveBasicStatistics(0, 1000, 0, 0), ImmutableMap.of(COLUMN, metastoreColumn));
+        assertThat(mergeWithMetastoreStatistics(metastoreStatistics, fileStatistics)).isEqualTo(new PartitionStatistics(
+                new HiveBasicStatistics(0, 1000, 0, 0),
+                ImmutableMap.of(COLUMN, metastoreColumn, "other", rescaledOtherColumn)));
+
+        // complete metastore statistics are unchanged
+        PartitionStatistics completeStatistics = new PartitionStatistics(
+                new HiveBasicStatistics(0, 1000, 0, 0),
+                ImmutableMap.of(COLUMN, metastoreColumn, "other", createStringColumnStatistics(OptionalLong.empty(), OptionalDouble.of(3), OptionalLong.of(0), OptionalLong.of(10))));
+        assertThat(mergeWithMetastoreStatistics(completeStatistics, fileStatistics)).isEqualTo(completeStatistics);
+
+        // null counts are capped at the row count
+        PartitionStatistics tooManyNulls = new PartitionStatistics(
+                new HiveBasicStatistics(OptionalLong.empty(), OptionalLong.of(100), OptionalLong.empty(), OptionalLong.empty()),
+                ImmutableMap.of(COLUMN, HiveColumnStatistics.builder().setNullsCount(150).build()));
+        assertThat(mergeWithMetastoreStatistics(PartitionStatistics.empty(), tooManyNulls).columnStatistics().get(COLUMN).getNullsCount()).hasValue(100);
+        assertThat(mergeWithMetastoreStatistics(rowsCount(50), tooManyNulls).columnStatistics().get(COLUMN).getNullsCount()).hasValue(50);
+    }
+
     private static void assertInvalidStatistics(PartitionStatistics partitionStatistics, String expectedMessage)
     {
         assertThatThrownBy(() -> validatePartitionStatistics(TABLE, ImmutableMap.of(PARTITION, partitionStatistics)))
@@ -854,6 +976,11 @@ public class TestMetastoreHiveStatisticsProvider
     private static HivePartition partition(String name)
     {
         return parsePartition(TABLE, name, ImmutableList.of(PARTITION_COLUMN_1, PARTITION_COLUMN_2));
+    }
+
+    private static TrinoFileStatus file(String path, long length)
+    {
+        return new TrinoFileStatus(ImmutableList.of(), path, false, length, 0);
     }
 
     private static PartitionStatistics rowsCount(long rowsCount)
