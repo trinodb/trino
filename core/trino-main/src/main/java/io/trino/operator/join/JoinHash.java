@@ -15,8 +15,10 @@ package io.trino.operator.join;
 
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.block.Block;
 import jakarta.annotation.Nullable;
 
+import java.util.List;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -90,10 +92,43 @@ public final class JoinHash
     }
 
     @Override
+    public boolean requiresExternalHash()
+    {
+        return pagesHash.requiresExternalHash();
+    }
+
+    @Override
     public void getJoinPosition(int[] positions, Page hashChannelsPage, Page allChannelsPage, long[] rawHashes, long[] result)
     {
         int[] addressIndexex = pagesHash.getAddressIndex(positions, hashChannelsPage, rawHashes);
         startJoinPosition(addressIndexex, positions, allChannelsPage, result);
+    }
+
+    @Override
+    public void getJoinPositionRange(int positionCount, Page hashChannelsPage, Page allChannelsPage, long[] rawHashes, long[] result)
+    {
+        int[] addressIndexes = pagesHash.getAddressIndexRange(positionCount, hashChannelsPage, rawHashes);
+        startJoinPositionRange(addressIndexes, positionCount, allChannelsPage, result);
+    }
+
+    private void startJoinPositionRange(int[] currentJoinPositions, int positionCount, Page allProbeChannelsPage, long[] result)
+    {
+        if (positionLinks == null) {
+            for (int i = 0; i < positionCount; i++) {
+                result[i] = currentJoinPositions[i];
+            }
+            return;
+        }
+
+        for (int i = 0; i < positionCount; i++) {
+            int pos = currentJoinPositions[i];
+            if (pos == -1) {
+                result[i] = -1;
+            }
+            else {
+                result[i] = positionLinks.start(pos, i, allProbeChannelsPage);
+            }
+        }
     }
 
     private long startJoinPosition(int currentJoinPosition, int probePosition, Page allProbeChannelsPage)
@@ -153,6 +188,58 @@ public final class JoinHash
     public void appendTo(long position, PageBuilder pageBuilder, int outputChannelOffset)
     {
         pagesHash.appendTo(position, pageBuilder, outputChannelOffset);
+    }
+
+    @Override
+    public boolean supportsBatchedOutput()
+    {
+        return pagesHash.supportsBatchedOutput();
+    }
+
+    @Override
+    public boolean hasFilter()
+    {
+        return filterFunction != null;
+    }
+
+    @Override
+    public boolean hasPositionLinks()
+    {
+        return positionLinks != null;
+    }
+
+    @Override
+    @Nullable
+    public List<Block>[] getOutputChannels()
+    {
+        return pagesHash.getOutputChannels();
+    }
+
+    @Override
+    @Nullable
+    public long[] getBlockAddresses()
+    {
+        return pagesHash.getBlockAddresses();
+    }
+
+    @Override
+    public long decodeBlockAddress(long joinPosition)
+    {
+        return pagesHash.decodeBlockAddress(joinPosition);
+    }
+
+    @Override
+    public void buildOutputBlocks(
+            long[] joinPositions,
+            int positionCount,
+            boolean hasNulls,
+            int[] scratchBlockIndices,
+            int[] scratchBlockPositions,
+            PageBuilder pageBuilder,
+            Block[] outputBlocks,
+            int outputOffset)
+    {
+        pagesHash.buildOutputBlocks(joinPositions, positionCount, hasNulls, scratchBlockIndices, scratchBlockPositions, pageBuilder, outputBlocks, outputOffset);
     }
 
     @Override
