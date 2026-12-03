@@ -13,6 +13,11 @@
  */
 package io.trino.plugin.deltalake.expression;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableSet;
+
+import java.util.Set;
+
 import static io.trino.plugin.deltalake.expression.ArithmeticBinaryExpression.Operator.BITWISE_AND;
 import static io.trino.plugin.deltalake.expression.ArithmeticBinaryExpression.Operator.BITWISE_XOR;
 
@@ -23,6 +28,13 @@ public final class SparkExpressionConverter
     public static String toTrinoExpression(SparkExpression expression)
     {
         return new Formatter().process(expression, null);
+    }
+
+    public static Set<String> getReferencedColumnNames(SparkExpression expression)
+    {
+        ImmutableSet.Builder<String> columnNames = ImmutableSet.builder();
+        new ColumnReferenceCollector().process(expression, columnNames);
+        return columnNames.build();
     }
 
     private static class Formatter
@@ -96,6 +108,63 @@ public final class SparkExpressionConverter
         protected String visitNullLiteral(NullLiteral node, Void context)
         {
             return "NULL";
+        }
+    }
+
+    @VisibleForTesting
+    static class ColumnReferenceCollector
+            extends SparkExpressionTreeVisitor<Void, ImmutableSet.Builder<String>>
+    {
+        @Override
+        protected Void visitExpression(SparkExpression node, ImmutableSet.Builder<String> columnNames)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        protected Void visitComparisonExpression(ComparisonExpression node, ImmutableSet.Builder<String> columnNames)
+        {
+            process(node.getLeft(), columnNames);
+            process(node.getRight(), columnNames);
+            return null;
+        }
+
+        @Override
+        protected Void visitArithmeticBinary(ArithmeticBinaryExpression node, ImmutableSet.Builder<String> columnNames)
+        {
+            process(node.getLeft(), columnNames);
+            process(node.getRight(), columnNames);
+            return null;
+        }
+
+        @Override
+        protected Void visitLogicalExpression(LogicalExpression node, ImmutableSet.Builder<String> columnNames)
+        {
+            process(node.getLeft(), columnNames);
+            process(node.getRight(), columnNames);
+            return null;
+        }
+
+        @Override
+        protected Void visitBetweenExpression(BetweenPredicate node, ImmutableSet.Builder<String> columnNames)
+        {
+            process(node.getValue(), columnNames);
+            process(node.getMin(), columnNames);
+            process(node.getMax(), columnNames);
+            return null;
+        }
+
+        @Override
+        protected Void visitIdentifier(Identifier node, ImmutableSet.Builder<String> columnNames)
+        {
+            columnNames.add(node.getValue());
+            return null;
+        }
+
+        @Override
+        protected Void visitLiteral(Literal node, ImmutableSet.Builder<String> columnNames)
+        {
+            return null;
         }
     }
 }

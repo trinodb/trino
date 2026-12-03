@@ -123,6 +123,7 @@ public final class DeltaLakeSchemaSupport
     // https://github.com/delta-io/delta/blob/master/docs/source/delta-uniform.md
     private static final String UNIVERSAL_FORMAT_CONFIGURATION_KEY = "delta.universalFormat.enabledFormats";
     public static final String DELETED_FILE_RETENTION_DURATION_CONFIGURATION_KEY = "delta.deletedFileRetentionDuration";
+    public static final String CHECK_CONSTRAINT_KEY_PREFIX = "delta.constraints.";
     private static final Map<String, Duration> INTERVAL_UNITS = ImmutableMap.<String, Duration>builder()
             .put("week", Duration.ofDays(7))
             .put("day", Duration.ofDays(1))
@@ -759,7 +760,7 @@ public final class DeltaLakeSchemaSupport
             return ImmutableMap.of();
         }
         return metadataEntry.getConfiguration().entrySet().stream()
-                .filter(entry -> entry.getKey().startsWith("delta.constraints."))
+                .filter(entry -> entry.getKey().startsWith(CHECK_CONSTRAINT_KEY_PREFIX))
                 .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
     }
 

@@ -280,6 +280,7 @@ import static io.trino.plugin.deltalake.metastore.HiveMetastoreBackedDeltaLakeMe
 import static io.trino.plugin.deltalake.metastore.HiveMetastoreBackedDeltaLakeMetastore.verifyDeltaLakeTable;
 import static io.trino.plugin.deltalake.procedure.DeltaLakeTableProcedureId.OPTIMIZE;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.APPEND_ONLY_CONFIGURATION_KEY;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.CHECK_CONSTRAINT_KEY_PREFIX;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.COLUMN_MAPPING_PHYSICAL_NAME_CONFIGURATION_KEY;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.ColumnMappingMode.ID;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.ColumnMappingMode.NAME;
@@ -291,6 +292,7 @@ import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.en
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractPartitionColumns;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractSchema;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.generateColumnMetadata;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.getCheckConstraints;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.getColumnIdentities;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.getColumnMappingMode;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.getExactColumnNames;
@@ -2246,6 +2248,7 @@ public class DeltaLakeMetadata
         if (!getGeneratedColumnExpressions(metadataEntry).isEmpty()) {
             throw new TrinoException(NOT_SUPPORTED, "Cannot drop column from table with generated columns");
         }
+        checkColumnNotReferencedByCheckConstraints(metadataEntry, protocolEntry, dropColumnName, "drop");
         ColumnMappingMode columnMappingMode = getColumnMappingMode(metadataEntry, protocolEntry);
         if (columnMappingMode != ColumnMappingMode.NAME && columnMappingMode != ColumnMappingMode.ID) {
             throw new TrinoException(NOT_SUPPORTED, "Cannot drop column from table using column mapping mode " + columnMappingMode);
@@ -2335,6 +2338,7 @@ public class DeltaLakeMetadata
         if (!getGeneratedColumnExpressions(table.getMetadataEntry()).isEmpty()) {
             throw new TrinoException(NOT_SUPPORTED, "Cannot rename column in table with generated columns");
         }
+        checkColumnNotReferencedByCheckConstraints(table.getMetadataEntry(), protocolEntry, sourceColumnName, "rename");
 
         MetadataEntry metadataEntry = table.getMetadataEntry();
         ColumnMappingMode columnMappingMode = getColumnMappingMode(metadataEntry, protocolEntry);
@@ -3337,6 +3341,26 @@ public class DeltaLakeMetadata
         Set<String> unsupportedWriterFeatures = unsupportedWriterFeatures(protocolEntry.writerFeatures().orElse(ImmutableSet.of()));
         if (!unsupportedWriterFeatures.isEmpty()) {
             throw new TrinoException(NOT_SUPPORTED, "Unsupported writer features: " + unsupportedWriterFeatures);
+        }
+    }
+
+    private static void checkColumnNotReferencedByCheckConstraints(MetadataEntry metadataEntry, ProtocolEntry protocolEntry, String columnName, String operation)
+    {
+        for (Entry<String, String> constraint : getCheckConstraints(metadataEntry, protocolEntry).entrySet()) {
+            String constraintName = constraint.getKey().substring(CHECK_CONSTRAINT_KEY_PREFIX.length());
+            Set<String> referencedColumns;
+            try {
+                referencedColumns = SparkExpressionParser.getReferencedColumnNames(constraint.getValue());
+            }
+            catch (ParsingException e) {
+                throw new TrinoException(
+                        NOT_SUPPORTED,
+                        "Cannot %s column '%s' because the columns referenced by CHECK constraint '%s' cannot be determined".formatted(operation, columnName, constraintName),
+                        e);
+            }
+            if (referencedColumns.stream().anyMatch(columnName::equalsIgnoreCase)) {
+                throw new TrinoException(NOT_SUPPORTED, "Cannot %s column '%s' referenced by CHECK constraint '%s'".formatted(operation, columnName, constraintName));
+            }
         }
     }
 
