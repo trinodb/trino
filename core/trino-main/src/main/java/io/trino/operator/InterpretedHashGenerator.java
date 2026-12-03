@@ -167,8 +167,10 @@ public class InterpretedHashGenerator
                     ValueBlock dictionary = dictionaryBlock.getDictionary();
                     long[] dictionaryHashes = new long[dictionary.getPositionCount()];
                     hashOperator.hashBatched(dictionary, dictionaryHashes, 0, dictionary.getPositionCount());
+                    int[] rawIds = dictionaryBlock.getRawIds();
+                    int baseIdOffset = dictionaryBlock.getRawIdsOffset() + positionOffset;
                     for (int i = 0; i < length; i++) {
-                        hashes[i] = dictionaryHashes[dictionaryBlock.getId(i + positionOffset)];
+                        hashes[i] = dictionaryHashes[rawIds[baseIdOffset + i]];
                     }
                 }
                 else {
@@ -191,8 +193,10 @@ public class InterpretedHashGenerator
                     ValueBlock dictionary = dictionaryBlock.getDictionary();
                     long[] dictionaryHashes = new long[dictionary.getPositionCount()];
                     hashOperator.hashBatched(dictionary, dictionaryHashes, 0, dictionary.getPositionCount());
+                    int[] rawIds = dictionaryBlock.getRawIds();
+                    int baseIdOffset = dictionaryBlock.getRawIdsOffset() + positionOffset;
                     for (int i = 0; i < length; i++) {
-                        long hash = dictionaryHashes[dictionaryBlock.getId(i + positionOffset)];
+                        long hash = dictionaryHashes[rawIds[baseIdOffset + i]];
                         hashes[i] = CombineHashFunction.getHash(hashes[i], hash);
                     }
                 }
