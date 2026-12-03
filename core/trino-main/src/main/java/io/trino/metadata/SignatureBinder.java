@@ -80,7 +80,6 @@ import static java.util.stream.Collectors.joining;
  * <p>
  * This implementation has made assumptions. When any of the assumptions is not satisfied, it will fail loudly.
  * <ul>
- * <li>A type cannot have both type parameter and literal parameter.
  * <li>A literal parameter cannot be used across types. see {@link #checkNoLiteralVariableUsageAcrossTypes(TypeTemplate, Map)}.
  * </ul>
  * <p>
@@ -291,21 +290,7 @@ public class SignatureBinder
             for (int i = 0; i < parameters.size(); i++) {
                 NumericExpression parameter = ((TemplateParameter.NumericArgument) parameters.get(i)).value();
                 long actualNumericBinding = ((TypeParameter.Numeric) actualType.getTypeDescriptor().getParameters().get(i)).value();
-                switch (parameter) {
-                    case NumericExpression.Variable(String variable) -> {
-                        if (bindings.containsNumericVariable(variable)) {
-                            long existingNumericBinding = bindings.getNumericVariable(variable);
-                            verifyBoundSignature(actualNumericBinding == existingNumericBinding, boundSignature, declaredSignature);
-                        }
-                        else {
-                            bindings.setNumericVariable(variable, actualNumericBinding);
-                        }
-                    }
-                    case NumericExpression.Literal(long value) -> verifyBoundSignature(actualNumericBinding == value, boundSignature, declaredSignature);
-                    // A calculated parameter is computed from other variables, not matched, so it binds nothing here.
-                    case NumericExpression.Operation _ -> {}
-                    case NumericExpression.Conditional _ -> {}
-                }
+                extractBoundNumericVariable(boundSignature, declaredSignature, bindings, parameter, actualNumericBinding);
             }
             return;
         }
@@ -318,11 +303,45 @@ public class SignatureBinder
             actualTypeParameters = Collections.nCopies(parameters.size(), UNKNOWN);
         }
 
-        verifyBoundSignature(parameters.size() == actualTypeParameters.size(), boundSignature, declaredSignature);
+        long typeArgumentCount = parameters.stream().filter(TemplateParameter.TypeArgument.class::isInstance).count();
+        verifyBoundSignature(typeArgumentCount == actualTypeParameters.size(), boundSignature, declaredSignature);
+        List<TypeParameter> actualParameters = actualType.getTypeDescriptor().getParameters();
+        int typeIndex = 0;
         for (int i = 0; i < parameters.size(); i++) {
-            TypeTemplate parameterTemplate = ((TemplateParameter.TypeArgument) parameters.get(i)).type();
-            Type actualTypeParameter = actualTypeParameters.get(i);
-            extractBoundVariables(boundSignature, declaredSignature, typeVariableConstraints, bindings, actualTypeParameter, parameterTemplate);
+            switch (parameters.get(i)) {
+                case TemplateParameter.TypeArgument(_, TypeTemplate parameterTemplate) -> extractBoundVariables(boundSignature, declaredSignature, typeVariableConstraints, bindings, actualTypeParameters.get(typeIndex++), parameterTemplate);
+                // numeric parameter mixed with type parameters, e.g. n in vector(n, T)
+                case TemplateParameter.NumericArgument(NumericExpression parameter) -> {
+                    if (!UNKNOWN.equals(actualType)) {
+                        verifyBoundSignature(actualParameters.size() == parameters.size() && actualParameters.get(i) instanceof TypeParameter.Numeric, boundSignature, declaredSignature);
+                        extractBoundNumericVariable(boundSignature, declaredSignature, bindings, parameter, ((TypeParameter.Numeric) actualParameters.get(i)).value());
+                    }
+                }
+            }
+        }
+    }
+
+    private static void extractBoundNumericVariable(
+            BoundSignature boundSignature,
+            Signature declaredSignature,
+            BindingsBuilder bindings,
+            NumericExpression parameter,
+            long actualNumericBinding)
+    {
+        switch (parameter) {
+            case NumericExpression.Variable(String variable) -> {
+                if (bindings.containsNumericVariable(variable)) {
+                    long existingNumericBinding = bindings.getNumericVariable(variable);
+                    verifyBoundSignature(actualNumericBinding == existingNumericBinding, boundSignature, declaredSignature);
+                }
+                else {
+                    bindings.setNumericVariable(variable, actualNumericBinding);
+                }
+            }
+            case NumericExpression.Literal(long value) -> verifyBoundSignature(actualNumericBinding == value, boundSignature, declaredSignature);
+            // A calculated parameter is computed from other variables, not matched, so it binds nothing here.
+            case NumericExpression.Operation _ -> {}
+            case NumericExpression.Conditional _ -> {}
         }
     }
 
@@ -471,22 +490,36 @@ public class SignatureBinder
             return true;
         }
 
+        List<TypeParameter> actualParameters = actualType.getTypeDescriptor().getParameters();
+        ImmutableList.Builder<TypeTemplate> formalTypeParametersBuilder = ImmutableList.builder();
+        for (int i = 0; i < parameters.size(); i++) {
+            switch (parameters.get(i)) {
+                case TemplateParameter.TypeArgument(_, TypeTemplate type) -> formalTypeParametersBuilder.add(type);
+                // numeric parameter mixed with type parameters, e.g. n in vector(n, T)
+                case TemplateParameter.NumericArgument(NumericExpression parameter) -> {
+                    if (UNKNOWN.equals(actualType)) {
+                        continue;
+                    }
+                    if (actualParameters.size() != parameters.size() || !(actualParameters.get(i) instanceof TypeParameter.Numeric(long actualValue))) {
+                        return false;
+                    }
+                    resultBuilder.add(new NumericParameterSolver(parameter, actualValue));
+                }
+            }
+        }
+        List<TypeTemplate> formalTypeParameters = formalTypeParametersBuilder.build();
+
         List<TypeDescriptorProvider> actualTypeParametersTypeDescriptorProvider;
         if (UNKNOWN.equals(actualType)) {
-            actualTypeParametersTypeDescriptorProvider = Collections.nCopies(parameters.size(), new TypeDescriptorProvider(UNKNOWN.getTypeDescriptor()));
+            actualTypeParametersTypeDescriptorProvider = Collections.nCopies(formalTypeParameters.size(), new TypeDescriptorProvider(UNKNOWN.getTypeDescriptor()));
         }
         else {
             actualTypeParametersTypeDescriptorProvider = fromTypes(actualType.getTypeParameters());
         }
 
-        ImmutableList.Builder<TypeTemplate> formalTypeParameters = ImmutableList.builder();
-        for (TemplateParameter formalTypeParameter : parameters) {
-            formalTypeParameters.add(((TemplateParameter.TypeArgument) formalTypeParameter).type());
-        }
-
         return appendConstraintSolvers(
                 resultBuilder,
-                formalTypeParameters.build(),
+                formalTypeParameters,
                 actualTypeParametersTypeDescriptorProvider,
                 allowCoercion && isCovariantTypeBase(base));
     }
@@ -837,6 +870,29 @@ public class SignatureBinder
                 return false;
             }
             return UNKNOWN.equals(type) || !rowTypeRequired || type instanceof RowType;
+        }
+    }
+
+    /// Binds a numeric parameter of a type that also has type parameters, e.g. `n` in `vector(n, T)`.
+    /// The value must match exactly, as such types have no coercion between numeric parameter values.
+    private record NumericParameterSolver(NumericExpression formal, long actual)
+            implements TypeConstraintSolver
+    {
+        @Override
+        public SolverReturnStatus update(BindingsBuilder bindings)
+        {
+            return switch (formal) {
+                case NumericExpression.Variable(String variable) -> {
+                    if (!bindings.containsNumericVariable(variable)) {
+                        bindings.setNumericVariable(variable, actual);
+                        yield SolverReturnStatus.CHANGED;
+                    }
+                    yield bindings.getNumericVariable(variable) == actual ? SolverReturnStatus.UNCHANGED_SATISFIED : SolverReturnStatus.UNSOLVABLE;
+                }
+                case NumericExpression.Literal(long value) -> value == actual ? SolverReturnStatus.UNCHANGED_SATISFIED : SolverReturnStatus.UNSOLVABLE;
+                // verified by the type relationship solver
+                case NumericExpression.Operation _, NumericExpression.Conditional _ -> SolverReturnStatus.UNCHANGED_SATISFIED;
+            };
         }
     }
 
