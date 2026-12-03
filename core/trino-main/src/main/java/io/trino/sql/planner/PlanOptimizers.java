@@ -387,7 +387,7 @@ public class PlanOptimizers
                 .addAll(new UnwrapFunctionInComparison(plannerContext).rules())
                 .addAll(new RemoveDuplicateConditions().rules())
                 .addAll(new CanonicalizeExpressions(plannerContext).rules())
-                .addAll(new RemoveRedundantDateTrunc(plannerContext).rules())
+                .addAll(new RemoveRedundantDateTrunc().rules())
                 .addAll(new ArraySortAfterArrayDistinct(plannerContext).rules())
                 .add(new RemoveTrivialFilters())
                 .build();
