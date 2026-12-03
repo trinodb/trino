@@ -32,6 +32,7 @@ import java.lang.invoke.VarHandle;
 
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
+import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static io.trino.operator.AppendOnlyVariableWidthData.POINTER_SIZE;
 import static io.trino.operator.AppendOnlyVariableWidthData.getChunkOffset;
 import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
@@ -45,9 +46,11 @@ import static io.trino.spi.predicate.Range.range;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.NumberType.NUMBER;
 import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.TypeUtils.isDirectLongComparisonValidType;
 import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static it.unimi.dsi.fastutil.HashCommon.murmurHash3;
 import static java.lang.Math.multiplyExact;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static java.util.Objects.requireNonNull;
@@ -62,6 +65,7 @@ public class JoinDomainBuilder
     private static final VarHandle LONG_HANDLE = MethodHandles.byteArrayViewVarHandle(long[].class, LITTLE_ENDIAN);
 
     private final Type type;
+    private final boolean directLongType;
 
     private final int maxDistinctValues;
     private final long maxFilterSizeInBytes;
@@ -87,6 +91,11 @@ public class JoinDomainBuilder
 
     private byte[] distinctControl;
     private byte[] distinctRecords;
+    private long[] distinctLongs;
+    private boolean hasZero;
+    private long minLong = Long.MAX_VALUE;
+    private long maxLong = Long.MIN_VALUE;
+    private boolean hasMinMaxLong;
     private AppendOnlyVariableWidthData distinctVariableWidthData;
 
     private int distinctSize;
@@ -109,6 +118,7 @@ public class JoinDomainBuilder
             TypeOperators typeOperators)
     {
         this.type = requireNonNull(type, "type is null");
+        this.directLongType = isDirectLongComparisonValidType(type);
 
         this.maxDistinctValues = maxDistinctValues;
         this.maxFilterSizeInBytes = maxFilterSize.toBytes();
@@ -116,6 +126,25 @@ public class JoinDomainBuilder
 
         // Skipping REAL, DOUBLE and NUMBER in collectMinMaxValues to avoid dealing with NaN values
         this.collectMinMax = minMaxEnabled && type.isOrderable() && type != REAL && type != DOUBLE && type != NUMBER;
+
+        if (directLongType) {
+            this.readFlat = null;
+            this.writeFlat = null;
+            this.hashFlat = null;
+            this.hashBlock = null;
+            this.identicalFlatFlat = null;
+            this.identicalFlatBlock = null;
+            this.compareFlatFlat = null;
+            this.compareBlockBlock = null;
+            this.distinctRecordValueOffset = 0;
+            this.distinctRecordSize = Long.BYTES;
+            this.distinctCapacity = DEFAULT_DISTINCT_HASH_CAPACITY;
+            this.distinctMaxFill = computeDirectLongMaxFill(distinctCapacity);
+            this.distinctMask = distinctCapacity - 1;
+            this.distinctLongs = new long[distinctCapacity];
+            this.retainedSizeInBytes += sizeOf(distinctLongs);
+            return;
+        }
 
         MethodHandle readOperator = typeOperators.getReadValueOperator(type, simpleConvention(NULLABLE_RETURN, FLAT));
         readOperator = readOperator.asType(readOperator.type().changeReturnType(Object.class));
@@ -161,6 +190,10 @@ public class JoinDomainBuilder
 
     public void add(Block block)
     {
+        if (directLongType) {
+            addDirectLong(block);
+            return;
+        }
         if (collectDistinctValues) {
             switch (block) {
                 case ValueBlock valueBlock -> {
@@ -271,6 +304,7 @@ public class JoinDomainBuilder
     public void disableMinMax()
     {
         collectMinMax = false;
+        hasMinMaxLong = false;
         if (minValue != null) {
             retainedSizeInBytes -= minValue.getRetainedSizeInBytes();
             minValue = null;
@@ -283,6 +317,27 @@ public class JoinDomainBuilder
 
     public Domain build()
     {
+        if (directLongType) {
+            if (collectDistinctValues) {
+                ImmutableList.Builder<Object> values = ImmutableList.builderWithExpectedSize(distinctSize);
+                if (hasZero) {
+                    values.add(0L);
+                }
+                for (long v : distinctLongs) {
+                    if (v != 0L) {
+                        values.add(v);
+                    }
+                }
+                return Domain.create(ValueSet.copyOf(type, values.build()), false);
+            }
+            if (collectMinMax) {
+                if (!hasMinMaxLong) {
+                    return Domain.none(type);
+                }
+                return Domain.create(ValueSet.ofRanges(range(type, minLong, true, maxLong, true)), false);
+            }
+            return Domain.all(type);
+        }
         if (collectDistinctValues) {
             ImmutableList.Builder<Object> values = ImmutableList.builder();
             for (int i = 0; i < distinctCapacity; i++) {
@@ -307,6 +362,219 @@ public class JoinDomainBuilder
             return Domain.create(ValueSet.ofRanges(range(type, min, true, max, true)), false);
         }
         return Domain.all(type);
+    }
+
+    private void addDirectLong(Block block)
+    {
+        int positionCount = block.getPositionCount();
+        if (positionCount == 0 || (!collectDistinctValues && !collectMinMax)) {
+            return;
+        }
+        if (collectDistinctValues && (distinctSize > maxDistinctValues || retainedSizeInBytes > maxFilterSizeInBytes)) {
+            transitionDirectLongToMinMax();
+            if (!collectMinMax) {
+                return;
+            }
+        }
+        if (block instanceof RunLengthEncodedBlock rleBlock) {
+            ValueBlock valueBlock = rleBlock.getValue();
+            if (!valueBlock.isNull(0)) {
+                long value = type.getLong(valueBlock, 0);
+                if (collectDistinctValues) {
+                    insertDistinctLong(value);
+                }
+                else {
+                    updateMinMaxLong(value);
+                }
+            }
+            return;
+        }
+
+        ValueBlock valueBlock = block.getUnderlyingValueBlock();
+        boolean mayHaveNull = valueBlock.mayHaveNull();
+        int start = 0;
+        if (collectDistinctValues) {
+            for (int i = 0; i < positionCount; i++) {
+                int pos = block.getUnderlyingValuePosition(i);
+                if (!mayHaveNull || !valueBlock.isNull(pos)) {
+                    if (!insertDistinctLong(type.getLong(valueBlock, pos))) {
+                        start = i + 1;
+                        break;
+                    }
+                }
+            }
+            if (collectDistinctValues || !collectMinMax) {
+                return;
+            }
+        }
+
+        long min = minLong;
+        long max = maxLong;
+        boolean found = hasMinMaxLong;
+        for (int i = start; i < positionCount; i++) {
+            int pos = block.getUnderlyingValuePosition(i);
+            if (!mayHaveNull || !valueBlock.isNull(pos)) {
+                long value = type.getLong(valueBlock, pos);
+                if (!found) {
+                    min = value;
+                    max = value;
+                    found = true;
+                }
+                else {
+                    if (value < min) {
+                        min = value;
+                    }
+                    if (value > max) {
+                        max = value;
+                    }
+                }
+            }
+        }
+        minLong = min;
+        maxLong = max;
+        hasMinMaxLong = found;
+    }
+
+    private void updateMinMaxLong(long value)
+    {
+        if (!hasMinMaxLong) {
+            minLong = value;
+            maxLong = value;
+            hasMinMaxLong = true;
+        }
+        else {
+            if (value < minLong) {
+                minLong = value;
+            }
+            if (value > maxLong) {
+                maxLong = value;
+            }
+        }
+    }
+
+    // Returns true if still collecting distinct values, false if transitioned out of distinct mode.
+    private boolean insertDistinctLong(long value)
+    {
+        if (value == 0L) {
+            if (!hasZero) {
+                hasZero = true;
+                distinctSize++;
+                if (distinctSize > maxDistinctValues || retainedSizeInBytes > maxFilterSizeInBytes) {
+                    transitionDirectLongToMinMax();
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        long[] longs = this.distinctLongs;
+        int mask = this.distinctMask;
+        int slot = (int) (murmurHash3(value) & mask);
+        while (true) {
+            long existing = longs[slot];
+            if (existing == value) {
+                return true;
+            }
+            if (existing == 0L) {
+                longs[slot] = value;
+                distinctSize++;
+                if (distinctSize > maxDistinctValues || retainedSizeInBytes > maxFilterSizeInBytes) {
+                    transitionDirectLongToMinMax();
+                    return false;
+                }
+                if (distinctSize >= distinctMaxFill) {
+                    if (!tryRehashDirectLong()) {
+                        transitionDirectLongToMinMax();
+                        return false;
+                    }
+                }
+                return true;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    private int computeDirectLongMaxFill(int capacity)
+    {
+        if (capacity <= (Integer.MAX_VALUE / 2) && INSTANCE_SIZE + sizeOfLongArray(capacity * 2) <= maxFilterSizeInBytes) {
+            return (capacity * 3) / 4;
+        }
+        return (capacity / 16) * 15;
+    }
+
+    private boolean tryRehashDirectLong()
+    {
+        long[] oldLongs = this.distinctLongs;
+        long newCapacityLong = distinctCapacity * 2L;
+        if (newCapacityLong > Integer.MAX_VALUE) {
+            throw new TrinoException(GENERIC_INSUFFICIENT_RESOURCES, "Size of hash table cannot exceed 1 billion entries");
+        }
+        int newCapacity = (int) newCapacityLong;
+        long newRetainedSize = INSTANCE_SIZE + sizeOfLongArray(newCapacity);
+        if (newRetainedSize > maxFilterSizeInBytes) {
+            return false;
+        }
+        int newMask = newCapacity - 1;
+        long[] newLongs = new long[newCapacity];
+        for (long v : oldLongs) {
+            if (v != 0L) {
+                int slot = (int) (murmurHash3(v) & newMask);
+                while (newLongs[slot] != 0L) {
+                    slot = (slot + 1) & newMask;
+                }
+                newLongs[slot] = v;
+            }
+        }
+        distinctCapacity = newCapacity;
+        distinctMaxFill = computeDirectLongMaxFill(newCapacity);
+        distinctMask = newMask;
+        distinctLongs = newLongs;
+        retainedSizeInBytes = INSTANCE_SIZE + sizeOf(newLongs);
+        return true;
+    }
+
+    private void transitionDirectLongToMinMax()
+    {
+        retainedSizeInBytes = INSTANCE_SIZE;
+        if (collectMinMax) {
+            long min = Long.MAX_VALUE;
+            long max = Long.MIN_VALUE;
+            boolean found = false;
+            if (hasZero) {
+                min = 0L;
+                max = 0L;
+                found = true;
+            }
+            for (long v : distinctLongs) {
+                if (v != 0L) {
+                    if (!found) {
+                        min = v;
+                        max = v;
+                        found = true;
+                    }
+                    else {
+                        if (v < min) {
+                            min = v;
+                        }
+                        if (v > max) {
+                            max = v;
+                        }
+                    }
+                }
+            }
+            minLong = min;
+            maxLong = max;
+            hasMinMaxLong = found;
+        }
+        collectDistinctValues = false;
+        distinctCapacity = 0;
+        distinctLongs = null;
+        hasZero = false;
+        distinctSize = 0;
+        distinctMaxFill = 0;
+        if (!collectMinMax) {
+            notifyStateChange.run();
+        }
     }
 
     private void add(ValueBlock block, int position)
