@@ -16,13 +16,12 @@ package io.trino.client.uri;
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.URI;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.Set;
@@ -500,17 +499,18 @@ public class TestTrinoUri
         assertThat(secureUri.getHttpUri()).isEqualTo(URI.create("https://localhost:443"));
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"en-US", "ar-EG", "fa-IR"})
-    public void testGetHttpUriIsLocaleIndependent(String languageTag)
+    @Test
+    public void testGetHttpUriIsLocaleIndependent()
     {
         Locale previousLocale = Locale.getDefault(Locale.Category.FORMAT);
         try {
-            Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag(languageTag));
+            for (String languageTag : List.of("en-US", "ar-EG", "fa-IR")) {
+                Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag(languageTag));
 
-            assertThat(createTrinoUri("trino://localhost:8080").getHttpUri()).isEqualTo(URI.create("http://localhost:8080"));
-            assertThat(createTrinoUri("trino://localhost").getHttpUri()).isEqualTo(URI.create("http://localhost:80"));
-            assertThat(createTrinoUri("trino://localhost?SSL=true").getHttpUri()).isEqualTo(URI.create("https://localhost:443"));
+                assertThat(createTrinoUri("trino://localhost:8080").getHttpUri()).isEqualTo(URI.create("http://localhost:8080"));
+                assertThat(createTrinoUri("trino://localhost").getHttpUri()).isEqualTo(URI.create("http://localhost:80"));
+                assertThat(createTrinoUri("trino://localhost?SSL=true").getHttpUri()).isEqualTo(URI.create("https://localhost:443"));
+            }
         }
         finally {
             Locale.setDefault(Locale.Category.FORMAT, previousLocale);
