@@ -140,6 +140,19 @@ public class GroupedTopNRowNumberAccumulator
         return heapSize;
     }
 
+    /**
+     * Returns the row ID of the lowest ranked row of the group if the group already holds topN rows, or -1 otherwise.
+     * <p>
+     * A row which does not rank higher than the returned row cannot be added to the group.
+     */
+    public long peekBoundaryRowId(int groupId)
+    {
+        if (groupId >= groupIdToHeapBuffer.getTotalGroups() || calculateRootRowNumber(groupId) < topN) {
+            return UNKNOWN_INDEX;
+        }
+        return peekRootRowId(groupId);
+    }
+
     private long calculateRootRowNumber(int groupId)
     {
         return groupIdToHeapBuffer.getHeapSize(groupId);

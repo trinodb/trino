@@ -96,7 +96,9 @@ import io.trino.operator.TableMutationOperator.TableMutationOperatorFactory;
 import io.trino.operator.TableScanOperator.TableScanOperatorFactory;
 import io.trino.operator.TableWriterOperator.TableWriterOperatorFactory;
 import io.trino.operator.TaskContext;
+import io.trino.operator.TopNDynamicFilter;
 import io.trino.operator.TopNOperator;
+import io.trino.operator.TopNOperator.DynamicFilterProducer;
 import io.trino.operator.TopNRankingOperator;
 import io.trino.operator.ValuesOperator.ValuesOperatorFactory;
 import io.trino.operator.WindowFunctionDefinition;
@@ -335,7 +337,9 @@ import static io.trino.SystemSessionProperties.getWriterScalingMinDataProcessed;
 import static io.trino.SystemSessionProperties.isAdaptiveFilterReorderingEnabled;
 import static io.trino.SystemSessionProperties.isAdaptivePartialAggregationEnabled;
 import static io.trino.SystemSessionProperties.isColumnarFilterEvaluationEnabled;
+import static io.trino.SystemSessionProperties.isEnableDynamicFiltering;
 import static io.trino.SystemSessionProperties.isEnableDynamicRowFiltering;
+import static io.trino.SystemSessionProperties.isEnableTopNDynamicFiltering;
 import static io.trino.SystemSessionProperties.isForceSpillingOperator;
 import static io.trino.SystemSessionProperties.isJoinShortCircuitEnabled;
 import static io.trino.SystemSessionProperties.isSpillEnabled;
@@ -691,6 +695,8 @@ public class LocalExecutionPlanner
         private final AtomicInteger nextPipelineId;
         // this is shared with all subContexts; see AssignUniqueIdOperator.Factory for the rationale
         private final AtomicLong assignUniqueIdValuePool;
+        // this is shared with all subContexts
+        private final Map<PlanNodeId, TopNDynamicFilter> topNDynamicFilters;
 
         private int nextOperatorId;
         private boolean inputDriver = true;
@@ -702,7 +708,8 @@ public class LocalExecutionPlanner
                     new ArrayList<>(),
                     Optional.empty(),
                     new AtomicInteger(0),
-                    new AtomicLong());
+                    new AtomicLong(),
+                    new HashMap<>());
         }
 
         private LocalExecutionPlanContext(
@@ -710,13 +717,15 @@ public class LocalExecutionPlanner
                 List<DriverFactory> driverFactories,
                 Optional<IndexSourceContext> indexSourceContext,
                 AtomicInteger nextPipelineId,
-                AtomicLong assignUniqueIdValuePool)
+                AtomicLong assignUniqueIdValuePool,
+                Map<PlanNodeId, TopNDynamicFilter> topNDynamicFilters)
         {
             this.taskContext = taskContext;
             this.driverFactories = driverFactories;
             this.indexSourceContext = indexSourceContext;
             this.nextPipelineId = nextPipelineId;
             this.assignUniqueIdValuePool = assignUniqueIdValuePool;
+            this.topNDynamicFilters = topNDynamicFilters;
         }
 
         public void addDriverFactory(boolean outputDriver, PhysicalOperation physicalOperation, LocalExecutionPlanContext context)
@@ -790,6 +799,17 @@ public class LocalExecutionPlanner
                     difference(consumedFilterIds, dynamicFiltersCollector.getRegisteredDynamicFilterIds()));
         }
 
+        // Called during TopN planning, before the table scan is planned (no need to be synchronized as local planning is single threaded)
+        private void registerTopNDynamicFilter(PlanNodeId tableScanId, TopNDynamicFilter dynamicFilter)
+        {
+            checkState(topNDynamicFilters.putIfAbsent(tableScanId, dynamicFilter) == null, "TopN dynamic filter already registered for %s", tableScanId);
+        }
+
+        private Optional<TopNDynamicFilter> getTopNDynamicFilter(PlanNodeId tableScanId)
+        {
+            return Optional.ofNullable(topNDynamicFilters.get(tableScanId));
+        }
+
         private TaskContext getTaskContext()
         {
             return taskContext;
@@ -828,12 +848,12 @@ public class LocalExecutionPlanner
         public LocalExecutionPlanContext createSubContext()
         {
             checkState(indexSourceContext.isEmpty(), "index build plan cannot have sub-contexts");
-            return new LocalExecutionPlanContext(taskContext, driverFactories, indexSourceContext, nextPipelineId, assignUniqueIdValuePool);
+            return new LocalExecutionPlanContext(taskContext, driverFactories, indexSourceContext, nextPipelineId, assignUniqueIdValuePool, topNDynamicFilters);
         }
 
         public LocalExecutionPlanContext createIndexSourceSubContext(IndexSourceContext indexSourceContext)
         {
-            return new LocalExecutionPlanContext(taskContext, driverFactories, Optional.of(indexSourceContext), nextPipelineId, assignUniqueIdValuePool);
+            return new LocalExecutionPlanContext(taskContext, driverFactories, Optional.of(indexSourceContext), nextPipelineId, assignUniqueIdValuePool, topNDynamicFilters);
         }
 
         public OptionalInt getDriverInstanceCount()
@@ -1839,6 +1859,8 @@ public class LocalExecutionPlanner
         @Override
         public PhysicalOperation visitTopN(TopNNode node, LocalExecutionPlanContext context)
         {
+            // Must be created before planning the source, which plans the table scan consuming the dynamic filter
+            Optional<TopNDynamicFilter> dynamicFilter = createTopNDynamicFilter(node, context);
             PhysicalOperation source = node.getSource().accept(this, context);
 
             List<Symbol> orderBySymbols = node.getOrderingScheme().orderBy();
@@ -1858,9 +1880,54 @@ public class LocalExecutionPlanner
                     node.getId(),
                     source.getTypes(),
                     (int) node.getCount(),
-                    orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrders));
+                    orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrders),
+                    dynamicFilter.map(filter -> new DynamicFilterProducer(filter, sortChannels.getFirst())));
 
             return new PhysicalOperation(operator, source.getLayout(), source);
+        }
+
+        /**
+         * Creates a dynamic filter on the first sort key, if the key is a column of a table scan which feeds
+         * the TopN within the same pipeline, through filters and projections which do not change the key.
+         */
+        private Optional<TopNDynamicFilter> createTopNDynamicFilter(TopNNode node, LocalExecutionPlanContext context)
+        {
+            if (node.getCount() == 0 ||
+                    !isEnableDynamicFiltering(session) ||
+                    !isEnableTopNDynamicFiltering(session) ||
+                    context.getIndexSourceContext().isPresent()) {
+                return Optional.empty();
+            }
+
+            Symbol sortSymbol = node.getOrderingScheme().orderBy().getFirst();
+            SortOrder sortOrder = node.getOrderingScheme().ordering(sortSymbol);
+            if (!TopNDynamicFilter.isSupportedType(sortSymbol.type())) {
+                return Optional.empty();
+            }
+
+            PlanNode source = node.getSource();
+            while (true) {
+                switch (source) {
+                    case TableScanNode tableScan -> {
+                        ColumnHandle column = tableScan.getAssignments().get(sortSymbol);
+                        verify(column != null, "Missing column for %s", sortSymbol);
+                        TopNDynamicFilter dynamicFilter = new TopNDynamicFilter(column, sortSymbol.type(), sortOrder, plannerContext.getTypeOperators());
+                        context.registerTopNDynamicFilter(tableScan.getId(), dynamicFilter);
+                        return Optional.of(dynamicFilter);
+                    }
+                    case FilterNode filter -> source = filter.getSource();
+                    case ProjectNode project -> {
+                        if (!(project.getAssignments().get(sortSymbol) instanceof Reference reference)) {
+                            return Optional.empty();
+                        }
+                        sortSymbol = Symbol.from(reference);
+                        source = project.getSource();
+                    }
+                    default -> {
+                        return Optional.empty();
+                    }
+                }
+            }
         }
 
         @Override
@@ -2134,16 +2201,21 @@ public class LocalExecutionPlanner
                         OptionalInt.empty());
 
                 if (columns != null) {
+                    Optional<TopNDynamicFilter> topNDynamicFilter = context.getTopNDynamicFilter(sourceNode.getId());
+                    DynamicFilter pageSourceDynamicFilter = topNDynamicFilter
+                            .map(filter -> filter.intersect(dynamicFilter))
+                            .orElse(dynamicFilter);
                     SourceOperatorFactory operatorFactory = new ScanFilterAndProjectOperatorFactory(
                             context.getNextOperatorId(),
                             planNodeId,
                             sourceNode.getId(),
                             pageSourceManager,
-                            pageProcessor,
+                            // Dynamic row filtering compiles the predicate, so it is not used with the frequently narrowed TopN dynamic filter
+                            _ -> pageProcessor.apply(dynamicFilter),
                             table,
                             tableCredentials,
                             columns,
-                            dynamicFilter,
+                            pageSourceDynamicFilter,
                             getTypes(projections),
                             getFilterAndProjectMinOutputPageSize(session),
                             getFilterAndProjectMinOutputPageRowCount(session),
@@ -2189,6 +2261,9 @@ public class LocalExecutionPlanner
             }
 
             Optional<ConnectorTableCredentials> tableCredentials = context.getTaskContext().getTableCredentials(node.getId());
+            DynamicFilter dynamicFilter = context.getTopNDynamicFilter(node.getId())
+                    .map(DynamicFilter.class::cast)
+                    .orElse(DynamicFilter.EMPTY);
             OperatorFactory operatorFactory = new TableScanOperatorFactory(
                     context.getNextOperatorId(),
                     planNodeId,
@@ -2198,7 +2273,7 @@ public class LocalExecutionPlanner
                     tableCredentials,
                     columns.build(),
                     columnTypes.build(),
-                    DynamicFilter.EMPTY,
+                    dynamicFilter,
                     context.getTaskContext().aggregateUserMemoryContext());
             return new PhysicalOperation(operatorFactory, makeLayout(node));
         }

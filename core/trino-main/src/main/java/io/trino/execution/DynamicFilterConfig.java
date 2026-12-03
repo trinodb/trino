@@ -61,6 +61,7 @@ public class DynamicFilterConfig
     private boolean enableDynamicFiltering = true;
     private boolean enableDynamicRowFiltering = true;
     private double dynamicRowFilterSelectivityThreshold = 0.7;
+    private boolean enableTopNDynamicFiltering = true;
 
     /*
      * dynamic-filtering.* limits are applied when
@@ -121,6 +122,19 @@ public class DynamicFilterConfig
     public DynamicFilterConfig setDynamicRowFilterSelectivityThreshold(double dynamicRowFilterSelectivityThreshold)
     {
         this.dynamicRowFilterSelectivityThreshold = dynamicRowFilterSelectivityThreshold;
+        return this;
+    }
+
+    public boolean isEnableTopNDynamicFiltering()
+    {
+        return enableTopNDynamicFiltering;
+    }
+
+    @Config("enable-topn-dynamic-filtering")
+    @ConfigDescription("Skip table scan data which cannot be part of the result of ORDER BY ... LIMIT using the rows retained so far")
+    public DynamicFilterConfig setEnableTopNDynamicFiltering(boolean enableTopNDynamicFiltering)
+    {
+        this.enableTopNDynamicFiltering = enableTopNDynamicFiltering;
         return this;
     }
 
