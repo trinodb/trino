@@ -22,6 +22,7 @@ import io.trino.spi.block.Block;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import jakarta.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.List;
@@ -31,6 +32,7 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfByteArray;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
+import static io.trino.operator.SyntheticAddress.encodeSyntheticAddress;
 import static io.trino.operator.join.PagesHash.getHashPosition;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
@@ -46,6 +48,8 @@ public final class DefaultPagesHash
     private static final int INSTANCE_SIZE = instanceSize(DefaultPagesHash.class);
     private final int positionCount;
     private final PagesHashStrategy pagesHashStrategy;
+    @Nullable
+    private final JoinOutputGatherer outputGatherer;
     // Resolves a row number to its (block index, position) for output.
     private final BlockPositionIndex blockPositionIndex;
 
@@ -71,6 +75,7 @@ public final class DefaultPagesHash
         requireNonNull(addresses, "addresses is null");
         this.positionCount = addresses.size();
         this.pagesHashStrategy = requireNonNull(pagesHashStrategy, "pagesHashStrategy is null");
+        this.outputGatherer = JoinOutputGatherer.create(pagesHashStrategy.getOutputChannels());
         requireNonNull(positionCounts, "positionCounts is null");
         blockPositionIndex = new BlockPositionIndex(positionCounts);
 
@@ -295,6 +300,66 @@ public final class DefaultPagesHash
         int rowNumber = toIntExact(position);
         int blockIndex = blockPositionIndex.decodeBlockIndex(rowNumber);
         pagesHashStrategy.appendTo(blockIndex, blockPositionIndex.decodePosition(rowNumber, blockIndex), pageBuilder, outputChannelOffset);
+    }
+
+    @Override
+    public boolean supportsBatchedOutput()
+    {
+        return outputGatherer != null;
+    }
+
+    @Override
+    public List<Block>[] getOutputChannels()
+    {
+        return pagesHashStrategy.getOutputChannels();
+    }
+
+    @Override
+    public long decodeBlockAddress(long joinPosition)
+    {
+        int rowNumber = (int) joinPosition;
+        int blockIndex = blockPositionIndex.decodeBlockIndex(rowNumber);
+        return encodeSyntheticAddress(blockIndex, blockPositionIndex.decodePosition(rowNumber, blockIndex));
+    }
+
+    @Override
+    public void buildOutputBlocks(
+            long[] joinPositions,
+            int positionCount,
+            boolean hasNulls,
+            int[] scratchBlockIndices,
+            int[] scratchBlockPositions,
+            PageBuilder pageBuilder,
+            Block[] outputBlocks,
+            int outputOffset)
+    {
+        if (outputGatherer.getChannelCount() == 0) {
+            return;
+        }
+        if (!hasNulls) {
+            for (int i = 0; i < positionCount; i++) {
+                int rowNumber = (int) joinPositions[i];
+                int blockIndex = blockPositionIndex.decodeBlockIndex(rowNumber);
+                scratchBlockIndices[i] = blockIndex;
+                scratchBlockPositions[i] = blockPositionIndex.decodePosition(rowNumber, blockIndex);
+            }
+        }
+        else {
+            for (int i = 0; i < positionCount; i++) {
+                long jp = joinPositions[i];
+                if (jp < 0) {
+                    scratchBlockIndices[i] = -1;
+                    scratchBlockPositions[i] = 0;
+                }
+                else {
+                    int rowNumber = (int) jp;
+                    int blockIndex = blockPositionIndex.decodeBlockIndex(rowNumber);
+                    scratchBlockIndices[i] = blockIndex;
+                    scratchBlockPositions[i] = blockPositionIndex.decodePosition(rowNumber, blockIndex);
+                }
+            }
+        }
+        outputGatherer.gather(scratchBlockIndices, scratchBlockPositions, positionCount, hasNulls, pageBuilder, outputBlocks, outputOffset);
     }
 
     private boolean positionEqualsCurrentRowIgnoreNulls(int leftPosition, byte rawHash, int rightPosition, Page rightPage)

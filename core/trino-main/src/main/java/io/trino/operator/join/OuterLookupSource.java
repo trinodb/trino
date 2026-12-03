@@ -18,7 +18,10 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.block.Block;
+import jakarta.annotation.Nullable;
 
+import java.util.List;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -69,6 +72,24 @@ public final class OuterLookupSource
     }
 
     @Override
+    public boolean requiresExternalHash()
+    {
+        return lookupSource.requiresExternalHash();
+    }
+
+    @Override
+    public void getJoinPosition(int[] positions, Page hashChannelsPage, Page allChannelsPage, long[] rawHashes, long[] result)
+    {
+        lookupSource.getJoinPosition(positions, hashChannelsPage, allChannelsPage, rawHashes, result);
+    }
+
+    @Override
+    public void getJoinPositionRange(int positionCount, Page hashChannelsPage, Page allChannelsPage, long[] rawHashes, long[] result)
+    {
+        lookupSource.getJoinPositionRange(positionCount, hashChannelsPage, allChannelsPage, rawHashes, result);
+    }
+
+    @Override
     public long getJoinPosition(int position, Page hashChannelsPage, Page allChannelsPage, long rawHash)
     {
         return lookupSource.getJoinPosition(position, hashChannelsPage, allChannelsPage, rawHash);
@@ -97,6 +118,67 @@ public final class OuterLookupSource
     {
         lookupSource.appendTo(position, pageBuilder, outputChannelOffset);
         outerPositionTracker.positionVisited(position);
+    }
+
+    @Override
+    public boolean hasFilter()
+    {
+        return lookupSource.hasFilter();
+    }
+
+    @Override
+    public boolean hasPositionLinks()
+    {
+        return lookupSource.hasPositionLinks();
+    }
+
+    @Override
+    public boolean tracksVisitedPositions()
+    {
+        return true;
+    }
+
+    @Override
+    public boolean supportsBatchedOutput()
+    {
+        return lookupSource.supportsBatchedOutput();
+    }
+
+    @Override
+    @Nullable
+    public List<Block>[] getOutputChannels()
+    {
+        return lookupSource.getOutputChannels();
+    }
+
+    @Override
+    @Nullable
+    public long[] getBlockAddresses()
+    {
+        return lookupSource.getBlockAddresses();
+    }
+
+    @Override
+    public long decodeBlockAddress(long joinPosition)
+    {
+        return lookupSource.decodeBlockAddress(joinPosition);
+    }
+
+    @Override
+    public void buildOutputBlocks(
+            long[] joinPositions,
+            int positionCount,
+            boolean hasNulls,
+            int[] scratchBlockIndices,
+            int[] scratchBlockPositions,
+            PageBuilder pageBuilder,
+            Block[] outputBlocks,
+            int outputOffset)
+    {
+        outerPositionTracker.positionsVisited(joinPositions, positionCount, hasNulls);
+        if (outputOffset < outputBlocks.length) {
+            lookupSource.buildOutputBlocks(joinPositions, positionCount, hasNulls, scratchBlockIndices, scratchBlockPositions, pageBuilder, outputBlocks, outputOffset);
+        }
     }
 
     @Override
@@ -187,6 +269,24 @@ public final class OuterLookupSource
         {
             verify(!finished);
             visitedPositions[toIntExact(position)] = true;
+        }
+
+        public synchronized void positionsVisited(long[] positions, int positionCount, boolean hasNulls)
+        {
+            verify(!finished);
+            if (!hasNulls) {
+                for (int i = 0; i < positionCount; i++) {
+                    visitedPositions[toIntExact(positions[i])] = true;
+                }
+            }
+            else {
+                for (int i = 0; i < positionCount; i++) {
+                    long jp = positions[i];
+                    if (jp >= 0) {
+                        visitedPositions[toIntExact(jp)] = true;
+                    }
+                }
+            }
         }
 
         public synchronized OuterPositionIterator getOuterPositionIterator()
