@@ -68,6 +68,7 @@ import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.NumberType.NUMBER;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.QueryUtil.aliased;
@@ -244,7 +245,7 @@ public class ShowStatsRewrite
             if (type.equals(BigintType.BIGINT) || type.equals(IntegerType.INTEGER) || type.equals(SmallintType.SMALLINT) || type.equals(TinyintType.TINYINT)) {
                 return new StringLiteral(Long.toString(round(value)));
             }
-            if (type.equals(DOUBLE) || type instanceof DecimalType) {
+            if (type.equals(DOUBLE) || type instanceof DecimalType || type.equals(NUMBER)) {
                 return new StringLiteral(Double.toString(value));
             }
             if (type.equals(RealType.REAL)) {
