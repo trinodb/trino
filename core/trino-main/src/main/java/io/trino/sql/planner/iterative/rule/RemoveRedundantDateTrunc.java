@@ -15,6 +15,12 @@ package io.trino.sql.planner.iterative.rule;
 
 import io.airlift.slice.Slice;
 import io.trino.spi.function.CatalogSchemaFunctionName;
+import io.trino.spi.type.DateType;
+import io.trino.spi.type.TimeType;
+import io.trino.spi.type.TimeWithTimeZoneType;
+import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
+import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Constant;
@@ -24,8 +30,9 @@ import io.trino.sql.ir.Reference;
 
 import java.util.Locale;
 
+import static com.google.common.base.Verify.verify;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
-import static io.trino.spi.type.DateType.DATE;
+import static io.trino.operator.scalar.DateTimeFunctions.isKnownValidUnit;
 
 public class RemoveRedundantDateTrunc
         extends ExpressionRewriteRuleSet
@@ -53,19 +60,45 @@ public class RemoveRedundantDateTrunc
             if (functionName.equals(builtinFunctionName("date_trunc")) && node.arguments().size() == 2) {
                 Expression unitExpression = node.arguments().get(0);
                 Expression argument = node.arguments().get(1);
-                if (argument.type() == DATE &&
-                        unitExpression.type() instanceof VarcharType &&
+                if (unitExpression.type() instanceof VarcharType &&
                         unitExpression instanceof Constant constant &&
                         constant.value() != null) {
-                    Slice unitValue = (Slice) constant.value();
-                    if ("day".equals(unitValue.toStringUtf8().toLowerCase(Locale.ENGLISH))) {
-                        // date_trunc(day, a_date) is a no-op
+                    Slice unitSlice = (Slice) constant.value();
+                    String unitString = unitSlice.toStringUtf8();
+                    if (isNoOp(unitString.toLowerCase(Locale.ENGLISH), argument.type())) {
+                        verify(isKnownValidUnit(argument.type(), unitSlice),
+                                "Unit %s is incorrectly recognized as a no-op while being invalid for type %s",
+                                unitString,
+                                argument.type());
                         return treeRewriter.rewrite(argument, context);
                     }
                 }
             }
 
             return treeRewriter.defaultRewrite(node, context);
+        }
+
+        private static boolean isNoOp(String unit, Type type)
+        {
+            return switch (type) {
+                case DateType _ -> unit.equals("day");
+                case TimestampType timestampType -> isNoOpForPrecision(unit, timestampType.getPrecision());
+                case TimestampWithTimeZoneType timestampType -> isNoOpForPrecision(unit, timestampType.getPrecision());
+                case TimeType timeType -> isNoOpForPrecision(unit, timeType.getPrecision());
+                case TimeWithTimeZoneType timeType -> isNoOpForPrecision(unit, timeType.getPrecision());
+                default -> false;
+            };
+        }
+
+        private static boolean isNoOpForPrecision(String unit, int precision)
+        {
+            return switch (unit) {
+                case "millisecond" -> precision <= 3;
+                // for timestamp with time zone, truncation happens in the value's zone; this assumes zone offsets
+                // are whole seconds, as java.time does (ZoneOffset has second precision)
+                case "second" -> precision == 0;
+                default -> false;
+            };
         }
     }
 }
