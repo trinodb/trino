@@ -13,55 +13,39 @@
  */
 package io.trino.sql.planner.iterative.rule;
 
-import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
-import io.trino.Session;
 import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.type.VarcharType;
-import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.ExpressionTreeRewriter;
 import io.trino.sql.ir.Reference;
-import io.trino.sql.ir.optimizer.IrExpressionEvaluator;
 
 import java.util.Locale;
 
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.spi.type.DateType.DATE;
-import static java.util.Objects.requireNonNull;
 
 public class RemoveRedundantDateTrunc
         extends ExpressionRewriteRuleSet
 {
-    public RemoveRedundantDateTrunc(PlannerContext plannerContext)
+    public RemoveRedundantDateTrunc()
     {
-        super((expression, context) -> rewrite(expression, context.getSession(), plannerContext));
+        super((expression, _) -> rewrite(expression));
     }
 
-    private static Expression rewrite(Expression expression, Session session, PlannerContext plannerContext)
+    private static Expression rewrite(Expression expression)
     {
-        requireNonNull(plannerContext, "plannerContext is null");
-
         if (expression instanceof Reference) {
             return expression;
         }
-        return ExpressionTreeRewriter.rewriteWith(new Visitor(session, plannerContext), expression);
+        return ExpressionTreeRewriter.rewriteWith(new Visitor(), expression);
     }
 
     private static class Visitor
             extends io.trino.sql.ir.ExpressionRewriter<Void>
     {
-        private final Session session;
-        private final IrExpressionEvaluator evaluator;
-
-        public Visitor(Session session, PlannerContext plannerContext)
-        {
-            this.session = requireNonNull(session, "session is null");
-            evaluator = plannerContext.getExpressionEvaluator();
-        }
-
         @Override
         public Expression rewriteCall(Call node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
         {
@@ -69,9 +53,12 @@ public class RemoveRedundantDateTrunc
             if (functionName.equals(builtinFunctionName("date_trunc")) && node.arguments().size() == 2) {
                 Expression unitExpression = node.arguments().get(0);
                 Expression argument = node.arguments().get(1);
-                if (argument.type() == DATE && unitExpression.type() instanceof VarcharType && unitExpression instanceof Constant) {
-                    Slice unitValue = (Slice) evaluator.evaluate(unitExpression, session, ImmutableMap.of());
-                    if (unitValue != null && "day".equals(unitValue.toStringUtf8().toLowerCase(Locale.ENGLISH))) {
+                if (argument.type() == DATE &&
+                        unitExpression.type() instanceof VarcharType &&
+                        unitExpression instanceof Constant constant &&
+                        constant.value() != null) {
+                    Slice unitValue = (Slice) constant.value();
+                    if ("day".equals(unitValue.toStringUtf8().toLowerCase(Locale.ENGLISH))) {
                         // date_trunc(day, a_date) is a no-op
                         return treeRewriter.rewrite(argument, context);
                     }
