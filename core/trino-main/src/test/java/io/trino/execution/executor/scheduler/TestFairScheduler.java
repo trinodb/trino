@@ -157,6 +157,25 @@ public class TestFairScheduler
     }
 
     @Test
+    public void testSubmitToRemovedGroup()
+            throws ExecutionException, InterruptedException
+    {
+        try (FairScheduler scheduler = FairScheduler.newInstance(1)) {
+            Group removedGroup = scheduler.createGroup("G1");
+            scheduler.removeGroup(removedGroup);
+
+            AtomicBoolean ran = new AtomicBoolean();
+            scheduler.submit(removedGroup, 1, _ -> ran.set(true)).get();
+            assertThat(ran.get()).isFalse();
+            assertThat(scheduler.getConcurrencyControlAvailableSlots()).isEqualTo(1);
+
+            Group group = scheduler.createGroup("G2");
+            scheduler.submit(group, 2, _ -> ran.set(true)).get();
+            assertThat(ran.get()).isTrue();
+        }
+    }
+
+    @Test
     public void testRunnerFailureFailsFuture()
     {
         try (FairScheduler scheduler = FairScheduler.newInstance(1)) {
