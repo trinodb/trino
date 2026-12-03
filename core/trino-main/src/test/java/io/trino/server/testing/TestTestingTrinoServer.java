@@ -13,7 +13,11 @@
  */
 package io.trino.server.testing;
 
+import com.google.common.io.Resources;
 import com.google.inject.Key;
+import io.airlift.http.client.HttpClientConfig;
+import io.airlift.http.server.HttpConfig;
+import io.airlift.http.server.HttpsConfig;
 import io.trino.connector.CatalogStoreManager;
 import io.trino.connector.ConnectorServicesProvider;
 import io.trino.connector.CoordinatorDynamicCatalogManager;
@@ -22,6 +26,7 @@ import io.trino.connector.InMemoryCatalogStore;
 import io.trino.connector.StaticCatalogManager;
 import io.trino.connector.WorkerDynamicCatalogManager;
 import io.trino.metadata.CatalogManager;
+import io.trino.operator.ForExchange;
 import io.trino.spi.catalog.CatalogStore;
 import org.junit.jupiter.api.Test;
 
@@ -91,6 +96,63 @@ final class TestTestingTrinoServer
                     .isInstanceOf(CatalogStoreManager.class)
                     .extracting(catalogStore -> ((CatalogStoreManager) catalogStore).getCatalogStore())
                     .isInstanceOf(FileCatalogStore.class);
+        }
+    }
+
+    @Test
+    void testHttpThreadPoolDefaultsAndOverrides()
+            throws IOException
+    {
+        try (TestingTrinoServer server = TestingTrinoServer.builder().build()) {
+            HttpConfig httpConfig = server.getInstance(Key.get(HttpConfig.class));
+            assertThat(httpConfig.getHttpAcceptorThreads()).isEqualTo(1);
+            assertThat(httpConfig.getHttpSelectorThreads()).isEqualTo(1);
+
+            HttpClientConfig exchangeClientConfig = server.getInstance(Key.get(HttpClientConfig.class, ForExchange.class));
+            assertThat(exchangeClientConfig.getMinThreads()).isEqualTo(1);
+            assertThat(exchangeClientConfig.getMaxThreads()).isEqualTo(16);
+            assertThat(exchangeClientConfig.getSelectorCount()).isEqualTo(1);
+        }
+
+        try (TestingTrinoServer server = TestingTrinoServer.builder()
+                .addProperty("http-server.http.selector-threads", "2")
+                .addProperty("exchange.http-client.min-threads", "20")
+                .build()) {
+            HttpConfig httpConfig = server.getInstance(Key.get(HttpConfig.class));
+            assertThat(httpConfig.getHttpSelectorThreads()).isEqualTo(2);
+
+            HttpClientConfig exchangeClientConfig = server.getInstance(Key.get(HttpClientConfig.class, ForExchange.class));
+            assertThat(exchangeClientConfig.getMinThreads()).isEqualTo(20);
+            assertThat(exchangeClientConfig.getMaxThreads()).isGreaterThanOrEqualTo(20);
+        }
+    }
+
+    @Test
+    void testHttpsOnlyServer()
+            throws IOException
+    {
+        try (TestingTrinoServer server = TestingTrinoServer.builder()
+                .addProperty("http-server.http.enabled", "false")
+                .addProperty("http-server.https.enabled", "true")
+                .addProperty("http-server.https.keystore.path", Resources.getResource("cert/localhost.pem").getPath())
+                .addProperty("http-server.https.keystore.key", "")
+                .addProperty("internal-communication.https.required", "true")
+                .build()) {
+            HttpsConfig httpsConfig = server.getInstance(Key.get(HttpsConfig.class));
+            assertThat(httpsConfig.getHttpsAcceptorThreads()).isEqualTo(1);
+            assertThat(httpsConfig.getHttpsSelectorThreads()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void testDnsDiscovery()
+            throws IOException
+    {
+        try (TestingTrinoServer server = TestingTrinoServer.builder()
+                .setCoordinator(false)
+                .addProperty("discovery.type", "dns")
+                .build()) {
+            assertThat(server.isCoordinator()).isFalse();
         }
     }
 }
