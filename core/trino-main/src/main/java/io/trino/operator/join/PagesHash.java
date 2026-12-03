@@ -15,6 +15,10 @@ package io.trino.operator.join;
 
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.block.Block;
+import jakarta.annotation.Nullable;
+
+import java.util.List;
 
 public interface PagesHash
 {
@@ -22,13 +26,62 @@ public interface PagesHash
 
     long getInMemorySizeInBytes();
 
+    default boolean requiresExternalHash()
+    {
+        return true;
+    }
+
     int getAddressIndex(int position, Page hashChannelsPage);
 
     int getAddressIndex(int rightPosition, Page hashChannelsPage, long rawHash);
 
     int[] getAddressIndex(int[] positions, Page hashChannelsPage, long[] rawHashes);
 
+    default int[] getAddressIndexRange(int positionCount, Page hashChannelsPage, long[] rawHashes)
+    {
+        int[] allPositions = new int[positionCount];
+        for (int i = 0; i < positionCount; i++) {
+            allPositions[i] = i;
+        }
+        return getAddressIndex(allPositions, hashChannelsPage, rawHashes);
+    }
+
     void appendTo(long position, PageBuilder pageBuilder, int outputChannelOffset);
+
+    default boolean supportsBatchedOutput()
+    {
+        return false;
+    }
+
+    @Nullable
+    default List<Block>[] getOutputChannels()
+    {
+        return null;
+    }
+
+    @Nullable
+    default long[] getBlockAddresses()
+    {
+        return null;
+    }
+
+    default long decodeBlockAddress(long joinPosition)
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    default void buildOutputBlocks(
+            long[] joinPositions,
+            int positionCount,
+            boolean hasNulls,
+            int[] scratchBlockIndices,
+            int[] scratchBlockPositions,
+            PageBuilder pageBuilder,
+            Block[] outputBlocks,
+            int outputOffset)
+    {
+        throw new UnsupportedOperationException();
+    }
 
     static int getHashPosition(long rawHash, long mask)
     {
