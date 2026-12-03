@@ -2198,13 +2198,9 @@ class StatementAnalyzer
         private Scope visitTable(Table table, Optional<Scope> scope)
         {
             if (table.getName().getPrefix().isEmpty()) {
-                // is this a reference to a WITH query?
-                Optional<WithQuery> withQuery = createScope(scope).getNamedQuery(table.getName().getSuffix());
-                if (withQuery.isPresent()) {
-                    analysis.setRelationName(table, table.getName());
-                    return createScopeForCommonTableExpression(table, scope, withQuery.get());
-                }
                 // is this a recursive reference in expandable WITH query? If so, there's base scope recorded.
+                // This must be checked first, as the recursive query is not yet in scope while its step relation
+                // is analyzed, and the name could otherwise resolve to a WITH query of an enclosing query.
                 Optional<Scope> expandableBaseScope = analysis.getExpandableBaseScope(table);
                 if (expandableBaseScope.isPresent()) {
                     Scope baseScope = expandableBaseScope.get();
@@ -2215,6 +2211,12 @@ class StatementAnalyzer
                     analysis.setScope(table, resultScope);
                     analysis.setRelationName(table, table.getName());
                     return resultScope;
+                }
+                // is this a reference to a WITH query?
+                Optional<WithQuery> withQuery = createScope(scope).getNamedQuery(table.getName().getSuffix());
+                if (withQuery.isPresent()) {
+                    analysis.setRelationName(table, table.getName());
+                    return createScopeForCommonTableExpression(table, scope, withQuery.get());
                 }
             }
 
