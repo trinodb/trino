@@ -79,6 +79,10 @@ public final class AnchorPattern
     @Override
     public boolean shallowEquals(Node other)
     {
-        return sameClass(this, other);
+        if (!sameClass(this, other)) {
+            return false;
+        }
+
+        return type == ((AnchorPattern) other).type;
     }
 }

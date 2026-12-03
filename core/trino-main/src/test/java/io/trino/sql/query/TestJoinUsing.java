@@ -35,6 +35,26 @@ public class TestJoinUsing
     }
 
     @Test
+    public void testSubqueriesDifferingInUsingColumns()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT
+                    (SELECT count(*) FROM (VALUES (1, 1)) a(x, y) JOIN (VALUES (1, 2)) b(x, y) USING (x)),
+                    (SELECT count(*) FROM (VALUES (1, 1)) a(x, y) JOIN (VALUES (1, 2)) b(x, y) USING (y))
+                """))
+                .matches("VALUES (BIGINT '1', BIGINT '0')");
+
+        assertThat(assertions.query(
+                """
+                SELECT
+                    (SELECT count(*) FROM (VALUES (1, 1)) a(x, y) JOIN (VALUES (1, 2)) b(x, y) USING (y)),
+                    (SELECT count(*) FROM (VALUES (1, 1)) a(x, y) JOIN (VALUES (1, 2)) b(x, y) USING (x))
+                """))
+                .matches("VALUES (BIGINT '0', BIGINT '1')");
+    }
+
+    @Test
     public void testColumnReferences()
     {
         assertThat(assertions.query(

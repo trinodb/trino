@@ -97,6 +97,19 @@ public class TestSubqueries
     }
 
     @Test
+    public void testSubqueriesDifferingInClause()
+    {
+        // a global aggregation returns a row when WHERE removes all input, but not when HAVING removes it
+        assertThat(assertions.query(
+                "SELECT (SELECT count(*) FROM (VALUES 1) t(x) WHERE false), (SELECT count(*) FROM (VALUES 1) t(x) HAVING false)"))
+                .matches("VALUES (BIGINT '0', CAST(NULL AS bigint))");
+
+        assertThat(assertions.query(
+                "SELECT (SELECT count(*) FROM (VALUES 1) t(x) HAVING false), (SELECT count(*) FROM (VALUES 1) t(x) WHERE false)"))
+                .matches("VALUES (CAST(NULL AS bigint), BIGINT '0')");
+    }
+
+    @Test
     public void testCorrelatedExistsSubqueriesWithOrPredicateAndNull()
     {
         assertions.assertQueryAndPlan(

@@ -118,6 +118,15 @@ public final class TableFunctionTableArgument
     @Override
     public boolean shallowEquals(Node o)
     {
-        return sameClass(this, o);
+        if (!sameClass(this, o)) {
+            return false;
+        }
+
+        // getChildren() flattens the optional parts into one list, so their presence must
+        // match for the children to line up
+        TableFunctionTableArgument other = (TableFunctionTableArgument) o;
+        return partitionBy.isPresent() == other.partitionBy.isPresent() &&
+                orderBy.isPresent() == other.orderBy.isPresent() &&
+                emptyTableTreatment.isPresent() == other.emptyTableTreatment.isPresent();
     }
 }

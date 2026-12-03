@@ -38,6 +38,29 @@ public class TestRecursiveCte
     }
 
     @Test
+    public void testRecursiveAndNonRecursiveSubqueries()
+    {
+        // without RECURSIVE, the reference to t in the second branch resolves to the outer t
+        assertThat(assertions.query(
+                """
+                WITH t(n) AS (VALUES 100)
+                SELECT
+                    (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT max(n) FROM t),
+                    (WITH t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT max(n) FROM t)
+                """))
+                .matches("VALUES (3, 1)");
+
+        assertThat(assertions.query(
+                """
+                WITH t(n) AS (VALUES 100)
+                SELECT
+                    (WITH t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT max(n) FROM t),
+                    (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT max(n) FROM t)
+                """))
+                .matches("VALUES (1, 3)");
+    }
+
+    @Test
     public void testRecursiveQueryShadowingOuterQuery()
     {
         // the reference in the recursion step refers to the recursive query, not to the outer t
