@@ -286,6 +286,7 @@ import io.trino.type.UuidOperators;
 import io.trino.type.VarcharOperators;
 import io.trino.type.VariantFunctions;
 import io.trino.type.VariantOperators;
+import io.trino.type.VectorOperators;
 import io.trino.type.setdigest.BuildSetDigestAggregation;
 import io.trino.type.setdigest.MergeSetDigestAggregation;
 import io.trino.type.setdigest.SetDigestFunctions;
@@ -595,6 +596,7 @@ public final class SystemFunctionBundle
                 .functions(ZIP_FUNCTIONS)
                 .scalars(ArrayJoin.class)
                 .scalar(ArrayToArrayCast.class)
+                .scalars(VectorOperators.class)
                 .functions(ARRAY_TO_ELEMENT_CONCAT_FUNCTION, ELEMENT_TO_ARRAY_CONCAT_FUNCTION)
                 .function(MAP_ELEMENT_AT)
                 .function(new MapConcatFunction(blockTypeOperators))
