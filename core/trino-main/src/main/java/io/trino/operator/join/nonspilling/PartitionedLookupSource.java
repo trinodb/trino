@@ -18,11 +18,13 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.exchange.LocalPartitionGenerator;
+import io.trino.operator.join.JoinOutputGatherer;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.OuterPositionIterator;
 import io.trino.operator.join.TrackingLookupSourceSupplier;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.block.Block;
 import io.trino.spi.type.Type;
 import jakarta.annotation.Nullable;
 
@@ -38,6 +40,8 @@ import java.util.function.Supplier;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.operator.InterpretedHashGenerator.createPagePrefixHashGenerator;
+import static io.trino.operator.SyntheticAddress.decodePosition;
+import static io.trino.operator.SyntheticAddress.decodeSliceIndex;
 import static java.lang.Integer.numberOfTrailingZeros;
 import static java.lang.Math.toIntExact;
 
@@ -91,6 +95,14 @@ public class PartitionedLookupSource
     private final int shiftSize;
     @Nullable
     private final OuterPositionTracker outerPositionTracker;
+    private final boolean hasFilter;
+    private final boolean hasPositionLinks;
+    @Nullable
+    private final JoinOutputGatherer partitionedGatherer;
+    @Nullable
+    private final int[] partitionBlockOffsets;
+    @Nullable
+    private final long[][] partitionBlockAddresses;
 
     private boolean closed;
 
@@ -105,6 +117,61 @@ public class PartitionedLookupSource
         this.partitionMask = lookupSources.size() - 1;
         this.shiftSize = numberOfTrailingZeros(lookupSources.size()) + 1;
         this.outerPositionTracker = outerPositionTracker.orElse(null);
+
+        boolean anyFilter = false;
+        boolean anyPositionLinks = false;
+        boolean anyInnerTracksVisited = false;
+        for (LookupSource source : this.lookupSources) {
+            anyFilter |= source.hasFilter();
+            anyPositionLinks |= source.hasPositionLinks();
+            anyInnerTracksVisited |= source.tracksVisitedPositions();
+        }
+        this.hasFilter = anyFilter;
+        this.hasPositionLinks = anyPositionLinks;
+
+        JoinOutputGatherer gatherer = null;
+        int[] blockOffsets = null;
+        long[][] blockAddresses = null;
+        if (!anyInnerTracksVisited) {
+            @SuppressWarnings("unchecked")
+            List<Block>[][] partitionChannels = new List[this.lookupSources.length][];
+            boolean allSupported = true;
+            for (int i = 0; i < this.lookupSources.length; i++) {
+                List<Block>[] channels = this.lookupSources[i].getOutputChannels();
+                if (channels == null) {
+                    allSupported = false;
+                    break;
+                }
+                partitionChannels[i] = channels;
+            }
+            if (allSupported) {
+                gatherer = JoinOutputGatherer.createFlattened(partitionChannels);
+                blockOffsets = new int[this.lookupSources.length];
+                int cumulativeBlocks = 0;
+                for (int i = 0; i < this.lookupSources.length; i++) {
+                    blockOffsets[i] = cumulativeBlocks;
+                    if (partitionChannels[i].length > 0) {
+                        cumulativeBlocks += partitionChannels[i][0].size();
+                    }
+                }
+                long[][] candidateAddresses = new long[this.lookupSources.length][];
+                boolean allDirectAddresses = true;
+                for (int i = 0; i < this.lookupSources.length; i++) {
+                    long[] addresses = this.lookupSources[i].getBlockAddresses();
+                    if (addresses == null) {
+                        allDirectAddresses = false;
+                        break;
+                    }
+                    candidateAddresses[i] = addresses;
+                }
+                if (allDirectAddresses) {
+                    blockAddresses = candidateAddresses;
+                }
+            }
+        }
+        this.partitionedGatherer = gatherer;
+        this.partitionBlockOffsets = blockOffsets;
+        this.partitionBlockAddresses = blockAddresses;
     }
 
     @Override
@@ -183,6 +250,133 @@ public class PartitionedLookupSource
             int partition = partitions[i];
             result[positions[i]] = encodePartitionedJoinPosition(partition, (int) result[positions[i]]);
         }
+    }
+
+    @Override
+    public boolean requiresExternalHash()
+    {
+        return lookupSources.length > 1 || lookupSources[0].requiresExternalHash();
+    }
+
+    @Override
+    public void getJoinPositionRange(int positionCount, Page hashChannelsPage, Page allChannelsPage, long[] rawHashes, long[] result)
+    {
+        int partitionCount = partitionGenerator.partitionCount();
+        if (partitionCount == 1) {
+            lookupSources[0].getJoinPositionRange(positionCount, hashChannelsPage, allChannelsPage, rawHashes, result);
+            for (int i = 0; i < positionCount; i++) {
+                result[i] = encodePartitionedJoinPosition(0, (int) result[i]);
+            }
+            return;
+        }
+
+        int[] partitions = new int[positionCount];
+        int[] partitionPositionsCount = new int[partitionCount];
+        for (int i = 0; i < positionCount; i++) {
+            int partition = partitionGenerator.getPartition(rawHashes[i]);
+            partitions[i] = partition;
+            partitionPositionsCount[partition]++;
+        }
+
+        int[][] positionsPerPartition = new int[partitionCount][];
+        for (int partition = 0; partition < partitionCount; partition++) {
+            positionsPerPartition[partition] = new int[partitionPositionsCount[partition]];
+        }
+
+        int[] positionsPerPartitionCount = new int[partitionCount];
+        for (int i = 0; i < positionCount; i++) {
+            int partition = partitions[i];
+            positionsPerPartition[partition][positionsPerPartitionCount[partition]++] = i;
+        }
+
+        for (int partition = 0; partition < partitionCount; partition++) {
+            if (positionsPerPartitionCount[partition] > 0) {
+                lookupSources[partition].getJoinPosition(positionsPerPartition[partition], hashChannelsPage, allChannelsPage, rawHashes, result);
+            }
+        }
+
+        for (int i = 0; i < positionCount; i++) {
+            result[i] = encodePartitionedJoinPosition(partitions[i], (int) result[i]);
+        }
+    }
+
+    @Override
+    public boolean hasFilter()
+    {
+        return hasFilter;
+    }
+
+    @Override
+    public boolean hasPositionLinks()
+    {
+        return hasPositionLinks;
+    }
+
+    @Override
+    public boolean tracksVisitedPositions()
+    {
+        return outerPositionTracker != null;
+    }
+
+    @Override
+    public boolean supportsBatchedOutput()
+    {
+        return partitionedGatherer != null;
+    }
+
+    @Override
+    public void buildOutputBlocks(
+            long[] joinPositions,
+            int positionCount,
+            boolean hasNulls,
+            int[] scratchBlockIndices,
+            int[] scratchBlockPositions,
+            PageBuilder pageBuilder,
+            Block[] outputBlocks,
+            int outputOffset)
+    {
+        boolean[][] visited = outerPositionTracker != null ? outerPositionTracker.visitedPositions : null;
+        if (outputOffset >= outputBlocks.length) {
+            if (visited != null) {
+                boolean anyVisited = false;
+                for (int i = 0; i < positionCount; i++) {
+                    long jp = joinPositions[i];
+                    if (!hasNulls || jp >= 0) {
+                        if (!anyVisited) {
+                            outerPositionTracker.markWritten();
+                            anyVisited = true;
+                        }
+                        visited[decodePartition(jp)][decodeJoinPosition(jp)] = true;
+                    }
+                }
+            }
+            return;
+        }
+
+        boolean anyVisited = false;
+        for (int i = 0; i < positionCount; i++) {
+            long jp = joinPositions[i];
+            if (hasNulls && jp < 0) {
+                scratchBlockIndices[i] = -1;
+            }
+            else {
+                int p = decodePartition(jp);
+                int innerPos = decodeJoinPosition(jp);
+                if (visited != null) {
+                    if (!anyVisited) {
+                        outerPositionTracker.markWritten();
+                        anyVisited = true;
+                    }
+                    visited[p][innerPos] = true;
+                }
+                long address = partitionBlockAddresses != null
+                        ? partitionBlockAddresses[p][innerPos]
+                        : lookupSources[p].decodeBlockAddress(innerPos);
+                scratchBlockIndices[i] = partitionBlockOffsets[p] + decodeSliceIndex(address);
+                scratchBlockPositions[i] = decodePosition(address);
+            }
+        }
+        partitionedGatherer.gather(scratchBlockIndices, scratchBlockPositions, positionCount, hasNulls, pageBuilder, outputBlocks, outputOffset);
     }
 
     @Override
@@ -359,16 +553,21 @@ public class PartitionedLookupSource
             this.referenceCount = referenceCount;
         }
 
-        /**
-         * No synchronization here, because it would be very expensive. Check comment above.
-         */
-        public void positionVisited(int partition, int position)
+        public void markWritten()
         {
             if (!written) {
                 written = true;
                 verify(!finished.get());
                 referenceCount.incrementAndGet();
             }
+        }
+
+        /**
+         * No synchronization here, because it would be very expensive. Check comment above.
+         */
+        public void positionVisited(int partition, int position)
+        {
+            markWritten();
             visitedPositions[partition][position] = true;
         }
 
