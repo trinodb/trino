@@ -41,10 +41,11 @@ import static java.util.Objects.requireNonNull;
 ///     within [#runTask]). Other threads can indirectly affect what the task executor thread does by
 ///     marking the task as ready or cancelled and unblocking it, which will then act on that
 ///     information.
-///   - There is no scheduler thread. Whichever thread makes a task runnable or frees a slot calls
-///     [#dispatch()], which hands free slots to runnable tasks in fair order. A slot is reserved
-///     under the queue lock only once a runnable task is present, so it is always held by a task;
-///     every release is followed by a dispatch, so no runnable task waits while a slot is free.
+///   - There is no scheduler thread. Queue updates and dispatch requests are posted to the queue,
+///     and whichever thread holds the queue lock applies them and hands free slots to runnable tasks
+///     in fair order. A slot is reserved under the queue lock only once a runnable task is present,
+///     so it is always held by a task. Every enqueue and every release is followed by such a
+///     handoff, so no runnable task waits while a slot is free.
 @ThreadSafe
 public final class FairScheduler
         implements AutoCloseable
@@ -54,9 +55,9 @@ public final class FairScheduler
     private final ListeningExecutorService taskExecutor;
     private final ThreadPoolExecutor executor; // instance underlying taskExecutor, for diagnostics
     private final ThreadPoolExecutorMBean executorMBean;
-    private final BlockingSchedulingQueue<Group, TaskControl> queue = new BlockingSchedulingQueue<>();
     private final Reservation<TaskControl> concurrencyControl;
     private final Ticker ticker;
+    private final BlockingSchedulingQueue<Group, TaskControl> queue;
 
     private volatile boolean paused;
 
@@ -78,6 +79,7 @@ public final class FairScheduler
         this.ticker = requireNonNull(ticker, "ticker is null");
 
         concurrencyControl = new Reservation<>(maxConcurrentTasks);
+        queue = new BlockingSchedulingQueue<>(new SlotDispatcher(), QUANTUM_NANOS);
 
         executor = new ThreadPoolExecutor(0, Integer.MAX_VALUE, 60L, TimeUnit.SECONDS, new StaggeredExitSynchronousQueue(10, TimeUnit.MILLISECONDS), threadFactory);
         executorMBean = new ThreadPoolExecutorMBean(executor);
@@ -200,18 +202,18 @@ public final class FairScheduler
             }
             queue.finish(task.group(), task, delta);
             task.transitionToFinished();
-            dispatch();
         }
     }
 
     private boolean makeRunnableAndAwait(TaskControl task, long deltaWeight)
     {
-        boolean enqueued = task.transitionToWaiting() && queue.enqueue(task.group(), task, deltaWeight);
-        // Dispatch even if the task was cancelled: a yield freed its slot without dispatching it.
-        dispatch();
-        if (!enqueued) {
+        if (!task.transitionToWaiting()) {
+            // The task was cancelled, and a yield freed its slot without dispatching it.
+            dispatch();
             return false;
         }
+        // a task whose group is gone is cancelled
+        queue.enqueue(task.group(), task, deltaWeight);
 
         // wait for the task to be scheduled
         return awaitReadyAndTransitionToRunning(task);
@@ -264,11 +266,12 @@ public final class FairScheduler
         // Dispatch the freed slot only once the queue has charged the time this task actually used,
         // so the next task is chosen against up-to-date weights.
         concurrencyControl.release(task);
-        boolean blocked = task.transitionToBlocked() && queue.block(task.group(), task, delta);
-        dispatch();
-        if (!blocked) {
+        if (!task.transitionToBlocked()) {
+            dispatch();
             return false;
         }
+        // a task whose group is gone is cancelled, which ends the wait below
+        queue.block(task.group(), task, delta);
 
         future.addListener(task::markUnblocked, MoreExecutors.directExecutor());
         task.awaitUnblock();
@@ -282,22 +285,25 @@ public final class FairScheduler
         dispatch();
     }
 
-    /// Hand free slots to runnable tasks in fair order, on the calling thread.
+    /// Hand free slots to runnable tasks in fair order.
     private void dispatch()
     {
-        // every slot release is followed by a dispatch, so no free slot means no work to hand out
-        while (!paused && concurrencyControl.availableSlots() > 0) {
-            TaskControl task = queue.dequeue(QUANTUM_NANOS, concurrencyControl::tryReserve);
-            if (task == null) {
-                return;
-            }
-
-            concurrencyControl.register(task);
-            if (!task.markReady()) {
-                // cancelled before it could run
-                concurrencyControl.release(task);
-            }
+        // every slot release is followed by a handoff, so no free slot means no work to hand out
+        if (!paused && concurrencyControl.availableSlots() > 0) {
+            queue.dispatch();
         }
+    }
+
+    /// @return false if the task was cancelled and its slot freed without a handoff
+    private boolean startTask(TaskControl task)
+    {
+        concurrencyControl.register(task);
+        if (!task.markReady()) {
+            // cancelled before it could run
+            concurrencyControl.release(task);
+            return false;
+        }
+        return true;
     }
 
     long getStartNanos(TaskControl task)
@@ -369,5 +375,27 @@ public final class FairScheduler
     public int getConcurrencyControlAvailableSlots()
     {
         return concurrencyControl.availableSlots();
+    }
+
+    private final class SlotDispatcher
+            implements BlockingSchedulingQueue.Dispatcher<TaskControl>
+    {
+        @Override
+        public boolean tryReserve()
+        {
+            return !paused && concurrencyControl.tryReserve();
+        }
+
+        @Override
+        public boolean start(TaskControl task)
+        {
+            return startTask(task);
+        }
+
+        @Override
+        public void reject(TaskControl task)
+        {
+            task.cancel();
+        }
     }
 }
