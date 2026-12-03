@@ -101,6 +101,7 @@ import static io.trino.type.MapParametricType.MAP;
 import static io.trino.type.RowParametricType.ROW;
 import static io.trino.type.TDigestType.TDIGEST;
 import static io.trino.type.UnknownType.UNKNOWN;
+import static io.trino.type.VectorParametricType.VECTOR;
 import static io.trino.type.setdigest.SetDigestType.SET_DIGEST;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
@@ -162,6 +163,7 @@ public final class TypeRegistry
         addParametricType(ROW);
         addParametricType(ARRAY);
         addParametricType(MAP);
+        addParametricType(VECTOR);
         addParametricType(FUNCTION);
         addParametricType(QDIGEST);
         addParametricType(TIMESTAMP);
