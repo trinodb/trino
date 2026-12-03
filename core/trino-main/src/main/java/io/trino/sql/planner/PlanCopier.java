@@ -68,7 +68,7 @@ public final class PlanCopier
     public static NodeAndMappings copyPlan(PlanNode plan, List<Symbol> fields, SymbolAllocator symbolAllocator, PlanNodeIdAllocator idAllocator, Lookup lookup)
     {
         PlanNode copy = SimplePlanRewriter.rewriteWith(new Copier(idAllocator, lookup, false), plan, null);
-        return new UnaliasSymbolReferences().reallocateSymbols(copy, fields, symbolAllocator);
+        return new UnaliasSymbolReferences().reallocateSymbols(copy, fields, symbolAllocator, idAllocator);
     }
 
     /// Like [#copyPlan], but also copies [AssignUniqueId] nodes. The copy assigns its own unique
@@ -77,7 +77,7 @@ public final class PlanCopier
     public static NodeAndMappings copyPlanAssigningNewUniqueIds(PlanNode plan, List<Symbol> fields, SymbolAllocator symbolAllocator, PlanNodeIdAllocator idAllocator, Lookup lookup)
     {
         PlanNode copy = SimplePlanRewriter.rewriteWith(new Copier(idAllocator, lookup, true), plan, null);
-        return new UnaliasSymbolReferences().reallocateSymbols(copy, fields, symbolAllocator);
+        return new UnaliasSymbolReferences().reallocateSymbols(copy, fields, symbolAllocator, idAllocator);
     }
 
     private static class Copier

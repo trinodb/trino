@@ -30,6 +30,7 @@ import io.trino.sql.planner.DeterminismEvaluator;
 import io.trino.sql.planner.NodeAndMappings;
 import io.trino.sql.planner.OrderingScheme;
 import io.trino.sql.planner.PartitioningScheme;
+import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.plan.AggregationNode;
@@ -132,7 +133,7 @@ public class UnaliasSymbolReferences
     {
         requireNonNull(plan, "plan is null");
 
-        Visitor visitor = new Visitor(SymbolMapper::symbolMapper);
+        Visitor visitor = new Visitor(SymbolMapper::symbolMapper, context.idAllocator());
         PlanAndMappings result = plan.accept(visitor, UnaliasContext.empty());
         return updateDynamicFilterIds(result.getRoot(), visitor.getDynamicFilterIdMap());
     }
@@ -143,13 +144,13 @@ public class UnaliasSymbolReferences
      * Symbols in the list `fields` are replaced maintaining the order so they might be used to match original symbols with their replacements.
      * Replacing symbols helps avoid collisions when symbols or parts of the plan are reused.
      */
-    public NodeAndMappings reallocateSymbols(PlanNode plan, List<Symbol> fields, SymbolAllocator symbolAllocator)
+    public NodeAndMappings reallocateSymbols(PlanNode plan, List<Symbol> fields, SymbolAllocator symbolAllocator, PlanNodeIdAllocator idAllocator)
     {
         requireNonNull(plan, "plan is null");
         requireNonNull(fields, "fields is null");
         requireNonNull(symbolAllocator, "symbolAllocator is null");
 
-        Visitor visitor = new Visitor(mapping -> symbolReallocator(mapping, symbolAllocator));
+        Visitor visitor = new Visitor(mapping -> symbolReallocator(mapping, symbolAllocator), idAllocator);
         PlanAndMappings result = plan.accept(visitor, UnaliasContext.empty());
         return new NodeAndMappings(updateDynamicFilterIds(result.getRoot(), visitor.getDynamicFilterIdMap()), symbolMapper(result.getMappings()).map(fields));
     }
@@ -166,11 +167,13 @@ public class UnaliasSymbolReferences
             extends PlanVisitor<PlanAndMappings, UnaliasContext>
     {
         private final Function<Map<Symbol, Symbol>, SymbolMapper> mapperProvider;
+        private final PlanNodeIdAllocator idAllocator;
         private final Map<DynamicFilterId, DynamicFilterId> dynamicFilterIdMap = new HashMap<>();
 
-        public Visitor(Function<Map<Symbol, Symbol>, SymbolMapper> mapperProvider)
+        public Visitor(Function<Map<Symbol, Symbol>, SymbolMapper> mapperProvider, PlanNodeIdAllocator idAllocator)
         {
             this.mapperProvider = requireNonNull(mapperProvider, "mapperProvider is null");
+            this.idAllocator = requireNonNull(idAllocator, "idAllocator is null");
         }
 
         private SymbolMapper symbolMapper(Map<Symbol, Symbol> mappings)
@@ -1048,12 +1051,42 @@ public class UnaliasSymbolReferences
             resultMapping.putAll(rewrittenInput.getMappings());
             resultMapping.putAll(rewrittenSubquery.getMappings());
 
+            // A subquery output that selects an input symbol must not be unaliased to it: the
+            // correlated join would output that symbol from both sides, and the subquery's value
+            // differs from the input's when the subquery side is NULL-extended. Keep the original
+            // output symbol for it on a projection above the subquery.
+            PlanNode subquery = rewrittenSubquery.getRoot();
+            Set<Symbol> inputSymbols = ImmutableSet.copyOf(rewrittenInput.getRoot().getOutputSymbols());
+            Assignments.Builder restored = Assignments.builder();
+            boolean restoredAny = false;
+            SymbolMapper subqueryMapper = SymbolMapper.symbolMapper(rewrittenSubquery.getMappings());
+            // The restored symbol keeps the original name, or gets a new one when reallocating symbols.
+            Map<Symbol, Symbol> restoredMapping = new HashMap<>();
+            SymbolMapper restoredMapper = symbolMapper(restoredMapping);
+            for (Symbol output : ImmutableSet.copyOf(node.getSubquery().getOutputSymbols())) {
+                Symbol rewritten = subqueryMapper.map(output);
+                if (inputSymbols.contains(rewritten) && !node.getInput().getOutputSymbols().contains(output)) {
+                    Symbol restoredSymbol = restoredMapper.map(output);
+                    restored.put(restoredSymbol, rewritten.toSymbolReference());
+                    resultMapping.put(output, restoredSymbol);
+                    restoredAny = true;
+                }
+            }
+            if (restoredAny) {
+                for (Symbol output : subquery.getOutputSymbols()) {
+                    if (!inputSymbols.contains(output)) {
+                        restored.putIdentity(output);
+                    }
+                }
+                subquery = new ProjectNode(idAllocator.getNextId(), subquery, restored.build());
+            }
+
             // rewrite filter with unified mapping
             mapper = symbolMapper(resultMapping);
             Expression newFilter = mapper.map(node.getFilter());
 
             return new PlanAndMappings(
-                    new CorrelatedJoinNode(node.getId(), rewrittenInput.getRoot(), rewrittenSubquery.getRoot(), rewrittenCorrelation, node.getType(), newFilter, node.getOriginSubquery()),
+                    new CorrelatedJoinNode(node.getId(), rewrittenInput.getRoot(), subquery, rewrittenCorrelation, node.getType(), newFilter, node.getOriginSubquery()),
                     resultMapping);
         }
 

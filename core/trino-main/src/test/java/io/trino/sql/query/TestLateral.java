@@ -70,4 +70,17 @@ public class TestLateral
         assertThat(assertions.query("SELECT * FROM (VALUES 1) t(a), (SELECT * FROM LATERAL (SELECT a))"))
                 .failure().hasMessage("line 1:63: Column 'a' cannot be resolved");
     }
+
+    @Test
+    public void testLeftJoinLateralSelectingOuterColumn()
+    {
+        // the subquery's copy of t.b must be null for the input row without a match
+        assertThat(assertions.query(
+                """
+                SELECT t.a, l.k, l.b
+                FROM (VALUES (1, 10), (2, 20)) t(a, b)
+                LEFT JOIN LATERAL (SELECT k, t.b FROM (SELECT k FROM (VALUES 1, 1) w(k) WHERE k = t.a GROUP BY k)) l(k, b) ON true
+                """))
+                .failure().hasMessageContaining("Given correlated subquery is not supported");
+    }
 }
