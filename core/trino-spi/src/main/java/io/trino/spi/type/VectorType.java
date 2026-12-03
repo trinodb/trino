@@ -14,6 +14,7 @@
 package io.trino.spi.type;
 
 import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -150,6 +151,37 @@ public final class VectorType
                     decimalType.getScale());
             default -> throw new IllegalStateException("Unexpected coordinate type: " + coordinateType);
         };
+    }
+
+    /// Packs a block of `dimension` non-null coordinates into the vector representation.
+    public Slice pack(Block coordinates)
+    {
+        if (coordinates.getPositionCount() != dimension) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, format("Expected %s coordinates for %s, got %s", dimension, getDisplayName(), coordinates.getPositionCount()));
+        }
+        Slice slice = Slices.allocate(byteSize);
+        for (int i = 0; i < dimension; i++) {
+            if (coordinates.isNull(i)) {
+                throw new TrinoException(INVALID_FUNCTION_ARGUMENT, format("Vector coordinate must not be null: %s", getDisplayName()));
+            }
+            int offset = i * coordinateWidth;
+            switch (coordinateType) {
+                case TinyintType type -> slice.setByte(offset, type.getByte(coordinates, i));
+                case SmallintType type -> slice.setShort(offset, type.getShort(coordinates, i));
+                case IntegerType type -> slice.setInt(offset, type.getInt(coordinates, i));
+                case BigintType type -> slice.setLong(offset, type.getLong(coordinates, i));
+                case RealType type -> slice.setFloat(offset, type.getFloat(coordinates, i));
+                case DoubleType type -> slice.setDouble(offset, type.getDouble(coordinates, i));
+                case DecimalType type when type.isShort() -> slice.setLong(offset, type.getLong(coordinates, i));
+                case DecimalType type -> {
+                    Int128 value = (Int128) type.getObject(coordinates, i);
+                    slice.setLong(offset, value.getLow());
+                    slice.setLong(offset + Long.BYTES, value.getHigh());
+                }
+                default -> throw new IllegalStateException("Unexpected coordinate type: " + coordinateType);
+            }
+        }
+        return normalize(slice);
     }
 
     @Override

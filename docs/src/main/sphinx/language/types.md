@@ -978,6 +978,15 @@ Coordinates cannot be `NULL`. `REAL` and `DOUBLE` coordinates must be finite,
 
 Vectors can be compared for equality, but are not orderable.
 
+Create a vector from a string of coordinates with the `VECTOR` constructor, which
+takes the value, the dimension, and the coordinate type:
+
+```sql
+SELECT VECTOR('[1, 2.5, -3]', 3, REAL);
+```
+
+This is equivalent to `CAST('[1, 2.5, -3]' AS VECTOR(3, REAL))`.
+
 ## Network address
 
 (ipaddress-type)=

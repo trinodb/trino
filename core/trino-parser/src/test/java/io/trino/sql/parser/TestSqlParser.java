@@ -251,6 +251,7 @@ import io.trino.sql.tree.TransactionAccessMode;
 import io.trino.sql.tree.Trim;
 import io.trino.sql.tree.TruncateTable;
 import io.trino.sql.tree.TryExpression;
+import io.trino.sql.tree.TypeParameter;
 import io.trino.sql.tree.Union;
 import io.trino.sql.tree.UniquePredicate;
 import io.trino.sql.tree.Unnest;
@@ -338,6 +339,25 @@ public class TestSqlParser
                 .isEqualTo(new FunctionCall(location(1, 1), QualifiedName.of("strpos"), ImmutableList.of(
                         new StringLiteral(location(1, 18), "b"),
                         new StringLiteral(location(1, 10), "a"))));
+    }
+
+    @Test
+    void testVectorConstructor()
+    {
+        assertThat(expression("vector('[1,2]', 2, integer)"))
+                .isEqualTo(new Cast(
+                        location(1, 1),
+                        new StringLiteral(location(1, 8), "[1,2]"),
+                        new GenericDataType(
+                                location(1, 1),
+                                new Identifier(location(1, 1), "vector", false),
+                                ImmutableList.of(
+                                        new NumericParameter(location(1, 17), "2"),
+                                        new TypeParameter(simpleType(location(1, 20), "integer"))))));
+
+        // non-reserved
+        assertThat(expression("vector"))
+                .isEqualTo(new Identifier(location(1, 1), "vector", false));
     }
 
     @Test

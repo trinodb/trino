@@ -17,6 +17,7 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ValueBlock;
+import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.SqlDecimal;
 import io.trino.spi.type.VectorType;
@@ -103,6 +104,17 @@ final class TestVectorType
         Slice one = Slices.allocate(Int128.SIZE);
         one.setByte(0, 1);
         assertThat(objectValue(new VectorType(1, createDecimalType(30, 0)), one)).isEqualTo(List.of(SqlDecimal.of(1, 30, 0)));
+    }
+
+    @Test
+    void testPackLongDecimal()
+    {
+        DecimalType decimalType = createDecimalType(30, 0);
+        BlockBuilder coordinates = decimalType.createBlockBuilder(null, 1);
+        decimalType.writeObject(coordinates, Int128.ONE);
+        Slice packed = new VectorType(1, decimalType).pack(coordinates.build());
+        assertThat(packed.getLong(0)).isEqualTo(1);
+        assertThat(packed.getLong(Long.BYTES)).isEqualTo(0);
     }
 
     @Test
