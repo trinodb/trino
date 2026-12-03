@@ -13,6 +13,8 @@
  */
 package io.trino.parquet.crypto;
 
+import org.apache.parquet.hadoop.metadata.ColumnPath;
+
 import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
@@ -74,6 +76,12 @@ public class FileDecryptionProperties
             return this;
         }
 
+        public Builder withFooterKey(byte[] footerKey)
+        {
+            this.keyRetriever = new FixedKeyRetriever(footerKey);
+            return this;
+        }
+
         public Builder withAadPrefix(byte[] aadPrefix)
         {
             this.aadPrefix = Optional.of(requireNonNull(aadPrefix, "aadPrefix is null"));
@@ -95,6 +103,27 @@ public class FileDecryptionProperties
         public FileDecryptionProperties build()
         {
             return new FileDecryptionProperties(keyRetriever, aadPrefix, checkFooterIntegrity, plaintextFilesAllowed);
+        }
+    }
+
+    private record FixedKeyRetriever(byte[] key)
+            implements DecryptionKeyRetriever
+    {
+        private FixedKeyRetriever(byte[] key)
+        {
+            this.key = requireNonNull(key, "key is null").clone();
+        }
+
+        @Override
+        public Optional<byte[]> getColumnKey(ColumnPath columnPath, Optional<byte[]> keyMetadata)
+        {
+            return Optional.of(key.clone());
+        }
+
+        @Override
+        public Optional<byte[]> getFooterKey(Optional<byte[]> keyMetadata)
+        {
+            return Optional.of(key.clone());
         }
     }
 }
