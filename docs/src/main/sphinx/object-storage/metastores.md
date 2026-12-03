@@ -694,6 +694,34 @@ fs.gcs.enabled=true
 gcs.auth-type=APPLICATION_DEFAULT
 ```
 
+#### Apache Polaris
+
+[Apache Polaris](https://polaris.apache.org/) implements the Iceberg REST
+catalog specification. Use `OAUTH2` security with the client credentials of a
+Polaris principal:
+
+```properties
+connector.name=iceberg
+iceberg.catalog.type=rest
+iceberg.rest-catalog.uri=https://<polaris-host>:8181/api/catalog
+iceberg.rest-catalog.warehouse=<polaris-catalog-name>
+iceberg.rest-catalog.security=OAUTH2
+iceberg.rest-catalog.oauth2.credential=<client-id>:<client-secret>
+iceberg.rest-catalog.oauth2.scope=PRINCIPAL_ROLE:ALL
+iceberg.rest-catalog.vended-credentials-enabled=true
+```
+
+Polaris requires the following settings:
+
+* Set `iceberg.rest-catalog.warehouse` to the name of the Polaris catalog, not
+  to a storage location.
+* Set `iceberg.rest-catalog.oauth2.scope` to the Polaris principal role or roles
+  to use for the session. `PRINCIPAL_ROLE:ALL` activates all principal roles
+  that are granted to the principal.
+* If Polaris is configured with more than one realm, select the realm with the
+  `iceberg.rest-catalog.http-headers` property, for example
+  `iceberg.rest-catalog.http-headers=Polaris-Realm: <realm>`.
+
 (iceberg-jdbc-catalog)=
 ### JDBC catalog
 
