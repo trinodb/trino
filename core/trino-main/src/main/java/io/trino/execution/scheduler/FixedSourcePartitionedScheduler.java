@@ -103,23 +103,20 @@ public class FixedSourcePartitionedScheduler
     }
 
     @Override
+    public void start()
+    {
+        // Wiring must use the same partition-to-node mapping as the remote
+        // exchanges. A source scheduler must not choose a random first node.
+        scheduleTasks();
+        sourceSchedulers.forEach(SourceScheduler::start);
+    }
+
+    @Override
     public ScheduleResult schedule()
     {
-        // schedule a task on every node in the distribution
-        List<RemoteTask> newTasks = ImmutableList.of();
-        if (scheduledTasks.isEmpty()) {
-            ImmutableList.Builder<RemoteTask> newTasksBuilder = ImmutableList.builder();
-            for (InternalNode node : nodes) {
-                Optional<RemoteTask> task = stageExecution.scheduleTask(node, partitionIdAllocator.getNextId(), ImmutableMultimap.of());
-                if (task.isPresent()) {
-                    scheduledTasks.put(node, task.get());
-                    newTasksBuilder.add(task.get());
-                }
-            }
-            newTasks = newTasksBuilder.build();
-            // the stage has all its tasks, so listeners can learn the task count before splits are scheduled
-            stageExecution.transitionToSchedulingSplits();
-        }
+        List<RemoteTask> newTasks = scheduleTasks();
+        // the stage has all its tasks, so listeners can learn the task count before splits are scheduled
+        stageExecution.transitionToSchedulingSplits();
 
         ListenableFuture<Void> blocked = immediateFuture(null);
         ScheduleResult.BlockedReason blockedReason = null;
@@ -151,6 +148,25 @@ public class FixedSourcePartitionedScheduler
         }
         checkState(blocked.isDone(), "blockedReason not provided when scheduler is blocked");
         return new ScheduleResult(sourceSchedulers.isEmpty(), newTasks, splitsScheduled);
+    }
+
+    private List<RemoteTask> scheduleTasks()
+    {
+        // schedule a task on every node in the distribution
+        List<RemoteTask> newTasks = ImmutableList.of();
+        if (scheduledTasks.isEmpty()) {
+            ImmutableList.Builder<RemoteTask> newTasksBuilder = ImmutableList.builder();
+            for (InternalNode node : nodes) {
+                Optional<RemoteTask> task = stageExecution.scheduleTask(node, partitionIdAllocator.getNextId(), ImmutableMultimap.of());
+                if (task.isPresent()) {
+                    scheduledTasks.put(node, task.get());
+                    newTasksBuilder.add(task.get());
+                }
+            }
+            newTasks = newTasksBuilder.build();
+        }
+
+        return newTasks;
     }
 
     @Override
