@@ -5532,6 +5532,19 @@ public abstract class BaseIcebergConnectorTest
     }
 
     @Test
+    public void testSplitPruningOnDataColumnForFilterThroughProjection()
+    {
+        try (TestTable table = newTrinoTable("test_split_pruning_data_column_through_projection", "(a integer, b integer)")) {
+            for (int a : List.of(1, 2, 5, 10)) {
+                assertUpdate("INSERT INTO " + table.getName() + " VALUES (" + a + ", 1)", 1);
+            }
+            int expectedSplitCount = supportsIcebergFileStatistics("integer") ? 2 : 4;
+            verifySplitCount("SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + ") WHERE e = 2 OR e BETWEEN 4 AND 7", expectedSplitCount);
+            verifySplitCount("SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE b > 0) WHERE e = 2 OR e BETWEEN 4 AND 7", expectedSplitCount);
+        }
+    }
+
+    @Test
     public void testAllAvailableTypes()
     {
         assertUpdate("CREATE TABLE test_all_types (" +
