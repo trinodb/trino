@@ -51,6 +51,7 @@ import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -191,7 +192,12 @@ public final class IcebergQueryRunner
                 queryRunner.installPlugin(new TestingIcebergPlugin(dataDir, Optional::empty, () -> additionalOverrideModule));
                 queryRunner.installPlugin(new MemoryBlobCachePlugin());
                 queryRunner.loadBlobCacheManager("memory", Map.of("fs.memory-cache.max-size", "128MB"));
-                queryRunner.createCatalog(ICEBERG_CATALOG, "iceberg", icebergProperties.buildOrThrow());
+                Map<String, String> catalogProperties = new HashMap<>();
+                catalogProperties.put("iceberg.split-manager-threads", "4");
+                catalogProperties.put("iceberg.planning-threads", "4");
+                catalogProperties.put("iceberg.file-delete-threads", "4");
+                catalogProperties.putAll(icebergProperties.buildOrThrow());
+                queryRunner.createCatalog(ICEBERG_CATALOG, "iceberg", catalogProperties);
                 schemaInitializer.ifPresent(initializer -> initializer.accept(queryRunner));
 
                 return queryRunner;
