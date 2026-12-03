@@ -25,7 +25,10 @@ import io.trino.connector.FileCatalogStore;
 import io.trino.connector.InMemoryCatalogStore;
 import io.trino.connector.StaticCatalogManager;
 import io.trino.connector.WorkerDynamicCatalogManager;
+import io.trino.execution.QueryManagerConfig;
+import io.trino.execution.TaskManagerConfig;
 import io.trino.metadata.CatalogManager;
+import io.trino.operator.DirectExchangeClientConfig;
 import io.trino.operator.ForExchange;
 import io.trino.spi.catalog.CatalogStore;
 import org.junit.jupiter.api.Test;
@@ -153,6 +156,41 @@ final class TestTestingTrinoServer
                 .addProperty("discovery.type", "dns")
                 .build()) {
             assertThat(server.isCoordinator()).isFalse();
+        }
+    }
+
+    @Test
+    void testCoordinatorTaskAndExchangeThreadPoolDefaultsAndOverrides()
+            throws IOException
+    {
+        try (TestingTrinoServer server = TestingTrinoServer.builder().build()) {
+            QueryManagerConfig queryManagerConfig = server.getInstance(Key.get(QueryManagerConfig.class));
+            assertThat(queryManagerConfig.getQueryManagerExecutorPoolSize()).isEqualTo(2);
+            assertThat(queryManagerConfig.getQueryExecutorPoolSize()).isEqualTo(64);
+            assertThat(queryManagerConfig.getMaxStateMachineCallbackThreads()).isEqualTo(2);
+            assertThat(queryManagerConfig.getMaxSplitManagerCallbackThreads()).isEqualTo(4);
+            assertThat(queryManagerConfig.getRemoteTaskMaxCallbackThreads()).isEqualTo(8);
+            assertThat(queryManagerConfig.getDispatcherQueryPoolSize()).isEqualTo(16);
+
+            TaskManagerConfig taskManagerConfig = server.getInstance(Key.get(TaskManagerConfig.class));
+            assertThat(taskManagerConfig.getHttpResponseThreads()).isEqualTo(8);
+            assertThat(taskManagerConfig.getHttpTimeoutThreads()).isEqualTo(1);
+            assertThat(taskManagerConfig.getTaskNotificationThreads()).isEqualTo(2);
+            assertThat(taskManagerConfig.getTaskYieldThreads()).isEqualTo(1);
+            assertThat(taskManagerConfig.getDriverTimeoutThreads()).isEqualTo(1);
+
+            DirectExchangeClientConfig exchangeConfig = server.getInstance(Key.get(DirectExchangeClientConfig.class));
+            assertThat(exchangeConfig.getPageBufferClientMaxCallbackThreads()).isEqualTo(4);
+        }
+
+        try (TestingTrinoServer server = TestingTrinoServer.builder()
+                .addProperty("query.manager-executor-pool-size", "4")
+                .addProperty("task.task-notification-threads", "6")
+                .addProperty("exchange.page-buffer-client.max-callback-threads", "8")
+                .build()) {
+            assertThat(server.getInstance(Key.get(QueryManagerConfig.class)).getQueryManagerExecutorPoolSize()).isEqualTo(4);
+            assertThat(server.getInstance(Key.get(TaskManagerConfig.class)).getTaskNotificationThreads()).isEqualTo(6);
+            assertThat(server.getInstance(Key.get(DirectExchangeClientConfig.class)).getPageBufferClientMaxCallbackThreads()).isEqualTo(8);
         }
     }
 }

@@ -293,6 +293,15 @@ public class TestingTrinoServer
         if (properties.getOrDefault("discovery.type", "announce").equalsIgnoreCase("announce")) {
             addHttpClientDefaults(defaultProperties, properties, "announcer");
         }
+
+        // Use small task and exchange thread pools in tests
+        defaultProperties.put("task.http-response-threads", "8");
+        defaultProperties.put("task.http-timeout-threads", "1");
+        defaultProperties.put("task.task-notification-threads", "2");
+        defaultProperties.put("task.task-yield-threads", "1");
+        defaultProperties.put("task.driver-timeout-threads", "1");
+        defaultProperties.put("exchange.page-buffer-client.max-callback-threads", "4");
+
         if (coordinator) {
             addHttpClientDefaults(defaultProperties, properties, "node-manager");
             addHttpClientDefaults(defaultProperties, properties, "worker-info");
@@ -302,6 +311,14 @@ public class TestingTrinoServer
                 addHttpClientDefaults(defaultProperties, properties, "catalog-prune");
                 defaultProperties.put("catalog.store", "memory");
             }
+
+            // Use small coordinator thread pools in tests
+            defaultProperties.put("query.manager-executor-pool-size", "2");
+            defaultProperties.put("query.executor-pool-size", "64");
+            defaultProperties.put("query.max-state-machine-callback-threads", "2");
+            defaultProperties.put("query.max-split-manager-callback-threads", "4");
+            defaultProperties.put("query.remote-task.max-callback-threads", "8");
+            defaultProperties.put("query.dispatcher-query-pool-size", "16");
         }
         // Caller properties override defaults
         defaultProperties.putAll(properties);

@@ -310,8 +310,6 @@ public final class DistributedQueryRunner
         long start = System.nanoTime();
         ImmutableMap.Builder<String, String> propertiesBuilder = ImmutableMap.<String, String>builder()
                 .put("query.client.timeout", "10m")
-                // Use few threads in tests to preserve resources on CI
-                .put("exchange.page-buffer-client.max-callback-threads", "5") // default 25
                 .put("exchange.http-client.idle-timeout", "1h")
                 .put("task.max-index-memory", "16kB") // causes index joins to fault load
                 // Purge finished-task info quickly so per-task stats are not retained, preserving memory on CI.
