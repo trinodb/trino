@@ -400,6 +400,22 @@ public class TestShowStats
     }
 
     @Test
+    public void testShowStatsWithNumber()
+    {
+        assertQuery(
+                "SHOW STATS FOR (VALUES NUMBER '-1.5', NUMBER '2.25')",
+                "VALUES " +
+                        "   ('_col0', null, 2, 0, null, '-1.5', '2.25'), " +
+                        "   (null, null, null, null, 2, null, null)");
+
+        assertQuery(
+                "SHOW STATS FOR (SELECT CAST(regionkey AS number) AS regionkey FROM nation_partitioned)",
+                "VALUES " +
+                        "   ('regionkey', null, 5, 0, null, '0.0', '4.0'), " +
+                        "   (null, null, null, null, 25, null, null)");
+    }
+
+    @Test
     public void testShowStatsWithoutFrom()
     {
         assertQuery(
