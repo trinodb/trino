@@ -72,6 +72,7 @@ import tools.jackson.databind.node.ObjectNode;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -3556,6 +3557,122 @@ public class TestDeltaLakeBasic
         assertThat(query(viennaSession, "SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '2023-10-16 08:53:14.248'")).matches("VALUES 1, 2, 3, 4, 5, 6");
         assertThat(query(losAngelesSession, "SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '2023-10-15 23:53:14.247'")).matches("VALUES 1, 2, 3, 4, 5");
         assertThat(query(losAngelesSession, "SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '2023-10-15 23:53:14.248'")).matches("VALUES 1, 2, 3, 4, 5, 6");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    void testReadVersionedAndLatestTableInSameQuery()
+    {
+        try (TestTable table = newTrinoTable("test_read_versioned_and_latest_same_query", "AS SELECT 1 id")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES 2", 1);
+
+            assertReadVersionedAndLatestTableInSameQuery(table.getName(), "FOR VERSION AS OF 0", "VALUES 1", "VALUES 1, 2");
+        }
+    }
+
+    /**
+     * @see deltalake.multipart_checkpoint
+     */
+    @Test
+    void testReadTemporalVersionedAndLatestTableInSameQuery()
+            throws Exception
+    {
+        String tableName = "test_read_temporal_versioned_and_latest_same_query_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource("deltalake/multipart_checkpoint").toURI()).toPath(), tableLocation);
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+        assertReadVersionedAndLatestTableInSameQuery(
+                tableName,
+                "FOR TIMESTAMP AS OF TIMESTAMP '2023-10-16 06:53:09.907 UTC'",
+                "VALUES 1, 2, 3, 4, 5",
+                "VALUES 1, 2, 3, 4, 5, 6, 7");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    /**
+     * @see deltalake.checksum
+     */
+    @Test
+    void testReadVersionedAndLatestTableInSameQueryWithChecksumFile()
+            throws Exception
+    {
+        String tableName = "test_read_versioned_and_latest_same_query_checksum_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource("deltalake/checksum").toURI()).toPath(), tableLocation);
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+        assertReadVersionedAndLatestTableInSameQuery(tableName, "FOR VERSION AS OF 0", "SELECT 1 WHERE false", "VALUES 1");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    private void assertReadVersionedAndLatestTableInSameQuery(String tableName, String versionClause, @Language("SQL") String expectedVersionedRows, @Language("SQL") String expectedLatestRows)
+    {
+        String versionedTable = "(SELECT * FROM " + tableName + " " + versionClause + ")";
+        String latestTable = "(SELECT * FROM " + tableName + ")";
+        String expectedVersionedTable = "(" + expectedVersionedRows + ")";
+        String expectedLatestTable = "(" + expectedLatestRows + ")";
+
+        assertThat(query("SELECT 'versioned', * FROM " + versionedTable + " UNION ALL SELECT 'latest', * FROM " + latestTable))
+                .matches("SELECT 'versioned', * FROM " + expectedVersionedTable + " UNION ALL SELECT 'latest', * FROM " + expectedLatestTable);
+        assertThat(query("SELECT 'latest', * FROM " + latestTable + " UNION ALL SELECT 'versioned', * FROM " + versionedTable))
+                .matches("SELECT 'latest', * FROM " + expectedLatestTable + " UNION ALL SELECT 'versioned', * FROM " + expectedVersionedTable);
+
+        assertThat(query("SELECT * FROM " + versionedTable + " CROSS JOIN " + latestTable))
+                .matches("SELECT * FROM " + expectedVersionedTable + " CROSS JOIN " + expectedLatestTable);
+        assertThat(query("SELECT * FROM " + latestTable + " CROSS JOIN " + versionedTable))
+                .matches("SELECT * FROM " + expectedLatestTable + " CROSS JOIN " + expectedVersionedTable);
+    }
+
+    @Test
+    void testReadVersionedAndLatestTableInSameTransaction()
+    {
+        try (TestTable table = newTrinoTable("test_read_versioned_and_latest_same_transaction", "AS SELECT 1 id")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES 2", 1);
+
+            inTransaction(session -> {
+                assertThat(query(session, "SELECT * FROM " + table.getName() + " FOR VERSION AS OF 0")).matches("VALUES 1");
+                assertThat(query(session, "SELECT * FROM " + table.getName())).matches("VALUES 1, 2");
+            });
+            inTransaction(session -> {
+                assertThat(query(session, "SELECT * FROM " + table.getName())).matches("VALUES 1, 2");
+                assertThat(query(session, "SELECT * FROM " + table.getName() + " FOR VERSION AS OF 0")).matches("VALUES 1");
+                assertThat(query(session, "SELECT * FROM " + table.getName())).matches("VALUES 1, 2");
+            });
+        }
+    }
+
+    /**
+     * @see deltalake.checksum
+     */
+    @Test
+    void testReadLatestTableAfterConcurrentCommitInSameTransactionWithChecksumFile()
+            throws Exception
+    {
+        String tableName = "test_read_latest_after_commit_same_transaction_checksum_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource("deltalake/checksum").toURI()).toPath(), tableLocation);
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+        inTransaction(session -> {
+            // The first read loads the metadata from the checksum file and pins version 1 as the latest
+            assertThat(query(session, "SELECT * FROM " + tableName)).matches("VALUES 1");
+
+            // A concurrent writer commits version 2, which must stay invisible to this transaction
+            try {
+                Files.writeString(tableLocation.resolve("_delta_log/00000000000000000002.json"), "{\"commitInfo\":{\"timestamp\":1771884422000,\"operation\":\"MANUAL UPDATE\",\"isBlindAppend\":true}}\n");
+            }
+            catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+
+            assertThat(query(session, "SELECT * FROM " + tableName)).matches("VALUES 1");
+            assertQueryReturnsEmptyResult(session, "SELECT * FROM " + tableName + " FOR VERSION AS OF 0");
+            assertThat(query(session, "SELECT * FROM " + tableName)).matches("VALUES 1");
+        });
 
         assertUpdate("DROP TABLE " + tableName);
     }

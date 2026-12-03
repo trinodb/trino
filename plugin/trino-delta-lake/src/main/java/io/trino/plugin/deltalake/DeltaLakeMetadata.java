@@ -488,6 +488,7 @@ public class DeltaLakeMetadata
     private final boolean allowManagedTableRename;
     private final DeltaLakeTableMetadataScheduler metadataScheduler;
     private final Map<SchemaTableName, TableUpdateInfo> tableUpdateInfos = new ConcurrentHashMap<>();
+    // Pinned by the first read without a requested version; time travel reads must not update it.
     private final Map<SchemaTableName, Long> latestTableVersions = new ConcurrentHashMap<>();
     // Per-transaction memoization of _last_checkpoint contents (Optional.empty() records the negative case).
     // Populated when loadDescriptorFromChecksum or getSnapshot resolves the checkpoint, and consulted by
@@ -570,7 +571,8 @@ public class DeltaLakeMetadata
                         session,
                         metastoreTable,
                         tableCredentials,
-                        atVersion,
+                        // Load the pinned version (e.g. set from the checksum file), not whatever is latest now
+                        atVersion.or(() -> Optional.ofNullable(latestTableVersions.get(tableName))),
                         resolveLastCheckpoint(tableName, fileSystemFactory.create(session, tableCredentials), metastoreTable.location())));
     }
 
@@ -623,10 +625,12 @@ public class DeltaLakeMetadata
 
         try {
             TableSnapshot snapshot = snapshotSupplier.get();
-            Long currentVersion = latestTableVersions.put(table, snapshot.getVersion());
-            // in case of concurrent call to get snapshot, we could be in the situation,
-            // when latestTableVersions contains version but queriedSnapshots doesn't contain snapshot yet
-            checkState(currentVersion == null || currentVersion == snapshot.getVersion() || atVersion.isPresent(), "latestTableVersions changed concurrently for %s", table);
+            if (atVersion.isEmpty()) {
+                Long currentVersion = latestTableVersions.put(table, snapshot.getVersion());
+                // in case of concurrent call to get snapshot, we could be in the situation,
+                // when latestTableVersions contains version but queriedSnapshots doesn't contain snapshot yet
+                checkState(currentVersion == null || currentVersion == snapshot.getVersion(), "latestTableVersions changed concurrently for %s", table);
+            }
             queriedSnapshots.put(new QueriedTable(table, snapshot.getVersion()), snapshot);
             return snapshot;
         }
@@ -891,7 +895,9 @@ public class DeltaLakeMetadata
         if (isLoadMetadataFromChecksumFile(session)) {
             Optional<DeltaLakeTableDescriptor> descriptor = loadDescriptorFromChecksum(table.schemaTableName(), fileSystem, tableLocation, endTableVersion);
             if (descriptor.isPresent()) {
-                latestTableVersions.put(table.schemaTableName(), descriptor.get().version());
+                if (endTableVersion.isEmpty()) {
+                    latestTableVersions.put(table.schemaTableName(), descriptor.get().version());
+                }
                 return requireNonEmptyColumns(table.schemaTableName(), descriptor.get());
             }
         }
