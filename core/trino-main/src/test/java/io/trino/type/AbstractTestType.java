@@ -32,6 +32,7 @@ import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import io.trino.spi.type.VectorType;
 import io.trino.spi.variant.Variant;
 import io.trino.type.BlockTypeOperators.BlockPositionEqual;
 import io.trino.type.BlockTypeOperators.BlockPositionHashCode;
@@ -703,6 +704,9 @@ public abstract class AbstractTestType
         }
         if (type.getJavaType() == double.class) {
             return 1.0;
+        }
+        if (type instanceof VectorType vectorType) {
+            return Slices.allocate(vectorType.getDimension() * vectorType.getCoordinateWidth());
         }
         if (type.getJavaType() == Slice.class) {
             return Slices.utf8Slice("_");

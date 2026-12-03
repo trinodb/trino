@@ -46,6 +46,7 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.VarbinaryType;
 import io.trino.spi.type.VarcharType;
 import io.trino.spi.type.VariantType;
+import io.trino.spi.type.VectorType;
 import io.trino.spi.variant.Variant;
 import io.trino.type.IntervalDayTimeType;
 import io.trino.type.JsonType;
@@ -127,6 +128,7 @@ public final class JsonEncodingUtils
             case VariantType _ -> new VariantEncoder(supportsVariant, supportsVariantBinary);
             // TODO: add specialized Short/Long decimal encoders
             case ArrayType arrayType -> new ArrayEncoder(arrayType, createTypeEncoder(arrayType.getElementType(), supportsParametricDateTime, supportsParametricInterval, supportsVariant, supportsVariantBinary));
+            case VectorType vectorType -> new VectorEncoder(vectorType);
             case MapType mapType -> new MapEncoder(mapType, supportsParametricInterval, createTypeEncoder(mapType.getValueType(), supportsParametricDateTime, supportsParametricInterval, supportsVariant, supportsVariantBinary));
             case RowType rowType -> new RowEncoder(rowType, rowType.getFieldTypes()
                     .stream()
@@ -274,6 +276,41 @@ public final class JsonEncodingUtils
                 return;
             }
             generator.writeNumber(REAL.getFloat(block, position));
+        }
+    }
+
+    private static final class VectorEncoder
+            implements TypeEncoder
+    {
+        private final VectorType type;
+
+        private VectorEncoder(VectorType type)
+        {
+            this.type = requireNonNull(type, "type is null");
+        }
+
+        @Override
+        public void encode(JsonGenerator generator, Block block, int position)
+                throws IOException
+        {
+            if (block.isNull(position)) {
+                generator.writeNull();
+                return;
+            }
+            generator.writeStartArray();
+            for (Object coordinate : (List<?>) type.getObjectValue(block, position)) {
+                switch (coordinate) {
+                    case Byte value -> generator.writeNumber(value);
+                    case Short value -> generator.writeNumber(value);
+                    case Integer value -> generator.writeNumber(value);
+                    case Long value -> generator.writeNumber(value);
+                    case Float value -> generator.writeNumber(value);
+                    case Double value -> generator.writeNumber(value);
+                    case SqlDecimal value -> generator.writeString(value.toString());
+                    default -> throw new IllegalStateException("Unexpected coordinate: " + coordinate);
+                }
+            }
+            generator.writeEndArray();
         }
     }
 
