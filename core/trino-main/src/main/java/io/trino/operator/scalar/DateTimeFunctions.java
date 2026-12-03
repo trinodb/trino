@@ -27,10 +27,16 @@ import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
+import io.trino.spi.type.DateType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.StandardTypes;
+import io.trino.spi.type.TimeType;
+import io.trino.spi.type.TimeWithTimeZoneType;
 import io.trino.spi.type.TimeZoneKey;
+import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
+import io.trino.spi.type.Type;
 import io.trino.type.DateTimes;
 import io.trino.type.LongInterval;
 import io.trino.util.DateTimeUtils;
@@ -346,6 +352,16 @@ public final class DateTimeFunctions
     public static long diffDate(@SqlType("varchar(x)") Slice unit, @SqlType(StandardTypes.DATE) long date1, @SqlType(StandardTypes.DATE) long date2)
     {
         return getDateField(UTC_CHRONOLOGY, unit).getDifferenceAsLong(DAYS.toMillis(date2), DAYS.toMillis(date1));
+    }
+
+    public static boolean isKnownValidUnit(Type type, Slice unit)
+    {
+        return switch (type) {
+            case DateType _ -> isValidDateUnit(unit);
+            case TimeType _, TimeWithTimeZoneType _ -> TimeField.isValidUnit(unit);
+            case TimestampType _, TimestampWithTimeZoneType _ -> isValidTimestampUnit(unit);
+            default -> false;
+        };
     }
 
     /**
