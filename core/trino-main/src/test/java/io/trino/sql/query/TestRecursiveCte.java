@@ -38,6 +38,25 @@ public class TestRecursiveCte
     }
 
     @Test
+    public void testRecursiveQueryShadowingOuterQuery()
+    {
+        // the reference in the recursion step refers to the recursive query, not to the outer t
+        assertThat(assertions.query(
+                """
+                WITH t(n) AS (VALUES 100)
+                SELECT * FROM (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT max(n) FROM t)
+                """))
+                .matches("VALUES 3");
+
+        assertThat(assertions.query(
+                """
+                WITH t(a, b) AS (VALUES ('x', 'y'))
+                SELECT (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT max(n) FROM t), (SELECT a FROM t)
+                """))
+                .matches("VALUES (3, 'x')");
+    }
+
+    @Test
     public void testSimpleRecursion()
     {
         assertThat(assertions.query("WITH RECURSIVE t(n) AS (" +
