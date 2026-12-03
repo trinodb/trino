@@ -213,6 +213,19 @@ public final class QuerySpecification
     @Override
     public boolean shallowEquals(Node other)
     {
-        return sameClass(this, other);
+        if (!sameClass(this, other)) {
+            return false;
+        }
+
+        // getChildren() flattens the optional parts into one list, so their presence must
+        // match for the children to line up
+        QuerySpecification otherSpecification = (QuerySpecification) other;
+        return from.isPresent() == otherSpecification.from.isPresent() &&
+                where.isPresent() == otherSpecification.where.isPresent() &&
+                groupBy.isPresent() == otherSpecification.groupBy.isPresent() &&
+                having.isPresent() == otherSpecification.having.isPresent() &&
+                orderBy.isPresent() == otherSpecification.orderBy.isPresent() &&
+                offset.isPresent() == otherSpecification.offset.isPresent() &&
+                limit.isPresent() == otherSpecification.limit.isPresent();
     }
 }

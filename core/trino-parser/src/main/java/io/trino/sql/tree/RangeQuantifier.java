@@ -55,6 +55,20 @@ public final class RangeQuantifier
     }
 
     @Override
+    public boolean shallowEquals(Node other)
+    {
+        if (!super.shallowEquals(other)) {
+            return false;
+        }
+
+        // getChildren() flattens the optional parts into one list, so their presence must
+        // match for the children to line up
+        RangeQuantifier otherQuantifier = (RangeQuantifier) other;
+        return atLeast.isPresent() == otherQuantifier.atLeast.isPresent() &&
+                atMost.isPresent() == otherQuantifier.atMost.isPresent();
+    }
+
+    @Override
     public boolean equals(Object obj)
     {
         if (this == obj) {

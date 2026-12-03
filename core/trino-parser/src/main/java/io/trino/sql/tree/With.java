@@ -97,6 +97,10 @@ public final class With
     @Override
     public boolean shallowEquals(Node other)
     {
-        return sameClass(this, other);
+        if (!sameClass(this, other)) {
+            return false;
+        }
+
+        return recursive == ((With) other).recursive;
     }
 }
