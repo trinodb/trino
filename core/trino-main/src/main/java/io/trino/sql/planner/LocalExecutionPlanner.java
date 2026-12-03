@@ -2198,6 +2198,7 @@ public class LocalExecutionPlanner
                     tableCredentials,
                     columns.build(),
                     columnTypes.build(),
+                    DynamicFilter.EMPTY,
                     context.getTaskContext().aggregateUserMemoryContext());
             return new PhysicalOperation(operatorFactory, makeLayout(node));
         }
