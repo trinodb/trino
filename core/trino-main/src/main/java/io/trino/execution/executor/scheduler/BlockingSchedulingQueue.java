@@ -284,8 +284,8 @@ final class BlockingSchedulingQueue<G, T>
         /// Claim a free slot. Runs under the queue lock, and only when a task is runnable.
         boolean tryReserve();
 
-        /// Start a task that holds a claimed slot. Runs after the queue lock is released. A task
-        /// whose start fails is passed to [#reject].
+        /// Start a task that holds a claimed slot. Runs after the queue lock is released. A start
+        /// that throws frees the slot, and its task is passed to [#reject].
         ///
         /// @return false if the task was cancelled and its slot freed
         boolean start(T task);
