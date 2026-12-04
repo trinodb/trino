@@ -13,6 +13,7 @@
  */
 package io.trino.sql.routine;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.hash.Hashing;
 import io.airlift.json.JsonCodec;
@@ -48,9 +49,13 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.lang.invoke.MethodHandle;
 import java.time.temporal.ChronoField;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.metadata.FunctionManager.createTestingFunctionManager;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
@@ -72,6 +77,8 @@ import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static io.trino.type.UnknownType.UNKNOWN;
 import static java.lang.Math.floor;
+import static java.util.Collections.nCopies;
+import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class TestSqlFunctions
@@ -81,6 +88,9 @@ class TestSqlFunctions
     private static final PlannerContext PLANNER_CONTEXT = plannerContextBuilder()
             .withTransactionManager(TRANSACTION_MANAGER)
             .build();
+    // too many elements to be generated inline in a single method, so such arrays only compile when split into helper methods
+    private static final int HUGE_ARRAY_ELEMENT_COUNT = 5000;
+
     private static final Session SESSION = testSessionBuilder().build();
     private static final JsonCodec<IrRoutine> IR_ROUTINE_CODEC;
 
@@ -125,6 +135,65 @@ class TestSqlFunctions
         });
 
         testSingleExpression(VARCHAR, utf8Slice("foo"), VARCHAR, "Hello, foo!", "'Hello, ' || p || '!'");
+    }
+
+    @Test
+    void testLargeArrayConstructorOverParameter()
+    {
+        assertFunction(largeArrayFunction("x BIGINT", "BIGINT", nCopies(HUGE_ARRAY_ELEMENT_COUNT, "x")), handle ->
+                assertThat(bigints((Block) handle.invoke(7L))).isEqualTo(nCopies(HUGE_ARRAY_ELEMENT_COUNT, 7L)));
+    }
+
+    @Test
+    void testLargeArrayConstructorOverSession()
+    {
+        assertFunction(largeArrayFunction("", "VARCHAR", nCopies(HUGE_ARRAY_ELEMENT_COUNT, "current_timezone()")), handle -> {
+            Block result = (Block) handle.invoke();
+            assertThat(result.getPositionCount()).isEqualTo(HUGE_ARRAY_ELEMENT_COUNT);
+            for (int i = 0; i < HUGE_ARRAY_ELEMENT_COUNT; i++) {
+                assertThat(VARCHAR.getSlice(result, i)).isEqualTo(utf8Slice(SESSION.getTimeZoneKey().getId()));
+            }
+        });
+    }
+
+    @Test
+    void testLargeArrayConstructorOverManyVariables()
+    {
+        // more distinct variables than fit in the parameter slots of one helper method; the parameters alone are limited by the routine method
+        int parameterCount = 200;
+        int variableCount = 100;
+        int total = parameterCount + variableCount;
+        List<String> parameters = IntStream.range(0, parameterCount).mapToObj(i -> "p" + i).collect(toImmutableList());
+        List<String> variables = IntStream.range(0, variableCount).mapToObj(i -> "v" + i).collect(toImmutableList());
+        List<String> names = ImmutableList.<String>builder().addAll(parameters).addAll(variables).build();
+        List<String> elements = IntStream.range(0, HUGE_ARRAY_ELEMENT_COUNT).mapToObj(i -> names.get(i % total)).collect(toImmutableList());
+        String declarations = IntStream.range(0, variableCount)
+                .mapToObj(i -> "DECLARE v%s BIGINT DEFAULT p%s + 1000;".formatted(i, i))
+                .collect(joining(" "));
+        String function = "FUNCTION big(%s) RETURNS ARRAY(BIGINT) BEGIN %s RETURN ARRAY[%s]; END".formatted(
+                parameters.stream().map(name -> name + " BIGINT").collect(joining(", ")),
+                declarations,
+                String.join(", ", elements));
+
+        assertFunction(function, handle -> {
+            List<Object> arguments = LongStream.range(0, parameterCount).boxed().collect(toImmutableList());
+            List<Long> expected = IntStream.range(0, HUGE_ARRAY_ELEMENT_COUNT)
+                    .mapToObj(i -> (long) (i % total < parameterCount ? i % total : i % total - parameterCount + 1000))
+                    .collect(toImmutableList());
+            assertThat(bigints((Block) handle.invokeWithArguments(arguments))).isEqualTo(expected);
+        });
+    }
+
+    private static String largeArrayFunction(String parameters, String elementType, List<String> elements)
+    {
+        return "FUNCTION big(%s) RETURNS ARRAY(%s) RETURN ARRAY[%s]".formatted(parameters, elementType, String.join(", ", elements));
+    }
+
+    private static List<Long> bigints(Block block)
+    {
+        return IntStream.range(0, block.getPositionCount())
+                .mapToObj(i -> BIGINT.getLong(block, i))
+                .collect(toImmutableList());
     }
 
     @Test

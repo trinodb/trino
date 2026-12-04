@@ -494,6 +494,10 @@ public final class SqlRoutineCompiler
                     cachedInstanceBinder.getCallSiteBinder(),
                     cachedInstanceBinder,
                     routineReferenceCompiler,
+                    (reference, refScope) -> {
+                        String scopeName = referenceNameToScopeName.get(reference.name());
+                        return scopeName == null ? ImmutableList.of() : ImmutableList.of(refScope.getVariable(scopeName));
+                    },
                     functionManager,
                     metadata,
                     typeManager,

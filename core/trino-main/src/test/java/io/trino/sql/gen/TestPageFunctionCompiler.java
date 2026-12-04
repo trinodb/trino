@@ -67,6 +67,7 @@ import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
+import io.trino.sql.ir.Array;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
@@ -79,6 +80,8 @@ import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
+import io.trino.sql.ir.Match;
+import io.trino.sql.ir.MatchClause;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.Row;
 import io.trino.sql.ir.WhenClause;
@@ -124,6 +127,7 @@ import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.gen.ArrayConstructorCodeGenerator.LARGE_ARRAY_ELEMENT_COUNT;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
 import static io.trino.sql.gen.RowConstructorCodeGenerator.MEGAMORPHIC_FIELD_COUNT;
@@ -156,6 +160,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestPageFunctionCompiler
 {
+    // too many elements to be generated inline in a single method, so such arrays only compile when split into helper methods
+    private static final int HUGE_ARRAY_ELEMENT_COUNT = 5000;
     private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
     private static final ColumnarProjectionAssertions COLUMNAR = new ColumnarProjectionAssertions(FUNCTION_RESOLUTION);
@@ -841,6 +847,175 @@ public class TestPageFunctionCompiler
         assertThat(result.getPositionCount()).isEqualTo(2);
         assertThat(rowType.getObjectValue(result, 0)).isEqualTo(nCopies(fieldCount, nCopies(8, "abc")));
         assertThat(rowType.getObjectValue(result, 1)).isEqualTo(nCopies(fieldCount, nCopies(8, "xyz")));
+    }
+
+    @Test
+    void testProjectionWithLargeInputBackedArray()
+    {
+        Expression array = new Array(BIGINT, nCopies(HUGE_ARRAY_ELEMENT_COUNT, new Reference(BIGINT, "$col_0")));
+        Block result = projectAll(array, ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0), new Page(createLongsBlock(1L, null, 3L)));
+
+        ArrayType arrayType = new ArrayType(BIGINT);
+        assertThat(arrayType.getObjectValue(result, 0)).isEqualTo(nCopies(HUGE_ARRAY_ELEMENT_COUNT, 1L));
+        assertThat(arrayType.getObjectValue(result, 1)).isEqualTo(nCopies(HUGE_ARRAY_ELEMENT_COUNT, null));
+        assertThat(arrayType.getObjectValue(result, 2)).isEqualTo(nCopies(HUGE_ARRAY_ELEMENT_COUNT, 3L));
+    }
+
+    @Test
+    void testFilterWithLargeInputBackedArray()
+    {
+        Expression array = new Array(BIGINT, nCopies(HUGE_ARRAY_ELEMENT_COUNT, new Reference(BIGINT, "$col_0")));
+        PageFilter compiled = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileFilter(comparison(GREATER_THAN, cardinality(array), new Constant(BIGINT, 0L)), ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0), SQL_STANDARD, Optional.empty())
+                .get();
+
+        SourcePage inputPage = compiled.getInputChannels().getInputChannels(SourcePage.create(createLongBlockPage(0, 1, 2, 3, 4)));
+        assertThat(compiled.filter(SESSION, inputPage).size()).isEqualTo(5);
+    }
+
+    @Test
+    void testLargeArrayOfStatefulFunctionCalls()
+    {
+        // every call of the function holds an instance in a field of the generated class, which all have to be initialized by its constructor
+        ResolvedFunction formatNumber = FUNCTION_RESOLUTION.resolveFunction("format_number", fromTypes(BIGINT));
+        Expression array = new Array(VARCHAR, nCopies(HUGE_ARRAY_ELEMENT_COUNT, new Call(formatNumber, ImmutableList.of(new Reference(BIGINT, "$col_0")))));
+        Block result = projectAll(array, ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0), new Page(createLongsBlock(1_500L)));
+
+        assertThat(new ArrayType(VARCHAR).getObjectValue(result, 0)).isEqualTo(nCopies(HUGE_ARRAY_ELEMENT_COUNT, "1.5K"));
+    }
+
+    @Test
+    void testFilterWithLargeSessionDependentArray()
+    {
+        ResolvedFunction currentTimeZone = FUNCTION_RESOLUTION.resolveFunction("current_timezone", fromTypes());
+        Expression array = new Array(VARCHAR, nCopies(HUGE_ARRAY_ELEMENT_COUNT, new Call(currentTimeZone, ImmutableList.of())));
+        PageFilter compiled = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileFilter(comparison(GREATER_THAN, cardinality(array), new Constant(BIGINT, 0L)), ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0), SQL_STANDARD, Optional.empty())
+                .get();
+
+        SourcePage inputPage = compiled.getInputChannels().getInputChannels(SourcePage.create(createLongBlockPage(0, 1, 2)));
+        assertThat(compiled.filter(SESSION, inputPage).size()).isEqualTo(3);
+    }
+
+    @Test
+    void testLargeArrayConstructorInsideLambda()
+    {
+        ArrayType inputArrayType = new ArrayType(BIGINT);
+        ArrayType outputArrayType = new ArrayType(inputArrayType);
+        ResolvedFunction transform = FUNCTION_RESOLUTION.resolveFunction(ARRAY_TRANSFORM_NAME, fromTypes(inputArrayType, new FunctionType(ImmutableList.of(BIGINT), inputArrayType)));
+        Expression lambdaBody = new Array(BIGINT, nCopies(HUGE_ARRAY_ELEMENT_COUNT, new Reference(BIGINT, "x")));
+        Expression expression = call(transform, new Reference(inputArrayType, "$col_0"), new Lambda(ImmutableList.of(new Symbol(BIGINT, "x")), lambdaBody));
+
+        Page page = createSingleArrayPage(inputArrayType, 1, 2);
+        Block result = projectAll(expression, ImmutableMap.of(new Symbol(inputArrayType, "$col_0"), 0), page);
+
+        assertThat(outputArrayType.getObjectValue(result, 0)).isEqualTo(ImmutableList.of(nCopies(HUGE_ARRAY_ELEMENT_COUNT, 1L), nCopies(HUGE_ARRAY_ELEMENT_COUNT, 2L)));
+    }
+
+    @Test
+    void testLargeArrayConstructorInsideLet()
+    {
+        Expression array = new Array(BIGINT, nCopies(HUGE_ARRAY_ELEMENT_COUNT, new Reference(BIGINT, "bound")));
+        Expression let = new Let(new Symbol(BIGINT, "bound"), new Reference(BIGINT, "$col_0"), array);
+        Block result = projectAll(let, ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0), new Page(createLongsBlock(1L, null, 3L)));
+
+        ArrayType arrayType = new ArrayType(BIGINT);
+        assertThat(arrayType.getObjectValue(result, 0)).isEqualTo(nCopies(HUGE_ARRAY_ELEMENT_COUNT, 1L));
+        assertThat(arrayType.getObjectValue(result, 1)).isEqualTo(nCopies(HUGE_ARRAY_ELEMENT_COUNT, null));
+        assertThat(arrayType.getObjectValue(result, 2)).isEqualTo(nCopies(HUGE_ARRAY_ELEMENT_COUNT, 3L));
+    }
+
+    @Test
+    void testNestedLargeArrayConstructorsInsideLets()
+    {
+        List<Expression> innerElements = IntStream.range(0, HUGE_ARRAY_ELEMENT_COUNT)
+                .<Expression>mapToObj(i -> new Reference(BIGINT, i % 2 == 0 ? "outer" : "inner"))
+                .collect(toImmutableList());
+        Expression innerArray = new Let(new Symbol(BIGINT, "inner"), new Constant(BIGINT, 20L), new Array(BIGINT, innerElements));
+        Expression nested = new Let(new Symbol(BIGINT, "outer"), new Constant(BIGINT, 10L), new Array(new ArrayType(BIGINT), nCopies(2, innerArray)));
+        Block result = projectAll(nested, ImmutableMap.of(), new Page(createLongsBlock(1L)));
+
+        List<Long> expectedInner = IntStream.range(0, HUGE_ARRAY_ELEMENT_COUNT).mapToObj(i -> i % 2 == 0 ? 10L : 20L).collect(toImmutableList());
+        assertThat(new ArrayType(new ArrayType(BIGINT)).getObjectValue(result, 0)).isEqualTo(nCopies(2, expectedInner));
+    }
+
+    @Test
+    void testNestedSplitLargeArrayConstructors()
+    {
+        // the inner arrays are split inside helpers of the outer array, which see the outer Let as parameters
+        // and the inner Let as temporary variables, so the parameters of the inner helpers must not share names
+        int count = LARGE_ARRAY_ELEMENT_COUNT + 36;
+        List<Expression> innerElements = IntStream.range(0, count)
+                .<Expression>mapToObj(i -> new Reference(BIGINT, i % 2 == 0 ? "inner" : "outer"))
+                .collect(toImmutableList());
+        Expression innerArray = new Let(new Symbol(BIGINT, "inner"), new Constant(BIGINT, 20L), new Array(BIGINT, innerElements));
+        Expression nested = new Let(new Symbol(BIGINT, "outer"), new Constant(BIGINT, 10L), new Array(new ArrayType(BIGINT), nCopies(count, innerArray)));
+        Block result = projectAll(nested, ImmutableMap.of(), new Page(createLongsBlock(1L)));
+
+        List<Long> expectedInner = IntStream.range(0, count).mapToObj(i -> i % 2 == 0 ? 20L : 10L).collect(toImmutableList());
+        assertThat(new ArrayType(new ArrayType(BIGINT)).getObjectValue(result, 0)).isEqualTo(nCopies(count, expectedInner));
+    }
+
+    @Test
+    void testLargeArrayConstructorWithElementReferencingManyLets()
+    {
+        // one element needs more parameter slots than a helper method has, so the array is generated inline
+        int letCount = 130;
+        List<Expression> references = IntStream.range(0, letCount)
+                .<Expression>mapToObj(i -> new Reference(BIGINT, "let" + i))
+                .collect(toImmutableList());
+        List<Expression> elements = ImmutableList.<Expression>builder()
+                .add(new Coalesce(references))
+                .addAll(nCopies(LARGE_ARRAY_ELEMENT_COUNT, new Reference(BIGINT, "let0")))
+                .build();
+        Expression expression = new Array(BIGINT, elements);
+        for (int i = letCount - 1; i >= 0; i--) {
+            expression = new Let(new Symbol(BIGINT, "let" + i), new Constant(BIGINT, i + 7L), expression);
+        }
+        Block result = projectAll(expression, ImmutableMap.of(), new Page(createLongsBlock(1L)));
+
+        assertThat(new ArrayType(BIGINT).getObjectValue(result, 0)).isEqualTo(nCopies(LARGE_ARRAY_ELEMENT_COUNT + 1, 7L));
+    }
+
+    @Test
+    void testLargeArrayConstructorReferencingSimpleCaseOperand()
+    {
+        // the operand of a simple CASE is bound as a Let, so the elements receive it as a parameter of the helper
+        Expression array = new Array(BIGINT, nCopies(LARGE_ARRAY_ELEMENT_COUNT + 1, new Reference(BIGINT, "x")));
+        Expression predicate = new Lambda(ImmutableList.of(new Symbol(BIGINT, "x")), comparison(GREATER_THAN, cardinality(array), new Constant(BIGINT, 0L)));
+        Expression match = new Match(
+                new Reference(BIGINT, "$col_0"),
+                ImmutableList.of(new MatchClause(predicate, new Constant(BIGINT, 1L))),
+                new Constant(BIGINT, 0L));
+        Block result = projectAll(match, ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0), new Page(createLongsBlock(5L, 6L)));
+
+        assertThat(BIGINT.getLong(result, 0)).isEqualTo(1L);
+        assertThat(BIGINT.getLong(result, 1)).isEqualTo(1L);
+    }
+
+    @Test
+    void testLargeArrayConstructorWithBulkyElements()
+    {
+        RowType rowType = RowType.anonymous(nCopies(8, VARCHAR));
+        Expression row = new Row(nCopies(8, new Reference(VARCHAR, "$col_0")), rowType);
+        Block result = projectAll(new Array(rowType, nCopies(1000, row)), ImmutableMap.of(new Symbol(VARCHAR, "$col_0"), 0), new Page(createStringsBlock("abc", "xyz")));
+
+        ArrayType arrayType = new ArrayType(rowType);
+        assertThat(arrayType.getObjectValue(result, 0)).isEqualTo(nCopies(1000, nCopies(8, "abc")));
+        assertThat(arrayType.getObjectValue(result, 1)).isEqualTo(nCopies(1000, nCopies(8, "xyz")));
+    }
+
+    private static Expression cardinality(Expression array)
+    {
+        return new Call(FUNCTION_RESOLUTION.resolveFunction("cardinality", fromTypes(array.type())), ImmutableList.of(array));
+    }
+
+    private Block projectAll(Expression expression, Map<Symbol, Integer> layout, Page page)
+    {
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(expression, layout, SQL_STANDARD, Optional.empty())
+                .get();
+        return project(projection, page, SelectedPositions.positionsRange(0, page.getPositionCount()));
     }
 
     @Test
