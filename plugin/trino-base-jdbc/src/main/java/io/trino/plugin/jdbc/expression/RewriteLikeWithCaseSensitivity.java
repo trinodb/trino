@@ -14,6 +14,7 @@
 package io.trino.plugin.jdbc.expression;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.slice.Slice;
 import io.trino.matching.Capture;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
@@ -23,6 +24,7 @@ import io.trino.plugin.jdbc.JdbcColumnHandle;
 import io.trino.plugin.jdbc.QueryParameter;
 import io.trino.spi.expression.Call;
 import io.trino.spi.expression.ConnectorExpression;
+import io.trino.spi.expression.Constant;
 import io.trino.spi.expression.Variable;
 import io.trino.spi.type.VarcharType;
 
@@ -52,6 +54,21 @@ public class RewriteLikeWithCaseSensitivity
             .with(argument(0).matching(expression().capturedAs(LIKE_VALUE).with(type().matching(VarcharType.class::isInstance))))
             .with(argument(1).matching(expression().capturedAs(LIKE_PATTERN).with(type().matching(VarcharType.class::isInstance))));
 
+    private final boolean backslashIsDefaultEscape;
+
+    public RewriteLikeWithCaseSensitivity()
+    {
+        this(false);
+    }
+
+    /**
+     * @param backslashIsDefaultEscape whether the remote database treats backslash as an escape character in {@code LIKE} without {@code ESCAPE}
+     */
+    public RewriteLikeWithCaseSensitivity(boolean backslashIsDefaultEscape)
+    {
+        this.backslashIsDefaultEscape = backslashIsDefaultEscape;
+    }
+
     @Override
     public Pattern<Call> getPattern()
     {
@@ -61,6 +78,11 @@ public class RewriteLikeWithCaseSensitivity
     @Override
     public Optional<ParameterizedExpression> rewrite(Call expression, Captures captures, RewriteContext<ParameterizedExpression> context)
     {
+        ConnectorExpression capturedPattern = captures.get(LIKE_PATTERN);
+        // Trino LIKE without ESCAPE has no escape character, so push down only patterns the remote database interprets the same way
+        if (backslashIsDefaultEscape && !isConstantWithoutBackslash(capturedPattern)) {
+            return Optional.empty();
+        }
         ConnectorExpression capturedValue = captures.get(LIKE_VALUE);
         if (capturedValue instanceof Variable variable) {
             JdbcColumnHandle columnHandle = (JdbcColumnHandle) context.getAssignment(variable.getName());
@@ -76,11 +98,18 @@ public class RewriteLikeWithCaseSensitivity
 
         ImmutableList.Builder<QueryParameter> parameters = ImmutableList.builder();
         parameters.addAll(value.get().parameters());
-        Optional<ParameterizedExpression> pattern = context.defaultRewrite(captures.get(LIKE_PATTERN));
+        Optional<ParameterizedExpression> pattern = context.defaultRewrite(capturedPattern);
         if (pattern.isEmpty()) {
             return Optional.empty();
         }
         parameters.addAll(pattern.get().parameters());
         return Optional.of(new ParameterizedExpression(format("%s LIKE %s", value.get().expression(), pattern.get().expression()), parameters.build()));
+    }
+
+    private static boolean isConstantWithoutBackslash(ConnectorExpression expression)
+    {
+        return expression instanceof Constant constant
+                && constant.getValue() instanceof Slice slice
+                && slice.indexOfByte('\\') < 0;
     }
 }
