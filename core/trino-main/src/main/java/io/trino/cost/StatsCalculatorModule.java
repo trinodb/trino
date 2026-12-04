@@ -88,6 +88,7 @@ public class StatsCalculatorModule
             rules.add(new RemoteSourceStatsRule(normalizer));
             rules.add(new TopNRankingStatsRule(normalizer));
             rules.add(new WindowStatsRule());
+            rules.add(new MarkDistinctStatsRule(normalizer));
 
             return rules.build();
         }
