@@ -49,6 +49,7 @@ import static java.lang.Math.ceil;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.String.format;
+import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -198,6 +199,7 @@ Spilled: 20GB
 
         // Query 12, FINISHED, 1 node
         String querySummary = format(
+                ENGLISH,
                 "Query %s, %s, %,d %s",
                 results.getId(),
                 coloredState(stats.getState()),
@@ -211,6 +213,7 @@ Spilled: 20GB
 
         // Splits: 1000 total, 842 done (84.20%)
         String splitsSummary = format(
+                ENGLISH,
                 "Splits: %s total, %s done (%.2f%%)",
                 coloredCount(stats.getTotalSplits()),
                 coloredCount(stats.getCompletedSplits()),
@@ -221,6 +224,7 @@ Spilled: 20GB
             // CPU Time: 565.2s total,   26K rows/s, 3.85MB/s
             Duration cpuTime = millis(stats.getCpuTimeMillis());
             String cpuTimeSummary = format(
+                    ENGLISH,
                     "CPU Time: %.1fs total, %5s rows/s, %8s, %d%% active",
                     cpuTime.getValue(SECONDS),
                     formatCountRate(stats.getProcessedRows(), cpuTime, false),
@@ -232,6 +236,7 @@ Spilled: 20GB
 
             // Per Node: 3.5 parallelism, 83.3K rows/s, 0.7 MB/s
             String perNodeSummary = format(
+                    ENGLISH,
                     "Per Node: %.1f parallelism, %5s rows/s, %8s",
                     parallelism / nodes,
                     formatCountRate((double) stats.getProcessedRows() / nodes, wallTime, false),
@@ -239,7 +244,7 @@ Spilled: 20GB
             reprintLine(perNodeSummary);
 
             // Parallelism: 5.3
-            out.printf("Parallelism: %.1f%n", parallelism);
+            out.format(ENGLISH, "Parallelism: %.1f%n", parallelism);
 
             // Peak Memory: 1.97GB
             reprintLine("Peak Memory: " + formatDataSize(bytes(stats.getPeakMemoryBytes()), true, decimalDataSize));
@@ -285,7 +290,7 @@ Spilled: 20GB
                 reprintLine("80 characters wide");
                 reprintLine("");
                 reprintLine(coloredState(stats.getState()));
-                reprintLine(format("%s %d%%", formatTime(wallTime), progressPercentage));
+                reprintLine(format(ENGLISH, "%s %d%%", formatTime(wallTime), progressPercentage));
                 return;
             }
 
@@ -293,6 +298,7 @@ Spilled: 20GB
 
             // Query 10, RUNNING, 1 node, 778 splits
             String querySummary = format(
+                    ENGLISH,
                     "Query %s, %s, %,d %s, %s splits",
                     results.getId(),
                     coloredState(stats.getState()),
@@ -313,6 +319,7 @@ Spilled: 20GB
             if (debug) {
                 // Splits:   620 queued, 34 running, 124 done
                 String splitsSummary = format(
+                        ENGLISH,
                         "Splits:   %,d queued, %,d running, %,d done",
                         stats.getQueuedSplits(),
                         stats.getRunningSplits(),
@@ -322,6 +329,7 @@ Spilled: 20GB
                 // CPU Time: 56.5s total, 36.4K rows/s, 4.44MB/s, 60% active
                 Duration cpuTime = millis(stats.getCpuTimeMillis());
                 String cpuTimeSummary = format(
+                        ENGLISH,
                         "CPU Time: %.1fs total, %5s rows/s, %8s, %d%% active",
                         cpuTime.getValue(SECONDS),
                         formatCountRate(stats.getProcessedRows(), cpuTime, false),
@@ -333,6 +341,7 @@ Spilled: 20GB
 
                 // Per Node: 3.5 parallelism, 83.3K rows/s, 0.7 MB/s
                 String perNodeSummary = format(
+                        ENGLISH,
                         "Per Node: %.1f parallelism, %5s rows/s, %8s",
                         parallelism / nodes,
                         formatCountRate((double) stats.getProcessedRows() / nodes, wallTime, false),
@@ -340,7 +349,7 @@ Spilled: 20GB
                 reprintLine(perNodeSummary);
 
                 // Parallelism: 5.3
-                reprintLine(format("Parallelism: %.1f", parallelism));
+                reprintLine(format(ENGLISH, "Parallelism: %.1f", parallelism));
 
                 // Peak Memory: 1.97GB
                 reprintLine("Peak Memory: " + formatDataSize(bytes(stats.getPeakMemoryBytes()), true, decimalDataSize));
@@ -362,6 +371,7 @@ Spilled: 20GB
 
                 // 0:17 [ 103MB,  802K rows] [5.74MB/s, 44.9K rows/s] [=====>>                                   ] 10%
                 String progressLine = format(
+                        ENGLISH,
                         "%s [%s rows, %s] [%s rows/s, %s] [%s] %d%%",
                         formatTime(wallTime),
                         coloredNumber(formatCount(stats.getProcessedRows()), 5),
@@ -528,7 +538,7 @@ Spilled: 20GB
 
     private String coloredCount(long value)
     {
-        return colored(format("%,d", value), theme.number());
+        return colored(format(ENGLISH, "%,d", value), theme.number());
     }
 
     private String coloredNumber(String value)
