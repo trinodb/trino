@@ -117,12 +117,6 @@ public class NumberType
         super(new TypeDescriptor(NAME), TrinoNumber.class);
     }
 
-    @Override
-    public String getDisplayName()
-    {
-        return NAME;
-    }
-
     @Unstable
     public static int currentMaxPrecision()
     {

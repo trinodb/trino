@@ -28,10 +28,4 @@ public class RegressorType
     {
         super(new TypeDescriptor(NAME));
     }
-
-    @Override
-    public String getDisplayName()
-    {
-        return NAME;
-    }
 }

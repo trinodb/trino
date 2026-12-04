@@ -1108,12 +1108,6 @@ public class TestPageFunctionCompiler
         }
 
         @Override
-        public String getDisplayName()
-        {
-            return TYPE_SIGNATURE.toString();
-        }
-
-        @Override
         public Object getObjectValue(Block block, int position)
         {
             if (block.isNull(position)) {

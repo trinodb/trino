@@ -100,12 +100,6 @@ public final class CharType
     }
 
     @Override
-    public String getDisplayName()
-    {
-        return NAME + "(" + length + ")";
-    }
-
-    @Override
     public boolean isComparable()
     {
         return true;
