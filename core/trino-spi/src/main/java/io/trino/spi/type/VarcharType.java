@@ -121,12 +121,6 @@ public final class VarcharType
     }
 
     @Override
-    public String getDisplayName()
-    {
-        return NAME + (isUnbounded() ? "" : "(" + length + ")");
-    }
-
-    @Override
     public boolean isComparable()
     {
         return true;

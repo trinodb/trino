@@ -25,10 +25,4 @@ public class SphericalGeographyType
     {
         super(new TypeDescriptor(NAME));
     }
-
-    @Override
-    public String getDisplayName()
-    {
-        return NAME;
-    }
 }

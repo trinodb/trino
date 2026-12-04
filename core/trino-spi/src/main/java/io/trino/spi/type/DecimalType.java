@@ -71,12 +71,6 @@ public abstract sealed class DecimalType
     }
 
     @Override
-    public String getDisplayName()
-    {
-        return NAME + "(" + precision + "," + scale + ")";
-    }
-
-    @Override
     public final boolean isComparable()
     {
         return true;

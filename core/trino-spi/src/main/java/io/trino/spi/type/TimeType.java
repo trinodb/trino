@@ -97,12 +97,6 @@ public final class TimeType
     }
 
     @Override
-    public String getDisplayName()
-    {
-        return NAME + "(" + precision + ")";
-    }
-
-    @Override
     public TypeOperatorDeclaration getTypeOperatorDeclaration(TypeOperators typeOperators)
     {
         return TYPE_OPERATOR_DECLARATION;

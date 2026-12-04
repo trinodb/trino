@@ -985,12 +985,6 @@ public class TestJsonEncodingUtils
         }
 
         @Override
-        public String getDisplayName()
-        {
-            return "custom";
-        }
-
-        @Override
         public Object getObjectValue(Block block, int position)
         {
             if (block.isNull(position)) {
