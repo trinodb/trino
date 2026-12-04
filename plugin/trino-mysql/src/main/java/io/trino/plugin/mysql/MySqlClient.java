@@ -317,7 +317,8 @@ public class MySqlClient
                 .map("$less_than_or_equal(left: numeric_type, right: numeric_type)").to("left <= right")
                 .map("$greater_than(left: numeric_type, right: numeric_type)").to("left > right")
                 .map("$greater_than_or_equal(left: numeric_type, right: numeric_type)").to("left >= right")
-                .add(new RewriteLikeWithCaseSensitivity())
+                // MySQL LIKE uses backslash as the escape character when ESCAPE is not given, unless NO_BACKSLASH_ESCAPES is set
+                .add(new RewriteLikeWithCaseSensitivity(true))
                 .add(new RewriteLikeEscapeWithCaseSensitivity())
                 .build();
 
