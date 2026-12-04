@@ -78,4 +78,9 @@ public final class SchedulerContext
     {
         return scheduler.getBlockedNanos(handle);
     }
+
+    public boolean isClosed()
+    {
+        return scheduler.isClosed();
+    }
 }

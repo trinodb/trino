@@ -130,16 +130,23 @@ public final class PrioritizedSplitRunner
     {
         destroyed.set(true);
         try {
-            split.close();
-        }
-        catch (RuntimeException e) {
-            log.error(e, "Error closing split for task %s", taskHandle.getTaskId());
+            closeSplit();
         }
         finally {
             splitSpan.setAttribute(TrinoAttributes.SPLIT_SCHEDULED_TIME_NANOS, getScheduledNanos());
             splitSpan.setAttribute(TrinoAttributes.SPLIT_CPU_TIME_NANOS, getCpuTimeNanos());
             splitSpan.setAttribute(TrinoAttributes.SPLIT_WAIT_TIME_NANOS, getWaitNanos());
             splitSpan.end();
+        }
+    }
+
+    public void closeSplit()
+    {
+        try {
+            split.close();
+        }
+        catch (RuntimeException e) {
+            log.error(e, "Error closing split for task %s", taskHandle.getTaskId());
         }
     }
 

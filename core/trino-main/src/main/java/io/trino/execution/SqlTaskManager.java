@@ -70,6 +70,7 @@ import org.weakref.jmx.Nested;
 import java.io.Closeable;
 import java.time.Instant;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -258,6 +259,7 @@ public class SqlTaskManager
                 config.isInterruptStuckSplitTasksEnabled(),
                 config.getInterruptStuckSplitTasksWarningThreshold(),
                 config.getInterruptStuckSplitTasksTimeout(),
+                config.getTaskTerminationTimeout(),
                 config.getInterruptStuckSplitTasksDetectionInterval(),
                 stuckSplitStackTracePredicate,
                 taskExecutor);
@@ -762,6 +764,7 @@ public class SqlTaskManager
             boolean enableInterruptStuckSplitTasks,
             Duration stuckSplitsWarningThreshold,
             Duration interruptStuckSplitTasksTimeout,
+            Duration taskTerminationTimeout,
             Duration stuckSplitsDetectionInterval,
             Predicate<List<StackTraceElement>> stuckSplitStackTracePredicate,
             TaskExecutor taskExecutor)
@@ -773,6 +776,7 @@ public class SqlTaskManager
                 new StuckSplitTasksInterrupter(
                         stuckSplitsWarningThreshold,
                         interruptStuckSplitTasksTimeout,
+                        taskTerminationTimeout,
                         stuckSplitsDetectionInterval,
                         stuckSplitStackTracePredicate,
                         taskExecutor));
@@ -805,7 +809,9 @@ public class SqlTaskManager
      */
     private class StuckSplitTasksInterrupter
     {
+        private final Duration stuckSplitsWarningThreshold;
         private final Duration interruptStuckSplitTasksTimeout;
+        private final Duration terminatingSplitInterruptTimeout;
         private final Duration stuckSplitsDetectionInterval;
         private final Predicate<List<StackTraceElement>> stuckSplitStackTracePredicate;
         private final TaskExecutor taskExecutor;
@@ -813,14 +819,26 @@ public class SqlTaskManager
         public StuckSplitTasksInterrupter(
                 Duration stuckSplitsWarningThreshold,
                 Duration interruptStuckSplitTasksTimeout,
+                Duration taskTerminationTimeout,
                 Duration stuckSplitDetectionInterval,
                 Predicate<List<StackTraceElement>> stuckSplitStackTracePredicate,
                 TaskExecutor taskExecutor)
         {
+            requireNonNull(stuckSplitsWarningThreshold, "stuckSplitsWarningThreshold is null");
+            requireNonNull(interruptStuckSplitTasksTimeout, "interruptStuckSplitTasksTimeout is null");
+            requireNonNull(taskTerminationTimeout, "taskTerminationTimeout is null");
+
             checkArgument(interruptStuckSplitTasksTimeout.compareTo(SPLIT_RUN_QUANTA) >= 0, "interruptStuckSplitTasksTimeout must be at least %s", SPLIT_RUN_QUANTA);
             checkArgument(stuckSplitsWarningThreshold.compareTo(interruptStuckSplitTasksTimeout) <= 0, "interruptStuckSplitTasksTimeout cannot be less than stuckSplitsWarningThreshold");
 
-            this.interruptStuckSplitTasksTimeout = requireNonNull(interruptStuckSplitTasksTimeout, "interruptStuckSplitTasksTimeout is null");
+            this.stuckSplitsWarningThreshold = stuckSplitsWarningThreshold;
+            this.interruptStuckSplitTasksTimeout = interruptStuckSplitTasksTimeout;
+            if (taskTerminationTimeout.compareTo(interruptStuckSplitTasksTimeout) <= 0) {
+                this.terminatingSplitInterruptTimeout = taskTerminationTimeout;
+            }
+            else {
+                this.terminatingSplitInterruptTimeout = interruptStuckSplitTasksTimeout;
+            }
             this.stuckSplitsDetectionInterval = requireNonNull(stuckSplitDetectionInterval, "stuckSplitsDetectionInterval is null");
             this.stuckSplitStackTracePredicate = requireNonNull(stuckSplitStackTracePredicate, "stuckSplitStackTracePredicate is null");
             this.taskExecutor = requireNonNull(taskExecutor, "taskExecutor is null");
@@ -833,7 +851,31 @@ public class SqlTaskManager
 
         private void failStuckSplitTasks()
         {
-            Set<TaskId> stuckSplitTaskIds = taskExecutor.getStuckSplitTaskIds(interruptStuckSplitTasksTimeout,
+            taskExecutor.getStuckSplitTaskIds(
+                    stuckSplitsWarningThreshold,
+                    (RunningSplitInfo splitInfo) -> {
+                        if (!splitInfo.isPrinted()) {
+                            List<StackTraceElement> stackTraceElements = asList(splitInfo.getThread().getStackTrace());
+                            splitInfo.setPrinted();
+                            log.warn("%s is long running with stackTrace:\n%s", splitInfo.getSplitInfo(), stackTraceElements.stream().map(Object::toString).collect(joining(lineSeparator())));
+                        }
+                        return false;
+                    });
+
+            Set<RunningSplitInfo> splitsToReinterrupt = new LinkedHashSet<>();
+
+            taskExecutor.getStuckSplitTaskIds(
+                    terminatingSplitInterruptTimeout,
+                    (RunningSplitInfo splitInfo) -> {
+                        SqlTask task = tasks.asMap().get(splitInfo.getTaskId());
+                        if (task != null && task.getTaskState().isTerminating()) {
+                            splitsToReinterrupt.add(splitInfo);
+                        }
+                        return false;
+                    });
+
+            Set<TaskId> stuckSplitTaskIds = taskExecutor.getStuckSplitTaskIds(
+                    interruptStuckSplitTasksTimeout,
                     (RunningSplitInfo splitInfo) -> {
                         List<StackTraceElement> stackTraceElements = asList(splitInfo.getThread().getStackTrace());
                         if (!splitInfo.isPrinted()) {
@@ -841,8 +883,26 @@ public class SqlTaskManager
                             log.warn("%s is long running with stackTrace:\n%s", splitInfo.getSplitInfo(), stackTraceElements.stream().map(Object::toString).collect(joining(lineSeparator())));
                         }
 
-                        return stuckSplitStackTracePredicate.test(stackTraceElements);
+                        if (!stuckSplitStackTracePredicate.test(stackTraceElements)) {
+                            return false;
+                        }
+
+                        SqlTask task = tasks.asMap().get(splitInfo.getTaskId());
+                        if (task != null && task.getTaskState().isTerminating()) {
+                            splitsToReinterrupt.add(splitInfo);
+                            return false;
+                        }
+                        return task == null || !task.getTaskState().isDone();
                     });
+
+            for (RunningSplitInfo splitInfo : splitsToReinterrupt) {
+                try {
+                    splitInfo.closeSplit();
+                }
+                catch (RuntimeException e) {
+                    log.warn(e, "Error closing stuck split for task %s", splitInfo.getTaskId());
+                }
+            }
 
             for (TaskId stuckSplitTaskId : stuckSplitTaskIds) {
                 failTask(stuckSplitTaskId, new TrinoException(GENERIC_USER_ERROR, format("Task %s is failed, due to containing long running stuck splits.", stuckSplitTaskId)));
