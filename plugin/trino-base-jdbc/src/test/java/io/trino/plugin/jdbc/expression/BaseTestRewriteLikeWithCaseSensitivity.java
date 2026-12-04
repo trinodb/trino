@@ -24,6 +24,7 @@ import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.expression.Call;
 import io.trino.spi.expression.ConnectorExpression;
+import io.trino.spi.expression.Constant;
 import io.trino.spi.expression.Variable;
 
 import java.sql.Types;
@@ -41,14 +42,19 @@ public abstract class BaseTestRewriteLikeWithCaseSensitivity
 
     protected Optional<ParameterizedExpression> apply(Call expression)
     {
-        MatchCursor cursor = getRewrite().getPattern().matchCursor(expression);
+        return apply(getRewrite(), expression);
+    }
+
+    protected Optional<ParameterizedExpression> apply(ConnectorExpressionRule<Call, ParameterizedExpression> rewrite, Call expression)
+    {
+        MatchCursor cursor = rewrite.getPattern().matchCursor(expression);
         if (!cursor.matches()) {
             return Optional.empty();
         }
         Captures captures = cursor.current();
         assertThat(cursor.matches()).isFalse();
 
-        return getRewrite().rewrite(expression, captures, new ConnectorExpressionRule.RewriteContext<>()
+        return rewrite.rewrite(expression, captures, new ConnectorExpressionRule.RewriteContext<>()
         {
             @Override
             public Map<String, ColumnHandle> getAssignments()
@@ -70,6 +76,9 @@ public abstract class BaseTestRewriteLikeWithCaseSensitivity
                 if (expression instanceof Variable variable) {
                     String name = variable.getName();
                     return Optional.of(new ParameterizedExpression("\"" + name.replace("\"", "\"\"") + "\"", ImmutableList.of(new QueryParameter(expression.getType(), Optional.of(name)))));
+                }
+                if (expression instanceof Constant constant) {
+                    return Optional.of(new ParameterizedExpression("?", ImmutableList.of(new QueryParameter(constant.getType(), Optional.ofNullable(constant.getValue())))));
                 }
                 return Optional.empty();
             }
