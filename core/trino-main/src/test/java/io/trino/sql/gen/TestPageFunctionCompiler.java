@@ -80,6 +80,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -92,12 +93,14 @@ import static io.airlift.bytecode.Parameter.arg;
 import static io.airlift.bytecode.ParameterizedType.type;
 import static io.airlift.slice.Slices.allocate;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.scalar.ArrayTransformFunction.ARRAY_TRANSFORM_NAME;
 import static io.trino.operator.scalar.JoniRegexpCasts.joniRegexp;
 import static io.trino.operator.scalar.StringFunctions.castVarcharToCodePoints;
+import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
@@ -949,6 +952,126 @@ public class TestPageFunctionCompiler
         assertThat(BIGINT.getLong(result, 1)).isEqualTo(201L);
         assertThat(result.isNull(2)).isTrue();
         assertThat(someTaken.wasLoaded(1)).isTrue();
+    }
+
+    @Test
+    public void testProjectionInterruption()
+    {
+        AtomicInteger invocations = new AtomicInteger();
+        MethodHandle handle = insertArguments(
+                methodHandle(TestPageFunctionCompiler.class, "interruptAfterTwoPositions", AtomicInteger.class, long.class),
+                0,
+                invocations);
+        TestingFunctionResolution functionResolution = createFunctionResolutionWithFunctions(
+                new HiddenFunction("test_interrupt_projection", BIGINT, handle, ImmutableList.of(BIGINT)));
+
+        ResolvedFunction function = functionResolution.resolveFunction("test_interrupt_projection", fromTypes(BIGINT));
+        PageProjection projection = functionResolution.getPageFunctionCompiler()
+                .compileProjection(
+                        call(function, new Reference(BIGINT, "$col_0")),
+                        ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+
+        Page page = new Page(createLongSequenceBlock(0, 100));
+
+        // Range-based loop stops on the next row after interruption
+        try {
+            assertTrinoExceptionThrownBy(() -> project(projection, page, SelectedPositions.positionsRange(0, 100)))
+                    .hasErrorCode(GENERIC_INTERNAL_ERROR)
+                    .hasMessage("Page processing was interrupted");
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        }
+        finally {
+            Thread.interrupted();
+        }
+        assertThat(invocations.get()).isEqualTo(3);
+
+        // Positions-list loop stops on the next row after interruption
+        invocations.set(0);
+        try {
+            assertTrinoExceptionThrownBy(() -> project(projection, page, SelectedPositions.positionsList(new int[] {0, 2, 4, 6, 8, 10}, 0, 6)))
+                    .hasErrorCode(GENERIC_INTERNAL_ERROR)
+                    .hasMessage("Page processing was interrupted");
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        }
+        finally {
+            Thread.interrupted();
+        }
+        assertThat(invocations.get()).isEqualTo(3);
+
+        // Subsequent evaluation after clearing interrupt status remains usable
+        invocations.set(10);
+        Block result = project(projection, new Page(createLongSequenceBlock(10, 12)), SelectedPositions.positionsRange(0, 2));
+        assertBlockValues(result, 11L, 12L);
+    }
+
+    @Test
+    public void testFilterInterruption()
+    {
+        AtomicInteger invocations = new AtomicInteger();
+        MethodHandle handle = insertArguments(
+                methodHandle(TestPageFunctionCompiler.class, "interruptFilterAfterTwoPositions", AtomicInteger.class, long.class),
+                0,
+                invocations);
+        TestingFunctionResolution functionResolution = createFunctionResolutionWithFunctions(
+                new HiddenFunction("test_interrupt_filter", BOOLEAN, handle, ImmutableList.of(BIGINT)));
+
+        ResolvedFunction function = functionResolution.resolveFunction("test_interrupt_filter", fromTypes(BIGINT));
+        PageFilter filter = functionResolution.getPageFunctionCompiler()
+                .compileFilter(
+                        call(function, new Reference(BIGINT, "$col_0")),
+                        ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+
+        SourcePage inputPage = filter.getInputChannels().getInputChannels(SourcePage.create(new Page(createLongSequenceBlock(0, 100))));
+        try {
+            assertTrinoExceptionThrownBy(() -> filter.filter(SESSION, inputPage))
+                    .hasErrorCode(GENERIC_INTERNAL_ERROR)
+                    .hasMessage("Page processing was interrupted");
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        }
+        finally {
+            Thread.interrupted();
+        }
+        assertThat(invocations.get()).isEqualTo(3);
+
+        invocations.set(10);
+        SourcePage smallPage = filter.getInputChannels().getInputChannels(SourcePage.create(new Page(createLongSequenceBlock(0, 4))));
+        assertThat(filter.filter(SESSION, smallPage).size()).isEqualTo(4);
+    }
+
+    public static long interruptAfterTwoPositions(AtomicInteger invocations, long value)
+    {
+        if (invocations.incrementAndGet() == 3) {
+            Thread.currentThread().interrupt();
+        }
+        return value + 1;
+    }
+
+    public static boolean interruptFilterAfterTwoPositions(AtomicInteger invocations, long value)
+    {
+        if (invocations.incrementAndGet() == 3) {
+            Thread.currentThread().interrupt();
+        }
+        return value >= 0;
+    }
+
+    private static TestingFunctionResolution createFunctionResolutionWithFunctions(SqlScalarFunction... functions)
+    {
+        TransactionManager transactionManager = createTestTransactionManager();
+        InternalFunctionBundle.InternalFunctionBundleBuilder functionBundle = InternalFunctionBundle.builder();
+        for (SqlScalarFunction function : functions) {
+            functionBundle.function(function);
+        }
+        PlannerContext plannerContext = plannerContextBuilder()
+                .withTransactionManager(transactionManager)
+                .addFunctions(functionBundle.build())
+                .build();
+        return new TestingFunctionResolution(transactionManager, plannerContext);
     }
 
     private static Page createLongBlockPage(long... values)
