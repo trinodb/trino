@@ -15,6 +15,7 @@ package io.trino.execution;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
@@ -31,46 +32,88 @@ import io.trino.connector.ConnectorServices;
 import io.trino.connector.ConnectorServicesProvider;
 import io.trino.exchange.ExchangeManagerConfig;
 import io.trino.exchange.ExchangeManagerRegistry;
+import io.trino.execution.buffer.PipelinedOutputBuffers;
+import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
+import io.trino.execution.executor.RunningSplitInfo;
 import io.trino.execution.executor.TaskExecutor;
 import io.trino.execution.executor.TaskHandle;
+import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
+import io.trino.execution.executor.scheduler.FairScheduler;
+import io.trino.execution.executor.timesharing.MultilevelSplitQueue;
 import io.trino.execution.executor.timesharing.TimeSharingTaskExecutor;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.NodeMemoryConfig;
 import io.trino.metadata.LanguageFunctionEngineManager;
 import io.trino.metadata.WorkerLanguageFunctionProvider;
 import io.trino.spi.catalog.CatalogProperties;
+import io.trino.spi.connector.ColumnHandle;
+import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.ConnectorPageSourceProvider;
+import io.trino.spi.connector.ConnectorPageSourceProviderFactory;
+import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.connector.ConnectorSplit;
+import io.trino.spi.connector.ConnectorTableCredentials;
+import io.trino.spi.connector.ConnectorTableHandle;
+import io.trino.spi.connector.ConnectorTransactionHandle;
+import io.trino.spi.connector.DynamicFilter;
+import io.trino.spi.connector.MemoryContext;
+import io.trino.spi.connector.SourcePage;
 import io.trino.spiller.LocalSpillManager;
 import io.trino.spiller.NodeSpillConfig;
+import io.trino.sql.planner.LocalExecutionPlanner;
 import io.trino.util.EmbedVersion;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.tracing.Tracing.noopTracer;
+import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.execution.TaskTestUtils.PLAN_FRAGMENT;
+import static io.trino.execution.TaskTestUtils.SPLIT;
+import static io.trino.execution.TaskTestUtils.TABLE_SCAN_NODE_ID;
 import static io.trino.execution.TaskTestUtils.createTestingPlanner;
+import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
 import static io.trino.execution.executor.TestingTaskMemory.NO_TASK_MEMORY;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
+import static io.trino.util.EmbedVersion.testingVersionEmbedder;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestTaskExecutorStuckSplits
 {
-    @Test
-    public void testFailStuckSplitTasks()
+    private static final OutputBufferId OUT = new OutputBufferId(0);
+
+    public enum ExecutorType
+    {
+        TIME_SHARING,
+        THREAD_PER_DRIVER,
+    }
+
+    @ParameterizedTest
+    @EnumSource(ExecutorType.class)
+    @Timeout(30)
+    public void testFailStuckSplitTasks(ExecutorType executorType)
             throws InterruptedException, ExecutionException, TimeoutException
     {
         TestingTicker ticker = new TestingTicker();
         TaskManagementExecutor taskManagementExecutor = new TaskManagementExecutor();
+        Duration warningThreshold = new Duration(10, SECONDS);
 
         TaskId taskId = new TaskId(new StageId("query", 0), 1, 0);
 
-        TaskExecutor taskExecutor = new TimeSharingTaskExecutor(4, 8, 3, 4, ticker);
+        TaskExecutor taskExecutor = createTaskExecutor(executorType, ticker, warningThreshold);
         TaskHandle taskHandle = taskExecutor.addTask(
                 taskId,
                 () -> 1.0,
@@ -91,10 +134,10 @@ public class TestTaskExecutorStuckSplits
             TaskManagerConfig taskManagerConfig = new TaskManagerConfig()
                     .setInterruptStuckSplitTasksEnabled(true)
                     .setInterruptStuckSplitTasksDetectionInterval(new Duration(10, SECONDS))
-                    .setInterruptStuckSplitTasksWarningThreshold(new Duration(10, SECONDS))
+                    .setInterruptStuckSplitTasksWarningThreshold(warningThreshold)
                     .setInterruptStuckSplitTasksTimeout(new Duration(10, SECONDS));
 
-            try (SqlTaskManager sqlTaskManager = createSqlTaskManager(taskManagerConfig, new NodeMemoryConfig(), taskExecutor, taskManagementExecutor, _ -> true)) {
+            try (SqlTaskManager sqlTaskManager = createSqlTaskManager(taskManagerConfig, new NodeMemoryConfig(), taskExecutor, taskManagementExecutor, createTestingPlanner(), _ -> true)) {
                 sqlTaskManager.addStateChangeListener(taskId, state -> {
                     if (state.isTerminatingOrDone() && !taskHandle.isDestroyed()) {
                         taskExecutor.removeTask(taskHandle);
@@ -113,9 +156,273 @@ public class TestTaskExecutorStuckSplits
             }
         }
         finally {
+            mockSplitRunner.close();
             taskExecutor.stop();
             taskManagementExecutor.close();
         }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ExecutorType.class)
+    @Timeout(30)
+    public void testStuckSplitsWarningThresholdBeforeTimeout(ExecutorType executorType)
+            throws InterruptedException, ExecutionException, TimeoutException
+    {
+        TestingTicker ticker = new TestingTicker();
+        TaskManagementExecutor taskManagementExecutor = new TaskManagementExecutor();
+        Duration warningThreshold = new Duration(10, SECONDS);
+        Duration interruptTimeout = new Duration(30, SECONDS);
+
+        TaskId taskId = new TaskId(new StageId("query", 0), 1, 0);
+
+        TaskExecutor taskExecutor = createTaskExecutor(executorType, ticker, warningThreshold);
+        TaskHandle taskHandle = taskExecutor.addTask(
+                taskId,
+                () -> 1.0,
+                1,
+                new Duration(1, SECONDS),
+                OptionalInt.of(1),
+                NO_TASK_MEMORY);
+
+        MockSplitRunner mockSplitRunner = new MockSplitRunner();
+        taskExecutor.enqueueSplits(taskHandle, false, ImmutableList.of(mockSplitRunner));
+
+        taskExecutor.start();
+        try {
+            mockSplitRunner.waitForStart();
+
+            TaskManagerConfig taskManagerConfig = new TaskManagerConfig()
+                    .setInterruptStuckSplitTasksEnabled(true)
+                    .setInterruptStuckSplitTasksDetectionInterval(new Duration(10, SECONDS))
+                    .setInterruptStuckSplitTasksWarningThreshold(warningThreshold)
+                    .setInterruptStuckSplitTasksTimeout(interruptTimeout);
+
+            try (SqlTaskManager sqlTaskManager = createSqlTaskManager(taskManagerConfig, new NodeMemoryConfig(), taskExecutor, taskManagementExecutor, createTestingPlanner(), _ -> true)) {
+                sqlTaskManager.addStateChangeListener(taskId, state -> {
+                    if (state.isTerminatingOrDone() && !taskHandle.isDestroyed()) {
+                        taskExecutor.removeTask(taskHandle);
+                    }
+                });
+
+                // Below warning threshold: not warned and not failed
+                ticker.increment(5, SECONDS);
+                assertThat(getRunAwaySplitCount(taskExecutor)).isEqualTo(0);
+                sqlTaskManager.failStuckSplitTasks();
+                assertThat(sqlTaskManager.getTaskInfo(taskId).taskStatus().state()).isEqualTo(TaskState.RUNNING);
+
+                // Above warning threshold (15s > 10s), below interrupt timeout (15s < 30s): marks isPrinted() without failing task
+                ticker.increment(10, SECONDS);
+                assertThat(getRunAwaySplitCount(taskExecutor)).isEqualTo(1);
+                assertThat(getMaxActiveSplitsInfo(taskExecutor)).contains("1 splits have been continuously active for more than");
+
+                AtomicBoolean printedBeforeWarningPass = new AtomicBoolean(true);
+                assertThat(taskExecutor.getStuckSplitTaskIds(warningThreshold, splitInfo -> {
+                    printedBeforeWarningPass.set(splitInfo.isPrinted());
+                    return true;
+                })).containsExactly(taskId);
+                assertThat(printedBeforeWarningPass.get()).isFalse();
+
+                sqlTaskManager.failStuckSplitTasks();
+
+                AtomicBoolean printedAfterWarningPass = new AtomicBoolean(false);
+                assertThat(taskExecutor.getStuckSplitTaskIds(warningThreshold, splitInfo -> {
+                    printedAfterWarningPass.set(splitInfo.isPrinted());
+                    return true;
+                })).containsExactly(taskId);
+                assertThat(printedAfterWarningPass.get()).isTrue();
+                assertThat(sqlTaskManager.getTaskInfo(taskId).taskStatus().state()).isEqualTo(TaskState.RUNNING);
+                assertThat(mockSplitRunner.isFinished()).isFalse();
+
+                // Above interrupt timeout (35s > 30s): fails task
+                ticker.increment(20, SECONDS);
+                sqlTaskManager.failStuckSplitTasks();
+
+                mockSplitRunner.waitForFinish();
+                TaskInfo taskInfo = pollTerminatingTaskInfoUntilDone(sqlTaskManager, sqlTaskManager.getTaskInfo(taskId));
+                assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.FAILED);
+            }
+        }
+        finally {
+            mockSplitRunner.close();
+            taskExecutor.stop();
+            taskManagementExecutor.close();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testThreadPerDriverStuckSplitTrackingWithTicker()
+            throws Exception
+    {
+        TestingTicker ticker = new TestingTicker();
+        Duration warningThreshold = new Duration(10, SECONDS);
+        ThreadPerDriverTaskExecutor taskExecutor = new ThreadPerDriverTaskExecutor(
+                noopTracer(),
+                testingVersionEmbedder(),
+                new FairScheduler(4, "SplitRunner-%d", ticker),
+                ticker,
+                warningThreshold,
+                3,
+                4,
+                8,
+                true);
+
+        MockSplitRunner leafSplit = new MockSplitRunner();
+        MockSplitRunner intermediateSplit = new MockSplitRunner();
+        taskExecutor.start();
+        try {
+            TaskId taskId1 = new TaskId(new StageId("query", 0), 1, 0);
+            TaskId taskId2 = new TaskId(new StageId("query", 0), 2, 0);
+            TaskHandle taskHandle1 = taskExecutor.addTask(taskId1, () -> 0.0, 1, new Duration(1, SECONDS), OptionalInt.empty(), NO_TASK_MEMORY);
+            TaskHandle taskHandle2 = taskExecutor.addTask(taskId2, () -> 0.0, 1, new Duration(1, SECONDS), OptionalInt.empty(), NO_TASK_MEMORY);
+
+            ListenableFuture<Void> leafFuture = taskExecutor.enqueueSplits(taskHandle1, false, ImmutableList.of(leafSplit)).getFirst();
+            ListenableFuture<Void> intermediateFuture = taskExecutor.enqueueSplits(taskHandle2, true, ImmutableList.of(intermediateSplit)).getFirst();
+
+            leafSplit.waitForStart();
+            intermediateSplit.waitForStart();
+
+            ticker.increment(5, SECONDS);
+            assertThat(taskExecutor.getStuckSplitTaskIds(warningThreshold, _ -> true)).isEmpty();
+            assertThat(taskExecutor.getRunAwaySplitCount()).isEqualTo(0);
+            assertThat(taskExecutor.getMaxActiveSplitsInfo()).startsWith("0 splits have been continuously active for more than");
+
+            ticker.increment(6, SECONDS);
+            assertThat(taskExecutor.getRunAwaySplitCount()).isEqualTo(2);
+            assertThat(taskExecutor.getMaxActiveSplitsInfo()).startsWith("2 splits have been continuously active for more than");
+            assertThat(taskExecutor.getStuckSplitTaskIds(warningThreshold, _ -> true)).isEqualTo(ImmutableSet.of(taskId1, taskId2));
+            assertThat(taskExecutor.getStuckSplitTaskIds(warningThreshold, (RunningSplitInfo info) -> {
+                assertThat(info.getSplitInfo()).contains("MockSplitRunner");
+                return info.getTaskId().equals(taskId1);
+            })).containsExactly(taskId1);
+
+            leafSplit.close();
+            intermediateSplit.close();
+            leafFuture.get(10, SECONDS);
+            intermediateFuture.get(10, SECONDS);
+
+            assertThat(taskExecutor.getStuckSplitTaskIds(warningThreshold, _ -> true)).isEmpty();
+            assertThat(taskExecutor.getRunAwaySplitCount()).isEqualTo(0);
+        }
+        finally {
+            leafSplit.close();
+            intermediateSplit.close();
+            taskExecutor.stop();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ExecutorType.class)
+    @Timeout(30)
+    public void testReinterruptCancelingTaskWithStuckSplit(ExecutorType executorType)
+            throws Exception
+    {
+        TestingTicker ticker = new TestingTicker();
+        TaskManagementExecutor taskManagementExecutor = new TaskManagementExecutor();
+        Duration terminationTimeout = new Duration(10, SECONDS);
+        Duration warningThreshold = new Duration(20, SECONDS);
+        Duration interruptTimeout = new Duration(30, SECONDS);
+
+        TaskExecutor taskExecutor = createTaskExecutor(executorType, ticker, warningThreshold);
+        SwallowingFirstInterruptPageSourceProvider pageSourceProvider = new SwallowingFirstInterruptPageSourceProvider();
+        LocalExecutionPlanner planner = createTestingPlanner(pageSourceProvider);
+
+        TaskManagerConfig taskManagerConfig = new TaskManagerConfig()
+                .setInterruptStuckSplitTasksEnabled(true)
+                .setTaskTerminationTimeout(terminationTimeout)
+                .setInterruptStuckSplitTasksDetectionInterval(new Duration(10, SECONDS))
+                .setInterruptStuckSplitTasksWarningThreshold(warningThreshold)
+                .setInterruptStuckSplitTasksTimeout(interruptTimeout);
+
+        taskExecutor.start();
+        try (SqlTaskManager sqlTaskManager = createSqlTaskManager(
+                taskManagerConfig,
+                new NodeMemoryConfig(),
+                taskExecutor,
+                taskManagementExecutor,
+                planner,
+                // Predicate returns false to verify terminating tasks are re-interrupted regardless of stack trace
+                _ -> false)) {
+            TaskId taskId = new TaskId(new StageId("query", 0), 1, 0);
+            sqlTaskManager.updateTask(
+                    TEST_SESSION,
+                    taskId,
+                    Span.getInvalid(),
+                    Optional.of(PLAN_FRAGMENT),
+                    ImmutableMap.of(),
+                    ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), true)),
+                    PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
+                    ImmutableMap.of(),
+                    false);
+
+            assertThat(pageSourceProvider.started.await(10, SECONDS)).isTrue();
+
+            // Cancel the task; initial Driver.close() interrupts the split once, which the page source swallows
+            sqlTaskManager.cancelTask(taskId);
+            assertThat(pageSourceProvider.firstInterruptSwallowed.await(10, SECONDS)).isTrue();
+            assertThat(sqlTaskManager.getTaskInfo(taskId).taskStatus().state()).isEqualTo(TaskState.CANCELING);
+
+            // Before taskTerminationTimeout is exceeded, failStuckSplitTasks() does not re-interrupt yet
+            ticker.increment(5, SECONDS);
+            sqlTaskManager.failStuckSplitTasks();
+            assertThat(sqlTaskManager.getTaskInfo(taskId).taskStatus().state()).isEqualTo(TaskState.CANCELING);
+
+            // Once taskTerminationTimeout is exceeded (15s > 10s), failStuckSplitTasks() re-interrupts the stuck split
+            // even though stuckSplitStackTracePredicate returns false, allowing the task to finish CANCELED
+            ticker.increment(10, SECONDS);
+            sqlTaskManager.failStuckSplitTasks();
+
+            TaskInfo taskInfo = pollTerminatingTaskInfoUntilDone(sqlTaskManager, sqlTaskManager.getTaskInfo(taskId));
+            assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.CANCELED);
+        }
+        finally {
+            pageSourceProvider.unblock.countDown();
+            taskExecutor.stop();
+            taskManagementExecutor.close();
+        }
+    }
+
+    private static TaskExecutor createTaskExecutor(ExecutorType executorType, TestingTicker ticker, Duration stuckSplitsWarningThreshold)
+    {
+        return switch (executorType) {
+            case TIME_SHARING -> new TimeSharingTaskExecutor(
+                    4,
+                    8,
+                    3,
+                    4,
+                    stuckSplitsWarningThreshold,
+                    testingVersionEmbedder(),
+                    noopTracer(),
+                    new MultilevelSplitQueue(2),
+                    ticker,
+                    true);
+            case THREAD_PER_DRIVER -> new ThreadPerDriverTaskExecutor(
+                    noopTracer(),
+                    testingVersionEmbedder(),
+                    new FairScheduler(4, "SplitRunner-%d", ticker),
+                    ticker,
+                    stuckSplitsWarningThreshold,
+                    3,
+                    4,
+                    8,
+                    true);
+        };
+    }
+
+    private static long getRunAwaySplitCount(TaskExecutor taskExecutor)
+    {
+        if (taskExecutor instanceof TimeSharingTaskExecutor timeSharing) {
+            return timeSharing.getRunAwaySplitCount();
+        }
+        return ((ThreadPerDriverTaskExecutor) taskExecutor).getRunAwaySplitCount();
+    }
+
+    private static String getMaxActiveSplitsInfo(TaskExecutor taskExecutor)
+    {
+        if (taskExecutor instanceof TimeSharingTaskExecutor timeSharing) {
+            return timeSharing.getMaxActiveSplitsInfo();
+        }
+        return ((ThreadPerDriverTaskExecutor) taskExecutor).getMaxActiveSplitsInfo();
     }
 
     private SqlTaskManager createSqlTaskManager(
@@ -123,12 +430,13 @@ public class TestTaskExecutorStuckSplits
             NodeMemoryConfig nodeMemoryConfig,
             TaskExecutor taskExecutor,
             TaskManagementExecutor taskManagementExecutor,
+            LocalExecutionPlanner planner,
             Predicate<List<StackTraceElement>> stuckSplitStackTracePredicate)
     {
         return new SqlTaskManager(
                 new EmbedVersion("testversion"),
                 new NoConnectorServicesProvider(),
-                createTestingPlanner(),
+                planner,
                 new WorkerLanguageFunctionProvider(new LanguageFunctionEngineManager(), PLANNER_CONTEXT.getMetadata(), PLANNER_CONTEXT.getTypeManager()),
                 new BaseTestSqlTaskManager.MockLocationFactory(),
                 taskExecutor,
@@ -149,12 +457,90 @@ public class TestTaskExecutorStuckSplits
             throws InterruptedException, ExecutionException, TimeoutException
     {
         assertThat(taskInfo.taskStatus().state().isTerminatingOrDone()).isTrue();
-        int attempts = 3;
+        int attempts = 10;
         while (attempts > 0 && taskInfo.taskStatus().state().isTerminating()) {
             taskInfo = taskManager.getTaskInfo(taskInfo.taskStatus().taskId(), taskInfo.taskStatus().version()).get(5, SECONDS);
             attempts--;
         }
         return taskInfo;
+    }
+
+    private static class SwallowingFirstInterruptPageSourceProvider
+            implements ConnectorPageSourceProviderFactory, ConnectorPageSourceProvider
+    {
+        private final CountDownLatch started = new CountDownLatch(1);
+        private final CountDownLatch firstInterruptSwallowed = new CountDownLatch(1);
+        private final CountDownLatch unblock = new CountDownLatch(1);
+
+        @Override
+        public ConnectorPageSourceProvider createPageSourceProvider(MemoryContext memoryContext)
+        {
+            return this;
+        }
+
+        @Override
+        public ConnectorPageSource createPageSource(
+                ConnectorTransactionHandle transaction,
+                ConnectorSession session,
+                ConnectorSplit split,
+                ConnectorTableHandle table,
+                Optional<ConnectorTableCredentials> tableCredentials,
+                List<ColumnHandle> columns,
+                DynamicFilter dynamicFilter,
+                MemoryContext memoryContext)
+        {
+            return new ConnectorPageSource()
+            {
+                private volatile boolean closed;
+
+                @Override
+                public long getCompletedBytes()
+                {
+                    return 0;
+                }
+
+                @Override
+                public long getReadTimeNanos()
+                {
+                    return 0;
+                }
+
+                @Override
+                public boolean isFinished()
+                {
+                    return closed;
+                }
+
+                @Override
+                public SourcePage getNextSourcePage()
+                {
+                    started.countDown();
+                    try {
+                        unblock.await();
+                        return null;
+                    }
+                    catch (InterruptedException _) {
+                        // Simulate a split/connector library that swallows the initial cancellation interrupt
+                        firstInterruptSwallowed.countDown();
+                    }
+
+                    try {
+                        unblock.await();
+                    }
+                    catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException("Interrupted on re-interruption", e);
+                    }
+                    return null;
+                }
+
+                @Override
+                public void close()
+                {
+                    closed = true;
+                }
+            };
+        }
     }
 
     private static class NoConnectorServicesProvider
@@ -243,7 +629,7 @@ public class TestTaskExecutorStuckSplits
                 try {
                     Thread.sleep(100000);
                 }
-                catch (InterruptedException e) {
+                catch (InterruptedException _) {
                     break;
                 }
             }

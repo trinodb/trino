@@ -173,6 +173,9 @@ public class Driver
     {
         // mark the service for destruction
         if (!state.compareAndSet(State.ALIVE, State.NEED_DESTRUCTION)) {
+            if (state.get() == State.NEED_DESTRUCTION) {
+                exclusiveLock.interruptCurrentOwner();
+            }
             return;
         }
 

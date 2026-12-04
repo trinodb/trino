@@ -13,6 +13,7 @@
  */
 package io.trino.execution.executor.dedicated;
 
+import com.google.common.base.Ticker;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
@@ -21,6 +22,7 @@ import io.opentelemetry.api.trace.Tracer;
 import io.trino.execution.SplitRunner;
 import io.trino.execution.TaskId;
 import io.trino.execution.executor.LeafSplitMemoryEstimate;
+import io.trino.execution.executor.RunningSplitInfo;
 import io.trino.execution.executor.SplitConcurrencyController;
 import io.trino.execution.executor.TaskHandle;
 import io.trino.execution.executor.TaskMemory;
@@ -37,6 +39,7 @@ import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -56,6 +59,8 @@ class TaskEntry
     private final FairScheduler scheduler;
     private final VersionEmbedder versionEmbedder;
     private final Tracer tracer;
+    private final Ticker ticker;
+    private final Set<RunningSplitInfo> runningSplitInfos;
     private final DoubleSupplier utilization;
     private final SplitBlockedListener splitBlockedListener;
     private final Runnable targetConcurrencyIncreased;
@@ -93,10 +98,42 @@ class TaskEntry
             Consumer<TaskEntry> leafSplitsQueued,
             TaskMemory taskMemory)
     {
+        this(taskId,
+                scheduler,
+                versionEmbedder,
+                tracer,
+                Ticker.systemTicker(),
+                ConcurrentHashMap.newKeySet(),
+                initialConcurrency,
+                concurrencyAdjustmentInterval,
+                utilization,
+                splitBlockedListener,
+                targetConcurrencyIncreased,
+                leafSplitsQueued,
+                taskMemory);
+    }
+
+    public TaskEntry(
+            TaskId taskId,
+            FairScheduler scheduler,
+            VersionEmbedder versionEmbedder,
+            Tracer tracer,
+            Ticker ticker,
+            Set<RunningSplitInfo> runningSplitInfos,
+            int initialConcurrency,
+            Duration concurrencyAdjustmentInterval,
+            DoubleSupplier utilization,
+            SplitBlockedListener splitBlockedListener,
+            Runnable targetConcurrencyIncreased,
+            Consumer<TaskEntry> leafSplitsQueued,
+            TaskMemory taskMemory)
+    {
         this.taskId = requireNonNull(taskId, "taskId is null");
         this.scheduler = requireNonNull(scheduler, "scheduler is null");
         this.versionEmbedder = requireNonNull(versionEmbedder, "versionEmbedder is null");
         this.tracer = requireNonNull(tracer, "tracer is null");
+        this.ticker = requireNonNull(ticker, "ticker is null");
+        this.runningSplitInfos = requireNonNull(runningSplitInfos, "runningSplitInfos is null");
         this.utilization = requireNonNull(utilization, "utilization is null");
         this.splitBlockedListener = requireNonNull(splitBlockedListener, "splitBlockedListener is null");
         this.targetConcurrencyIncreased = requireNonNull(targetConcurrencyIncreased, "targetConcurrencyIncreased is null");
@@ -342,7 +379,7 @@ class TaskEntry
         return scheduler.submit(
                 group,
                 splitId,
-                new VersionEmbedderBridge(versionEmbedder, new SplitProcessor(taskId, splitId, split, tracer, reason -> splitBlockedListener.splitBlocked(this, leaf, reason), quantumProcessed)));
+                new VersionEmbedderBridge(versionEmbedder, new SplitProcessor(taskId, splitId, split, tracer, ticker, runningSplitInfos, reason -> splitBlockedListener.splitBlocked(this, leaf, reason), quantumProcessed)));
     }
 
     private void splitDone(SplitRunner split)

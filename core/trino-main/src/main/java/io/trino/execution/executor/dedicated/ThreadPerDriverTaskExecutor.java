@@ -16,7 +16,6 @@ package io.trino.execution.executor.dedicated;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
@@ -62,6 +61,7 @@ import java.util.function.Predicate;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.throwIfUnchecked;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static java.lang.Math.max;
@@ -78,6 +78,8 @@ public class ThreadPerDriverTaskExecutor
     private final FairScheduler scheduler;
     private final Tracer tracer;
     private final VersionEmbedder versionEmbedder;
+    private final Ticker ticker;
+    private final Duration stuckSplitsWarningThreshold;
     private final int targetGlobalLeafDrivers;
     private final int minDriversPerTask;
     private final int maxDriversPerTask;
@@ -85,6 +87,7 @@ public class ThreadPerDriverTaskExecutor
     private final ScheduledThreadPoolExecutor backgroundTasks = new ScheduledThreadPoolExecutor(2, daemonThreadsNamed("task-executor-scheduler-%s"));
 
     private final Map<TaskId, TaskEntry> tasks = new ConcurrentHashMap<>();
+    private final Set<RunningSplitInfo> runningSplitInfos = ConcurrentHashMap.newKeySet();
     // Tasks with pending leaf splits, in the order they receive leaf splits above their guaranteed minimum. Scans drop tasks found drained.
     @GuardedBy("this")
     private final SequencedSet<TaskEntry> leafSplitRotation = new LinkedHashSet<>();
@@ -116,9 +119,17 @@ public class ThreadPerDriverTaskExecutor
     @Inject
     public ThreadPerDriverTaskExecutor(TaskManagerConfig config, Tracer tracer, VersionEmbedder versionEmbedder)
     {
+        this(config, tracer, versionEmbedder, Ticker.systemTicker());
+    }
+
+    @VisibleForTesting
+    public ThreadPerDriverTaskExecutor(TaskManagerConfig config, Tracer tracer, VersionEmbedder versionEmbedder, Ticker ticker)
+    {
         this(tracer,
                 versionEmbedder,
-                new FairScheduler(config.getMaxWorkerThreads(), "SplitRunner-%d", Ticker.systemTicker()),
+                new FairScheduler(config.getMaxWorkerThreads(), "SplitRunner-%d", ticker),
+                ticker,
+                config.getInterruptStuckSplitTasksWarningThreshold(),
                 config.getMinDriversPerTask(),
                 config.getMaxDriversPerTask(),
                 config.getMinDrivers(),
@@ -134,9 +145,26 @@ public class ThreadPerDriverTaskExecutor
     @VisibleForTesting
     public ThreadPerDriverTaskExecutor(Tracer tracer, VersionEmbedder versionEmbedder, FairScheduler scheduler, int minDriversPerTask, int maxDriversPerTask, int targetGlobalLeafDrivers, boolean idleLeafSplitAdmissionEnabled)
     {
-        this.scheduler = scheduler;
+        this(tracer, versionEmbedder, scheduler, Ticker.systemTicker(), new Duration(10, TimeUnit.MINUTES), minDriversPerTask, maxDriversPerTask, targetGlobalLeafDrivers, idleLeafSplitAdmissionEnabled);
+    }
+
+    @VisibleForTesting
+    public ThreadPerDriverTaskExecutor(
+            Tracer tracer,
+            VersionEmbedder versionEmbedder,
+            FairScheduler scheduler,
+            Ticker ticker,
+            Duration stuckSplitsWarningThreshold,
+            int minDriversPerTask,
+            int maxDriversPerTask,
+            int targetGlobalLeafDrivers,
+            boolean idleLeafSplitAdmissionEnabled)
+    {
+        this.scheduler = requireNonNull(scheduler, "scheduler is null");
         this.tracer = requireNonNull(tracer, "tracer is null");
         this.versionEmbedder = requireNonNull(versionEmbedder, "versionEmbedder is null");
+        this.ticker = requireNonNull(ticker, "ticker is null");
+        this.stuckSplitsWarningThreshold = requireNonNull(stuckSplitsWarningThreshold, "stuckSplitsWarningThreshold is null");
         this.minDriversPerTask = minDriversPerTask;
         this.maxDriversPerTask = maxDriversPerTask;
         this.targetGlobalLeafDrivers = targetGlobalLeafDrivers;
@@ -198,6 +226,8 @@ public class ThreadPerDriverTaskExecutor
                 scheduler,
                 versionEmbedder,
                 tracer,
+                ticker,
+                runningSplitInfos,
                 initialSplitConcurrency,
                 splitConcurrencyAdjustFrequency,
                 utilizationSupplier,
@@ -644,11 +674,50 @@ public class ThreadPerDriverTaskExecutor
         }
     }
 
+    public String getMaxActiveSplitsInfo()
+    {
+        StringBuilder stackTrace = new StringBuilder();
+        int maxActiveSplitCount = 0;
+        String message = "%s splits have been continuously active for more than %s seconds\n";
+        for (RunningSplitInfo splitInfo : ImmutableList.sortedCopyOf(runningSplitInfos)) {
+            Duration duration = Duration.succinctNanos(ticker.read() - splitInfo.getStartTime());
+            if (duration.compareTo(stuckSplitsWarningThreshold) >= 0) {
+                maxActiveSplitCount++;
+                stackTrace.append("\n");
+                stackTrace.append("\"%s\" tid=%s\n".formatted(splitInfo.getThreadId(), splitInfo.getThread().threadId()));
+                for (StackTraceElement traceElement : splitInfo.getThread().getStackTrace()) {
+                    stackTrace.append("\tat ").append(traceElement).append("\n");
+                }
+            }
+        }
+
+        return message.formatted(maxActiveSplitCount, stuckSplitsWarningThreshold).concat(stackTrace.toString());
+    }
+
+    @Managed
+    public long getRunAwaySplitCount()
+    {
+        int count = 0;
+        for (RunningSplitInfo splitInfo : runningSplitInfos) {
+            Duration duration = Duration.succinctNanos(ticker.read() - splitInfo.getStartTime());
+            if (duration.compareTo(stuckSplitsWarningThreshold) > 0) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     @Override
     public Set<TaskId> getStuckSplitTaskIds(Duration processingDurationThreshold, Predicate<RunningSplitInfo> filter)
     {
-        // TODO
-        return ImmutableSet.of();
+        return runningSplitInfos.stream()
+                .filter((RunningSplitInfo splitInfo) -> {
+                    Duration splitProcessingDuration = Duration.succinctNanos(ticker.read() - splitInfo.getStartTime());
+                    return splitProcessingDuration.compareTo(processingDurationThreshold) > 0;
+                })
+                .filter(filter)
+                .map(RunningSplitInfo::getTaskId)
+                .collect(toImmutableSet());
     }
 
     @Managed
