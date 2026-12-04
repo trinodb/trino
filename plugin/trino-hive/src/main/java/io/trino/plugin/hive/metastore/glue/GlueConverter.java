@@ -604,6 +604,10 @@ public final class GlueConverter
             IntegerStatistics integerStatistics = columnStatistics.getIntegerStatistics().get();
             return integerStatistics.getMin().isPresent() && integerStatistics.getMax().isPresent();
         }
+        if (columnStatistics.getAverageColumnLength().isPresent()) {
+            double averageLength = columnStatistics.getAverageColumnLength().orElseThrow();
+            return Double.isFinite(averageLength) && averageLength >= 0 && averageLength <= columnStatistics.getMaxValueSizeInBytes().orElse(0);
+        }
         return true;
     }
 
