@@ -22,7 +22,6 @@ import io.airlift.bytecode.MethodDefinition;
 import io.airlift.bytecode.Parameter;
 import io.airlift.bytecode.Scope;
 import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.ForLoop;
 import io.airlift.bytecode.control.IfStatement;
 import io.airlift.bytecode.control.SwitchStatement;
 import io.airlift.bytecode.expression.BytecodeExpression;
@@ -31,8 +30,6 @@ import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.operator.project.InputChannels;
-import io.trino.spi.connector.ConnectorSession;
-import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
@@ -42,6 +39,7 @@ import io.trino.sql.gen.Binding;
 import io.trino.sql.gen.CallSiteBinder;
 import io.trino.sql.gen.ClassTemplateCache;
 import io.trino.sql.gen.InCodeGenerator;
+import io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.RawBlockKind;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
@@ -66,12 +64,9 @@ import static io.airlift.bytecode.Access.a;
 import static io.airlift.bytecode.Parameter.arg;
 import static io.airlift.bytecode.ParameterizedType.type;
 import static io.airlift.bytecode.control.SwitchStatement.switchBuilder;
-import static io.airlift.bytecode.expression.BytecodeExpressions.add;
 import static io.airlift.bytecode.expression.BytecodeExpressions.constantFalse;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
 import static io.airlift.bytecode.expression.BytecodeExpressions.constantTrue;
 import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
-import static io.airlift.bytecode.expression.BytecodeExpressions.lessThan;
 import static io.airlift.bytecode.instruction.JumpInstruction.jump;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
@@ -85,11 +80,9 @@ import static io.trino.spi.type.TypeUtils.isDirectLongComparisonValidType;
 import static io.trino.sql.gen.BytecodeUtils.invoke;
 import static io.trino.sql.gen.BytecodeUtils.loadConstant;
 import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.createClassInstanceWithoutTemplate;
-import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.declareBlockVariables;
-import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.generateBlockMayHaveNull;
-import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.generateBlockPositionNotNull;
 import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.generateGetInputChannels;
-import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.updateOutputPositions;
+import static io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.extractRawFieldKinds;
+import static io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.generateFilterMethods;
 import static io.trino.util.CompilerUtils.makeClassName;
 import static io.trino.util.FastutilSetHelper.toFastutilHashSet;
 import static java.lang.Math.toIntExact;
@@ -310,121 +303,29 @@ public class InColumnarFilterGenerator
         BytecodeBlock generate(Scope scope, BytecodeExpression value, Variable result);
     }
 
-    // Generates filterPositionsRange and filterPositionsList, both reading the row value through the type's read operator.
+    // Generates filterPositionsRange and filterPositionsList, using raw fixed-width arrays when possible.
     static void generateInFilterMethods(ClassDefinition classDefinition, CallSiteBinder callSiteBinder, TypeOperators typeOperators, Reference valueReference, Map<Symbol, Integer> layout, ContainsCallGenerator containsCall)
-    {
-        MethodHandle readValue = typeOperators.getReadValueOperator(valueReference.type(), simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL));
-        Binding readValueBinding = callSiteBinder.bind(readValue);
-        generateInFilterRangeMethod(classDefinition, readValueBinding, valueReference, layout, containsCall);
-        generateInFilterListMethod(classDefinition, readValueBinding, valueReference, layout, containsCall);
-    }
-
-    // Reads the row value at the given position through the bound read operator.
-    private static BytecodeExpression generateReadValue(Binding readValueBinding, Reference valueReference, Map<Symbol, Integer> layout, Scope scope, Variable position)
     {
         Integer field = layout.get(Symbol.from(valueReference));
         checkState(field != null, "Reference not in layout: %s", valueReference.name());
-        return invoke(readValueBinding, "readValue", scope.getVariable("block_" + field), position);
-    }
+        Binding readValueBinding = callSiteBinder.bind(typeOperators.getReadValueOperator(valueReference.type(), simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL)));
+        List<Reference> references = ImmutableList.of(valueReference);
+        List<Boolean> argumentNullable = ImmutableList.of(false);
+        Map<Integer, RawBlockKind> rawFieldKinds = extractRawFieldKinds(references, layout, argumentNullable).orElse(null);
 
-    private static void generateInFilterRangeMethod(ClassDefinition classDefinition, Binding readValueBinding, Reference valueReference, Map<Symbol, Integer> layout, ContainsCallGenerator containsCall)
-    {
-        Parameter session = arg("session", ConnectorSession.class);
-        Parameter outputPositions = arg("outputPositions", int[].class);
-        Parameter offset = arg("offset", int.class);
-        Parameter size = arg("size", int.class);
-        Parameter page = arg("page", SourcePage.class);
-
-        MethodDefinition method = classDefinition.declareMethod(
-                a(PUBLIC),
-                "filterPositionsRange",
-                type(int.class),
-                ImmutableList.of(session, outputPositions, offset, size, page));
-        Scope scope = method.getScope();
-        BytecodeBlock body = method.getBody();
-
-        declareBlockVariables(ImmutableList.of(valueReference), layout, page, scope, body);
-
-        Variable outputPositionsCount = scope.declareVariable("outputPositionsCount", body, constantInt(0));
-        Variable position = scope.declareVariable(int.class, "position");
-        Variable result = scope.declareVariable(boolean.class, "result");
-        BytecodeExpression value = generateReadValue(readValueBinding, valueReference, layout, scope, position);
-
-        IfStatement ifStatement = new IfStatement()
-                .condition(generateBlockMayHaveNull(ImmutableList.of(valueReference), layout, scope));
-        body.append(ifStatement);
-
-        ifStatement.ifTrue(new ForLoop("nullable range based loop")
-                .initialize(position.set(offset))
-                .condition(lessThan(position, add(offset, size)))
-                .update(position.increment())
-                .body(new IfStatement()
-                        .condition(generateBlockPositionNotNull(ImmutableList.of(valueReference), layout, scope, position))
-                        .ifTrue(new BytecodeBlock()
-                                .append(containsCall.generate(scope, value, result))
-                                .append(updateOutputPositions(result, position, outputPositions, outputPositionsCount)))));
-
-        ifStatement.ifFalse(new ForLoop("non-nullable range based loop")
-                .initialize(position.set(offset))
-                .condition(lessThan(position, add(offset, size)))
-                .update(position.increment())
-                .body(new BytecodeBlock()
-                        .append(containsCall.generate(scope, value, result))
-                        .append(updateOutputPositions(result, position, outputPositions, outputPositionsCount))));
-
-        body.append(outputPositionsCount.ret());
-    }
-
-    private static void generateInFilterListMethod(ClassDefinition classDefinition, Binding readValueBinding, Reference valueReference, Map<Symbol, Integer> layout, ContainsCallGenerator containsCall)
-    {
-        Parameter session = arg("session", ConnectorSession.class);
-        Parameter outputPositions = arg("outputPositions", int[].class);
-        Parameter activePositions = arg("activePositions", int[].class);
-        Parameter offset = arg("offset", int.class);
-        Parameter size = arg("size", int.class);
-        Parameter page = arg("page", SourcePage.class);
-
-        MethodDefinition method = classDefinition.declareMethod(
-                a(PUBLIC),
-                "filterPositionsList",
-                type(int.class),
-                ImmutableList.of(session, outputPositions, activePositions, offset, size, page));
-        Scope scope = method.getScope();
-        BytecodeBlock body = method.getBody();
-
-        declareBlockVariables(ImmutableList.of(valueReference), layout, page, scope, body);
-
-        Variable outputPositionsCount = scope.declareVariable("outputPositionsCount", body, constantInt(0));
-        Variable index = scope.declareVariable(int.class, "index");
-        Variable position = scope.declareVariable(int.class, "position");
-        Variable result = scope.declareVariable(boolean.class, "result");
-        BytecodeExpression value = generateReadValue(readValueBinding, valueReference, layout, scope, position);
-
-        IfStatement ifStatement = new IfStatement()
-                .condition(generateBlockMayHaveNull(ImmutableList.of(valueReference), layout, scope));
-        body.append(ifStatement);
-
-        ifStatement.ifTrue(new ForLoop("nullable positions loop")
-                .initialize(index.set(offset))
-                .condition(lessThan(index, add(offset, size)))
-                .update(index.increment())
-                .body(new BytecodeBlock()
-                        .append(position.set(activePositions.getElement(index)))
-                        .append(new IfStatement()
-                                .condition(generateBlockPositionNotNull(ImmutableList.of(valueReference), layout, scope, position))
-                                .ifTrue(new BytecodeBlock()
-                                        .append(containsCall.generate(scope, value, result))
-                                        .append(updateOutputPositions(result, position, outputPositions, outputPositionsCount))))));
-
-        ifStatement.ifFalse(new ForLoop("non-nullable positions loop")
-                .initialize(index.set(offset))
-                .condition(lessThan(index, add(offset, size)))
-                .update(index.increment())
-                .body(new BytecodeBlock()
-                        .append(position.set(activePositions.getElement(index)))
-                        .append(containsCall.generate(scope, value, result))
-                        .append(updateOutputPositions(result, position, outputPositions, outputPositionsCount))));
-
-        body.append(outputPositionsCount.ret());
+        generateFilterMethods(
+                classDefinition,
+                references,
+                layout,
+                argumentNullable,
+                rawFieldKinds,
+                null,
+                rawFieldKinds != null
+                        ? (scope, _, result, rawValueReader) -> containsCall.generate(scope, rawValueReader.apply(field), result)
+                        : null,
+                (scope, position, result) -> containsCall.generate(
+                        scope,
+                        invoke(readValueBinding, "readValue", scope.getVariable("block_" + field), position),
+                        result));
     }
 }
