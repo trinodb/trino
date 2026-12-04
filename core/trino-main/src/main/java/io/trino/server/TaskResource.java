@@ -573,9 +573,6 @@ public class TaskResource
 
     private static Response createBufferResultResponse(PagesInputStreamFactory pagesInputStreamFactory, SqlTaskWithResults taskWithResults, BufferResult result)
     {
-        // This response may have been created as the result of a timeout, so refresh the task heartbeat
-        taskWithResults.recordHeartbeat();
-
         List<Slice> serializedPages = result.serializedPages();
 
         Response.ResponseBuilder response = Response.status(serializedPages.isEmpty() ? Status.NO_CONTENT : Status.OK)

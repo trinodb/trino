@@ -32,6 +32,7 @@ import io.trino.spi.TrinoException;
 
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -59,6 +60,7 @@ class ContinuousTaskStatusFetcher
     private final Consumer<Throwable> onFail;
     private final StateMachine<TaskStatus> taskStatus;
     private final AtomicLong expectedTaskInstanceId = new AtomicLong();
+    private final AtomicBoolean remoteTaskDone = new AtomicBoolean();
     private final JsonCodec<TaskStatus> taskStatusCodec;
     private final DynamicFiltersFetcher dynamicFiltersFetcher;
 
@@ -71,6 +73,9 @@ class ContinuousTaskStatusFetcher
 
     @GuardedBy("this")
     private boolean running;
+
+    @GuardedBy("this")
+    private long generation;
 
     @GuardedBy("this")
     private ListenableFuture<FullJsonResponseHandler.JsonResponse<TaskStatus>> future;
@@ -122,6 +127,7 @@ class ContinuousTaskStatusFetcher
     public synchronized void stop()
     {
         running = false;
+        generation++;
         if (future != null) {
             future.cancel(true);
             future = null;
@@ -161,8 +167,19 @@ class ContinuousTaskStatusFetcher
                 .build();
 
         errorTracker.startRequest();
+        long requestGeneration = generation;
         future = httpClient.executeAsync(request, createFullJsonResponseHandler(taskStatusCodec));
-        Futures.addCallback(future, new SimpleHttpResponseHandler<>(new TaskStatusResponseCallback(), request.getUri(), _ -> nodeInstance.canRetryRejectedRequest(nodeInstanceId), stats), executor);
+        Futures.addCallback(future, new SimpleHttpResponseHandler<>(new TaskStatusResponseCallback(requestGeneration), request.getUri(), _ -> nodeInstance.canRetryRejectedRequest(nodeInstanceId), stats), executor);
+    }
+
+    void markRemoteTaskDone()
+    {
+        remoteTaskDone.set(true);
+    }
+
+    boolean isRemoteTaskDone()
+    {
+        return remoteTaskDone.get();
     }
 
     TaskStatus getTaskStatus()
@@ -199,18 +216,26 @@ class ContinuousTaskStatusFetcher
             implements SimpleHttpResponseCallback<TaskStatus>
     {
         private final long requestStartNanos = System.nanoTime();
+        private final long requestGeneration;
+
+        private TaskStatusResponseCallback(long requestGeneration)
+        {
+            this.requestGeneration = requestGeneration;
+        }
 
         @Override
         public void success(TaskStatus value)
         {
             try (SetThreadName _ = new SetThreadName("ContinuousTaskStatusFetcher-" + taskId)) {
                 updateStats(requestStartNanos);
+                if (!isTaskInstanceMismatch(value.taskInstanceId()) && value.state().isDone()) {
+                    markRemoteTaskDone();
+                }
                 updateTaskStatus(value);
                 errorTracker.requestSucceeded();
             }
             finally {
-                cleanupRequest();
-                scheduleNextRequest();
+                completeRequest(requestGeneration, true);
             }
         }
 
@@ -233,8 +258,7 @@ class ContinuousTaskStatusFetcher
                 onFail.accept(e);
             }
             finally {
-                cleanupRequest();
-                scheduleNextRequest();
+                completeRequest(requestGeneration, true);
             }
         }
 
@@ -246,16 +270,22 @@ class ContinuousTaskStatusFetcher
                 onFail.accept(cause);
             }
             finally {
-                cleanupRequest();
+                completeRequest(requestGeneration, false);
             }
         }
     }
 
-    private synchronized void cleanupRequest()
+    private synchronized void completeRequest(long requestGeneration, boolean reschedule)
     {
+        if (generation != requestGeneration) {
+            return;
+        }
         if (future != null && future.isDone()) {
             // remove outstanding reference to JSON response
             future = null;
+        }
+        if (reschedule) {
+            scheduleNextRequest();
         }
     }
 
