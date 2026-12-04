@@ -64,9 +64,11 @@ import io.trino.sql.planner.plan.EnforceSingleRowNode;
 import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.ExplainAnalyzeNode;
 import io.trino.sql.planner.plan.FilterNode;
+import io.trino.sql.planner.plan.GroupIdNode;
 import io.trino.sql.planner.plan.IndexJoinNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.LimitNode;
+import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.SemiJoinNode.DistributionType;
@@ -2595,6 +2597,29 @@ public class TestLogicalPlanner
                                                                         project(
                                                                                 ImmutableMap.of("CONSTANT", expression(new Constant(INTEGER, 1L))),
                                                                                 tableScan("orders"))))))))));
+    }
+
+    @Test
+    public void testRollupWithDistinctAndNonDistinctAggregationsUsesMarkDistinct()
+    {
+        // custkey has many distinct values, but the () grouping set has a single group, so single-step distinct aggregation would not be parallelized
+        assertDistributedPlan("SELECT custkey, orderstatus, count(DISTINCT orderdate), sum(totalprice) FROM orders GROUP BY ROLLUP (custkey, orderstatus)",
+                anyTree(
+                        node(MarkDistinctNode.class,
+                                anyTree(
+                                        node(GroupIdNode.class,
+                                                tableScan("orders"))))));
+    }
+
+    @Test
+    public void testGroupingSetsWithMultipleDistinctAggregationsUsesPreAggregate()
+    {
+        // custkey has many distinct values, but the () grouping set has a single group, so single-step distinct aggregation would not be parallelized
+        assertDistributedPlan("SELECT custkey, count(DISTINCT orderdate), count(DISTINCT clerk) FROM orders GROUP BY GROUPING SETS ((custkey), ())",
+                anyTree(
+                        node(GroupIdNode.class,
+                                node(GroupIdNode.class,
+                                        tableScan("orders")))));
     }
 
     @Test
