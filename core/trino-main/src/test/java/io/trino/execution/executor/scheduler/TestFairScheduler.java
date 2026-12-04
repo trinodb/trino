@@ -157,6 +157,7 @@ public class TestFairScheduler
     }
 
     @Test
+    @Timeout(10)
     public void testSubmitToRemovedGroup()
             throws ExecutionException, InterruptedException
     {
@@ -430,6 +431,42 @@ public class TestFairScheduler
 
             scheduler.removeGroup(group);
             task1.get();
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    public void testCancelledBlockHandsOverSlot()
+            throws ExecutionException, InterruptedException
+    {
+        try (FairScheduler scheduler = FairScheduler.newInstance(1)) {
+            Group waitingGroup = scheduler.createGroup("waiting");
+            Group cancelledGroup = scheduler.createGroup("cancelled");
+
+            CountDownLatch cancelledStarted = new CountDownLatch(1);
+            CountDownLatch groupRemoved = new CountDownLatch(1);
+            CountDownLatch waitingRan = new CountDownLatch(1);
+            ListenableFuture<Void> cancelled = scheduler.submit(cancelledGroup, 1, context -> {
+                cancelledStarted.countDown();
+                awaitUninterruptibly(groupRemoved);
+                assertThat(context.block(new TestFuture()))
+                        .describedAs("Cancelled before blocking")
+                        .isFalse();
+                // the slot the cancelled block freed goes to the waiting task while this one still runs
+                assertThat(awaitUninterruptibly(waitingRan, 5, TimeUnit.SECONDS))
+                        .describedAs("Waiting task ran on the freed slot")
+                        .isTrue();
+            });
+            cancelledStarted.await();
+
+            ListenableFuture<Void> waiting = scheduler.submit(waitingGroup, 2, _ -> waitingRan.countDown());
+            assertEventually(() -> assertThat(scheduler.getTasks(waitingGroup)).containsExactly(2));
+
+            scheduler.removeGroup(cancelledGroup);
+            groupRemoved.countDown();
+
+            cancelled.get();
+            waiting.get();
         }
     }
 
