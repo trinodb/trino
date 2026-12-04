@@ -19,6 +19,7 @@ import io.airlift.slice.Slices;
 import io.trino.metastore.Column;
 import io.trino.metastore.Database;
 import io.trino.metastore.HiveBucketProperty;
+import io.trino.metastore.HiveColumnStatistics;
 import io.trino.metastore.Partition;
 import io.trino.metastore.Storage;
 import io.trino.metastore.StorageFormat;
@@ -28,6 +29,7 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.function.LanguageFunction;
 import io.trino.spi.security.PrincipalType;
 import org.junit.jupiter.api.Test;
+import software.amazon.awssdk.services.glue.model.ColumnStatistics;
 import software.amazon.awssdk.services.glue.model.DatabaseInput;
 import software.amazon.awssdk.services.glue.model.PartitionInput;
 import software.amazon.awssdk.services.glue.model.SerDeInfo;
@@ -54,6 +56,8 @@ import static io.trino.plugin.hive.util.HiveUtil.DELTA_LAKE_PROVIDER;
 import static io.trino.plugin.hive.util.HiveUtil.ICEBERG_TABLE_TYPE_NAME;
 import static io.trino.plugin.hive.util.HiveUtil.ICEBERG_TABLE_TYPE_VALUE;
 import static io.trino.plugin.hive.util.HiveUtil.SPARK_TABLE_PROVIDER_KEY;
+import static java.lang.Double.NaN;
+import static java.lang.Double.POSITIVE_INFINITY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -437,6 +441,28 @@ class TestGlueConverter
                 .build();
         io.trino.metastore.Table trinoTable = GlueConverter.fromGlueTable(table, table.databaseName());
         assertThat(trinoTable.getDataColumns()).hasSize(1);
+    }
+
+    @Test
+    void testColumnStatisticsSkipInvalidAverageLength()
+    {
+        assertThat(toGlueStringColumnStatistics(100, 10.0)).hasSize(1);
+        assertThat(toGlueStringColumnStatistics(100, 100.0)).hasSize(1);
+        assertThat(toGlueStringColumnStatistics(100, 101.0)).isEmpty();
+        assertThat(toGlueStringColumnStatistics(100, -1.0)).isEmpty();
+        assertThat(toGlueStringColumnStatistics(100, POSITIVE_INFINITY)).isEmpty();
+        assertThat(toGlueStringColumnStatistics(100, NaN)).isEmpty();
+    }
+
+    private static List<ColumnStatistics> toGlueStringColumnStatistics(long maxValueSizeInBytes, double averageColumnLength)
+    {
+        return GlueConverter.toGlueColumnStatistics(ImmutableMap.of(
+                new Column("column_name", HIVE_STRING, Optional.empty(), ImmutableMap.of()), HiveColumnStatistics.builder()
+                        .setMaxValueSizeInBytes(maxValueSizeInBytes)
+                        .setAverageColumnLength(averageColumnLength)
+                        .setNullsCount(0)
+                        .setDistinctValuesWithNullCount(1)
+                        .build()));
     }
 
     @Test
