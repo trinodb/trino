@@ -288,6 +288,11 @@ public final class SqlRoutineCompiler
 
     private static String name(int field)
     {
+        return variableName(field);
+    }
+
+    public static String variableName(int field)
+    {
         return "v" + field;
     }
 
