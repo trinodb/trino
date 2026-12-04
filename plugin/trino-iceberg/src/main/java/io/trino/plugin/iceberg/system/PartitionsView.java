@@ -21,6 +21,7 @@ import io.trino.spi.connector.ConnectorViewDefinition.ViewColumn;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
+import org.apache.iceberg.FileContent;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.types.Types.NestedField;
@@ -90,10 +91,13 @@ public final class PartitionsView
             dataAggregationSql = "";
         }
 
+        // $partitions aggregates data files only, mirroring Apache Iceberg's PartitionsTable:
+        // delete files must not inflate record_count, file_count, total_size or the data metrics
         String viewSql =
                 """
                 SELECT %s SUM(record_count) AS record_count, COUNT(*) AS file_count, SUM(file_size_in_bytes) AS total_size%s
                 FROM %s.%s.%s
+                WHERE content = %d
                 %s
                 """.formatted(
                         hasPartitionColumn ? "partition," : "",
@@ -101,6 +105,7 @@ public final class PartitionsView
                         quoted(catalogName),
                         quoted(schemaName),
                         quoted(tableName + "$files"),
+                        FileContent.DATA.id(),
                         hasPartitionColumn ? "GROUP BY 1" : "");
 
         return new ConnectorViewDefinition(
