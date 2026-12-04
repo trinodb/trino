@@ -2205,12 +2205,13 @@ public class TestIcebergV2
     @Test // regression test for https://github.com/trinodb/trino/issues/32496
     void testFixedType()
     {
-        testFixedType("PARQUET");
-        testFixedType("ORC");
-        testFixedType("AVRO");
+        testFixedType("PARQUET", 8);
+        testFixedType("ORC", 8);
+        // Avro data files have no null counts, so all rows are counted
+        testFixedType("AVRO", 12);
     }
 
-    private void testFixedType(String fileFormat)
+    private void testFixedType(String fileFormat, double expectedDataSize)
     {
         String table = "test_fixed_type" + randomNameSuffix();
         SchemaTableName schemaTableName = new SchemaTableName("tpch", table);
@@ -2237,6 +2238,12 @@ public class TestIcebergV2
         assertThat(query("SELECT a.id FROM " + table + " a JOIN " + table + " b ON a.fixed_value = b.fixed_value"))
                 .matches("VALUES 1, 2");
         assertFixedTypeFilterWithOtherLength(table);
+
+        // the data size is the total size of the values that are not null
+        assertThat(computeActual("SHOW STATS FOR " + table).getMaterializedRows())
+                .filteredOn(row -> "fixed_value".equals(row.getField(0)))
+                .extracting(row -> row.getField(1))
+                .containsExactly(expectedDataSize);
 
         // a column added after the last write is only in the current schema, not in the schema of the snapshot
         loadTable(table).updateSchema()
