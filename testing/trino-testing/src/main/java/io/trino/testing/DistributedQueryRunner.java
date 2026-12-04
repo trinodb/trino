@@ -78,12 +78,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -103,6 +107,7 @@ import static java.lang.System.getenv;
 import static java.util.Arrays.asList;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
+import static java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public final class DistributedQueryRunner
@@ -200,9 +205,7 @@ public final class DistributedQueryRunner
                     Optional.of(ImmutableList.of()),
                     ImmutableList.of());
 
-            for (int i = 0; i < workerCount; i++) {
-                createNewWorker.accept(Map.of());
-            }
+            startWorkers(workerCount);
             refreshNodes();
         }
         catch (Exception e) {
@@ -229,16 +232,18 @@ public final class DistributedQueryRunner
     {
         requireNonNull(resource, "resource is null");
         checkState(!closed, "already closed");
-        closer.register(() -> {
-            try {
-                resource.close();
-            }
-            catch (Exception e) {
-                throwIfUnchecked(e);
-                throwIfInstanceOf(e, IOException.class);
-                throw new RuntimeException(e);
-            }
-        });
+        synchronized (closer) {
+            closer.register(() -> {
+                try {
+                    resource.close();
+                }
+                catch (Exception e) {
+                    throwIfUnchecked(e);
+                    throwIfInstanceOf(e, IOException.class);
+                    throw new RuntimeException(e);
+                }
+            });
+        }
     }
 
     private TestingTrinoServer createServer(
@@ -258,7 +263,7 @@ public final class DistributedQueryRunner
                     .buildOrThrow();
         }
 
-        TestingTrinoServer server = closer.register(createTestingTrinoServer(
+        TestingTrinoServer server = createTestingTrinoServer(
                 coordinator,
                 extraProperties,
                 environment,
@@ -271,7 +276,10 @@ public final class DistributedQueryRunner
                 newServer -> {
                     functionBundles.forEach(newServer::addFunctions);
                     plugins.forEach(newServer::installPlugin);
-                }));
+                });
+        synchronized (closer) {
+            closer.register(server);
+        }
         servers.add(server);
 
         return server;
@@ -310,9 +318,6 @@ public final class DistributedQueryRunner
         long start = System.nanoTime();
         ImmutableMap.Builder<String, String> propertiesBuilder = ImmutableMap.<String, String>builder()
                 .put("query.client.timeout", "10m")
-                // Use few threads in tests to preserve resources on CI
-                .put("exchange.http-client.min-threads", "1") // default 8
-                .put("exchange.page-buffer-client.max-callback-threads", "5") // default 25
                 .put("exchange.http-client.idle-timeout", "1h")
                 .put("task.max-index-memory", "16kB") // causes index joins to fault load
                 // Purge finished-task info quickly so per-task stats are not retained, preserving memory on CI.
@@ -323,12 +328,6 @@ public final class DistributedQueryRunner
         if (coordinator) {
             propertiesBuilder.put("node-scheduler.include-coordinator", "true");
             propertiesBuilder.put("join-distribution-type", "PARTITIONED");
-
-            // Use few threads in tests to preserve resources on CI
-            propertiesBuilder.put("catalog-prune.http-client.min-threads", "1"); // default 8
-            propertiesBuilder.put("memory-manager.http-client.min-threads", "1"); // default 8
-            propertiesBuilder.put("scheduler.http-client.min-threads", "1"); // default 8
-            propertiesBuilder.put("worker-info.http-client.min-threads", "1"); // default 8
         }
         HashMap<String, String> properties = new HashMap<>(propertiesBuilder.buildOrThrow());
         properties.putAll(extraProperties);
@@ -354,10 +353,38 @@ public final class DistributedQueryRunner
 
     public void addServers(int nodeCount)
     {
-        for (int i = 0; i < nodeCount; i++) {
-            createNewWorker.accept(Map.of());
-        }
+        startWorkers(nodeCount);
         refreshNodes();
+    }
+
+    private void startWorkers(int count)
+    {
+        if (count <= 0) {
+            return;
+        }
+        if (count == 1) {
+            createNewWorker.accept(Map.of());
+            return;
+        }
+        List<Future<?>> futures;
+        try (ExecutorService executor = newVirtualThreadPerTaskExecutor()) {
+            futures = IntStream.range(0, count)
+                    .<Future<?>>mapToObj(_ -> executor.submit(() -> createNewWorker.accept(Map.of())))
+                    .toList();
+        }
+        for (Future<?> future : futures) {
+            try {
+                future.get();
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+            }
+            catch (ExecutionException e) {
+                throwIfUnchecked(e.getCause());
+                throw new RuntimeException(e.getCause());
+            }
+        }
     }
 
     public void addCoordinator(Map<String, String> extraProperties)
