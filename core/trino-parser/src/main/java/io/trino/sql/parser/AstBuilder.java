@@ -2658,32 +2658,30 @@ class AstBuilder
     @Override
     public Node visitParenthesizedExpression(SqlBaseParser.ParenthesizedExpressionContext context)
     {
-        return visit(context.expression());
-    }
-
-    @Override
-    public Node visitIntervalValueExpression(SqlBaseParser.IntervalValueExpressionContext context)
-    {
-        Expression expression = (Expression) visit(context.valueExpression());
-        check(expression instanceof ArithmeticBinaryExpression binary && binary.getOperator() == ArithmeticBinaryExpression.Operator.SUBTRACT,
-                "Qualified datetime difference must be a subtraction",
-                context);
-        ArithmeticBinaryExpression subtraction = (ArithmeticBinaryExpression) expression;
-        return new IntervalValueExpression(
-                getLocation(context),
-                subtraction.getLeft(),
-                subtraction.getRight(),
-                new IntervalDataType(getLocation(context), (IntervalQualifier) visit(context.intervalQualifier())));
+        List<Expression> expressions = visit(context.expression(), Expression.class);
+        if (context.intervalQualifier() != null) {
+            check(expressions.size() == 1 && expressions.getFirst() instanceof ArithmeticBinaryExpression binary &&
+                            binary.getOperator() == ArithmeticBinaryExpression.Operator.SUBTRACT,
+                    "Qualified datetime difference must be a subtraction",
+                    context);
+            ArithmeticBinaryExpression subtraction = (ArithmeticBinaryExpression) expressions.getFirst();
+            return new IntervalValueExpression(
+                    getLocation(context),
+                    subtraction.getLeft(),
+                    subtraction.getRight(),
+                    new IntervalDataType(getLocation(context), (IntervalQualifier) visit(context.intervalQualifier())));
+        }
+        if (expressions.size() == 1) {
+            return expressions.getFirst();
+        }
+        return new Row(getLocation(context), expressions.stream()
+                .map(expression -> new Row.Field(expression.getLocation().orElseThrow(), Optional.empty(), expression))
+                .toList());
     }
 
     @Override
     public Node visitRowConstructor(SqlBaseParser.RowConstructorContext context)
     {
-        if (context.fieldConstructor().isEmpty()) {
-            return new Row(getLocation(context), visit(context.expression(), Expression.class).stream()
-                    .map(expression -> new Row.Field(expression.getLocation().orElseThrow(), Optional.empty(), expression))
-                    .toList());
-        }
         return new Row(getLocation(context), visit(context.fieldConstructor(), Row.Field.class));
     }
 

@@ -641,7 +641,6 @@ primaryExpression
     : literal                                                                             #literals
     | QUESTION_MARK                                                                       #parameter
     | POSITION '(' valueExpression IN valueExpression ')'                                 #position
-    | '(' expression (',' expression)+ ')'                                                #rowConstructor
     | ROW '(' fieldConstructor (',' fieldConstructor)* ')'                                #rowConstructor
     | name=LISTAGG '(' setQuantifier? expression (',' string)?
         (ON OVERFLOW listAggOverflowBehavior)? ')'
@@ -675,9 +674,10 @@ primaryExpression
     | base=primaryExpression '.' fieldName=identifier                                     #dereference
     | base=primaryExpression '.' stringField=string                                       #stringLiteralDereference
     | sqlStandardFunction                                                                 #sqlStandardFunctionExpression
-    // Prefer grouping when a following bare field can be an implicit alias.
-    | '(' expression ')'                                                                  #parenthesizedExpression
-    | '(' valueExpression ')' intervalQualifier                                           #intervalValueExpression
+    // Rows and qualified datetime differences share this alternative,
+    // so prediction does not read the whole parenthesized expression.
+    // The qualifier is non-greedy to prefer grouping when a following bare field can be an implicit alias.
+    | '(' expression (',' expression)* ')' intervalQualifier??                            #parenthesizedExpression
     | GROUPING '(' (qualifiedName (',' qualifiedName)*)? ')'                              #groupingOperation
     | jsonFunction                                                                        #jsonFunctionExpression
     ;
