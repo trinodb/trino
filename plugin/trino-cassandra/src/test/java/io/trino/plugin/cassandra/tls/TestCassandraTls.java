@@ -27,9 +27,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.ResourceLock;
 
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
+
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
@@ -38,17 +40,21 @@ import java.net.URISyntaxException;
 import java.net.UnknownHostException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.io.Resources.getResource;
 import static io.airlift.testing.Closeables.closeAll;
+import static io.airlift.testing.Closeables.closeAllSuppress;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -364,31 +370,72 @@ final class TestCassandraTls
 
         private final String originalTrustStore = System.getProperty(TRUST_STORE);
         private final String originalTrustStorePassword = System.getProperty(TRUST_STORE_PASSWORD);
+        private final X509Certificate certificateAuthority;
         private final Path trustStore;
 
         private DefaultTrustStore()
                 throws Exception
         {
+            try (InputStream input = new FileInputStream(trustStore())) {
+                certificateAuthority = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(input);
+            }
             KeyStore keyStore = KeyStore.getInstance("PKCS12");
             keyStore.load(null, null);
-            try (InputStream input = new FileInputStream(trustStore())) {
-                keyStore.setCertificateEntry("ca", CertificateFactory.getInstance("X.509").generateCertificate(input));
-            }
+            keyStore.setCertificateEntry("ca", certificateAuthority);
             trustStore = Files.createTempFile("cassandra-tls", ".p12");
             try (OutputStream output = Files.newOutputStream(trustStore)) {
                 keyStore.store(output, PASSWORD.toCharArray());
             }
             System.setProperty(TRUST_STORE, trustStore.toString());
             System.setProperty(TRUST_STORE_PASSWORD, PASSWORD);
+            try {
+                awaitDefaultTrustAnchors(true);
+            }
+            catch (Throwable e) {
+                // close() is not called for a resource whose constructor failed
+                restoreProperties();
+                closeAllSuppress(e, () -> Files.delete(trustStore));
+                throw e;
+            }
         }
 
         @Override
         public void close()
-                throws IOException
+                throws Exception
+        {
+            try {
+                restoreProperties();
+                awaitDefaultTrustAnchors(false);
+            }
+            finally {
+                Files.delete(trustStore);
+            }
+        }
+
+        private void restoreProperties()
         {
             restore(TRUST_STORE, originalTrustStore);
             restore(TRUST_STORE_PASSWORD, originalTrustStorePassword);
-            Files.delete(trustStore);
+        }
+
+        // TODO (https://bugs.java/bugdatabase/JDK-8399084): Remove the wait once the JDK is fixed.
+        // TrustStoreManager of the JDK caches the default trust anchors. It records the new properties before it loads their trust anchors,
+        // and readers which skip its lock get the previous anchors meanwhile. Wait until the anchors of the current properties are loaded.
+        // This does not close the race completely: a thread which read the previous properties before the change can still
+        // load their anchors into the cache later.
+        private void awaitDefaultTrustAnchors(boolean trusted)
+                throws Exception
+        {
+            assertEventually(() -> assertThat(isDefaultTrustAnchor(certificateAuthority)).isEqualTo(trusted));
+        }
+
+        private static boolean isDefaultTrustAnchor(X509Certificate certificate)
+                throws GeneralSecurityException
+        {
+            TrustManagerFactory trustManagerFactory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            trustManagerFactory.init((KeyStore) null);
+            X509TrustManager trustManager = (X509TrustManager) Stream.of(trustManagerFactory.getTrustManagers()).collect(onlyElement());
+            return Stream.of(trustManager.getAcceptedIssuers()).anyMatch(certificate::equals);
         }
 
         private static void restore(String property, String value)
