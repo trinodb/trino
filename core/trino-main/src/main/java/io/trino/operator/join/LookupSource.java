@@ -16,8 +16,11 @@ package io.trino.operator.join;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.block.Block;
+import jakarta.annotation.Nullable;
 
 import java.io.Closeable;
+import java.util.List;
 
 @NotThreadSafe
 public interface LookupSource
@@ -28,6 +31,11 @@ public interface LookupSource
     long getJoinPositionCount();
 
     long joinPositionWithinPartition(long joinPosition);
+
+    default boolean requiresExternalHash()
+    {
+        return true;
+    }
 
     /**
      * The `rawHashes` and `result` arrays are global to the entire processed page (thus, the same size),
@@ -40,6 +48,15 @@ public interface LookupSource
         }
     }
 
+    default void getJoinPositionRange(int positionCount, Page hashChannelsPage, Page allChannelsPage, long[] rawHashes, long[] result)
+    {
+        int[] allPositions = new int[positionCount];
+        for (int i = 0; i < positionCount; i++) {
+            allPositions[i] = i;
+        }
+        getJoinPosition(allPositions, hashChannelsPage, allChannelsPage, rawHashes, result);
+    }
+
     long getJoinPosition(int position, Page hashChannelsPage, Page allChannelsPage, long rawHash);
 
     long getJoinPosition(int position, Page hashChannelsPage, Page allChannelsPage);
@@ -47,6 +64,56 @@ public interface LookupSource
     long getNextJoinPosition(long currentJoinPosition, int probePosition, Page allProbeChannelsPage);
 
     void appendTo(long position, PageBuilder pageBuilder, int outputChannelOffset);
+
+    default boolean supportsBatchedOutput()
+    {
+        return false;
+    }
+
+    default boolean hasFilter()
+    {
+        return true;
+    }
+
+    default boolean hasPositionLinks()
+    {
+        return true;
+    }
+
+    default boolean tracksVisitedPositions()
+    {
+        return false;
+    }
+
+    @Nullable
+    default List<Block>[] getOutputChannels()
+    {
+        return null;
+    }
+
+    @Nullable
+    default long[] getBlockAddresses()
+    {
+        return null;
+    }
+
+    default long decodeBlockAddress(long joinPosition)
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    default void buildOutputBlocks(
+            long[] joinPositions,
+            int positionCount,
+            boolean hasNulls,
+            int[] scratchBlockIndices,
+            int[] scratchBlockPositions,
+            PageBuilder pageBuilder,
+            Block[] outputBlocks,
+            int outputOffset)
+    {
+        throw new UnsupportedOperationException();
+    }
 
     boolean isJoinPositionEligible(long currentJoinPosition, int probePosition, Page allProbeChannelsPage);
 

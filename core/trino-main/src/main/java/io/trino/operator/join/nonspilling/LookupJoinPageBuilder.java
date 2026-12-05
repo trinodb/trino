@@ -20,6 +20,8 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import jakarta.annotation.Nullable;
 
 import java.util.List;
 
@@ -27,19 +29,22 @@ import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Verify.verify;
 import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
-import static java.util.Objects.requireNonNull;
 
-/**
- * This page builder creates pages with dictionary blocks:
- * normal dictionary blocks for the probe side and the original blocks for the build side.
- * <p>
- * TODO use dictionary blocks (probably extended kind) to avoid data copying for build side
- */
 public class LookupJoinPageBuilder
 {
     private final IntArrayList probeIndexBuilder = new IntArrayList();
+    private final LongArrayList buildPositionBuilder = new LongArrayList();
     private final PageBuilder buildPageBuilder;
     private final int buildOutputChannelCount;
+    @Nullable
+    private LookupSource batchedLookupSource;
+    private boolean useBatchedBuild;
+    private boolean tracksVisitedPositions;
+    private boolean hasBuildNulls;
+    private long estimatedBuildBytes;
+    private long estimatedBuildRowSize = -1;
+    private int[] scratchBlockIndices = new int[0];
+    private int[] scratchBlockPositions = new int[0];
     private long estimatedProbeBlockBytes;
     private long estimatedProbeRowSize = -1;
     private int previousPosition = -1;
@@ -48,20 +53,101 @@ public class LookupJoinPageBuilder
 
     public LookupJoinPageBuilder(List<Type> buildTypes)
     {
-        this.buildPageBuilder = new PageBuilder(requireNonNull(buildTypes, "buildTypes is null"));
+        this.buildPageBuilder = new PageBuilder(buildTypes);
         this.buildOutputChannelCount = buildTypes.size();
+    }
+
+    void setLookupSource(LookupSource lookupSource)
+    {
+        if (lookupSource.supportsBatchedOutput()) {
+            this.batchedLookupSource = lookupSource;
+            this.useBatchedBuild = true;
+            this.tracksVisitedPositions = lookupSource.tracksVisitedPositions();
+            long positions = lookupSource.getJoinPositionCount();
+            long avgBytes = positions > 0 ? lookupSource.getInMemorySizeInBytes() / positions : 0;
+            this.estimatedBuildRowSize = buildOutputChannelCount == 0 ? 0 : Math.max(8L * buildOutputChannelCount, avgBytes);
+        }
+    }
+
+    boolean isUsingBatchedBuild()
+    {
+        return useBatchedBuild;
+    }
+
+    int appendBatchedMatches(JoinProbe probe, long[] joinPositions, int startPos, int endPos, int[] matchCountOut)
+    {
+        long probeRowSize = getEstimatedProbeRowSize(probe);
+        long rowBytes = Integer.BYTES + probeRowSize + estimatedBuildRowSize;
+        int currentSize = probeIndexBuilder.size();
+        int maxByCount = MAX_BATCH_SIZE - currentSize;
+        long remainingBytes = DEFAULT_MAX_PAGE_SIZE_IN_BYTES - (estimatedProbeBlockBytes + estimatedBuildBytes);
+        int maxNewRows;
+        if (maxByCount <= 0 || remainingBytes <= 0) {
+            maxNewRows = 0;
+        }
+        else if (rowBytes <= 0) {
+            maxNewRows = maxByCount;
+        }
+        else {
+            long maxByBytes = (remainingBytes + rowBytes - 1) / rowBytes;
+            maxNewRows = (int) Math.min(maxByCount, maxByBytes);
+        }
+
+        if (maxNewRows <= 0) {
+            matchCountOut[0] = 0;
+            return startPos;
+        }
+
+        boolean recordBuildPositions = buildOutputChannelCount > 0 || tracksVisitedPositions;
+        int maxPossible = Math.min(maxNewRows, endPos - startPos);
+        probeIndexBuilder.ensureCapacity(currentSize + maxPossible);
+        if (recordBuildPositions) {
+            buildPositionBuilder.ensureCapacity(currentSize + maxPossible);
+        }
+
+        int prev = previousPosition;
+        boolean sequential = isSequentialProbeIndices;
+        int added = 0;
+        int p = startPos;
+        for (; p < endPos; p++) {
+            long jp = joinPositions[p];
+            if (jp >= 0) {
+                sequential &= (p == prev + 1 || prev == -1);
+                prev = p;
+                probeIndexBuilder.add(p);
+                if (recordBuildPositions) {
+                    buildPositionBuilder.add(jp);
+                }
+                added++;
+                if (added == maxNewRows) {
+                    p++;
+                    break;
+                }
+            }
+        }
+
+        if (added > 0) {
+            previousPosition = prev;
+            isSequentialProbeIndices = sequential;
+            estimatedProbeBlockBytes += (long) added * (Integer.BYTES + probeRowSize);
+            estimatedBuildBytes += (long) added * estimatedBuildRowSize;
+        }
+        matchCountOut[0] = added;
+        return p;
     }
 
     public boolean isFull()
     {
-        return estimatedProbeBlockBytes + buildPageBuilder.getSizeInBytes() >= DEFAULT_MAX_PAGE_SIZE_IN_BYTES ||
-                buildPageBuilder.getPositionCount() >= MAX_BATCH_SIZE ||
-                buildPageBuilder.isFull();
+        long buildBytes = useBatchedBuild ? estimatedBuildBytes : buildPageBuilder.getSizeInBytes();
+        int positions = useBatchedBuild ? probeIndexBuilder.size() : buildPageBuilder.getPositionCount();
+        return estimatedProbeBlockBytes + buildBytes >= DEFAULT_MAX_PAGE_SIZE_IN_BYTES ||
+                positions >= MAX_BATCH_SIZE ||
+                (!useBatchedBuild && buildPageBuilder.isFull());
     }
 
     public boolean isEmpty()
     {
-        return probeIndexBuilder.isEmpty() && buildPageBuilder.isEmpty();
+        return probeIndexBuilder.isEmpty() && (useBatchedBuild || buildPageBuilder.isEmpty());
     }
 
     public int getPositionCount()
@@ -75,7 +161,12 @@ public class LookupJoinPageBuilder
     {
         // be aware that probeIndexBuilder will not clear its capacity
         probeIndexBuilder.clear();
-        buildPageBuilder.reset();
+        buildPositionBuilder.clear();
+        if (!useBatchedBuild || !buildPageBuilder.isEmpty()) {
+            buildPageBuilder.reset();
+        }
+        hasBuildNulls = false;
+        estimatedBuildBytes = 0;
         estimatedProbeBlockBytes = 0;
         estimatedProbeRowSize = -1;
         previousPosition = -1;
@@ -92,6 +183,13 @@ public class LookupJoinPageBuilder
         appendProbeIndex(probe);
 
         // build side
+        if (useBatchedBuild) {
+            if (buildOutputChannelCount > 0 || tracksVisitedPositions) {
+                buildPositionBuilder.add(joinPosition);
+                estimatedBuildBytes += estimatedBuildRowSize;
+            }
+            return;
+        }
         buildPageBuilder.declarePosition();
         lookupSource.appendTo(joinPosition, buildPageBuilder, 0);
     }
@@ -105,6 +203,14 @@ public class LookupJoinPageBuilder
         appendProbeIndex(probe);
 
         // build side
+        if (useBatchedBuild) {
+            if (buildOutputChannelCount > 0 || tracksVisitedPositions) {
+                buildPositionBuilder.add(-1L);
+                hasBuildNulls = true;
+                estimatedBuildBytes += estimatedBuildRowSize;
+            }
+            return;
+        }
         buildPageBuilder.declarePosition();
         for (int i = 0; i < buildOutputChannelCount; i++) {
             buildPageBuilder.getBlockBuilder(i).appendNull();
@@ -123,7 +229,7 @@ public class LookupJoinPageBuilder
         }
 
         int outputPositions = probeIndexBuilder.size();
-        verify(buildPageBuilder.getPositionCount() == outputPositions);
+        verify(useBatchedBuild || buildPageBuilder.getPositionCount() == outputPositions);
 
         int[] probeOutputChannels = probe.getOutputChannels();
         Block[] blocks = new Block[probeOutputChannels.length + buildOutputChannelCount];
@@ -152,11 +258,35 @@ public class LookupJoinPageBuilder
         }
 
         int offset = probeOutputChannels.length;
-        for (int i = 0; i < buildOutputChannelCount; i++) {
-            blocks[offset + i] = buildPageBuilder.getBlockBuilder(i).build();
-            verify(blocks[offset + i].getPositionCount() == outputPositions);
+        if (buildOutputChannelCount > 0 || (useBatchedBuild && tracksVisitedPositions)) {
+            if (useBatchedBuild && outputPositions > 0) {
+                ensureScratchCapacity(outputPositions);
+                batchedLookupSource.buildOutputBlocks(
+                        buildPositionBuilder.elements(),
+                        outputPositions,
+                        hasBuildNulls,
+                        scratchBlockIndices,
+                        scratchBlockPositions,
+                        buildPageBuilder,
+                        blocks,
+                        offset);
+            }
+            else if (buildOutputChannelCount > 0) {
+                for (int i = 0; i < buildOutputChannelCount; i++) {
+                    blocks[offset + i] = buildPageBuilder.getBlockBuilder(i).build();
+                    verify(blocks[offset + i].getPositionCount() == outputPositions);
+                }
+            }
         }
         return new Page(outputPositions, blocks);
+    }
+
+    private void ensureScratchCapacity(int positionCount)
+    {
+        if (scratchBlockIndices.length < positionCount) {
+            scratchBlockIndices = new int[positionCount];
+            scratchBlockPositions = new int[positionCount];
+        }
     }
 
     private Page buildRepeatedPage(JoinProbe probe)
@@ -164,7 +294,7 @@ public class LookupJoinPageBuilder
         // Build match can be repeated only if there is a single build row match
         // and probe join channels are run length encoded.
         verify(probe.areProbeJoinChannelsRunLengthEncoded());
-        verify(buildPageBuilder.getPositionCount() == 1);
+        verify(useBatchedBuild ? probeIndexBuilder.size() == 1 : buildPageBuilder.getPositionCount() == 1);
         verify(probeIndexBuilder.size() == 1);
         verify(probeIndexBuilder.getInt(0) == 0);
 
@@ -177,9 +307,28 @@ public class LookupJoinPageBuilder
         }
 
         int offset = probeOutputChannels.length;
-        for (int i = 0; i < buildOutputChannelCount; i++) {
-            Block buildBlock = buildPageBuilder.getBlockBuilder(i).build();
-            blocks[offset + i] = RunLengthEncodedBlock.create(buildBlock, positionCount);
+        if (buildOutputChannelCount > 0 || (useBatchedBuild && tracksVisitedPositions)) {
+            if (useBatchedBuild) {
+                ensureScratchCapacity(1);
+                batchedLookupSource.buildOutputBlocks(
+                        buildPositionBuilder.elements(),
+                        1,
+                        hasBuildNulls,
+                        scratchBlockIndices,
+                        scratchBlockPositions,
+                        buildPageBuilder,
+                        blocks,
+                        offset);
+                for (int i = 0; i < buildOutputChannelCount; i++) {
+                    blocks[offset + i] = RunLengthEncodedBlock.create(blocks[offset + i], positionCount);
+                }
+            }
+            else {
+                for (int i = 0; i < buildOutputChannelCount; i++) {
+                    Block buildBlock = buildPageBuilder.getBlockBuilder(i).build();
+                    blocks[offset + i] = RunLengthEncodedBlock.create(buildBlock, positionCount);
+                }
+            }
         }
 
         return new Page(positionCount, blocks);
@@ -188,9 +337,11 @@ public class LookupJoinPageBuilder
     @Override
     public String toString()
     {
+        long buildBytes = useBatchedBuild ? estimatedBuildBytes : buildPageBuilder.getSizeInBytes();
+        int positions = useBatchedBuild ? probeIndexBuilder.size() : buildPageBuilder.getPositionCount();
         return toStringHelper(this)
-                .add("estimatedSize", estimatedProbeBlockBytes + buildPageBuilder.getSizeInBytes())
-                .add("positionCount", buildPageBuilder.getPositionCount())
+                .add("estimatedSize", estimatedProbeBlockBytes + buildBytes)
+                .add("positionCount", positions)
                 .toString();
     }
 
