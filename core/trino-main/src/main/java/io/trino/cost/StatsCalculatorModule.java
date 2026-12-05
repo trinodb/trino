@@ -67,6 +67,7 @@ public class StatsCalculatorModule
             rules.add(new TableScanStatsRule(normalizer));
             rules.add(new SimpleFilterProjectSemiJoinStatsRule(normalizer, filterStatsCalculator)); // this must be before FilterStatsRule
             rules.add(new FilterProjectAggregationStatsRule(normalizer, filterStatsCalculator)); // this must be before FilterStatsRule
+            rules.add(new FilterProjectMarkDistinctStatsRule(normalizer, filterStatsCalculator)); // this must be before FilterStatsRule
             rules.add(new FilterStatsRule(normalizer, filterStatsCalculator));
             rules.add(new ValuesStatsRule());
             rules.add(new LimitStatsRule(normalizer));
@@ -87,6 +88,7 @@ public class StatsCalculatorModule
             rules.add(new DynamicFilterSourceStatsRule());
             rules.add(new RemoteSourceStatsRule(normalizer));
             rules.add(new TopNRankingStatsRule(normalizer));
+            rules.add(new MarkDistinctStatsRule(normalizer));
 
             return rules.build();
         }
