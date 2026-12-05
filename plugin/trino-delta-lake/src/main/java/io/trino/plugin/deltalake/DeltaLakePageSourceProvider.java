@@ -61,9 +61,6 @@ import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
-import io.trino.spi.type.ArrayType;
-import io.trino.spi.type.MapType;
-import io.trino.spi.type.RowType;
 import io.trino.spi.type.TypeManager;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.Type;
@@ -112,6 +109,7 @@ import static io.trino.plugin.deltalake.util.DeltaLakeDomains.partitionMatchesPr
 import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.PARQUET_ROW_INDEX_COLUMN;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Math.min;
@@ -387,7 +385,7 @@ public class DeltaLakePageSourceProvider
         effectivePredicate.getDomains().get().forEach((columnHandle, domain) -> {
             io.trino.spi.type.Type baseType = columnHandle.baseType();
             // skip looking up predicates for complex types as Parquet only stores stats for primitives
-            if (!(baseType instanceof MapType) && !(baseType instanceof ArrayType) && !(baseType instanceof RowType)) {
+            if (!isStructural(baseType)) {
                 Optional<HiveColumnHandle> hiveColumnHandle = toHiveColumnHandle(columnHandle, columnMapping, fieldIdToName);
                 hiveColumnHandle.ifPresent(column -> predicate.put(column, domain));
             }

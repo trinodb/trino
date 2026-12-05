@@ -119,6 +119,16 @@ public final class TypeUtils
     }
 
     /**
+     * Returns whether {@code type} is an array, map or row, whose values are composed of
+     * values of other types. Types whose values are opaque to the type system, such as JSON
+     * and VARIANT, are not structural.
+     */
+    public static boolean isStructural(Type type)
+    {
+        return type instanceof ArrayType || type instanceof MapType || type instanceof RowType;
+    }
+
+    /**
      * Returns whether values of {@code type} are equal exactly when their {@code long} representations
      * are equal, and are ordered like their {@code long} representations. Such values can be compared,
      * hashed and sorted directly as {@code long}, instead of going through the type specific operators.
