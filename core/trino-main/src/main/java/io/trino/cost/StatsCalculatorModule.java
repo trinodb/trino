@@ -78,6 +78,7 @@ public class StatsCalculatorModule
             rules.add(new JoinStatsRule(filterStatsCalculator, normalizer, metadata));
             rules.add(new SpatialJoinStatsRule(filterStatsCalculator, normalizer));
             rules.add(new AggregationStatsRule(normalizer));
+            rules.add(new GroupIdStatsRule(normalizer));
             rules.add(new UnionStatsRule(normalizer));
             rules.add(new AssignUniqueIdStatsRule());
             rules.add(new SemiJoinStatsRule());

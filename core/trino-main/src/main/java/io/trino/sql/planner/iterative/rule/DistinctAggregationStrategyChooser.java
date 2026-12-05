@@ -27,12 +27,14 @@ import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.Lookup;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.FilterNode;
+import io.trino.sql.planner.plan.GroupIdNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.UnionNode;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
@@ -50,7 +52,9 @@ import static io.trino.sql.planner.iterative.rule.OptimizeMixedDistinctAggregati
 import static io.trino.sql.planner.iterative.rule.OptimizeMixedDistinctAggregations.distinctAggregationsUniqueArgumentCount;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static java.lang.Double.NaN;
+import static java.lang.Double.POSITIVE_INFINITY;
 import static java.lang.Double.isNaN;
+import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -107,7 +111,7 @@ public class DistinctAggregationStrategyChooser
             // in case strategy is chosen by the session property, but we cannot use it, lets fallback to single-step
             return SINGLE_STEP;
         }
-        double numberOfDistinctValues = getMinDistinctValueCountEstimate(aggregationNode, statsProvider);
+        double numberOfDistinctValues = getMinDistinctValueCountEstimate(aggregationNode, statsProvider, lookup);
         int maxNumberOfConcurrentThreadsForAggregation = getMaxNumberOfConcurrentThreadsForAggregation(session);
 
         // use single_step if it can be parallelized
@@ -147,13 +151,39 @@ public class DistinctAggregationStrategyChooser
         return taskCountEstimator.estimateHashedTaskCount(session) * getTaskConcurrency(session);
     }
 
-    private double getMinDistinctValueCountEstimate(AggregationNode aggregationNode, StatsProvider statsProvider)
+    private double getMinDistinctValueCountEstimate(AggregationNode aggregationNode, StatsProvider statsProvider, Lookup lookup)
+    {
+        PlanNodeStatsEstimate sourceStats = statsProvider.getStats(aggregationNode.getSource());
+        if (aggregationNode.getGroupingSetCount() == 1) {
+            return getMaxDistinctValuesCount(aggregationNode.getGroupingKeys(), sourceStats);
+        }
+
+        Optional<GroupIdNode> groupIdNode = searchFrom(aggregationNode.getSource(), lookup)
+                .whereIsInstanceOfAny(GroupIdNode.class)
+                .recurseOnlyWhen(node -> node instanceof FilterNode || (node instanceof ProjectNode projectNode && projectNode.getAssignments().isIdentity()))
+                .findFirst()
+                .map(GroupIdNode.class::cast);
+        if (groupIdNode.isEmpty()) {
+            return NaN;
+        }
+
+        double minDistinctValuesCount = POSITIVE_INFINITY;
+        for (List<Symbol> groupingSet : groupIdNode.get().getGroupingSets()) {
+            double distinctValuesCount = getMaxDistinctValuesCount(groupingSet, sourceStats);
+            if (isNaN(distinctValuesCount)) {
+                return NaN;
+            }
+            minDistinctValuesCount = min(minDistinctValuesCount, distinctValuesCount);
+        }
+        return minDistinctValuesCount;
+    }
+
+    private static double getMaxDistinctValuesCount(List<Symbol> groupingKeys, PlanNodeStatsEstimate sourceStats)
     {
         // NDV stats for multiple grouping keys are unreliable, let's pick a conservative lower bound by taking maximum NDV for all grouping keys.
         // this assumes that grouping keys are 100% correlated.
         // in the case of a lower correlation, the NDV can only be higher.
-        PlanNodeStatsEstimate sourceStats = statsProvider.getStats(aggregationNode.getSource());
-        return aggregationNode.getGroupingKeys()
+        return groupingKeys
                 .stream()
                 .filter(symbol -> !isNaN(sourceStats.getSymbolStatistics(symbol).getDistinctValuesCount()))
                 .map(symbol -> sourceStats.getSymbolStatistics(symbol).getDistinctValuesCount())
