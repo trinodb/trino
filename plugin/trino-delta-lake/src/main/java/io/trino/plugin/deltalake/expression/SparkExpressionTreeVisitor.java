@@ -44,6 +44,31 @@ public abstract class SparkExpressionTreeVisitor<R, C>
         return visitExpression(node, context);
     }
 
+    protected R visitNotExpression(NotExpression node, C context)
+    {
+        return visitExpression(node, context);
+    }
+
+    protected R visitIsNullPredicate(IsNullPredicate node, C context)
+    {
+        return visitExpression(node, context);
+    }
+
+    protected R visitInPredicate(InPredicate node, C context)
+    {
+        return visitExpression(node, context);
+    }
+
+    protected R visitLikePredicate(LikePredicate node, C context)
+    {
+        return visitExpression(node, context);
+    }
+
+    protected R visitFunctionCall(FunctionCall node, C context)
+    {
+        return visitExpression(node, context);
+    }
+
     protected R visitIdentifier(Identifier node, C context)
     {
         return visitExpression(node, context);
@@ -70,6 +95,11 @@ public abstract class SparkExpressionTreeVisitor<R, C>
     }
 
     protected R visitNullLiteral(NullLiteral node, C context)
+    {
+        return visitLiteral(node, context);
+    }
+
+    protected R visitNumericLiteral(NumericLiteral node, C context)
     {
         return visitLiteral(node, context);
     }

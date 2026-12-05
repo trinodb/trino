@@ -13,8 +13,13 @@
  */
 package io.trino.plugin.deltalake.expression;
 
+import java.util.List;
+
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.plugin.deltalake.expression.ArithmeticBinaryExpression.Operator.BITWISE_AND;
 import static io.trino.plugin.deltalake.expression.ArithmeticBinaryExpression.Operator.BITWISE_XOR;
+import static java.util.Locale.ENGLISH;
+import static java.util.stream.Collectors.joining;
 
 public final class SparkExpressionConverter
 {
@@ -59,6 +64,12 @@ public final class SparkExpressionConverter
         }
 
         @Override
+        protected String visitNotExpression(NotExpression node, Void context)
+        {
+            return "(NOT %s)".formatted(process(node.getValue(), context));
+        }
+
+        @Override
         protected String visitBetweenExpression(BetweenPredicate node, Void context)
         {
             return "(%s %s %s AND %s)".formatted(
@@ -66,6 +77,64 @@ public final class SparkExpressionConverter
                     node.getOperator().getValue(),
                     process(node.getMin(), context),
                     process(node.getMax(), context));
+        }
+
+        @Override
+        protected String visitIsNullPredicate(IsNullPredicate node, Void context)
+        {
+            return "(%s IS %sNULL)".formatted(process(node.getValue(), context), node.isNegated() ? "NOT " : "");
+        }
+
+        @Override
+        protected String visitInPredicate(InPredicate node, Void context)
+        {
+            return "(%s %sIN (%s))".formatted(
+                    process(node.getValue(), context),
+                    node.isNegated() ? "NOT " : "",
+                    node.getValueList().stream()
+                            .map(value -> process(value, context))
+                            .collect(joining(", ")));
+        }
+
+        @Override
+        protected String visitLikePredicate(LikePredicate node, Void context)
+        {
+            // Spark escapes with a backslash by default
+            String escape = node.getEscape()
+                    .map(value -> process(value, context))
+                    .orElse("'\\'");
+            return "(%s %sLIKE %s ESCAPE %s)".formatted(
+                    process(node.getValue(), context),
+                    node.isNegated() ? "NOT " : "",
+                    process(node.getPattern(), context),
+                    escape);
+        }
+
+        @Override
+        protected String visitFunctionCall(FunctionCall node, Void context)
+        {
+            List<String> arguments = node.getArguments().stream()
+                    .map(argument -> process(argument, context))
+                    .collect(toImmutableList());
+            return switch (node.getName().toLowerCase(ENGLISH)) {
+                case "abs" -> "abs(%s)".formatted(singleArgument(node, arguments));
+                case "length", "char_length", "character_length", "len" -> "length(%s)".formatted(singleArgument(node, arguments));
+                case "isnull" -> "(%s IS NULL)".formatted(singleArgument(node, arguments));
+                case "isnotnull" -> "(%s IS NOT NULL)".formatted(singleArgument(node, arguments));
+                case "coalesce" -> {
+                    if (arguments.isEmpty()) {
+                        throw new ParsingException("Cannot parse Spark expression, unsupported function: " + node);
+                    }
+                    yield "coalesce(%s)".formatted(String.join(", ", arguments));
+                }
+                case "ifnull", "nvl" -> {
+                    if (arguments.size() != 2) {
+                        throw new ParsingException("Cannot parse Spark expression, unsupported function: " + node);
+                    }
+                    yield "coalesce(%s, %s)".formatted(arguments.get(0), arguments.get(1));
+                }
+                default -> throw new ParsingException("Cannot parse Spark expression, unsupported function: " + node);
+            };
         }
 
         @Override
@@ -87,6 +156,12 @@ public final class SparkExpressionConverter
         }
 
         @Override
+        protected String visitNumericLiteral(NumericLiteral node, Void context)
+        {
+            return node.getValue();
+        }
+
+        @Override
         protected String visitStringLiteral(StringLiteral node, Void context)
         {
             return "'" + node.getValue().replace("'", "''") + "'";
@@ -96,6 +171,14 @@ public final class SparkExpressionConverter
         protected String visitNullLiteral(NullLiteral node, Void context)
         {
             return "NULL";
+        }
+
+        private static String singleArgument(FunctionCall node, List<String> arguments)
+        {
+            if (arguments.size() != 1) {
+                throw new ParsingException("Cannot parse Spark expression, unsupported function: " + node);
+            }
+            return arguments.getFirst();
         }
     }
 }

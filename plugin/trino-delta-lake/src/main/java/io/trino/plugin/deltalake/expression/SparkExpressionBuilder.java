@@ -17,8 +17,11 @@ import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.tree.TerminalNode;
 
+import java.util.Optional;
+
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.lang.Character.isValidCodePoint;
 import static java.lang.String.format;
 import static java.util.HexFormat.isHexDigit;
@@ -113,6 +116,55 @@ public class SparkExpressionBuilder
     }
 
     @Override
+    public SparkExpression visitLogicalNot(SparkExpressionBaseParser.LogicalNotContext context)
+    {
+        return new NotExpression(visit(context.booleanExpression(), SparkExpression.class));
+    }
+
+    @Override
+    public SparkExpression visitInList(SparkExpressionBaseParser.InListContext context)
+    {
+        return new InPredicate(
+                visit(context.value, SparkExpression.class),
+                context.expression().stream()
+                        .map(expression -> visit(expression, SparkExpression.class))
+                        .collect(toImmutableList()),
+                context.NOT() != null);
+    }
+
+    @Override
+    public SparkExpression visitLike(SparkExpressionBaseParser.LikeContext context)
+    {
+        return new LikePredicate(
+                visit(context.value, SparkExpression.class),
+                visit(context.pattern, SparkExpression.class),
+                Optional.ofNullable(context.escape).map(escape -> visit(escape, StringLiteral.class)),
+                context.NOT() != null);
+    }
+
+    @Override
+    public SparkExpression visitNullPredicate(SparkExpressionBaseParser.NullPredicateContext context)
+    {
+        return new IsNullPredicate(visit(context.value, SparkExpression.class), context.NOT() != null);
+    }
+
+    @Override
+    public SparkExpression visitFunctionCall(SparkExpressionBaseParser.FunctionCallContext context)
+    {
+        return new FunctionCall(
+                visit(context.identifier(), Identifier.class).getValue(),
+                context.expression().stream()
+                        .map(argument -> visit(argument, SparkExpression.class))
+                        .collect(toImmutableList()));
+    }
+
+    @Override
+    public Object visitParenthesizedExpression(SparkExpressionBaseParser.ParenthesizedExpressionContext context)
+    {
+        return visit(context.expression());
+    }
+
+    @Override
     public Object visitColumnReference(SparkExpressionBaseParser.ColumnReferenceContext context)
     {
         return visit(context.identifier());
@@ -141,6 +193,18 @@ public class SparkExpressionBuilder
     public SparkExpression visitIntegerLiteral(SparkExpressionBaseParser.IntegerLiteralContext context)
     {
         return new LongLiteral(context.getText());
+    }
+
+    @Override
+    public SparkExpression visitDecimalLiteral(SparkExpressionBaseParser.DecimalLiteralContext context)
+    {
+        return new NumericLiteral(context.getText());
+    }
+
+    @Override
+    public SparkExpression visitDoubleLiteral(SparkExpressionBaseParser.DoubleLiteralContext context)
+    {
+        return new NumericLiteral(context.getText());
     }
 
     @Override

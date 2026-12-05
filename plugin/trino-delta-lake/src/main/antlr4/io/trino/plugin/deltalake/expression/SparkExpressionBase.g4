@@ -30,15 +30,18 @@ expression
 
 booleanExpression
     : valueExpression predicate[$valueExpression.ctx]?   #predicated
+    | NOT booleanExpression                              #logicalNot
     | left=booleanExpression AND right=booleanExpression #and
     | left=booleanExpression OR right=booleanExpression #or
     ;
 
-// TODO: Support LIKE clause and function calls
 // workaround for https://github.com/antlr/antlr4/issues/780
 predicate[ParserRuleContext value]
     : comparisonOperator right=valueExpression          #comparison
     | NOT? BETWEEN lower=valueExpression AND upper=valueExpression        #between
+    | NOT? IN '(' expression (',' expression)* ')'                        #inList
+    | NOT? LIKE pattern=valueExpression (ESCAPE escape=string)?           #like
+    | IS NOT? NULL                                                        #nullPredicate
     ;
 
 valueExpression
@@ -53,7 +56,9 @@ primaryExpression
     | booleanValue                                      #booleanLiteral
     | NULL                                              #nullLiteral
     | string                                            #stringLiteral
+    | identifier '(' (expression (',' expression)*)? ')'        #functionCall
     | identifier                                        #columnReference
+    | '(' expression ')'                                #parenthesizedExpression
     ;
 
 // TODO: Support raw string literal
@@ -73,21 +78,32 @@ booleanValue
 identifier
     : IDENTIFIER             #unquotedIdentifier
     | BACKQUOTED_IDENTIFIER  #backQuotedIdentifier
+    | nonReserved            #unquotedIdentifier
     ;
 
-// TODO: Support decimals and scientific notation
+// Keywords that Spark also accepts as column names
+nonReserved
+    : ESCAPE
+    ;
+
 number
     : MINUS? INTEGER_VALUE  #integerLiteral
+    | MINUS? DECIMAL_VALUE  #decimalLiteral
+    | MINUS? DOUBLE_VALUE   #doubleLiteral
     ;
 
 AND: 'AND';
 BETWEEN: 'BETWEEN';
+ESCAPE: 'ESCAPE';
+IN: 'IN';
+IS: 'IS';
+LIKE: 'LIKE';
 OR: 'OR';
 FALSE: 'FALSE';
 TRUE: 'TRUE';
 NULL: 'NULL';
 
-EQ: '=';
+EQ: '=' | '==';
 NEQ: '<>' | '!=';
 LT: '<';
 LTE: '<=';
@@ -112,12 +128,26 @@ INTEGER_VALUE
     : DIGIT+
     ;
 
+DECIMAL_VALUE
+    : DIGIT+ '.' DIGIT*
+    | '.' DIGIT+
+    ;
+
+DOUBLE_VALUE
+    : DIGIT+ ('.' DIGIT*)? EXPONENT
+    | '.' DIGIT+ EXPONENT
+    ;
+
 IDENTIFIER
     : (LETTER | '_') (LETTER | DIGIT | '_')*
     ;
 
 BACKQUOTED_IDENTIFIER
     : '`' ( ~'`' | '``' )* '`'
+    ;
+
+fragment EXPONENT
+    : 'E' [+-]? DIGIT+
     ;
 
 fragment DIGIT
