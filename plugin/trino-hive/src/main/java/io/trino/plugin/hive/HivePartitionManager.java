@@ -17,6 +17,7 @@ import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import com.google.inject.Inject;
 import io.trino.metastore.HivePartition;
 import io.trino.plugin.hive.metastore.SemiTransactionalHiveMetastore;
@@ -90,14 +91,17 @@ public class HivePartitionManager
         List<HiveColumnHandle> partitionColumns = hiveTableHandle.getPartitionColumns();
         ConnectorExpressionEvaluator.Prepared prepared = evaluator.prepare(session, constraint.getExpression());
 
-        if (effectivePredicate.isNone()) {
+        // Constraints applied to the handle earlier still hold, so partitions must satisfy them too
+        TupleDomain<ColumnHandle> combinedPredicate = effectivePredicate.intersect(hiveTableHandle.getCompactEffectivePredicate().transformKeys(ColumnHandle.class::cast));
+        if (combinedPredicate.isNone()) {
             return new HivePartitionResult(partitionColumns, Optional.empty(), ImmutableList.of(), TupleDomain.none(), TupleDomain.none(), tablePartitioning, Optional.empty(), prepared);
         }
 
-        Optional<HiveBucketFilter> bucketFilter = getHiveBucketFilter(hiveTableHandle, effectivePredicate);
-        TupleDomain<HiveColumnHandle> compactEffectivePredicate = effectivePredicate
+        Optional<HiveBucketFilter> bucketFilter = getHiveBucketFilter(hiveTableHandle, combinedPredicate);
+        TupleDomain<HiveColumnHandle> compactEffectivePredicate = combinedPredicate
                 .transformKeys(HiveColumnHandle.class::cast)
-                .simplify(domainCompactionThreshold);
+                .simplify(domainCompactionThreshold)
+                .intersect(hiveTableHandle.getCompactEffectivePredicate());
 
         if (partitionColumns.isEmpty()) {
             return new HivePartitionResult(
@@ -130,7 +134,7 @@ public class HivePartitionManager
         };
         if (hiveTableHandle.getPartitions().isPresent()) {
             partitionsIterable = hiveTableHandle.getPartitions().get().stream()
-                    .filter(partition -> partitionMatches(partitionColumns, effectivePredicate, predicate, partition))
+                    .filter(partition -> partitionMatches(partitionColumns, combinedPredicate, predicate, partition))
                     .collect(toImmutableList());
         }
         else {
@@ -138,7 +142,7 @@ public class HivePartitionManager
                     .orElseGet(() -> getFilteredPartitionNames(metastore, tableName, partitionColumns, compactEffectivePredicate));
             partitionsIterable = () -> partitionNamesList.stream()
                     // Apply extra filters which could not be done by getFilteredPartitionNames
-                    .map(partitionName -> parseValuesAndFilterPartition(tableName, partitionName, partitionColumns, effectivePredicate, predicate))
+                    .map(partitionName -> parseValuesAndFilterPartition(tableName, partitionName, partitionColumns, combinedPredicate, predicate))
                     .filter(Optional::isPresent)
                     .map(Optional::get)
                     .iterator();
@@ -195,7 +199,7 @@ public class HivePartitionManager
                 partitions.getCompactEffectivePredicate(),
                 enforcedConstraint,
                 partitions.getTablePartitioning(),
-                partitions.getBucketFilter(),
+                intersect(partitions.getBucketFilter(), handle.getBucketFilter()),
                 handle.getAnalyzePartitionValues(),
                 ImmutableSet.<HiveColumnHandle>builder()
                         .addAll(handle.getConstraintColumns())
@@ -210,14 +214,20 @@ public class HivePartitionManager
                 handle.getMaxScannedFileSize());
     }
 
+    private static Optional<HiveBucketFilter> intersect(Optional<HiveBucketFilter> first, Optional<HiveBucketFilter> second)
+    {
+        if (first.isEmpty()) {
+            return second;
+        }
+        if (second.isEmpty()) {
+            return first;
+        }
+        return Optional.of(new HiveBucketFilter(Sets.intersection(first.get().bucketsToKeep(), second.get().bucketsToKeep()).immutableCopy()));
+    }
+
     public Iterator<HivePartition> getPartitions(SemiTransactionalHiveMetastore metastore, HiveTableHandle table, ConnectorSession session)
     {
-        // In case of partitions not being loaded, their permissible values are specified in `HiveTableHandle#getCompactEffectivePredicate,
-        // so we do an intersection of getCompactEffectivePredicate and HiveTable's enforced constraint
-        TupleDomain<ColumnHandle> summary = table.getEnforcedConstraint().intersect(
-                table.getCompactEffectivePredicate()
-                        .transformKeys(ColumnHandle.class::cast));
-        return table.getPartitions().map(List::iterator).orElseGet(() -> getPartitions(metastore, table, new Constraint(summary), session).getPartitions());
+        return table.getPartitions().map(List::iterator).orElseGet(() -> getPartitions(metastore, table, new Constraint(table.getEnforcedConstraint()), session).getPartitions());
     }
 
     public Optional<List<HivePartition>> tryLoadPartitions(HivePartitionResult partitionResult)
