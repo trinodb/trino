@@ -13,6 +13,7 @@
  */
 package io.trino.sql.gen;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.UncheckedExecutionException;
@@ -82,8 +83,10 @@ import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
 import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
 import static io.airlift.bytecode.expression.BytecodeExpressions.isNull;
 import static io.airlift.bytecode.expression.BytecodeExpressions.lessThan;
+import static io.airlift.bytecode.expression.BytecodeExpressions.lessThanOrEqual;
 import static io.airlift.bytecode.expression.BytecodeExpressions.newArray;
 import static io.airlift.bytecode.expression.BytecodeExpressions.not;
+import static io.airlift.bytecode.expression.BytecodeExpressions.subtract;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewritePageFieldsToInputParameters;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
@@ -99,6 +102,9 @@ import static java.util.Objects.requireNonNull;
 
 public class PageFunctionCompiler
 {
+    @VisibleForTesting
+    public static final int INTERRUPT_CHECK_INTERVAL = 1024;
+
     private final FunctionManager functionManager;
     private final Metadata metadata;
     private final TypeManager typeManager;
@@ -335,6 +341,9 @@ public class PageFunctionCompiler
             FieldDefinition session,
             FieldDefinition selectedPositions)
     {
+        generateProcessPositionsMethod(classDefinition, session, selectedPositions);
+        generateProcessRangeMethod(classDefinition, session);
+
         MethodDefinition method = classDefinition.declareMethod(a(PUBLIC), "process", type(Block.class), ImmutableList.of());
 
         Scope scope = method.getScope();
@@ -342,35 +351,78 @@ public class PageFunctionCompiler
         BytecodeBlock body = method.getBody();
 
         Variable from = scope.declareVariable("from", body, thisVariable.getField(selectedPositions).invoke("getOffset", int.class));
-        Variable to = scope.declareVariable("to", body, add(thisVariable.getField(selectedPositions).invoke("getOffset", int.class), thisVariable.getField(selectedPositions).invoke("size", int.class)));
-        Variable positions = scope.declareVariable(int[].class, "positions");
-        Variable index = scope.declareVariable(int.class, "index");
+        Variable to = scope.declareVariable("to", body, add(from, thisVariable.getField(selectedPositions).invoke("size", int.class)));
 
-        IfStatement ifStatement = new IfStatement()
-                .condition(thisVariable.getField(selectedPositions).invoke("isList", boolean.class));
-        body.append(ifStatement);
-
-        ifStatement.ifTrue(new BytecodeBlock()
-                .append(positions.set(thisVariable.getField(selectedPositions).invoke("getPositions", int[].class)))
-                .append(new ForLoop("positions loop")
-                        .initialize(index.set(from))
-                        .condition(lessThan(index, to))
-                        .update(index.increment())
-                        .body(new BytecodeBlock()
-                                .append(thisVariable.invoke("evaluate", void.class, thisVariable.getField(session), positions.getElement(index))))));
-
-        ifStatement.ifFalse(new ForLoop("range based loop")
-                .initialize(index.set(from))
-                .condition(lessThan(index, to))
-                .update(index.increment())
-                .body(new BytecodeBlock()
-                        .append(thisVariable.invoke("evaluate", void.class, thisVariable.getField(session), index))));
+        body.append(new IfStatement()
+                .condition(thisVariable.getField(selectedPositions).invoke("isList", boolean.class))
+                .ifTrue(thisVariable.invoke("processPositions", void.class, from, to))
+                .ifFalse(thisVariable.invoke("processRange", void.class, from, to)));
 
         body.comment("return this.blockBuilder.build();")
                 .append(thisVariable.getField(blockBuilder).invoke("build", Block.class))
                 .retObject();
 
         return method;
+    }
+
+    private static void generateProcessPositionsMethod(
+            ClassDefinition classDefinition,
+            FieldDefinition session,
+            FieldDefinition selectedPositions)
+    {
+        Parameter from = arg("from", int.class);
+        Parameter to = arg("to", int.class);
+        MethodDefinition method = classDefinition.declareMethod(a(PRIVATE), "processPositions", type(void.class), ImmutableList.of(from, to));
+
+        Scope scope = method.getScope();
+        Variable thisVariable = method.getThis();
+        BytecodeBlock body = method.getBody();
+
+        Variable positions = scope.declareVariable("positions", body, thisVariable.getField(selectedPositions).invoke("getPositions", int[].class));
+        Variable fullStripLimit = scope.declareVariable(int.class, "fullStripLimit");
+        Variable chunkStart = scope.declareVariable(int.class, "chunkStart");
+        Variable chunkEnd = scope.declareVariable(int.class, "chunkEnd");
+        Variable index = scope.declareVariable(int.class, "index");
+
+        body.append(generateInterruptibleLoop(
+                        "positions loop",
+                        fullStripLimit,
+                        chunkStart,
+                        chunkEnd,
+                        index,
+                        from,
+                        to,
+                        thisVariable.invoke("evaluate", void.class, thisVariable.getField(session), positions.getElement(index))))
+                .ret();
+    }
+
+    private static void generateProcessRangeMethod(
+            ClassDefinition classDefinition,
+            FieldDefinition session)
+    {
+        Parameter from = arg("from", int.class);
+        Parameter to = arg("to", int.class);
+        MethodDefinition method = classDefinition.declareMethod(a(PRIVATE), "processRange", type(void.class), ImmutableList.of(from, to));
+
+        Scope scope = method.getScope();
+        Variable thisVariable = method.getThis();
+        BytecodeBlock body = method.getBody();
+
+        Variable fullStripLimit = scope.declareVariable(int.class, "fullStripLimit");
+        Variable chunkStart = scope.declareVariable(int.class, "chunkStart");
+        Variable chunkEnd = scope.declareVariable(int.class, "chunkEnd");
+        Variable index = scope.declareVariable(int.class, "index");
+
+        body.append(generateInterruptibleLoop(
+                        "range based loop",
+                        fullStripLimit,
+                        chunkStart,
+                        chunkEnd,
+                        index,
+                        from,
+                        to,
+                        thisVariable.invoke("evaluate", void.class, thisVariable.getField(session), index)))
+                .ret();
     }
 
     private MethodDefinition generateEvaluateMethod(
@@ -564,12 +616,19 @@ public class PageFunctionCompiler
                 .ifTrue(thisVariable.setField(selectedPositionsField, newArray(type(boolean[].class), positionCount))));
 
         Variable selectedPositions = scope.declareVariable("selectedPositions", body, thisVariable.getField(selectedPositionsField));
+        Variable fullStripLimit = scope.declareVariable(int.class, "fullStripLimit");
+        Variable chunkStart = scope.declareVariable(int.class, "chunkStart");
+        Variable chunkEnd = scope.declareVariable(int.class, "chunkEnd");
         Variable position = scope.declareVariable(int.class, "position");
-        body.append(new ForLoop()
-                .initialize(position.set(constantInt(0)))
-                .condition(lessThan(position, positionCount))
-                .update(position.increment())
-                .body(selectedPositions.setElement(position, thisVariable.invoke("filter", boolean.class, session, page, position))));
+        body.append(generateInterruptibleLoop(
+                "filter loop",
+                fullStripLimit,
+                chunkStart,
+                chunkEnd,
+                position,
+                constantInt(0),
+                positionCount,
+                selectedPositions.setElement(position, thisVariable.invoke("filter", boolean.class, session, page, position))));
 
         body.append(invokeStatic(
                 PageFilter.class,
@@ -580,6 +639,44 @@ public class PageFunctionCompiler
                 .ret());
 
         return method;
+    }
+
+    // Strip-mine interrupt checks into constant-sized full strips plus a tail loop so HotSpot C2
+    // sees canonical counted loops with no per-row volatile barrier and no Math.min bounds node.
+    private static BytecodeNode generateInterruptibleLoop(
+            String comment,
+            Variable fullStripLimit,
+            Variable chunkStart,
+            Variable chunkEnd,
+            Variable index,
+            BytecodeExpression start,
+            BytecodeExpression end,
+            BytecodeNode iterationBody)
+    {
+        return new BytecodeBlock()
+                .append(invokeStatic(CompilerOperations.class, "checkInterrupted", void.class))
+                .append(fullStripLimit.set(subtract(end, constantInt(INTERRUPT_CHECK_INTERVAL))))
+                .append(new ForLoop(comment + " full strips")
+                        .initialize(chunkStart.set(start))
+                        .condition(lessThanOrEqual(chunkStart, fullStripLimit))
+                        .update(chunkStart.set(chunkEnd))
+                        .body(new BytecodeBlock()
+                                .append(chunkEnd.set(add(chunkStart, constantInt(INTERRUPT_CHECK_INTERVAL))))
+                                .append(new ForLoop(comment)
+                                        .initialize(index.set(chunkStart))
+                                        .condition(lessThan(index, chunkEnd))
+                                        .update(index.increment())
+                                        .body(iterationBody))
+                                .append(invokeStatic(CompilerOperations.class, "checkInterrupted", void.class))))
+                .append(new IfStatement(comment + " tail strip")
+                        .condition(lessThan(chunkStart, end))
+                        .ifTrue(new BytecodeBlock()
+                                .append(new ForLoop(comment + " tail")
+                                        .initialize(index.set(chunkStart))
+                                        .condition(lessThan(index, end))
+                                        .update(index.increment())
+                                        .body(iterationBody))
+                                .append(invokeStatic(CompilerOperations.class, "checkInterrupted", void.class))));
     }
 
     private MethodDefinition generateFilterMethod(

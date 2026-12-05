@@ -15,6 +15,7 @@ package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.testing.TestingTicker;
 import io.airlift.units.DataSize;
 import io.trino.SequencePageBuilder;
 import io.trino.Session;
@@ -27,12 +28,17 @@ import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Split;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.index.PageRecordSet;
+import io.trino.operator.project.InputChannels;
 import io.trino.operator.project.PageProcessor;
+import io.trino.operator.project.PageProjection;
+import io.trino.operator.project.SelectedPositions;
 import io.trino.operator.project.TestPageProcessor.LazyPagePageProjection;
 import io.trino.operator.project.TestPageProcessor.SelectAllFilter;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.FixedPageSource;
 import io.trino.spi.connector.RecordPageSource;
@@ -61,8 +67,10 @@ import org.junit.jupiter.api.parallel.Execution;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
@@ -77,6 +85,7 @@ import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.operator.PageAssertions.assertPageEquals;
 import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
@@ -84,6 +93,7 @@ import static io.trino.testing.TestingHandles.TEST_TABLE_HANDLE;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -359,6 +369,80 @@ public class TestScanFilterAndProjectOperator
         page.getBlock(0);
         monitor.update();
         assertThat(sizeInBytes.get()).isEqualTo(block.getSizeInBytes() * 3);
+    }
+
+    @Test
+    public void testYieldingBetweenSlowSmallBatches()
+            throws Exception
+    {
+        DriverContext driverContext = newDriverContext();
+        TestingTicker ticker = new TestingTicker();
+        AtomicInteger evaluatedRows = new AtomicInteger();
+        PageProjection slowSmallProjection = new PageProjection()
+        {
+            @Override
+            public boolean isDeterministic()
+            {
+                return false;
+            }
+
+            @Override
+            public InputChannels getInputChannels()
+            {
+                return new InputChannels(0);
+            }
+
+            @Override
+            public Block project(ConnectorSession session, SourcePage page, SelectedPositions selectedPositions)
+            {
+                page.getBlock(0);
+                if (evaluatedRows.addAndGet(selectedPositions.size()) == 1) {
+                    driverContext.getYieldSignal().forceYieldForTesting();
+                }
+                ticker.increment(200, MILLISECONDS);
+                BlockBuilder builder = BOOLEAN.createFixedSizeBlockBuilder(selectedPositions.size());
+                for (int i = 0; i < selectedPositions.size(); i++) {
+                    BOOLEAN.writeBoolean(builder, true);
+                }
+                return builder.build();
+            }
+        };
+
+        PageProcessor pageProcessor = new PageProcessor(
+                Optional.empty(),
+                Optional.empty(),
+                ImmutableList.of(slowSmallProjection),
+                OptionalInt.of(1),
+                ticker);
+        List<Page> input = rowPagesBuilder(BIGINT).addSequencePage(10, 0).build();
+        ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory factory = new ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                new PlanNodeId("0"),
+                (_, _) -> (_, _, _, _, _, _, memoryContext) -> new FixedPageSource(input, memoryContext),
+                _ -> pageProcessor,
+                TEST_TABLE_HANDLE,
+                Optional.empty(),
+                ImmutableList.of(),
+                DynamicFilter.EMPTY,
+                ImmutableList.of(BOOLEAN),
+                DataSize.of(64, KILOBYTE),
+                10,
+                newSimpleAggregatedMemoryContext());
+
+        try (SourceOperator operator = factory.createOperator(driverContext)) {
+            operator.addSplit(new Split(TEST_CATALOG_HANDLE, TestingSplit.createLocalSplit()));
+            operator.noMoreSplits();
+
+            // Yields after the first 1-row batch even though MergePages wants 10 rows
+            assertThat(operator.getOutput()).isNull();
+            assertThat(evaluatedRows.get()).isEqualTo(1);
+
+            driverContext.getYieldSignal().resetYieldForTesting();
+            List<Page> pages = toPages(operator);
+            assertThat(evaluatedRows.get()).isEqualTo(10);
+            assertThat(pages).extracting(Page::getPositionCount).containsExactly(10);
+        }
     }
 
     private static List<Page> toPages(Operator operator)
