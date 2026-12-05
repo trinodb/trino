@@ -58,6 +58,28 @@ properties files.
 The connector supports {doc}`/admin/fault-tolerant-execution` of query
 processing. Read and write operations are both supported with any retry policy.
 
+(mariadb-fetch-size)=
+### Fetch size
+
+The MariaDB JDBC driver buffers entire result sets in the worker JVM by
+default. That memory is outside Trino's query memory accounting, so a large
+table scan can exhaust worker heap.
+
+The connector streams result sets by setting a JDBC fetch size on read
+statements. When `mariadb.fetch-size` is unset, Trino chooses a fetch size from
+the number of projected columns. Set the property to an explicit non-negative
+value to override that heuristic:
+
+```text
+mariadb.fetch-size=1000
+```
+
+Streaming bounds worker memory held by the driver. It does not reduce the
+amount of data MariaDB scans or sends. The database connection stays open while
+Trino reads the stream, so a slow consumer can hit the server
+`net_write_timeout` (defaults to 60 seconds). Increase that timeout on MariaDB
+or via the JDBC URL `sessionVariables` option when queries stream for longer.
+
 ## Querying MariaDB
 
 The MariaDB connector provides a schema for every MariaDB *database*.
