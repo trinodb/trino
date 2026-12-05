@@ -180,6 +180,17 @@ public abstract class BaseIcebergSystemTables
     }
 
     @Test
+    public void testPartitionsTableAfterPositionDelete()
+    {
+        try (TestTable table = new TestTable(getQueryRunner()::execute, "test_partitions_position_delete", "AS SELECT 1 id, DATE '2014-01-01' dt")) {
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE id = 1", 1);
+
+            // The position delete file and its records must not be counted in $partitions
+            assertQuery("SELECT record_count, file_count FROM \"" + table.getName() + "$partitions\"", "VALUES (1, 1)");
+        }
+    }
+
+    @Test
     public void testPartitionsTableWithNan()
     {
         assertQuery("SELECT count(*) FROM test_schema.test_table_nan", "VALUES 6");
