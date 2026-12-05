@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.mongodb.MongoTimeoutException;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import io.airlift.units.Duration;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.Domain;
@@ -47,7 +48,9 @@ import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.util.Arrays.asList;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 
 public class TestMongoSession
 {
@@ -59,6 +62,18 @@ public class TestMongoSession
     private static final MongoColumnHandle COL6 = createColumnHandle("grandparent", createUnboundedVarcharType(), "parent", "col6");
 
     private static final MongoColumnHandle ID_COL = new MongoColumnHandle("_id", ImmutableList.of(), ObjectIdType.OBJECT_ID, false, false, Optional.empty());
+
+    @Test
+    public void testZeroTableCacheTtl()
+    {
+        assertThatCode(() -> new MongoSession(
+                TESTING_TYPE_MANAGER,
+                () -> {
+                    throw new AssertionError("MongoDB client should not be initialized");
+                },
+                new MongoClientConfig().setTableCacheTtl(new Duration(0, MILLISECONDS))))
+                .doesNotThrowAnyException();
+    }
 
     @Test
     public void testUnreachableMongoDb()
