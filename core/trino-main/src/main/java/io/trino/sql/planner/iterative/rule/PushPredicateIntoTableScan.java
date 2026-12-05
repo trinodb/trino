@@ -64,6 +64,7 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.isAllowPushdownIntoConnectors;
 import static io.trino.matching.Capture.newCapture;
+import static io.trino.spi.connector.ConnectorCapabilities.COLLATED_PREDICATES;
 import static io.trino.sql.DynamicFilters.isDynamicFilter;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
@@ -205,7 +206,8 @@ public class PushPredicateIntoTableScan
         ConnectorExpressionTranslation expressionTranslation = ConnectorExpressionTranslator.translateConjuncts(
                 session,
                 decomposedPredicate.remainingExpression(),
-                connectorExpressionAssignments.keySet());
+                connectorExpressionAssignments.keySet(),
+                plannerContext.getMetadata().getConnectorCapabilities(session, node.getTable().catalogHandle()).contains(COLLATED_PREDICATES));
 
         Map<ColumnHandle, Symbol> assignments = ImmutableBiMap.copyOf(node.getAssignments()).inverse();
 

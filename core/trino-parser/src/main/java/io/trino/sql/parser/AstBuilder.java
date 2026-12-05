@@ -49,6 +49,9 @@ import io.trino.sql.tree.CaseStatement;
 import io.trino.sql.tree.CaseStatementWhenClause;
 import io.trino.sql.tree.Cast;
 import io.trino.sql.tree.CoalesceExpression;
+import io.trino.sql.tree.CollateExpression;
+import io.trino.sql.tree.CollatedDataType;
+import io.trino.sql.tree.CollationFor;
 import io.trino.sql.tree.ColumnDefinition;
 import io.trino.sql.tree.ColumnPosition;
 import io.trino.sql.tree.Comment;
@@ -212,6 +215,7 @@ import io.trino.sql.tree.OrderBy;
 import io.trino.sql.tree.OrdinalityColumn;
 import io.trino.sql.tree.OverlapsPredicate;
 import io.trino.sql.tree.Overlay;
+import io.trino.sql.tree.PadAttribute;
 import io.trino.sql.tree.Parameter;
 import io.trino.sql.tree.ParameterDeclaration;
 import io.trino.sql.tree.PathElement;
@@ -284,6 +288,7 @@ import io.trino.sql.tree.SetSessionAuthorization;
 import io.trino.sql.tree.SetTimeZone;
 import io.trino.sql.tree.ShowBranches;
 import io.trino.sql.tree.ShowCatalogs;
+import io.trino.sql.tree.ShowCollations;
 import io.trino.sql.tree.ShowColumns;
 import io.trino.sql.tree.ShowCreate;
 import io.trino.sql.tree.ShowFunctions;
@@ -1661,6 +1666,15 @@ class AstBuilder
     }
 
     @Override
+    public Node visitShowCollations(SqlBaseParser.ShowCollationsContext context)
+    {
+        return new ShowCollations(
+                getLocation(context),
+                visitIfPresent(context.pattern, StringLiteral.class).map(StringLiteral::getValue),
+                visitIfPresent(context.escape, StringLiteral.class).map(StringLiteral::getValue));
+    }
+
+    @Override
     public Node visitShowCatalogs(SqlBaseParser.ShowCatalogsContext context)
     {
         return new ShowCatalogs(
@@ -2642,6 +2656,35 @@ class AstBuilder
     }
 
     @Override
+    public Node visitCollate(SqlBaseParser.CollateContext context)
+    {
+        if (context.valueExpression() instanceof SqlBaseParser.CollateContext) {
+            // ISO/IEC 9075-2 6.32: a character factor has at most one collate clause, so a second
+            // one applies only to a parenthesized expression
+            throw parseError("An expression can have only one COLLATE clause; use parentheses to change its collation", context);
+        }
+        return new CollateExpression(
+                getLocation(context.COLLATE()),
+                (Expression) visit(context.valueExpression()),
+                (Identifier) visit(context.collation),
+                padAttribute(context.padAttribute()));
+    }
+
+    private static Optional<PadAttribute> padAttribute(SqlBaseParser.PadAttributeContext context)
+    {
+        if (context == null) {
+            return Optional.empty();
+        }
+        return Optional.of(context.SPACE() != null ? PadAttribute.PAD_SPACE : PadAttribute.NO_PAD);
+    }
+
+    @Override
+    public Node visitCollationFor(SqlBaseParser.CollationForContext context)
+    {
+        return new CollationFor(getLocation(context), (Expression) visit(context.valueExpression()));
+    }
+
+    @Override
     public Node visitTimeZoneInterval(SqlBaseParser.TimeZoneIntervalContext context)
     {
         return visit(context.interval());
@@ -2706,7 +2749,17 @@ class AstBuilder
     public Node visitCast(SqlBaseParser.CastContext context)
     {
         boolean isTryCast = context.TRY_CAST() != null;
-        return new Cast(getLocation(context), (Expression) visit(context.expression()), (DataType) visit(context.type()), isTryCast);
+        DataType type = (DataType) visit(context.type());
+        if (containsCollateClause(type)) {
+            // ISO/IEC 9075-2 6.13 SR 1b: a cast target has the collation of its character set
+            throw parseError("COLLATE is not allowed in a CAST target type; use expression COLLATE collation", context.type());
+        }
+        return new Cast(getLocation(context), (Expression) visit(context.expression()), type, isTryCast);
+    }
+
+    private static boolean containsCollateClause(Node node)
+    {
+        return node instanceof CollatedDataType || node.getChildren().stream().anyMatch(child -> containsCollateClause(child));
     }
 
     @Override
@@ -3882,6 +3935,17 @@ class AstBuilder
                 .collect(toImmutableList());
 
         return new GenericDataType(getLocation(context), (Identifier) visit(context.identifier()), parameters);
+    }
+
+    @Override
+    public Node visitCollatedType(SqlBaseParser.CollatedTypeContext context)
+    {
+        DataType type = (DataType) visit(context.type());
+        if (type instanceof CollatedDataType) {
+            // ISO/IEC 9075-2 6.1: a character string type has at most one collate clause
+            throw parseError("A type can have only one COLLATE clause", context);
+        }
+        return new CollatedDataType(getLocation(context), type, (Identifier) visit(context.collation), padAttribute(context.padAttribute()));
     }
 
     @Override

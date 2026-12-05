@@ -35,6 +35,7 @@ import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
+import io.trino.spi.type.VarcharType;
 import io.trino.sql.InterpretedFunctionInvoker;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.analyzer.Analysis;
@@ -68,6 +69,8 @@ import io.trino.sql.tree.BooleanTestPredicate;
 import io.trino.sql.tree.CallArgument;
 import io.trino.sql.tree.Cast;
 import io.trino.sql.tree.CoalesceExpression;
+import io.trino.sql.tree.CollateExpression;
+import io.trino.sql.tree.CollationFor;
 import io.trino.sql.tree.ComparisonPredicate;
 import io.trino.sql.tree.CurrentCatalog;
 import io.trino.sql.tree.CurrentDate;
@@ -184,6 +187,7 @@ import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
 import static io.trino.sql.ir.IrExpressions.between;
+import static io.trino.sql.ir.IrExpressions.bindIfNecessary;
 import static io.trino.sql.ir.IrExpressions.cast;
 import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrExpressions.equalityClause;
@@ -198,6 +202,7 @@ import static io.trino.type.JsonType.JSON;
 import static io.trino.type.LikeFunctions.LIKE_FUNCTION_NAME;
 import static io.trino.type.LikeFunctions.LIKE_PATTERN_FUNCTION_NAME;
 import static io.trino.type.LikePatternType.LIKE_PATTERN;
+import static io.trino.type.collation.Collations.displayName;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
@@ -426,6 +431,8 @@ public class TranslationMap
                 case Extract expression -> translate(expression);
                 case AtTimeZone expression -> translate(expression);
                 case AtLocal expression -> translate(expression);
+                case CollateExpression expression -> translate(expression);
+                case CollationFor expression -> translate(expression);
                 case Format expression -> translate(expression);
                 case TryExpression expression -> translate(expression);
                 case Trim expression -> translate(expression);
@@ -465,11 +472,25 @@ public class TranslationMap
                 case NullIfExpression expression -> translate(expression);
                 default -> throw new TrinoException(NOT_SUPPORTED, "Unsupported expression (%s): %s".formatted(expr.getClass().getName(), expr));
             };
+            result = relabelCollation(expr, result);
         }
 
         // Don't add a coercion for the top-level expression. That depends on the context
         // the expression is used and it's the responsibility of the caller.
         return isRoot ? result : QueryPlanner.coerceIfNecessary(plannerContext, getCharVarcharCoercion(session), analysis, expr, result);
+    }
+
+    // A string function returns its declared, default-collation type, while the analysis types the
+    // call in the collation of its arguments; the result is the same value in that collation
+    private io.trino.sql.ir.Expression relabelCollation(Expression expression, io.trino.sql.ir.Expression result)
+    {
+        if (analysis.getType(expression) instanceof VarcharType analyzed
+                && result.type() instanceof VarcharType translated
+                && !analyzed.equals(translated)
+                && analyzed.withCollation(translated.getCollation()).equals(translated)) {
+            return cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), result, analyzed);
+        }
+        return result;
     }
 
     private io.trino.sql.ir.Expression translate(NullIfExpression expression)
@@ -530,10 +551,18 @@ public class TranslationMap
     private MatchClause translateWhenClause(WhenClause clause, Expression caseOperand, Symbol parameter, Reference parameterReference)
     {
         io.trino.sql.ir.Expression result = translateExpression(clause.getResult());
+        // a clause that compares under another collation than the operand's relabels the operand
+        Optional<Type> comparisonType = analysis.getCaseOperandComparisonType(clause);
+        io.trino.sql.ir.Expression compared = comparisonType
+                .<io.trino.sql.ir.Expression>map(type -> new io.trino.sql.ir.Cast(parameterReference, type))
+                .orElse(parameterReference);
         return switch (clause.getMatch()) {
-            case Operand operand -> equalityClause(plannerContext.getMetadata(), getCharVarcharCoercion(session), parameter, translateExpression(operand.expression()), result);
+            case Operand operand when comparisonType.isEmpty() -> equalityClause(plannerContext.getMetadata(), getCharVarcharCoercion(session), parameter, translateExpression(operand.expression()), result);
+            case Operand operand -> new MatchClause(
+                    new Lambda(ImmutableList.of(parameter), comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), EQUAL, compared, translateExpression(operand.expression()))),
+                    result);
             case Partial partial -> {
-                io.trino.sql.ir.Expression body = translatePartialClause(caseOperand, parameterReference, partial.predicate());
+                io.trino.sql.ir.Expression body = translatePartialClause(caseOperand, compared, partial.predicate());
                 yield new MatchClause(new Lambda(ImmutableList.of(parameter), body), result);
             }
         };
@@ -555,7 +584,7 @@ public class TranslationMap
     /// IN-subquery fragment is relational: `SubqueryPlanner` has already planned it into a
     /// boolean symbol, recovered here via the scope-aware lookup keyed on the case operand and
     /// the fragment.
-    private io.trino.sql.ir.Expression translatePartialClause(Expression caseOperand, Reference parameterReference, Predicate fragment)
+    private io.trino.sql.ir.Expression translatePartialClause(Expression caseOperand, io.trino.sql.ir.Expression operand, Predicate fragment)
     {
         if (isRelationalPredicate(fragment)) {
             Symbol symbol = findPlannedPredicate(caseOperand, fragment);
@@ -564,7 +593,7 @@ public class TranslationMap
             }
             return symbol.toSymbolReference();
         }
-        return translatePartial(parameterReference, fragment);
+        return translatePartial(operand, fragment);
     }
 
     private io.trino.sql.ir.Expression translate(IfExpression expression)
@@ -616,9 +645,21 @@ public class TranslationMap
             case BetweenPredicate predicate -> {
                 io.trino.sql.ir.Expression min = translateExpression(predicate.getMin());
                 io.trino.sql.ir.Expression max = translateExpression(predicate.getMax());
-                io.trino.sql.ir.Expression between = predicate.isSymmetric()
-                        ? betweenSymmetric(value, min, max)
-                        : between(plannerContext.getMetadata(), getCharVarcharCoercion(session), symbolAllocator, value, min, max);
+                // a bound compared under another collation than the value's relabels the value
+                Optional<Type> minComparisonType = analysis.getBetweenOperandComparisonType(predicate.getMin());
+                Optional<Type> maxComparisonType = analysis.getBetweenOperandComparisonType(predicate.getMax());
+                io.trino.sql.ir.Expression between;
+                if (predicate.isSymmetric()) {
+                    between = betweenSymmetric(value, min, max, minComparisonType, maxComparisonType);
+                }
+                else if (minComparisonType.isEmpty() && maxComparisonType.isEmpty()) {
+                    between = between(plannerContext.getMetadata(), getCharVarcharCoercion(session), symbolAllocator, value, min, max);
+                }
+                else {
+                    between = bindIfNecessary(symbolAllocator, "between", value, operand -> new Logical(Logical.Operator.AND, ImmutableList.of(
+                            comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), GREATER_THAN_OR_EQUAL, relabel(operand, minComparisonType), min),
+                            comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), LESS_THAN_OR_EQUAL, relabel(operand, maxComparisonType), max))));
+                }
                 yield predicate.isNegated() ? not(plannerContext.getMetadata(), getCharVarcharCoercion(session), between) : between;
             }
             case ComparisonPredicate predicate -> {
@@ -675,7 +716,12 @@ public class TranslationMap
     /// unordered pair. `value`, `min`, and `max` each appear twice, so each non-trivial operand is
     /// wrapped in a [Let] and evaluated exactly once; trivial `Reference` / `Constant` operands are
     /// inlined since duplicating them is harmless.
-    private io.trino.sql.ir.Expression betweenSymmetric(io.trino.sql.ir.Expression value, io.trino.sql.ir.Expression min, io.trino.sql.ir.Expression max)
+    private static io.trino.sql.ir.Expression relabel(io.trino.sql.ir.Expression expression, Optional<Type> type)
+    {
+        return type.<io.trino.sql.ir.Expression>map(target -> new io.trino.sql.ir.Cast(expression, target)).orElse(expression);
+    }
+
+    private io.trino.sql.ir.Expression betweenSymmetric(io.trino.sql.ir.Expression value, io.trino.sql.ir.Expression min, io.trino.sql.ir.Expression max, Optional<Type> minComparisonType, Optional<Type> maxComparisonType)
     {
         List<Symbol> symbols = new ArrayList<>();
         List<io.trino.sql.ir.Expression> bindings = new ArrayList<>();
@@ -685,11 +731,11 @@ public class TranslationMap
 
         io.trino.sql.ir.Expression result = new Logical(Logical.Operator.OR, ImmutableList.of(
                 new Logical(Logical.Operator.AND, ImmutableList.of(
-                        comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), GREATER_THAN_OR_EQUAL, boundValue, boundMin),
-                        comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), LESS_THAN_OR_EQUAL, boundValue, boundMax))),
+                        comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), GREATER_THAN_OR_EQUAL, relabel(boundValue, minComparisonType), boundMin),
+                        comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), LESS_THAN_OR_EQUAL, relabel(boundValue, maxComparisonType), boundMax))),
                 new Logical(Logical.Operator.AND, ImmutableList.of(
-                        comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), GREATER_THAN_OR_EQUAL, boundValue, boundMax),
-                        comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), LESS_THAN_OR_EQUAL, boundValue, boundMin)))));
+                        comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), GREATER_THAN_OR_EQUAL, relabel(boundValue, maxComparisonType), boundMax),
+                        comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), LESS_THAN_OR_EQUAL, relabel(boundValue, minComparisonType), boundMin)))));
 
         for (int i = symbols.size() - 1; i >= 0; i--) {
             result = new Let(symbols.get(i), bindings.get(i), result);
@@ -1196,6 +1242,22 @@ public class TranslationMap
                 translateExpression(node.getValue()),
                 analysis.getType(node.getTimeZone()),
                 translateExpression(node.getTimeZone()));
+    }
+
+    private io.trino.sql.ir.Expression translate(CollateExpression node)
+    {
+        // a collation changes the type but not the value
+        return cast(plannerContext.getTypeManager(),
+                getCharVarcharCoercion(session),
+                translateExpression(node.getValue()),
+                analysis.getType(node));
+    }
+
+    private io.trino.sql.ir.Expression translate(CollationFor node)
+    {
+        Type valueType = Optional.ofNullable(analysis.getCoercion(node.getValue())).orElseGet(() -> analysis.getType(node.getValue()));
+        String collation = displayName(((VarcharType) valueType).getCollation());
+        return new Constant(analysis.getType(node), utf8Slice(collation));
     }
 
     private io.trino.sql.ir.Expression translate(AtLocal node)
