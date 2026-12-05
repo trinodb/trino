@@ -15,12 +15,14 @@ package io.trino.cli;
 
 import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonGenerator;
-import io.trino.client.ErrorLocation;
-import io.trino.client.QueryError;
+import io.trino.jdbc.TrinoSqlException;
+import io.trino.jdbc.TrinoSqlException.ErrorLocation;
 
 import java.io.IOException;
 import java.io.StringWriter;
 import java.io.UncheckedIOException;
+import java.sql.SQLException;
+import java.util.Optional;
 
 /**
  * Formats errors as a single line of JSON for programs that read the standard error of the CLI.
@@ -33,9 +35,15 @@ final class AgentErrors
 
     static String exception(Throwable throwable)
     {
+        if (throwable instanceof TrinoSqlException) {
+            return queryFailure((TrinoSqlException) throwable);
+        }
         String message = throwable.getMessage();
         if (message == null) {
             message = throwable.getClass().getName();
+        }
+        if (throwable instanceof SQLException) {
+            return render(null, message, (SQLException) throwable);
         }
         return message(message);
     }
@@ -50,12 +58,12 @@ final class AgentErrors
         return render(queryId, message, null);
     }
 
-    static String queryFailure(String queryId, QueryError error)
+    static String queryFailure(TrinoSqlException exception)
     {
-        return render(queryId, error.getMessage(), error);
+        return render(exception.getQueryId(), exception.getErrorMessage(), exception);
     }
 
-    private static String render(String queryId, String message, QueryError error)
+    private static String render(String queryId, String message, SQLException error)
     {
         StringWriter writer = new StringWriter();
         try (JsonGenerator generator = JSON_FACTORY.createGenerator(writer)) {
@@ -65,23 +73,14 @@ final class AgentErrors
                 generator.writeStringField("query_id", queryId);
             }
             if (error != null) {
-                if (error.getErrorName() != null) {
-                    generator.writeStringField("error_name", error.getErrorName());
-                }
-                if (error.getErrorType() != null) {
-                    generator.writeStringField("error_type", error.getErrorType());
-                }
-                generator.writeNumberField("error_code", error.getErrorCode());
-                if (error.getSqlState() != null) {
-                    generator.writeStringField("sql_state", error.getSqlState());
-                }
+                writeErrorCode(generator, error);
             }
             generator.writeStringField("message", message);
-            if (error != null && error.getErrorLocation() != null) {
-                ErrorLocation location = error.getErrorLocation();
+            Optional<ErrorLocation> location = (error instanceof TrinoSqlException) ? ((TrinoSqlException) error).getErrorLocation() : Optional.empty();
+            if (location.isPresent()) {
                 generator.writeObjectFieldStart("location");
-                generator.writeNumberField("line", location.getLineNumber());
-                generator.writeNumberField("column", location.getColumnNumber());
+                generator.writeNumberField("line", location.get().getLineNumber());
+                generator.writeNumberField("column", location.get().getColumnNumber());
                 generator.writeEndObject();
             }
             generator.writeEndObject();
@@ -90,5 +89,23 @@ final class AgentErrors
             throw new UncheckedIOException(e);
         }
         return writer.toString();
+    }
+
+    private static void writeErrorCode(JsonGenerator generator, SQLException error)
+            throws IOException
+    {
+        if (error instanceof TrinoSqlException) {
+            TrinoSqlException exception = (TrinoSqlException) error;
+            if (exception.getErrorName().isPresent()) {
+                generator.writeStringField("error_name", exception.getErrorName().get());
+            }
+            if (exception.getErrorType().isPresent()) {
+                generator.writeStringField("error_type", exception.getErrorType().get());
+            }
+        }
+        generator.writeNumberField("error_code", error.getErrorCode());
+        if (error.getSQLState() != null) {
+            generator.writeStringField("sql_state", error.getSQLState());
+        }
     }
 }
