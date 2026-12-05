@@ -41,6 +41,7 @@ class TestDeltaLakeJmx
                 row("io.trino.plugin.hive.metastore.thrift:name=delta,type=thriftmetastorestats"),
                 row("io.trino.plugin.base.metrics:catalog=delta,name=delta,type=fileformatdatasourcestats"),
                 row("trino.plugin.deltalake.metastore:catalog=delta,name=delta,type=deltalaketablemetadatascheduler"),
+                row("trino.plugin.deltalake.statistics:catalog=delta,name=delta,type=cachingtablestatisticsprovider"),
                 row("trino.plugin.deltalake.transactionlog:catalog=delta,name=delta,type=transactionlogaccess"));
     }
 }
