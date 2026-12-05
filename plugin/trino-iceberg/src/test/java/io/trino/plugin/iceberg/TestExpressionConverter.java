@@ -15,6 +15,8 @@ package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
@@ -37,6 +39,7 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
 
 import static io.trino.plugin.iceberg.ColumnIdentity.primitiveColumnIdentity;
@@ -54,6 +57,7 @@ import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.floorMod;
@@ -203,6 +207,35 @@ public class TestExpressionConverter
     }
 
     @Test
+    public void testFixedMembership()
+    {
+        IcebergColumnHandle column = IcebergColumnHandle.optional(primitiveColumnIdentity(1, "x")).columnType(VARBINARY).build();
+        Schema schema = new Schema(Types.NestedField.optional(1, "x", Types.FixedType.ofLength(2)));
+        // Trino reads a fixed column as varbinary, so a domain can have values with a different length than the column
+        for (String hex : List.of("", "00", "01", "FF", "0000", "0001", "0100", "01FF", "FFFF", "000100", "010000", "0100FF", "FFFFFF")) {
+            Slice bound = binary(hex);
+            for (ValueSet values : List.of(
+                    ValueSet.of(VARBINARY, bound),
+                    ValueSet.of(VARBINARY, bound, binary("0101")),
+                    ValueSet.ofRanges(Range.lessThan(VARBINARY, bound)),
+                    ValueSet.ofRanges(Range.lessThanOrEqual(VARBINARY, bound)),
+                    ValueSet.ofRanges(Range.greaterThan(VARBINARY, bound)),
+                    ValueSet.ofRanges(Range.greaterThanOrEqual(VARBINARY, bound)))) {
+                for (ValueSet membership : List.of(values, values.complement())) {
+                    Domain domain = Domain.create(membership, false);
+                    Evaluator evaluator = new Evaluator(schema.asStruct(), toIcebergExpression(column, domain, schema), true);
+                    for (String columnHex : List.of("0000", "0001", "00FF", "0100", "0101", "01FF", "FF00", "FF01", "FFFF")) {
+                        Slice value = binary(columnHex);
+                        GenericRecord row = GenericRecord.create(schema);
+                        row.setField("x", value.toByteBuffer());
+                        assertThat(evaluator.eval(row)).as("%s contains %s", domain, columnHex).isEqualTo(domain.includesNullableValue(value));
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     public void testTimestampNanosOutOfRangeSingleValuesAreAlwaysFalse()
     {
         assertThat(toIcebergExpression(TIMESTAMP_NANOS_COLUMN, Domain.singleValue(TIMESTAMP_NANOS, new LongTimestamp(MIN_NANO_EPOCH_MICROS - 1, 0))))
@@ -286,7 +319,17 @@ public class TestExpressionConverter
 
     private static Expression toIcebergExpression(IcebergColumnHandle columnHandle, Domain domain)
     {
-        return ExpressionConverter.toIcebergExpression(TupleDomain.withColumnDomains(ImmutableMap.of(columnHandle, domain)));
+        return toIcebergExpression(columnHandle, domain, new Schema());
+    }
+
+    private static Expression toIcebergExpression(IcebergColumnHandle columnHandle, Domain domain, Schema schema)
+    {
+        return ExpressionConverter.toIcebergExpression(TupleDomain.withColumnDomains(ImmutableMap.of(columnHandle, domain)), schema);
+    }
+
+    private static Slice binary(String hex)
+    {
+        return Slices.wrappedBuffer(HexFormat.of().parseHex(hex));
     }
 
     private static LongTimestampWithTimeZone timestampTzFromEpochMicros(long epochMicros)
