@@ -17,6 +17,9 @@ import com.google.common.primitives.Primitives;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
+import io.trino.spi.type.TrinoNumber;
+import io.trino.spi.type.TrinoNumber.Infinity;
+import io.trino.spi.type.TrinoNumber.NotANumber;
 import io.trino.spi.type.Type;
 import org.junit.jupiter.api.Test;
 
@@ -31,6 +34,7 @@ import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.NumberType.NUMBER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
@@ -53,6 +57,10 @@ class TestStatsUtil
         assertToStatsRepresentation(REAL, (long) floatToIntBits(0.2f), 0.2f);
         assertToStatsRepresentation(createDecimalType(5, 2), 12345L, 123.45);
         assertToStatsRepresentation(createDecimalType(25, 5), Decimals.valueOf(new BigDecimal("12345678901234567890.12345")), 12345678901234567890.12345);
+        assertToStatsRepresentation(NUMBER, TrinoNumber.from(new BigDecimal("-123.45")), -123.45);
+        assertToStatsRepresentation(NUMBER, TrinoNumber.from(new Infinity(true)), Double.NEGATIVE_INFINITY);
+        assertToStatsRepresentation(NUMBER, TrinoNumber.from(new Infinity(false)), Double.POSITIVE_INFINITY);
+        assertToStatsRepresentation(NUMBER, TrinoNumber.from(new NotANumber()), Double.NaN);
         assertToStatsRepresentation(DATE, 1L, 1);
         assertToStatsRepresentation(createTimestampType(0), 3_000_000L, 3_000_000.);
         assertToStatsRepresentation(createTimestampType(3), 3_000L, 3_000.);
