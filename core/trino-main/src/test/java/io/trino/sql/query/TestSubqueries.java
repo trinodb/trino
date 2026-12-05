@@ -754,6 +754,40 @@ public class TestSubqueries
     }
 
     @Test
+    public void testCorrelatedGlobalAggregationOverCorrelatedProjection()
+    {
+        assertThat(assertions.query(
+                "SELECT x, (SELECT max(x) FROM (VALUES 1, 2) u(y) WHERE y > x) FROM (VALUES 1, 2) t(x)"))
+                .matches("VALUES (1, 1), (2, NULL)");
+        assertThat(assertions.query(
+                "SELECT x, (SELECT max(y + x) FROM (VALUES 1, 2) u(y) WHERE y > x) FROM (VALUES 1, 2) t(x)"))
+                .matches("VALUES (1, 3), (2, NULL)");
+        assertThat(assertions.query(
+                "SELECT x, (SELECT count(x) FROM (VALUES 1, 2) u(y) WHERE y > x) FROM (VALUES 1, 2) t(x)"))
+                .matches("VALUES (1, BIGINT '1'), (2, BIGINT '0')");
+        assertThat(assertions.query(
+                "SELECT x, (SELECT array_agg(x) FROM (VALUES 1, 2) u(y) WHERE y > x) FROM (VALUES 1, 2) t(x)"))
+                .matches("VALUES (1, ARRAY[1]), (2, NULL)");
+    }
+
+    @Test
+    public void testCorrelatedGlobalAggregationWithNonComparableInput()
+    {
+        assertThat(assertions.query(
+                "SELECT cardinality(h), x < ALL (SELECT y FROM (VALUES 1, 2) u(y) WHERE y <> x) " +
+                        "FROM (SELECT approx_set(x) h, x FROM (VALUES 1, 2) v(x) GROUP BY x)"))
+                .matches("VALUES (BIGINT '1', true), (BIGINT '1', false)");
+        assertThat(assertions.query(
+                "SELECT cardinality(h), ARRAY[x] < ALL (SELECT ARRAY[y] FROM (VALUES 1, 2) u(y) WHERE y <> x) " +
+                        "FROM (SELECT approx_set(x) h, x FROM (VALUES 1, 2) v(x) GROUP BY x)"))
+                .matches("VALUES (BIGINT '1', true), (BIGINT '1', false)");
+        assertThat(assertions.query(
+                "SELECT cardinality(h), (SELECT count(*) FROM (VALUES 1, 2, 3) u(y) WHERE y > x) " +
+                        "FROM (SELECT approx_set(x) h, x FROM (VALUES 1, 2) v(x) GROUP BY x)"))
+                .matches("VALUES (BIGINT '1', BIGINT '2'), (BIGINT '1', BIGINT '1')");
+    }
+
+    @Test
     public void testCorrelatedJoin()
     {
         assertThat(assertions.query(
@@ -1725,29 +1759,25 @@ public class TestSubqueries
     @Test
     public void testQuantifiedComparisonWithRowContainingNull()
     {
-        // TODO https://github.com/trinodb/trino/issues/32480 should be NULL
         assertThat(assertions.query(
                 "SELECT ROW(1, CAST(NULL AS integer)) = ALL (VALUES (1, 2), (1, 3))"))
-                .matches("VALUES false");
+                .matches("VALUES CAST(NULL AS boolean)");
 
         assertThat(assertions.query(
                 "SELECT ROW(1, CAST(NULL AS integer)) = ALL (VALUES (1, 2), (2, 3))"))
                 .matches("VALUES false");
 
-        // TODO https://github.com/trinodb/trino/issues/32480 should be NULL
         assertThat(assertions.query(
                 "SELECT ROW(1, CAST(NULL AS integer)) <> ANY (VALUES (1, 2), (1, 3))"))
-                .matches("VALUES true");
+                .matches("VALUES CAST(NULL AS boolean)");
 
-        // TODO https://github.com/trinodb/trino/issues/32480 should be NULL
         assertThat(assertions.query(
                 "SELECT ROW(1, 5) = ALL (VALUES (1, 5), (1, CAST(NULL AS integer)))"))
-                .matches("VALUES true");
+                .matches("VALUES CAST(NULL AS boolean)");
 
-        // TODO https://github.com/trinodb/trino/issues/32480 should be NULL
         assertThat(assertions.query(
                 "SELECT ROW(1, 3) < ALL (VALUES (1, 5), (1, CAST(NULL AS integer)))"))
-                .matches("VALUES true");
+                .matches("VALUES CAST(NULL AS boolean)");
 
         assertThat(assertions.query(
                 "SELECT ROW(1, CAST(NULL AS integer)) < ALL (VALUES (1, 2), (0, 0))"))
@@ -1817,15 +1847,13 @@ public class TestSubqueries
                 "SELECT ARRAY[1] = ALL (VALUES ARRAY[1], ARRAY[1])"))
                 .matches("VALUES true");
 
-        // TODO https://github.com/trinodb/trino/issues/32480 should be NULL
         assertThat(assertions.query(
                 "SELECT ARRAY[CAST(NULL AS integer)] = ALL (VALUES ARRAY[2], ARRAY[3])"))
-                .matches("VALUES false");
+                .matches("VALUES CAST(NULL AS boolean)");
 
-        // TODO https://github.com/trinodb/trino/issues/32480 should be NULL
         assertThat(assertions.query(
                 "SELECT ARRAY[CAST(NULL AS integer)] <> ANY (VALUES ARRAY[2], ARRAY[3])"))
-                .matches("VALUES true");
+                .matches("VALUES CAST(NULL AS boolean)");
 
         assertThat(assertions.query(
                 "SELECT ARRAY[1, CAST(NULL AS integer)] = ALL (VALUES ARRAY[1, 2], ARRAY[2, 2])"))
@@ -1874,25 +1902,21 @@ public class TestSubqueries
     @Test
     public void testQuantifiedComparisonWithMap()
     {
-        // TODO https://github.com/trinodb/trino/issues/32504 should be true
         assertThat(assertions.query(
                 "SELECT MAP(ARRAY[1], ARRAY[2]) = ALL (VALUES MAP(ARRAY[1], ARRAY[2]))"))
-                .nonTrinoExceptionFailure().hasMessage("Subquery result type must be orderable");
+                .matches("VALUES true");
 
-        // TODO https://github.com/trinodb/trino/issues/32504 should be false
         assertThat(assertions.query(
                 "SELECT MAP(ARRAY[1], ARRAY[2]) = ALL (VALUES MAP(ARRAY[1], ARRAY[2]), MAP(ARRAY[1], ARRAY[3]))"))
-                .nonTrinoExceptionFailure().hasMessage("Subquery result type must be orderable");
+                .matches("VALUES false");
 
-        // TODO https://github.com/trinodb/trino/issues/32504 should be true
         assertThat(assertions.query(
                 "SELECT MAP(ARRAY[1], ARRAY[2]) <> ANY (VALUES MAP(ARRAY[1], ARRAY[3]))"))
-                .nonTrinoExceptionFailure().hasMessage("Subquery result type must be orderable");
+                .matches("VALUES true");
 
-        // TODO https://github.com/trinodb/trino/issues/32504 should be NULL
         assertThat(assertions.query(
                 "SELECT MAP(ARRAY[1], ARRAY[CAST(NULL AS integer)]) = ALL (VALUES MAP(ARRAY[1], ARRAY[2]))"))
-                .nonTrinoExceptionFailure().hasMessage("Subquery result type must be orderable");
+                .matches("VALUES CAST(NULL AS boolean)");
 
         assertThat(assertions.query(
                 "SELECT MAP(ARRAY[1], ARRAY[2]) = ANY (VALUES MAP(ARRAY[1], ARRAY[2])), MAP(ARRAY[1], ARRAY[2]) <> ALL (VALUES MAP(ARRAY[1], ARRAY[2]))"))
@@ -2006,10 +2030,9 @@ public class TestSubqueries
                 "SELECT NUMBER '1' < ALL (VALUES NUMBER 'NaN', NULL), NUMBER '3' < ANY (VALUES NUMBER 'NaN', NULL), CAST(NULL AS number) < ANY (VALUES NUMBER 'NaN')"))
                 .matches("VALUES (false, CAST(NULL AS boolean), CAST(NULL AS boolean))");
 
-        // TODO https://github.com/trinodb/trino/issues/32480 should be (false, false)
         assertThat(assertions.query(
                 "SELECT ROW(1e0) < ALL (VALUES ROW(2e0), ROW(nan())), ARRAY[1e0] < ALL (VALUES ARRAY[2e0], ARRAY[nan()])"))
-                .matches("VALUES (false, true)");
+                .matches("VALUES (false, false)");
     }
 
     @Test
