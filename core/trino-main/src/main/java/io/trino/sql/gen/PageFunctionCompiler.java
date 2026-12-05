@@ -357,6 +357,7 @@ public class PageFunctionCompiler
                         .condition(lessThan(index, to))
                         .update(index.increment())
                         .body(new BytecodeBlock()
+                                .append(invokeStatic(CompilerOperations.class, "checkInterrupted", void.class))
                                 .append(thisVariable.invoke("evaluate", void.class, thisVariable.getField(session), positions.getElement(index))))));
 
         ifStatement.ifFalse(new ForLoop("range based loop")
@@ -364,6 +365,7 @@ public class PageFunctionCompiler
                 .condition(lessThan(index, to))
                 .update(index.increment())
                 .body(new BytecodeBlock()
+                        .append(invokeStatic(CompilerOperations.class, "checkInterrupted", void.class))
                         .append(thisVariable.invoke("evaluate", void.class, thisVariable.getField(session), index))));
 
         body.comment("return this.blockBuilder.build();")
@@ -569,7 +571,9 @@ public class PageFunctionCompiler
                 .initialize(position.set(constantInt(0)))
                 .condition(lessThan(position, positionCount))
                 .update(position.increment())
-                .body(selectedPositions.setElement(position, thisVariable.invoke("filter", boolean.class, session, page, position))));
+                .body(new BytecodeBlock()
+                        .append(invokeStatic(CompilerOperations.class, "checkInterrupted", void.class))
+                        .append(selectedPositions.setElement(position, thisVariable.invoke("filter", boolean.class, session, page, position)))));
 
         body.append(invokeStatic(
                 PageFilter.class,

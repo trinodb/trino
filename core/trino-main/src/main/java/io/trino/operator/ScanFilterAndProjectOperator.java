@@ -278,6 +278,7 @@ public class ScanFilterAndProjectOperator
                         // Note this is monitoring the original source page not the result page
                         return workProcessor.withProcessStateMonitor(new ProcessedBytesMonitor(page, bytes -> processedBytes += bytes));
                     })
+                    .yielding(yieldSignal::isSet)
                     .transformProcessor(processor -> mergePages(types, minOutputPageSize.toBytes(), minOutputPageRowCount, processor, localAggregatedMemoryContext))
                     .blocking(() -> memoryContext.setBytes(localAggregatedMemoryContext.getBytes()));
         }
