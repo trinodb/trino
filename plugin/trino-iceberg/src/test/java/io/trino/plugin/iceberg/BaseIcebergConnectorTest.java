@@ -5312,8 +5312,10 @@ public abstract class BaseIcebergConnectorTest
         assertUpdate("DELETE FROM test_metadata_optimization WHERE b = 6", 1);
         assertQuery(session, "SELECT DISTINCT b FROM test_metadata_optimization", "VALUES (9)");
 
-        // TODO: assert behavior after deleting the last row of a partition, once row-level deletes are supported.
-        // i.e. a query like 'DELETE FROM test_metadata_optimization WHERE b = 6 AND a = 5'
+        // Assert behavior after deleting the last row of a partition with a row-level delete
+        assertUpdate("INSERT INTO test_metadata_optimization VALUES (11, 12, 13), (14, 12, 15)", 2);
+        assertUpdate("DELETE FROM test_metadata_optimization WHERE b = 12 AND a = 11", 1);
+        assertQuery(session, "SELECT DISTINCT b, c FROM test_metadata_optimization", "VALUES (9, 10), (12, 15)");
 
         assertUpdate("DROP TABLE test_metadata_optimization");
     }
