@@ -36,6 +36,7 @@ import static java.util.Objects.requireNonNull;
 import static org.jline.reader.LineReader.BLINK_MATCHING_PAREN;
 import static org.jline.reader.LineReader.HISTORY_FILE;
 import static org.jline.reader.LineReader.MAIN;
+import static org.jline.reader.LineReader.Option.CASE_INSENSITIVE;
 import static org.jline.reader.LineReader.Option.HISTORY_IGNORE_SPACE;
 import static org.jline.reader.LineReader.Option.HISTORY_TIMESTAMPED;
 import static org.jline.reader.LineReader.SECONDARY_PROMPT_PATTERN;
@@ -58,6 +59,7 @@ public class InputReader
                 .variable(BLINK_MATCHING_PAREN, 0)
                 .variable(TOO_MANY_CANDIDATES, "partial") // list up to LIST_MAX candidates instead of prompting
                 .option(HISTORY_IGNORE_SPACE, false) // store history even if the query starts with spaces
+                .option(CASE_INSENSITIVE, true) // SQL identifiers and keywords are case-insensitive
                 .parser(new InputParser())
                 .highlighter(new InputHighlighter(theme))
                 .completer(new AggregateCompleter(completers));

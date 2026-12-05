@@ -13,6 +13,7 @@
  */
 package io.trino.cli;
 
+import com.google.common.base.CharMatcher;
 import com.google.common.collect.ImmutableSet;
 import io.trino.cli.lexer.StatementSplitter;
 import org.jline.reader.EOFError;
@@ -37,8 +38,12 @@ public class InputParser
     public ParsedLine parse(String line, int cursor, ParseContext context)
             throws SyntaxError
     {
+        if (context == COMPLETE) {
+            return new CompletionParser().parse(line, cursor, context);
+        }
+
         String command = whitespace().trimFrom(line);
-        if (command.isEmpty() || SPECIAL.contains(command.toLowerCase(ENGLISH)) || context == COMPLETE) {
+        if (command.isEmpty() || SPECIAL.contains(command.toLowerCase(ENGLISH))) {
             return new DefaultParser().parse(line, cursor, context);
         }
 
@@ -54,5 +59,28 @@ public class InputParser
     public boolean isEscapeChar(char ch)
     {
         return false;
+    }
+
+    /**
+     * Splits words on whitespace and SQL punctuation, so that completion
+     * replaces only the identifier at the cursor and keeps text such as {@code ,} and {@code )}.
+     * Quotes are kept in the words, so completers can detect quoted text.
+     */
+    private static class CompletionParser
+            extends DefaultParser
+    {
+        private static final CharMatcher DELIMITERS = whitespace().or(CharMatcher.anyOf(",;()[]=<>!+-*/%|"));
+
+        public CompletionParser()
+        {
+            quoteChars(new char[0]);
+            escapeChars(new char[0]);
+        }
+
+        @Override
+        public boolean isDelimiterChar(CharSequence buffer, int position)
+        {
+            return DELIMITERS.matches(buffer.charAt(position));
+        }
     }
 }
