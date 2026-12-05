@@ -159,7 +159,7 @@ public class TaskInfoFetcher
         scheduleUpdate();
     }
 
-    private synchronized void stop()
+    synchronized void stop()
     {
         running = false;
         if (future != null) {
@@ -168,6 +168,7 @@ public class TaskInfoFetcher
         }
         if (scheduledFuture != null) {
             scheduledFuture.cancel(true);
+            scheduledFuture = null;
         }
     }
 
@@ -367,6 +368,9 @@ public class TaskInfoFetcher
                 boolean taskInstanceMismatch = isTaskInstanceMismatch(newValue);
                 if (!taskInstanceMismatch) {
                     errorTracker.requestSucceeded();
+                    if (newValue.taskStatus().state().isDone()) {
+                        taskStatusFetcher.markRemoteTaskDone();
+                    }
                 }
                 updateTaskInfo(newValue, taskInstanceMismatch);
             }

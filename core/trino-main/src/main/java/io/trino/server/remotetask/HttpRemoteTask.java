@@ -450,13 +450,26 @@ public final class HttpRemoteTask
     public void start()
     {
         try (SetThreadName _ = new SetThreadName("HttpRemoteTask-" + taskId)) {
-            // to start we just need to trigger an update
-            started.set(true);
-            triggerUpdate();
+            synchronized (this) {
+                // to start we just need to trigger an update
+                started.set(true);
+                if (terminating.get()) {
+                    TaskState statusState = getTaskStatus().state();
+                    if (statusState.isTerminating()) {
+                        taskStatusFetcher.start();
+                        taskInfoFetcher.start();
+                    }
+                    else if (statusState.isDone() && !getTaskInfo().taskStatus().state().isDone()) {
+                        taskInfoFetcher.start();
+                    }
+                    return;
+                }
+                triggerUpdate();
 
-            dynamicFiltersFetcher.start();
-            taskStatusFetcher.start();
-            taskInfoFetcher.start();
+                dynamicFiltersFetcher.start();
+                taskStatusFetcher.start();
+                taskInfoFetcher.start();
+            }
         }
     }
 
@@ -830,10 +843,15 @@ public final class HttpRemoteTask
                 .setSpanBuilder(createSpanBuilder("task-update", span))
                 .build();
 
-        updateErrorTracker.startRequest();
-
-        ListenableFuture<JsonResponse<TaskInfo>> future = httpClient.executeAsync(request, createFullJsonResponseHandler(taskInfoCodec));
-        checkState(currentRequest.getAndSet(future) == null, "There should be no previous request running");
+        ListenableFuture<JsonResponse<TaskInfo>> future;
+        synchronized (this) {
+            if (getTaskStatus().state().isTerminatingOrDone() || terminating.get()) {
+                return;
+            }
+            updateErrorTracker.startRequest();
+            future = httpClient.executeAsync(request, createFullJsonResponseHandler(taskInfoCodec));
+            checkState(currentRequest.getAndSet(future) == null, "There should be no previous request running");
+        }
 
         Futures.addCallback(
                 future,
@@ -889,7 +907,12 @@ public final class HttpRemoteTask
 
         synchronized (this) {
             try (SetThreadName _ = new SetThreadName("HttpRemoteTask-" + taskId)) {
-                if (!getTaskStatus().state().isTerminatingOrDone()) {
+                TaskState state = getTaskStatus().state();
+                if (!state.isDone()) {
+                    pausePollingForTermination(state);
+                    startTerminationTimer();
+                }
+                if (!state.isTerminatingOrDone()) {
                     scheduleAsyncCleanupRequest("abort", true);
                 }
             }
@@ -907,10 +930,27 @@ public final class HttpRemoteTask
         synchronized (this) {
             try (SetThreadName _ = new SetThreadName("HttpRemoteTask-" + taskId)) {
                 TaskStatus taskStatus = getTaskStatus();
+                if (!taskStatus.state().isDone()) {
+                    pausePollingForTermination(taskStatus.state());
+                    startTerminationTimer();
+                }
                 if (!taskStatus.state().isTerminatingOrDone()) {
                     scheduleAsyncCleanupRequest("cancel", false);
                 }
             }
+        }
+    }
+
+    private synchronized void pausePollingForTermination(TaskState state)
+    {
+        Future<?> request = currentRequest.getAndSet(null);
+        if (request != null) {
+            request.cancel(true);
+        }
+        dynamicFiltersFetcher.stop();
+        if (!state.isTerminatingOrDone()) {
+            taskStatusFetcher.stop();
+            taskInfoFetcher.stop();
         }
     }
 
@@ -930,13 +970,22 @@ public final class HttpRemoteTask
 
         // clear pending outbound dynamic filters to free memory
         outboundDynamicFiltersCollector.acknowledge(Long.MAX_VALUE);
+        if (taskState != TaskState.FINISHED) {
+            dynamicFiltersFetcher.stop();
+        }
 
         // only when termination is complete do we shut down status fetching
         if (taskState.isDone()) {
             // stop continuously fetching task status
             taskStatusFetcher.stop();
             // cancel pending request
-            Future<?> request = currentRequest.getAndSet(null);
+            Future<?> request;
+            synchronized (this) {
+                request = currentRequest.getAndSet(null);
+                if (started.get() && !getTaskInfo().taskStatus().state().isDone()) {
+                    taskInfoFetcher.start();
+                }
+            }
             if (request != null) {
                 request.cancel(true);
             }
@@ -946,31 +995,44 @@ public final class HttpRemoteTask
             scheduleAsyncCleanupRequest("cleanup", true);
         }
         else {
-            // check for termination timeout
-            long terminationStartedNanos = this.terminationStartedNanos.get();
-            if (terminationStartedNanos == 0) {
-                long currentTimeNanos = System.nanoTime();
-                // If reported time is exactly 0, increase it by 1 nanosecond so that "0" can be treated as "not set"
-                if (currentTimeNanos == 0) {
-                    currentTimeNanos = 1;
-                }
-                if (this.terminationStartedNanos.compareAndSet(0, currentTimeNanos)) {
-                    errorScheduledExecutor.schedule(() -> {
-                        if (!getTaskStatus().state().isDone()) {
-                            fatalUnacknowledgedFailure(new TrinoException(REMOTE_TASK_ERROR, format("Task %s failed to terminate after %s, last known state: %s", taskId, taskTerminationTimeout, getTaskStatus().state())));
-                            // the worker never reported a final state, so final task info will not arrive from it
-                            forceFinalizationUsingTaskStatus();
-                        }
-                    }, taskTerminationTimeout.roundTo(NANOSECONDS), NANOSECONDS);
+            synchronized (this) {
+                if (started.get() && !getTaskStatus().state().isDone()) {
+                    taskStatusFetcher.start();
+                    taskInfoFetcher.start();
                 }
             }
-            else {
-                Duration terminatingTime = nanosSince(terminationStartedNanos);
-                if (terminatingTime.compareTo(taskTerminationTimeout) >= 0) {
-                    // timeout and force cleanup locally
-                    fatalUnacknowledgedFailure(new TrinoException(REMOTE_TASK_ERROR, format("Task %s failed to terminate after %s, last known state: %s", taskId, taskTerminationTimeout, taskState)));
-                }
+            startTerminationTimer();
+        }
+    }
+
+    private void startTerminationTimer()
+    {
+        long terminationStartedNanos = this.terminationStartedNanos.get();
+        if (terminationStartedNanos == 0) {
+            long currentTimeNanos = System.nanoTime();
+            // If reported time is exactly 0, increase it by 1 nanosecond so that "0" can be treated as "not set"
+            if (currentTimeNanos == 0) {
+                currentTimeNanos = 1;
             }
+            if (this.terminationStartedNanos.compareAndSet(0, currentTimeNanos)) {
+                errorScheduledExecutor.schedule(this::checkTerminationTimeout, taskTerminationTimeout.roundTo(NANOSECONDS), NANOSECONDS);
+            }
+        }
+        else {
+            Duration terminatingTime = nanosSince(terminationStartedNanos);
+            if (terminatingTime.compareTo(taskTerminationTimeout) >= 0) {
+                checkTerminationTimeout();
+            }
+        }
+    }
+
+    private synchronized void checkTerminationTimeout()
+    {
+        TaskState state = getTaskStatus().state();
+        if (!state.isDone()) {
+            fatalUnacknowledgedFailure(new TrinoException(REMOTE_TASK_ERROR, format("Task %s failed to terminate after %s, last known state: %s", taskId, taskTerminationTimeout, state)));
+            // the worker never reported a final state, so final task info will not arrive from it
+            forceFinalizationUsingTaskStatus();
         }
     }
 
@@ -1021,6 +1083,7 @@ public final class HttpRemoteTask
 
     private void doScheduleAsyncCleanupRequest(Backoff cleanupBackoff, Request request, String action)
     {
+        cleanupBackoff.startRequest();
         Futures.addCallback(httpClient.executeAsync(request, createFullJsonResponseHandler(taskInfoCodec)), new FutureCallback<>()
         {
             @Override
@@ -1037,6 +1100,7 @@ public final class HttpRemoteTask
                         return;
                     }
                     // The worker has been restarted, so the task is gone and there is nothing to clean up
+                    taskStatusFetcher.markRemoteTaskDone();
                     fatalUnacknowledgedFailure(new TrinoException(REMOTE_TASK_MISMATCH, format("%s (%s)", REMOTE_TASK_MISMATCH_ERROR, fromUri(request.getUri()))));
                     return;
                 }
@@ -1049,7 +1113,11 @@ public final class HttpRemoteTask
                     if (!result.hasValue()) {
                         throw new IllegalArgumentException(format("TaskInfo result did not contain JSON payload; payload=%s", result.getResponseBody()));
                     }
-                    updateTaskInfo(result.getValue());
+                    TaskInfo remoteTaskInfo = result.getValue();
+                    if (remoteTaskInfo.taskStatus().state().isDone()) {
+                        taskStatusFetcher.markRemoteTaskDone();
+                    }
+                    updateTaskInfo(remoteTaskInfo);
                 }
                 catch (Throwable e) {
                     log.error(e, "Error in async cleanup on %s for %s", action, request.getUri());
@@ -1077,15 +1145,17 @@ public final class HttpRemoteTask
             public void onFailure(Throwable failure)
             {
                 try {
-                    // final task info has been received, no need to resend the request
-                    if (getTaskInfo().taskStatus().state().isDone()) {
+                    // remote task is known to be done and final task info has been received, or a final cleanup request has superseded this request
+                    if ((taskStatusFetcher.isRemoteTaskDone() && getTaskInfo().taskStatus().state().isDone()) || (!action.equals("cleanup") && cleanedUp.get())) {
                         return;
                     }
 
                     if (failure instanceof RejectedExecutionException && httpClient.isClosed()) {
                         String message = format("Unable to %s task at %s. HTTP client is closed.", action, request.getUri());
                         logError(failure, message);
-                        fatalAsyncCleanupFailure(new TrinoTransportException(REMOTE_TASK_ERROR, fromUri(request.getUri()), message));
+                        if (!getTaskInfo().taskStatus().state().isDone()) {
+                            fatalAsyncCleanupFailure(new TrinoTransportException(REMOTE_TASK_ERROR, fromUri(request.getUri()), message));
+                        }
                         return;
                     }
 
@@ -1093,7 +1163,9 @@ public final class HttpRemoteTask
                     if (cleanupBackoff.failure()) {
                         String message = format("Unable to %s task at %s. Back off depleted.", action, request.getUri());
                         logError(failure, message);
-                        fatalAsyncCleanupFailure(new TrinoTransportException(REMOTE_TASK_ERROR, fromUri(request.getUri()), message));
+                        if (!getTaskInfo().taskStatus().state().isDone()) {
+                            fatalAsyncCleanupFailure(new TrinoTransportException(REMOTE_TASK_ERROR, fromUri(request.getUri()), message));
+                        }
                         return;
                     }
 
@@ -1198,6 +1270,10 @@ public final class HttpRemoteTask
         synchronized (this) {
             try (SetThreadName _ = new SetThreadName("HttpRemoteTask-" + taskId)) {
                 TaskStatus taskStatus = getTaskStatus();
+                if (!taskStatus.state().isDone()) {
+                    pausePollingForTermination(taskStatus.state());
+                    startTerminationTimer();
+                }
                 if (!taskStatus.state().isTerminatingOrDone()) {
                     log.debug(cause, "Remote task %s failed with %s", taskStatus.self(), cause);
                     scheduleAsyncCleanupRequest("fail", new FailTaskRequest(toFailure(cause)));
@@ -1223,6 +1299,12 @@ public final class HttpRemoteTask
             try (SetThreadName _ = new SetThreadName("HttpRemoteTask-" + taskId)) {
                 TaskStatus taskStatus = getTaskStatus();
                 if (!taskStatus.state().isDone()) {
+                    Future<?> request = currentRequest.getAndSet(null);
+                    if (request != null) {
+                        request.cancel(true);
+                    }
+                    dynamicFiltersFetcher.stop();
+                    taskStatusFetcher.stop();
                     // Record and force the task into a failed state immediately without waiting for the task to respond. A final cleanup
                     // command will be sent to the task, but will not await the response
                     List<ExecutionFailureInfo> failures = ImmutableList.<ExecutionFailureInfo>builderWithExpectedSize(taskStatus.failures().size() + 1)
@@ -1289,6 +1371,9 @@ public final class HttpRemoteTask
                 updateStats();
                 nodeInstance.taskUpdateSucceeded();
                 updateErrorTracker.requestSucceeded();
+                if (value.taskStatus().state().isDone()) {
+                    taskStatusFetcher.markRemoteTaskDone();
+                }
                 processTaskUpdate(value, splitAssignments);
                 if (pendingRequestsCounter.addAndGet(-currentPendingRequestsCounter) > 0) {
                     // schedule an update because triggerUpdate was called in the meantime

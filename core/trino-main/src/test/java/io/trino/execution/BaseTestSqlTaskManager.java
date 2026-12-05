@@ -16,6 +16,7 @@ package io.trino.execution;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import io.airlift.concurrent.BoundedExecutor;
 import io.airlift.configuration.secrets.SecretsResolver;
 import io.airlift.node.NodeInfo;
 import io.airlift.stats.TestingGcMonitor;
@@ -25,6 +26,7 @@ import io.airlift.units.DataSize.Unit;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Span;
+import io.trino.FeaturesConfig;
 import io.trino.connector.CatalogHandle;
 import io.trino.connector.ConnectorServices;
 import io.trino.connector.ConnectorServicesProvider;
@@ -41,17 +43,23 @@ import io.trino.memory.NodeMemoryConfig;
 import io.trino.memory.QueryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.metadata.LanguageFunctionEngineManager;
+import io.trino.metadata.SessionPropertyManager;
 import io.trino.metadata.WorkerLanguageFunctionProvider;
 import io.trino.node.InternalNode;
 import io.trino.operator.DirectExchangeClient;
 import io.trino.operator.DirectExchangeClientSupplier;
 import io.trino.operator.RetryPolicy;
+import io.trino.server.PagesInputStreamFactory;
+import io.trino.server.StartupStatus;
+import io.trino.server.TaskResource;
 import io.trino.spi.QueryId;
 import io.trino.spi.catalog.CatalogProperties;
 import io.trino.spi.exchange.ExchangeId;
 import io.trino.spiller.LocalSpillManager;
 import io.trino.spiller.NodeSpillConfig;
 import io.trino.util.EmbedVersion;
+import jakarta.ws.rs.container.AsyncResponse;
+import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -59,16 +67,22 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.lang.reflect.Proxy;
 import java.net.URI;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.QUERY_MAX_MEMORY_PER_NODE;
@@ -78,8 +92,11 @@ import static io.trino.execution.TaskTestUtils.TABLE_SCAN_NODE_ID;
 import static io.trino.execution.TaskTestUtils.createTestingPlanner;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
+import static io.trino.spi.StandardErrorCode.ABANDONED_TASK;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static java.util.concurrent.Executors.newCachedThreadPool;
+import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -260,6 +277,85 @@ public abstract class BaseTestSqlTaskManager
                 assertThat(info.taskStatus().taskId())
                         .isNotEqualTo(taskId);
             }
+        }
+    }
+
+    @Test
+    public void testTerminatedTaskDoesNotRefreshHeartbeat()
+            throws InterruptedException, ExecutionException, TimeoutException
+    {
+        try (SqlTaskManager sqlTaskManager = createSqlTaskManager(new TaskManagerConfig())) {
+            TaskId taskId = newTaskId();
+            createTask(sqlTaskManager, taskId, PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds());
+
+            TaskInfo canceledInfo = pollTerminatingTaskInfoUntilDone(sqlTaskManager, sqlTaskManager.cancelTask(taskId));
+            Instant heartbeatAtCancel = canceledInfo.lastHeartbeat();
+
+            Thread.sleep(20);
+            assertThat(sqlTaskManager.getTaskInfo(taskId).lastHeartbeat()).isEqualTo(heartbeatAtCancel);
+            sqlTaskManager.getTaskStatus(taskId);
+            assertThat(sqlTaskManager.getTaskInfo(taskId).lastHeartbeat()).isEqualTo(heartbeatAtCancel);
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testFailAbandonedTasksNotKeptAliveByGetTaskResults()
+            throws Exception
+    {
+        NodeInfo nodeInfo = new NodeInfo("test");
+        StartupStatus startupStatus = new StartupStatus();
+        startupStatus.startupComplete();
+        ExecutorService executorService = newCachedThreadPool(daemonThreadsNamed("test-task-resource-%s"));
+        ScheduledExecutorService timeoutExecutor = newSingleThreadScheduledExecutor(daemonThreadsNamed("test-task-resource-timeout-%s"));
+        try (SqlTaskManager sqlTaskManager = createSqlTaskManager(new TaskManagerConfig().setClientTimeout(new Duration(50, TimeUnit.MILLISECONDS)))) {
+            TaskResource taskResource = new TaskResource(
+                    nodeInfo,
+                    startupStatus,
+                    sqlTaskManager,
+                    new SessionPropertyManager(),
+                    new PagesInputStreamFactory(new FeaturesConfig()),
+                    new BoundedExecutor(executorService, 4),
+                    timeoutExecutor,
+                    new NoOpFailureInjector());
+
+            TaskId taskId = newTaskId();
+            TaskInfo taskInfo = createTask(sqlTaskManager, taskId, PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds());
+            assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.RUNNING);
+
+            Thread.sleep(80);
+            // Downstream HTTP buffer reads (including timeout fallback responses) must not refresh coordinator heartbeat
+            CompletableFuture<Response> responseFuture = new CompletableFuture<>();
+            AsyncResponse asyncResponse = (AsyncResponse) Proxy.newProxyInstance(
+                    AsyncResponse.class.getClassLoader(),
+                    new Class<?>[] {AsyncResponse.class},
+                    (_, method, args) -> switch (method.getName()) {
+                        case "resume" -> {
+                            if (args[0] instanceof Throwable throwable) {
+                                responseFuture.completeExceptionally(throwable);
+                            }
+                            else {
+                                responseFuture.complete((Response) args[0]);
+                            }
+                            yield true;
+                        }
+                        case "isSuspended" -> !responseFuture.isDone();
+                        case "isCancelled", "isDone", "cancel", "setTimeout" -> false;
+                        default -> null;
+                    });
+            taskResource.getResults(taskId, OUT, 0, DataSize.of(1, Unit.MEGABYTE), null, asyncResponse);
+            Response response = responseFuture.get(10, SECONDS);
+            assertThat(response.getStatus()).isEqualTo(Response.Status.NO_CONTENT.getStatusCode());
+
+            sqlTaskManager.failAbandonedTasks();
+            TaskInfo failedInfo = pollTerminatingTaskInfoUntilDone(sqlTaskManager, sqlTaskManager.getTaskInfo(taskId));
+            assertThat(failedInfo.taskStatus().state()).isEqualTo(TaskState.FAILED);
+            assertThat(failedInfo.taskStatus().failures()).isNotEmpty();
+            assertThat(failedInfo.taskStatus().failures().getFirst().errorCode()).isEqualTo(ABANDONED_TASK.toErrorCode());
+        }
+        finally {
+            executorService.shutdownNow();
+            timeoutExecutor.shutdownNow();
         }
     }
 
