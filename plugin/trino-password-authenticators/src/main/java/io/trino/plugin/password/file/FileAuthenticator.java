@@ -14,6 +14,7 @@
 package io.trino.plugin.password.file;
 
 import com.google.inject.Inject;
+import io.airlift.log.Logger;
 import io.trino.spi.security.AccessDeniedException;
 import io.trino.spi.security.BasicPrincipal;
 import io.trino.spi.security.PasswordAuthenticator;
@@ -28,6 +29,8 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 public class FileAuthenticator
         implements PasswordAuthenticator
 {
+    private static final Logger log = Logger.get(FileAuthenticator.class);
+
     private final Supplier<PasswordStore> passwordStoreSupplier;
 
     @Inject
@@ -46,9 +49,11 @@ public class FileAuthenticator
     public Principal createAuthenticatedPrincipal(String user, String password)
     {
         if (!passwordStoreSupplier.get().authenticate(user, password)) {
+            log.debug("Authentication failed for user [%s]", user);
             throw new AccessDeniedException("Invalid credentials");
         }
 
+        log.debug("Authentication successful for user [%s]", user);
         return new BasicPrincipal(user);
     }
 }
