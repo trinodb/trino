@@ -647,9 +647,10 @@ primaryExpression
         (ON OVERFLOW listAggOverflowBehavior)? ')'
         (WITHIN GROUP '(' orderBy ')')
         filter? over?                                                                     #listagg
-    // Keep jsonConstructor before the functionCall alternatives: JSON is non-reserved,
-    // so JSON(x) matches both. ANTLR selects the first matching alternative.
+    // Keep jsonConstructor and vectorConstructor before the functionCall alternatives: JSON and
+    // VECTOR are non-reserved, so JSON(x) matches both. ANTLR selects the first matching alternative.
     | JSON '(' jsonValueExpression ')'                                                    #jsonConstructor
+    | VECTOR '(' expression ',' dimension=INTEGER_VALUE ',' type ')'                     #vectorConstructor
     | processingMode? qualifiedName '(' (label=identifier '.')? ASTERISK ')'
         filter? over?                                                                     #functionCall
     | processingMode? qualifiedName '(' (setQuantifier? argument (',' argument)*)?
@@ -1163,7 +1164,7 @@ nonReserved
     | SHOW | SIMPLE | SOME | STALE | START | STATS | SUBSET | SUBSTRING | SYMMETRIC | SYSTEM
     | TABLES | TABLESAMPLE | TEXT | TEXT_STRING | TIES | TIME | TIMESTAMP | TO | TRAILING | TRANSACTION | TRUNCATE | TRY_CAST | TYPE
     | UNBOUNDED | UNCOMMITTED | UNCONDITIONAL | UNIQUE | UNKNOWN | UNMATCHED | UNTIL | UPDATE | USE | USER | UTF16 | UTF32 | UTF8
-    | VALIDATE | VALUE | VERBOSE | VERSION | VIEW
+    | VALIDATE | VALUE | VECTOR | VERBOSE | VERSION | VIEW
     | WHILE | WINDOW | WITHIN | WITHOUT | WORK | WRAPPER | WRITE
     | YEAR
     | ZONE
@@ -1469,6 +1470,7 @@ UTF8: 'UTF8';
 VALIDATE: 'VALIDATE';
 VALUE: 'VALUE';
 VALUES: 'VALUES';
+VECTOR: 'VECTOR';
 VERBOSE: 'VERBOSE';
 VERSION: 'VERSION';
 VIEW: 'VIEW';

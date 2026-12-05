@@ -2710,6 +2710,20 @@ class AstBuilder
     }
 
     @Override
+    public Node visitVectorConstructor(SqlBaseParser.VectorConstructorContext context)
+    {
+        // VECTOR(value, dimension, coordinate_type) is CAST(value AS vector(dimension, coordinate_type))
+        NodeLocation location = getLocation(context);
+        DataType vectorType = new GenericDataType(
+                location,
+                new Identifier(location, "vector", false),
+                ImmutableList.of(
+                        new NumericParameter(getLocation(context.dimension), context.dimension.getText()),
+                        new TypeParameter((DataType) visit(context.type()))));
+        return new Cast(location, (Expression) visit(context.expression()), vectorType);
+    }
+
+    @Override
     public Node visitCurrentDate(SqlBaseParser.CurrentDateContext context)
     {
         return new CurrentDate(getLocation(context));
