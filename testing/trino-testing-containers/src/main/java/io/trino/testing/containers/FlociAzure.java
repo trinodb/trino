@@ -15,6 +15,7 @@ package io.trino.testing.containers;
 
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
+import org.testcontainers.containers.wait.strategy.WaitAllStrategy;
 import org.testcontainers.utility.DockerImageName;
 
 import java.io.IOException;
@@ -47,7 +48,10 @@ public final class FlociAzure
         withEnv("FLOCI_AZ_TLS_ENABLED", "true");
         withEnv("FLOCI_AZ_TLS_HTTPS_PORT", "0");
         addExposedPort(FLOCI_AZURE_PORT);
-        waitingFor(Wait.forHttp("/health").forPort(FLOCI_AZURE_PORT));
+        // The proxy can serve HTTP health checks before the HTTPS backend is listening.
+        waitingFor(new WaitAllStrategy()
+                .withStrategy(Wait.forLogMessage(".*Listening on: .*https://.*", 1))
+                .withStrategy(Wait.forHttp("/health").forPort(FLOCI_AZURE_PORT)));
     }
 
     public URI getEndpoint()
