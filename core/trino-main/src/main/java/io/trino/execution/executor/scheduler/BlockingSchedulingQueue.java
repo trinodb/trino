@@ -31,6 +31,9 @@ import static java.util.Objects.requireNonNull;
 /// Task updates are posted to a lock-free list and applied by whichever thread holds the queue
 /// lock, so posting an update never waits for the lock. After each batch of updates, the lock
 /// holder hands free slots to runnable tasks in fair order.
+///
+/// The queue is a [SchedulingNode] tree. Groups nest to any depth: a group's position in the tree
+/// is its path, and a task is a leaf below its innermost group.
 @ThreadSafe
 final class BlockingSchedulingQueue<G, T>
 {
@@ -42,45 +45,53 @@ final class BlockingSchedulingQueue<G, T>
     private final Lock lock = new ReentrantLock();
 
     @GuardedBy("lock")
-    private final SchedulingQueue<G, T> queue = new SchedulingQueue<>();
+    private final SchedulingNode<T> root = new SchedulingNode<>();
 
     private final ConcurrentLinkedQueue<Update<G, T>> updates = new ConcurrentLinkedQueue<>();
     private final Update<G, T> dispatchRequest = new Update<>(UpdateKind.DISPATCH, null, null, 0);
     private final Dispatcher<T> dispatcher;
     private final long expectedWeight;
+    // the chain of groups from the top-level ancestor down to the group
+    private final Function<G, List<?>> groupPath;
 
-    public BlockingSchedulingQueue(Dispatcher<T> dispatcher, long expectedWeight)
+    public BlockingSchedulingQueue(Dispatcher<T> dispatcher, long expectedWeight, Function<G, List<?>> groupPath)
     {
         this.dispatcher = requireNonNull(dispatcher, "dispatcher is null");
         this.expectedWeight = expectedWeight;
+        this.groupPath = requireNonNull(groupPath, "groupPath is null");
     }
 
     public void startGroup(G group)
     {
-        withLock(lockedQueue -> {
-            lockedQueue.startGroup(group);
+        withLock(lockedRoot -> {
+            lockedRoot.startGroup(groupPath(group));
             return null;
         });
     }
 
     public Set<T> finishGroup(G group)
     {
-        return withLock(lockedQueue -> lockedQueue.finishGroup(group));
+        return withLock(lockedRoot -> {
+            if (!lockedRoot.containsGroup(groupPath(group))) {
+                return ImmutableSet.of();
+            }
+            return lockedRoot.finishGroup(groupPath(group));
+        });
     }
 
     public Set<T> getTasks(G group)
     {
-        return withLock(lockedQueue -> {
-            if (!lockedQueue.containsGroup(group)) {
+        return withLock(lockedRoot -> {
+            if (!lockedRoot.containsGroup(groupPath(group))) {
                 return ImmutableSet.of();
             }
-            return lockedQueue.getTasks(group);
+            return lockedRoot.getTasks(groupPath(group));
         });
     }
 
     public Set<T> finishAll()
     {
-        return withLock(SchedulingQueue::finishAll);
+        return withLock(SchedulingNode::finishAll);
     }
 
     /// Make the task runnable. A task whose group is gone is passed to [Dispatcher#reject].
@@ -101,6 +112,49 @@ final class BlockingSchedulingQueue<G, T>
         post(new Update<>(UpdateKind.FINISH, group, task, deltaWeight));
     }
 
+    public long weightOf(G group, T task)
+    {
+        return withLock(lockedRoot -> {
+            if (!lockedRoot.containsGroup(groupPath(group))) {
+                // The group may have been removed (and the task cancelled) concurrently.
+                return 0L;
+            }
+            return lockedRoot.weightOf(leafPath(group, task));
+        });
+    }
+
+    /// The group's own virtual runtime — how far fair order has deferred it. A missing group (removed
+    /// concurrently, or a producer that never scheduled a split) sorts last.
+    public long groupWeightOf(G group)
+    {
+        return withLock(lockedRoot -> {
+            if (!lockedRoot.containsGroup(groupPath(group))) {
+                return Long.MIN_VALUE;
+            }
+            return lockedRoot.weightOf(groupPath(group));
+        });
+    }
+
+    public void boost(G group, long rank)
+    {
+        withLock(lockedRoot -> {
+            if (lockedRoot.containsGroup(groupPath(group))) {
+                lockedRoot.setBoost(groupPath(group), rank);
+            }
+            return null;
+        });
+    }
+
+    public void unboost(G group)
+    {
+        withLock(lockedRoot -> {
+            if (lockedRoot.containsGroup(groupPath(group))) {
+                lockedRoot.clearBoost(groupPath(group));
+            }
+            return null;
+        });
+    }
+
     /// Hand free slots to runnable tasks.
     public void dispatch()
     {
@@ -110,7 +164,7 @@ final class BlockingSchedulingQueue<G, T>
     @Override
     public String toString()
     {
-        return withLock(SchedulingQueue::toString);
+        return withLock(SchedulingNode::toString);
     }
 
     private void post(Update<G, T> update)
@@ -121,7 +175,7 @@ final class BlockingSchedulingQueue<G, T>
 
     /// Pending updates are applied first, so the action sees every update posted before the call.
     /// A pending update for a group the action removes is rejected when it is applied.
-    private <R> R withLock(Function<SchedulingQueue<G, T>, R> action)
+    private <R> R withLock(Function<SchedulingNode<T>, R> action)
     {
         Handoff<T> handoff = new Handoff<>();
         lock.lock();
@@ -130,7 +184,7 @@ final class BlockingSchedulingQueue<G, T>
                 applyBatchLocked(handoff);
             }
             try {
-                return action.apply(queue);
+                return action.apply(root);
             }
             finally {
                 // tasks the action removes are not handed a slot
@@ -186,24 +240,24 @@ final class BlockingSchedulingQueue<G, T>
     {
         switch (update.kind()) {
             case ENQUEUE -> {
-                if (queue.containsGroup(update.group())) {
-                    queue.enqueue(update.group(), update.task(), update.deltaWeight());
+                if (root.containsGroup(groupPath(update.group()))) {
+                    root.enqueue(leafPath(update.group(), update.task()), update.deltaWeight());
                 }
                 else {
                     handoff.reject(update.task());
                 }
             }
             case BLOCK -> {
-                if (queue.containsGroup(update.group())) {
-                    queue.block(update.group(), update.task(), update.deltaWeight());
+                if (root.containsGroup(groupPath(update.group()))) {
+                    root.block(leafPath(update.group(), update.task()), update.deltaWeight());
                 }
                 else {
                     handoff.reject(update.task());
                 }
             }
             case FINISH -> {
-                if (queue.containsGroup(update.group())) {
-                    queue.finish(update.group(), update.task(), update.deltaWeight());
+                if (root.containsGroup(groupPath(update.group()))) {
+                    root.finish(leafPath(update.group(), update.task()), update.deltaWeight());
                 }
             }
             case DISPATCH -> {}
@@ -214,8 +268,8 @@ final class BlockingSchedulingQueue<G, T>
     @GuardedBy("lock")
     private void dispatchLocked(Handoff<T> handoff)
     {
-        while (queue.peek() != null && dispatcher.tryReserve()) {
-            handoff.start(queue.dequeue(expectedWeight));
+        while (root.peek() != null && dispatcher.tryReserve()) {
+            handoff.start(root.dequeue(expectedWeight));
         }
     }
 
@@ -243,6 +297,18 @@ final class BlockingSchedulingQueue<G, T>
                 }
             }
         }
+    }
+
+    private List<Object> groupPath(G group)
+    {
+        return new ArrayList<>(groupPath.apply(group));
+    }
+
+    private List<Object> leafPath(G group, T task)
+    {
+        List<Object> path = groupPath(group);
+        path.add(task);
+        return path;
     }
 
     /// Tasks to start or reject once the queue lock is released.
