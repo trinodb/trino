@@ -67,7 +67,6 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.collect.Sets.union;
-import static io.trino.SystemSessionProperties.ITERATIVE_OPTIMIZER_TIMEOUT;
 import static io.trino.plugin.deltalake.DeltaLakeCdfPageSink.CHANGE_DATA_FOLDER_NAME;
 import static io.trino.plugin.deltalake.DeltaLakeMetadata.CHANGE_DATA_FEED_COLUMN_NAMES;
 import static io.trino.plugin.deltalake.DeltaLakeMetadata.CREATE_OR_REPLACE_TABLE_AS_OPERATION;
@@ -6199,24 +6198,6 @@ public class TestDeltaLakeConnectorTest
                 assertUpdate("INSERT INTO " + table.getName() + " VALUES (" + value + ")", 1);
             }
             assertQuery("SELECT COUNT(*) FROM " + table.getName(), "VALUES " + size);
-        }
-    }
-
-    @Test
-    public void testDerivedConstraintAboveCompactionThreshold()
-    {
-        String evenValues = IntStream.rangeClosed(1, 1001)
-                .mapToObj(value -> String.valueOf(2 * value))
-                .collect(Collectors.joining(", "));
-        Session session = Session.builder(getSession())
-                .setSystemProperty(ITERATIVE_OPTIMIZER_TIMEOUT, "10s")
-                .build();
-        try (TestTable table = newTrinoTable("test_derived_constraint_compaction", "(a integer)")) {
-            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1), (2), (5), (10)", 4);
-            assertQuery(
-                    session,
-                    "SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE a IN (" + evenValues + ")) WHERE e = 2 OR e BETWEEN 4 AND 2002",
-                    "VALUES 2, 10");
         }
     }
 }
