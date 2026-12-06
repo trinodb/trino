@@ -95,12 +95,12 @@ public class TestEvaluateIsNull
         assertThat(optimize(new IsNull(comparison(EQUAL, new Row(ImmutableList.of(new Reference(BIGINT, "a"))), new Row(ImmutableList.of(new Constant(BIGINT, 1L)))))))
                 .isEqualTo(Optional.empty());
 
-        assertThat(optimize(new IsNull(new In(new Constant(BIGINT, 1L), ImmutableList.of(new Constant(BIGINT, 2L), new Constant(BIGINT, 3L))))))
+        assertThat(optimize(new IsNull(new In(new Constant(BIGINT, 1L), new Array(BIGINT, ImmutableList.of(new Constant(BIGINT, 2L), new Constant(BIGINT, 3L)))))))
                 .isEqualTo(Optional.of(FALSE));
 
         assertThat(optimize(new IsNull(new In(
                 new Row(ImmutableList.of(new Reference(BIGINT, "a"))),
-                ImmutableList.of(new Row(ImmutableList.of(new Constant(BIGINT, 1L))), new Row(ImmutableList.of(new Constant(BIGINT, 2L))))))))
+                new Array(RowType.anonymousRow(BIGINT), ImmutableList.of(new Row(ImmutableList.of(new Constant(BIGINT, 1L))), new Row(ImmutableList.of(new Constant(BIGINT, 2L)))))))))
                 .isEqualTo(Optional.empty());
 
         assertThat(optimize(new IsNull(comparison(IDENTICAL, new Reference(BIGINT, "a"), new Reference(BIGINT, "b")))))
