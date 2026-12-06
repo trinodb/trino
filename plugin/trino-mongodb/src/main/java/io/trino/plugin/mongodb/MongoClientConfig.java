@@ -25,12 +25,14 @@ import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 @DefunctConfig({"mongodb.connection-per-host", "mongodb.socket-keep-alive", "mongodb.seeds", "mongodb.credentials"})
 public class MongoClientConfig
 {
     private String schemaCollection = "_schema";
+    private Duration tableCacheTtl = new Duration(1, MINUTES);
     private boolean caseInsensitiveNameMatching;
     private String connectionUrl;
 
@@ -64,6 +66,21 @@ public class MongoClientConfig
     public MongoClientConfig setSchemaCollection(String schemaCollection)
     {
         this.schemaCollection = schemaCollection;
+        return this;
+    }
+
+    @MinDuration("0ms")
+    @NotNull
+    public Duration getTableCacheTtl()
+    {
+        return tableCacheTtl;
+    }
+
+    @Config("mongodb.table-cache-ttl")
+    @ConfigDescription("Duration to cache MongoDB table definitions")
+    public MongoClientConfig setTableCacheTtl(Duration tableCacheTtl)
+    {
+        this.tableCacheTtl = tableCacheTtl;
         return this;
     }
 
