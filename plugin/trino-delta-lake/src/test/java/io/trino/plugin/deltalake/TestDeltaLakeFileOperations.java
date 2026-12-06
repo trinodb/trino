@@ -240,6 +240,85 @@ public class TestDeltaLakeFileOperations
     }
 
     @Test
+    public void testSelfJoinStatistics()
+    {
+        assertUpdate("CREATE TABLE test_self_join_statistics(name varchar, age integer, id varchar) WITH (checkpoint_interval = 2)");
+        assertUpdate("INSERT INTO test_self_join_statistics VALUES ('a', 1, 'id1'), ('b', 2, 'id2')", 2);
+        assertUpdate("INSERT INTO test_self_join_statistics VALUES ('c', 3, 'id3')", 1);
+
+        assertFileSystemAccesses(
+                "EXPLAIN SELECT t1.name, t1.age FROM test_self_join_statistics t1 JOIN test_self_join_statistics t2 ON t1.id = t2.id",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.length"), 2)
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.newInput"), 2)
+                        .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.newStream"))
+                        .build());
+
+        assertFileSystemAccesses(
+                "EXPLAIN SELECT t1.age FROM test_self_join_statistics t1 JOIN test_self_join_statistics t2 ON t1.id = t2.id WHERE t2.age > 0",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.length"), 3)
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.newInput"), 3)
+                        .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.newStream"))
+                        .build());
+        assertUpdate("DROP TABLE test_self_join_statistics");
+    }
+
+    @Test
+    public void testShowStatsReusesCachedStatistics()
+    {
+        assertUpdate("CREATE TABLE test_show_stats_cache(key varchar, data varchar) WITH (checkpoint_interval = 2)");
+        assertUpdate("INSERT INTO test_show_stats_cache(key, data) VALUES ('p1', '1-abc'), ('p1', '1-def'), ('p2', '2-abc'), ('p2', '2-def')", 4);
+        assertUpdate("INSERT INTO test_show_stats_cache(key, data) VALUES ('p1', '1-baz'), ('p2', '2-baz')", 2);
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => 'test_show_stats_cache')");
+        getQueryRunner().execute("SHOW STATS FOR test_show_stats_cache");
+        assertFileSystemAccessesWithoutFlush(
+                getSession(),
+                "SHOW STATS FOR test_show_stats_cache",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .build());
+
+        assertUpdate("INSERT INTO test_show_stats_cache(key, data) VALUES ('p3', '3-abc')", 1);
+        assertFileSystemAccessesWithoutFlush(
+                getSession(),
+                "SHOW STATS FOR test_show_stats_cache",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.newStream"))
+                        .add(new FileOperation(CHECKSUM, "00000000000000000003.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000004.json", "InputFile.length"))
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.length"), 2)
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.newInput"), 2)
+                        .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.newStream"))
+                        .build());
+
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => 'test_show_stats_cache')");
+        assertFileSystemAccessesWithoutFlush(
+                getSession(),
+                "SHOW STATS FOR test_show_stats_cache",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.newStream"))
+                        .add(new FileOperation(CHECKSUM, "00000000000000000003.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000004.json", "InputFile.length"))
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.length"), 2)
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.newInput"), 2)
+                        .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.newStream"))
+                        .build());
+        assertUpdate("DROP TABLE test_show_stats_cache");
+    }
+
+    @Test
     public void testReadTableCheckpointInterval()
     {
         assertUpdate("DROP TABLE IF EXISTS test_read_checkpoint");
