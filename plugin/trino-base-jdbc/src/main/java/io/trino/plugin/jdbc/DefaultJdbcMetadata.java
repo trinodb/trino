@@ -255,7 +255,7 @@ public class DefaultJdbcMetadata
                 unsupported.put(column, pushdownResult.getRemainingFilter());
             }
 
-            newDomain = TupleDomain.withColumnDomains(supported);
+            newDomain = TupleDomain.withColumnDomains(supported).intersect(oldDomain);
             remainingFilter = TupleDomain.withColumnDomains(unsupported);
 
             if (isComplexExpressionPushdown(session)) {

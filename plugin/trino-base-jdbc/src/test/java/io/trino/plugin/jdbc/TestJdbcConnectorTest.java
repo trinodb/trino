@@ -30,7 +30,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Properties;
+import java.util.stream.IntStream;
 
+import static io.trino.SystemSessionProperties.ITERATIVE_OPTIMIZER_TIMEOUT;
 import static io.trino.plugin.jdbc.H2QueryRunner.createH2QueryRunner;
 import static io.trino.plugin.jdbc.TypeHandlingJdbcSessionProperties.UNSUPPORTED_TYPE_HANDLING;
 import static io.trino.plugin.jdbc.UnsupportedTypeHandling.CONVERT_TO_VARCHAR;
@@ -39,6 +41,7 @@ import static io.trino.spi.StandardErrorCode.AMBIGUOUS_COLUMN_NAME;
 import static io.trino.spi.connector.ConnectorMetadata.MODIFYING_ROWS_MESSAGE;
 import static java.lang.String.format;
 import static java.util.Locale.ENGLISH;
+import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.abort;
@@ -393,5 +396,23 @@ public class TestJdbcConnectorTest
     protected OptionalInt maxTableNameLength()
     {
         return OptionalInt.of(256);
+    }
+
+    @Test
+    public void testDerivedConstraintAboveCompactionThreshold()
+    {
+        String evenValues = IntStream.rangeClosed(1, 1001)
+                .mapToObj(value -> String.valueOf(2 * value))
+                .collect(joining(", "));
+        Session session = Session.builder(getSession())
+                .setSystemProperty(ITERATIVE_OPTIMIZER_TIMEOUT, "10s")
+                .build();
+        try (TestTable table = newTrinoTable("test_derived_constraint_compaction", "(a integer)")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1), (2), (5), (10)", 4);
+            assertQuery(
+                    session,
+                    "SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE a IN (" + evenValues + ")) WHERE e = 2 OR e BETWEEN 4 AND 2002",
+                    "VALUES 2, 10");
+        }
     }
 }
