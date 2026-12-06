@@ -25,6 +25,7 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeTemplate;
 import io.trino.spi.type.TypeTemplates;
+import io.trino.spi.type.VectorType;
 import io.trino.sql.analyzer.TypeDescriptorProvider;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -39,6 +40,7 @@ import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.HyperLogLogType.HYPER_LOG_LOG;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.TinyintType.TINYINT;
@@ -47,6 +49,7 @@ import static io.trino.spi.type.TypeDescriptor.functionType;
 import static io.trino.spi.type.TypeDescriptor.mapType;
 import static io.trino.spi.type.TypeDescriptor.rowType;
 import static io.trino.spi.type.TypeParameter.anonymousField;
+import static io.trino.spi.type.TypeTemplates.argument;
 import static io.trino.spi.type.TypeTemplates.numericVariable;
 import static io.trino.spi.type.TypeTemplates.type;
 import static io.trino.spi.type.TypeTemplates.typeVariable;
@@ -128,6 +131,49 @@ public class TestSignatureBinder
                 .withCoercion()
                 .produces(new BindingsBuilder()
                         .setNumericVariable("p", 20L)
+                        .build());
+    }
+
+    @Test
+    void testBindMixedLiteralAndTypeParameters()
+    {
+        TypeTemplate vectorType = type("vector", argument(numericVariable("n")), argument(typeVariable("T")));
+
+        Signature function = functionSignature()
+                .returnType(BOOLEAN)
+                .argumentType(vectorType)
+                .argumentType(vectorType)
+                .typeVariable("T")
+                .build();
+
+        assertThat(function)
+                .boundTo(new VectorType(3, REAL), new VectorType(3, REAL))
+                .produces(new BindingsBuilder()
+                        .setNumericVariable("n", 3L)
+                        .setTypeVariable("T", REAL)
+                        .build());
+
+        assertThat(function)
+                .boundTo(new VectorType(3, REAL), new VectorType(4, REAL))
+                .fails();
+
+        assertThat(function)
+                .boundTo(new VectorType(3, REAL), new VectorType(3, DOUBLE))
+                .fails();
+
+        Signature cast = functionSignature()
+                .returnType(vectorType)
+                .argumentType(TypeTemplates.arrayType(typeVariable("F")))
+                .typeVariable("F")
+                .typeVariable("T")
+                .build();
+
+        assertThat(cast)
+                .boundTo(ImmutableList.of(new ArrayType(INTEGER)), new VectorType(2, REAL))
+                .produces(new BindingsBuilder()
+                        .setNumericVariable("n", 2L)
+                        .setTypeVariable("F", INTEGER)
+                        .setTypeVariable("T", REAL)
                         .build());
     }
 

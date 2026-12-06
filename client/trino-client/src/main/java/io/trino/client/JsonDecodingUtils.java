@@ -69,6 +69,7 @@ import static io.trino.client.ClientStandardTypes.UUID;
 import static io.trino.client.ClientStandardTypes.VARBINARY;
 import static io.trino.client.ClientStandardTypes.VARCHAR;
 import static io.trino.client.ClientStandardTypes.VARIANT;
+import static io.trino.client.ClientStandardTypes.VECTOR;
 import static io.trino.client.JsonIterators.createJsonFactory;
 import static java.lang.String.format;
 import static java.util.Collections.unmodifiableList;
@@ -130,7 +131,9 @@ public final class JsonDecodingUtils
             case VARIANT:
                 return supportsVariantBinary ? VARIANT_BINARY_DECODER : VARIANT_JSON_DECODER;
             case ARRAY:
-                return new ArrayDecoder(signature, supportsVariantBinary);
+                return new ArrayDecoder(createTypeDecoder(signature.getArgumentsAsTypeSignatures().get(0), supportsVariantBinary));
+            case VECTOR:
+                return new ArrayDecoder(createTypeDecoder(signature.getArguments().get(1).getTypeSignature(), supportsVariantBinary));
             case MAP:
                 return new MapDecoder(signature, supportsVariantBinary);
             case ROW:
@@ -370,11 +373,9 @@ public final class JsonDecodingUtils
     {
         private final TypeDecoder typeDecoder;
 
-        public ArrayDecoder(ClientTypeSignature signature, boolean supportsVariantBinary)
+        public ArrayDecoder(TypeDecoder typeDecoder)
         {
-            requireNonNull(signature, "signature is null");
-            checkArgument(signature.getRawType().equals(ARRAY), "not an array type signature: %s", signature);
-            this.typeDecoder = createTypeDecoder(signature.getArgumentsAsTypeSignatures().get(0), supportsVariantBinary);
+            this.typeDecoder = requireNonNull(typeDecoder, "typeDecoder is null");
         }
 
         @Override

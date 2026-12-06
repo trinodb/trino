@@ -143,6 +143,21 @@ public class TestMemoryConnectorTest
     }
 
     @Test
+    void testVectorType()
+    {
+        try (TestTable table = newTrinoTable("test_vector", "(id integer, v vector(3, real))")) {
+            assertThat(computeScalar("SELECT data_type FROM information_schema.columns WHERE table_name = '%s' AND column_name = 'v'".formatted(table.getName())))
+                    .isEqualTo("vector(3, real)");
+
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, vector('[1, 2.5, -3]', 3, real)), (2, NULL)", 2);
+            assertThat(query("SELECT id FROM " + table.getName() + " WHERE v = vector('[1, 2.5, -3]', 3, real)"))
+                    .matches("VALUES 1");
+            assertThat(query("SELECT id FROM " + table.getName() + " WHERE v IS NULL"))
+                    .matches("VALUES 2");
+        }
+    }
+
+    @Test
     public void testCustomMetricsScanFilter()
     {
         Metrics metrics = collectCustomMetrics("SELECT partkey FROM part WHERE partkey % 1000 > 0");
