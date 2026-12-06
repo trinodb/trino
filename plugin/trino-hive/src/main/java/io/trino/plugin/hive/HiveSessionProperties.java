@@ -113,6 +113,8 @@ public final class HiveSessionProperties
     private static final String PROPAGATE_TABLE_SCAN_SORTING_PROPERTIES = "propagate_table_scan_sorting_properties";
     private static final String STATISTICS_ENABLED = "statistics_enabled";
     private static final String PARTITION_STATISTICS_SAMPLE_SIZE = "partition_statistics_sample_size";
+    private static final String FILE_METADATA_STATISTICS_ENABLED = "file_metadata_statistics_enabled";
+    private static final String FILE_METADATA_STATISTICS_MAX_FILES = "file_metadata_statistics_max_files";
     private static final String IGNORE_CORRUPTED_STATISTICS = "ignore_corrupted_statistics";
     private static final String COLLECT_COLUMN_STATISTICS_ON_WRITE = "collect_column_statistics_on_write";
     private static final String OPTIMIZE_MISMATCHED_BUCKET_COUNT = "optimize_mismatched_bucket_count";
@@ -470,6 +472,16 @@ public final class HiveSessionProperties
                         PARTITION_STATISTICS_SAMPLE_SIZE,
                         "Maximum sample size of the partitions column statistics",
                         hiveConfig.getPartitionStatisticsSampleSize(),
+                        false),
+                booleanProperty(
+                        FILE_METADATA_STATISTICS_ENABLED,
+                        "Derive statistics missing from the metastore from Parquet and ORC file footers",
+                        hiveConfig.isFileMetadataStatisticsEnabled(),
+                        false),
+                integerProperty(
+                        FILE_METADATA_STATISTICS_MAX_FILES,
+                        "Maximum number of file footers read to derive statistics for a table",
+                        hiveConfig.getFileMetadataStatisticsMaxFiles(),
                         false),
                 booleanProperty(
                         IGNORE_CORRUPTED_STATISTICS,
@@ -848,6 +860,20 @@ public final class HiveSessionProperties
             throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be greater than 0: %s", PARTITION_STATISTICS_SAMPLE_SIZE, size));
         }
         return size;
+    }
+
+    public static boolean isFileMetadataStatisticsEnabled(ConnectorSession session)
+    {
+        return session.getProperty(FILE_METADATA_STATISTICS_ENABLED, Boolean.class);
+    }
+
+    public static int getFileMetadataStatisticsMaxFiles(ConnectorSession session)
+    {
+        int maxFiles = session.getProperty(FILE_METADATA_STATISTICS_MAX_FILES, Integer.class);
+        if (maxFiles < 1) {
+            throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be greater than 0: %s", FILE_METADATA_STATISTICS_MAX_FILES, maxFiles));
+        }
+        return maxFiles;
     }
 
     public static boolean isIgnoreCorruptedStatistics(ConnectorSession session)
