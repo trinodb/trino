@@ -94,6 +94,7 @@ jobs:
       docs: ${{ steps.filter.outputs.docs }}
       non_docs: ${{ steps.filter.outputs.non_docs }}
       maven: ${{ steps.filter.outputs.maven }}
+      root-pom-impacted-modules: ${{ steps.root-pom.outputs.modules }}
     steps:
       # The filter lists changed files with the GitHub API for pull requests, but needs a checkout for merge queue runs
       - uses: actions/checkout@v7.0.1
@@ -114,6 +115,26 @@ jobs:
               - 'mvnw'
               - '**/pom.xml'
               - '.github/**'
+            root_pom: 'pom.xml'
+      - uses: actions/checkout@v7.0.1
+        if: steps.filter.outputs.root_pom == 'true'
+        with:
+          fetch-depth: 0 # checkout all commits to be able to determine merge base
+          persist-credentials: false
+      - uses: $/.github/actions/setup
+        if: steps.filter.outputs.root_pom == 'true'
+        timeout-minutes: 15
+        with:
+          cache: restore
+      - name: Find modules impacted by root pom.xml changes
+        id: root-pom
+        if: steps.filter.outputs.root_pom == 'true'
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref || github.event.repository.default_branch }}
+        run: |
+          export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
+          .github/bin/root-pom-impacted-modules.py -v --base "refs/remotes/origin/${BASE_REF}" -o root-pom-impacted-modules.json
+          echo "modules=$(jq -c . root-pom-impacted-modules.json)" >> "${GITHUB_OUTPUT}"
 
   maven-checks:
     permissions:
@@ -335,6 +356,7 @@ jobs:
         timeout-minutes: 15
         with:
           cache: restore
+          root-pom-impacted-modules: ${{ needs.path-filters.outputs.root-pom-impacted-modules }}
           cleanup-node: true # fix "No space left on device" error
       - name: Maven Install
         run: |
@@ -374,6 +396,7 @@ jobs:
         timeout-minutes: 15
         with:
           cache: restore
+          root-pom-impacted-modules: ${{ needs.path-filters.outputs.root-pom-impacted-modules }}
           cleanup-node: 'true'
       - name: Maven Install
         run: |
@@ -424,6 +447,7 @@ jobs:
         timeout-minutes: 15
         with:
           cache: restore
+          root-pom-impacted-modules: ${{ needs.path-filters.outputs.root-pom-impacted-modules }}
           cleanup-node: true
       - name: Maven Install
         run: |
@@ -525,6 +549,7 @@ jobs:
         timeout-minutes: 15
         with:
           cache: restore
+          root-pom-impacted-modules: ${{ needs.path-filters.outputs.root-pom-impacted-modules }}
       - name: Update PR check
         uses: $/.github/actions/update-check
         if: >-
@@ -571,7 +596,7 @@ jobs:
       issues: write # to comment on the PR for test-with-secrets runs (update-check)
       pull-requests: write # commenting on a PR is governed by this permission, not issues (update-check)
     runs-on: 'ubuntu-latest'
-    needs: build-test-matrix
+    needs: [path-filters, build-test-matrix]
     if: needs.build-test-matrix.outputs.matrix != '{}'
     strategy:
       fail-fast: ${{ github.event_name == 'merge_group' }}
@@ -594,6 +619,7 @@ jobs:
         timeout-minutes: 15
         with:
           cache: restore
+          root-pom-impacted-modules: ${{ needs.path-filters.outputs.root-pom-impacted-modules }}
           cleanup-node: ${{ format('{0}', matrix.modules == 'plugin/trino-singlestore' || matrix.modules == 'plugin/trino-exasol' || matrix.modules == 'plugin/trino-oracle' || matrix.modules == 'plugin/trino-iceberg' || matrix.modules == 'plugin/trino-lakehouse') }}
       - name: Maven Install
         run: |
@@ -920,6 +946,7 @@ jobs:
         timeout-minutes: 15
         with:
           cache: restore
+          root-pom-impacted-modules: ${{ needs.path-filters.outputs.root-pom-impacted-modules }}
           cleanup-node: true
       - name: Maven Install
         run: |
@@ -936,7 +963,7 @@ jobs:
           # Changes outside any module are logged as trino-root. GIB writes no file when it is disabled.
           $MAVEN validate ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -pl '!:trino-docs' \
             -Dgib.buildDownstream=false -Dgib.buildUpstream=false \
-            '-Dgib.excludePathsMatching=(?!testing/trino-product-tests/).*/src/test/.*' \
+            "-Dgib.excludePathsMatching=(?!testing/trino-product-tests/).*/src/test/.*${GIB_EXCLUDE_ROOT_POM:+|${GIB_EXCLUDE_ROOT_POM}}" \
             -Dgib.logImpactedGavTo=gib-changed.log
       - name: Build Trino Docker image for product tests
         run: |
