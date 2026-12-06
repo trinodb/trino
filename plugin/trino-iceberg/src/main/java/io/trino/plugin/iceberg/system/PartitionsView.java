@@ -91,8 +91,6 @@ public final class PartitionsView
             dataAggregationSql = "";
         }
 
-        // $partitions aggregates data files only, mirroring Apache Iceberg's PartitionsTable:
-        // delete files must not inflate record_count, file_count, total_size or the data metrics
         String viewSql =
                 """
                 SELECT %s SUM(record_count) AS record_count, COUNT(*) AS file_count, SUM(file_size_in_bytes) AS total_size%s
