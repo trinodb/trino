@@ -213,6 +213,7 @@ public class TestBlockingSchedulingQueue
     public void testReadAppliesPendingUpdates()
             throws Exception
     {
+        int pendingUpdates = 200;
         CountDownLatch lockReleased = new CountDownLatch(1);
         CountDownLatch finishStart = new CountDownLatch(1);
         TestingDispatcher dispatcher = new TestingDispatcher(1)
@@ -231,24 +232,61 @@ public class TestBlockingSchedulingQueue
         ExecutorService executor = newSingleThreadExecutor(daemonThreadsNamed("lock-holder"));
         try {
             dispatcher.holdLockOnNextReserve();
-            Future<?> lockHolder = executor.submit(() -> queue.enqueue("G1", "T1", 1));
+            Future<?> lockHolder = executor.submit(() -> queue.enqueue("G1", "T0", 0));
             dispatcher.awaitLockHeld();
 
-            // the lock holder is the only thread that can apply this update
-            queue.enqueue("G1", "T2", 2);
+            // the lock holder is the only thread that can apply these updates
+            for (int task = 1; task <= pendingUpdates; task++) {
+                queue.enqueue("G1", "T" + task, task);
+            }
             dispatcher.releaseLock();
             lockReleased.await();
 
-            assertThat(queue.getTasks("G1")).containsExactlyInAnyOrder("T1", "T2");
+            List<String> expected = IntStream.rangeClosed(0, pendingUpdates)
+                    .mapToObj(task -> "T" + task)
+                    .collect(toImmutableList());
+            assertEqualsIgnoreOrder(queue.getTasks("G1"), expected);
 
             finishStart.countDown();
             lockHolder.get();
-            assertThat(dispatcher.started()).containsExactly("T1");
+            assertThat(dispatcher.started()).containsExactly("T0");
             assertThat(dispatcher.freeSlots()).isEqualTo(0);
         }
         finally {
             dispatcher.releaseLock();
             finishStart.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testReadAppliesUpdatesPostedWhileItHoldsLock()
+            throws Exception
+    {
+        TestingDispatcher dispatcher = new TestingDispatcher(0);
+        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1);
+        queue.startGroup("G1");
+        queue.enqueue("G1", "T1", 1);
+
+        ExecutorService executor = newSingleThreadExecutor(daemonThreadsNamed("reader"));
+        try {
+            dispatcher.addSlot();
+            dispatcher.holdLockOnNextReserve();
+            Future<?> reader = executor.submit(() -> queue.getTasks("G1"));
+            dispatcher.awaitLockHeld();
+
+            // the reader is the only thread that can apply this update
+            dispatcher.addSlot();
+            queue.enqueue("G1", "T2", 2);
+            dispatcher.releaseLock();
+            reader.get();
+
+            assertThat(dispatcher.started()).containsExactly("T1", "T2");
+            assertThat(dispatcher.freeSlots()).isEqualTo(0);
+        }
+        finally {
+            dispatcher.releaseLock();
             executor.shutdownNow();
         }
     }
