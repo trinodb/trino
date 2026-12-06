@@ -180,6 +180,31 @@ public abstract class BaseIcebergSystemTables
     }
 
     @Test
+    public void testPartitionsTableAfterPositionDelete()
+    {
+        for (int formatVersion : ImmutableList.of(2, 3)) {
+            try (TestTable table = newTrinoTable(
+                    "test_partitions_position_delete",
+                    "(id INTEGER, p INTEGER) WITH (format_version = %d, partitioning = ARRAY['p'])".formatted(formatVersion))) {
+                assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 10), (2, 10)", 2);
+                assertUpdate("DELETE FROM " + table.getName() + " WHERE id = 1", 1);
+
+                // The position delete file (a deletion vector for format version 3) and its records
+                // must not be counted in $partitions, also not in the per-partition aggregation
+                MaterializedResult result = computeActual(
+                        "SELECT partition, record_count, file_count, total_size FROM \"" + table.getName() + "$partitions\"");
+                assertThat(result.getRowCount()).isEqualTo(1);
+                MaterializedRow row = result.getMaterializedRows().get(0);
+                assertThat(((MaterializedRow) row.getField(0)).getField(0)).isEqualTo(10);
+                assertThat(row.getField(1)).isEqualTo(2L);
+                assertThat(row.getField(2)).isEqualTo(1L);
+                assertThat(row.getField(3)).isEqualTo(computeScalar(
+                        "SELECT sum(file_size_in_bytes) FROM \"" + table.getName() + "$files\" WHERE content = " + FileContent.DATA.id()));
+            }
+        }
+    }
+
+    @Test
     public void testPartitionsTableWithNan()
     {
         assertQuery("SELECT count(*) FROM test_schema.test_table_nan", "VALUES 6");
