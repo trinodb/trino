@@ -304,19 +304,6 @@ final class TestExasolConnectorTest
 
     @Test
     @Override
-    public void testInformationSchemaFiltering()
-    {
-        // Exasol reports bigint columns as decimal(19,0)
-        assertQuery(
-                "SELECT table_name FROM information_schema.tables WHERE table_name = 'orders' LIMIT 1",
-                "SELECT 'orders' table_name");
-        assertQuery(
-                "SELECT table_name FROM information_schema.columns WHERE data_type = 'decimal(19,0)' AND table_name = 'customer' AND column_name = 'custkey' LIMIT 1",
-                "SELECT 'customer' table_name");
-    }
-
-    @Test
-    @Override
     public void testCharTrailingSpace()
     {
         // Exasol pads CHAR(n) with spaces

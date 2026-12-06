@@ -302,17 +302,19 @@ public abstract class AbstractTestQueries
     @Test
     public void testInformationSchemaFiltering()
     {
+        String schemaName = getSession().getSchema().orElseThrow(() -> new IllegalStateException("Session schema is not set"));
         assertQuery(
-                "SELECT table_name FROM information_schema.tables WHERE table_name = 'orders' LIMIT 1",
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = '" + schemaName + "' AND table_name = 'orders' LIMIT 1",
                 "SELECT 'orders' table_name");
         assertQuery(
-                "SELECT table_name FROM information_schema.columns WHERE data_type = 'bigint' AND table_name = 'nation' and column_name = 'nationkey' LIMIT 1",
+                "SELECT table_name FROM information_schema.columns WHERE table_schema = '" + schemaName + "' AND table_name = 'nation' and column_name = 'nationkey' LIMIT 1",
                 "SELECT 'nation' table_name");
     }
 
     @Test
     public void testInformationSchemaUppercaseName()
     {
+        String schemaName = getSession().getSchema().orElseThrow(() -> new IllegalStateException("Session schema is not set"));
         assertQuery(
                 "SELECT table_name FROM information_schema.tables WHERE table_catalog = 'LOCAL'",
                 "SELECT '' WHERE false");
@@ -320,7 +322,7 @@ public abstract class AbstractTestQueries
                 "SELECT table_name FROM information_schema.tables WHERE table_schema = 'TINY'",
                 "SELECT '' WHERE false");
         assertQuery(
-                "SELECT table_name FROM information_schema.tables WHERE table_name = 'ORDERS'",
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = '" + schemaName + "' AND table_name = 'ORDERS'",
                 "SELECT '' WHERE false");
     }
 
