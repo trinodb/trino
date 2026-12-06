@@ -132,6 +132,7 @@ import static io.trino.type.JoniRegexpType.JONI_REGEXP;
 import static io.trino.type.LikeFunctions.LIKE_FUNCTION_NAME;
 import static io.trino.type.LikeFunctions.LIKE_PATTERN_FUNCTION_NAME;
 import static io.trino.type.LikePatternType.LIKE_PATTERN;
+import static io.trino.type.collation.Collations.hasNonDefaultCollation;
 import static java.util.Objects.requireNonNull;
 
 public final class ConnectorExpressionTranslator
@@ -171,7 +172,19 @@ public final class ConnectorExpressionTranslator
             Expression expression,
             Set<String> columnNames)
     {
-        SqlToConnectorExpressionTranslator translator = new SqlToConnectorExpressionTranslator(session);
+        return translateConjuncts(session, expression, columnNames, false);
+    }
+
+    /// As [#translateConjuncts(Session,Expression,Set)], also translating comparisons of
+    /// collated strings when `collatedPredicates`, for a connector with
+    /// [io.trino.spi.connector.ConnectorCapabilities#COLLATED_PREDICATES].
+    public static ConnectorExpressionTranslation translateConjuncts(
+            Session session,
+            Expression expression,
+            Set<String> columnNames,
+            boolean collatedPredicates)
+    {
+        SqlToConnectorExpressionTranslator translator = new SqlToConnectorExpressionTranslator(session, collatedPredicates);
 
         List<Expression> conjuncts = extractConjuncts(expression);
         List<Expression> remaining = new ArrayList<>();
@@ -662,16 +675,37 @@ public final class ConnectorExpressionTranslator
             extends IrVisitor<Optional<ConnectorExpression>, SqlToConnectorExpressionTranslator.Context>
     {
         private final Session session;
+        private final boolean collatedPredicates;
 
         public SqlToConnectorExpressionTranslator(Session session)
         {
+            this(session, false);
+        }
+
+        /// With `collatedPredicates`, comparisons and `IN` over collated strings are translated
+        /// when each operand is a column, a constant, or a cast to the collated type; any other
+        /// expression over a collated string is still left to the engine.
+        public SqlToConnectorExpressionTranslator(Session session, boolean collatedPredicates)
+        {
             this.session = requireNonNull(session, "session is null");
+            this.collatedPredicates = collatedPredicates;
         }
 
         @Override
         public Optional<ConnectorExpression> process(Expression node)
         {
             return process(node, Context.empty());
+        }
+
+        @Override
+        public Optional<ConnectorExpression> process(Expression node, Context context)
+        {
+            // Connectors compare strings by their own rules, which need not be the collation's, so
+            // an expression over a collated string is evaluated by the engine
+            if (hasNonDefaultCollation(node.type())) {
+                return Optional.empty();
+            }
+            return super.process(node, context);
         }
 
         @Override
@@ -732,9 +766,9 @@ public final class ConnectorExpressionTranslator
             // shape, since duplicating a Reference or Constant on the connector side is harmless.
             IrExpressions.Between between = matchBetween(node);
             if (between != null) {
-                Optional<ConnectorExpression> translated = process(between.value(), context).flatMap(value ->
-                        process(between.min(), context).flatMap(min ->
-                                process(between.max(), context).map(max ->
+                Optional<ConnectorExpression> translated = processOperand(between.value(), context).flatMap(value ->
+                        processOperand(between.min(), context).flatMap(min ->
+                                processOperand(between.max(), context).map(max ->
                                         new io.trino.spi.expression.Call(BOOLEAN, BETWEEN_FUNCTION_NAME, ImmutableList.of(value, min, max)))));
                 if (translated.isPresent()) {
                     return translated;
@@ -749,8 +783,41 @@ public final class ConnectorExpressionTranslator
 
         private Optional<ConnectorExpression> translateComparison(Type type, Comparison comparison, Context context)
         {
-            return process(comparison.left(), context).flatMap(left -> process(comparison.right(), context).map(right ->
+            return processOperand(comparison.left(), context).flatMap(left -> processOperand(comparison.right(), context).map(right ->
                     new io.trino.spi.expression.Call(type, functionNameForComparisonOperator(comparison.operator()), ImmutableList.of(left, right))));
+        }
+
+        /// An operand of a comparison or `IN`. A collated string operand is translated only for a
+        /// connector that accepts collated predicates, and only as a column, a constant, or a cast
+        /// to the collated type, whose operand is translated the same way.
+        private Optional<ConnectorExpression> processOperand(Expression operand, Context context)
+        {
+            if (!(operand.type() instanceof VarcharType varchar) || varchar.getCollation().isDefault()) {
+                return process(operand, context);
+            }
+            if (!collatedPredicates) {
+                return Optional.empty();
+            }
+            return switch (operand) {
+                case Reference reference -> visitReference(reference, context);
+                case Constant constant -> visitConstant(constant, context);
+                case Cast cast when cast.expression().type() instanceof VarcharType && isComplexExpressionPushdown(session) -> castSource(cast.expression(), context)
+                        .map(value -> new io.trino.spi.expression.Call(cast.type(), CAST_FUNCTION_NAME, List.of(value)));
+                default -> Optional.empty();
+            };
+        }
+
+        // the source of a cast to a collated type: a column, a constant, or another such cast, so
+        // that no computation, such as lower(c), is compared under the collation
+        private Optional<ConnectorExpression> castSource(Expression source, Context context)
+        {
+            return switch (source) {
+                case Reference reference -> visitReference(reference, context);
+                case Constant constant -> visitConstant(constant, context);
+                case Cast cast when cast.expression().type() instanceof VarcharType && cast.type() instanceof VarcharType -> castSource(cast.expression(), context)
+                        .map(value -> new io.trino.spi.expression.Call(cast.type(), CAST_FUNCTION_NAME, List.of(value)));
+                default -> Optional.empty();
+            };
         }
 
         protected Optional<ConnectorExpression> translateNegation(Call node, Context context)
@@ -1030,7 +1097,7 @@ public final class ConnectorExpressionTranslator
         @Override
         protected Optional<ConnectorExpression> visitIn(In node, Context context)
         {
-            Optional<ConnectorExpression> valueExpression = process(node.value(), context);
+            Optional<ConnectorExpression> valueExpression = processOperand(node.value(), context);
 
             if (valueExpression.isEmpty()) {
                 return Optional.empty();
@@ -1043,7 +1110,7 @@ public final class ConnectorExpressionTranslator
                     return Optional.empty();
                 }
 
-                Optional<ConnectorExpression> processedValue = process(value, context);
+                Optional<ConnectorExpression> processedValue = processOperand(value, context);
 
                 if (processedValue.isEmpty()) {
                     return Optional.empty();

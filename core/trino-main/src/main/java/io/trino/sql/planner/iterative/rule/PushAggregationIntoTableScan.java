@@ -16,6 +16,7 @@ package io.trino.sql.planner.iterative.rule;
 import com.google.common.collect.ImmutableBiMap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.matching.Capture;
 import io.trino.matching.Captures;
@@ -48,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.IntStream;
 
 import static com.google.common.base.Verify.verify;
@@ -60,11 +62,15 @@ import static io.trino.sql.planner.plan.Patterns.Aggregation.step;
 import static io.trino.sql.planner.plan.Patterns.aggregation;
 import static io.trino.sql.planner.plan.Patterns.source;
 import static io.trino.sql.planner.plan.Patterns.tableScan;
+import static io.trino.type.collation.Collations.hasNonDefaultCollation;
 import static java.util.Objects.requireNonNull;
 
 public class PushAggregationIntoTableScan
         implements Rule<AggregationNode>
 {
+    // aggregations whose result does not depend on how their arguments compare
+    private static final Set<String> NON_COMPARING_AGGREGATIONS = ImmutableSet.of("count");
+
     private static final Capture<TableScanNode> TABLE_SCAN = newCapture();
 
     private static final Pattern<AggregationNode> PATTERN =
@@ -130,6 +136,12 @@ public class PushAggregationIntoTableScan
 
         if (groupingKeys.isEmpty() && aggregations.isEmpty()) {
             // Global aggregation with no aggregate functions. No point to push this down into connector.
+            return Optional.empty();
+        }
+
+        if (groupingKeys.stream().anyMatch(symbol -> hasNonDefaultCollation(symbol.type()))
+                || aggregations.values().stream().anyMatch(PushAggregationIntoTableScan::comparesCollatedStrings)) {
+            // a connector would group, deduplicate, or order collated strings by their bytes
             return Optional.empty();
         }
 
@@ -224,6 +236,18 @@ public class PushAggregationIntoTableScan
                                 // table scan partitioning might have changed with new table handle
                                 Optional.empty()),
                         assignmentBuilder.build()));
+    }
+
+    /// Whether an aggregation compares a collated string: as a `DISTINCT` or ordering argument, or
+    /// as an argument of a function that compares its arguments, such as `max`. A function that
+    /// does not compare, such as `count`, is pushed with its arguments' plain types.
+    private static boolean comparesCollatedStrings(AggregationNode.Aggregation aggregation)
+    {
+        boolean collatedArgument = aggregation.getArguments().stream().anyMatch(argument -> hasNonDefaultCollation(argument.type()));
+        if (aggregation.getOrderingScheme().map(ordering -> ordering.orderBy().stream().anyMatch(symbol -> hasNonDefaultCollation(symbol.type()))).orElse(false)) {
+            return true;
+        }
+        return collatedArgument && (aggregation.isDistinct() || !NON_COMPARING_AGGREGATIONS.contains(aggregation.getResolvedFunction().signature().getName().functionName()));
     }
 
     private static AggregateFunction toAggregateFunction(AggregationNode.Aggregation aggregation)
