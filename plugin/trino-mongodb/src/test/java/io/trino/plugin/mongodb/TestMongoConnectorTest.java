@@ -54,6 +54,7 @@ import java.util.Set;
 
 import static com.mongodb.client.model.CollationCaseFirst.LOWER;
 import static com.mongodb.client.model.CollationStrength.PRIMARY;
+import static com.mongodb.client.model.CollationStrength.SECONDARY;
 import static io.trino.plugin.mongodb.MongoQueryRunner.createMongoClient;
 import static io.trino.plugin.mongodb.TypeUtils.isPushdownSupportedType;
 import static io.trino.spi.connector.ConnectorMetadata.MODIFYING_ROWS_MESSAGE;
@@ -1086,6 +1087,30 @@ public class TestMongoConnectorTest
                 .insertMany(ImmutableList.of(new Document("text", "abc"), new Document("text", "ABC")));
 
         assertQuery("SELECT * FROM test." + tableName + " WHERE text > 'ABC'", "VALUES 'abc'");
+        assertUpdate("DROP TABLE test." + tableName);
+    }
+
+    @Test
+    public void testDeleteWithCollation()
+    {
+        String tableName = "test_delete_collation" + randomNameSuffix();
+        Collation collation = Collation.builder().locale("en_US").collationStrength(SECONDARY).build();
+        client.getDatabase("test").createCollection(tableName, new CreateCollectionOptions().collation(collation));
+        client.getDatabase("test").getCollection(tableName)
+                .insertMany(ImmutableList.of(
+                        new Document("key", 1).append("text", "a"),
+                        new Document("key", 2).append("text", "A"),
+                        new Document("key", 3).append("text", "b"),
+                        new Document("key", 4).append("text", "B")));
+
+        // DELETE must use the same collation as SELECT, so it removes only the rows that the filter selects
+        assertQuery("SELECT key FROM test." + tableName + " WHERE text = 'a'", "VALUES 1");
+        assertUpdate("DELETE FROM test." + tableName + " WHERE text = 'a'", 1);
+        assertQuery("SELECT key FROM test." + tableName, "VALUES 2, 3, 4");
+
+        assertUpdate("DELETE FROM test." + tableName + " WHERE text IN ('b')", 1);
+        assertQuery("SELECT key FROM test." + tableName, "VALUES 2, 4");
+
         assertUpdate("DROP TABLE test." + tableName);
     }
 
