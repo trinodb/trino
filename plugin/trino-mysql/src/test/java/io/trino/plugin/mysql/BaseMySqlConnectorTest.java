@@ -483,6 +483,32 @@ public abstract class BaseMySqlConnectorTest
     }
 
     @Test
+    public void testLikeWithBackslashPredicatePushdownWithCollation()
+    {
+        try (TestTable table = new TestTable(
+                onRemoteDatabase(),
+                "tpch.test_like_with_backslash_predicate_pushdown",
+                "(id integer, v varchar(5) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin)")) {
+            // Inserted through Trino, where backslash in a string literal has no special meaning
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 'a\\_b'), (2, 'a_b'), (3, 'a\\xb'), (4, 'xy_'), (5, 'x\\z')", 5);
+
+            // Trino LIKE without ESCAPE has no escape character, while MySQL uses backslash by default
+            assertThat(query("SELECT id FROM " + table.getName() + " WHERE v LIKE '%a\\_b'"))
+                    .matches("VALUES 1, 3")
+                    .isNotFullyPushedDown(FilterNode.class);
+            assertThat(query("SELECT id FROM " + table.getName() + " WHERE v LIKE '%\\_'"))
+                    .matches("VALUES 5")
+                    .isNotFullyPushedDown(FilterNode.class);
+            assertThat(query("SELECT id FROM " + table.getName() + " WHERE v LIKE '%a_b'"))
+                    .matches("VALUES 2")
+                    .isFullyPushedDown();
+            assertThat(query("SELECT id FROM " + table.getName() + " WHERE v LIKE '%a\\_b' ESCAPE '#'"))
+                    .matches("VALUES 1, 3")
+                    .isFullyPushedDown();
+        }
+    }
+
+    @Test
     @Override
     public void testVarcharEqualityPushdownIgnoresTrailingSpaces()
     {
