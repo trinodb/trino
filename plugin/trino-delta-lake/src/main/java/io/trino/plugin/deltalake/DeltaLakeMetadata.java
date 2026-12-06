@@ -3817,7 +3817,8 @@ public class DeltaLakeMetadata
                         .intersect(newEnforcedConstraint),
                 tableHandle.getNonPartitionConstraint()
                         .intersect(newUnenforcedConstraint)
-                        .simplify(domainCompactionThreshold),
+                        .simplify(domainCompactionThreshold)
+                        .intersect(tableHandle.getNonPartitionConstraint()),
                 Sets.union(tableHandle.getConstraintColumns(), newConstraintColumns),
                 tableHandle.isMerge(),
                 tableHandle.getProjectedColumns(),
