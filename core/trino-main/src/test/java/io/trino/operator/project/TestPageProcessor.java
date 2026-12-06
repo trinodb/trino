@@ -16,11 +16,13 @@ package io.trino.operator.project;
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.airlift.testing.TestingTicker;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.TestingSourcePage;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.connector.ConnectorSession;
@@ -55,11 +57,13 @@ import static io.trino.operator.project.PageProcessor.MIN_PAGE_SIZE_IN_BYTES;
 import static io.trino.operator.project.SelectedPositions.positionsList;
 import static io.trino.operator.project.SelectedPositions.positionsRange;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.TestingConnectorSession.SESSION;
 import static java.lang.String.join;
 import static java.util.Collections.nCopies;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -569,6 +573,65 @@ public class TestPageProcessor
     }
 
     @Test
+    public void testDecreasingBatchSizeOnSlowDuration()
+    {
+        TestingTicker ticker = new TestingTicker();
+        // Two 300ms projections sum to 600ms > MAX_BATCH_DURATION_NANOS (500ms) across the batch
+        PageProcessor pageProcessor = new PageProcessor(
+                Optional.empty(),
+                Optional.empty(),
+                ImmutableList.of(new TimedSmallOutputProjection(ticker, 300), new TimedSmallOutputProjection(ticker, 300)),
+                OptionalInt.of(8),
+                ticker);
+
+        SourcePage inputPage = SourcePage.create(createLongSequenceBlock(0, 16));
+        Iterator<Optional<Page>> output = processAndAssertRetainedPageSize(pageProcessor, inputPage);
+
+        List<Integer> batchSizes = new ArrayList<>();
+        while (output.hasNext()) {
+            Page page = output.next().orElseThrow();
+            batchSizes.add(page.getPositionCount());
+        }
+        // Tiny 2-byte/row pages still halve batch size down to 1 when combined projection duration exceeds MAX_BATCH_DURATION_NANOS (500ms)
+        assertThat(batchSizes).isEqualTo(ImmutableList.of(8, 4, 2, 1, 1));
+    }
+
+    @Test
+    public void testBatchSizeDoesNotDoubleOnModerateDuration()
+    {
+        TestingTicker ticker = new TestingTicker();
+        TimedSmallOutputProjection projection = new TimedSmallOutputProjection(ticker, 200);
+        PageProcessor pageProcessor = new PageProcessor(
+                Optional.empty(),
+                Optional.empty(),
+                ImmutableList.of(projection),
+                OptionalInt.of(4),
+                ticker);
+
+        SourcePage inputPage = SourcePage.create(createLongSequenceBlock(0, 16));
+        Iterator<Optional<Page>> output = processAndAssertRetainedPageSize(pageProcessor, inputPage);
+
+        List<Integer> batchSizes = new ArrayList<>();
+        while (output.hasNext()) {
+            Page page = output.next().orElseThrow();
+            batchSizes.add(page.getPositionCount());
+        }
+        // Duration between MIN_BATCH_DURATION_NANOS (100ms) and MAX_BATCH_DURATION_NANOS (500ms) keeps batch size steady
+        assertThat(batchSizes).isEqualTo(ImmutableList.of(4, 4, 4, 4));
+
+        // When batch duration drops below MIN_BATCH_DURATION_NANOS, batch size resumes doubling
+        projection.setBatchDurationMillis(50);
+        SourcePage fastInputPage = SourcePage.create(createLongSequenceBlock(0, 28));
+        output = processAndAssertRetainedPageSize(pageProcessor, fastInputPage);
+        batchSizes.clear();
+        while (output.hasNext()) {
+            Page page = output.next().orElseThrow();
+            batchSizes.add(page.getPositionCount());
+        }
+        assertThat(batchSizes).isEqualTo(ImmutableList.of(4, 8, 16));
+    }
+
+    @Test
     public void testIdentityProjectionsAreNotBatched()
     {
         int rows = 1024;
@@ -792,6 +855,48 @@ public class TestPageProcessor
         public SelectedPositions filter(ConnectorSession session, SourcePage page)
         {
             return positionsRange(0, 0);
+        }
+    }
+
+    private static class TimedSmallOutputProjection
+            implements PageProjection
+    {
+        private final TestingTicker ticker;
+        private long batchDurationMillis;
+
+        public TimedSmallOutputProjection(TestingTicker ticker, long batchDurationMillis)
+        {
+            this.ticker = ticker;
+            this.batchDurationMillis = batchDurationMillis;
+        }
+
+        public void setBatchDurationMillis(long batchDurationMillis)
+        {
+            this.batchDurationMillis = batchDurationMillis;
+        }
+
+        @Override
+        public boolean isDeterministic()
+        {
+            return false;
+        }
+
+        @Override
+        public InputChannels getInputChannels()
+        {
+            return new InputChannels(0);
+        }
+
+        @Override
+        public Block project(ConnectorSession session, SourcePage page, SelectedPositions selectedPositions)
+        {
+            page.getBlock(0);
+            ticker.increment(batchDurationMillis, MILLISECONDS);
+            BlockBuilder builder = BOOLEAN.createFixedSizeBlockBuilder(selectedPositions.size());
+            for (int i = 0; i < selectedPositions.size(); i++) {
+                BOOLEAN.writeBoolean(builder, true);
+            }
+            return builder.build();
         }
     }
 }
