@@ -51,7 +51,6 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collector;
 import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -84,7 +83,6 @@ import static jakarta.ws.rs.core.Response.Status.SEE_OTHER;
 import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
-import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Fail.fail;
@@ -280,22 +278,13 @@ public class TestServer
     @Test
     public void testVersionOnCompilerFailedError()
     {
-        String tableName = "memory.default.test_version_on_compiler_failed";
-        try (TestingTrinoClient testingClient = new TestingTrinoClient(server, testSessionBuilder().build())) {
-            testingClient.execute("DROP TABLE IF EXISTS " + tableName);
-            testingClient.execute("CREATE TABLE " + tableName + " AS SELECT '' as foo");
+        // This query is designed to cause a compile failure, and hopefully not run too long.
+        // The exact query is not important, just that it causes a failure.
+        String inner = "(" + String.join(" + ", Collections.nCopies(100, "rand()")) + ")";
+        String query = "SELECT x + x + " + String.join(" + ", Collections.nCopies(100, inner)) +
+                " FROM (VALUES rand()) t(x)";
 
-            // This query is designed to cause a compile failure, and hopefully not run too long.
-            // The exact query is not important, just that it causes a failure.
-            String array = IntStream.range(0, 254)
-                    .mapToObj(_ -> "foo")
-                    .collect(joining(", ", "ARRAY[", "]"));
-            String query = "SELECT " +
-                    String.join(" || ", Collections.nCopies(10, array)) +
-                    "FROM " + tableName;
-
-            checkVersionOnError(query, "TrinoException: Failed to execute query; (?s:.*)at io.trino.sql.gen.PageFunctionCompiler.compileProjectionClass");
-        }
+        checkVersionOnError(query, "TrinoException: Failed to execute query; (?s:.*)at io.trino.sql.gen.PageFunctionCompiler.compileProjectionClass");
     }
 
     @Test

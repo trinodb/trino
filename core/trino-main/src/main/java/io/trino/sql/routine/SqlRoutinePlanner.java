@@ -72,6 +72,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -386,8 +387,18 @@ public final class SqlRoutinePlanner
         return variableReferenceName(variable.field());
     }
 
+    private static final String VARIABLE_REFERENCE_PREFIX = "$sqlvar_";
+
     static String variableReferenceName(int field)
     {
-        return "$sqlvar_" + field;
+        return VARIABLE_REFERENCE_PREFIX + field;
+    }
+
+    public static OptionalInt variableField(String referenceName)
+    {
+        if (!referenceName.startsWith(VARIABLE_REFERENCE_PREFIX)) {
+            return OptionalInt.empty();
+        }
+        return OptionalInt.of(Integer.parseInt(referenceName.substring(VARIABLE_REFERENCE_PREFIX.length())));
     }
 }

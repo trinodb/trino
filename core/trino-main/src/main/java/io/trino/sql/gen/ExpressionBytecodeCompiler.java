@@ -161,7 +161,7 @@ public class ExpressionBytecodeCompiler
                 lets);
     }
 
-    private static final String TEMP_PREFIX = "$$TEMP$$";
+    static final String TEMP_PREFIX = "$$TEMP$$";
 
     public static Reference createTempReference(Variable variable, Type type)
     {
