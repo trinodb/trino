@@ -60,6 +60,7 @@ public class PageJoiner
     private long joinPosition = -1;
     private int joinSourcePositions;
     private boolean currentProbePositionProducedRow;
+    private final int[] batchMatchCount = new int[1];
 
     public PageJoiner(
             OperatorContext operatorContext,
@@ -104,6 +105,7 @@ public class PageJoiner
             }
 
             lookupSource = requireNonNull(getDone(lookupSourceFuture));
+            pageBuilder.setLookupSource(lookupSource);
             statisticsCounter.updateLookupSourcePositions(lookupSource.getJoinPositionCount());
         }
         if (probe == null) {
@@ -136,6 +138,32 @@ public class PageJoiner
 
     private void processProbe(LookupSource lookupSource)
     {
+        if (joinPosition < 0
+                && !probeOnOuterSide
+                && !probe.areProbeJoinChannelsRunLengthEncoded()
+                && !lookupSource.hasFilter()
+                && !lookupSource.hasPositionLinks()
+                && pageBuilder.isUsingBatchedBuild()) {
+            if (yieldSignal.isSet()) {
+                return;
+            }
+            int startPos = probe.getPosition() < 0 ? 0 : probe.getPosition();
+            int endPos = probe.getPage().getPositionCount();
+            if (startPos < endPos) {
+                int nextPos = pageBuilder.appendBatchedMatches(probe, probe.getJoinPositionCache(), startPos, endPos, batchMatchCount);
+                int processed = nextPos - startPos;
+                int matches = batchMatchCount[0];
+                if (processed > 0) {
+                    statisticsCounter.recordProbesZeroAndOne(processed - matches, matches);
+                }
+                probe.advanceTo(nextPos);
+            }
+            else {
+                probe.finish();
+            }
+            return;
+        }
+
         do {
             if (probe.getPosition() >= 0) {
                 if (!joinCurrentPosition(lookupSource, yieldSignal)) {
