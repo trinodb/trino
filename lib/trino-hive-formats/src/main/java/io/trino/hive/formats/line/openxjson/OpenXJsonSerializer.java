@@ -58,6 +58,7 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static java.time.temporal.ChronoField.DAY_OF_MONTH;
 import static java.time.temporal.ChronoField.HOUR_OF_DAY;
@@ -194,7 +195,7 @@ public class OpenXJsonSerializer
         }
         else if (type instanceof MapType mapType) {
             Type keyType = mapType.getKeyType();
-            if (isStructuralType(keyType)) {
+            if (isStructural(keyType)) {
                 throw new RuntimeException("Unsupported map key type: " + keyType);
             }
             Type valueType = mapType.getValueType();
@@ -258,7 +259,7 @@ public class OpenXJsonSerializer
             return isSupportedType(arrayType.getElementType());
         }
         if (type instanceof MapType mapType) {
-            return !isStructuralType(mapType.getKeyType()) &&
+            return !isStructural(mapType.getKeyType()) &&
                     isSupportedType(mapType.getKeyType()) &&
                     isSupportedType(mapType.getValueType());
         }
@@ -281,10 +282,5 @@ public class OpenXJsonSerializer
                 VARBINARY.equals(type) ||
                 type instanceof VarcharType ||
                 type instanceof CharType;
-    }
-
-    private static boolean isStructuralType(Type type)
-    {
-        return type instanceof MapType || type instanceof ArrayType || type instanceof RowType;
     }
 }
