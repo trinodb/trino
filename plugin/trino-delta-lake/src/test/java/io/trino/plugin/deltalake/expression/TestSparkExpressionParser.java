@@ -18,6 +18,7 @@ import io.trino.plugin.deltalake.expression.ArithmeticBinaryExpression.Operator;
 import org.junit.jupiter.api.Test;
 
 import static io.trino.plugin.deltalake.expression.SparkExpressionParser.createExpression;
+import static io.trino.plugin.deltalake.expression.SparkExpressionParser.getReferencedColumnNames;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -64,6 +65,26 @@ public class TestSparkExpressionParser
                 Operator.ADD,
                 new ArithmeticBinaryExpression(Operator.MULTIPLY, new Identifier("a"), new Identifier("b")),
                 new Identifier("c")));
+    }
+
+    @Test
+    public void testReferencedColumnNames()
+    {
+        assertThat(getReferencedColumnNames("a > 0")).containsExactly("a");
+        assertThat(getReferencedColumnNames("a = b AND c NOT BETWEEN d AND 10 OR e & 1 = 0")).containsExactlyInAnyOrder("a", "b", "c", "d", "e");
+        assertThat(getReferencedColumnNames("`a b` > 'c'")).containsExactly("a b");
+        assertThat(getReferencedColumnNames("`a.b` > 0 AND `c,d` > 0 AND `e``f` > 0")).containsExactlyInAnyOrder("a.b", "c,d", "e`f");
+        assertThat(getReferencedColumnNames("a < a + 1")).containsExactly("a");
+        assertThat(getReferencedColumnNames("1 = 1")).isEmpty();
+        assertThat(getReferencedColumnNames("NOT a IS NULL AND b IN (c, 1) AND d LIKE e")).containsExactlyInAnyOrder("a", "b", "c", "d", "e");
+        assertThat(getReferencedColumnNames("a = greatest(b, abs(c))")).containsExactlyInAnyOrder("a", "b", "c");
+
+        assertThatThrownBy(() -> getReferencedColumnNames("a RLIKE '^x'"))
+                .isInstanceOf(ParsingException.class);
+        assertThatThrownBy(() -> getReferencedColumnNames("a.b > 0"))
+                .isInstanceOf(ParsingException.class);
+        assertThatThrownBy(() -> getReferencedColumnNames("é > 0"))
+                .isInstanceOf(ParsingException.class);
     }
 
     private static void assertStringLiteral(String sparkExpression, String expected)

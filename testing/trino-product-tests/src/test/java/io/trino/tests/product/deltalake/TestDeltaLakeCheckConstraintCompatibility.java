@@ -104,7 +104,25 @@ class TestDeltaLakeCheckConstraintCompatibility
                 Arguments.of("a STRING", "a = 'valid'", "'valid'", row("valid"), "'invalid'"),
                 Arguments.of("a STRING", "a = \"double-quote\"", "'double-quote'", row("double-quote"), "'invalid'"),
                 // Identifier
-                Arguments.of("`a.dot` INT", "`a.dot` = 1", "1", row(1), "2"));
+                Arguments.of("`a.dot` INT", "`a.dot` = 1", "1", row(1), "2"),
+                // Logical operators
+                Arguments.of("a INT", "NOT a = 1", "2", row(2), "1"),
+                Arguments.of("a INT, b INT", "(a > 0 OR b > 0) AND a < 10", "1, 0", row(1, 0), "10, 1"),
+                Arguments.of("a INT", "a == 1", "1", row(1), "2"),
+                // Predicates
+                Arguments.of("a INT", "a IS NOT NULL", "1", row(1), "NULL"),
+                Arguments.of("a INT", "a IN (1, 2)", "2", row(2), "3"),
+                Arguments.of("a INT", "a NOT IN (1, 2)", "3", row(3), "2"),
+                Arguments.of("a STRING", "a LIKE 'x%'", "'xyz'", row("xyz"), "'yz'"),
+                Arguments.of("a STRING", "a LIKE 'x\\\\_%'", "'x_y'", row("x_y"), "'xay'"),
+                // Literals
+                Arguments.of("a DOUBLE", "a < 1.5", "1.25", row(1.25), "1.5"),
+                Arguments.of("a DOUBLE", "a < 1.5E1", "1.25", row(1.25), "15.0"),
+                // Functions
+                Arguments.of("a INT, b INT", "a = abs(b)", "1, -1", row(1, -1), "1, -2"),
+                Arguments.of("a STRING", "length(a) <= 3", "'abc'", row("abc"), "'abcd'"),
+                Arguments.of("a INT, b INT", "coalesce(a, b) > 0", "NULL, 1", row(null, 1), "NULL, 0"),
+                Arguments.of("a INT", "isnotnull(a)", "1", row(1), "NULL"));
     }
 
     @Test
@@ -308,6 +326,65 @@ class TestDeltaLakeCheckConstraintCompatibility
     }
 
     @Test
+    void testDropAndRenameColumnReferencedByCheckConstraint(DeltaLakeOssEnvironment env)
+    {
+        String tableName = "test_check_constraint_column_dependency_" + randomNameSuffix();
+        env.executeSparkUpdate(
+                """
+                CREATE TABLE default.%1$s (a INT, b INT, c INT, d INT, `e.f` INT, `g``h` INT)
+                USING DELTA
+                LOCATION 's3://%2$s/databricks-compatibility-test-%1$s'
+                TBLPROPERTIES ('delta.columnMapping.mode'='name')
+                """.formatted(tableName, env.getBucketName()));
+        env.executeSparkUpdate("ALTER TABLE default." + tableName + " ADD CONSTRAINT bIsPositive CHECK (B > 0)");
+        // Trino cannot enforce the greatest function, but can still tell which columns it references
+        env.executeSparkUpdate("ALTER TABLE default." + tableName + " ADD CONSTRAINT dIsNotNegative CHECK (d = greatest(d, 0))");
+        env.executeSparkUpdate("ALTER TABLE default." + tableName + " ADD CONSTRAINT specialCharacters CHECK (`e.f` > 0 AND `g``h` > 0)");
+        try {
+            assertThatThrownBy(() -> env.executeTrinoUpdate("ALTER TABLE delta.default." + tableName + " DROP COLUMN b"))
+                    .hasMessageContaining("Cannot drop column 'b' referenced by CHECK constraint 'bispositive'");
+            assertThatThrownBy(() -> env.executeTrinoUpdate("ALTER TABLE delta.default." + tableName + " RENAME COLUMN b TO renamed"))
+                    .hasMessageContaining("Cannot rename column 'b' referenced by CHECK constraint 'bispositive'");
+            assertThatThrownBy(() -> env.executeTrinoUpdate("ALTER TABLE delta.default." + tableName + " DROP COLUMN d"))
+                    .hasMessageContaining("Cannot drop column 'd' referenced by CHECK constraint 'disnotnegative'");
+            assertThatThrownBy(() -> env.executeTrinoUpdate("ALTER TABLE delta.default." + tableName + " DROP COLUMN \"e.f\""))
+                    .hasMessageContaining("Cannot drop column 'e.f' referenced by CHECK constraint 'specialcharacters'");
+            assertThatThrownBy(() -> env.executeTrinoUpdate("ALTER TABLE delta.default." + tableName + " RENAME COLUMN \"g`h\" TO renamed"))
+                    .hasMessageContaining("Cannot rename column 'g`h' referenced by CHECK constraint 'specialcharacters'");
+
+            env.executeTrinoUpdate("ALTER TABLE delta.default." + tableName + " DROP COLUMN c");
+            env.executeTrinoUpdate("ALTER TABLE delta.default." + tableName + " RENAME COLUMN a TO renamed");
+        }
+        finally {
+            env.executeSparkUpdate("DROP TABLE IF EXISTS default." + tableName);
+        }
+    }
+
+    @Test
+    void testDropAndRenameColumnWithUnsupportedCheckConstraintExpression(DeltaLakeOssEnvironment env)
+    {
+        String tableName = "test_unsupported_check_constraint_column_dependency_" + randomNameSuffix();
+        env.executeSparkUpdate(
+                """
+                CREATE TABLE default.%1$s (a INT, b STRING, c INT)
+                USING DELTA
+                LOCATION 's3://%2$s/databricks-compatibility-test-%1$s'
+                TBLPROPERTIES ('delta.columnMapping.mode'='name')
+                """.formatted(tableName, env.getBucketName()));
+        // This constraint should be changed to a new one if the connector parses the expression
+        env.executeSparkUpdate("ALTER TABLE default." + tableName + " ADD CONSTRAINT test_constraint CHECK (b RLIKE '^[a-z]+$')");
+        try {
+            assertThatThrownBy(() -> env.executeTrinoUpdate("ALTER TABLE delta.default." + tableName + " DROP COLUMN c"))
+                    .hasMessageContaining("Cannot drop column 'c' because the columns referenced by CHECK constraint 'test_constraint' cannot be determined");
+            assertThatThrownBy(() -> env.executeTrinoUpdate("ALTER TABLE delta.default." + tableName + " RENAME COLUMN c TO renamed"))
+                    .hasMessageContaining("Cannot rename column 'c' because the columns referenced by CHECK constraint 'test_constraint' cannot be determined");
+        }
+        finally {
+            env.executeSparkUpdate("DROP TABLE IF EXISTS default." + tableName);
+        }
+    }
+
+    @Test
     void testUnsupportedCheckConstraintExpression(DeltaLakeOssEnvironment env)
     {
         String tableName = "test_unsupported_check_constraints_" + randomNameSuffix();
@@ -317,7 +394,7 @@ class TestDeltaLakeCheckConstraintCompatibility
 
         try {
             // This constraint should be changed to a new one if the connector supports the expression
-            env.executeSparkUpdate("ALTER TABLE default." + tableName + " ADD CONSTRAINT test_constraint CHECK (a = abs(b))");
+            env.executeSparkUpdate("ALTER TABLE default." + tableName + " ADD CONSTRAINT test_constraint CHECK (a = greatest(b, -b))");
             env.executeSparkUpdate("INSERT INTO default." + tableName + " VALUES (1, -1), (2, -2)");
 
             assertThatThrownBy(() -> env.executeTrinoUpdate("INSERT INTO delta.default." + tableName + " VALUES (1, -1)"))
