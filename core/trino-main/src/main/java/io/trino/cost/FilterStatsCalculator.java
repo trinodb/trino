@@ -23,6 +23,8 @@ import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Booleans;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Case;
+import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -34,7 +36,10 @@ import io.trino.sql.ir.IrVisitor;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
+import io.trino.sql.ir.Match;
+import io.trino.sql.ir.MatchClause;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.util.DisjointSet;
@@ -410,6 +415,85 @@ public class FilterStatsCalculator
             return PlanNodeStatsEstimate.unknown();
         }
 
+        @Override
+        protected PlanNodeStatsEstimate visitCase(Case node, Void context)
+        {
+            PlanNodeStatsEstimate estimate = estimatePassThroughAssertion(
+                    node.whenClauses().stream().map(WhenClause::result).toList(),
+                    node.defaultValue());
+            if (estimate.isOutputRowCountUnknown() || estimate.getOutputRowCount() == 0) {
+                return estimate;
+            }
+            if (node.whenClauses().size() == 1) {
+                WhenClause whenClause = node.whenClauses().getFirst();
+                if (whenClause.operand() instanceof Reference reference
+                        && reference.type().equals(BOOLEAN)
+                        && whenClause.result().equals(Booleans.TRUE)
+                        && isFailExpression(node.defaultValue())) {
+                    return withConstantBooleanSymbol(estimate, Symbol.from(reference), true);
+                }
+                if (whenClause.operand() instanceof Call call
+                        && call.function().name().equals(builtinFunctionName(NOT_FUNCTION_NAME))
+                        && call.arguments().size() == 1
+                        && call.arguments().getFirst() instanceof Reference reference
+                        && reference.type().equals(BOOLEAN)
+                        && isFailExpression(whenClause.result())
+                        && node.defaultValue().equals(Booleans.TRUE)) {
+                    Symbol symbol = Symbol.from(reference);
+                    if (estimate.getSymbolStatistics(symbol).getNullsFraction() == 0.0) {
+                        return withConstantBooleanSymbol(estimate, symbol, true);
+                    }
+                }
+            }
+            return estimate;
+        }
+
+        @Override
+        protected PlanNodeStatsEstimate visitMatch(Match node, Void context)
+        {
+            PlanNodeStatsEstimate estimate = estimatePassThroughAssertion(
+                    node.clauses().stream().map(MatchClause::result).toList(),
+                    node.defaultValue());
+            if (estimate.isOutputRowCountUnknown() || estimate.getOutputRowCount() == 0) {
+                return estimate;
+            }
+            if (node.operand() instanceof Reference reference
+                    && reference.type().equals(BOOLEAN)
+                    && node.clauses().size() == 1
+                    && isFailExpression(node.defaultValue())) {
+                MatchClause clause = node.clauses().getFirst();
+                if (clause.result().equals(Booleans.TRUE)) {
+                    if (FilterProjectMarkDistinctStatsRule.isMatchEqualityClause(clause, Booleans.TRUE)) {
+                        return withConstantBooleanSymbol(estimate, Symbol.from(reference), true);
+                    }
+                    if (FilterProjectMarkDistinctStatsRule.isMatchEqualityClause(clause, Booleans.FALSE)) {
+                        return withConstantBooleanSymbol(estimate, Symbol.from(reference), false);
+                    }
+                }
+            }
+            return estimate;
+        }
+
+        private PlanNodeStatsEstimate estimatePassThroughAssertion(List<Expression> clauseResults, Expression defaultValue)
+        {
+            boolean hasTrueBranch = defaultValue.equals(Booleans.TRUE);
+            if (!hasTrueBranch && !isFailExpression(defaultValue)) {
+                return PlanNodeStatsEstimate.unknown();
+            }
+            for (Expression result : clauseResults) {
+                if (result.equals(Booleans.TRUE)) {
+                    hasTrueBranch = true;
+                }
+                else if (!isFailExpression(result)) {
+                    return PlanNodeStatsEstimate.unknown();
+                }
+            }
+            if (!hasTrueBranch) {
+                return process(Booleans.FALSE);
+            }
+            return input;
+        }
+
         private SymbolStatsEstimate getExpressionStats(Expression expression)
         {
             if (expression instanceof Reference reference) {
@@ -467,5 +551,27 @@ public class FilterStatsCalculator
         return expressionPartitions.keySet().stream()
                 .map(expressionPartitions::get)
                 .collect(toImmutableList());
+    }
+
+    static boolean isFailExpression(Expression expression)
+    {
+        if (expression instanceof Cast cast) {
+            return isFailExpression(cast.expression());
+        }
+        return expression instanceof Call call && call.function().name().equals(builtinFunctionName("fail"));
+    }
+
+    private static PlanNodeStatsEstimate withConstantBooleanSymbol(PlanNodeStatsEstimate estimate, Symbol symbol, boolean value)
+    {
+        double statsValue = value ? 1.0 : 0.0;
+        return PlanNodeStatsEstimate.buildFrom(estimate)
+                .addSymbolStatistics(symbol, SymbolStatsEstimate.builder()
+                        .setLowValue(statsValue)
+                        .setHighValue(statsValue)
+                        .setDistinctValuesCount(1.0)
+                        .setNullsFraction(0.0)
+                        .setAverageRowSize(BOOLEAN.getFixedSize())
+                        .build())
+                .build();
     }
 }

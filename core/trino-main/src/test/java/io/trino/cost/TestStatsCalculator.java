@@ -14,10 +14,14 @@
 package io.trino.cost;
 
 import com.google.common.collect.ImmutableMap;
+import io.trino.Session;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.sql.planner.Plan;
 import io.trino.sql.planner.assertions.PlanAssert;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
+import io.trino.sql.planner.plan.AggregationNode;
+import io.trino.sql.planner.plan.FilterNode;
+import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.StandaloneQueryRunner;
@@ -27,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import static io.trino.SystemSessionProperties.DISTINCT_AGGREGATIONS_STRATEGY;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
@@ -74,9 +79,46 @@ public class TestStatsCalculator
                 anyTree(node(TableScanNode.class).withOutputRowCount(15000.0)));
     }
 
+    @Test
+    public void testStatsCalculatorEstimatesMarkDistinct()
+    {
+        Session session = Session.builder(queryRunner.getDefaultSession())
+                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "mark_distinct")
+                .build();
+        String sql = "SELECT custkey, count(DISTINCT orderstatus), count(DISTINCT orderpriority) FROM orders GROUP BY custkey";
+
+        assertPlan(
+                session,
+                sql,
+                anyTree(node(MarkDistinctNode.class, anyTree(node(MarkDistinctNode.class, anyTree(node(TableScanNode.class)))))
+                        .withOutputRowCount(15000.0)));
+
+        assertPlan(
+                session,
+                sql,
+                anyTree(node(AggregationNode.class, anyTree(node(AggregationNode.class, node(MarkDistinctNode.class, anyTree(node(MarkDistinctNode.class, anyTree(node(TableScanNode.class))))))))
+                        .withOutputRowCount(1000.0)));
+    }
+
+    @Test
+    public void testStatsCalculatorEstimatesCorrelatedScalarSubqueryWithMarkDistinct()
+    {
+        String sql = "SELECT r.name, (SELECT n.name FROM nation n WHERE n.regionkey = r.regionkey AND n.nationkey < 10) FROM region r";
+
+        assertPlan(
+                sql,
+                anyTree(node(FilterNode.class, anyTree(node(MarkDistinctNode.class, anyTree(node(TableScanNode.class)))))
+                        .withOutputRowCount(5.0)));
+    }
+
     private void assertPlan(String sql, PlanMatchPattern pattern)
     {
-        queryRunner.inTransaction(transactionSession -> {
+        assertPlan(queryRunner.getDefaultSession(), sql, pattern);
+    }
+
+    private void assertPlan(Session session, String sql, PlanMatchPattern pattern)
+    {
+        queryRunner.inTransaction(session, transactionSession -> {
             Plan actualPlan = queryRunner.createPlan(transactionSession, sql);
             PlanAssert.assertPlan(
                     transactionSession,
