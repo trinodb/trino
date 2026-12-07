@@ -123,7 +123,8 @@ public final class TestingSqlServer
                 waitStrategy = new LogMessageWaitStrategy()
                         .withRegEx(".*The default collation was successfully changed.*")
                         .withTimes(1)
-                        .withStartupTimeout(Duration.of(240, ChronoUnit.SECONDS));
+                        // The message normally appears within seconds; if it doesn't, the container is stalled, so fail fast and retry with a fresh one
+                        .withStartupTimeout(Duration.of(90, ChronoUnit.SECONDS));
             }
 
             @Override
@@ -179,7 +180,9 @@ public final class TestingSqlServer
         }
 
         String message = nullToEmpty(throwable.getMessage());
-        return message.contains("Container exited with code") || message.contains("Can't get Docker image");
+        return message.contains("Container exited with code") ||
+                message.contains("Can't get Docker image") ||
+                message.contains("Timed out waiting for log output");
     }
 
     private static void waitUntilReady(MSSQLServerContainer container)
