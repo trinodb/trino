@@ -114,6 +114,26 @@ public class FunctionManager
         }
     }
 
+    /**
+     * Returns an instance for an interpreted call of a function that has an instance factory.
+     * Only language functions can reuse instances between calls of a query.
+     */
+    public Object borrowInstance(ResolvedFunction resolvedFunction, MethodHandle instanceFactory, ConnectorSession session)
+            throws Throwable
+    {
+        if (isTrinoSqlLanguageFunction(resolvedFunction.functionId())) {
+            return languageFunctionProvider.borrowInstance(session.getQueryId(), resolvedFunction.functionId(), instanceFactory);
+        }
+        return instanceFactory.invoke();
+    }
+
+    public void returnInstance(ResolvedFunction resolvedFunction, Object instance, ConnectorSession session)
+    {
+        if (isTrinoSqlLanguageFunction(resolvedFunction.functionId())) {
+            languageFunctionProvider.returnInstance(session.getQueryId(), resolvedFunction.functionId(), instance);
+        }
+    }
+
     private ScalarFunctionImplementation getScalarFunctionImplementationInternal(ResolvedFunction resolvedFunction, InvocationConvention invocationConvention)
     {
         ScalarFunctionImplementation scalarFunctionImplementation;
