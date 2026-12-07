@@ -22,6 +22,7 @@ import io.trino.cache.NonEvictableCache;
 import io.trino.connector.CatalogHandle;
 import io.trino.connector.CatalogServiceProvider;
 import io.trino.connector.system.GlobalSystemConnector;
+import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -53,6 +54,7 @@ import static com.google.common.base.Throwables.throwIfInstanceOf;
 import static com.google.common.primitives.Primitives.wrap;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
+import static io.trino.metadata.LanguageFunctionManager.closeInstance;
 import static io.trino.metadata.LanguageFunctionManager.isTrinoSqlLanguageFunction;
 import static io.trino.spi.NodeVersion.UNKNOWN;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
@@ -141,6 +143,28 @@ public class FunctionManager
             scalarFunctionImplementation = reportIfNeverFailsViolated(resolvedFunction, scalarFunctionImplementation);
         }
         return scalarFunctionImplementation;
+    }
+
+    /**
+     * Polls an idle instance for an interpreted call of a function that has an instance factory.
+     * Only language functions can reuse instances between calls of a query.
+     */
+    public Optional<Object> pollIdleInstance(ResolvedFunction resolvedFunction, MethodHandle instanceFactory, ConnectorSession session)
+    {
+        if (isTrinoSqlLanguageFunction(resolvedFunction.functionId())) {
+            return languageFunctionProvider.pollIdleInstance(QueryId.valueOf(session.getQueryId()), resolvedFunction.functionId(), instanceFactory);
+        }
+        return Optional.empty();
+    }
+
+    public void releaseInstance(ResolvedFunction resolvedFunction, MethodHandle instanceFactory, Object instance, ConnectorSession session, boolean reusable)
+    {
+        if (reusable
+                && isTrinoSqlLanguageFunction(resolvedFunction.functionId())
+                && languageFunctionProvider.offerIdleInstance(QueryId.valueOf(session.getQueryId()), resolvedFunction.functionId(), instanceFactory, instance)) {
+            return;
+        }
+        closeInstance(instance);
     }
 
     public Optional<ColumnarScalarFunction> getColumnarScalarFunction(ResolvedFunction resolvedFunction)

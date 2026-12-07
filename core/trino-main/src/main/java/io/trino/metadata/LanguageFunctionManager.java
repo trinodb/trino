@@ -20,7 +20,9 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
 import com.google.common.hash.Hasher;
 import com.google.common.hash.Hashing;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.inject.Inject;
+import io.airlift.log.Logger;
 import io.trino.Session;
 import io.trino.connector.CatalogHandle;
 import io.trino.connector.system.GlobalSystemConnector;
@@ -74,8 +76,10 @@ import io.trino.sql.tree.ReturnsClause;
 import io.trino.type.IntervalDayTimeType;
 import io.trino.type.IntervalYearMonthType;
 
+import java.lang.invoke.MethodHandle;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -112,6 +116,7 @@ import static java.util.stream.Collectors.joining;
 public class LanguageFunctionManager
         implements LanguageFunctionProvider
 {
+    private static final Logger log = Logger.get(LanguageFunctionManager.class);
     public static final String QUERY_LOCAL_SCHEMA = "$query";
     private static final String SQL_FUNCTION_PREFIX = "$trino_sql_";
     private final SqlParser parser;
@@ -166,7 +171,18 @@ public class LanguageFunctionManager
 
     public void unregisterQuery(Session session)
     {
-        queryFunctions.remove(session.getQueryId());
+        QueryFunctions functions = queryFunctions.remove(session.getQueryId());
+        if (functions != null) {
+            functions.releaseIdleInstances(true);
+        }
+    }
+
+    public void releaseIdleInstances(Session session)
+    {
+        QueryFunctions functions = queryFunctions.get(session.getQueryId());
+        if (functions != null) {
+            functions.releaseIdleInstances(false);
+        }
     }
 
     @VisibleForTesting
@@ -183,6 +199,42 @@ public class LanguageFunctionManager
 
     @Override
     public void unregisterTask(TaskId taskId) {}
+
+    @Override
+    public Optional<Object> pollIdleInstance(QueryId queryId, FunctionId functionId, MethodHandle instanceFactory)
+    {
+        QueryFunctions functions = queryFunctions.get(queryId);
+        if (functions == null) {
+            return Optional.empty();
+        }
+        return functions.pollIdleInstance(new InstanceKey(functionId, instanceFactory));
+    }
+
+    @Override
+    public boolean offerIdleInstance(QueryId queryId, FunctionId functionId, MethodHandle instanceFactory, Object instance)
+    {
+        QueryFunctions functions = queryFunctions.get(queryId);
+        if (functions == null) {
+            return false;
+        }
+        return functions.offerIdleInstance(new InstanceKey(functionId, instanceFactory), instance);
+    }
+
+    static void closeInstance(Object instance)
+    {
+        if (instance instanceof AutoCloseable closeable) {
+            try {
+                closeable.close();
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                log.warn(e, "Failed to close language function instance");
+            }
+            catch (Exception e) {
+                log.warn(e, "Failed to close language function instance");
+            }
+        }
+    }
 
     private QueryFunctions getQueryFunctions(Session session)
     {
@@ -370,16 +422,62 @@ public class LanguageFunctionManager
                 });
     }
 
+    private record InstanceKey(FunctionId functionId, MethodHandle instanceFactory) {}
+
     private class QueryFunctions
     {
         private final Session session;
         private final Map<FunctionKey, FunctionListing> functionListing = new ConcurrentHashMap<>();
         private final Map<FunctionId, LanguageFunctionImplementation> implementationsById = new ConcurrentHashMap<>();
         private final Map<FunctionId, LanguageFunctionData> usedFunctions = new ConcurrentHashMap<>();
+        @GuardedBy("idleInstances")
+        private final Map<InstanceKey, Object> idleInstances = new HashMap<>();
+        @GuardedBy("idleInstances")
+        private boolean closed;
 
         public QueryFunctions(Session session)
         {
             this.session = session;
+        }
+
+        public Optional<Object> pollIdleInstance(InstanceKey key)
+        {
+            synchronized (idleInstances) {
+                return Optional.ofNullable(idleInstances.remove(key));
+            }
+        }
+
+        public boolean offerIdleInstance(InstanceKey key, Object instance)
+        {
+            LanguageFunctionData data = usedFunctions.get(key.functionId());
+            if (data == null || data.definition().isEmpty()) {
+                // only engine functions are expensive to instantiate
+                return false;
+            }
+            synchronized (idleInstances) {
+                if (closed) {
+                    return false;
+                }
+                return idleInstances.putIfAbsent(key, instance) == null;
+            }
+        }
+
+        public void releaseIdleInstances(boolean close)
+        {
+            List<Object> instances;
+            synchronized (idleInstances) {
+                if (close) {
+                    closed = true;
+                }
+                if (idleInstances.isEmpty()) {
+                    return;
+                }
+                instances = new ArrayList<>(idleInstances.values());
+                idleInstances.clear();
+            }
+            for (Object instance : instances) {
+                closeInstance(instance);
+            }
         }
 
         public void verifyForCreate(FunctionSpecification function, FunctionManager functionManager, AccessControl accessControl)

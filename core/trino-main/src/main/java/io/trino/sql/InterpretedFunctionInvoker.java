@@ -16,6 +16,7 @@ package io.trino.sql;
 import com.google.common.collect.ImmutableList;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.ResolvedFunction;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.FunctionNullability;
@@ -31,6 +32,7 @@ import java.util.Arrays;
 import java.util.List;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
+import static io.trino.spi.ErrorType.USER_ERROR;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BOXED_NULLABLE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FUNCTION;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
@@ -60,19 +62,32 @@ public class InterpretedFunctionInvoker
      */
     public Object invoke(ResolvedFunction function, ConnectorSession session, List<Object> arguments)
     {
+        for (int i = 0; i < arguments.size(); i++) {
+            // if argument is null and function does not handle nulls, result is null
+            if (arguments.get(i) == null && !function.functionNullability().isArgumentNullable(i)) {
+                return null;
+            }
+        }
+
         ScalarFunctionImplementation implementation = functionManager.getScalarFunctionImplementation(function, getInvocationConvention(function.signature(), function.functionNullability()));
         MethodHandle method = implementation.getMethodHandle();
 
         List<Object> actualArguments = new ArrayList<>();
 
         // handle function on instance method, to allow use of fields
-        if (implementation.getInstanceFactory().isPresent()) {
-            try {
-                actualArguments.add(implementation.getInstanceFactory().get().invoke());
+        MethodHandle instanceFactory = implementation.getInstanceFactory().orElse(null);
+        Object instance = null;
+        if (instanceFactory != null) {
+            instance = functionManager.pollIdleInstance(function, instanceFactory, session).orElse(null);
+            if (instance == null) {
+                try {
+                    instance = instanceFactory.invoke();
+                }
+                catch (Throwable throwable) {
+                    throw propagate(throwable);
+                }
             }
-            catch (Throwable throwable) {
-                throw propagate(throwable);
-            }
+            actualArguments.add(instance);
         }
 
         // add session
@@ -84,11 +99,6 @@ public class InterpretedFunctionInvoker
         for (int i = 0; i < arguments.size(); i++) {
             Object argument = arguments.get(i);
 
-            // if argument is null and function does not handle nulls, result is null
-            if (argument == null && !function.functionNullability().isArgumentNullable(i)) {
-                return null;
-            }
-
             if (function.signature().getArgumentTypes().get(i) instanceof FunctionType) {
                 argument = asInterfaceInstance(implementation.getLambdaInterfaces().get(lambdaArgumentIndex), (MethodHandle) argument);
                 lambdaArgumentIndex++;
@@ -97,11 +107,20 @@ public class InterpretedFunctionInvoker
             actualArguments.add(argument);
         }
 
+        boolean reusable = false;
         try {
-            return method.invokeWithArguments(actualArguments);
+            Object result = method.invokeWithArguments(actualArguments);
+            reusable = true;
+            return result;
         }
         catch (Throwable throwable) {
+            reusable = throwable instanceof TrinoException trinoException && trinoException.getErrorCode().getType() == USER_ERROR;
             throw propagate(throwable);
+        }
+        finally {
+            if (instance != null) {
+                functionManager.releaseInstance(function, instanceFactory, instance, session, reusable);
+            }
         }
     }
 
