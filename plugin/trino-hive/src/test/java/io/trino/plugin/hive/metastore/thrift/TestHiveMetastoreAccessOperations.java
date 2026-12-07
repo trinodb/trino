@@ -28,6 +28,7 @@ import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
 import static io.trino.plugin.hive.metastore.MetastoreInvocations.assertMetastoreInvocationsForQuery;
 import static io.trino.plugin.hive.metastore.MetastoreMethod.ALTER_PARTITION;
 import static io.trino.plugin.hive.metastore.MetastoreMethod.CREATE_TABLE;
+import static io.trino.plugin.hive.metastore.MetastoreMethod.DROP_PARTITION;
 import static io.trino.plugin.hive.metastore.MetastoreMethod.GET_DATABASE;
 import static io.trino.plugin.hive.metastore.MetastoreMethod.GET_PARTITION;
 import static io.trino.plugin.hive.metastore.MetastoreMethod.GET_PARTITIONS_BY_NAMES;
@@ -141,6 +142,19 @@ public class TestHiveMetastoreAccessOperations
                         .addCopies(GET_PARTITION, 2)
                         .add(GET_PARTITION_COLUMN_STATISTICS)
                         .add(ALTER_PARTITION)
+                        .build());
+    }
+
+    @Test
+    public void testDeletePartitions()
+    {
+        assertUpdate("CREATE TABLE test_delete_partitions WITH (partitioned_by = ARRAY['part']) AS SELECT * FROM (VALUES (1, 10), (2, 20), (3, 30)) t(data, part)", 3);
+
+        assertMetastoreInvocations("DELETE FROM test_delete_partitions WHERE part >= 20",
+                ImmutableMultiset.<MetastoreMethod>builder()
+                        .add(GET_TABLE)
+                        .add(GET_PARTITION_NAMES_BY_FILTER)
+                        .addCopies(DROP_PARTITION, 2)
                         .build());
     }
 

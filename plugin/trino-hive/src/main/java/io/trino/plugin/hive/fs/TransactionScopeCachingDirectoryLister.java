@@ -176,6 +176,12 @@ public class TransactionScopeCachingDirectoryLister
         return isCached(new TransactionDirectoryListingCacheKey(transactionId, location, schemaTableName)) || delegate.isCached(location, schemaTableName);
     }
 
+    @Override
+    public boolean isCachedAcrossTransactions(SchemaTableName schemaTableName)
+    {
+        return delegate.isCachedAcrossTransactions(schemaTableName);
+    }
+
     @VisibleForTesting
     boolean isCached(TransactionDirectoryListingCacheKey cacheKey)
     {
