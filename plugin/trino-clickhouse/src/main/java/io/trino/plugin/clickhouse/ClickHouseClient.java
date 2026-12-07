@@ -47,6 +47,7 @@ import io.trino.plugin.jdbc.LongWriteFunction;
 import io.trino.plugin.jdbc.ObjectWriteFunction;
 import io.trino.plugin.jdbc.QueryBuilder;
 import io.trino.plugin.jdbc.RemoteTableName;
+import io.trino.plugin.jdbc.SliceReadFunction;
 import io.trino.plugin.jdbc.SliceWriteFunction;
 import io.trino.plugin.jdbc.WriteMapping;
 import io.trino.plugin.jdbc.aggregation.ImplementAvgFloatingPoint;
@@ -120,6 +121,7 @@ import static com.google.common.base.Strings.emptyToNull;
 import static com.google.common.base.Strings.isNullOrEmpty;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.plugin.clickhouse.ClickHouseSessionProperties.isMapStringAsVarchar;
 import static io.trino.plugin.clickhouse.ClickHouseTableProperties.DEFAULT_TABLE_ENGINE;
@@ -200,6 +202,7 @@ import static java.lang.String.format;
 import static java.lang.String.join;
 import static java.lang.System.arraycopy;
 import static java.math.RoundingMode.UNNECESSARY;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.time.ZoneOffset.UTC;
 import static java.time.temporal.ChronoField.NANO_OF_SECOND;
 import static java.util.Locale.ENGLISH;
@@ -713,7 +716,7 @@ public class ClickHouseClient
                 if (isMapStringAsVarchar(session)) {
                     yield Optional.of(ColumnMapping.sliceMapping(
                             createUnboundedVarcharType(),
-                            varcharReadFunction(createUnboundedVarcharType()),
+                            columnDataType == ClickHouseDataType.FixedString ? fixedStringReadFunction() : varcharReadFunction(createUnboundedVarcharType()),
                             varcharWriteFunction(),
                             FULL_PUSHDOWN));
                 }
@@ -975,6 +978,12 @@ public class ClickHouseClient
     private static LongReadFunction clickHouseTimestampReadFunction(TimestampType timestampType)
     {
         return (resultSet, columnIndex) -> toTrinoTimestamp(timestampType, resultSet.getObject(columnIndex, LocalDateTime.class));
+    }
+
+    // The driver trims trailing \0 padding from FixedString in getString, so read the raw bytes to keep the padding
+    private static SliceReadFunction fixedStringReadFunction()
+    {
+        return (resultSet, columnIndex) -> utf8Slice(new String(resultSet.getBytes(columnIndex), UTF_8));
     }
 
     private static LongWriteFunction timestampSecondsWriteFunction(ClickHouseVersionUtils version)
