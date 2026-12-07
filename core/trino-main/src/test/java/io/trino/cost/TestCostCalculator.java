@@ -45,6 +45,7 @@ import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.JoinType;
 import io.trino.sql.planner.plan.LimitNode;
+import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ProjectNode;
@@ -67,6 +68,7 @@ import java.util.function.Function;
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_FIRST;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.planner.plan.AggregationNode.singleAggregation;
 import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
@@ -550,6 +552,72 @@ public class TestCostCalculator
                 .cpu(1000)
                 .memory(0)
                 .network(0);
+    }
+
+    @Test
+    public void testMarkDistinct()
+    {
+        Symbol orderkey = new Symbol(BIGINT, "orderkey");
+        Symbol custkey = new Symbol(BIGINT, "custkey");
+        Symbol marker = new Symbol(BOOLEAN, "marker");
+        TableScanNode source = tableScan("ts", orderkey, custkey);
+        MarkDistinctNode markDistinct = new MarkDistinctNode(new PlanNodeId("md"), source, marker, ImmutableList.of(orderkey));
+
+        Map<String, PlanCostEstimate> costs = ImmutableMap.of("ts", new PlanCostEstimate(500, 64, 64, 0));
+        PlanNodeStatsEstimate sourceStats = PlanNodeStatsEstimate.builder()
+                .setOutputRowCount(1000)
+                .addSymbolStatistics(orderkey, SymbolStatsEstimate.builder()
+                        .setDistinctValuesCount(100)
+                        .setNullsFraction(0)
+                        .build())
+                .addSymbolStatistics(custkey, SymbolStatsEstimate.builder()
+                        .setDistinctValuesCount(50)
+                        .setNullsFraction(0)
+                        .build())
+                .build();
+        PlanNodeStatsEstimate markDistinctStats = PlanNodeStatsEstimate.buildFrom(sourceStats)
+                .addSymbolStatistics(marker, SymbolStatsEstimate.builder()
+                        .setNullsFraction(0)
+                        .build())
+                .build();
+        Map<String, PlanNodeStatsEstimate> stats = ImmutableMap.of(
+                "ts", sourceStats,
+                "md", markDistinctStats);
+
+        // CPU hashes distinct key (1000 * 9) and produces boolean marker (1000 * 2); memory holds 100 distinct keys (100 * 9)
+        double expectedCpu = 500 + 1000 * 9 + 1000 * 2;
+        double expectedMemory = 64 + 100 * 9;
+        double sourceSizeInBytes = 1000 * (9 + 9);
+
+        assertCost(markDistinct, costs, stats)
+                .cpu(expectedCpu)
+                .memory(expectedMemory)
+                .memoryWhenOutputting(expectedMemory)
+                .network(0);
+
+        assertCostEstimatedExchanges(markDistinct, costs, stats)
+                .cpu(expectedCpu + 2 * sourceSizeInBytes)
+                .memory(expectedMemory)
+                .network(sourceSizeInBytes);
+
+        assertCostFragmentedPlan(markDistinct, costs, stats)
+                .cpu(expectedCpu)
+                .memory(expectedMemory)
+                .memoryWhenOutputting(expectedMemory)
+                .network(0);
+
+        // When distinct symbol NDV is unknown, memory falls back to source row count * distinct symbol size
+        PlanNodeStatsEstimate unknownNdvSourceStats = PlanNodeStatsEstimate.builder()
+                .setOutputRowCount(1000)
+                .build();
+        Map<String, PlanNodeStatsEstimate> unknownNdvStats = ImmutableMap.of(
+                "ts", unknownNdvSourceStats,
+                "md", unknownNdvSourceStats);
+        assertCost(markDistinct, costs, unknownNdvStats)
+                .cpu(expectedCpu)
+                .memory(64 + 1000 * 9);
+
+        assertCostHasUnknownComponentsForUnknownStats(markDistinct);
     }
 
     private CostAssertionBuilder assertCost(
