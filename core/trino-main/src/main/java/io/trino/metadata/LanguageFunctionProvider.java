@@ -14,12 +14,14 @@
 package io.trino.metadata;
 
 import io.trino.execution.TaskId;
+import io.trino.spi.QueryId;
 import io.trino.spi.function.FunctionId;
 import io.trino.spi.function.InvocationConvention;
 import io.trino.spi.function.ScalarFunctionImplementation;
 import io.trino.sql.routine.ir.IrRoutine;
 import io.trino.type.CharVarcharCoercion;
 
+import java.lang.invoke.MethodHandle;
 import java.util.Map;
 import java.util.Optional;
 
@@ -53,6 +55,37 @@ public interface LanguageFunctionProvider
     void registerTask(TaskId taskId, Map<FunctionId, LanguageFunctionData> languageFunctions);
 
     void unregisterTask(TaskId taskId);
+
+    /**
+     * Polls an idle instance of a function for an interpreted call in the given query. Creating an instance
+     * can be expensive, for example starting a language runtime, so a provider may keep idle instances for
+     * reuse by later calls within the same query.
+     * <p>
+     * Ownership of an instance (whether polled from this method or newly created by the caller):
+     * <ul>
+     *   <li>If a call is skipped (for example, due to a {@code NULL} argument to a non-nullable parameter),
+     *       no instance should be acquired.</li>
+     *   <li>After a successful call, or a call that fails with a {@code USER_ERROR}
+     *       {@link io.trino.spi.TrinoException}, offer the instance to {@link #offerIdleInstance}.</li>
+     *   <li>After any other failure, do not offer the instance; the caller must close it if it implements
+     *       {@link AutoCloseable}, because its state is unknown.</li>
+     * </ul>
+     */
+    default Optional<Object> pollIdleInstance(QueryId queryId, FunctionId functionId, MethodHandle instanceFactory)
+    {
+        return Optional.empty();
+    }
+
+    /**
+     * Offers an instance of a function for reuse by later interpreted calls in the same query.
+     * If this method returns {@code true}, the provider takes ownership of the instance and is responsible
+     * for reusing or closing it if it implements {@link AutoCloseable}. If it returns {@code false}, the
+     * caller retains ownership and must close the instance if it implements {@link AutoCloseable}.
+     */
+    default boolean offerIdleInstance(QueryId queryId, FunctionId functionId, MethodHandle instanceFactory, Object instance)
+    {
+        return false;
+    }
 
     record LanguageFunctionData(Optional<IrRoutine> irRoutine, Optional<LanguageFunctionDefinition> definition, CharVarcharCoercion charVarcharCoercion)
     {

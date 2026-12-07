@@ -255,6 +255,16 @@ public class LogicalPlanner
 
     public Plan plan(Analysis analysis, Stage stage, boolean collectPlanStatistics)
     {
+        try {
+            return doPlan(analysis, stage, collectPlanStatistics);
+        }
+        finally {
+            plannerContext.getLanguageFunctionManager().releaseIdleInstances(session);
+        }
+    }
+
+    private Plan doPlan(Analysis analysis, Stage stage, boolean collectPlanStatistics)
+    {
         PlanNode root;
         try (var _ = scopedSpan(plannerContext.getTracer(), "plan")) {
             root = planStatement(analysis, analysis.getStatement());
