@@ -14,8 +14,8 @@
 package io.trino.cli;
 
 import com.google.common.collect.ImmutableList;
-import io.trino.client.ClientSession;
 import io.trino.client.ClientTypeSignature;
+import io.trino.client.ClientTypeSignatureParameter;
 import io.trino.client.Column;
 import io.trino.client.ErrorLocation;
 import io.trino.client.QueryError;
@@ -25,12 +25,14 @@ import io.trino.client.TrinoJsonCodec;
 import io.trino.client.TypedQueryData;
 import mockwebserver3.MockResponse;
 import mockwebserver3.MockWebServer;
+import mockwebserver3.RecordedRequest;
 import mockwebserver3.junit5.StartStop;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -41,10 +43,12 @@ import java.util.stream.Stream;
 import static com.google.common.net.HttpHeaders.CONTENT_TYPE;
 import static io.trino.cli.ClientOptions.OutputFormat.AGENT;
 import static io.trino.cli.TerminalUtils.getTerminal;
-import static io.trino.cli.TestQueryRunner.createClientSession;
-import static io.trino.cli.TestQueryRunner.createTrinoUri;
+import static io.trino.cli.TestQueryRunner.createConnectionFactory;
+import static io.trino.cli.TestQueryRunner.nullPrintStream;
 import static io.trino.client.ClientStandardTypes.BIGINT;
+import static io.trino.client.ClientStandardTypes.BOOLEAN;
 import static io.trino.client.ClientStandardTypes.VARCHAR;
+import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
 import static io.trino.client.TrinoJsonCodec.jsonCodec;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -60,6 +64,7 @@ public class TestAgentQuery
 
     @Test
     public void testResult()
+            throws Exception
     {
         server.enqueue(jsonResponse(results(3, false)));
 
@@ -72,6 +77,7 @@ public class TestAgentQuery
 
     @Test
     public void testQueryPlanIsPrintedAsText()
+            throws Exception
     {
         String plan = "Fragment 0 [SINGLE]\n    Output layout: [name]\n        - TableScan[nation]\n" + "x".repeat(600) + "\n";
         server.enqueue(jsonResponse(textResult(plan)));
@@ -86,6 +92,7 @@ public class TestAgentQuery
 
     @Test
     public void testResultOverLimit()
+            throws Exception
     {
         server.enqueue(jsonResponse(results(50, false)));
 
@@ -115,6 +122,7 @@ public class TestAgentQuery
 
     @Test
     public void testFailureAfterEarlyStopIsReported()
+            throws Exception
     {
         // The rows after the last full buffer are only printed once the reader has ended. The queue is big
         // enough for the whole first page, so the reader has read the failure page by then, and the printer
@@ -130,6 +138,7 @@ public class TestAgentQuery
 
     @Test
     public void testFailureAfterRowsIsNotACompleteResult()
+            throws Exception
     {
         server.enqueue(jsonResponse(results(10, true)));
         server.enqueue(jsonResponse(failure()));
@@ -144,19 +153,22 @@ public class TestAgentQuery
 
     @Test
     public void testHttpErrorAfterRowsIsNotACompleteResult()
+            throws Exception
     {
         server.enqueue(jsonResponse(results(10, true)));
         server.enqueue(new MockResponse.Builder().code(400).build());
 
         Output output = render(AgentLimits.DEFAULT);
 
-        assertThat(output.failure()).isNotNull();
+        assertThat(output.success()).isFalse();
+        assertThat(output.err()).startsWith("{\"type\":\"error\",");
         assertThat(output.out()).doesNotContain("hash");
         assertThat(output.out()).endsWith("|9|\n\n(incomplete: 10 rows received before the query ended)\n");
     }
 
     @Test
     public void testHttpErrorBeforeEarlyStopIsReported()
+            throws Exception
     {
         // the queue holds the whole first page, so the client has failed on the next page when the printer stops
         server.enqueue(jsonResponse(results(10 + 1 + AgentTablePrinter.EARLY_STOP_ROWS, true)));
@@ -165,49 +177,59 @@ public class TestAgentQuery
         Output output = render(new AgentLimits(10, 0, 0), 200_000);
 
         assertThat(output.success()).isFalse();
-        assertThat(output.failure()).isNotNull();
+        assertThat(output.err()).startsWith("{\"type\":\"error\",");
     }
 
     @Test
     public void testQueryInTransactionIsNotCancelled()
+            throws Exception
     {
+        QueryRunner queryRunner = createQueryRunner(new AgentLimits(10, 0, 0), 200_000);
+        server.enqueue(jsonResponse(startTransaction())
+                .newBuilder()
+                .addHeader(TRINO_HEADERS.responseStartedTransactionId(), "transaction")
+                .build());
+        try (Query query = queryRunner.startQuery("START TRANSACTION")) {
+            assertThat(query.renderOutput(getTerminal(), nullPrintStream(), nullPrintStream(), AGENT, Optional.of(""), false, false)).isTrue();
+        }
         server.enqueue(jsonResponse(results(10 + 1 + AgentTablePrinter.EARLY_STOP_ROWS + 50, true)));
         server.enqueue(jsonResponse(results(0, false)));
-        ClientSession session = ClientSession.builder(createClientSession(server))
-                .transactionId("transaction")
-                .build();
 
-        Output output = render(new AgentLimits(10, 0, 0), 200_000, Optional.of(""), session);
+        Output output = render(queryRunner, Optional.of(""));
 
         assertThat(output.success()).isTrue();
         assertThat(output.out()).doesNotContain("stopped early");
         assertThat(output.out()).contains("(100061 rows, showing the first 5 and last 5, --agent-max-rows 0 for all, hash: ");
         assertThat(output.err()).isEmpty();
-        // the statement and the next page, and no request that cancels the query
-        assertThat(server.getRequestCount()).isEqualTo(2);
+        // the transaction, the statement and the next page, and no request that cancels the query
+        assertThat(server.getRequestCount()).isEqualTo(3);
+        server.takeRequest();
+        RecordedRequest statement = server.takeRequest();
+        assertThat(statement.getHeaders().get(TRINO_HEADERS.requestTransactionId())).isEqualTo("transaction");
     }
 
     @Test
     public void testQueryIsCancelledWithPager()
+            throws Exception
     {
         server.enqueue(jsonResponse(results(10 + 1 + AgentTablePrinter.EARLY_STOP_ROWS + 5000, true)));
         server.enqueue(new MockResponse.Builder().code(204).build());
 
-        Output output = render(new AgentLimits(10, 0, 0), 1000, Optional.of("cat"), createClientSession(server));
+        Output output = render(new AgentLimits(10, 0, 0), 1000, Optional.of("cat"));
 
         // the rows go to the pager, which must not turn stopping early into an abort by the user
         assertThat(output.success()).isTrue();
         assertThat(output.err()).isEmpty();
     }
 
-    // the thread that reads rows for OutputHandler must not outlive the query
+    // the thread that reads rows for StatementExecution must not outlive the query
     private static boolean waitForNoRowReaderThread()
             throws InterruptedException
     {
         long deadline = System.nanoTime() + 5_000_000_000L;
         while (System.nanoTime() < deadline) {
             boolean running = Thread.getAllStackTraces().values().stream()
-                    .anyMatch(stack -> Stream.of(stack).anyMatch(frame -> frame.getClassName().startsWith(OutputHandler.class.getName())));
+                    .anyMatch(stack -> Stream.of(stack).anyMatch(frame -> frame.getClassName().startsWith(StatementExecution.class.getName())));
             if (!running) {
                 return true;
             }
@@ -218,6 +240,7 @@ public class TestAgentQuery
 
     @Test
     public void testFailedQuery()
+            throws Exception
     {
         server.enqueue(jsonResponse(failure()));
 
@@ -232,28 +255,28 @@ public class TestAgentQuery
     }
 
     private Output render(AgentLimits limits)
+            throws SQLException
     {
         return render(limits, 1000);
     }
 
     private Output render(AgentLimits limits, int maxQueuedRows)
+            throws SQLException
     {
-        return render(limits, maxQueuedRows, Optional.of(""), createClientSession(server));
+        return render(limits, maxQueuedRows, Optional.of(""));
     }
 
-    private Output render(AgentLimits limits, int maxQueuedRows, Optional<String> pager, ClientSession session)
+    private Output render(AgentLimits limits, int maxQueuedRows, Optional<String> pager)
+            throws SQLException
+    {
+        return render(createQueryRunner(limits, maxQueuedRows), pager);
+    }
+
+    private static Output render(QueryRunner queryRunner, Optional<String> pager)
+            throws SQLException
     {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         ByteArrayOutputStream err = new ByteArrayOutputStream();
-        QueryRunner queryRunner = new QueryRunner(
-                Theme.DARK,
-                createTrinoUri(server, false),
-                session,
-                false,
-                maxQueuedRows,
-                500,
-                limits,
-                true);
         boolean success = false;
         RuntimeException failure = null;
         try (Query query = queryRunner.startQuery("select * from t")) {
@@ -263,6 +286,20 @@ public class TestAgentQuery
             failure = e;
         }
         return new Output(success, out.toString(UTF_8), err.toString(UTF_8), failure);
+    }
+
+    // not closed, as closing the connection would roll back an open transaction with a request the server does not expect
+    private QueryRunner createQueryRunner(AgentLimits limits, int maxQueuedRows)
+            throws SQLException
+    {
+        return new QueryRunner(
+                Theme.DARK,
+                createConnectionFactory(server, false),
+                false,
+                maxQueuedRows,
+                500,
+                limits,
+                true);
     }
 
     private MockResponse jsonResponse(QueryResults results)
@@ -293,6 +330,26 @@ public class TestAgentQuery
                 OptionalLong.empty());
     }
 
+    private QueryResults startTransaction()
+    {
+        return new QueryResults(
+                "20160128_214710_00012_rk68b",
+                server.url("/query.html?20160128_214710_00012_rk68b").uri(),
+                null,
+                null,
+                ImmutableList.of(new Column("result", BOOLEAN, new ClientTypeSignature(BOOLEAN))),
+                TypedQueryData.of(ImmutableList.of(ImmutableList.of(true))),
+                StatementStats.builder()
+                        .setState("FINISHED")
+                        .setProgressPercentage(OptionalDouble.empty())
+                        .setRunningPercentage(OptionalDouble.empty())
+                        .build(),
+                null,
+                ImmutableList.of(),
+                "START TRANSACTION",
+                OptionalLong.empty());
+    }
+
     private QueryResults textResult(String value)
     {
         return new QueryResults(
@@ -300,7 +357,8 @@ public class TestAgentQuery
                 server.url("/query.html?20160128_214710_00012_rk68b").uri(),
                 null,
                 null,
-                ImmutableList.of(new Column("Query Plan", VARCHAR, new ClientTypeSignature(VARCHAR))),
+                // the driver needs the length of a varchar, which the server always sends
+                ImmutableList.of(new Column("Query Plan", VARCHAR, new ClientTypeSignature(VARCHAR, ImmutableList.of(ClientTypeSignatureParameter.ofLong(Integer.MAX_VALUE))))),
                 TypedQueryData.of(ImmutableList.of(ImmutableList.of(value))),
                 StatementStats.builder()
                         .setState("FINISHED")
