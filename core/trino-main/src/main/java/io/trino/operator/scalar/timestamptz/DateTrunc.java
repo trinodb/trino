@@ -19,14 +19,17 @@ import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimestampWithTimeZone;
+import org.joda.time.DateTimeField;
+import org.joda.time.DateTimeZone;
 import org.joda.time.chrono.ISOChronology;
 
 import static io.trino.operator.scalar.DateTimeFunctions.getTimestampField;
 import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
 import static io.trino.spi.type.DateTimeEncoding.updateMillisUtc;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
-import static io.trino.util.DateTimeZoneIndex.getChronology;
-import static io.trino.util.DateTimeZoneIndex.unpackChronology;
+import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_DAY;
+import static io.trino.util.DateTimeZoneIndex.getDateTimeZone;
+import static io.trino.util.DateTimeZoneIndex.unpackDateTimeZone;
 
 @Description("Truncate to the specified precision")
 @ScalarFunction("date_trunc")
@@ -40,11 +43,7 @@ public final class DateTrunc
             @SqlType("varchar(x)") Slice unit,
             @SqlType("timestamp(p) with time zone") long packedEpochMillis)
     {
-        ISOChronology chronology = unpackChronology(packedEpochMillis);
-        long epochMillis = unpackMillisUtc(packedEpochMillis);
-
-        epochMillis = getTimestampField(chronology, unit).roundFloor(epochMillis);
-
+        long epochMillis = truncateEpochMillis(unpackDateTimeZone(packedEpochMillis), unit, unpackMillisUtc(packedEpochMillis));
         return updateMillisUtc(epochMillis, packedEpochMillis);
     }
 
@@ -54,12 +53,20 @@ public final class DateTrunc
             @SqlType("varchar(x)") Slice unit,
             @SqlType("timestamp(p) with time zone") LongTimestampWithTimeZone timestamp)
     {
-        ISOChronology chronology = getChronology(getTimeZoneKey(timestamp.getTimeZoneKey()));
-        long epochMillis = timestamp.getEpochMillis();
-
-        epochMillis = getTimestampField(chronology, unit).roundFloor(epochMillis);
-
+        long epochMillis = truncateEpochMillis(getDateTimeZone(getTimeZoneKey(timestamp.getTimeZoneKey())), unit, timestamp.getEpochMillis());
         // smallest unit of truncation is "millisecond", so the fraction is always 0
         return LongTimestampWithTimeZone.fromEpochMillisAndFraction(epochMillis, 0, timestamp.getTimeZoneKey());
+    }
+
+    private static long truncateEpochMillis(DateTimeZone zone, Slice unit, long epochMillis)
+    {
+        DateTimeField field = getTimestampField(ISOChronology.getInstanceUTC(), unit);
+        long truncatedLocalMillis = field.roundFloor(zone.convertUTCToLocal(epochMillis));
+        if (field.getDurationField().getUnitMillis() < MILLISECONDS_PER_DAY) {
+            // A repeated wall-clock hour is two distinct hours, so prefer the instant with the input's offset
+            return zone.convertLocalToUTC(truncatedLocalMillis, false, epochMillis);
+        }
+        // A day whose start was observed twice starts at the first occurrence
+        return zone.convertLocalToUTC(truncatedLocalMillis, false);
     }
 }
