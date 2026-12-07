@@ -113,7 +113,7 @@ $ ./trino --catalog kafka --schema tpch
 List the tables to verify that things are working:
 
 ```text
-trino:tpch> SHOW TABLES;
+trino:kafka.tpch> SHOW TABLES;
   Table
 ----------
  customer
@@ -135,7 +135,7 @@ the data, and map it in raw form. However there are no actual columns besides th
 built-in ones:
 
 ```text
-trino:tpch> DESCRIBE customer;
+trino:kafka.tpch> DESCRIBE customer;
       Column       |  Type      | Extra |                   Comment
 -------------------+------------+-------+---------------------------------------------
  _partition_id     | bigint     |       | Partition Id
@@ -149,12 +149,12 @@ trino:tpch> DESCRIBE customer;
  _timestamp        | timestamp  |       | Message timestamp
 (11 rows)
 
-trino:tpch> SELECT count(*) FROM customer;
+trino:kafka.tpch> SELECT count(*) FROM customer;
  _col0
 -------
   1500
 
-trino:tpch> SELECT _message FROM customer LIMIT 5;
+trino:kafka.tpch> SELECT _message FROM customer LIMIT 5;
                                                                                                                                                  _message
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  {"rowNumber":1,"customerKey":1,"name":"Customer#000000001","address":"IVhzIApeRb ot,c,E","nationKey":15,"phone":"25-989-741-2988","accountBalance":711.56,"marketSegment":"BUILDING","comment":"to the even, regular platelets. regular, ironic epitaphs nag e"}
@@ -164,7 +164,7 @@ trino:tpch> SELECT _message FROM customer LIMIT 5;
  {"rowNumber":9,"customerKey":9,"name":"Customer#000000009","address":"xKiAFTjUsCuxfeleNqefumTrjS","nationKey":8,"phone":"18-338-906-3675","accountBalance":8324.07,"marketSegment":"FURNITURE","comment":"r theodolites according to the requests wake thinly excuses: pending
 (5 rows)
 
-trino:tpch> SELECT sum(cast(json_extract_scalar(_message, '$.accountBalance') AS DOUBLE)) FROM customer LIMIT 10;
+trino:kafka.tpch> SELECT sum(cast(json_extract_scalar(_message, '$.accountBalance') AS DOUBLE)) FROM customer LIMIT 10;
    _col0
 ------------
  6681865.59
@@ -208,7 +208,7 @@ Add the following file as `etc/kafka/tpch.customer.json` and restart Trino:
 The customer table now has an additional column: `kafka_key`.
 
 ```text
-trino:tpch> DESCRIBE customer;
+trino:kafka.tpch> DESCRIBE customer;
       Column       |  Type      | Extra |                   Comment
 -------------------+------------+-------+---------------------------------------------
  kafka_key         | bigint     |       |
@@ -223,7 +223,7 @@ trino:tpch> DESCRIBE customer;
  _timestamp        | timestamp  |       | Message timestamp
 (12 rows)
 
-trino:tpch> SELECT kafka_key FROM customer ORDER BY kafka_key LIMIT 10;
+trino:kafka.tpch> SELECT kafka_key FROM customer ORDER BY kafka_key LIMIT 10;
  kafka_key
 -----------
          0
@@ -322,7 +322,7 @@ Now for all the fields in the JSON of the message, columns are defined and
 the sum query from earlier can operate on the `account_balance` column directly:
 
 ```text
-trino:tpch> DESCRIBE customer;
+trino:kafka.tpch> DESCRIBE customer;
       Column       |  Type      | Extra |                   Comment
 -------------------+------------+-------+---------------------------------------------
  kafka_key         | bigint     |       |
@@ -346,7 +346,7 @@ trino:tpch> DESCRIBE customer;
  _timestamp        | timestamp  |       | Message timestamp
 (21 rows)
 
-trino:tpch> SELECT * FROM customer LIMIT 5;
+trino:kafka.tpch> SELECT * FROM customer LIMIT 5;
  kafka_key | row_number | customer_key |        name        |                address                | nation_key |      phone      | account_balance | market_segment |                                                      comment
 -----------+------------+--------------+--------------------+---------------------------------------+------------+-----------------+-----------------+----------------+---------------------------------------------------------------------------------------------------------
          1 |          2 |            2 | Customer#000000002 | XSTf4,NCwDVaWNe6tEgvwfmRchLXak        |         13 | 23-768-687-3665 |          121.65 | AUTOMOBILE     | l accounts. blithely ironic theodolites integrate boldly: caref
@@ -356,7 +356,7 @@ trino:tpch> SELECT * FROM customer LIMIT 5;
          9 |         10 |           10 | Customer#000000010 | 6LrEaV6KR6PLVcgl2ArL Q3rqzLzcT1 v2    |          5 | 15-741-346-9870 |         2753.54 | HOUSEHOLD      | es regular deposits haggle. fur
 (5 rows)
 
-trino:tpch> SELECT sum(account_balance) FROM customer LIMIT 10;
+trino:kafka.tpch> SELECT sum(account_balance) FROM customer LIMIT 10;
    _col0
 ------------
  6681865.59
@@ -500,25 +500,25 @@ Now run queries against live data:
 ```text
 $ ./trino --catalog kafka --schema default
 
-trino:default> SELECT count(*) FROM tweets;
+trino:kafka.default> SELECT count(*) FROM tweets;
  _col0
 -------
   4467
 (1 row)
 
-trino:default> SELECT count(*) FROM tweets;
+trino:kafka.default> SELECT count(*) FROM tweets;
  _col0
 -------
   4517
 (1 row)
 
-trino:default> SELECT count(*) FROM tweets;
+trino:kafka.default> SELECT count(*) FROM tweets;
  _col0
 -------
   4572
 (1 row)
 
-trino:default> SELECT kafka_key, user_name, lang, created_at FROM tweets LIMIT 10;
+trino:kafka.default> SELECT kafka_key, user_name, lang, created_at FROM tweets LIMIT 10;
      kafka_key      |    user_name    | lang |       created_at
 --------------------+-----------------+------+-------------------------
  494227746231685121 | burncaniff      | en   | 2014-07-29 14:07:31.000
@@ -542,8 +542,8 @@ The tweets feed, that was set up in the last step, contains a timestamp in
 RFC 2822 format as `created_at` attribute in each tweet.
 
 ```text
-trino:default> SELECT DISTINCT json_extract_scalar(_message, '$.created_at')) AS raw_date
-             -> FROM tweets LIMIT 5;
+trino:kafka.default> SELECT DISTINCT json_extract_scalar(_message, '$.created_at')) AS raw_date
+                   -> FROM tweets LIMIT 5;
             raw_date
 --------------------------------
  Tue Jul 29 21:07:31 +0000 2014
@@ -571,10 +571,10 @@ timestamp using the `rfc2822` converter:
 This allows the raw data to be mapped onto a Trino TIMESTAMP column:
 
 ```text
-trino:default> SELECT created_at, raw_date FROM (
-             ->   SELECT created_at, json_extract_scalar(_message, '$.created_at') AS raw_date
-             ->   FROM tweets)
-             -> GROUP BY 1, 2 LIMIT 5;
+trino:kafka.default> SELECT created_at, raw_date FROM (
+                   ->   SELECT created_at, json_extract_scalar(_message, '$.created_at') AS raw_date
+                   ->   FROM tweets)
+                   -> GROUP BY 1, 2 LIMIT 5;
        created_at        |            raw_date
 -------------------------+--------------------------------
  2014-07-29 14:07:20.000 | Tue Jul 29 21:07:20 +0000 2014
