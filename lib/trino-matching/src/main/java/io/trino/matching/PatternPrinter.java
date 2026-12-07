@@ -53,7 +53,8 @@ public class PatternPrinter
                 }
                 level -= 1;
             }
-            case CustomPattern<?> customPattern -> appendLine(customPattern.print());
+            case CustomPattern<?> customPattern -> customPattern.print().lines()
+                    .forEach(line -> appendLine("%s", line));
         }
     }
 
