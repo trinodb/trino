@@ -120,7 +120,7 @@ final class OutputBufferMemoryManager
             }
             else {
                 this.blockedOnMemory = NOT_BLOCKED;
-                if (currentBufferedBytes <= maxBufferedBytes || !blockOnFull.get()) {
+                if (!isBufferFull()) {
                     // Complete future in a new thread to avoid making a callback on the caller thread.
                     // This make is easier for callers to use this class since they can update the memory
                     // usage while holding locks.
