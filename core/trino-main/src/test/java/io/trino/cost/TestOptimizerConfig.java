@@ -92,6 +92,7 @@ public class TestOptimizerConfig
                 .setUseExactPartitioning(false)
                 .setUseCostBasedPartitioning(true)
                 .setPushFilterIntoValuesMaxRowCount(100)
+                .setPushUnnestIntoValuesMaxRowCount(100)
                 .setUnsafePushdownAllowed(false));
     }
 
@@ -151,6 +152,7 @@ public class TestOptimizerConfig
                 .put("optimizer.use-exact-partitioning", "true")
                 .put("optimizer.use-cost-based-partitioning", "false")
                 .put("optimizer.push-filter-into-values-max-row-count", "5")
+                .put("optimizer.push-unnest-into-values-max-row-count", "7")
                 .put("optimizer.allow-unsafe-pushdown", "true")
                 .buildOrThrow();
 
@@ -207,6 +209,7 @@ public class TestOptimizerConfig
                 .setUseExactPartitioning(true)
                 .setUseCostBasedPartitioning(false)
                 .setPushFilterIntoValuesMaxRowCount(5)
+                .setPushUnnestIntoValuesMaxRowCount(7)
                 .setUnsafePushdownAllowed(true);
         assertFullMapping(properties, expected);
     }

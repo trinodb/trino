@@ -219,6 +219,7 @@ public final class SystemSessionProperties
     public static final String USE_EXACT_PARTITIONING = "use_exact_partitioning";
     public static final String USE_COST_BASED_PARTITIONING = "use_cost_based_partitioning";
     public static final String PUSH_FILTER_INTO_VALUES_MAX_ROW_COUNT = "push_filter_into_values_max_row_count";
+    public static final String PUSH_UNNEST_INTO_VALUES_MAX_ROW_COUNT = "push_unnest_into_values_max_row_count";
     public static final String FORCE_SPILLING_JOIN = "force_spilling_join";
     public static final String PAGE_PARTITIONING_BUFFER_POOL_SIZE = "page_partitioning_buffer_pool_size";
     public static final String IDLE_WRITER_MIN_DATA_SIZE_THRESHOLD = "idle_writer_min_data_size_threshold";
@@ -1133,6 +1134,11 @@ public final class SystemSessionProperties
                         PUSH_FILTER_INTO_VALUES_MAX_ROW_COUNT,
                         "Maximum number of rows in values for which filter is pushed down into values",
                         optimizerConfig.getPushFilterIntoValuesMaxRowCount(),
+                        false),
+                integerProperty(
+                        PUSH_UNNEST_INTO_VALUES_MAX_ROW_COUNT,
+                        "Maximum number of rows produced by replacing unnest of constant arrays and maps with values",
+                        optimizerConfig.getPushUnnestIntoValuesMaxRowCount(),
                         false),
                 booleanProperty(
                         FORCE_SPILLING_JOIN,
@@ -2058,6 +2064,11 @@ public final class SystemSessionProperties
     public static int getPushFilterIntoValuesMaxRowCount(Session session)
     {
         return session.getSystemProperty(PUSH_FILTER_INTO_VALUES_MAX_ROW_COUNT, Integer.class);
+    }
+
+    public static int getPushUnnestIntoValuesMaxRowCount(Session session)
+    {
+        return session.getSystemProperty(PUSH_UNNEST_INTO_VALUES_MAX_ROW_COUNT, Integer.class);
     }
 
     public static boolean isForceSpillingOperator(Session session)

@@ -2026,6 +2026,50 @@ public class TestLogicalPlanner
     }
 
     @Test
+    public void testPushUnnestOfConstantArrayIntoValues()
+    {
+        assertPlan(
+                "SELECT x FROM UNNEST(sequence(0, 1)) t(x) WHERE x > 0",
+                output(
+                        values(ImmutableList.of("x"), ImmutableList.of(ImmutableList.of(new Constant(BIGINT, 1L))))));
+    }
+
+    @Test
+    public void testPushUnnestOfCoercedValuesIntoValues()
+    {
+        assertPlan(
+                "SELECT id, x FROM (VALUES (1, ARRAY[1, 2]), (2, NULL)) t(id, a) CROSS JOIN UNNEST(a) u(x)",
+                output(
+                        values(
+                                ImmutableList.of("id", "x"),
+                                ImmutableList.of(
+                                        ImmutableList.of(new Constant(INTEGER, 1L), new Constant(INTEGER, 1L)),
+                                        ImmutableList.of(new Constant(INTEGER, 1L), new Constant(INTEGER, 2L))))));
+    }
+
+    @Test
+    public void testPushUnnestOfConstantMapIntoValues()
+    {
+        assertPlan(
+                "SELECT k, v FROM UNNEST(MAP(ARRAY[1, 2], ARRAY[10, 20])) t(k, v) WHERE k > 1",
+                output(
+                        values(
+                                ImmutableList.of("k", "v"),
+                                ImmutableList.of(ImmutableList.of(new Constant(INTEGER, 2L), new Constant(INTEGER, 20L))))));
+    }
+
+    @Test
+    public void testPushUnnestOfConstantArrayOfRowsIntoValues()
+    {
+        assertPlan(
+                "SELECT a, b FROM UNNEST(ARRAY[ROW(1, 10), ROW(2, 20)]) t(a, b) WHERE a > 1",
+                output(
+                        values(
+                                ImmutableList.of("a", "b"),
+                                ImmutableList.of(ImmutableList.of(new Constant(INTEGER, 2L), new Constant(INTEGER, 20L))))));
+    }
+
+    @Test
     public void testFilteringSemiJoinRewriteToInnerJoin()
     {
         assertPlan(
@@ -3029,7 +3073,7 @@ public class TestLogicalPlanner
                 """
                 WITH RECURSIVE recursive_call (level) AS (
                     SELECT 1 AS level
-                    FROM (SELECT ARRAY[] AS array) AS t1 CROSS JOIN UNNEST(array) AS t2 (x)
+                    FROM (SELECT ARRAY[nationkey] AS array FROM nation) AS t1 CROSS JOIN UNNEST(array) AS t2 (x)
                     UNION ALL
                     SELECT recursive_call.level + 1 AS level
                     FROM recursive_call INNER JOIN nation AS c ON recursive_call.level <= 1
@@ -3038,11 +3082,11 @@ public class TestLogicalPlanner
                 """,
                 output(exchange(
                         LOCAL,
-                        any(unnest(values("array"))),
+                        any(unnest(anyTree(tableScan("nation")))),
                         any(join(
                                 INNER,
                                 builder -> builder
-                                        .left(any(unnest(values("array"))))
+                                        .left(any(unnest(anyTree(tableScan("nation")))))
                                         .right(exchange(tableScan("nation"))))))));
     }
 
