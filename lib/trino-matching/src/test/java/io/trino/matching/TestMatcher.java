@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static io.trino.matching.Capture.newCapture;
 import static io.trino.matching.Pattern.any;
 import static io.trino.matching.Pattern.typeOf;
+import static io.trino.matching.Property.property;
 import static io.trino.matching.example.rel.Patterns.filter;
 import static io.trino.matching.example.rel.Patterns.plan;
 import static io.trino.matching.example.rel.Patterns.project;
@@ -203,6 +204,28 @@ public class TestMatcher
         AtomicBoolean wasContextUsed = new AtomicBoolean();
         assertThat(pattern.matches("object", wasContextUsed)).isTrue();
         assertThat(wasContextUsed.get()).isEqualTo(true);
+    }
+
+    @Test
+    public void printsCustomPatternAsLiteralLines()
+    {
+        Pattern<String> custom = new CustomPattern<>(Optional.empty())
+        {
+            @Override
+            public <C> MatchCursor accept(Object object, Captures captures, C context)
+            {
+                return MatchCursor.empty();
+            }
+
+            @Override
+            public String print()
+            {
+                return "custom(100%)\n\tlabel(%n)";
+            }
+        };
+
+        assertThat(typeOf(String.class).with(property("value", (String value) -> value).matching(custom)))
+                .hasToString("typeOf(String)\nwith(value)\n\tcustom(100%)\n\t\tlabel(%n)\n");
     }
 
     private <T> Captures assertMatch(Pattern<T> pattern, Object object)
