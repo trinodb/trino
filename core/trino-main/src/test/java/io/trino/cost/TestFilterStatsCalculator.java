@@ -28,6 +28,7 @@ import io.trino.spi.type.Decimals;
 import io.trino.spi.type.VarcharType;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
@@ -36,7 +37,9 @@ import io.trino.sql.ir.In;
 import io.trino.sql.ir.IrExpressions;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Logical;
+import io.trino.sql.ir.Match;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
 import io.trino.transaction.TestingTransactionManager;
 import io.trino.transaction.TransactionManager;
@@ -48,6 +51,7 @@ import java.util.function.Consumer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.FILTER_CONJUNCTION_INDEPENDENCE_FACTOR;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DecimalType.createDecimalType;
@@ -62,10 +66,13 @@ import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
+import static io.trino.sql.ir.IrExpressions.equalityClause;
+import static io.trino.sql.ir.IrExpressions.ifExpression;
 import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.ir.Logical.Operator.OR;
 import static io.trino.sql.ir.TestingIr.between;
 import static io.trino.sql.ir.TestingIr.comparison;
+import static io.trino.sql.planner.LogicalPlanner.failFunction;
 import static io.trino.sql.planner.TestingPlannerContext.plannerContextBuilder;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.TransactionBuilder.transaction;
@@ -907,6 +914,59 @@ public class TestFilterStatsCalculator
 
         // NOT IN on an unknown column yields an unknown estimate rather than a fabricated row count.
         assertExpression(not(new In(ref, ImmutableList.of(a, b))), input).outputRowsCountUnknown();
+    }
+
+    @Test
+    public void testFailGuardedAssertions()
+    {
+        Expression failBoolean = new Cast(
+                failFunction(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(TEST_SESSION), GENERIC_USER_ERROR, "assertion failed"),
+                BOOLEAN);
+
+        // CHECK-style assertion: IF(x > 0, TRUE, fail(...)) passes all non-failing rows through
+        assertExpression(ifExpression(comparison(GREATER_THAN, new Reference(DOUBLE, "x"), new Constant(DOUBLE, 0.0)), TRUE, failBoolean))
+                .equalTo(standardInputStatistics);
+
+        Symbol flag = new Symbol(BOOLEAN, "flag");
+        PlanNodeStatsEstimate inputWithFlag = PlanNodeStatsEstimate.buildFrom(standardInputStatistics)
+                .addSymbolStatistics(flag, SymbolStatsEstimate.builder()
+                        .setLowValue(0)
+                        .setHighValue(1)
+                        .setDistinctValuesCount(2)
+                        .setNullsFraction(0)
+                        .setAverageRowSize(BOOLEAN.getFixedSize())
+                        .build())
+                .build();
+
+        // MERGE-style assertion: IF(NOT flag, fail(...), TRUE)
+        assertExpression(ifExpression(not(flag.toSymbolReference()), failBoolean, TRUE), inputWithFlag)
+                .outputRowsCount(1000.0)
+                .symbolStats(flag, assertion -> assertion
+                        .lowValue(1)
+                        .highValue(1)
+                        .distinctValuesCount(1)
+                        .nullsFraction(0)
+                        .averageRowSize(BOOLEAN.getFixedSize()));
+
+        // Correlated scalar subquery assertion: CASE flag WHEN TRUE THEN TRUE ELSE fail(...) END
+        Symbol matchParam = new Symbol(BOOLEAN, "match_param");
+        assertExpression(
+                new Match(
+                        flag.toSymbolReference(),
+                        ImmutableList.of(equalityClause(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(TEST_SESSION), matchParam, TRUE, TRUE)),
+                        failBoolean),
+                inputWithFlag)
+                .outputRowsCount(1000.0)
+                .symbolStats(flag, assertion -> assertion
+                        .lowValue(1)
+                        .highValue(1)
+                        .distinctValuesCount(1)
+                        .nullsFraction(0)
+                        .averageRowSize(BOOLEAN.getFixedSize()));
+
+        // Regular CASE that can evaluate to FALSE is not a pass-through assertion
+        assertExpression(new Case(ImmutableList.of(new WhenClause(comparison(GREATER_THAN, new Reference(DOUBLE, "x"), new Constant(DOUBLE, 0.0)), TRUE)), FALSE))
+                .outputRowsCountUnknown();
     }
 
     private PlanNodeStatsAssertion assertExpression(Expression expression)

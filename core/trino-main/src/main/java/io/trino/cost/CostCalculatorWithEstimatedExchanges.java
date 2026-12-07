@@ -22,6 +22,7 @@ import io.trino.sql.planner.iterative.rule.DetermineJoinDistributionType;
 import io.trino.sql.planner.iterative.rule.ReorderJoins;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.JoinNode;
+import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanVisitor;
 import io.trino.sql.planner.plan.SemiJoinNode;
@@ -120,6 +121,18 @@ public class CostCalculatorWithEstimatedExchanges
             LocalCostEstimate localRepartitionCost = calculateLocalRepartitionCost(inputSizeInBytes);
 
             // TODO consider cost of aggregation itself, not only exchanges, based on aggregation's properties
+            return addPartialComponents(remoteRepartitionCost, localRepartitionCost);
+        }
+
+        @Override
+        public LocalCostEstimate visitMarkDistinct(MarkDistinctNode node, Void context)
+        {
+            PlanNode source = node.getSource();
+            double inputSizeInBytes = getStats(source).getOutputSizeInBytes(source.getOutputSymbols());
+
+            LocalCostEstimate remoteRepartitionCost = calculateRemoteRepartitionCost(inputSizeInBytes);
+            LocalCostEstimate localRepartitionCost = calculateLocalRepartitionCost(inputSizeInBytes);
+
             return addPartialComponents(remoteRepartitionCost, localRepartitionCost);
         }
 

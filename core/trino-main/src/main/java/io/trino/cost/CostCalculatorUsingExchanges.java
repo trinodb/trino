@@ -15,6 +15,7 @@
 package io.trino.cost;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.inject.Inject;
 import io.trino.Session;
@@ -27,6 +28,7 @@ import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.LimitNode;
+import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.OutputNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanVisitor;
@@ -114,6 +116,32 @@ public class CostCalculatorUsingExchanges
         {
             LocalCostEstimate localCost = LocalCostEstimate.ofCpu(getStats(node).getOutputSizeInBytes(ImmutableList.of(node.getIdColumn())));
             return costForStreaming(node, localCost);
+        }
+
+        @Override
+        public PlanCostEstimate visitMarkDistinct(MarkDistinctNode node, Void context)
+        {
+            PlanNodeStatsEstimate stats = getStats(node);
+            PlanNodeStatsEstimate sourceStats = getStats(node.getSource());
+            List<Symbol> cpuSymbols = ImmutableList.<Symbol>builder()
+                    .addAll(node.getDistinctSymbols())
+                    .add(node.getMarkerSymbol())
+                    .build();
+            double cpuCost = stats.getOutputSizeInBytes(cpuSymbols);
+
+            PlanNodeStatsEstimate distinctStats = AggregationStatsRule.groupBy(
+                    sourceStats,
+                    node.getDistinctSymbols(),
+                    ImmutableMap.of());
+            double memoryCost;
+            if (distinctStats.isOutputRowCountUnknown()) {
+                memoryCost = stats.getOutputSizeInBytes(node.getDistinctSymbols());
+            }
+            else {
+                memoryCost = distinctStats.getOutputSizeInBytes(node.getDistinctSymbols());
+            }
+
+            return costForStreaming(node, LocalCostEstimate.of(cpuCost, memoryCost, 0));
         }
 
         @Override

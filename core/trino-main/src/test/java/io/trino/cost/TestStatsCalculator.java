@@ -20,6 +20,7 @@ import io.trino.sql.planner.Plan;
 import io.trino.sql.planner.assertions.PlanAssert;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
 import io.trino.sql.planner.plan.AggregationNode;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.testing.QueryRunner;
@@ -92,6 +93,17 @@ public class TestStatsCalculator
                 anyTree(node(AggregationNode.class, anyTree(node(AggregationNode.class, node(MarkDistinctNode.class, anyTree(node(MarkDistinctNode.class, anyTree(node(TableScanNode.class)))))
                         .withOutputRowCount(15000.0))))
                         .withOutputRowCount(1000.0)));
+    }
+
+    @Test
+    public void testStatsCalculatorEstimatesCorrelatedScalarSubqueryWithMarkDistinct()
+    {
+        String sql = "SELECT r.name, (SELECT n.name FROM nation n WHERE n.regionkey = r.regionkey AND n.nationkey < 10) FROM region r";
+
+        assertPlan(
+                sql,
+                anyTree(node(FilterNode.class, anyTree(node(MarkDistinctNode.class, anyTree(node(TableScanNode.class)))))
+                        .withOutputRowCount(5.0)));
     }
 
     private void assertPlan(String sql, PlanMatchPattern pattern)
