@@ -59,6 +59,14 @@ public class TestJdbcDynamicFilteringSplitManager
                     DYNAMIC_FILTERING_WAIT_TIMEOUT, "3s",
                     DYNAMIC_FILTERING_ENABLED, true))
             .build();
+    private static final JdbcClient JDBC_CLIENT = new ForwardingJdbcClient()
+    {
+        @Override
+        protected JdbcClient delegate()
+        {
+            throw new UnsupportedOperationException();
+        }
+    };
     private static final JdbcTableHandle TABLE_HANDLE = new JdbcTableHandle(
             new SchemaTableName("schema", "table"),
             new RemoteTableName(Optional.empty(), Optional.empty(), "table"),
@@ -68,7 +76,8 @@ public class TestJdbcDynamicFilteringSplitManager
     public void testRequestedDynamicFilterWaitTimeoutReported()
     {
         JdbcDynamicFilteringSplitManager manager = new JdbcDynamicFilteringSplitManager(
-                new TestingSplitManager(ImmutableList.of()));
+                new TestingSplitManager(ImmutableList.of()),
+                JDBC_CLIENT);
         Set<ColumnHandle> dynamicFilterColumns = ImmutableSet.of(new TestColumnHandle());
         ConnectorSplitSource splitSource = manager.getSplits(
                 TRANSACTION_HANDLE,
@@ -94,7 +103,8 @@ public class TestJdbcDynamicFilteringSplitManager
                         capturedTableHandle.set(table);
                         return new FixedSplitSource(ImmutableList.of(new JdbcSplit(Optional.empty())));
                     }
-                });
+                },
+                JDBC_CLIENT);
         Set<ColumnHandle> dynamicFilterColumns = ImmutableSet.of(new TestColumnHandle());
         ConnectorSplitSource splitSource = manager.getSplits(
                 TRANSACTION_HANDLE,
@@ -126,7 +136,8 @@ public class TestJdbcDynamicFilteringSplitManager
                         capturedTableHandle.set(table);
                         return new FixedSplitSource(ImmutableList.of(new JdbcSplit(Optional.empty())));
                     }
-                });
+                },
+                JDBC_CLIENT);
         Set<ColumnHandle> dynamicFilterColumns = ImmutableSet.of(new TestColumnHandle());
         ConnectorSplitSource splitSource = manager.getSplits(
                 TRANSACTION_HANDLE,
@@ -154,7 +165,8 @@ public class TestJdbcDynamicFilteringSplitManager
                     {
                         return new FixedSplitSource(ImmutableList.of(nonJdbcSplit));
                     }
-                });
+                },
+                JDBC_CLIENT);
         Set<ColumnHandle> dynamicFilterColumns = ImmutableSet.of(new TestColumnHandle());
         ConnectorSplitSource splitSource = manager.getSplits(
                 TRANSACTION_HANDLE,
