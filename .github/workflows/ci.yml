@@ -451,6 +451,7 @@ jobs:
             !:trino-filesystem-azure,
             !:trino-filesystem-gcs,
             !:trino-filesystem-manager,
+            !:trino-filesystem-oci,
             !:trino-filesystem-s3,
             !:trino-geospatial,
             !:trino-google-sheets,

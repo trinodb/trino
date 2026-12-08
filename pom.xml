@@ -46,6 +46,7 @@
         <module>lib/trino-filesystem-azure</module>
         <module>lib/trino-filesystem-gcs</module>
         <module>lib/trino-filesystem-manager</module>
+        <module>lib/trino-filesystem-oci</module>
         <module>lib/trino-filesystem-s3</module>
         <module>lib/trino-geospatial-epsg</module>
         <module>lib/trino-geospatial-toolkit</module>
@@ -255,6 +256,14 @@
                 <groupId>com.oracle.database.jdbc</groupId>
                 <artifactId>ojdbc17-production</artifactId>
                 <version>23.26.4.0.0</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+
+            <dependency>
+                <groupId>com.oracle.oci.sdk</groupId>
+                <artifactId>oci-java-sdk-bom</artifactId>
+                <version>3.103.0</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
@@ -1051,6 +1060,12 @@
             <dependency>
                 <groupId>io.trino</groupId>
                 <artifactId>trino-filesystem-manager</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+
+            <dependency>
+                <groupId>io.trino</groupId>
+                <artifactId>trino-filesystem-oci</artifactId>
                 <version>${project.version}</version>
             </dependency>
 
@@ -2600,6 +2615,33 @@
                                 </conflictingDependencies>
                                 <resources>
                                     <resource>arrow-git.properties</resource>
+                                </resources>
+                            </exception>
+                            <exception>
+                                <conflictingDependencies>
+                                    <dependency>
+                                        <groupId>com.oracle.oci.sdk</groupId>
+                                        <artifactId>oci-java-sdk-addons-oke-workload-identity</artifactId>
+                                    </dependency>
+                                    <dependency>
+                                        <groupId>com.oracle.oci.sdk</groupId>
+                                        <artifactId>oci-java-sdk-circuitbreaker</artifactId>
+                                    </dependency>
+                                    <dependency>
+                                        <groupId>com.oracle.oci.sdk</groupId>
+                                        <artifactId>oci-java-sdk-common</artifactId>
+                                    </dependency>
+                                    <dependency>
+                                        <groupId>com.oracle.oci.sdk</groupId>
+                                        <artifactId>oci-java-sdk-common-httpclient</artifactId>
+                                    </dependency>
+                                    <dependency>
+                                        <groupId>com.oracle.oci.sdk</groupId>
+                                        <artifactId>oci-java-sdk-objectstorage-generated</artifactId>
+                                    </dependency>
+                                </conflictingDependencies>
+                                <resources>
+                                    <resource>THIRD_PARTY_LICENSES.txt</resource>
                                 </resources>
                             </exception>
                         </exceptions>

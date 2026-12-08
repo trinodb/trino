@@ -27,6 +27,7 @@ public class FileSystemConfig
     private boolean azureEnabled;
     private boolean s3Enabled;
     private boolean gcsEnabled;
+    private boolean ociEnabled;
     private boolean localEnabled;
     private boolean cacheEnabled;
 
@@ -81,6 +82,19 @@ public class FileSystemConfig
     public FileSystemConfig setGcsEnabled(boolean gcsEnabled)
     {
         this.gcsEnabled = gcsEnabled;
+        return this;
+    }
+
+    public boolean isOciEnabled()
+    {
+        return ociEnabled;
+    }
+
+    @Config("fs.oci.enabled")
+    @ConfigDescription("Enable the native OCI Object Storage file system")
+    public FileSystemConfig setOciEnabled(boolean ociEnabled)
+    {
+        this.ociEnabled = ociEnabled;
         return this;
     }
 

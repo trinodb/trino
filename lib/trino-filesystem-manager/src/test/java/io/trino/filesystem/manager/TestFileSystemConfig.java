@@ -36,6 +36,7 @@ public class TestFileSystemConfig
                 .setAzureEnabled(false)
                 .setS3Enabled(false)
                 .setGcsEnabled(false)
+                .setOciEnabled(false)
                 .setLocalEnabled(false)
                 .setCacheEnabled(false)
                 .setTrackingEnabled(RUNNING_IN_CI));
@@ -49,6 +50,7 @@ public class TestFileSystemConfig
                 .put("fs.azure.enabled", "true")
                 .put("fs.s3.enabled", "true")
                 .put("fs.gcs.enabled", "true")
+                .put("fs.oci.enabled", "true")
                 .put("fs.local.enabled", "true")
                 .put("fs.cache.enabled", "true")
                 .put("fs.tracking.enabled", Boolean.toString(!RUNNING_IN_CI))
@@ -59,6 +61,7 @@ public class TestFileSystemConfig
                 .setAzureEnabled(true)
                 .setS3Enabled(true)
                 .setGcsEnabled(true)
+                .setOciEnabled(true)
                 .setLocalEnabled(true)
                 .setCacheEnabled(true)
                 .setTrackingEnabled(!RUNNING_IN_CI);

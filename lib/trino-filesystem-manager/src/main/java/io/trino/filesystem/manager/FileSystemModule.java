@@ -35,6 +35,8 @@ import io.trino.filesystem.gcs.GcsFileSystemFactory;
 import io.trino.filesystem.gcs.GcsFileSystemModule;
 import io.trino.filesystem.local.LocalFileSystemConfig;
 import io.trino.filesystem.local.LocalFileSystemFactory;
+import io.trino.filesystem.oci.OciFileSystemFactory;
+import io.trino.filesystem.oci.OciFileSystemModule;
 import io.trino.filesystem.s3.FileSystemS3;
 import io.trino.filesystem.s3.S3FileSystemModule;
 import io.trino.filesystem.switching.SwitchingFileSystemFactory;
@@ -116,6 +118,11 @@ public class FileSystemModule
         if (config.isGcsEnabled()) {
             install(new GcsFileSystemModule());
             factories.addBinding("gs").to(GcsFileSystemFactory.class);
+        }
+
+        if (config.isOciEnabled()) {
+            install(new OciFileSystemModule());
+            factories.addBinding("oci").to(OciFileSystemFactory.class);
         }
 
         if (config.isLocalEnabled()) {
