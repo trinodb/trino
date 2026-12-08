@@ -20,6 +20,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.List;
+
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -246,5 +250,22 @@ public class TestDateTrunc
     {
         assertThat(assertions.expression("date_trunc('day', TIMESTAMP '2025-03-09 10:00 America/Havana')")).matches("TIMESTAMP '2025-03-09 01:00 America/Havana'");
         assertThat(assertions.expression("date_trunc('day', TIMESTAMP '2025-03-09 10:00:00.123456 America/Havana')")).matches("TIMESTAMP '2025-03-09 01:00:00.000000 America/Havana'");
+    }
+
+    @Test
+    public void testDateTruncBelowMinimumTimestamp()
+    {
+        assertThat(assertions.expression("date_trunc('millisecond', TIMESTAMP '-69387-04-22 03:45:15.123 UTC')")).matches("TIMESTAMP '-69387-04-22 03:45:15.123 UTC'");
+        assertThat(assertions.expression("date_trunc('second', TIMESTAMP '-69387-04-22 03:45:15.123 UTC')")).matches("TIMESTAMP '-69387-04-22 03:45:15.000 UTC'");
+        assertThat(assertions.expression("date_trunc('second', TIMESTAMP '-69387-04-22 03:45:15.123456 UTC')")).matches("TIMESTAMP '-69387-04-22 03:45:15.000000 UTC'");
+
+        for (String unit : List.of("minute", "hour", "day", "week", "month", "quarter", "year")) {
+            assertTrinoExceptionThrownBy(assertions.expression("date_trunc('%s', TIMESTAMP '-69387-04-22 03:45:15.123 UTC')".formatted(unit))::evaluate)
+                    .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                    .hasMessage("Timestamp out of range");
+            assertTrinoExceptionThrownBy(assertions.expression("date_trunc('%s', TIMESTAMP '-69387-04-22 03:45:15.123456 UTC')".formatted(unit))::evaluate)
+                    .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                    .hasMessage("Timestamp out of range");
+        }
     }
 }
