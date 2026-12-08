@@ -688,14 +688,24 @@ public class ClickHouseClient
         String jdbcTypeName = typeHandle.jdbcTypeName()
                 .orElseThrow(() -> new TrinoException(JDBC_ERROR, "Type name is missing: " + typeHandle));
 
+        ClickHouseColumn column = ClickHouseColumn.of("", jdbcTypeName);
+        ClickHouseDataType columnDataType = column.getDataType();
+
         Optional<ColumnMapping> mapping = getForcedMappingToVarchar(typeHandle);
         if (mapping.isPresent()) {
+            if (columnDataType == ClickHouseDataType.FixedString) {
+                // ResultSet#getString trims the FixedString '\0' padding since driver 0.11.3, so read the bytes to keep it
+                ColumnMapping forcedMapping = mapping.get();
+                return Optional.of(ColumnMapping.sliceMapping(
+                        createUnboundedVarcharType(),
+                        fixedStringReadFunction(),
+                        (SliceWriteFunction) forcedMapping.getWriteFunction(),
+                        forcedMapping.getPredicatePushdownController()));
+            }
             return mapping;
         }
 
         ClickHouseVersionUtils version = getClickHouseServerVersion(session);
-        ClickHouseColumn column = ClickHouseColumn.of("", jdbcTypeName);
-        ClickHouseDataType columnDataType = column.getDataType();
         Optional<ColumnMapping> clickHouseDataTypeMapping = switch (columnDataType) {
             case Bool -> Optional.of(booleanColumnMapping());
             case UInt8 -> Optional.of(ColumnMapping.longMapping(SMALLINT, ResultSet::getShort, uInt8WriteFunction(getClickHouseServerVersion(session))));
