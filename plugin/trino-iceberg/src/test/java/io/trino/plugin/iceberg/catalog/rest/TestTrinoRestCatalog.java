@@ -34,6 +34,7 @@ import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.catalog.rest.IcebergRestCatalogConfig.Security;
 import io.trino.plugin.iceberg.catalog.rest.IcebergRestCatalogConfig.SessionType;
 import io.trino.plugin.iceberg.encryption.IcebergEncryptionConfig;
+import io.trino.plugin.iceberg.encryption.PlaintextEncryptionManagerFactory;
 import io.trino.plugin.iceberg.procedure.IcebergExpireSnapshotsHandle;
 import io.trino.plugin.iceberg.procedure.IcebergOptimizeManifestsHandle;
 import io.trino.plugin.iceberg.procedure.IcebergRollbackToSnapshotHandle;
@@ -212,7 +213,8 @@ public class TestTrinoRestCatalog
                 namespaceTableListingCache,
                 namespaceViewListingCache,
                 true,
-                false);
+                false,
+                new PlaintextEncryptionManagerFactory());
     }
 
     private static Cache<NamespaceListingKey, List<TableIdentifier>> createNamespaceListingCache()

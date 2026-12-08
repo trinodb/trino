@@ -39,6 +39,7 @@ import io.trino.plugin.iceberg.IcebergViewProperties;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.catalog.rest.IcebergRestCatalogConfig.Security;
 import io.trino.plugin.iceberg.catalog.rest.IcebergRestCatalogConfig.SessionType;
+import io.trino.plugin.iceberg.encryption.EncryptionManagerFactory;
 import io.trino.spi.TrinoException;
 import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.connector.CatalogSchemaTableName;
@@ -61,18 +62,25 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SessionCatalog;
 import org.apache.iceberg.catalog.SessionCatalog.SessionContext;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.encryption.EncryptedKey;
+import org.apache.iceberg.encryption.EncryptingFileIO;
+import org.apache.iceberg.encryption.EncryptionManager;
+import org.apache.iceberg.encryption.PlaintextEncryptionManager;
 import org.apache.iceberg.exceptions.ForbiddenException;
 import org.apache.iceberg.exceptions.NamespaceNotEmptyException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.NoSuchViewException;
 import org.apache.iceberg.exceptions.RESTException;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.rest.RESTSessionCatalog;
 import org.apache.iceberg.rest.auth.OAuth2Properties;
 import org.apache.iceberg.util.LocationUtil;
@@ -92,6 +100,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -148,6 +157,7 @@ public class TrinoRestCatalog
     private final Optional<Cache<NamespaceListingKey, List<TableIdentifier>>> namespaceViewListingCache;
     private final boolean viewEndpointsEnabled;
     private final boolean serverAssignedTableLocationEnabled;
+    private final EncryptionManagerFactory encryptionManagerFactory;
 
     private final Cache<SchemaTableName, BaseTable> tableCache = EvictableCacheBuilder.newBuilder()
             .maximumSize(PER_QUERY_CACHE_SIZE)
@@ -172,7 +182,8 @@ public class TrinoRestCatalog
             Optional<Cache<NamespaceListingKey, List<TableIdentifier>>> namespaceTableListingCache,
             Optional<Cache<NamespaceListingKey, List<TableIdentifier>>> namespaceViewListingCache,
             boolean viewEndpointsEnabled,
-            boolean serverAssignedTableLocationEnabled)
+            boolean serverAssignedTableLocationEnabled,
+            EncryptionManagerFactory encryptionManagerFactory)
     {
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
         this.restSessionCatalog = requireNonNull(restSessionCatalog, "restSessionCatalog is null");
@@ -191,6 +202,7 @@ public class TrinoRestCatalog
         this.namespaceViewListingCache = requireNonNull(namespaceViewListingCache, "namespaceViewListingCache is null");
         this.viewEndpointsEnabled = viewEndpointsEnabled;
         this.serverAssignedTableLocationEnabled = serverAssignedTableLocationEnabled;
+        this.encryptionManagerFactory = requireNonNull(encryptionManagerFactory, "encryptionManagerFactory is null");
     }
 
     @Override
@@ -696,7 +708,8 @@ public class TrinoRestCatalog
                             throw new TrinoException(ICEBERG_CATALOG_ERROR, "Failed to load table '%s'".formatted(schemaTableName.getTableName()), e);
                         }
                         // Creating a new base table is necessary to adhere to Trino's expectations for quoted table names
-                        return new BaseTable(baseTable.operations(), quotedTableName(schemaTableName), baseTable.reporter());
+                        return withEncryptionManager(
+                                new BaseTable(baseTable.operations(), quotedTableName(schemaTableName), baseTable.reporter()));
                     });
         }
         catch (UncheckedExecutionException e) {
@@ -706,6 +719,94 @@ public class TrinoRestCatalog
             throw translateMetadataException(e.getCause(), schemaTableName.toString());
         }
     }
+
+    // REST-path analog of AbstractIcebergTableOperations.updateEncryptionManager.
+    // If a table declares encryption keys (table-level encryption), its io() must be
+    // wrapped in EncryptingFileIO.combine(...), otherwise manifests and data files are
+    // read as plaintext and fail to decrypt. The manager is re-created from the current
+    // metadata on every refresh/commit (same semantics as
+    // AbstractIcebergTableOperations.updateEncryptionManager): the tableCache has no TTL,
+    // and without this a re-key within the cache lifetime would keep being read with
+    // the stale keys.
+    private BaseTable withEncryptionManager(BaseTable table)
+    {
+        TableOperations delegate = table.operations();
+        EncryptionState initialState = encryptionState(delegate.io(), delegate.current());
+        if (!(initialState.encryptionManager() instanceof PlaintextEncryptionManager)) {
+            log.debug("Wrapping table %s with EncryptingFileIO (encryption keys: %d)", table.name(), initialState.encryptionKeys().size());
+        }
+        AtomicReference<EncryptionState> stateRef = new AtomicReference<>(initialState);
+        Runnable updateEncryptionManager = () -> stateRef.updateAndGet(current -> {
+            TableMetadata metadata = delegate.current();
+            if (current.properties().equals(metadata.properties()) && current.encryptionKeys().equals(metadata.encryptionKeys())) {
+                return current;
+            }
+            return encryptionState(delegate.io(), metadata);
+        });
+        TableOperations operations = new TableOperations()
+        {
+            @Override
+            public TableMetadata current()
+            {
+                return delegate.current();
+            }
+
+            @Override
+            public TableMetadata refresh()
+            {
+                TableMetadata refreshed = delegate.refresh();
+                updateEncryptionManager.run();
+                return refreshed;
+            }
+
+            @Override
+            public void commit(TableMetadata base, TableMetadata metadata)
+            {
+                delegate.commit(base, metadata);
+                updateEncryptionManager.run();
+            }
+
+            @Override
+            public FileIO io()
+            {
+                return stateRef.get().effectiveFileIo();
+            }
+
+            @Override
+            public EncryptionManager encryption()
+            {
+                return stateRef.get().encryptionManager();
+            }
+
+            @Override
+            public String metadataFileLocation(String fileName)
+            {
+                return delegate.metadataFileLocation(fileName);
+            }
+
+            @Override
+            public LocationProvider locationProvider()
+            {
+                return delegate.locationProvider();
+            }
+        };
+        return new BaseTable(operations, table.name(), table.reporter());
+    }
+
+    private EncryptionState encryptionState(FileIO plainFileIo, TableMetadata metadata)
+    {
+        EncryptionManager encryptionManager = encryptionManagerFactory.create(metadata.encryptionKeys(), metadata.properties());
+        FileIO effectiveFileIo = (encryptionManager instanceof PlaintextEncryptionManager)
+                ? plainFileIo
+                : EncryptingFileIO.combine(plainFileIo, encryptionManager);
+        return new EncryptionState(metadata.properties(), metadata.encryptionKeys(), encryptionManager, effectiveFileIo);
+    }
+
+    private record EncryptionState(
+            Map<String, String> properties,
+            List<EncryptedKey> encryptionKeys,
+            EncryptionManager encryptionManager,
+            FileIO effectiveFileIo) {}
 
     private TableIdentifier toRemoteObject(ConnectorSession session, SchemaTableName schemaTableName)
     {
