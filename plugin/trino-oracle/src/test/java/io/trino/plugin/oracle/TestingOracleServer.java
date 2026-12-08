@@ -122,6 +122,11 @@ public class TestingOracleServer
         execute(sql, TEST_USER, TEST_PASS);
     }
 
+    public void gatherStatisticsInOracle(String tableName)
+    {
+        execute(format("CALL DBMS_STATS.GATHER_TABLE_STATS('%s', '%s')", TEST_USER, tableName));
+    }
+
     public void execute(String sql, String user, String password)
     {
         try (Connection connection = getConnectionFactory(getJdbcUrl(), user, password).openConnection(SESSION);
