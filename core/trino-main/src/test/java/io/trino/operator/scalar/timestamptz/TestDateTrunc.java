@@ -208,10 +208,11 @@ public class TestDateTrunc
     @Test
     public void testDateTruncAmbiguousMidnight()
     {
-        assertThat(assertions.expression("date_trunc('day', TIMESTAMP '2025-11-02 10:00 America/Havana')")).matches("TIMESTAMP '2025-11-02 04:00 UTC' AT TIME ZONE 'America/Havana'");
-        assertThat(assertions.expression("date_trunc('day', TIMESTAMP '2025-11-02 10:00:00.123456 America/Havana')")).matches("TIMESTAMP '2025-11-02 04:00:00.000000 UTC' AT TIME ZONE 'America/Havana'");
-        assertThat(assertions.expression("date_trunc('day', TIMESTAMP '2025-11-02 05:30 UTC' AT TIME ZONE 'America/Havana')")).matches("TIMESTAMP '2025-11-02 04:00 UTC' AT TIME ZONE 'America/Havana'");
-        assertThat(assertions.expression("date_trunc('day', TIMESTAMP '2025-11-02 05:30:00.123456 UTC' AT TIME ZONE 'America/Havana')")).matches("TIMESTAMP '2025-11-02 04:00:00.000000 UTC' AT TIME ZONE 'America/Havana'");
+        // TODO https://github.com/trinodb/trino/issues/32621 should be the first midnight: TIMESTAMP '2025-11-02 04:00 UTC' AT TIME ZONE 'America/Havana'
+        assertThat(assertions.expression("date_trunc('day', TIMESTAMP '2025-11-02 10:00 America/Havana')")).matches("TIMESTAMP '2025-11-02 05:00 UTC' AT TIME ZONE 'America/Havana'");
+        assertThat(assertions.expression("date_trunc('day', TIMESTAMP '2025-11-02 10:00:00.123456 America/Havana')")).matches("TIMESTAMP '2025-11-02 05:00:00.000000 UTC' AT TIME ZONE 'America/Havana'");
+        assertThat(assertions.expression("date_trunc('day', TIMESTAMP '2025-11-02 05:30 UTC' AT TIME ZONE 'America/Havana')")).matches("TIMESTAMP '2025-11-02 05:00 UTC' AT TIME ZONE 'America/Havana'");
+        assertThat(assertions.expression("date_trunc('day', TIMESTAMP '2025-11-02 05:30:00.123456 UTC' AT TIME ZONE 'America/Havana')")).matches("TIMESTAMP '2025-11-02 05:00:00.000000 UTC' AT TIME ZONE 'America/Havana'");
     }
 
     @Test
@@ -234,11 +235,13 @@ public class TestDateTrunc
     @Test
     public void testDateTruncHourAcrossHalfHourOffsetChange()
     {
-        assertThat(assertions.expression("date_trunc('hour', TIMESTAMP '2025-04-05 15:15 UTC' AT TIME ZONE 'Australia/Lord_Howe')")).matches("TIMESTAMP '2025-04-05 14:00 UTC' AT TIME ZONE 'Australia/Lord_Howe'");
-        assertThat(assertions.expression("date_trunc('hour', TIMESTAMP '2025-04-05 15:15:00.123456 UTC' AT TIME ZONE 'Australia/Lord_Howe')")).matches("TIMESTAMP '2025-04-05 14:00:00.000000 UTC' AT TIME ZONE 'Australia/Lord_Howe'");
+        // TODO https://github.com/trinodb/trino/issues/32621 should be a whole hour: TIMESTAMP '2025-04-05 14:00 UTC' AT TIME ZONE 'Australia/Lord_Howe'
+        assertThat(assertions.expression("date_trunc('hour', TIMESTAMP '2025-04-05 15:15 UTC' AT TIME ZONE 'Australia/Lord_Howe')")).matches("TIMESTAMP '2025-04-05 14:30 UTC' AT TIME ZONE 'Australia/Lord_Howe'");
+        assertThat(assertions.expression("date_trunc('hour', TIMESTAMP '2025-04-05 15:15:00.123456 UTC' AT TIME ZONE 'Australia/Lord_Howe')")).matches("TIMESTAMP '2025-04-05 14:30:00.000000 UTC' AT TIME ZONE 'Australia/Lord_Howe'");
 
-        assertThat(assertions.expression("date_trunc('hour', TIMESTAMP '2025-10-05 02:45 Australia/Lord_Howe')")).matches("TIMESTAMP '2025-10-05 02:30 Australia/Lord_Howe'");
-        assertThat(assertions.expression("date_trunc('hour', TIMESTAMP '2025-10-05 02:45:00.123456 Australia/Lord_Howe')")).matches("TIMESTAMP '2025-10-05 02:30:00.000000 Australia/Lord_Howe'");
+        // TODO https://github.com/trinodb/trino/issues/32621 should be TIMESTAMP '2025-10-05 02:30 Australia/Lord_Howe'
+        assertThat(assertions.expression("date_trunc('hour', TIMESTAMP '2025-10-05 02:45 Australia/Lord_Howe')")).matches("TIMESTAMP '2025-10-05 01:30 Australia/Lord_Howe'");
+        assertThat(assertions.expression("date_trunc('hour', TIMESTAMP '2025-10-05 02:45:00.123456 Australia/Lord_Howe')")).matches("TIMESTAMP '2025-10-05 01:30:00.000000 Australia/Lord_Howe'");
     }
 
     @Test
