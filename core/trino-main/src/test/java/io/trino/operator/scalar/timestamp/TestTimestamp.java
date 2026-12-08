@@ -2681,6 +2681,29 @@ public class TestTimestamp
     }
 
     @Test
+    public void testWithTimeZoneOutOfRange()
+    {
+        assertTrinoExceptionThrownBy(assertions.expression("with_timezone(TIMESTAMP '123001-05-01 12:34:56.123', 'America/Los_Angeles')")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp out of range");
+        assertTrinoExceptionThrownBy(assertions.expression("with_timezone(TIMESTAMP '-123001-05-01 12:34:56.123', 'America/Los_Angeles')")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp out of range");
+        assertTrinoExceptionThrownBy(assertions.expression("with_timezone(TIMESTAMP '123001-05-01 12:34:56.123456', 'America/Los_Angeles')")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp out of range");
+        assertTrinoExceptionThrownBy(assertions.expression("with_timezone(TIMESTAMP '-123001-05-01 12:34:56.123456', 'America/Los_Angeles')")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp out of range");
+        assertTrinoExceptionThrownBy(assertions.expression("with_timezone(TIMESTAMP '123001-05-01 12:34:56.123456789', 'America/Los_Angeles')")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp out of range");
+        assertTrinoExceptionThrownBy(assertions.expression("with_timezone(TIMESTAMP '-123001-05-01 12:34:56.123456789', 'America/Los_Angeles')")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp out of range");
+    }
+
+    @Test
     public void testWithTimeZoneSubHourOffset()
     {
         assertThat(assertions.query(
