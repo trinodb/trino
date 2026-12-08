@@ -39,6 +39,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfByteArray;
+import static io.trino.execution.buffer.PageSplitterUtil.estimateSerializedSizeInBytes;
 import static io.trino.execution.buffer.PagesSerdeUtil.ESTIMATED_AES_CIPHER_RETAINED_SIZE;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_NAME;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_COMPRESSED_BLOCK_MASK;
@@ -84,7 +85,7 @@ public class CompressingEncryptingPageSerializer
     @Override
     public Slice serialize(Page page)
     {
-        output.startPage(page.getPositionCount(), toIntExact(page.getSizeInBytes()));
+        output.startPage(page.getPositionCount(), estimateSerializedSizeInBytes(page));
         writeRawPage(page, output, blockEncodingSerde);
         SerializedPage serializedPage = output.closePage();
         inputBytes += serializedPage.uncompressedSize();
@@ -120,6 +121,7 @@ public class CompressingEncryptingPageSerializer
     {
         private static final int INSTANCE_SIZE = instanceSize(SerializedPageOutput.class);
         private static final int ENCRYPTION_KEY_RETAINED_SIZE = toIntExact(instanceSize(SecretKeySpec.class) + sizeOfByteArray(256 / 8));
+        private static final int MAX_INITIAL_BUFFER_SIZE = 16 * 1024 * 1024;
 
         private static final double MINIMUM_COMPRESSION_RATIO = 0.8;
 
@@ -164,9 +166,10 @@ public class CompressingEncryptingPageSerializer
             }
         }
 
-        public void startPage(int positionCount, int sizeInBytes)
+        public void startPage(int positionCount, long estimatedSizeInBytes)
         {
-            WriteBuffer buffer = new WriteBuffer(round(sizeInBytes * 1.2f) + SERIALIZED_PAGE_HEADER_SIZE);
+            int initialSizeInBytes = (int) min(estimatedSizeInBytes, MAX_INITIAL_BUFFER_SIZE);
+            WriteBuffer buffer = new WriteBuffer(round(initialSizeInBytes * 1.2f) + SERIALIZED_PAGE_HEADER_SIZE);
             buffer.writeInt(positionCount);
             // leave space for uncompressed and compressed sizes
             buffer.skip(Integer.BYTES * 2);
@@ -175,7 +178,7 @@ public class CompressingEncryptingPageSerializer
             uncompressedSize = 0;
 
             if (hasBlockBuffer) {
-                buffers[0].growTo(min(blockSizeInBytes, sizeInBytes), blockSizeInBytes);
+                buffers[0].growTo(min(blockSizeInBytes, initialSizeInBytes), blockSizeInBytes);
             }
         }
 
