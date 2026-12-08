@@ -26,6 +26,8 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.BlockEncodingSerde;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.type.Type;
 import io.trino.tpch.LineItem;
@@ -44,8 +46,11 @@ import java.util.Optional;
 import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_HEADER_SIZE;
+import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.PagesSerdeUtil.readPages;
 import static io.trino.execution.buffer.PagesSerdeUtil.writePages;
 import static io.trino.operator.PageAssertions.assertPageEquals;
@@ -271,6 +276,40 @@ public class TestPagesSerde
         assertThatThrownBy(() -> deserializer.deserialize(serialized))
                 .isInstanceOf(TrinoException.class)
                 .hasMessageContaining("Invalid encrypted block size 1073741824");
+    }
+
+    @Test
+    public void testLargeLogicalSizeEncodedPages()
+    {
+        int positionCount = 25_000;
+        String valueA = "a".repeat(100_000);
+        String valueB = "b".repeat(100_000);
+
+        Page rlePage = new Page(RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(valueA), positionCount));
+        assertThat(rlePage.getSizeInBytes()).isGreaterThan(Integer.MAX_VALUE);
+
+        Block dictionary = createStringsBlock(valueA, valueB);
+        int[] ids = new int[positionCount];
+        for (int i = 0; i < ids.length; i++) {
+            ids[i] = i % 2;
+        }
+        Page dictionaryPage = new Page(DictionaryBlock.create(positionCount, dictionary, ids));
+        assertThat(dictionaryPage.getSizeInBytes()).isGreaterThan(Integer.MAX_VALUE);
+
+        for (CompressionCodec compressionCodec : CompressionCodec.values()) {
+            PagesSerdeFactory serdeFactory = new PagesSerdeFactory(blockEncodingSerde, compressionCodec);
+            PageSerializer serializer = serdeFactory.createSerializer(Optional.empty());
+            PageDeserializer deserializer = serdeFactory.createDeserializer(Optional.empty());
+
+            Page deserializedRle = deserializer.deserialize(serializer.serialize(rlePage));
+            assertThat(deserializedRle.getPositionCount()).isEqualTo(positionCount);
+            assertThat(deserializedRle.getBlock(0)).isInstanceOf(RunLengthEncodedBlock.class);
+            assertBlockEquals(VARCHAR, ((RunLengthEncodedBlock) deserializedRle.getBlock(0)).getValue(), ((RunLengthEncodedBlock) rlePage.getBlock(0)).getValue());
+
+            Slice serializedDictionary = serializer.serialize(dictionaryPage);
+            assertThat(getSerializedPagePositionCount(serializedDictionary)).isEqualTo(positionCount);
+            assertThat(serializedDictionary.length()).isLessThan(400_000);
+        }
     }
 
     private List<Long> retainedSizesAfterRoundTrip(List<Type> types, Page page, CompressionCodec compressionCodec, Optional<SecretKey> encryptionKey, int blockSizeInBytes)
