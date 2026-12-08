@@ -55,6 +55,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -124,7 +125,7 @@ public class BinPackingNodeAllocatorService
     private final StatsHolder stats = new StatsHolder();
     private final CounterStat processCalls = new CounterStat();
     private final CounterStat processPending = new CounterStat();
-    private Optional<QueryId> startingQueryId = Optional.empty();
+    private final Map<TaskExecutionClass, QueryId> startingQueryIds = new EnumMap<>(TaskExecutionClass.class);
 
     @Inject
     public BinPackingNodeAllocatorService(
@@ -256,7 +257,7 @@ public class BinPackingNodeAllocatorService
 
     private void processPendingAcquires(TaskExecutionClass executionClass)
     {
-        Iterator<PendingAcquire> iterator = pendingAcquiresIterator(startingQueryId, executionClass);
+        Iterator<PendingAcquire> iterator = pendingAcquiresIterator(Optional.ofNullable(startingQueryIds.get(executionClass)), executionClass);
 
         BinPackingSimulation simulation = new BinPackingSimulation(
                 nodeManager.getActiveNodesSnapshot(),
@@ -285,7 +286,7 @@ public class BinPackingNodeAllocatorService
 
             if (result.getStatus() != BinPackingSimulation.ReservationStatus.RESERVED && allReservedSoFar) {
                 allReservedSoFar = false;
-                startingQueryId = Optional.of(pendingAcquire.getQueryId());
+                startingQueryIds.put(executionClass, pendingAcquire.getQueryId());
             }
 
             switch (result.getStatus()) {
