@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
@@ -208,6 +209,13 @@ public final class RuntimeConstraintSubscriptions
         CompletableFuture<RuntimeConstraintSnapshot> future = new CompletableFuture<>();
         node.waiters.add(future);
         return future;
+    }
+
+    /// The latest snapshot published at the node, if any.
+    public synchronized Optional<RuntimeConstraintSnapshot> latest(RuntimeConstraintId id)
+    {
+        Node node = nodes.get(id);
+        return node == null ? Optional.empty() : Optional.ofNullable(node.latest);
     }
 
     public CompletableFuture<Void> waitForInitialUnblock(RuntimeConstraintId id)

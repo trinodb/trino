@@ -142,6 +142,21 @@ public final class TaskRuntimeConstraintManager
         return Optional.ofNullable(snapshots.get(requireNonNull(constraintId, "constraintId is null")));
     }
 
+    /// Whether a producer in this task derives the constraint.
+    public synchronized boolean isProducedInTask(RuntimeConstraintId constraintId)
+    {
+        return localProducerGroups.values().stream()
+                .anyMatch(group -> group.derivations().stream().anyMatch(derivation -> derivation.constraintId().equals(constraintId)));
+    }
+
+    /// Whether a producer in this task derives the constraint with a kind whose every contribution is sound.
+    public synchronized boolean isSoundInTask(RuntimeConstraintId constraintId)
+    {
+        return localProducerGroups.values().stream()
+                .filter(RuntimeConstraintProducerGroup::isSoundBeforeCompletion)
+                .anyMatch(group -> group.derivations().stream().anyMatch(derivation -> derivation.constraintId().equals(constraintId)));
+    }
+
     public TaskId taskId()
     {
         return taskId;

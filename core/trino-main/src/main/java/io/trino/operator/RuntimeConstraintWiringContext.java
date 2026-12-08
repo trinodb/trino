@@ -176,6 +176,12 @@ public final class RuntimeConstraintWiringContext
         return requireNonNull(subscriptions, "subscriptions are not enabled").waitForUpdate(request.subscription(), 0);
     }
 
+    /// An endpoint for an engine operator that consumes the constraint's payloads itself at this boundary.
+    public RuntimeConstraintEndpoint endpoint(RuntimeConstraintRequest request)
+    {
+        return new RuntimeConstraintEndpoint(requireNonNull(subscriptions, "subscriptions are not enabled"), request.subscription(), request.constraintId(), requireNonNull(manager, "manager is null"));
+    }
+
     public boolean isEnabled()
     {
         return enabled;
