@@ -132,7 +132,7 @@ public class Console
         Optional<AgentMode> agentMode = AgentMode.resolve(clientOptions.agent, System.getenv(), TerminalUtils::isStandardOutputTerminal, outputFormatSpecified);
         // agent mode applies to batch mode only, the query from stdin is known after it is read
         // options can prompt for a password from stdin before it is read, so assume that a query is piped in when stdin is not a terminal
-        agentErrors = agentMode.isPresent() && (clientOptions.execute != null || !isNullOrEmpty(clientOptions.file) || !isRealTerminal());
+        agentErrors = agentMode.isPresent() && (clientOptions.execute != null || !clientOptions.files.isEmpty() || !isRealTerminal());
         OutputFormat batchOutputFormat = clientOptions.outputFormat;
         if (agentMode.isPresent() && !outputFormatSpecified) {
             batchOutputFormat = OutputFormat.AGENT;
@@ -141,28 +141,19 @@ public class Console
         TrinoUri uri = clientOptions.getTrinoUri(restrictedOptions);
         ClientSession session = clientOptions.toClientSession(uri);
         boolean hasQuery = clientOptions.execute != null;
-        boolean isFromFile = !isNullOrEmpty(clientOptions.file);
+        boolean isFromFiles = !clientOptions.files.isEmpty();
 
         String query = clientOptions.execute;
         if (hasQuery) {
             query += ";";
         }
 
-        if (isFromFile) {
-            if (hasQuery) {
-                throw new RuntimeException("both --execute and --file specified");
-            }
-            try {
-                query = asCharSource(new File(clientOptions.file), UTF_8).read();
-                hasQuery = true;
-            }
-            catch (IOException e) {
-                throw new RuntimeException(format("Error reading from file %s: %s", clientOptions.file, e.getMessage()));
-            }
+        if (isFromFiles && hasQuery) {
+            throw new RuntimeException("both --execute and --file specified");
         }
 
         // Read queries from stdin
-        if (!hasQuery && !isRealTerminal()) {
+        if (!hasQuery && !isFromFiles && !isRealTerminal()) {
             try {
                 if (System.in.available() > 0) {
                     query = new String(System.in.readAllBytes(), terminalEncoding()) + ";";
@@ -177,7 +168,7 @@ public class Console
             }
         }
 
-        boolean agentBatch = agentMode.isPresent() && hasQuery;
+        boolean agentBatch = agentMode.isPresent() && (hasQuery || isFromFiles);
         agentErrors = agentBatch;
 
         // abort any running query if the CLI is terminated
@@ -204,6 +195,50 @@ public class Console
                 clientOptions.maxBufferedRows,
                 new AgentLimits(clientOptions.agentMaxRows, clientOptions.agentMaxBytes, clientOptions.agentMaxCellWidth),
                 agentBatch)) {
+            // Run query from each file sequentially
+            if (isFromFiles) {
+                agentMode.flatMap(AgentMode::notice).ifPresent(System.err::println);
+                boolean overallSuccess = true;
+                for (String file : clientOptions.files) {
+                    if (exiting.get()) {
+                        break;
+                    }
+
+                    String fileQuery;
+                    try {
+                        fileQuery = asCharSource(new File(file), UTF_8).read();
+                    }
+                    catch (IOException e) {
+                        String message = format("Error reading from file '%s': %s", file, e.getMessage());
+                        if (!clientOptions.ignoreErrors) {
+                            throw new RuntimeException(message, e);
+                        }
+                        System.err.println(message);
+                        overallSuccess = false;
+                        continue;
+                    }
+
+                    boolean success = executeCommand(
+                            queryRunner,
+                            exiting,
+                            fileQuery,
+                            batchOutputFormat,
+                            clientOptions.ignoreErrors,
+                            clientOptions.progress.orElse(false),
+                            clientOptions.decimalDataSize);
+
+                    if (!success) {
+                        if (clientOptions.ignoreErrors) {
+                            overallSuccess = false;
+                        }
+                        else {
+                            return false;
+                        }
+                    }
+                }
+                return overallSuccess;
+            }
+
             if (hasQuery) {
                 agentMode.flatMap(AgentMode::notice).ifPresent(System.err::println);
                 return executeCommand(
