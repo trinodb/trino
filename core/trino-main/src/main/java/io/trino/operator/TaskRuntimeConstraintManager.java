@@ -377,7 +377,7 @@ public final class TaskRuntimeConstraintManager
                             return;
                         }
                         checkState(current.state() == PENDING || current.state() == DISABLED, "unexpected runtime constraint state: %s", constraintId);
-                        RuntimeConstraintSnapshot snapshot = derived.scalarDomains().stream().allMatch(Domain::isAll)
+                        RuntimeConstraintSnapshot snapshot = derived.isUnrestricted()
                                 ? RuntimeConstraintSnapshot.terminal(constraintId, generation, current.version() + 1, DISABLED)
                                 : RuntimeConstraintSnapshot.finalSnapshot(constraintId, generation, current.version() + 1, derived);
                         if (current.state() == DISABLED && snapshot.state() == DISABLED) {
@@ -526,8 +526,8 @@ public final class TaskRuntimeConstraintManager
 
     private static RuntimeConstraintPayload unrestricted(RuntimeConstraintPayload payload)
     {
-        checkArgument(payload instanceof RuntimeMembershipPayload, "unsupported runtime constraint payload: %s", payload.getClass().getSimpleName());
-        RuntimeMembershipPayload membership = (RuntimeMembershipPayload) payload;
+        // the fallback of any payload kind is unrestricted membership over its lanes
+        RuntimeMembershipPayload membership = payload.membershipProjection();
         return new RuntimeMembershipPayload(
                 membership.lanes().stream()
                         .map(lane -> new Lane(Domain.all(lane.domain().getType()), lane.sawNull()))
@@ -538,7 +538,7 @@ public final class TaskRuntimeConstraintManager
 
     private static long contributionRetainedBytes(RuntimeConstraintPayload payload)
     {
-        if (payload instanceof RuntimeMembershipPayload membership && membership.scalarDomains().stream().allMatch(Domain::isAll)) {
+        if (payload.isUnrestricted()) {
             return 0;
         }
         return payload.getRetainedSizeInBytes();

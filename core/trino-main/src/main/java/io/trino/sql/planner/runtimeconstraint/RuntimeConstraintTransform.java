@@ -62,11 +62,18 @@ public record RuntimeConstraintTransform(Kind kind, ComparisonOperator operator,
         return new RuntimeConstraintTransform(Kind.CAST, EQUAL, false, Optional.of(type));
     }
 
-    public RuntimeMembershipPayload apply(RuntimeMembershipPayload input, Context context)
+    /// Applies this transformation. A payload kind that does not transform its exact form is transformed through its
+    /// membership projection.
+    public RuntimeConstraintPayload apply(RuntimeConstraintPayload input, Context context)
     {
         if (kind == Kind.IDENTITY) {
             return input;
         }
+        return input.transform(this, context).orElseGet(() -> applyToMembership(input.membershipProjection(), context));
+    }
+
+    private RuntimeMembershipPayload applyToMembership(RuntimeMembershipPayload input, Context context)
+    {
         RuntimeMembershipPayload result = new RuntimeMembershipPayload(input.lanes().stream()
                 .map(lane -> {
                     Domain domain = lane.domain();

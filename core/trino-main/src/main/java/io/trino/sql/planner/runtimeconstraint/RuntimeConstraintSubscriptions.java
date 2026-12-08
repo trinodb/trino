@@ -131,8 +131,8 @@ public final class RuntimeConstraintSubscriptions
             try {
                 RuntimeConstraintSnapshot result;
                 if (snapshot.state() == FINAL) {
-                    RuntimeMembershipPayload original = (RuntimeMembershipPayload) snapshot.payload().orElseThrow();
-                    RuntimeMembershipPayload transformed = subscription.transform().apply(original, context);
+                    RuntimeConstraintPayload original = snapshot.payload().orElseThrow();
+                    RuntimeConstraintPayload transformed = subscription.transform().apply(original, context);
                     result = RuntimeConstraintSnapshot.finalSnapshot(subscription.id(), generation, snapshot.version(), transformed);
                     if (transformed != original && !retain(subscription.constraintId(), transformed.getRetainedSizeInBytes())) {
                         result = RuntimeConstraintSnapshot.terminal(subscription.id(), generation, snapshot.version(), DISABLED);

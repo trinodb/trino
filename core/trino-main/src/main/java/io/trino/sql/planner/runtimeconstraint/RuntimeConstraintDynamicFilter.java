@@ -149,9 +149,8 @@ public final class RuntimeConstraintDynamicFilter
             verify(pending.remove(id), "runtime constraint completed more than once: %s", id);
             pendingAwaitable.remove(id);
             if (snapshot.state() == RuntimeConstraintPublicationState.FINAL) {
-                RuntimeConstraintPayload payload = snapshot.payload().orElseThrow();
-                checkArgument(payload instanceof RuntimeMembershipPayload, "unsupported runtime constraint payload: %s", payload.getClass().getSimpleName());
-                RuntimeMembershipPayload membership = (RuntimeMembershipPayload) payload;
+                // connectors consume the membership projection of any payload kind
+                RuntimeMembershipPayload membership = snapshot.payload().orElseThrow().membershipProjection();
                 List<ConstraintBinding> constraintBindings = requireNonNull(bindings.get(id), "constraint binding is missing");
                 Map<ColumnHandle, Domain> domains = new HashMap<>();
                 for (ConstraintBinding binding : constraintBindings) {

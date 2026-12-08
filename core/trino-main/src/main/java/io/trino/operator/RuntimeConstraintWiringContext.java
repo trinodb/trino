@@ -26,13 +26,13 @@ import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.DistributedCompletionPolicy;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintDynamicFilter;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPayload;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshot;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSubscription;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSubscriptions;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintTransform;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.CollectedConstraint;
-import io.trino.sql.planner.runtimeconstraint.RuntimeMembershipPayload;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -335,7 +335,7 @@ public final class RuntimeConstraintWiringContext
         }
     }
 
-    public void addContribution(PlanNodeId sourceId, RuntimeMembershipPayload payload)
+    public void addContribution(PlanNodeId sourceId, RuntimeConstraintPayload payload)
     {
         if (manager != null) {
             manager.addContribution(sourceId, payload);
