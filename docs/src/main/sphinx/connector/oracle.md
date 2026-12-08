@@ -581,7 +581,7 @@ with the following functions:
 ```{include} pushdown-correctness-behavior.fragment
 ```
 
-```{include} join-pushdown-enabled-false.fragment
+```{include} join-pushdown-enabled-true.fragment
 ```
 
 (oracle-predicate-pushdown)=

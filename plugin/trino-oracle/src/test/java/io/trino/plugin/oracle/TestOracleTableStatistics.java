@@ -43,7 +43,6 @@ public class TestOracleTableStatistics
         return OracleQueryRunner.builder(oracleServer)
                 .addConnectorProperties(Map.of(
                         "case-insensitive-name-matching", "true",
-                        "join-pushdown.enabled", "true",
                         "oracle.synonyms.enabled", "true"))
                 .setInitialTables(List.of(ORDERS))
                 .build();
