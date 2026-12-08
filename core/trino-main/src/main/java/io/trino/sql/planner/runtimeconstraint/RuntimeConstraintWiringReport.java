@@ -81,16 +81,22 @@ public record RuntimeConstraintWiringReport(
         rejectedOutputRequests = rejectedOutputRequests == null ? ImmutableList.of() : ImmutableList.copyOf(rejectedOutputRequests);
     }
 
-    public record CollectedConstraint(RuntimeConstraintId constraintId, ComparisonOperator operator, boolean nullAllowed, int collectedLaneIndex)
+    public record CollectedConstraint(RuntimeConstraintId constraintId, RuntimeConstraintKind kind, ComparisonOperator operator, boolean nullAllowed, int collectedLaneIndex)
     {
         public CollectedConstraint(RuntimeConstraintId constraintId, int collectedLaneIndex)
         {
             this(constraintId, ComparisonOperator.EQUAL, false, collectedLaneIndex);
         }
 
+        public CollectedConstraint(RuntimeConstraintId constraintId, ComparisonOperator operator, boolean nullAllowed, int collectedLaneIndex)
+        {
+            this(constraintId, RuntimeConstraintKind.MEMBERSHIP, operator, nullAllowed, collectedLaneIndex);
+        }
+
         public CollectedConstraint
         {
             requireNonNull(constraintId, "constraintId is null");
+            requireNonNull(kind, "kind is null");
             requireNonNull(operator, "operator is null");
             if (collectedLaneIndex < 0) {
                 throw new IllegalArgumentException("collectedLaneIndex is negative");

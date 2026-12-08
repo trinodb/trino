@@ -239,7 +239,7 @@ class TestRuntimeConstraintSubscriptions
             AtomicLong registrations = new AtomicLong();
             CompletableFuture<RuntimeConstraintSnapshot> pending = new CompletableFuture<>();
             for (int index = 0; index < 10; index++) {
-                graph.registerInput(new RuntimeConstraintSubscription.Input(ROOT, ROOT), () -> {
+                graph.registerInput(new RuntimeConstraintSubscription.Input(ROOT, ROOT), _ -> {
                     registrations.incrementAndGet();
                     return pending;
                 });

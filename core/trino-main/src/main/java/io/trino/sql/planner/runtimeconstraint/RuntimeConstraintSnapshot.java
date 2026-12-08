@@ -36,7 +36,7 @@ public record RuntimeConstraintSnapshot(
         checkArgument(version >= 0, "version is negative");
         requireNonNull(state, "state is null");
         requireNonNull(payload, "payload is null");
-        checkArgument((state == FINAL) == payload.isPresent(), "only final snapshots have a payload");
+        checkArgument(state.hasPayload() == payload.isPresent(), "only final and refining snapshots have a payload");
     }
 
     public long retainedSizeInBytes()
@@ -71,6 +71,22 @@ public record RuntimeConstraintSnapshot(
                 version,
                 FINAL,
                 Optional.of(payload));
+    }
+
+    public static RuntimeConstraintSnapshot refining(
+            RuntimeConstraintId constraintId,
+            long generation,
+            long version,
+            RuntimeConstraintPayload payload)
+    {
+        return new RuntimeConstraintSnapshot(constraintId, generation, version, RuntimeConstraintPublicationState.REFINING, Optional.of(payload));
+    }
+
+    /// A snapshot of the same state and version with another payload, as produced by a value transformation.
+    public RuntimeConstraintSnapshot withPayload(RuntimeConstraintId constraintId, long generation, RuntimeConstraintPayload payload)
+    {
+        checkArgument(state.hasPayload(), "snapshot has no payload");
+        return new RuntimeConstraintSnapshot(constraintId, generation, version, state, Optional.of(payload));
     }
 
     public RuntimeConstraintSnapshot withGeneration(long generation)

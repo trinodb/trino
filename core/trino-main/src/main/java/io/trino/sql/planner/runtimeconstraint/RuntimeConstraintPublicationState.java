@@ -16,7 +16,21 @@ package io.trino.sql.planner.runtimeconstraint;
 public enum RuntimeConstraintPublicationState
 {
     PENDING,
+    /// Carries a payload that is sound now and may still tighten. Only kinds whose every contribution is sound refine.
+    REFINING,
     FINAL,
     DISABLED,
-    CLOSED,
+    CLOSED;
+
+    /// Whether no later version can follow.
+    public boolean isTerminal()
+    {
+        return this != PENDING && this != REFINING;
+    }
+
+    /// Whether a snapshot in this state carries a payload.
+    public boolean hasPayload()
+    {
+        return this == REFINING || this == FINAL;
+    }
 }
