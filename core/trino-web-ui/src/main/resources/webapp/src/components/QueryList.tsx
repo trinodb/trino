@@ -410,24 +410,6 @@ export const QueryList = () => {
         )
     }
 
-    if (loading || error) {
-        return (
-            <Box
-                sx={{ p: 2, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center' }}
-            >
-                {loading ? (
-                    <CircularProgress />
-                ) : (
-                    error && (
-                        <Alert severity="error">
-                            {Texts.Error.QueryListNotLoaded} - {error}
-                        </Alert>
-                    )
-                )}
-            </Box>
-        )
-    }
-
     return (
         <>
             <Grid spacing={2} sx={{ py: 2, justifyContent: 'space-between', alignItems: 'center' }} container>
@@ -525,20 +507,44 @@ export const QueryList = () => {
                     </Stack>
                 </Grid>
             </Grid>
-            <Stack direction="column">
-                {displayedQueries.length > 0 ? (
-                    displayedQueries.map((queryInfo: QueryInfo) => (
-                        <Box key={queryInfo.queryId}>
-                            <QueryListItem queryInfo={queryInfo} />
-                            <Divider sx={{ mb: 1 }} />
-                        </Box>
-                    ))
-                ) : (
-                    <Typography>
-                        {allQueries.length === 0 ? Texts.QueryList.NoQueries : Texts.QueryList.NoMatchedFilterQueries}
-                    </Typography>
-                )}
-            </Stack>
+            {loading || error ? (
+                <Box
+                    sx={{
+                        p: 2,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                    }}
+                >
+                    {loading ? (
+                        <CircularProgress />
+                    ) : (
+                        error && (
+                            <Alert severity="error">
+                                {Texts.Error.QueryListNotLoaded} - {error}
+                            </Alert>
+                        )
+                    )}
+                </Box>
+            ) : (
+                <Stack direction="column">
+                    {displayedQueries.length > 0 ? (
+                        displayedQueries.map((queryInfo: QueryInfo) => (
+                            <Box key={queryInfo.queryId}>
+                                <QueryListItem queryInfo={queryInfo} />
+                                <Divider sx={{ mb: 1 }} />
+                            </Box>
+                        ))
+                    ) : (
+                        <Typography>
+                            {allQueries.length === 0
+                                ? Texts.QueryList.NoQueries
+                                : Texts.QueryList.NoMatchedFilterQueries}
+                        </Typography>
+                    )}
+                </Stack>
+            )}
         </>
     )
 }
