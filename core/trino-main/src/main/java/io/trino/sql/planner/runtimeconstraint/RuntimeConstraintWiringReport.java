@@ -158,11 +158,18 @@ public record RuntimeConstraintWiringReport(
         }
     }
 
-    public record Binding(RuntimeConstraintRequest request, ColumnHandle column)
+    /// Binds a constraint to scan columns: `column` for the first lane and `additionalColumns` for the further lanes of
+    /// a tuple request.
+    public record Binding(RuntimeConstraintRequest request, ColumnHandle column, List<ColumnHandle> additionalColumns)
     {
         public Binding(RuntimeConstraintId constraintId, ColumnHandle column)
         {
             this(new RuntimeConstraintRequest(constraintId, 0), column);
+        }
+
+        public Binding(RuntimeConstraintRequest request, ColumnHandle column)
+        {
+            this(request, column, ImmutableList.of());
         }
 
         public Binding
@@ -172,6 +179,16 @@ public record RuntimeConstraintWiringReport(
                 throw new IllegalArgumentException("scan binding must contain a constraint request");
             }
             requireNonNull(column, "column is null");
+            additionalColumns = additionalColumns == null ? ImmutableList.of() : ImmutableList.copyOf(additionalColumns);
+            if (additionalColumns.size() != request.channels().size() - 1) {
+                throw new IllegalArgumentException("scan binding must have a column for every lane");
+            }
+        }
+
+        /// Every lane's column, in order.
+        public List<ColumnHandle> columns()
+        {
+            return ImmutableList.<ColumnHandle>builder().add(column).addAll(additionalColumns).build();
         }
 
         public RuntimeConstraintId constraintId()

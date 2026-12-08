@@ -312,6 +312,15 @@ public class FilterAndProjectOperator
                 input.accept(request.mapChannels(channel -> inputChannels.get(channel).orElseThrow()));
                 return;
             }
+            if (request.isTuple()) {
+                // a tuple maps as a unit, so no lane may need a conversion
+                if (request.channels().stream().anyMatch(channel -> inputTypes.get(channel).isPresent())) {
+                    context.stop(getOperatorType(), request);
+                    return;
+                }
+                input.accept(request.mapChannels(channel -> inputChannels.get(channel).orElseThrow()));
+                return;
+            }
             int inputChannel = inputChannels.get(request.channel()).orElseThrow();
             RuntimeConstraintRequest mapped = inputTypes.get(request.channel())
                     .map(type -> request.withChannelAndTargetType(inputChannel, type))

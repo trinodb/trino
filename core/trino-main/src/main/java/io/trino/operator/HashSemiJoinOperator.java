@@ -95,7 +95,7 @@ public class HashSemiJoinOperator
                         probeJoinChannel));
                 return;
             }
-            if (request.channel() < probeTypes.size()) {
+            if (request.channelsMatch(channel -> channel < probeTypes.size())) {
                 input.accept(request);
                 return;
             }

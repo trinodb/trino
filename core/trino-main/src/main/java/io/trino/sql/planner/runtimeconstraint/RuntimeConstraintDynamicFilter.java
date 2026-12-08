@@ -13,7 +13,6 @@
  */
 package io.trino.sql.planner.runtimeconstraint;
 
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.spi.connector.ColumnHandle;
@@ -74,11 +73,8 @@ public final class RuntimeConstraintDynamicFilter
 
         Map<RuntimeConstraintId, List<ConstraintBinding>> bindings = new HashMap<>();
         for (RuntimeConstraintWiringReport.Binding binding : scanBindings) {
-            int channel = columns.indexOf(binding.column());
-            checkArgument(channel >= 0, "runtime constraint column is not produced by scan");
-            ConstraintBinding constraintBinding = new ConstraintBinding(
-                    ImmutableList.of(columns.get(channel)),
-                    true);
+            checkArgument(columns.containsAll(binding.columns()), "runtime constraint column is not produced by scan");
+            ConstraintBinding constraintBinding = new ConstraintBinding(binding.columns(), true);
             bindings.computeIfAbsent(binding.request().subscription(), _ -> new ArrayList<>()).add(constraintBinding);
         }
         this.bindings = bindings.entrySet().stream()
