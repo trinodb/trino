@@ -1014,6 +1014,48 @@ public class TestBinPackingNodeAllocator
 
     @Test
     @Timeout(value = TEST_TIMEOUT, unit = MILLISECONDS)
+    public void testStandardQueuedBehindBlockedEagerSpeculativeOfOtherQuery()
+    {
+        TestingInternalNodeManager nodeManager = TestingInternalNodeManager.createDefault(NODE_1);
+        setupNodeAllocatorService(nodeManager);
+
+        try (NodeAllocator nodeAllocator1 = nodeAllocatorService.getNodeAllocator(SESSION_QUERY_1);
+                NodeAllocator nodeAllocator2 = nodeAllocatorService.getNodeAllocator(SESSION_QUERY_2)) {
+            // fill the node
+            NodeAllocator.NodeLease acquireRunning1 = nodeAllocator2.acquire(REQ_NONE, DataSize.of(20, GIGABYTE), STANDARD);
+            assertAcquired(acquireRunning1, NODE_1);
+            NodeAllocator.NodeLease acquireRunning2 = nodeAllocator2.acquire(REQ_NONE, DataSize.of(20, GIGABYTE), STANDARD);
+            assertAcquired(acquireRunning2, NODE_1);
+            NodeAllocator.NodeLease acquireRunning3 = nodeAllocator2.acquire(REQ_NONE, DataSize.of(20, GIGABYTE), STANDARD);
+            assertAcquired(acquireRunning3, NODE_1);
+
+            // query 1 queues an eager speculative request which stays too large to fit
+            NodeAllocator.NodeLease acquireEagerSpeculative1 = nodeAllocator1.acquire(REQ_NONE, DataSize.of(64, GIGABYTE), EAGER_SPECULATIVE);
+            assertNotAcquired(acquireEagerSpeculative1);
+
+            // both queries queue a standard request
+            NodeAllocator.NodeLease acquireStandard1 = nodeAllocator1.acquire(REQ_NONE, DataSize.of(20, GIGABYTE), STANDARD);
+            assertNotAcquired(acquireStandard1);
+            NodeAllocator.NodeLease acquireStandard2 = nodeAllocator2.acquire(REQ_NONE, DataSize.of(20, GIGABYTE), STANDARD);
+            assertNotAcquired(acquireStandard2);
+
+            acquireRunning1.release();
+            assertAcquired(acquireStandard1, NODE_1);
+            assertNotAcquired(acquireStandard2);
+
+            // query 1 queues another standard request
+            NodeAllocator.NodeLease acquireStandard1Later = nodeAllocator1.acquire(REQ_NONE, DataSize.of(20, GIGABYTE), STANDARD);
+            assertNotAcquired(acquireStandard1Later);
+
+            // the next release goes to query 2
+            acquireRunning2.release();
+            assertAcquired(acquireStandard2, NODE_1);
+            assertNotAcquired(acquireStandard1Later);
+        }
+    }
+
+    @Test
+    @Timeout(value = TEST_TIMEOUT, unit = MILLISECONDS)
     public void testAllocateEagerSpeculative()
     {
         TestingInternalNodeManager nodeManager = TestingInternalNodeManager.createDefault(NODE_1, NODE_2);
