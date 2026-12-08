@@ -19,6 +19,7 @@ import com.google.common.base.Ticker;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Multimaps;
 import com.google.common.collect.SetMultimap;
@@ -492,8 +493,7 @@ public class BinPackingNodeAllocatorService
         long fulfilledSpeculative = 0;
         long fulfilledEagerSpeculative = 0;
 
-        for (Iterator<PendingAcquire> it = pendingAcquiresIterator(Optional.empty()); it.hasNext(); ) {
-            PendingAcquire acquire = it.next();
+        for (PendingAcquire acquire : Iterables.concat(pendingAcquires.values())) {
             switch (acquire.getExecutionClass()) {
                 case STANDARD -> {
                     switch (acquire.getLastReservationStatus()) {
