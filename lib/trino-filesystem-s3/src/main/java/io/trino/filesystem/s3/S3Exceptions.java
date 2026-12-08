@@ -14,10 +14,14 @@
 package io.trino.filesystem.s3;
 
 import io.trino.filesystem.TrinoFileSystemException;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.core.exception.SdkServiceException;
 
 import java.io.IOException;
+import java.util.Optional;
+
+import static com.google.common.base.Throwables.getCausalChain;
 
 final class S3Exceptions
 {
@@ -31,10 +35,28 @@ final class S3Exceptions
      */
     static IOException handleS3Exception(SdkException exception, String message)
     {
+        // With s3.lake-formation-access-grants.enabled the credential lookup fails client side, wrapping the Lake Formation error
+        Optional<AwsServiceException> lakeFormationError = findLakeFormationError(exception);
+        if (lakeFormationError.isPresent()) {
+            String lakeFormationMessage = "%s: Lake Formation did not grant S3 access: %s".formatted(message, lakeFormationError.get().awsErrorDetails().errorMessage());
+            if (isUnrecoverable(lakeFormationError.get())) {
+                return new TrinoFileSystemException(lakeFormationMessage, exception);
+            }
+            return new IOException(lakeFormationMessage, exception);
+        }
         if (isUnrecoverable(exception)) {
             return new TrinoFileSystemException(message, exception);
         }
         return new IOException(message, exception);
+    }
+
+    private static Optional<AwsServiceException> findLakeFormationError(SdkException exception)
+    {
+        return getCausalChain(exception).stream()
+                .filter(AwsServiceException.class::isInstance)
+                .map(AwsServiceException.class::cast)
+                .filter(error -> error.awsErrorDetails() != null && "LakeFormation".equals(error.awsErrorDetails().serviceName()))
+                .findFirst();
     }
 
     private static boolean isUnrecoverable(SdkException exception)
