@@ -14,6 +14,7 @@
 package io.trino.operator.scalar.timestamptz;
 
 import io.airlift.slice.Slice;
+import io.trino.spi.TrinoException;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
@@ -22,6 +23,7 @@ import io.trino.spi.type.LongTimestampWithTimeZone;
 import org.joda.time.chrono.ISOChronology;
 
 import static io.trino.operator.scalar.DateTimeFunctions.getTimestampField;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
 import static io.trino.spi.type.DateTimeEncoding.updateMillisUtc;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
@@ -45,7 +47,12 @@ public final class DateTrunc
 
         epochMillis = getTimestampField(chronology, unit).roundFloor(epochMillis);
 
-        return updateMillisUtc(epochMillis, packedEpochMillis);
+        try {
+            return updateMillisUtc(epochMillis, packedEpochMillis);
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp out of range", e);
+        }
     }
 
     @LiteralParameters({"x", "p"})
@@ -59,7 +66,12 @@ public final class DateTrunc
 
         epochMillis = getTimestampField(chronology, unit).roundFloor(epochMillis);
 
-        // smallest unit of truncation is "millisecond", so the fraction is always 0
-        return LongTimestampWithTimeZone.fromEpochMillisAndFraction(epochMillis, 0, timestamp.getTimeZoneKey());
+        try {
+            // smallest unit of truncation is "millisecond", so the fraction is always 0
+            return LongTimestampWithTimeZone.fromEpochMillisAndFraction(epochMillis, 0, timestamp.getTimeZoneKey());
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp out of range", e);
+        }
     }
 }
