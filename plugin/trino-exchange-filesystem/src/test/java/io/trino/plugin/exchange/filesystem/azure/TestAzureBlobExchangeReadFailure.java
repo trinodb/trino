@@ -14,9 +14,6 @@
 package io.trino.plugin.exchange.filesystem.azure;
 
 import com.azure.core.http.HttpClient;
-import com.azure.core.http.HttpHeaders;
-import com.azure.core.http.HttpRequest;
-import com.azure.core.http.HttpResponse;
 import com.azure.storage.blob.BlobServiceAsyncClient;
 import com.azure.storage.blob.BlobServiceClientBuilder;
 import com.azure.storage.blob.models.BlobStorageException;
@@ -26,13 +23,10 @@ import io.trino.plugin.exchange.filesystem.MetricsBuilder;
 import io.trino.plugin.exchange.filesystem.azure.AzureBlobFileSystemExchangeStorage.AzureExchangeStorageReader;
 import io.trino.spi.exchange.ExchangeId;
 import org.junit.jupiter.api.Test;
-import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.io.IOException;
 import java.net.URI;
-import java.nio.ByteBuffer;
-import java.nio.charset.Charset;
 import java.nio.file.NoSuchFileException;
 import java.time.Duration;
 import java.util.List;
@@ -149,60 +143,5 @@ public class TestAzureBlobExchangeReadFailure
                 .endpoint("https://account.blob.core.windows.net")
                 .httpClient(httpClient)
                 .buildAsyncClient();
-    }
-
-    private static class StatusOnlyResponse
-            extends HttpResponse
-    {
-        private final int statusCode;
-
-        public StatusOnlyResponse(HttpRequest request, int statusCode)
-        {
-            super(request);
-            this.statusCode = statusCode;
-        }
-
-        @Override
-        public int getStatusCode()
-        {
-            return statusCode;
-        }
-
-        @Override
-        @Deprecated
-        public String getHeaderValue(String name)
-        {
-            return null;
-        }
-
-        @Override
-        public HttpHeaders getHeaders()
-        {
-            return new HttpHeaders();
-        }
-
-        @Override
-        public Flux<ByteBuffer> getBody()
-        {
-            return Flux.empty();
-        }
-
-        @Override
-        public Mono<byte[]> getBodyAsByteArray()
-        {
-            return Mono.empty();
-        }
-
-        @Override
-        public Mono<String> getBodyAsString()
-        {
-            return Mono.empty();
-        }
-
-        @Override
-        public Mono<String> getBodyAsString(Charset charset)
-        {
-            return Mono.empty();
-        }
     }
 }
