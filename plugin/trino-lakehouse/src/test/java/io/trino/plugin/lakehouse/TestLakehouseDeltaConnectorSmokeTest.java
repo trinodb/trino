@@ -22,6 +22,7 @@ import static io.trino.plugin.deltalake.DeltaLakeTableType.PARTITIONS;
 import static io.trino.plugin.deltalake.DeltaLakeTableType.PROPERTIES;
 import static io.trino.plugin.deltalake.DeltaLakeTableType.TRANSACTIONS;
 import static io.trino.plugin.lakehouse.TableType.DELTA;
+import static io.trino.testing.TestingNames.randomNameSuffix;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -87,5 +88,21 @@ public class TestLakehouseDeltaConnectorSmokeTest
                 .failure().hasMessageMatching(".* Table .* does not exist");
         assertThat(query("SELECT count(*) FROM lakehouse.tpch.\"region$timeline\""))
                 .failure().hasMessageMatching(".* Table .* does not exist");
+    }
+
+    @Test
+    void testSelectCorruptedTableReportsCause()
+    {
+        String tableName = "test_corrupted_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " AS SELECT 1 x", 1);
+        String dataFile = (String) computeScalar("SELECT DISTINCT \"$path\" FROM " + tableName);
+        String tablePrefix = dataFile.substring(("s3://" + bucketName + "/").length(), dataFile.lastIndexOf('/') + 1);
+        hiveFloci.floci().deleteObjects(bucketName, tablePrefix + "_delta_log/");
+
+        assertThat(query("SELECT * FROM " + tableName))
+                .failure().hasMessage("Delta table tpch.%s has no commits", tableName);
+
+        assertUpdate("DROP TABLE " + tableName);
+        assertThat(query("SHOW TABLES LIKE '" + tableName + "'")).returnsEmptyResult();
     }
 }

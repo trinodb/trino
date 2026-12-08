@@ -29,6 +29,7 @@ import static io.trino.plugin.iceberg.TableType.PROPERTIES;
 import static io.trino.plugin.iceberg.TableType.REFS;
 import static io.trino.plugin.iceberg.TableType.SNAPSHOTS;
 import static io.trino.plugin.lakehouse.TableType.ICEBERG;
+import static io.trino.testing.TestingNames.randomNameSuffix;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestLakehouseIcebergConnectorSmokeTest
@@ -92,5 +93,21 @@ public class TestLakehouseIcebergConnectorSmokeTest
 
         assertThat(query("SELECT count(*) FROM lakehouse.tpch.\"region$timeline\""))
                 .failure().hasMessageMatching(".* Table .* does not exist");
+    }
+
+    @Test
+    void testSelectCorruptedTableReportsCause()
+    {
+        String tableName = "test_corrupted_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " AS SELECT 1 x", 1);
+        String metadataFile = (String) computeScalar("SELECT file FROM \"" + tableName + "$metadata_log_entries\"");
+        String metadataPrefix = metadataFile.substring(("s3://" + bucketName + "/").length(), metadataFile.lastIndexOf('/') + 1);
+        hiveFloci.floci().deleteObjects(bucketName, metadataPrefix);
+
+        assertThat(query("SELECT * FROM " + tableName))
+                .failure().hasMessageContaining("Metadata not found in metadata location for table");
+
+        assertUpdate("DROP TABLE " + tableName);
+        assertThat(query("SHOW TABLES LIKE '" + tableName + "'")).returnsEmptyResult();
     }
 }
