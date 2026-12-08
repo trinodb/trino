@@ -138,7 +138,7 @@ public final class HashBuildRuntimeConstraintSource
             return;
         }
         List<Type> types = buildTypes.get();
-        context.registerSource(
+        context.registerBuildSource(
                 planNodeId,
                 requests().stream()
                         .map(request -> new CollectedConstraint(request.constraintId(), request.operator(), request.nullAllowed(), channels.indexOf(request.channel())))

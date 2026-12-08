@@ -201,7 +201,7 @@ public class SetBuilderOperator
                 if (!setProvider.isRuntimeConstraintEnabled()) {
                     return;
                 }
-                context.registerSource(
+                context.registerBuildSource(
                         planNodeId,
                         ImmutableList.of(new CollectedConstraint(RuntimeConstraintRequest.semiJoinConstraintId(planNodeId), 0)),
                         ImmutableList.of(setProvider.getType()),

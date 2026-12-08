@@ -410,7 +410,10 @@ class TestRuntimeConstraintPipelineInitialization
                 .containsExactly(new RuntimeConstraintWiringReport.Source(
                         semiJoinId,
                         ImmutableList.of(new CollectedConstraint(constraintId, 0)),
-                        ImmutableList.of(BIGINT)));
+                        ImmutableList.of(BIGINT),
+                        UNION_ALL_PARTITIONS,
+                        false,
+                        true));
         assertThat(context.getReport().scans())
                 .containsExactly(new RuntimeConstraintWiringReport.ScanWiring(
                         new PlanNodeId("scan"),
@@ -664,7 +667,9 @@ class TestRuntimeConstraintPipelineInitialization
                         joinId,
                         ImmutableList.of(new CollectedConstraint(joinKeyConstraint, EQUAL, false, 0)),
                         ImmutableList.of(BIGINT),
-                        UNION_ALL_PARTITIONS));
+                        UNION_ALL_PARTITIONS,
+                        false,
+                        true));
         assertThat(context.getScanBindings())
                 .containsExactlyInAnyOrder(
                         // the join originates the equality with its build key on the probe key
