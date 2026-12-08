@@ -46,6 +46,7 @@ import software.amazon.awssdk.services.s3.S3ClientBuilder;
 import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.auth.scheme.S3AuthSchemeProvider;
 import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider;
+import software.amazon.lakeformation.plugin.accessgrants.plugin.LakeFormationAccessGrantsPlugin;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -207,6 +208,8 @@ final class S3FileSystemLoader
         Optional<String> stsRegion = Optional.ofNullable(config.getStsRegion()).or(() -> staticRegion);
         Optional<S3AuthSchemeProvider> authSchemeProvider = config.getSignerType().map(S3FileSystemLoader::createAuthSchemeProvider);
         Duration roleSessionDuration = config.getRoleSessionDuration().toJavaTime();
+        boolean lakeFormationAccessGrantsEnabled = config.isLakeFormationAccessGrantsEnabled();
+        boolean lakeFormationAccessGrantsFallbackEnabled = config.isLakeFormationAccessGrantsFallbackEnabled();
 
         return mapping -> {
             Optional<AwsCredentialsProvider> credentialsProvider = mapping
@@ -219,6 +222,11 @@ final class S3FileSystemLoader
             Optional<String> iamRole = mapping.flatMap(S3SecurityMappingResult::iamRole).or(() -> staticIamRole);
             String roleSessionName = mapping.flatMap(S3SecurityMappingResult::roleSessionName).orElse(staticRoleSessionName);
 
+            // The plugin calls Lake Formation with the default credentials chain, not the S3 client credentials
+            checkState(
+                    !lakeFormationAccessGrantsEnabled || (authType == S3AuthType.DEFAULT && credentialsProvider.isEmpty() && iamRole.isEmpty()),
+                    "s3.lake-formation-access-grants.enabled requires s3.auth-type=DEFAULT and cannot be combined with static credentials or an IAM role");
+
             S3ClientBuilder s3 = S3Client.builder();
             s3.overrideConfiguration(overrideConfiguration);
             s3.crossRegionAccessEnabled(crossRegionAccessEnabled);
@@ -228,6 +236,13 @@ final class S3FileSystemLoader
             s3.addPlugin(LegacyMd5Plugin.create());
             s3.serviceConfiguration(serviceConfiguration);
             authSchemeProvider.ifPresent(s3::authSchemeProvider);
+
+            if (lakeFormationAccessGrantsEnabled) {
+                s3.addPlugin(LakeFormationAccessGrantsPlugin.builder()
+                        .enabled(true)
+                        .enableFallback(lakeFormationAccessGrantsFallbackEnabled)
+                        .build());
+            }
 
             region.map(Region::of).ifPresent(s3::region);
             endpoint.map(URI::create).ifPresent(s3::endpointOverride);

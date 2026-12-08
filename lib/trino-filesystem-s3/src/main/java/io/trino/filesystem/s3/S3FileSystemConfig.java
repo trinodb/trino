@@ -207,6 +207,8 @@ public class S3FileSystemConfig
     private int maxErrorRetries = 20;
     private boolean crossRegionAccessEnabled;
     private String applicationId = "Trino";
+    private boolean lakeFormationAccessGrantsEnabled;
+    private boolean lakeFormationAccessGrantsFallbackEnabled = true;
 
     public String getAwsAccessKey()
     {
@@ -770,6 +772,32 @@ public class S3FileSystemConfig
     public S3FileSystemConfig setApplicationId(String applicationId)
     {
         this.applicationId = applicationId;
+        return this;
+    }
+
+    public boolean isLakeFormationAccessGrantsEnabled()
+    {
+        return lakeFormationAccessGrantsEnabled;
+    }
+
+    @Config("s3.lake-formation-access-grants.enabled")
+    @ConfigDescription("Resolve S3 credentials per request from Lake Formation table permissions")
+    public S3FileSystemConfig setLakeFormationAccessGrantsEnabled(boolean lakeFormationAccessGrantsEnabled)
+    {
+        this.lakeFormationAccessGrantsEnabled = lakeFormationAccessGrantsEnabled;
+        return this;
+    }
+
+    public boolean isLakeFormationAccessGrantsFallbackEnabled()
+    {
+        return lakeFormationAccessGrantsFallbackEnabled;
+    }
+
+    @Config("s3.lake-formation-access-grants.enable-fallback")
+    @ConfigDescription("When Lake Formation denies access, fall back to S3 Access Grants and then to the client credentials")
+    public S3FileSystemConfig setLakeFormationAccessGrantsFallbackEnabled(boolean lakeFormationAccessGrantsFallbackEnabled)
+    {
+        this.lakeFormationAccessGrantsFallbackEnabled = lakeFormationAccessGrantsFallbackEnabled;
         return this;
     }
 }
