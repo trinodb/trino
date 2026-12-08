@@ -13,6 +13,8 @@
  */
 package io.trino.sql.planner.runtimeconstraint;
 
+import com.google.common.collect.ImmutableList;
+
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -21,15 +23,14 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
+import java.util.function.LongFunction;
 import java.util.function.LongPredicate;
-import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.CLOSED;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.DISABLED;
-import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.FINAL;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.PENDING;
 import static java.util.Objects.requireNonNull;
 
@@ -68,10 +69,12 @@ public final class RuntimeConstraintSubscriptions
 
     public void registerInput(RuntimeConstraintSubscription.Input input, CompletableFuture<RuntimeConstraintSnapshot> updates)
     {
-        registerInput(input, () -> updates);
+        // a single update; an input that refines supplies each version through the version-keyed overload
+        registerInput(input, afterVersion -> afterVersion == 0 ? updates : new CompletableFuture<>());
     }
 
-    public void registerInput(RuntimeConstraintSubscription.Input input, Supplier<CompletableFuture<RuntimeConstraintSnapshot>> updates)
+    /// Registers a graph input. `updates` returns a future of the first snapshot newer than the given version.
+    public void registerInput(RuntimeConstraintSubscription.Input input, LongFunction<CompletableFuture<RuntimeConstraintSnapshot>> updates)
     {
         synchronized (this) {
             if (closed) {
@@ -86,23 +89,30 @@ public final class RuntimeConstraintSubscriptions
             }
             node.input = true;
         }
-        updates.get().whenComplete((snapshot, failure) -> enqueue(() -> {
+        listenToInput(input.id(), updates, 0);
+    }
+
+    private void listenToInput(RuntimeConstraintId id, LongFunction<CompletableFuture<RuntimeConstraintSnapshot>> updates, long afterVersion)
+    {
+        updates.apply(afterVersion).whenComplete((snapshot, failure) -> enqueue(() -> {
             if (failure != null) {
-                fail(input.id(), failure);
+                fail(id, failure);
                 return;
             }
             try {
-                publish(input.id(), snapshot);
+                publish(id, snapshot);
+                if (!snapshot.state().isTerminal()) {
+                    listenToInput(id, updates, snapshot.version());
+                }
             }
             catch (Throwable e) {
-                fail(input.id(), e);
+                fail(id, e);
             }
         }));
     }
 
     public void register(RuntimeConstraintSubscription subscription)
     {
-        CompletableFuture<RuntimeConstraintSnapshot> input;
         synchronized (this) {
             if (closed) {
                 return;
@@ -121,20 +131,24 @@ public final class RuntimeConstraintSubscriptions
             component.merge(inputComponent);
             node.subscription = subscription;
             node.constraintId = subscription.constraintId();
-            input = inputNode.value;
         }
-        input.whenComplete((snapshot, failure) -> enqueue(() -> {
+        listenToSubscriptionInput(subscription, 0);
+    }
+
+    private void listenToSubscriptionInput(RuntimeConstraintSubscription subscription, long afterVersion)
+    {
+        waitForUpdate(subscription.inputId(), afterVersion).whenComplete((snapshot, failure) -> enqueue(() -> {
             if (failure != null) {
                 fail(subscription.id(), failure);
                 return;
             }
             try {
                 RuntimeConstraintSnapshot result;
-                if (snapshot.state() == FINAL) {
+                if (snapshot.state().hasPayload()) {
                     RuntimeConstraintPayload original = snapshot.payload().orElseThrow();
                     RuntimeConstraintPayload transformed = subscription.transform().apply(original, context);
-                    result = RuntimeConstraintSnapshot.finalSnapshot(subscription.id(), generation, snapshot.version(), transformed);
-                    if (transformed != original && !retain(subscription.constraintId(), transformed.getRetainedSizeInBytes())) {
+                    result = snapshot.withPayload(subscription.id(), generation, transformed);
+                    if (!retain(subscription, transformed == original ? 0 : transformed.getRetainedSizeInBytes())) {
                         result = RuntimeConstraintSnapshot.terminal(subscription.id(), generation, snapshot.version(), DISABLED);
                     }
                 }
@@ -142,6 +156,9 @@ public final class RuntimeConstraintSubscriptions
                     result = RuntimeConstraintSnapshot.terminal(subscription.id(), generation, snapshot.version(), snapshot.state());
                 }
                 publish(subscription.id(), result);
+                if (!result.state().isTerminal()) {
+                    listenToSubscriptionInput(subscription, snapshot.version());
+                }
             }
             catch (Throwable e) {
                 fail(subscription.id(), e);
@@ -174,13 +191,23 @@ public final class RuntimeConstraintSubscriptions
         return new RuntimeConstraintWiringReport.Binding(request.withSubscription(id), binding.column());
     }
 
+    /// Returns a future of the first snapshot of the node newer than `afterVersion`, or of its terminal snapshot.
+    /// Every call gets its own future, so a consumer's cancellation cannot cancel the graph.
     public synchronized CompletableFuture<RuntimeConstraintSnapshot> waitForUpdate(RuntimeConstraintId id, long afterVersion)
     {
         if (closed) {
             return CompletableFuture.completedFuture(RuntimeConstraintSnapshot.terminal(id, generation, afterVersion + 1, CLOSED));
         }
-        // Membership subscriptions publish one terminal update. Copies prevent consumer cancellation from cancelling the graph.
-        return nodes.computeIfAbsent(id, _ -> new Node()).value.copy();
+        Node node = nodes.computeIfAbsent(id, _ -> new Node());
+        if (node.failure != null) {
+            return CompletableFuture.failedFuture(node.failure);
+        }
+        if (node.latest != null && (node.latest.version() > afterVersion || node.latest.state().isTerminal())) {
+            return CompletableFuture.completedFuture(node.latest);
+        }
+        CompletableFuture<RuntimeConstraintSnapshot> future = new CompletableFuture<>();
+        node.waiters.add(future);
+        return future;
     }
 
     public CompletableFuture<Void> waitForInitialUnblock(RuntimeConstraintId id)
@@ -203,44 +230,58 @@ public final class RuntimeConstraintSubscriptions
         return retainedBytes;
     }
 
-    private synchronized boolean retain(RuntimeConstraintId id, long bytes)
+    /// Retains a subscription's transformed payload in place of its previous version, within the original constraint's
+    /// budget.
+    private synchronized boolean retain(RuntimeConstraintSubscription subscription, long bytes)
     {
         if (closed) {
             return false;
         }
-        long retained = retainedByConstraint.getOrDefault(id, 0L);
-        if (bytes > maxRetainedBytesPerConstraint - retained || !reserveMemory.test(bytes)) {
+        Node node = nodes.get(subscription.id());
+        long delta = bytes - node.retainedBytes;
+        long retained = retainedByConstraint.getOrDefault(subscription.constraintId(), 0L);
+        if (delta > maxRetainedBytesPerConstraint - retained || !reserveMemory.test(delta)) {
             return false;
         }
-        retainedByConstraint.put(id, retained + bytes);
-        retainedBytes += bytes;
+        retainedByConstraint.put(subscription.constraintId(), retained + delta);
+        retainedBytes += delta;
+        node.retainedBytes = bytes;
         return true;
     }
 
     private void publish(RuntimeConstraintId id, RuntimeConstraintSnapshot snapshot)
     {
-        CompletableFuture<RuntimeConstraintSnapshot> value;
+        List<CompletableFuture<RuntimeConstraintSnapshot>> waiters;
         synchronized (this) {
             if (closed || snapshot.generation() != generation) {
                 return;
             }
             checkArgument(snapshot.constraintId().equals(id), "subscription update has wrong identity");
             checkArgument(snapshot.state() != PENDING, "subscription update is pending");
-            value = nodes.get(id).value;
+            Node node = nodes.get(id);
+            if (node.latest != null && (node.latest.state().isTerminal() || snapshot.version() <= node.latest.version())) {
+                return;
+            }
+            node.latest = snapshot;
+            waiters = ImmutableList.copyOf(node.waiters);
+            node.waiters.clear();
         }
-        value.complete(snapshot);
+        waiters.forEach(waiter -> waiter.complete(snapshot));
     }
 
     private void fail(RuntimeConstraintId id, Throwable failure)
     {
-        CompletableFuture<RuntimeConstraintSnapshot> value;
+        List<CompletableFuture<RuntimeConstraintSnapshot>> waiters;
         synchronized (this) {
             if (closed) {
                 return;
             }
-            value = nodes.get(id).value;
+            Node node = nodes.get(id);
+            node.failure = failure;
+            waiters = ImmutableList.copyOf(node.waiters);
+            node.waiters.clear();
         }
-        value.completeExceptionally(failure);
+        waiters.forEach(waiter -> waiter.completeExceptionally(failure));
     }
 
     private void enqueue(Runnable action)
@@ -277,7 +318,11 @@ public final class RuntimeConstraintSubscriptions
                 return;
             }
             closed = true;
-            nodes.forEach((id, node) -> completions.add(() -> node.value.complete(RuntimeConstraintSnapshot.terminal(id, generation, 1, CLOSED))));
+            nodes.forEach((id, node) -> {
+                RuntimeConstraintSnapshot closedSnapshot = RuntimeConstraintSnapshot.terminal(id, generation, node.latest == null ? 1 : node.latest.version() + 1, CLOSED);
+                List<CompletableFuture<RuntimeConstraintSnapshot>> waiters = ImmutableList.copyOf(node.waiters);
+                completions.add(() -> waiters.forEach(waiter -> waiter.complete(closedSnapshot)));
+            });
             nodes.clear();
             pending.clear();
             retainedByConstraint.clear();
@@ -289,7 +334,10 @@ public final class RuntimeConstraintSubscriptions
 
     private static final class Node
     {
-        private final CompletableFuture<RuntimeConstraintSnapshot> value = new CompletableFuture<>();
+        private final List<CompletableFuture<RuntimeConstraintSnapshot>> waiters = new ArrayList<>();
+        private RuntimeConstraintSnapshot latest;
+        private Throwable failure;
+        private long retainedBytes;
         private RuntimeConstraintSubscription subscription;
         private RuntimeConstraintId constraintId;
         private boolean input;

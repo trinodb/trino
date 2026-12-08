@@ -137,7 +137,7 @@ public final class RuntimeConstraintWiringContext
         }
         if (external) {
             manager.registerConsumer(id);
-            subscriptions.registerInput(new RuntimeConstraintSubscription.Input(id, request.constraintId()), manager.waitForUpdate(id, 0));
+            subscriptions.registerInput(new RuntimeConstraintSubscription.Input(id, request.constraintId()), afterVersion -> manager.waitForUpdate(id, afterVersion));
         }
         if (request.subscriptionId().isPresent()) {
             return request;

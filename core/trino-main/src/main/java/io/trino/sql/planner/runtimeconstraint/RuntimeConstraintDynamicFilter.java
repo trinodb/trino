@@ -48,6 +48,13 @@ public final class RuntimeConstraintDynamicFilter
     @GuardedBy("this")
     private final Set<RuntimeConstraintId> pendingAwaitable;
 
+    private final BiFunction<RuntimeConstraintId, Long, CompletableFuture<RuntimeConstraintSnapshot>> updates;
+    // the intersection of the final constraints
+    @GuardedBy("this")
+    private TupleDomain<ColumnHandle> finalPredicate = TupleDomain.all();
+    // the latest value of each refining constraint
+    @GuardedBy("this")
+    private final Map<RuntimeConstraintId, TupleDomain<ColumnHandle>> refining = new HashMap<>();
     @GuardedBy("this")
     private TupleDomain<ColumnHandle> currentPredicate = TupleDomain.all();
     @GuardedBy("this")
@@ -61,7 +68,7 @@ public final class RuntimeConstraintDynamicFilter
             List<RuntimeConstraintWiringReport.Binding> scanBindings,
             List<ColumnHandle> columns)
     {
-        requireNonNull(updates, "updates is null");
+        this.updates = requireNonNull(updates, "updates is null");
         requireNonNull(scanBindings, "scanBindings is null");
         requireNonNull(columns, "columns is null");
 
@@ -88,19 +95,7 @@ public final class RuntimeConstraintDynamicFilter
         this.blocked = pendingAwaitable.isEmpty() ? null : new NonCancellableCompletableFuture<>();
 
         Set<RuntimeConstraintId> initiallyAwaitable = ImmutableSet.copyOf(pendingAwaitable);
-        bindings.keySet().forEach(id -> updates.apply(id, 0L).whenComplete((snapshot, failure) -> {
-            if (failure != null) {
-                fail(failure);
-            }
-            else {
-                try {
-                    update(id, snapshot);
-                }
-                catch (Throwable e) {
-                    fail(e);
-                }
-            }
-        }));
+        bindings.keySet().forEach(id -> listen(id, 0));
         if (initialUnblock != null) {
             initiallyAwaitable.forEach(id -> initialUnblock.apply(id).thenRun(() -> unblock(id)));
         }
@@ -142,13 +137,36 @@ public final class RuntimeConstraintDynamicFilter
         }
     }
 
+    private void listen(RuntimeConstraintId id, long afterVersion)
+    {
+        updates.apply(id, afterVersion).whenComplete((snapshot, failure) -> {
+            if (failure != null) {
+                fail(failure);
+                return;
+            }
+            try {
+                update(id, snapshot);
+                if (!snapshot.state().isTerminal()) {
+                    listen(id, snapshot.version());
+                }
+            }
+            catch (Throwable e) {
+                fail(e);
+            }
+        });
+    }
+
     private void update(RuntimeConstraintId id, RuntimeConstraintSnapshot snapshot)
     {
         CompletableFuture<Void> currentBlocked;
         synchronized (this) {
-            verify(pending.remove(id), "runtime constraint completed more than once: %s", id);
+            if (snapshot.state().isTerminal()) {
+                verify(pending.remove(id), "runtime constraint completed more than once: %s", id);
+            }
+            // a refining constraint is published, so nothing waits for it any longer
             pendingAwaitable.remove(id);
-            if (snapshot.state() == RuntimeConstraintPublicationState.FINAL) {
+            refining.remove(id);
+            if (snapshot.state().hasPayload()) {
                 // connectors consume the membership projection of any payload kind
                 RuntimeMembershipPayload membership = snapshot.payload().orElseThrow().membershipProjection();
                 List<ConstraintBinding> constraintBindings = requireNonNull(bindings.get(id), "constraint binding is missing");
@@ -160,8 +178,15 @@ public final class RuntimeConstraintDynamicFilter
                         domains.merge(binding.columns().get(lane), domain, Domain::intersect);
                     }
                 }
-                currentPredicate = currentPredicate.intersect(TupleDomain.withColumnDomains(domains));
+                TupleDomain<ColumnHandle> predicate = TupleDomain.withColumnDomains(domains);
+                if (snapshot.state().isTerminal()) {
+                    finalPredicate = finalPredicate.intersect(predicate);
+                }
+                else {
+                    refining.put(id, predicate);
+                }
             }
+            currentPredicate = refining.values().stream().reduce(finalPredicate, TupleDomain::intersect);
             currentBlocked = blocked;
             blocked = pendingAwaitable.isEmpty() ? null : new NonCancellableCompletableFuture<>();
         }

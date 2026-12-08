@@ -31,7 +31,6 @@ import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintDerivation;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintDeriver;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintHub;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
-import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintKind;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintLane;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPayload;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProducerGroup;
@@ -63,6 +62,7 @@ import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicatio
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.DISABLED;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.FINAL;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.PENDING;
+import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.REFINING;
 import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 
@@ -82,6 +82,7 @@ public final class TaskRuntimeConstraintManager
     private final RuntimeConstraintBatchCollector<ContributionKey, RuntimeConstraintContribution> contributions;
     private final Map<RuntimeConstraintId, RuntimeConstraintSnapshot> snapshots = new HashMap<>();
     private final Set<RuntimeConstraintId> locallyPublishedIds = new HashSet<>();
+    private long soundContributionVersion;
     private final Set<RuntimeConstraintRequest> runtimeConstraintWiringRequests = new HashSet<>();
     private final Map<RuntimeConstraintId, List<CompletableFuture<RuntimeConstraintSnapshot>>> waiters = new HashMap<>();
 
@@ -210,7 +211,7 @@ public final class TaskRuntimeConstraintManager
                 source.constraints().stream()
                         .map(constraint -> new RuntimeConstraintDerivation(
                                 constraint.constraintId(),
-                                RuntimeConstraintKind.MEMBERSHIP,
+                                constraint.kind(),
                                 ImmutableList.of(constraint.collectedLaneIndex()),
                                 constraint.operator(),
                                 constraint.nullAllowed()))
@@ -256,7 +257,7 @@ public final class TaskRuntimeConstraintManager
     public synchronized CompletableFuture<RuntimeConstraintSnapshot> waitForUpdate(RuntimeConstraintId constraintId, long afterVersion)
     {
         RuntimeConstraintSnapshot snapshot = requireNonNull(snapshots.get(requireNonNull(constraintId, "constraintId is null")), "constraint is not bound to task");
-        if (snapshot.version() > afterVersion || snapshot.state() != PENDING) {
+        if (snapshot.version() > afterVersion || snapshot.state().isTerminal()) {
             return CompletableFuture.completedFuture(snapshot);
         }
         CompletableFuture<RuntimeConstraintSnapshot> future = new CompletableFuture<>();
@@ -289,7 +290,7 @@ public final class TaskRuntimeConstraintManager
                     checkArgument(snapshot.equals(current), "conflicting runtime constraint snapshot version: %s", snapshot.constraintId());
                     continue;
                 }
-                checkState(current.state() == PENDING, "runtime constraint is already terminal: %s", snapshot.constraintId());
+                checkState(!current.state().isTerminal(), "runtime constraint is already terminal: %s", snapshot.constraintId());
                 checkArgument(snapshot.state() != PENDING, "transported runtime constraint snapshot is pending");
                 snapshot = admitSnapshot(current, snapshot);
                 snapshots.put(snapshot.constraintId(), snapshot);
@@ -342,12 +343,16 @@ public final class TaskRuntimeConstraintManager
         boolean changed;
         synchronized (this) {
             checkState(!closed, "runtime constraint manager is closed");
+            RuntimeConstraintProducerGroup localGroup = localProducerGroups.get(groupId);
+            boolean sound = localGroup != null && localGroup.isSoundBeforeCompletion();
+            // a sound producer contributes again as its value tightens, so its contributions carry increasing versions
+            long version = sound ? ++soundContributionVersion : 1;
             RuntimeConstraintContribution contribution = new RuntimeConstraintContribution(
                     groupId,
                     bindingId,
                     taskId.partitionId(),
                     taskId.attemptId(),
-                    1,
+                    version,
                     requireNonNull(payload, "payload is null"));
             changed = contributions.update(contribution, contributionRetainedBytes(payload));
             if (changed) {
@@ -358,13 +363,13 @@ public final class TaskRuntimeConstraintManager
                             bindingId,
                             taskId.partitionId(),
                             taskId.attemptId(),
-                            1,
+                            version,
                             payload);
                     contributions.update(contribution, 0);
                     checkState(tryUpdateMemoryReservation(), "failed to reserve memory for disabled runtime constraint contribution");
                 }
-                RuntimeConstraintProducerGroup localGroup = consumerStateClosed ? null : localProducerGroups.get(groupId);
-                if (localGroup != null && localGroup.completionPolicy() != EQUIVALENT_REPLICAS) {
+                // consumers in this task receive a constraint at once when this contribution alone is sound for them
+                if (consumerStateClosed || localGroup == null || (!sound && localGroup.completionPolicy() != EQUIVALENT_REPLICAS)) {
                     localGroup = null;
                 }
                 if (localGroup != null) {
@@ -373,18 +378,30 @@ public final class TaskRuntimeConstraintManager
                             return;
                         }
                         RuntimeConstraintSnapshot current = snapshots.get(constraintId);
-                        if (current.state() == FINAL || current.state() == CLOSED) {
+                        if (current.state() == FINAL || current.state() == CLOSED || (sound && current.state().isTerminal())) {
                             return;
                         }
-                        checkState(current.state() == PENDING || current.state() == DISABLED, "unexpected runtime constraint state: %s", constraintId);
-                        RuntimeConstraintSnapshot snapshot = derived.isUnrestricted()
-                                ? RuntimeConstraintSnapshot.terminal(constraintId, generation, current.version() + 1, DISABLED)
-                                : RuntimeConstraintSnapshot.finalSnapshot(constraintId, generation, current.version() + 1, derived);
-                        if (current.state() == DISABLED && snapshot.state() == DISABLED) {
-                            locallyPublishedIds.add(constraintId);
-                            return;
+                        RuntimeConstraintSnapshot snapshot;
+                        if (sound) {
+                            if (derived.isUnrestricted() || current.payload().map(derived::equals).orElse(false)) {
+                                return;
+                            }
+                            snapshot = RuntimeConstraintSnapshot.refining(constraintId, generation, current.version() + 1, derived);
+                        }
+                        else {
+                            checkState(current.state() == PENDING || current.state() == DISABLED, "unexpected runtime constraint state: %s", constraintId);
+                            snapshot = derived.isUnrestricted()
+                                    ? RuntimeConstraintSnapshot.terminal(constraintId, generation, current.version() + 1, DISABLED)
+                                    : RuntimeConstraintSnapshot.finalSnapshot(constraintId, generation, current.version() + 1, derived);
+                            if (current.state() == DISABLED && snapshot.state() == DISABLED) {
+                                locallyPublishedIds.add(constraintId);
+                                return;
+                            }
                         }
                         snapshot = admitSnapshot(current, snapshot);
+                        if (snapshot == current) {
+                            return;
+                        }
                         snapshots.put(constraintId, snapshot);
                         locallyPublishedIds.add(constraintId);
                         List<CompletableFuture<RuntimeConstraintSnapshot>> listeners = waiters.remove(constraintId);
@@ -501,6 +518,10 @@ public final class TaskRuntimeConstraintManager
         if (trySetMemoryBytes(totalRetainedBytes)) {
             snapshotRetainedBytes = candidateRetainedBytes;
             return candidate;
+        }
+        if (candidate.state() == REFINING) {
+            // the previous version stays sound, so a tighter value that does not fit is skipped
+            return current;
         }
         checkState(candidate.state() == FINAL, "failed to reserve memory for terminal runtime constraint snapshot");
         RuntimeConstraintSnapshot disabled = RuntimeConstraintSnapshot.terminal(

@@ -61,5 +61,13 @@ public record RuntimeConstraintProducerGroup(
                         .flatMap(derivation -> derivation.collectedLaneIndexes().stream())
                         .allMatch(index -> index < laneCount),
                 "derivation references a missing collected lane");
+        checkArgument(derivations.stream().map(derivation -> derivation.kind().isSoundBeforeCompletion()).distinct().count() == 1,
+                "derivations of a producer group must share a lifecycle");
+    }
+
+    /// Whether every contribution is sound, so the group's constraints refine before completion.
+    public boolean isSoundBeforeCompletion()
+    {
+        return derivations.getFirst().kind().isSoundBeforeCompletion();
     }
 }

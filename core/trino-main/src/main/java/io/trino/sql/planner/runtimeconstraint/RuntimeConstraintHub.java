@@ -143,7 +143,7 @@ public final class RuntimeConstraintHub
                         source.constraints().stream()
                                 .map(constraint -> new RuntimeConstraintDerivation(
                                         constraint.constraintId(),
-                                        RuntimeConstraintKind.MEMBERSHIP,
+                                        constraint.kind(),
                                         ImmutableList.of(constraint.collectedLaneIndex()),
                                         constraint.operator(),
                                         constraint.nullAllowed()))
@@ -160,7 +160,8 @@ public final class RuntimeConstraintHub
                     spec.derivations().forEach(derivation -> {
                         constraintGroups.put(derivation.constraintId(), group);
                         snapshots.putIfAbsent(derivation.constraintId(), RuntimeConstraintSnapshot.pending(derivation.constraintId(), generation));
-                        if (initiallyUnblockedFragments.contains(spec.originFragmentId())) {
+                        // a consumer never waits for a sound constraint: it is useful only while its producer still runs
+                        if (initiallyUnblockedFragments.contains(spec.originFragmentId()) || spec.isSoundBeforeCompletion()) {
                             initiallyUnblocked.add(derivation.constraintId());
                             List<CompletableFuture<Void>> listeners = initialUnblockWaiters.remove(derivation.constraintId());
                             if (listeners != null) {
@@ -443,11 +444,16 @@ public final class RuntimeConstraintHub
         }
         ContributionKey key = ContributionKey.from(taskId, contribution);
         RuntimeConstraintContribution current = contributions.get(key);
+        boolean sound = group.spec.isSoundBeforeCompletion();
         if (current != null) {
-            checkArgument(current.equals(contribution), "conflicting contribution for producer binding: %s", contribution.bindingId());
-            return false;
+            if (!sound || contribution.version() <= current.version()) {
+                checkArgument(sound || current.equals(contribution), "conflicting contribution for producer binding: %s", contribution.bindingId());
+                return false;
+            }
+            // a sound producer contributes again as its value tightens; the newer version replaces the older
+            removeContributionLocked(key);
         }
-        if (group.committedPartitions.contains(producerPartition)) {
+        if (!sound && group.committedPartitions.contains(producerPartition)) {
             return false;
         }
         long contributionBytes = contribution.payload().getRetainedSizeInBytes();
@@ -592,7 +598,7 @@ public final class RuntimeConstraintHub
     public synchronized CompletableFuture<RuntimeConstraintSnapshot> waitForUpdate(RuntimeConstraintId constraintId, long afterVersion)
     {
         RuntimeConstraintSnapshot snapshot = requireConstraint(constraintId);
-        if (snapshot.version() > afterVersion || snapshot.state() != PENDING) {
+        if (snapshot.version() > afterVersion || snapshot.state().isTerminal()) {
             return CompletableFuture.completedFuture(snapshot);
         }
         CompletableFuture<RuntimeConstraintSnapshot> future = new CompletableFuture<>();
@@ -688,6 +694,10 @@ public final class RuntimeConstraintHub
     private void commitLocked(GroupContext group, ProducerPartition producerPartition, RuntimeConstraintContribution contribution, List<Completion> completions)
     {
         ContributionKey key = new ContributionKey(group.spec.groupId(), contribution.bindingId(), producerPartition.fragmentId(), contribution.logicalPartitionId(), contribution.taskAttemptId());
+        if (group.spec.isSoundBeforeCompletion()) {
+            commitSoundLocked(group, key, contribution, completions);
+            return;
+        }
         if (!group.committedPartitions.add(producerPartition)) {
             removeContributionLocked(key);
             return;
@@ -702,6 +712,28 @@ public final class RuntimeConstraintHub
         removeContributionLocked(key);
         disableUnrestrictedConstraintsLocked(group, completions);
         evaluateCompletionLocked(group, completions);
+    }
+
+    /// Every contribution of a sound group is sound alone, so each one tightens the published value. Such a group is
+    /// never completed by partition coverage: its constraints refine until a producer failure freezes them.
+    private void commitSoundLocked(GroupContext group, ContributionKey key, RuntimeConstraintContribution contribution, List<Completion> completions)
+    {
+        RuntimeConstraintPayload previous = group.aggregate;
+        RuntimeConstraintPayload aggregate = mergePayloads(previous, contribution.payload());
+        if (previous != null) {
+            retainedBytes -= previous.getRetainedSizeInBytes();
+        }
+        group.aggregate = aggregate;
+        retainedBytes += aggregate.getRetainedSizeInBytes();
+        removeContributionLocked(key);
+        RuntimeConstraintDeriver.derive(group.spec, ImmutableList.of(aggregate)).forEach((constraintId, derived) -> {
+            RuntimeConstraintSnapshot current = snapshots.get(constraintId);
+            RuntimeConstraintPayload bounded = derived.bound(maxRetainedBytes);
+            if (current.state().isTerminal() || bounded.isUnrestricted() || current.payload().map(bounded::equals).orElse(false)) {
+                return;
+            }
+            completions.add(publishLocked(constraintId, RuntimeConstraintPublicationState.REFINING, bounded));
+        });
     }
 
     private void disableUnrestrictedConstraintsLocked(GroupContext group, List<Completion> completions)
@@ -725,15 +757,19 @@ public final class RuntimeConstraintHub
         releaseGroupContributionsLocked(group);
         group.spec.derivations().stream()
                 .map(RuntimeConstraintDerivation::constraintId)
-                .filter(constraintId -> snapshots.get(constraintId).state() == PENDING)
-                .map(constraintId -> finishConstraintLocked(constraintId, RuntimeConstraintPublicationState.DISABLED, null))
+                .map(snapshots::get)
+                .filter(snapshot -> !snapshot.state().isTerminal())
+                // a refining value stays sound, so it is kept as final rather than disabled
+                .map(snapshot -> snapshot.state() == RuntimeConstraintPublicationState.REFINING
+                        ? finishConstraintLocked(snapshot.constraintId(), RuntimeConstraintPublicationState.FINAL, snapshot.payload().orElseThrow())
+                        : finishConstraintLocked(snapshot.constraintId(), RuntimeConstraintPublicationState.DISABLED, null))
                 .forEach(completions::add);
         group.state = DISABLED;
     }
 
     private void evaluateCompletionLocked(GroupContext group, List<Completion> completions)
     {
-        if (group.state == FINAL || group.state == DISABLED || group.state == CLOSED) {
+        if (group.state == FINAL || group.state == DISABLED || group.state == CLOSED || group.spec.isSoundBeforeCompletion()) {
             return;
         }
         if (sourceRegistrationBarrierEnabled && !group.sourceRegistrationComplete) {
@@ -789,13 +825,19 @@ public final class RuntimeConstraintHub
 
     private Completion finishConstraintLocked(RuntimeConstraintId constraintId, RuntimeConstraintPublicationState state, RuntimeConstraintPayload payload)
     {
+        checkArgument(state.isTerminal(), "state is not terminal: %s", state);
+        return publishLocked(constraintId, state, payload);
+    }
+
+    private Completion publishLocked(RuntimeConstraintId constraintId, RuntimeConstraintPublicationState state, RuntimeConstraintPayload payload)
+    {
         RuntimeConstraintSnapshot current = requireConstraint(constraintId);
-        checkState(current.state() == PENDING, "constraint is already terminal: %s", constraintId);
-        RuntimeConstraintSnapshot updated = state == RuntimeConstraintPublicationState.FINAL
-                ? RuntimeConstraintSnapshot.finalSnapshot(constraintId, generation, current.version() + 1, requireNonNull(payload, "payload is null"))
+        checkState(!current.state().isTerminal(), "constraint is already terminal: %s", constraintId);
+        RuntimeConstraintSnapshot updated = state.hasPayload()
+                ? new RuntimeConstraintSnapshot(constraintId, generation, current.version() + 1, state, Optional.of(requireNonNull(payload, "payload is null")))
                 : RuntimeConstraintSnapshot.terminal(constraintId, generation, current.version() + 1, state);
         snapshots.put(constraintId, updated);
-        retainedBytes += updated.retainedSizeInBytes();
+        retainedBytes += updated.retainedSizeInBytes() - current.retainedSizeInBytes();
         GroupContext group = constraintGroups.get(constraintId);
         if (group != null && group.collectionDuration == null && group.spec.derivations().stream()
                 .map(RuntimeConstraintDerivation::constraintId)

@@ -304,7 +304,7 @@ public class DynamicFilterService
         report.scans().forEach(scan -> scan.bindings().forEach(binding -> roots.add(binding.constraintId())));
         for (RuntimeConstraintId root : roots) {
             state.hub().registerConsumer(root);
-            state.subscriptions().registerInput(new RuntimeConstraintSubscription.Input(root, root), () -> state.hub().waitForUpdate(root, 0));
+            state.subscriptions().registerInput(new RuntimeConstraintSubscription.Input(root, root), afterVersion -> state.hub().waitForUpdate(root, afterVersion));
         }
         report.subscriptions().forEach(state.subscriptions()::register);
         RuntimeConstraintWiringReport resolved = new RuntimeConstraintWiringReport(
@@ -387,11 +387,28 @@ public class DynamicFilterService
             return;
         }
         for (RuntimeConstraintId constraintId : constraintIds) {
-            state.subscriptions().waitForUpdate(constraintId, 0)
-                    .whenComplete((snapshot, failure) -> consumer.accept(ImmutableList.of(failure == null
-                            ? snapshot.withGeneration(generation)
-                            : RuntimeConstraintSnapshot.terminal(constraintId, generation, 1, DISABLED))));
+            forwardRuntimeConstraintUpdates(state.subscriptions(), constraintId, generation, 0, consumer);
         }
+    }
+
+    // forwards every version of a refining constraint, and the terminal version of any constraint
+    private static void forwardRuntimeConstraintUpdates(
+            RuntimeConstraintSubscriptions subscriptions,
+            RuntimeConstraintId constraintId,
+            long generation,
+            long afterVersion,
+            Consumer<List<RuntimeConstraintSnapshot>> consumer)
+    {
+        subscriptions.waitForUpdate(constraintId, afterVersion).whenComplete((snapshot, failure) -> {
+            if (failure != null) {
+                consumer.accept(ImmutableList.of(RuntimeConstraintSnapshot.terminal(constraintId, generation, afterVersion + 1, DISABLED)));
+                return;
+            }
+            consumer.accept(ImmutableList.of(snapshot.withGeneration(generation)));
+            if (!snapshot.state().isTerminal()) {
+                forwardRuntimeConstraintUpdates(subscriptions, constraintId, generation, snapshot.version(), consumer);
+            }
+        });
     }
 
     public void stageCannotScheduleMoreTasks(StageId stageId, int attemptId, int numberOfTasks)
