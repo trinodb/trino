@@ -26,9 +26,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -362,6 +367,54 @@ public class TestJdbcPageSource
                 });
             }
         };
+    }
+
+    @Test
+    void testCloseDoesNotWaitForBlockedCancel()
+            throws Exception
+    {
+        CountDownLatch queryStarted = new CountDownLatch(1);
+        CountDownLatch queryReleased = new CountDownLatch(1);
+        CountDownLatch cancelStarted = new CountDownLatch(1);
+        CountDownLatch cancelEnded = new CountDownLatch(1);
+
+        ExecutorService queryExecutor = Executors.newCachedThreadPool();
+        // A server that accepts TCP connections but never responds
+        try (ServerSocket silentServer = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            JdbcClient client = cancelTrackingClient(
+                    () -> {
+                        // simulate a driver whose cancel waits for a response from an unresponsive server
+                        try (Socket socket = new Socket(silentServer.getInetAddress(), silentServer.getLocalPort())) {
+                            cancelStarted.countDown();
+                            socket.getInputStream().read();
+                        }
+                        catch (IOException e) {
+                            throw new UncheckedIOException(e);
+                        }
+                        finally {
+                            cancelEnded.countDown();
+                        }
+                    },
+                    _ -> {
+                        queryStarted.countDown();
+                        queryReleased.await(30, SECONDS);
+                        throw new SQLException("Query released");
+                    });
+
+            JdbcPageSource pageSource = new JdbcPageSource(client, queryExecutor, SESSION, split, table, ImmutableList.of(columnHandles.get("text")), MemoryContext.NO_LIMIT);
+            assertThat(pageSource.getNextSourcePage()).isNull();
+            assertThat(queryStarted.await(10, SECONDS)).isTrue();
+
+            // close runs on engine threads, such as the task notification threads, which must not be blocked by a cancel that never returns
+            assertThat(CompletableFuture.runAsync(pageSource::close, queryExecutor)).succeedsWithin(30, SECONDS);
+            assertThat(cancelStarted.getCount()).isZero();
+            // the abandoned cancel ends instead of holding a thread blocked in the socket read
+            assertThat(cancelEnded.await(10, SECONDS)).isTrue();
+        }
+        finally {
+            queryReleased.countDown();
+            queryExecutor.shutdownNow();
+        }
     }
 
     @SuppressWarnings("unchecked")
