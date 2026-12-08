@@ -256,7 +256,7 @@ public class BinPackingNodeAllocatorService
 
     private void processPendingAcquires(TaskExecutionClass executionClass)
     {
-        Iterator<PendingAcquire> iterator = pendingAcquiresIterator(startingQueryId);
+        Iterator<PendingAcquire> iterator = pendingAcquiresIterator(startingQueryId, executionClass);
 
         BinPackingSimulation simulation = new BinPackingSimulation(
                 nodeManager.getActiveNodesSnapshot(),
@@ -276,10 +276,6 @@ public class BinPackingNodeAllocatorService
             if (pendingAcquire.getFuture().isCancelled()) {
                 // request aborted
                 iterator.remove();
-                continue;
-            }
-
-            if (pendingAcquire.getExecutionClass() != executionClass) {
                 continue;
             }
 
@@ -326,25 +322,76 @@ public class BinPackingNodeAllocatorService
         }
     }
 
-    private record QueryPendingAcquires(
-            QueryId queryId,
-            Iterator<PendingAcquire> iterator)
+    private static class QueryPendingAcquires
+            implements Iterator<PendingAcquire>
     {
-        private QueryPendingAcquires
+        private final QueryId queryId;
+        private final Iterator<PendingAcquire> iterator;
+        private final TaskExecutionClass executionClass;
+        private PendingAcquire nextMatching;
+        private boolean removable;
+
+        private QueryPendingAcquires(QueryId queryId, Iterator<PendingAcquire> iterator, TaskExecutionClass executionClass)
         {
-            requireNonNull(queryId, "queryId is null");
-            requireNonNull(iterator, "iterator is null");
+            this.queryId = requireNonNull(queryId, "queryId is null");
+            this.iterator = requireNonNull(iterator, "iterator is null");
+            this.executionClass = requireNonNull(executionClass, "executionClass is null");
+        }
+
+        public QueryId getQueryId()
+        {
+            return queryId;
+        }
+
+        // Advances to the next request of the execution class and removes cancelled requests on the way.
+        @Override
+        public boolean hasNext()
+        {
+            while (nextMatching == null && iterator.hasNext()) {
+                PendingAcquire pendingAcquire = iterator.next();
+                removable = false;
+                if (pendingAcquire.getFuture().isCancelled()) {
+                    iterator.remove();
+                    continue;
+                }
+                if (pendingAcquire.getExecutionClass() == executionClass) {
+                    nextMatching = pendingAcquire;
+                }
+            }
+            return nextMatching != null;
+        }
+
+        @Override
+        public PendingAcquire next()
+        {
+            if (!hasNext()) {
+                throw new NoSuchElementException();
+            }
+            PendingAcquire pendingAcquire = nextMatching;
+            nextMatching = null;
+            removable = true;
+            return pendingAcquire;
+        }
+
+        @Override
+        public void remove()
+        {
+            checkState(removable, "next() not called, already removed, or hasNext() called after next()");
+            iterator.remove();
+            removable = false;
         }
     }
 
-    private Iterator<PendingAcquire> pendingAcquiresIterator(Optional<QueryId> startingQueryId)
+    // Round-robins over queries. Each turn of a query yields its next request of the execution class.
+    // remove() must be called before the next hasNext() call.
+    private Iterator<PendingAcquire> pendingAcquiresIterator(Optional<QueryId> startingQueryId, TaskExecutionClass executionClass)
     {
         if (pendingAcquires.isEmpty()) {
             return List.<PendingAcquire>of().iterator();
         }
 
         List<QueryPendingAcquires> iterators = pendingAcquires.entrySet().stream()
-                .map(entry -> new QueryPendingAcquires(entry.getKey(), entry.getValue().iterator()))
+                .map(entry -> new QueryPendingAcquires(entry.getKey(), entry.getValue().iterator(), executionClass))
                 .collect(toCollection(ArrayList::new));
 
         if (iterators.isEmpty()) {
@@ -355,7 +402,7 @@ public class BinPackingNodeAllocatorService
         if (startingQueryId.isPresent()) {
             startingIteratorIndex = -1;
             for (int i = 0; i < iterators.size(); i++) {
-                if (iterators.get(i).queryId().equals(startingQueryId.get())) {
+                if (iterators.get(i).getQueryId().equals(startingQueryId.get())) {
                     startingIteratorIndex = i;
                     break;
                 }
@@ -376,8 +423,8 @@ public class BinPackingNodeAllocatorService
             public boolean hasNext()
             {
                 while (!iterators.isEmpty()) {
-                    Iterator<PendingAcquire> iterator = iterators.get(currentIterator).iterator();
-                    if (!iterator.hasNext()) {
+                    QueryPendingAcquires queryAcquires = iterators.get(currentIterator);
+                    if (!queryAcquires.hasNext()) {
                         dropCurrentIterator();
                         continue;
                     }
@@ -390,15 +437,15 @@ public class BinPackingNodeAllocatorService
             public PendingAcquire next()
             {
                 while (!iterators.isEmpty()) {
-                    Iterator<PendingAcquire> iterator = iterators.get(currentIterator).iterator();
-                    if (!iterator.hasNext()) {
+                    QueryPendingAcquires queryAcquires = iterators.get(currentIterator);
+                    if (!queryAcquires.hasNext()) {
                         dropCurrentIterator();
                         continue;
                     }
                     removeIterator = currentIterator;
                     currentIterator++;
                     currentIterator = currentIterator % iterators.size();
-                    return iterator.next();
+                    return queryAcquires.next();
                 }
                 throw new NoSuchElementException();
             }
@@ -415,7 +462,7 @@ public class BinPackingNodeAllocatorService
             public void remove()
             {
                 checkState(removeIterator != -1, "next() not called or already removed");
-                iterators.get(removeIterator).iterator().remove();
+                iterators.get(removeIterator).remove();
                 removeIterator = -1;
             }
         };
