@@ -685,11 +685,6 @@ public final class SystemFunctionBundle
                 .aggregates(VarcharApproximateMostFrequent.class)
                 .scalar(ArrayHistogramFunction.class);
 
-        // TODO (https://github.com/trinodb/trino/issues/30778) Restore char/varchar dynamic filtering domain coercion
-//        if (featuresConfig.isLegacyVarcharToCharCoercion()) {
-//            builder.scalars(LegacyVarcharToCharSaturatedFloorCast.class);
-//        }
-
         // timestamp operators and functions
         builder
                 .scalar(TimestampOperators.TimestampPlusIntervalDayToSecond.class)
