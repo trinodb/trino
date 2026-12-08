@@ -194,6 +194,15 @@ public final class RuntimeConstraintWiringContext
 
     public void bindScan(PlanNodeId scanId, ColumnHandle column, RuntimeConstraintRequest request)
     {
+        bindScan(scanId, ImmutableList.of(column), request);
+    }
+
+    /// Binds a constraint to the scan's column of each of its lanes.
+    public void bindScan(PlanNodeId scanId, List<ColumnHandle> columns, RuntimeConstraintRequest request)
+    {
+        checkArgument(columns.size() == request.channels().size(), "scan binding must have a column for every lane");
+        ColumnHandle column = columns.getFirst();
+        List<ColumnHandle> additionalColumns = columns.subList(1, columns.size());
         if (!request.isConstraint()) {
             stop("scan", request);
             return;
@@ -201,7 +210,7 @@ public final class RuntimeConstraintWiringContext
         if (subscriptions != null && enabled && request.subscriptionId().isEmpty()) {
             request = startSubscription("scan " + scanId, request);
         }
-        ScanBinding binding = new ScanBinding(scanId, column, request);
+        ScanBinding binding = new ScanBinding(scanId, column, request, additionalColumns);
         synchronized (this) {
             if (!scanBindings.contains(binding)) {
                 scanBindings.add(binding);
@@ -209,7 +218,7 @@ public final class RuntimeConstraintWiringContext
                 if (manager != null && registration != null) {
                     enqueueScanInstallation(
                             registration,
-                            ImmutableList.of(new RuntimeConstraintWiringReport.Binding(request, column)));
+                            ImmutableList.of(new RuntimeConstraintWiringReport.Binding(request, column, additionalColumns)));
                 }
             }
         }
@@ -460,18 +469,24 @@ public final class RuntimeConstraintWiringContext
     {
         return scanBindings.stream()
                 .filter(binding -> binding.scanId().equals(scanId))
-                .map(binding -> new RuntimeConstraintWiringReport.Binding(binding.request(), binding.column()))
+                .map(binding -> new RuntimeConstraintWiringReport.Binding(binding.request(), binding.column(), binding.additionalColumns()))
                 .distinct()
                 .toList();
     }
 
-    public record ScanBinding(PlanNodeId scanId, ColumnHandle column, RuntimeConstraintRequest request)
+    public record ScanBinding(PlanNodeId scanId, ColumnHandle column, RuntimeConstraintRequest request, List<ColumnHandle> additionalColumns)
     {
+        public ScanBinding(PlanNodeId scanId, ColumnHandle column, RuntimeConstraintRequest request)
+        {
+            this(scanId, column, request, ImmutableList.of());
+        }
+
         public ScanBinding
         {
             requireNonNull(scanId, "scanId is null");
             requireNonNull(column, "column is null");
             requireNonNull(request, "request is null");
+            additionalColumns = ImmutableList.copyOf(requireNonNull(additionalColumns, "additionalColumns is null"));
         }
     }
 

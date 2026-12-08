@@ -491,6 +491,16 @@ public class ScanFilterAndProjectOperator
                 context.stop(getOperatorType(), request);
                 return;
             }
+            if (request.isTuple()) {
+                // a tuple maps as a unit, so every lane must be an unconverted scan column
+                if (request.channels().stream().anyMatch(channel -> inputTypes.get(channel).isPresent() || inputChannels.get(channel).orElseThrow() >= columns.size())) {
+                    context.stop(getOperatorType(), request);
+                    return;
+                }
+                RuntimeConstraintRequest scanRequest = request.mapChannels(channel -> inputChannels.get(channel).orElseThrow());
+                context.bindScan(sourceId, scanRequest.channels().stream().map(columns::get).toList(), scanRequest);
+                return;
+            }
             int inputChannel = inputChannels.get(request.channel()).orElseThrow();
             if (inputChannel >= columns.size()) {
                 context.stop(getOperatorType(), request);

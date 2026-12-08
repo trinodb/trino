@@ -140,11 +140,11 @@ public class TableScanOperator
                 Consumer<RuntimeConstraintRequest> input,
                 RuntimeConstraintWiringContext context)
         {
-            if (request.channel() >= columns.size() || request.isCollection()) {
+            if (!request.channelsMatch(channel -> channel < columns.size()) || request.isCollection()) {
                 context.stop(this, request);
                 return;
             }
-            context.bindScan(sourceId, columns.get(request.channel()), request);
+            context.bindScan(sourceId, request.channels().stream().map(columns::get).toList(), request);
         }
 
         @Override

@@ -13,17 +13,20 @@
  */
 package io.trino.operator;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.spi.type.Type;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.function.IntPredicate;
 import java.util.function.IntUnaryOperator;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.util.Objects.requireNonNull;
 
 public record RuntimeConstraintRequest(
@@ -34,7 +37,8 @@ public record RuntimeConstraintRequest(
         boolean nullAllowed,
         Optional<Type> targetType,
         OptionalInt relatedChannel,
-        Optional<RuntimeConstraintId> subscriptionId)
+        Optional<RuntimeConstraintId> subscriptionId,
+        List<Integer> additionalChannels)
 {
     private static final RuntimeConstraintId TRUE_DEMAND_ID = new RuntimeConstraintId("$require_true");
     private static final RuntimeConstraintId COMPARISON_DEMAND_ID = new RuntimeConstraintId("$comparison");
@@ -52,6 +56,28 @@ public record RuntimeConstraintRequest(
         this(constraintId, channel, kind, operator, nullAllowed, targetType, relatedChannel, Optional.empty());
     }
 
+    public RuntimeConstraintRequest(
+            RuntimeConstraintId constraintId,
+            int channel,
+            Kind kind,
+            ComparisonOperator operator,
+            boolean nullAllowed,
+            Optional<Type> targetType,
+            OptionalInt relatedChannel,
+            Optional<RuntimeConstraintId> subscriptionId)
+    {
+        this(constraintId, channel, kind, operator, nullAllowed, targetType, relatedChannel, subscriptionId, ImmutableList.of());
+    }
+
+    /// A constraint on an ordered tuple of channels, routed as one request. Every operator must map all of its lanes
+    /// or stop it; correlation between the lanes is only as good as the operators that preserve it. A producer that
+    /// originates a tuple also originates the scalar request of each lane, so stopping a tuple loses only correlation.
+    public static RuntimeConstraintRequest tuple(RuntimeConstraintId constraintId, List<Integer> channels, boolean nullAllowed)
+    {
+        checkArgument(channels.size() > 1, "a tuple has at least two lanes");
+        return new RuntimeConstraintRequest(constraintId, channels.getFirst(), Kind.CONSTRAINT, ComparisonOperator.EQUAL, nullAllowed, Optional.empty(), OptionalInt.empty(), Optional.empty(), channels.subList(1, channels.size()));
+    }
+
     public RuntimeConstraintId subscription()
     {
         return subscriptionId.orElse(constraintId);
@@ -60,7 +86,7 @@ public record RuntimeConstraintRequest(
     public RuntimeConstraintRequest withSubscription(RuntimeConstraintId id)
     {
         checkArgument(isConstraint(), "only constraints have subscriptions");
-        return new RuntimeConstraintRequest(constraintId, channel, kind, operator, nullAllowed, targetType, relatedChannel, Optional.of(id));
+        return new RuntimeConstraintRequest(constraintId, channel, kind, operator, nullAllowed, targetType, relatedChannel, Optional.of(id), additionalChannels);
     }
 
     public RuntimeConstraintRequest(RuntimeConstraintId constraintId, int channel)
@@ -91,11 +117,27 @@ public record RuntimeConstraintRequest(
         checkArgument(!nullAllowed || operator == ComparisonOperator.EQUAL, "nullAllowed requires equality");
         checkArgument(kind == Kind.COMPARISON_DEMAND ^ relatedChannel.isEmpty(), "relatedChannel must be present only for comparison demands");
         relatedChannel.ifPresent(value -> checkArgument(value >= 0, "relatedChannel is negative"));
+        additionalChannels = additionalChannels == null ? ImmutableList.of() : ImmutableList.copyOf(additionalChannels);
+        checkArgument(additionalChannels.stream().allMatch(value -> value >= 0), "additional channel is negative");
+        checkArgument(additionalChannels.isEmpty() || (kind == Kind.CONSTRAINT && operator == ComparisonOperator.EQUAL && targetType.isEmpty()), "only equality constraints without a cast can be tuples");
+    }
+
+    /// Whether the request constrains an ordered tuple of channels rather than one channel.
+    public boolean isTuple()
+    {
+        return !additionalChannels.isEmpty();
+    }
+
+    /// Every lane's channel, in order.
+    public List<Integer> channels()
+    {
+        return ImmutableList.<Integer>builder().add(channel).addAll(additionalChannels).build();
     }
 
     public RuntimeConstraintRequest withChannel(int channel)
     {
         checkArgument(!isComparisonDemand(), "comparison demand requires both channels to be mapped");
+        checkArgument(!isTuple(), "tuple requires every lane to be mapped");
         return new RuntimeConstraintRequest(constraintId, channel, kind, operator, nullAllowed, targetType, relatedChannel, subscriptionId);
     }
 
@@ -110,17 +152,21 @@ public record RuntimeConstraintRequest(
                 nullAllowed,
                 targetType,
                 relatedChannel.isPresent() ? OptionalInt.of(mapping.applyAsInt(relatedChannel.orElseThrow())) : OptionalInt.empty(),
-                subscriptionId);
+                subscriptionId,
+                additionalChannels.stream().map(mapping::applyAsInt).collect(toImmutableList()));
     }
 
     public boolean channelsMatch(IntPredicate predicate)
     {
         requireNonNull(predicate, "predicate is null");
-        return predicate.test(channel) && (relatedChannel.isEmpty() || predicate.test(relatedChannel.orElseThrow()));
+        return predicate.test(channel) &&
+                (relatedChannel.isEmpty() || predicate.test(relatedChannel.orElseThrow())) &&
+                additionalChannels.stream().allMatch(predicate::test);
     }
 
     public RuntimeConstraintRequest withChannelAndTargetType(int channel, Type targetType)
     {
+        checkArgument(!isTuple(), "a tuple lane cannot be cast");
         return new RuntimeConstraintRequest(constraintId, channel, kind, operator, nullAllowed, Optional.of(requireNonNull(targetType, "targetType is null")), relatedChannel, subscriptionId);
     }
 

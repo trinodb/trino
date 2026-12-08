@@ -190,11 +190,11 @@ public class NestedLoopJoinOperator
                         context));
                 return;
             }
-            if (request.channel() >= probeChannels.size()) {
+            if (!request.channelsMatch(channel -> channel < probeChannels.size())) {
                 context.stop(this, request);
                 return;
             }
-            input.accept(request.withChannel(probeChannels.get(request.channel())));
+            input.accept(request.mapChannels(probeChannels::get));
         }
 
         @Override

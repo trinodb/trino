@@ -15,7 +15,7 @@ package io.trino.sql.planner.runtimeconstraint;
 
 public final class RuntimeConstraintProtocol
 {
-    public static final int CURRENT_FORMAT_VERSION = 8;
+    public static final int CURRENT_FORMAT_VERSION = 9;
 
     private RuntimeConstraintProtocol() {}
 }

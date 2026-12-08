@@ -16,6 +16,7 @@ package io.trino.operator;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.Uninterruptibles;
+import io.airlift.json.JsonCodec;
 import io.airlift.units.DataSize;
 import io.trino.connector.TestingColumnHandle;
 import io.trino.execution.StageId;
@@ -26,6 +27,7 @@ import io.trino.operator.SetBuilderOperator.SetSupplier;
 import io.trino.operator.project.PageProcessor;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
+import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
@@ -70,6 +72,7 @@ import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TestRuntimeConstraintPipelineInitialization
 {
@@ -461,6 +464,78 @@ class TestRuntimeConstraintPipelineInitialization
     }
 
     @Test
+    void testTupleMapsEveryLaneAsAUnit()
+    {
+        TestingColumnHandle first = new TestingColumnHandle("first");
+        TestingColumnHandle second = new TestingColumnHandle("second");
+        OperatorFactory scan = new ScanFactory(new PlanNodeId("scan"), ImmutableList.of(second, new TestingColumnHandle("ignored"), first));
+        // the projection outputs scan channels 2 and 0 unconverted
+        OperatorFactory projection = FilterAndProjectOperator.createOperatorFactory(
+                0,
+                new PlanNodeId("projection"),
+                () -> new PageProcessor(Optional.empty(), ImmutableList.of()),
+                ImmutableList.of(BIGINT, BIGINT),
+                ImmutableList.of(OptionalInt.of(2), OptionalInt.of(0)),
+                ImmutableList.of(Optional.empty(), Optional.empty()),
+                ImmutableList.of(),
+                DataSize.ofBytes(0),
+                0);
+        RuntimeConstraintRequest tuple = RuntimeConstraintRequest.tuple(CONSTRAINT_ID, ImmutableList.of(0, 1), false);
+        DriverFactory driverFactory = new DriverFactory(0, true, false, ImmutableList.of(scan, projection, new OriginFactory(tuple)), OptionalInt.empty());
+        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext();
+
+        driverFactory.initializeRuntimeConstraints(context);
+
+        assertThat(context.getStoppedRequests()).isEmpty();
+        assertThat(context.getReport().scans())
+                .containsExactly(new RuntimeConstraintWiringReport.ScanWiring(
+                        new PlanNodeId("scan"),
+                        ImmutableList.of(new RuntimeConstraintWiringReport.Binding(
+                                RuntimeConstraintRequest.tuple(CONSTRAINT_ID, ImmutableList.of(2, 0), false),
+                                first,
+                                ImmutableList.of(second)))));
+    }
+
+    @Test
+    void testTupleStopsWhereALaneIsConverted()
+    {
+        OperatorFactory scan = new ScanFactory(new PlanNodeId("scan"), ImmutableList.of(new TestingColumnHandle("first"), new TestingColumnHandle("second")));
+        // the second lane is a cast of its scan column, which a tuple cannot carry
+        OperatorFactory projection = FilterAndProjectOperator.createOperatorFactory(
+                0,
+                new PlanNodeId("projection"),
+                () -> new PageProcessor(Optional.empty(), ImmutableList.of()),
+                ImmutableList.of(BIGINT, BIGINT),
+                ImmutableList.of(OptionalInt.of(0), OptionalInt.of(1)),
+                ImmutableList.of(Optional.empty(), Optional.of(BIGINT)),
+                ImmutableList.of(),
+                DataSize.ofBytes(0),
+                0);
+        RuntimeConstraintRequest tuple = RuntimeConstraintRequest.tuple(CONSTRAINT_ID, ImmutableList.of(0, 1), false);
+        DriverFactory driverFactory = new DriverFactory(0, true, false, ImmutableList.of(scan, projection, new OriginFactory(tuple)), OptionalInt.empty());
+        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext();
+
+        driverFactory.initializeRuntimeConstraints(context);
+
+        assertThat(context.getReport().scans()).allSatisfy(wiring -> assertThat(wiring.bindings()).isEmpty());
+        assertThat(context.getStoppedRequests()).extracting(RuntimeConstraintWiringContext.StoppedRequest::request).containsExactly(tuple);
+    }
+
+    @Test
+    void testTupleRequestKeepsItsLanesTogether()
+    {
+        RuntimeConstraintRequest tuple = RuntimeConstraintRequest.tuple(CONSTRAINT_ID, ImmutableList.of(3, 5), true);
+        assertThat(tuple.isTuple()).isTrue();
+        assertThat(tuple.mapChannels(channel -> channel + 10).channels()).containsExactly(13, 15);
+        assertThat(tuple.channelsMatch(channel -> channel == 3)).isFalse();
+        assertThatThrownBy(() -> tuple.withChannel(0)).hasMessage("tuple requires every lane to be mapped");
+        assertThatThrownBy(() -> tuple.withChannelAndTargetType(0, BIGINT)).hasMessage("a tuple lane cannot be cast");
+
+        JsonCodec<RuntimeConstraintRequest> codec = JsonCodec.jsonCodec(RuntimeConstraintRequest.class);
+        assertThat(codec.fromJson(codec.toJson(tuple.withSubscription(new RuntimeConstraintId("endpoint"))))).isEqualTo(tuple.withSubscription(new RuntimeConstraintId("endpoint")));
+    }
+
+    @Test
     void testLocalExchangeFansOutLateRequestToEveryInputPipeline()
     {
         Object exchange = new Object();
@@ -697,7 +772,7 @@ class TestRuntimeConstraintPipelineInitialization
                 Consumer<RuntimeConstraintRequest> input,
                 RuntimeConstraintWiringContext context)
         {
-            context.bindScan(scanId, columns.get(request.channel()), request);
+            context.bindScan(scanId, request.channels().stream().<ColumnHandle>map(columns::get).toList(), request);
         }
 
         @Override

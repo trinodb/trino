@@ -237,7 +237,7 @@ public class LookupJoinOperatorFactory
             return;
         }
         input.accept(request.mapChannels(probeOutputChannels::get));
-        if (joinType == INNER && request.isConstraint()) {
+        if (joinType == INNER && request.isConstraint() && !request.isTuple()) {
             // Inner join rows match on equal keys, so a constraint on a probe key also constrains the build key.
             // The build side addresses its join keys after its output channels.
             int keyIndex = probeJoinChannels.indexOf(probeOutputChannels.get(request.channel()));
