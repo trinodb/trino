@@ -170,6 +170,46 @@ final class TestRedshiftUnload
                 .isLessThan(physicalInputPositions(dynamicFilteringDisabled, query));
     }
 
+    @Test
+    void testUnloadWithCompactedDynamicFilter()
+    {
+        Session session = Session.builder(getSession())
+                .setCatalogSessionProperty("redshift", "join_pushdown_enabled", "false")
+                .build();
+        Session lowCompactionThreshold = Session.builder(session)
+                .setCatalogSessionProperty("redshift", "domain_compaction_threshold", "1")
+                .build();
+
+        // The build side yields nationkey 3 and 18, which compaction turns into the range from 3 to 18
+        String query = "SELECT n.name FROM nation n JOIN nation r ON n.nationkey = r.nationkey WHERE r.name BETWEEN 'CANADA' AND 'CHINA'";
+        assertQuery(lowCompactionThreshold, query, "VALUES 'CANADA', 'CHINA'");
+        assertThat(physicalInputPositions(lowCompactionThreshold, query))
+                .isGreaterThan(physicalInputPositions(session, query));
+    }
+
+    @Test
+    void testUnloadWithDecimalDynamicFilter()
+    {
+        Session session = Session.builder(getSession())
+                .setCatalogSessionProperty("redshift", "join_pushdown_enabled", "false")
+                .build();
+
+        try (TestTable table = new TestTable(
+                onRemoteDatabase(),
+                TEST_SCHEMA + ".test_unload_decimal_dynamic_filter",
+                "(key decimal(10, 2), name varchar(10))",
+                ImmutableList.of("1.10, 'a'", "2.20, 'b'"))) {
+            String query = "SELECT p.name FROM %1$s p JOIN %1$s b ON p.key = b.key WHERE b.name = 'a'".formatted(table.getName());
+            assertQuery(session, query, "VALUES 'a'");
+
+            Session dynamicFilteringDisabled = Session.builder(session)
+                    .setSystemProperty(ENABLE_DYNAMIC_FILTERING, "false")
+                    .build();
+            assertThat(physicalInputPositions(session, query))
+                    .isLessThan(physicalInputPositions(dynamicFilteringDisabled, query));
+        }
+    }
+
     private long physicalInputPositions(Session session, String query)
     {
         QueryRunner queryRunner = getDistributedQueryRunner();

@@ -39,6 +39,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.plugin.jdbc.JdbcDynamicFilteringSessionProperties.DYNAMIC_FILTERING_ENABLED;
 import static io.trino.plugin.jdbc.JdbcDynamicFilteringSessionProperties.DYNAMIC_FILTERING_WAIT_TIMEOUT;
 import static io.trino.plugin.jdbc.TestingJdbcTypeHandle.JDBC_BIGINT;
@@ -105,10 +106,12 @@ public class TestJdbcDynamicFilteringSplitManager
 
         TupleDomain<ColumnHandle> predicate = TupleDomain.withColumnDomains(
                 ImmutableMap.of(JDBC_COLUMN_HANDLE, Domain.singleValue(BIGINT, 42L)));
-        splitSource.getNextBatch(100, new DynamicFilterSnapshot(predicate, true)).get();
+        List<ConnectorSplit> splits = splitSource.getNextBatch(100, new DynamicFilterSnapshot(predicate, true)).get();
 
-        assertThat(((JdbcTableHandle) capturedTableHandle.get()).getConstraint())
-                .isEqualTo(predicate);
+        // the delegate gets the table handle without the dynamic filter, which is attached to the splits
+        assertThat(capturedTableHandle.get()).isEqualTo(TABLE_HANDLE);
+        assertThat(((JdbcSplit) getOnlyElement(splits)).getDynamicFilter())
+                .isEqualTo(predicate.transformKeys(JdbcColumnHandle.class::cast));
         splitSource.close();
     }
 

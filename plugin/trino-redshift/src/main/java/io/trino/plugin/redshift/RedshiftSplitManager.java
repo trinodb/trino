@@ -34,6 +34,7 @@ import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.FixedSplitSource;
+import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.TimeType;
 import io.trino.spi.type.VarbinaryType;
@@ -43,6 +44,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 
+import static io.trino.plugin.jdbc.JdbcDynamicFilteringSessionProperties.dynamicFilteringEnabled;
 import static io.trino.plugin.redshift.RedshiftSessionProperties.isUnloadEnabled;
 import static java.util.Objects.requireNonNull;
 
@@ -101,12 +103,14 @@ public class RedshiftSplitManager
             log.debug("Unsupported query shape detected. Falling back to using JDBC");
             return fallbackSplitSource;
         }
+        boolean dynamicFilterApplies = !dynamicFilterColumns.isEmpty() && dynamicFilteringEnabled(session);
         return new RedshiftUnloadSplitSource(
                 executor,
                 session,
                 jdbcClient,
                 jdbcTable,
                 columns,
+                dynamicFilterApplies,
                 queryBuilder,
                 queryModifier,
                 unloadLocation.orElseThrow(),
@@ -144,13 +148,18 @@ public class RedshiftSplitManager
     // Redshift driver generates incorrect cast precision in select query for filter condition on decimal columns. See https://github.com/aws/amazon-redshift-jdbc-driver/issues/129
     private static boolean containsFilterConditionOnDecimalTypeColumn(JdbcTableHandle table)
     {
-        if (table.getConstraint().getDomains()
-                .map(domains -> domains.keySet().stream().anyMatch(column -> ((JdbcColumnHandle) column).getColumnType() instanceof DecimalType))
-                .orElse(false)) {
+        if (containsDecimalTypeColumn(table.getConstraint())) {
             return true;
         }
         return table.getConstraintExpressions().stream()
                 .flatMap(expression -> expression.parameters().stream())
                 .anyMatch(parameter -> parameter.getType() instanceof DecimalType);
+    }
+
+    static boolean containsDecimalTypeColumn(TupleDomain<ColumnHandle> predicate)
+    {
+        return predicate.getDomains()
+                .map(domains -> domains.keySet().stream().anyMatch(column -> ((JdbcColumnHandle) column).getColumnType() instanceof DecimalType))
+                .orElse(false);
     }
 }
