@@ -14,6 +14,7 @@
 package io.trino.plugin.clickhouse;
 
 import com.google.common.collect.ImmutableMap;
+import io.airlift.units.Duration;
 import jakarta.validation.constraints.AssertTrue;
 import org.junit.jupiter.api.Test;
 
@@ -23,6 +24,8 @@ import static io.airlift.configuration.testing.ConfigAssertions.assertFullMappin
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
 import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class TestClickHouseConfig
 {
@@ -31,7 +34,8 @@ public class TestClickHouseConfig
     {
         assertRecordedDefaults(recordDefaults(ClickHouseConfig.class)
                 .setMapStringAsVarchar(false)
-                .setClusterName(null));
+                .setClusterName(null)
+                .setSocketTimeout(new Duration(10, MINUTES)));
     }
 
     @Test
@@ -40,11 +44,13 @@ public class TestClickHouseConfig
         Map<String, String> properties = ImmutableMap.<String, String>builder()
                 .put("clickhouse.map-string-as-varchar", "true")
                 .put("clickhouse.cluster-name", "test_cluster")
+                .put("clickhouse.socket-timeout", "30s")
                 .buildOrThrow();
 
         ClickHouseConfig expected = new ClickHouseConfig()
                 .setMapStringAsVarchar(true)
-                .setClusterName("test_cluster");
+                .setClusterName("test_cluster")
+                .setSocketTimeout(new Duration(30, SECONDS));
 
         assertFullMapping(properties, expected);
     }
