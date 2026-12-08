@@ -445,6 +445,30 @@ public class TestIcebergV2
     }
 
     @Test
+    public void testParquetMapWithUnmappedStructValues()
+    {
+        String columns = "(m map(varchar, array(row(x bigint))), arr_m array(map(varchar, array(row(x bigint)))))";
+        try (TestTable hiveTable = newHiveTable(columns + " WITH (format = 'PARQUET')");
+                TestTable table = newTrinoTable("test_parquet_map_unmapped_struct", columns)) {
+            assertUpdate("INSERT INTO " + hiveTable.getName() + " VALUES (MAP(ARRAY['k'], ARRAY[ARRAY[ROW(1)]]), ARRAY[MAP(ARRAY['k1'], ARRAY[ARRAY[ROW(2)]]), MAP(ARRAY['k2'], ARRAY[ARRAY[ROW(3)]])])", 1);
+            Table icebergTable = loadTable(table.getName());
+            // The mapping covers the top-level columns, but not the struct fields
+            setNameMapping(icebergTable, "[{\"field-id\":1,\"names\":[\"m\"]},{\"field-id\":2,\"names\":[\"arr_m\"]}]");
+            appendHiveFile(icebergTable, hiveTable.getName(), Optional.empty());
+
+            assertThat(query("SELECT m, arr_m FROM " + table.getName()))
+                    .matches(
+                            """
+                            VALUES (
+                                MAP(ARRAY[VARCHAR 'k'], ARRAY[CAST(NULL AS array(row(x bigint)))]),
+                                ARRAY[
+                                    MAP(ARRAY[VARCHAR 'k1'], ARRAY[CAST(NULL AS array(row(x bigint)))]),
+                                    MAP(ARRAY[VARCHAR 'k2'], ARRAY[CAST(NULL AS array(row(x bigint)))])])
+                            """);
+        }
+    }
+
+    @Test
     public void testParquetNameMappingTakesPrecedenceOverPosition()
     {
         try (TestTable hiveTable = newHiveTable("(first_value bigint, second_value bigint, s row(x bigint)) WITH (format = 'PARQUET')");
