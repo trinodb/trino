@@ -114,6 +114,7 @@ The connector supports accessing the following file systems:
 
 * [](/object-storage/file-system-azure)
 * [](/object-storage/file-system-gcs)
+* [](/object-storage/file-system-oci)
 * [](/object-storage/file-system-s3)
 * [](/object-storage/file-system-hdfs)
 

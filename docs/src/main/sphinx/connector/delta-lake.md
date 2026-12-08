@@ -64,6 +64,7 @@ The connector supports accessing the following file systems:
 
 * [](/object-storage/file-system-azure)
 * [](/object-storage/file-system-gcs)
+* [](/object-storage/file-system-oci)
 * [](/object-storage/file-system-s3)
 * [](/object-storage/file-system-hdfs)
 
@@ -612,11 +613,12 @@ You can use the connector to {doc}`/sql/insert`, {doc}`/sql/delete`,
 
 Write operations are supported for tables stored on the following systems:
 
-- Azure ADLS Gen2, Google Cloud Storage
+- Azure ADLS Gen2, Google Cloud Storage, OCI Object Storage
 
-  Writes to the Azure ADLS Gen2 and Google Cloud Storage are
-  enabled by default. Trino detects write collisions on these storage systems
-  when writing from multiple Trino clusters, or from other query engines.
+  Writes to the Azure ADLS Gen2, Google Cloud Storage, and OCI Object Storage
+  are enabled by default. Trino detects write collisions on these storage
+  systems when writing from multiple Trino clusters, or from other query
+  engines.
 
 - S3 and S3-compatible storage
 

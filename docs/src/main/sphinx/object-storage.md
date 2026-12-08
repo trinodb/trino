@@ -41,6 +41,9 @@ system support.
 * - `fs.gcs.enabled`
   - Activate the [native implementation for Google Cloud Storage
     support](/object-storage/file-system-gcs). Defaults to `false`.
+* - `fs.oci.enabled`
+  - Activate the [native implementation for OCI Object Storage
+    support](/object-storage/file-system-oci). Defaults to `false`.
 * - `fs.s3.enabled`
   - Activate the [native implementation for S3 storage
     support](/object-storage/file-system-s3). Defaults to `false`.
@@ -57,6 +60,7 @@ compatible replacements:
 
 * [](/object-storage/file-system-azure)
 * [](/object-storage/file-system-gcs)
+* [](/object-storage/file-system-oci)
 * [](/object-storage/file-system-s3)
 * [](/object-storage/file-system-local)
 
@@ -96,6 +100,7 @@ storage:
 
 /object-storage/file-system-azure
 /object-storage/file-system-gcs
+/object-storage/file-system-oci
 /object-storage/file-system-s3
 /object-storage/file-system-local
 /object-storage/file-system-hdfs
