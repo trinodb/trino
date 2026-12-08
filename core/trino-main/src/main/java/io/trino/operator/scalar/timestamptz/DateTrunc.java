@@ -73,12 +73,33 @@ public final class DateTrunc
     private static long truncateEpochMillis(DateTimeZone zone, Slice unit, long epochMillis)
     {
         DateTimeField field = getTimestampField(ISOChronology.getInstanceUTC(), unit);
-        long truncatedLocalMillis = field.roundFloor(zone.convertUTCToLocal(epochMillis));
+        int offset = zone.getOffset(epochMillis);
+        long truncatedLocalMillis = field.roundFloor(epochMillis + offset);
         if (field.getDurationField().getUnitMillis() < MILLISECONDS_PER_DAY) {
-            // A repeated wall-clock hour is two distinct hours, so prefer the instant with the input's offset
-            return zone.convertLocalToUTC(truncatedLocalMillis, false, epochMillis);
+            // A unit shorter than a day does not span an offset change. A repeated wall-clock hour is two distinct hours,
+            // and what remains of an hour after an offset change is an hour that started when the offset changed.
+            long truncated = truncatedLocalMillis - offset;
+            if (zone.getOffset(truncated) != offset) {
+                return offsetChangeAtOrBefore(zone, epochMillis);
+            }
+            return truncated;
         }
         // A day whose start was observed twice starts at the first occurrence
-        return zone.convertLocalToUTC(truncatedLocalMillis, false);
+        long truncated = truncatedLocalMillis - zone.getOffsetFromLocal(truncatedLocalMillis);
+        if (zone.convertUTCToLocal(truncated) != truncatedLocalMillis) {
+            // The start of the day was skipped by an offset change, so the day started when the change happened
+            return offsetChangeAtOrBefore(zone, truncated);
+        }
+        return truncated;
+    }
+
+    private static long offsetChangeAtOrBefore(DateTimeZone zone, long epochMillis)
+    {
+        // Joda reports the last millisecond before a transition, and also reports transitions that keep the offset
+        long transition = zone.previousTransition(epochMillis) + 1;
+        while (zone.getOffset(transition) == zone.getOffset(transition - 1)) {
+            transition = zone.previousTransition(transition - 1) + 1;
+        }
+        return transition;
     }
 }
