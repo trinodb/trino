@@ -73,11 +73,13 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SystemSessionProperties.FILTERING_SEMI_JOIN_TO_INNER;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
+import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.spi.predicate.Domain.multipleValues;
 import static io.trino.spi.predicate.Domain.singleValue;
 import static io.trino.spi.predicate.Range.range;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.BROADCAST;
@@ -99,6 +101,7 @@ public abstract class AbstractTestCoordinatorDynamicFiltering
     private static final TestingMetadata.TestingColumnHandle ORDERKEY_HANDLE = new TestingMetadata.TestingColumnHandle("orderkey", 0, BIGINT);
     private static final TestingMetadata.TestingColumnHandle SUPP_KEY_HANDLE = new TestingMetadata.TestingColumnHandle("suppkey", 2, BIGINT);
     private static final TestingMetadata.TestingColumnHandle ADDRESS_KEY_HANDLE = new TestingMetadata.TestingColumnHandle("address", 2, createVarcharType(40));
+    private static final TestingMetadata.TestingColumnHandle CHAR_NAME_HANDLE = new TestingMetadata.TestingColumnHandle("name", 1, createCharType(25));
     private static final TestingMetadata.TestingColumnHandle SS_SOLD_SK_HANDLE = new TestingMetadata.TestingColumnHandle("ss_sold_date_sk", 0, INTEGER);
 
     private volatile Set<ColumnHandle> expectedDynamicFilterColumnsCovered;
@@ -277,6 +280,29 @@ public abstract class AbstractTestCoordinatorDynamicFiltering
                 Set.of(ADDRESS_KEY_HANDLE),
                 TupleDomain.withColumnDomains(ImmutableMap.of(
                         ADDRESS_KEY_HANDLE, multipleValues(createVarcharType(40), values))));
+    }
+
+    @Test
+    @Timeout(30)
+    public void testJoinWithCharVarcharCoercion()
+    {
+        computeActual("CREATE TABLE customer_char AS SELECT custkey, CAST(name AS char(25)) name FROM tpch.tiny.customer");
+        computeActual("CREATE TABLE memory.default.customer_varchar AS SELECT custkey, name FROM tpch.tiny.customer");
+
+        List<Slice> values = computeActual("SELECT name FROM memory.default.customer_varchar WHERE custkey <= 10")
+                .getOnlyColumn()
+                .map(value -> utf8Slice((String) value))
+                .collect(toImmutableList());
+        TupleDomain<ColumnHandle> expected = TupleDomain.withColumnDomains(ImmutableMap.of(
+                CHAR_NAME_HANDLE, multipleValues(createCharType(25), values)));
+        String query = "SELECT * FROM customer_char c JOIN memory.default.customer_varchar s ON c.name = s.name AND s.custkey <= 10";
+
+        assertQueryDynamicFilters(query, Set.of(CHAR_NAME_HANDLE), expected);
+
+        Session legacyCoercion = Session.builder(getSession())
+                .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
+                .build();
+        assertQueryDynamicFilters(legacyCoercion, query, Set.of(CHAR_NAME_HANDLE), expected);
     }
 
     @Test
