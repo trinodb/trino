@@ -23,13 +23,11 @@ import io.trino.sql.planner.runtimeconstraint.RuntimeMembershipPayload.Lane;
 
 import java.util.List;
 import java.util.Map;
-import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.spi.type.TypeUtils.typeHasNaN;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.planner.DomainTranslator.isStructural;
-import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintNullMatchMode.NULL_SAFE;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintNullMatchMode.ORDINARY;
 import static java.util.Objects.requireNonNull;
 
@@ -37,14 +35,14 @@ public final class RuntimeConstraintDeriver
 {
     private RuntimeConstraintDeriver() {}
 
-    public static Map<RuntimeConstraintId, RuntimeMembershipPayload> derive(
+    public static Map<RuntimeConstraintId, RuntimeConstraintPayload> derive(
             RuntimeConstraintProducerGroup group,
             List<RuntimeConstraintPayload> contributions)
     {
         requireNonNull(group, "group is null");
         requireNonNull(contributions, "contributions is null");
 
-        RuntimeMembershipPayload merged;
+        RuntimeConstraintPayload merged;
         if (contributions.isEmpty()) {
             merged = new RuntimeMembershipPayload(
                     group.collectedLanes().stream().map(lane -> new Lane(Domain.none(lane.type()), false)).toList(),
@@ -52,37 +50,16 @@ public final class RuntimeConstraintDeriver
                     false);
         }
         else {
-            List<RuntimeMembershipPayload> payloads = contributions.stream()
-                    .map(payload -> {
-                        checkArgument(payload instanceof RuntimeMembershipPayload, "unsupported membership contribution payload: %s", payload.getClass().getSimpleName());
-                        return (RuntimeMembershipPayload) payload;
-                    })
-                    .toList();
-            int laneCount = group.collectedLanes().size();
-            checkArgument(payloads.stream().allMatch(payload -> payload.lanes().size() == laneCount), "membership contribution has wrong lane count");
-            checkArgument(payloads.stream().map(RuntimeMembershipPayload::nullMatchMode).distinct().count() == 1, "membership contributions have different null modes");
-            merged = new RuntimeMembershipPayload(
-                    IntStream.range(0, laneCount)
-                            .mapToObj(index -> new Lane(
-                                    Domain.union(payloads.stream().map(payload -> payload.lanes().get(index).domain()).toList()),
-                                    payloads.stream().anyMatch(payload -> payload.lanes().get(index).sawNull())))
-                            .toList(),
-                    payloads.getFirst().nullMatchMode(),
-                    payloads.stream().anyMatch(RuntimeMembershipPayload::sawInputRow));
+            merged = contributions.getFirst();
+            for (RuntimeConstraintPayload contribution : contributions.subList(1, contributions.size())) {
+                merged = merged.union(contribution);
+            }
         }
+        checkArgument(merged.membershipProjection().lanes().size() == group.collectedLanes().size(), "contribution has wrong lane count");
 
-        ImmutableMap.Builder<RuntimeConstraintId, RuntimeMembershipPayload> derivedPayloads = ImmutableMap.builder();
+        ImmutableMap.Builder<RuntimeConstraintId, RuntimeConstraintPayload> derivedPayloads = ImmutableMap.builder();
         for (RuntimeConstraintDerivation derivation : group.derivations()) {
-            List<Lane> lanes = derivation.collectedLaneIndexes().stream()
-                    .map(merged.lanes()::get)
-                    .map(lane -> new Lane(
-                            applyComparison(lane.domain(), derivation.operator(), derivation.nullAllowed(), merged.sawInputRow(), lane.sawNull()),
-                            lane.sawNull()))
-                    .toList();
-            derivedPayloads.put(derivation.constraintId(), new RuntimeMembershipPayload(
-                    lanes,
-                    derivation.nullAllowed() ? NULL_SAFE : ORDINARY,
-                    merged.sawInputRow()));
+            derivedPayloads.put(derivation.constraintId(), merged.derive(derivation));
         }
         return derivedPayloads.buildOrThrow();
     }

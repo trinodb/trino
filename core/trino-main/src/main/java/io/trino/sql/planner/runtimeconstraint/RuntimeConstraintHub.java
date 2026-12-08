@@ -20,7 +20,6 @@ import io.trino.execution.TaskId;
 import io.trino.spi.predicate.Domain;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
-import io.trino.sql.planner.runtimeconstraint.RuntimeMembershipPayload.Lane;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -35,7 +34,6 @@ import java.util.stream.IntStream;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
-import static io.trino.sql.DynamicFilters.collapseConsecutiveValues;
 import static io.trino.sql.planner.runtimeconstraint.DistributedCompletionPolicy.EQUIVALENT_REPLICAS;
 import static io.trino.sql.planner.runtimeconstraint.DistributedCompletionPolicy.SINGLE;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProducerGroupState.CLOSED;
@@ -298,8 +296,8 @@ public final class RuntimeConstraintHub
             return Optional.empty();
         }
         RuntimeConstraintSnapshot snapshot = derivedSnapshots.getFirst();
-        if (snapshot.state() == RuntimeConstraintPublicationState.FINAL && snapshot.payload().orElseThrow() instanceof RuntimeMembershipPayload payload && payload.scalarDomains().size() == 1) {
-            return Optional.of(payload.scalarDomains().getFirst());
+        if (snapshot.state() == RuntimeConstraintPublicationState.FINAL && snapshot.payload().orElseThrow().membershipProjection().scalarDomains().size() == 1) {
+            return Optional.of(snapshot.payload().orElseThrow().membershipProjection().scalarDomains().getFirst());
         }
         if (snapshot.state() == RuntimeConstraintPublicationState.DISABLED) {
             return Optional.of(Domain.all(group.spec.collectedLanes().get(lane).type()));
@@ -666,8 +664,8 @@ public final class RuntimeConstraintHub
                 return HUB_CLOSED;
             }
             RuntimeConstraintSnapshot current = requireConstraint(constraintId);
-            RuntimeConstraintPayload boundedPayload = disable ? null : boundPayload(payload);
-            RuntimeConstraintPublicationState targetState = disable || isUnrestricted(boundedPayload)
+            RuntimeConstraintPayload boundedPayload = disable ? null : payload.bound(maxRetainedBytes);
+            RuntimeConstraintPublicationState targetState = disable || boundedPayload.isUnrestricted()
                     ? RuntimeConstraintPublicationState.DISABLED
                     : RuntimeConstraintPublicationState.FINAL;
             if (current.state() != PENDING) {
@@ -689,11 +687,9 @@ public final class RuntimeConstraintHub
             removeContributionLocked(key);
             return;
         }
-        RuntimeConstraintPayload payload = contribution.payload();
-        checkArgument(payload instanceof RuntimeMembershipPayload, "unsupported membership contribution payload: %s", payload.getClass().getSimpleName());
-        RuntimeMembershipPayload previous = group.aggregate;
+        RuntimeConstraintPayload previous = group.aggregate;
         // TODO union the partition contributions in one batch at completion, as LegacyDynamicFilterService does, instead of pairwise under the hub lock
-        RuntimeMembershipPayload aggregate = mergePayloads(previous, (RuntimeMembershipPayload) payload);
+        RuntimeConstraintPayload aggregate = mergePayloads(previous, contribution.payload());
         if (previous != null) {
             retainedBytes -= previous.getRetainedSizeInBytes();
         }
@@ -707,7 +703,7 @@ public final class RuntimeConstraintHub
     private void disableUnrestrictedConstraintsLocked(GroupContext group, List<Completion> completions)
     {
         RuntimeConstraintDeriver.derive(group.spec, ImmutableList.of(group.aggregate)).forEach((constraintId, payload) -> {
-            if (isUnrestricted(payload) && snapshots.get(constraintId).state() == PENDING) {
+            if (payload.isUnrestricted() && snapshots.get(constraintId).state() == PENDING) {
                 completions.add(finishConstraintLocked(constraintId, RuntimeConstraintPublicationState.DISABLED, null));
             }
         });
@@ -760,21 +756,21 @@ public final class RuntimeConstraintHub
     {
         List<Domain> compatibilitySummaries = group.aggregate == null
                 ? group.spec.collectedLanes().stream().map(lane -> Domain.none(lane.type())).toList()
-                : group.aggregate.scalarDomains();
+                : group.aggregate.membershipProjection().scalarDomains();
         if (compatibilitySummaries.stream().anyMatch(domain -> !domain.isAll())) {
             group.compatibilitySummaries = compatibilitySummaries;
             retainedBytes += compatibilitySummaries.stream().mapToLong(Domain::getRetainedSizeInBytes).sum();
         }
-        Map<RuntimeConstraintId, RuntimeMembershipPayload> derivedPayloads = RuntimeConstraintDeriver.derive(
+        Map<RuntimeConstraintId, RuntimeConstraintPayload> derivedPayloads = RuntimeConstraintDeriver.derive(
                 group.spec,
                 group.aggregate == null ? ImmutableList.of() : ImmutableList.of(group.aggregate));
         releaseGroupContributionsLocked(group);
-        for (Map.Entry<RuntimeConstraintId, RuntimeMembershipPayload> entry : derivedPayloads.entrySet()) {
+        for (Map.Entry<RuntimeConstraintId, RuntimeConstraintPayload> entry : derivedPayloads.entrySet()) {
             if (snapshots.get(entry.getKey()).state() != PENDING) {
                 continue;
             }
-            RuntimeMembershipPayload derived = (RuntimeMembershipPayload) boundPayload(entry.getValue());
-            RuntimeConstraintPublicationState state = isUnrestricted(derived)
+            RuntimeConstraintPayload derived = entry.getValue().bound(maxRetainedBytes);
+            RuntimeConstraintPublicationState state = derived.isUnrestricted()
                     ? RuntimeConstraintPublicationState.DISABLED
                     : RuntimeConstraintPublicationState.FINAL;
             completions.add(finishConstraintLocked(entry.getKey(), state, derived));
@@ -870,51 +866,9 @@ public final class RuntimeConstraintHub
         }
     }
 
-    private RuntimeMembershipPayload mergePayloads(RuntimeMembershipPayload current, RuntimeMembershipPayload update)
+    private RuntimeConstraintPayload mergePayloads(RuntimeConstraintPayload current, RuntimeConstraintPayload update)
     {
-        if (current == null) {
-            return (RuntimeMembershipPayload) boundPayload(update);
-        }
-        checkArgument(current.lanes().size() == update.lanes().size(), "membership contributions have different lane counts");
-        checkArgument(current.nullMatchMode() == update.nullMatchMode(), "membership contributions have different null modes");
-        return new RuntimeMembershipPayload(
-                IntStream.range(0, current.lanes().size())
-                        .mapToObj(index -> new Lane(
-                                boundDomain(current.lanes().get(index).domain().union(update.lanes().get(index).domain())),
-                                current.lanes().get(index).sawNull() || update.lanes().get(index).sawNull()))
-                        .toList(),
-                current.nullMatchMode(),
-                current.sawInputRow() || update.sawInputRow());
-    }
-
-    private RuntimeConstraintPayload boundPayload(RuntimeConstraintPayload payload)
-    {
-        if (!(requireNonNull(payload, "payload is null") instanceof RuntimeMembershipPayload membership)) {
-            return payload;
-        }
-        return new RuntimeMembershipPayload(
-                membership.lanes().stream().map(lane -> new Lane(boundDomain(lane.domain()), lane.sawNull())).toList(),
-                membership.nullMatchMode(),
-                membership.sawInputRow());
-    }
-
-    private Domain boundDomain(Domain domain)
-    {
-        // A single range is smaller to send to consumers than a discrete set holding the same values
-        domain = collapseConsecutiveValues(domain);
-        if (domain.getRetainedSizeInBytes() <= maxRetainedBytes) {
-            return domain;
-        }
-        Domain simplified = domain.simplify(1);
-        if (simplified.getRetainedSizeInBytes() <= maxRetainedBytes) {
-            return simplified;
-        }
-        return Domain.all(domain.getType());
-    }
-
-    private static boolean isUnrestricted(RuntimeConstraintPayload payload)
-    {
-        return payload instanceof RuntimeMembershipPayload membership && membership.scalarDomains().stream().allMatch(Domain::isAll);
+        return (current == null ? update : current.union(update)).bound(maxRetainedBytes);
     }
 
     private void removeContributionLocked(ContributionKey key)
@@ -994,7 +948,7 @@ public final class RuntimeConstraintHub
         private final Set<ProducerPartition> committedPartitions = new HashSet<>();
         private boolean sourceRegistrationComplete;
         private long pendingContributionBytes;
-        private RuntimeMembershipPayload aggregate;
+        private RuntimeConstraintPayload aggregate;
         private List<Domain> compatibilitySummaries;
 
         private GroupContext(RuntimeConstraintProducerGroup spec)

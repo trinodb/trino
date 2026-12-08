@@ -45,7 +45,7 @@ final class TestRuntimeConstraintTransform
                 session);
         RuntimeMembershipPayload input = new RuntimeMembershipPayload(List.of(Domain.multipleValues(DOUBLE, List.of(Double.NaN, 2.0))), ORDINARY);
 
-        RuntimeMembershipPayload result = RuntimeConstraintTransform.cast(REAL).apply(input, context);
+        RuntimeMembershipPayload result = RuntimeConstraintTransform.cast(REAL).apply(input, context).membershipProjection();
 
         // Saturated floor casts cannot represent NaN, so the legacy coercion widens to every non-null value
         Domain expected = preimagesEnabled

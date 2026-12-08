@@ -18,8 +18,13 @@ import com.google.errorprone.annotations.Immutable;
 import io.trino.spi.predicate.Domain;
 
 import java.util.List;
+import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.sql.DynamicFilters.collapseConsecutiveValues;
+import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintDeriver.applyComparison;
+import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintNullMatchMode.NULL_SAFE;
+import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintNullMatchMode.ORDINARY;
 import static java.util.Objects.requireNonNull;
 
 @Immutable
@@ -50,12 +55,77 @@ public record RuntimeMembershipPayload(
     }
 
     @Override
+    public RuntimeMembershipPayload membershipProjection()
+    {
+        return this;
+    }
+
+    @Override
+    public boolean isUnrestricted()
+    {
+        return lanes.stream().map(Lane::domain).allMatch(Domain::isAll);
+    }
+
+    @Override
     public long getRetainedSizeInBytes()
     {
         return lanes.stream()
                 .map(Lane::domain)
                 .mapToLong(Domain::getRetainedSizeInBytes)
                 .sum();
+    }
+
+    @Override
+    public RuntimeMembershipPayload union(RuntimeConstraintPayload other)
+    {
+        RuntimeMembershipPayload update = other.membershipProjection();
+        checkArgument(lanes.size() == update.lanes().size(), "membership contributions have different lane counts");
+        checkArgument(nullMatchMode == update.nullMatchMode(), "membership contributions have different null modes");
+        return new RuntimeMembershipPayload(
+                IntStream.range(0, lanes.size())
+                        .mapToObj(index -> new Lane(
+                                lanes.get(index).domain().union(update.lanes().get(index).domain()),
+                                lanes.get(index).sawNull() || update.lanes().get(index).sawNull()))
+                        .toList(),
+                nullMatchMode,
+                sawInputRow || update.sawInputRow());
+    }
+
+    @Override
+    public RuntimeMembershipPayload derive(RuntimeConstraintDerivation derivation)
+    {
+        return new RuntimeMembershipPayload(
+                derivation.collectedLaneIndexes().stream()
+                        .map(lanes::get)
+                        .map(lane -> new Lane(
+                                applyComparison(lane.domain(), derivation.operator(), derivation.nullAllowed(), sawInputRow, lane.sawNull()),
+                                lane.sawNull()))
+                        .toList(),
+                derivation.nullAllowed() ? NULL_SAFE : ORDINARY,
+                sawInputRow);
+    }
+
+    @Override
+    public RuntimeMembershipPayload bound(long maxRetainedBytes)
+    {
+        return new RuntimeMembershipPayload(
+                lanes.stream().map(lane -> new Lane(boundDomain(lane.domain(), maxRetainedBytes), lane.sawNull())).toList(),
+                nullMatchMode,
+                sawInputRow);
+    }
+
+    private static Domain boundDomain(Domain domain, long maxRetainedBytes)
+    {
+        // A single range is smaller to send to consumers than a discrete set holding the same values
+        domain = collapseConsecutiveValues(domain);
+        if (domain.getRetainedSizeInBytes() <= maxRetainedBytes) {
+            return domain;
+        }
+        Domain simplified = domain.simplify(1);
+        if (simplified.getRetainedSizeInBytes() <= maxRetainedBytes) {
+            return simplified;
+        }
+        return Domain.all(domain.getType());
     }
 
     @Immutable
