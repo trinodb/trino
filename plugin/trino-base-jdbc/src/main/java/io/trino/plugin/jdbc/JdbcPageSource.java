@@ -17,6 +17,7 @@ import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
 import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
+import io.airlift.units.Duration;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.TrinoException;
@@ -40,24 +41,32 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.trino.plugin.jdbc.JdbcErrorCode.JDBC_ERROR;
 import static java.lang.System.nanoTime;
+import static java.lang.Thread.currentThread;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.CompletableFuture.supplyAsync;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 public final class JdbcPageSource
         implements ConnectorPageSource
 {
     private static final Logger log = Logger.get(JdbcPageSource.class);
     private static final CompletableFuture<ResultSet> UNINITIALIZED_RESULT_SET_FUTURE = CompletableFuture.completedFuture(null);
+    private static final Duration CANCEL_TIMEOUT = new Duration(10, SECONDS);
 
     private final List<JdbcColumnHandle> columnHandles;
     private final ReadFunction[] readFunctions;
@@ -290,13 +299,7 @@ public final class JdbcPageSource
                 Statement statement = this.statement;
                 ResultSet resultSet = this.resultSet) {
             if (statement != null) {
-                try {
-                    // Trying to cancel running statement as close() may not do it
-                    statement.cancel();
-                }
-                catch (SQLException _) {
-                    // statement already closed or cancel is not supported
-                }
+                cancel(statement);
             }
             if (connection != null && resultSet != null) {
                 jdbcClient.abortReadConnection(connection, resultSet);
@@ -316,6 +319,36 @@ public final class JdbcPageSource
     private void updateMemoryUsage()
     {
         memoryContext.setBytes(pageBuilder.getRetainedSizeInBytes());
+    }
+
+    private static void cancel(Statement statement)
+    {
+        // Trying to cancel running statement as close() may not do it.
+        // Some drivers cancel by sending a request to the server and waiting for its response, which never arrives
+        // from an unresponsive server. close() runs on engine threads that must not block forever, so the wait is bounded.
+        // The cancel runs on a virtual thread, because interrupting it closes a socket it is blocked on, which a platform thread ignores.
+        FutureTask<Void> cancellation = new FutureTask<>(() -> {
+            statement.cancel();
+            return null;
+        });
+        Thread.ofVirtual().name("jdbc-statement-cancel").start(cancellation);
+        try {
+            cancellation.get(CANCEL_TIMEOUT.toMillis(), MILLISECONDS);
+        }
+        catch (ExecutionException e) {
+            throwIfUnchecked(e.getCause());
+            // statement already closed or cancel is not supported
+        }
+        catch (TimeoutException _) {
+            log.warn("Statement cancel did not complete within %s, interrupting it", CANCEL_TIMEOUT);
+        }
+        catch (InterruptedException _) {
+            currentThread().interrupt();
+        }
+        finally {
+            // No-op if the cancel has completed
+            cancellation.cancel(true);
+        }
     }
 
     private RuntimeException handleSqlException(Exception e)
