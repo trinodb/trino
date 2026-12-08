@@ -163,6 +163,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -218,6 +219,7 @@ import static io.trino.plugin.hive.HiveSessionProperties.isBucketExecutionEnable
 import static io.trino.plugin.hive.HiveSessionProperties.isCollectColumnStatisticsOnWrite;
 import static io.trino.plugin.hive.HiveSessionProperties.isCreateEmptyBucketFiles;
 import static io.trino.plugin.hive.HiveSessionProperties.isDelegateTransactionalManagedTableLocationToMetastore;
+import static io.trino.plugin.hive.HiveSessionProperties.isHiveViewsLegacyTranslation;
 import static io.trino.plugin.hive.HiveSessionProperties.isNonTransactionalOptimizeEnabled;
 import static io.trino.plugin.hive.HiveSessionProperties.isOptimizedMismatchedBucketCount;
 import static io.trino.plugin.hive.HiveSessionProperties.isParallelPartitionedBucketedWrites;
@@ -346,6 +348,7 @@ import static io.trino.spi.connector.RetryMode.NO_RETRIES;
 import static io.trino.spi.connector.RowChangeParadigm.DELETE_ROW_AND_INSERT_ROW;
 import static io.trino.spi.connector.SaveMode.REPLACE;
 import static io.trino.spi.predicate.TupleDomain.withColumnDomains;
+import static io.trino.spi.security.PrincipalType.USER;
 import static io.trino.spi.statistics.TableStatisticType.ROW_COUNT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
@@ -407,6 +410,7 @@ public class HiveMetadata
 
     private final CatalogName catalogName;
     private final SemiTransactionalHiveMetastore metastore;
+    private final Function<String, SemiTransactionalHiveMetastore> ownerMetastoreProvider;
     private final boolean autoCommit;
     private final Set<HiveFileWriterFactory> fileWriterFactories;
     private final TrinoFileSystemFactory fileSystemFactory;
@@ -435,6 +439,7 @@ public class HiveMetadata
     public HiveMetadata(
             CatalogName catalogName,
             SemiTransactionalHiveMetastore metastore,
+            Function<String, SemiTransactionalHiveMetastore> ownerMetastoreProvider,
             boolean autoCommit,
             Set<HiveFileWriterFactory> fileWriterFactories,
             TrinoFileSystemFactory fileSystemFactory,
@@ -462,6 +467,7 @@ public class HiveMetadata
     {
         this.catalogName = requireNonNull(catalogName, "catalogName is null");
         this.metastore = requireNonNull(metastore, "metastore is null");
+        this.ownerMetastoreProvider = requireNonNull(ownerMetastoreProvider, "ownerMetastoreProvider is null");
         this.autoCommit = autoCommit;
         this.fileWriterFactories = ImmutableSet.copyOf(requireNonNull(fileWriterFactories, "fileWriterFactories is null"));
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
@@ -2983,7 +2989,11 @@ public class HiveMetadata
                         return Optional.empty();
                     }
 
-                    ConnectorViewDefinition definition = createViewReader(metastore, session, view, typeManager, this::redirectTable, metadataProvider, hiveViewsRunAsInvoker, hiveViewsTimestampPrecision)
+                    // Coral resolves the objects referenced by a view in the metastore, so a DEFINER view must be translated as its owner.
+                    // Only a user can be impersonated, so a view owned by a role or a group is translated as the invoker.
+                    boolean translateAsOwner = isHiveView(view) && !isHiveViewsLegacyTranslation(session) && !hiveViewsRunAsInvoker && view.getOwner().isPresent() && view.getOwnerType().equals(Optional.of(USER));
+                    SemiTransactionalHiveMetastore viewMetastore = translateAsOwner ? ownerMetastoreProvider.apply(view.getOwner().get()) : metastore;
+                    ConnectorViewDefinition definition = createViewReader(viewMetastore, session, view, typeManager, this::redirectTable, metadataProvider, hiveViewsRunAsInvoker, hiveViewsTimestampPrecision)
                             .decodeViewData(view.getViewOriginalText(), view, catalogName);
                     // use owner field from table metadata if it exists
                     if (view.getOwner().isPresent() && !definition.isRunAsInvoker()) {

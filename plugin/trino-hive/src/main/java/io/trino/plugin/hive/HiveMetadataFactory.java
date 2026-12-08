@@ -33,11 +33,14 @@ import io.trino.spi.connector.MetadataProvider;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.spi.type.TypeManager;
 
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.function.Function;
 
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.trino.metastore.cache.CachingHiveMetastore.createPerTransactionCache;
@@ -237,25 +240,21 @@ public class HiveMetadataFactory
         HiveMetastore hiveMetastore = createPerTransactionCache(metastoreFactory.createMetastore(Optional.of(identity)), perTransactionCacheMaximumSize);
 
         DirectoryLister directoryLister = transactionScopeCachingDirectoryListerFactory.get(this.directoryLister);
-        SemiTransactionalHiveMetastore metastore = new SemiTransactionalHiveMetastore(
-                typeManager,
-                partitionProjectionEnabled,
-                fileSystemFactory,
-                hiveMetastore,
-                fileSystemExecutor,
-                dropExecutor,
-                updateExecutor,
-                maxPartitionBatchSize,
-                skipDeletionForAlter,
-                skipTargetCleanupOnRollback,
-                deleteSchemaLocationsFallback,
-                hiveTransactionHeartbeatInterval,
-                heartbeatService,
-                directoryLister);
+        SemiTransactionalHiveMetastore metastore = createSemiTransactionalMetastore(hiveMetastore, directoryLister);
+
+        Map<String, SemiTransactionalHiveMetastore> ownerMetastores = new ConcurrentHashMap<>();
+        Function<String, SemiTransactionalHiveMetastore> ownerMetastoreProvider = owner -> ownerMetastores.computeIfAbsent(owner, user -> {
+            if (!metastoreFactory.isImpersonationEnabled() || user.equals(identity.getUser())) {
+                return metastore;
+            }
+            HiveMetastore ownerHiveMetastore = createPerTransactionCache(metastoreFactory.createMetastore(Optional.of(ConnectorIdentity.ofUser(user))), perTransactionCacheMaximumSize);
+            return createSemiTransactionalMetastore(ownerHiveMetastore, directoryLister);
+        });
 
         return new HiveMetadata(
                 catalogName,
                 metastore,
+                ownerMetastoreProvider,
                 autoCommit,
                 fileWriterFactories,
                 fileSystemFactory,
@@ -280,5 +279,24 @@ public class HiveMetadataFactory
                 maxPartitionDropsPerQuery,
                 hiveViewsTimestampPrecision,
                 metadataFetchingExecutor);
+    }
+
+    private SemiTransactionalHiveMetastore createSemiTransactionalMetastore(HiveMetastore hiveMetastore, DirectoryLister directoryLister)
+    {
+        return new SemiTransactionalHiveMetastore(
+                typeManager,
+                partitionProjectionEnabled,
+                fileSystemFactory,
+                hiveMetastore,
+                fileSystemExecutor,
+                dropExecutor,
+                updateExecutor,
+                maxPartitionBatchSize,
+                skipDeletionForAlter,
+                skipTargetCleanupOnRollback,
+                deleteSchemaLocationsFallback,
+                hiveTransactionHeartbeatInterval,
+                heartbeatService,
+                directoryLister);
     }
 }
