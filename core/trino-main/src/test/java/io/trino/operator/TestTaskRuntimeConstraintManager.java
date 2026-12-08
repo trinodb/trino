@@ -193,6 +193,31 @@ public class TestTaskRuntimeConstraintManager
     }
 
     @Test
+    public void testPartitionedBuildPublishesToConsumersInItsTask()
+    {
+        // the task's probe rows are in its build's key partition, so the task-local build is complete for them
+        TaskRuntimeConstraintManager manager = new TaskRuntimeConstraintManager(taskId(), GENERATION, newSimpleAggregatedMemoryContext().newLocalMemoryContext("test"), () -> {});
+        manager.registerSource(new RuntimeConstraintWiringReport.Source(
+                JOIN_ID,
+                ImmutableList.of(new CollectedConstraint(CONSTRAINT_ID, 0)),
+                ImmutableList.of(BIGINT),
+                UNION_ALL_PARTITIONS,
+                false,
+                true));
+        manager.registerConsumers(ImmutableList.of(new RuntimeConstraintWiringReport.Binding(
+                new RuntimeConstraintRequest(CONSTRAINT_ID, 0),
+                new TestingColumnHandle("key"))));
+        RuntimeMembershipPayload payload = new RuntimeMembershipPayload(ImmutableList.of(singleValue(BIGINT, 19L)), ORDINARY);
+
+        assertThat(manager.addContribution(BINDING_ID, payload)).isTrue();
+        assertThat(manager.getSnapshot(CONSTRAINT_ID).orElseThrow())
+                .satisfies(snapshot -> {
+                    assertThat(snapshot.state()).isEqualTo(FINAL);
+                    assertThat(snapshot.payload()).contains(payload);
+                });
+    }
+
+    @Test
     public void testMatchingCoordinatorFinalAfterLocalPublicationIsIdempotent()
     {
         LocalMemoryContext memoryContext = newSimpleAggregatedMemoryContext().newLocalMemoryContext("test");

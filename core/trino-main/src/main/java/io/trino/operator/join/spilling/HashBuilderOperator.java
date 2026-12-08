@@ -279,7 +279,7 @@ public class HashBuilderOperator
             List<Type> buildTypes = lookupSourceFactoryManager.getJoinBridge().getTypes();
             List<Integer> channels = runtimeConstraintChannels();
             if (!channels.isEmpty()) {
-                context.registerSource(
+                context.registerBuildSource(
                         planNodeId,
                         runtimeConstraintRequests().stream()
                                 .map(request -> new CollectedConstraint(request.constraintId(), request.operator(), request.nullAllowed(), channels.indexOf(request.channel())))

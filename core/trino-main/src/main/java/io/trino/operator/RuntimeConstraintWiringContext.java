@@ -312,7 +312,17 @@ public final class RuntimeConstraintWiringContext
 
     public void registerSource(PlanNodeId sourceId, List<CollectedConstraint> constraints, List<Type> types, DistributedCompletionPolicy completionPolicy, boolean replicated)
     {
-        RuntimeConstraintWiringReport.Source source = new RuntimeConstraintWiringReport.Source(sourceId, constraints, types, completionPolicy, replicated);
+        registerSource(new RuntimeConstraintWiringReport.Source(sourceId, constraints, types, completionPolicy, replicated));
+    }
+
+    /// Registers a join build's source, whose task-local contribution is complete for the task's own consumers.
+    public void registerBuildSource(PlanNodeId sourceId, List<CollectedConstraint> constraints, List<Type> types, DistributedCompletionPolicy completionPolicy)
+    {
+        registerSource(new RuntimeConstraintWiringReport.Source(sourceId, constraints, types, completionPolicy, completionPolicy == DistributedCompletionPolicy.EQUIVALENT_REPLICAS, true));
+    }
+
+    private void registerSource(RuntimeConstraintWiringReport.Source source)
+    {
         boolean added;
         synchronized (this) {
             added = sources.add(source);

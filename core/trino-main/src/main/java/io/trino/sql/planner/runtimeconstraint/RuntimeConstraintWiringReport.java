@@ -104,12 +104,17 @@ public record RuntimeConstraintWiringReport(
         }
     }
 
+    /// A collection source. `completeWithinTask` states that the task's own contribution covers every row that the
+    /// task's consumers of these constraints can match, so they may use it before the distributed result completes. A
+    /// partitioned join build qualifies: the task's probe rows are in its build's key partition. Collection relocated to
+    /// a fragment's output does not.
     public record Source(
             PlanNodeId sourceId,
             List<CollectedConstraint> constraints,
             List<Type> types,
             DistributedCompletionPolicy completionPolicy,
-            boolean replicated)
+            boolean replicated,
+            boolean completeWithinTask)
     {
         public Source(PlanNodeId sourceId, List<CollectedConstraint> constraints, List<Type> types)
         {
@@ -119,6 +124,11 @@ public record RuntimeConstraintWiringReport(
         public Source(PlanNodeId sourceId, List<CollectedConstraint> constraints, List<Type> types, DistributedCompletionPolicy completionPolicy)
         {
             this(sourceId, constraints, types, completionPolicy, completionPolicy == DistributedCompletionPolicy.EQUIVALENT_REPLICAS);
+        }
+
+        public Source(PlanNodeId sourceId, List<CollectedConstraint> constraints, List<Type> types, DistributedCompletionPolicy completionPolicy, boolean replicated)
+        {
+            this(sourceId, constraints, types, completionPolicy, replicated, completionPolicy == DistributedCompletionPolicy.EQUIVALENT_REPLICAS);
         }
 
         public Source

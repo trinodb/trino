@@ -76,6 +76,7 @@ public final class TaskRuntimeConstraintManager
     private final long generation;
     private final Map<ProducerBindingId, ProducerGroupId> producerBindings = new HashMap<>();
     private final Map<ProducerGroupId, RuntimeConstraintProducerGroup> localProducerGroups = new HashMap<>();
+    private final Set<ProducerGroupId> completeWithinTaskGroups = new HashSet<>();
     private final Set<RuntimeConstraintId> consumerIds;
     private final LocalMemoryContext memoryContext;
     private final Runnable notifyStatusChanged;
@@ -218,6 +219,9 @@ public final class TaskRuntimeConstraintManager
                         .toList(),
                 source.replicated());
         RuntimeConstraintProducerGroup previous = localProducerGroups.putIfAbsent(groupId, group);
+        if (source.completeWithinTask()) {
+            completeWithinTaskGroups.add(groupId);
+        }
         checkArgument(previous == null || previous.equals(group), "runtime constraint source was registered with a different contract: %s", source.sourceId());
         producerBindings.putIfAbsent(bindingId, groupId);
     }
@@ -368,8 +372,9 @@ public final class TaskRuntimeConstraintManager
                     contributions.update(contribution, 0);
                     checkState(tryUpdateMemoryReservation(), "failed to reserve memory for disabled runtime constraint contribution");
                 }
-                // consumers in this task receive a constraint at once when this contribution alone is sound for them
-                if (consumerStateClosed || localGroup == null || (!sound && localGroup.completionPolicy() != EQUIVALENT_REPLICAS)) {
+                // consumers in this task receive a constraint at once when this contribution alone is sound for them:
+                // a sound kind, a replicated build, or a build whose task-local input covers the task's own consumers
+                if (consumerStateClosed || localGroup == null || (!sound && localGroup.completionPolicy() != EQUIVALENT_REPLICAS && !completeWithinTaskGroups.contains(groupId))) {
                     localGroup = null;
                 }
                 if (localGroup != null) {

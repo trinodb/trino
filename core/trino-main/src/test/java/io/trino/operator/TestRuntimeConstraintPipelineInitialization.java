@@ -399,7 +399,10 @@ class TestRuntimeConstraintPipelineInitialization
                 .containsExactly(new RuntimeConstraintWiringReport.Source(
                         semiJoinId,
                         ImmutableList.of(new CollectedConstraint(constraintId, 0)),
-                        ImmutableList.of(BIGINT)));
+                        ImmutableList.of(BIGINT),
+                        UNION_ALL_PARTITIONS,
+                        false,
+                        true));
         assertThat(context.getReport().scans())
                 .containsExactly(new RuntimeConstraintWiringReport.ScanWiring(
                         new PlanNodeId("scan"),
