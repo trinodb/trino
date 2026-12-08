@@ -37,6 +37,7 @@ public abstract class BaseLakehouseConnectorSmokeTest
 {
     protected final String bucketName = "test-bucket-" + randomNameSuffix();
     protected final TableType tableType;
+    protected HiveFlociDataLake hiveFloci;
 
     protected BaseLakehouseConnectorSmokeTest(TableType tableType)
     {
@@ -47,7 +48,7 @@ public abstract class BaseLakehouseConnectorSmokeTest
     protected QueryRunner createQueryRunner()
             throws Exception
     {
-        HiveFlociDataLake hiveFloci = closeAfterClass(new Hive3FlociDataLake(bucketName));
+        hiveFloci = closeAfterClass(new Hive3FlociDataLake(bucketName));
         hiveFloci.start();
 
         return LakehouseQueryRunner.builder()
