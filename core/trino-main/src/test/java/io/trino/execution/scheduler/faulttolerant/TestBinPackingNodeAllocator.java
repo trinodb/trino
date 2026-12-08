@@ -974,6 +974,46 @@ public class TestBinPackingNodeAllocator
 
     @Test
     @Timeout(value = TEST_TIMEOUT, unit = MILLISECONDS)
+    public void testStandardQueuedBehindSpeculativeOfSameQuery()
+    {
+        TestingInternalNodeManager nodeManager = TestingInternalNodeManager.createDefault(NODE_1);
+        setupNodeAllocatorService(nodeManager);
+
+        try (NodeAllocator nodeAllocator1 = nodeAllocatorService.getNodeAllocator(SESSION_QUERY_1);
+                NodeAllocator nodeAllocator2 = nodeAllocatorService.getNodeAllocator(SESSION_QUERY_2)) {
+            // fill the node
+            NodeAllocator.NodeLease acquireRunning = nodeAllocator2.acquire(REQ_NONE, DataSize.of(64, GIGABYTE), STANDARD);
+            assertAcquired(acquireRunning, NODE_1);
+
+            // query 1 queues a speculative request ahead of a standard one
+            NodeAllocator.NodeLease acquireSpeculative1 = nodeAllocator1.acquire(REQ_NONE, DataSize.of(64, GIGABYTE), SPECULATIVE);
+            assertNotAcquired(acquireSpeculative1);
+            NodeAllocator.NodeLease acquireStandard1 = nodeAllocator1.acquire(REQ_NONE, DataSize.of(64, GIGABYTE), STANDARD);
+            assertNotAcquired(acquireStandard1);
+
+            // query 2 queues a standard request later
+            NodeAllocator.NodeLease acquireStandard2 = nodeAllocator2.acquire(REQ_NONE, DataSize.of(64, GIGABYTE), STANDARD);
+            assertNotAcquired(acquireStandard2);
+
+            // the released node goes to the standard request which waited longest
+            acquireRunning.release();
+            assertAcquired(acquireStandard1, NODE_1);
+            assertNotAcquired(acquireStandard2);
+            assertNotAcquired(acquireSpeculative1);
+
+            // the next release goes to the other query
+            acquireStandard1.release();
+            assertAcquired(acquireStandard2, NODE_1);
+            assertNotAcquired(acquireSpeculative1);
+
+            // the speculative request is served once no standard request waits
+            acquireStandard2.release();
+            assertAcquired(acquireSpeculative1, NODE_1);
+        }
+    }
+
+    @Test
+    @Timeout(value = TEST_TIMEOUT, unit = MILLISECONDS)
     public void testAllocateEagerSpeculative()
     {
         TestingInternalNodeManager nodeManager = TestingInternalNodeManager.createDefault(NODE_1, NODE_2);
