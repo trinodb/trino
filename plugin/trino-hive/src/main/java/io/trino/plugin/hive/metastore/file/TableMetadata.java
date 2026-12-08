@@ -313,6 +313,7 @@ public class TableMetadata
                 databaseName,
                 tableName,
                 owner,
+                Optional.empty(),
                 tableType,
                 Storage.builder()
                         .setLocation(externalLocation.or(() -> Optional.ofNullable(parameters.get(LOCATION_PROPERTY))).orElse(location))

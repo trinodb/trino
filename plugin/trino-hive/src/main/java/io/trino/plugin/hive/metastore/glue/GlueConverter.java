@@ -213,6 +213,7 @@ public final class GlueConverter
                 databaseName,
                 glueTable.name(),
                 Optional.ofNullable(glueTable.owner()),
+                Optional.empty(),
                 tableType,
                 storage,
                 dataColumns,

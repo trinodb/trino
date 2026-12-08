@@ -15,6 +15,7 @@ package io.trino.plugin.hive.metastore.thrift;
 
 import io.trino.metastore.Database;
 import io.trino.metastore.HiveMetastore;
+import io.trino.metastore.HivePrincipal;
 import io.trino.metastore.SchemaAlreadyExistsException;
 import io.trino.metastore.Table;
 import io.trino.metastore.TableAlreadyExistsException;
@@ -36,6 +37,8 @@ import static io.trino.plugin.hive.HiveMetadata.TRINO_QUERY_ID_NAME;
 import static io.trino.plugin.hive.HiveStorageFormat.PARQUET;
 import static io.trino.plugin.hive.TableType.EXTERNAL_TABLE;
 import static io.trino.plugin.hive.TestingThriftHiveMetastoreBuilder.testingThriftHiveMetastoreBuilder;
+import static io.trino.spi.security.PrincipalType.ROLE;
+import static io.trino.spi.security.PrincipalType.USER;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -48,11 +51,12 @@ final class TestBridgingHiveMetastore
         extends AbstractTestHiveMetastore
 {
     private final AutoCloseableCloser closer = AutoCloseableCloser.create();
+    private final HiveHadoop hiveHadoop;
     private final HiveMetastore metastore;
 
     TestBridgingHiveMetastore()
     {
-        HiveHadoop hiveHadoop = closer.register(HiveHadoop.builder().build());
+        hiveHadoop = closer.register(HiveHadoop.builder().build());
         hiveHadoop.start();
 
         MetastoreClientAdapterProvider metastoreClientAdapterProvider = delegate -> newProxy(ThriftMetastoreClient.class, (_, method, methodArgs) -> {
@@ -161,6 +165,38 @@ final class TestBridgingHiveMetastore
         getMetastore().dropTable(databaseName, tableName, false);
         assertThat(getMetastore().getTable(databaseName, tableName)).isEmpty();
 
+        getMetastore().dropDatabase(databaseName, false);
+    }
+
+    @Test
+    public void testSetTableOwnerOfRoleOwnedTable()
+    {
+        String databaseName = "test_database_" + randomNameSuffix();
+        Database.Builder database = Database.builder()
+                .setDatabaseName(databaseName)
+                .setOwnerName(Optional.empty())
+                .setOwnerType(Optional.empty());
+        getMetastore().createDatabase(database.build());
+
+        String tableName = "test_table" + randomNameSuffix();
+        Table.Builder table = Table.builder()
+                .setDatabaseName(databaseName)
+                .setTableName(tableName)
+                .setTableType(EXTERNAL_TABLE.name())
+                .setOwner(Optional.empty());
+        table.getStorageBuilder()
+                .setStorageFormat(PARQUET.toStorageFormat());
+        getMetastore().createTable(table.build(), NO_PRIVILEGES);
+
+        hiveHadoop.runOnMetastore("UPDATE TBLS SET OWNER = 'test_role', OWNER_TYPE = 'ROLE' WHERE TBL_NAME = '%s'".formatted(tableName));
+        assertThat(getMetastore().getTable(databaseName, tableName).orElseThrow().getOwnerType()).hasValue(ROLE);
+
+        getMetastore().setTableOwner(databaseName, tableName, new HivePrincipal(USER, "test_user"));
+        Table newTable = getMetastore().getTable(databaseName, tableName).orElseThrow();
+        assertThat(newTable.getOwner()).hasValue("test_user");
+        assertThat(newTable.getOwnerType()).hasValue(USER);
+
+        getMetastore().dropTable(databaseName, tableName, false);
         getMetastore().dropDatabase(databaseName, false);
     }
 }

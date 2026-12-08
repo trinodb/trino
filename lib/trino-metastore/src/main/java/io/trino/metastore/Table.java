@@ -22,6 +22,7 @@ import com.google.errorprone.annotations.Immutable;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnNotFoundException;
 import io.trino.spi.connector.SchemaTableName;
+import io.trino.spi.security.PrincipalType;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -49,6 +50,7 @@ public class Table
     private final String databaseName;
     private final String tableName;
     private final Optional<String> owner;
+    private final Optional<PrincipalType> ownerType;
     private final String tableType; // This is not an enum because some Hive implementations define additional table types.
     private final List<Column> dataColumns;
     private final List<Column> partitionColumns;
@@ -63,6 +65,7 @@ public class Table
             @JsonProperty("databaseName") String databaseName,
             @JsonProperty("tableName") String tableName,
             @JsonProperty("owner") Optional<String> owner,
+            @JsonProperty("ownerType") Optional<PrincipalType> ownerType,
             @JsonProperty("tableType") String tableType,
             @JsonProperty("storage") Storage storage,
             @JsonProperty("dataColumns") List<Column> dataColumns,
@@ -75,6 +78,7 @@ public class Table
         this.databaseName = requireNonNull(databaseName, "databaseName is null");
         this.tableName = requireNonNull(tableName, "tableName is null");
         this.owner = requireNonNull(owner, "owner is null");
+        this.ownerType = requireNonNull(ownerType, "ownerType is null");
         this.tableType = requireNonNull(tableType, "tableType is null");
         this.storage = requireNonNull(storage, "storage is null");
         this.dataColumns = ImmutableList.copyOf(requireNonNull(dataColumns, "dataColumns is null"));
@@ -107,6 +111,12 @@ public class Table
     public Optional<String> getOwner()
     {
         return owner;
+    }
+
+    @JsonProperty
+    public Optional<PrincipalType> getOwnerType()
+    {
+        return ownerType;
     }
 
     @JsonProperty
@@ -185,6 +195,7 @@ public class Table
 
         return builder(this)
                 .setOwner(Optional.of(principal.getName()))
+                .setOwnerType(Optional.of(principal.getType()))
                 .build();
     }
 
@@ -349,6 +360,7 @@ public class Table
                 .add("databaseName", databaseName)
                 .add("tableName", tableName)
                 .add("owner", owner)
+                .add("ownerType", ownerType)
                 .add("tableType", tableType)
                 .add("dataColumns", dataColumns)
                 .add("partitionColumns", partitionColumns)
@@ -373,6 +385,7 @@ public class Table
         return Objects.equals(databaseName, table.databaseName) &&
                 Objects.equals(tableName, table.tableName) &&
                 Objects.equals(owner, table.owner) &&
+                Objects.equals(ownerType, table.ownerType) &&
                 Objects.equals(tableType, table.tableType) &&
                 Objects.equals(dataColumns, table.dataColumns) &&
                 Objects.equals(partitionColumns, table.partitionColumns) &&
@@ -389,6 +402,7 @@ public class Table
                 databaseName,
                 tableName,
                 owner,
+                ownerType,
                 tableType,
                 dataColumns,
                 partitionColumns,
@@ -404,6 +418,7 @@ public class Table
         private String databaseName;
         private String tableName;
         private Optional<String> owner;
+        private Optional<PrincipalType> ownerType = Optional.empty();
         private String tableType;
         private List<Column> dataColumns = new ArrayList<>();
         private List<Column> partitionColumns = new ArrayList<>();
@@ -422,6 +437,7 @@ public class Table
             databaseName = table.databaseName;
             tableName = table.tableName;
             owner = table.owner;
+            ownerType = table.ownerType;
             tableType = table.tableType;
             storageBuilder = Storage.builder(table.getStorage());
             dataColumns = new ArrayList<>(table.dataColumns);
@@ -447,6 +463,12 @@ public class Table
         public Builder setOwner(Optional<String> owner)
         {
             this.owner = owner;
+            return this;
+        }
+
+        public Builder setOwnerType(Optional<PrincipalType> ownerType)
+        {
+            this.ownerType = ownerType;
             return this;
         }
 
@@ -537,6 +559,7 @@ public class Table
                     databaseName,
                     tableName,
                     owner,
+                    ownerType,
                     tableType,
                     storageBuilder.build(),
                     dataColumns,
