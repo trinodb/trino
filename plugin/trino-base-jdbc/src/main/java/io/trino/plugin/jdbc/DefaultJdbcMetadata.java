@@ -22,7 +22,6 @@ import io.airlift.slice.Slice;
 import io.trino.plugin.base.filter.UtcConstraintExtractor;
 import io.trino.plugin.base.filter.UtcConstraintExtractor.ExtractionResult;
 import io.trino.plugin.jdbc.JdbcProcedureHandle.ProcedureQuery;
-import io.trino.plugin.jdbc.PredicatePushdownController.DomainPushdownResult;
 import io.trino.plugin.jdbc.expression.ParameterizedExpression;
 import io.trino.plugin.jdbc.ptf.Procedure.ProcedureFunctionHandle;
 import io.trino.plugin.jdbc.ptf.Query.QueryFunctionHandle;
@@ -117,6 +116,7 @@ import static io.trino.plugin.jdbc.JdbcMetadataSessionProperties.isJoinPushdownE
 import static io.trino.plugin.jdbc.JdbcMetadataSessionProperties.isTopNPushdownEnabled;
 import static io.trino.plugin.jdbc.JdbcWriteSessionProperties.isNonTransactionalInsert;
 import static io.trino.plugin.jdbc.JdbcWriteSessionProperties.isNonTransactionalMerge;
+import static io.trino.plugin.jdbc.PredicatePushdownController.pushdownResults;
 import static io.trino.spi.StandardErrorCode.AMBIGUOUS_COLUMN_NAME;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.connector.RetryMode.NO_RETRIES;
@@ -235,25 +235,12 @@ public class DefaultJdbcMetadata
             remainingExpression = Constant.TRUE;
         }
         else {
-            Map<ColumnHandle, Domain> domains = newDomain.getDomains().orElseThrow();
-            List<JdbcColumnHandle> columnHandles = domains.keySet().stream()
-                    .map(JdbcColumnHandle.class::cast)
-                    .collect(toImmutableList());
-            List<ColumnMapping> columnMappings = jdbcClient.toColumnMappings(
-                    session,
-                    columnHandles.stream()
-                            .map(JdbcColumnHandle::getJdbcTypeHandle)
-                            .collect(toImmutableList()));
-
             Map<ColumnHandle, Domain> supported = new HashMap<>();
             Map<ColumnHandle, Domain> unsupported = new HashMap<>();
-            for (int i = 0; i < columnHandles.size(); i++) {
-                JdbcColumnHandle column = columnHandles.get(i);
-                ColumnMapping mapping = columnMappings.get(i);
-                DomainPushdownResult pushdownResult = mapping.getPredicatePushdownController().apply(session, domains.get(column));
+            pushdownResults(session, jdbcClient, newDomain.getDomains().orElseThrow()).forEach((column, pushdownResult) -> {
                 supported.put(column, pushdownResult.getPushedDown());
                 unsupported.put(column, pushdownResult.getRemainingFilter());
-            }
+            });
 
             newDomain = TupleDomain.withColumnDomains(supported).intersect(oldDomain);
             remainingFilter = TupleDomain.withColumnDomains(unsupported);
