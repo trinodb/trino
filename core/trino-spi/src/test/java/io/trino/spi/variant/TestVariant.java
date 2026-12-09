@@ -1283,6 +1283,35 @@ class TestVariant
         assertThat(object.objectFieldNames().map(Slice::toStringUtf8).toList()).isEqualTo(List.of("a", "b", "c"));
         assertThat(object.toObject()).isEqualTo(Map.of("a", 1, "b", 2, "c", "three"));
 
+        Metadata metadata = object.metadata();
+        Slice metadataSlice = metadata.toSlice();
+        VariantDecoder.ObjectHeader objectHeader = VariantDecoder.decodeObjectHeader(object.data(), 0);
+        assertThat(objectHeader.count()).isEqualTo(3);
+        List<Slice> expectedNames = List.of(utf8Slice("a"), utf8Slice("b"), utf8Slice("c"));
+        List<Variant> expectedValues = List.of(Variant.ofInt(1), Variant.ofInt(2), Variant.ofString("three"));
+        for (int i = 0; i < objectHeader.count(); i++) {
+            int fieldId = objectHeader.fieldId(i);
+            int nameStart = metadata.getFieldNameOffset(fieldId);
+            int nameEnd = metadata.getFieldNameEndOffset(fieldId);
+            assertThat(metadataSlice.slice(nameStart, nameEnd - nameStart)).isEqualTo(expectedNames.get(i));
+            int valueOffset = objectHeader.valueOffset(i);
+            assertThat(Variant.from(metadata, object.data().slice(valueOffset, VariantDecoder.valueSize(object.data(), valueOffset))))
+                    .isEqualTo(expectedValues.get(i));
+        }
+        assertThatThrownBy(() -> objectHeader.fieldId(3)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> objectHeader.valueOffset(-1)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> metadata.getFieldNameOffset(3)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> metadata.getFieldNameEndOffset(-1)).isInstanceOf(IndexOutOfBoundsException.class);
+
+        Variant array = Variant.ofArray(List.of(Variant.ofInt(10), object));
+        VariantDecoder.ArrayLayout arrayLayout = VariantDecoder.decodeArray(array.data(), 0);
+        assertThat(arrayLayout.count()).isEqualTo(2);
+        VariantDecoder.ObjectHeader nestedObjectHeader = VariantDecoder.decodeObjectHeader(array.data(), arrayLayout.elementOffset(1));
+        assertThat(nestedObjectHeader.count()).isEqualTo(3);
+        assertThatThrownBy(() -> arrayLayout.elementOffset(2)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantDecoder.decodeObjectHeader(array.data(), 0)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> VariantDecoder.decodeArray(object.data(), 0)).isInstanceOf(IllegalStateException.class);
+
         Map<String, Object> javaObject = Map.of("b", 2, "a", 1, "c", "three");
         assertThat(Variant.fromObject(javaObject).toObject()).isEqualTo(object.toObject());
     }

@@ -84,11 +84,7 @@ public final class VariantUtils
         return switch (size) {
             case 1 -> data.getByte(offset) & 0xFF;
             case 2 -> data.getShort(offset) & 0xFFFF;
-            // In all current usages, there is an extra byte at the end, so we can read as int directly
-            // This method is used for field ids and field offsets. In the case of fieldIds, they are
-            // always followed by the offsets, which must have at least one zero offset.  In the case of
-            // offsets, the only way to get 3-byte offsets is to have a lot of data. So reading 4 bytes is safe.
-            case 3 -> data.getInt(offset) & 0xFFFFFF;
+            case 3 -> (data.getShort(offset) & 0xFFFF) | ((data.getByte(offset + 2) & 0xFF) << 16);
             case 4 -> data.getInt(offset);
             default -> throw new IllegalArgumentException("Unsupported offset size: " + size);
         };
