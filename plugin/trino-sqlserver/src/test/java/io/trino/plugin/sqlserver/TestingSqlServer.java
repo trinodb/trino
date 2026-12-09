@@ -18,7 +18,6 @@ import dev.failsafe.RetryPolicy;
 import dev.failsafe.Timeout;
 import io.airlift.log.Logger;
 import io.trino.testing.sql.SqlExecutor;
-import org.testcontainers.containers.wait.strategy.LogMessageWaitStrategy;
 import org.testcontainers.mssqlserver.MSSQLServerContainer;
 import org.testcontainers.utility.DockerImageName;
 
@@ -38,7 +37,6 @@ import static com.google.common.base.Throwables.getCausalChain;
 import static io.airlift.testing.Closeables.closeAllSuppress;
 import static io.trino.testing.containers.TestContainers.startOrReuse;
 import static java.lang.String.format;
-import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 
 public final class TestingSqlServer
@@ -114,39 +112,9 @@ public final class TestingSqlServer
 
     private static InitializedState createContainer(String version, BiConsumer<SqlExecutor, String> databaseSetUp)
     {
-        class TestingMSSQLServerContainer
-                extends MSSQLServerContainer
-        {
-            TestingMSSQLServerContainer(DockerImageName dockerImageName)
-            {
-                super(dockerImageName);
-                waitStrategy = new LogMessageWaitStrategy()
-                        .withRegEx(".*The default collation was successfully changed.*")
-                        .withTimes(1)
-                        .withStartupTimeout(Duration.of(240, ChronoUnit.SECONDS));
-            }
-
-            @Override
-            protected void waitUntilContainerStarted()
-            {
-                super.waitUntilContainerStarted();
-                getWaitStrategy().waitUntilReady(this);
-            }
-
-            @Override
-            public String getUsername()
-            {
-                // SQL Server is case sensitive (see usage of MSSQL_COLLATION env variable),
-                // so user name has to be overridden to match actual case
-                return super.getUsername().toLowerCase(ENGLISH);
-            }
-        }
-
         String databaseName = "database_" + UUID.randomUUID().toString().replace("-", "");
-        MSSQLServerContainer container = new TestingMSSQLServerContainer(IMAGE_NAME.withTag(version));
+        MSSQLServerContainer container = new MSSQLServerContainer(IMAGE_NAME.withTag(version));
         container.acceptLicense();
-        // enable case sensitive (see the CS below) collation for SQL identifiers
-        container.addEnv("MSSQL_COLLATION", "Latin1_General_CS_AS");
 
         // TLS and certificate validation are on by default, and need
         // to be disabled for tests.
@@ -195,7 +163,8 @@ public final class TestingSqlServer
 
     private static void setUpDatabase(SqlExecutor executor, String databaseName, BiConsumer<SqlExecutor, String> databaseSetUp)
     {
-        executor.execute("CREATE DATABASE " + databaseName);
+        // enable case sensitive (see the CS below) collation for SQL identifiers
+        executor.execute("CREATE DATABASE " + databaseName + " COLLATE Latin1_General_CS_AS");
         databaseSetUp.accept(executor, databaseName);
     }
 
