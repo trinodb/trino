@@ -225,10 +225,10 @@ public final class SortedRangeSet
         }
 
         BlockBuilder blockBuilder = type.createBlockBuilder(null, 1 + rest.length);
-        checkNotNaN(type, first);
+        requireNonNull(first, "value is null");
         writeNativeValue(type, blockBuilder, first);
         for (Object value : rest) {
-            checkNotNaN(type, value);
+            requireNonNull(value, "value is null");
             writeNativeValue(type, blockBuilder, value);
         }
         Block block = blockBuilder.build();
@@ -264,7 +264,7 @@ public final class SortedRangeSet
 
         BlockBuilder blockBuilder = type.createBlockBuilder(null, values.size());
         for (Object value : values) {
-            checkNotNaN(type, value);
+            requireNonNull(value, "value is null");
             writeNativeValue(type, blockBuilder, value);
         }
         Block block = blockBuilder.build();
@@ -406,7 +406,7 @@ public final class SortedRangeSet
 
     private static SortedRangeSet of(Type type, Object value)
     {
-        checkNotNaN(type, value);
+        requireNonNull(value, "value is null");
         Block block = writeNativeValue(type, value);
         return new SortedRangeSet(
                 type,
@@ -1887,11 +1887,6 @@ public final class SortedRangeSet
         inclusive[2 * rangeIndex + 1] = range.highInclusive;
         blockBuilder.append(range.lowValueBlock.getUnderlyingValueBlock(), range.lowValueBlock.getUnderlyingValuePosition(range.lowValuePosition));
         blockBuilder.append(range.highValueBlock.getUnderlyingValueBlock(), range.highValueBlock.getUnderlyingValuePosition(range.highValuePosition));
-    }
-
-    private static void checkNotNaN(Type type, Object value)
-    {
-        checkArgument(!isFloatingPointNaN(type, value), "cannot use NaN as range bound");
     }
 
     private static class RangeView
