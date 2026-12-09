@@ -1965,11 +1965,25 @@ public class TestLogicalPlanner
                                                         tableScan("orders", ImmutableMap.of(
                                                                 "ORDERKEY", "orderkey"))))))));
 
-        // task-level retries may run stages independently, which distributed sort does not support
+        // task-level retries may run stages independently, which the remote distributed sort does not support,
+        // but the sort within the single task of the final stage still runs in parallel
         assertDistributedPlan(
                 "SELECT orderkey FROM orders ORDER BY orderkey DESC",
                 Session.builder(this.getPlanTester().getDefaultSession())
                         .setSystemProperty(RETRY_POLICY, "TASK")
+                        .build(),
+                output(
+                        exchange(LOCAL, GATHER, orderBy,
+                                sort(orderBy,
+                                        exchange(REMOTE, GATHER,
+                                                tableScan("orders", ImmutableMap.of(
+                                                        "ORDERKEY", "orderkey")))))));
+
+        assertDistributedPlan(
+                "SELECT orderkey FROM orders ORDER BY orderkey DESC",
+                Session.builder(this.getPlanTester().getDefaultSession())
+                        .setSystemProperty(RETRY_POLICY, "TASK")
+                        .setSystemProperty(DISTRIBUTED_SORT, Boolean.toString(false))
                         .build(),
                 output(
                         sort(orderBy,
