@@ -65,12 +65,12 @@ public class TestSqlServerCaseInsensitiveMapping
     }
 
     @Test
-    public void testSqlServerCollation()
+    public void testDatabaseCollation()
             throws Exception
     {
         try (Connection connection = sqlServer.createConnection();
                 Statement statement = connection.createStatement();
-                ResultSet resultSet = statement.executeQuery("SELECT SERVERPROPERTY ('Collation')")) {
+                ResultSet resultSet = statement.executeQuery("SELECT DATABASEPROPERTYEX(DB_NAME(), 'Collation')")) {
             assertThat(resultSet.next()).isTrue();
             assertThat(resultSet.getString(1)).isEqualTo("Latin1_General_CS_AS");
             assertThat(resultSet.next()).isFalse();
