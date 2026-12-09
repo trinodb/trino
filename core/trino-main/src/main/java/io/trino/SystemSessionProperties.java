@@ -28,6 +28,7 @@ import io.trino.operator.RetryPolicy;
 import io.trino.server.protocol.spooling.SpoolingEnabledConfig;
 import io.trino.spi.TrinoException;
 import io.trino.spi.session.PropertyMetadata;
+import io.trino.spi.type.Collation;
 import io.trino.sql.planner.OptimizerConfig;
 import io.trino.sql.planner.OptimizerConfig.DistinctAggregationsStrategy;
 import io.trino.sql.planner.OptimizerConfig.JoinDistributionType;
@@ -57,6 +58,7 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.type.CharVarcharCoercion.LEGACY;
 import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static java.lang.Math.min;
 import static java.lang.String.format;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -229,6 +231,7 @@ public final class SystemSessionProperties
     public static final String DEBUG_ADAPTIVE_PLANNER = "debug_adaptive_planner";
     public static final String SOURCE_PAGES_VALIDATION_ENABLED = "output_pages_validation_enabled";
     public static final String SPOOLING_UNSUPPORTED_WARNING = "spooling_unsupported_warning";
+    public static final String SESSION_COLLATION = "session_collation";
 
     private final List<PropertyMetadata<?>> sessionProperties;
 
@@ -776,6 +779,16 @@ public final class SystemSessionProperties
                         MERGE_PROJECT_WITH_VALUES,
                         "Inline project expressions into values",
                         optimizerConfig.isMergeProjectWithValues(),
+                        false),
+                stringProperty(
+                        SESSION_COLLATION,
+                        "SQL-session collation, which compares strings of different implicit collations, as SET COLLATION sets it",
+                        null,
+                        value -> {
+                            if (value != null) {
+                                collationRegistry().getCollationByDescriptor(value);
+                            }
+                        },
                         false),
                 stringProperty(
                         TIME_ZONE_ID,
@@ -2108,6 +2121,13 @@ public final class SystemSessionProperties
     public static boolean isSourcePagesValidationEnabled(Session session)
     {
         return session.getSystemProperty(SOURCE_PAGES_VALIDATION_ENABLED, Boolean.class);
+    }
+
+    /// The SQL-session collation (ISO/IEC 9075-2 4.45), if one is set.
+    public static Optional<Collation> getSessionCollation(Session session)
+    {
+        return Optional.ofNullable(session.getSystemProperty(SESSION_COLLATION, String.class))
+                .map(collationRegistry()::getCollationByDescriptor);
     }
 
     public static boolean isSpoolingUnsupportedWarningEnabled(Session session)

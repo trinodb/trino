@@ -72,6 +72,7 @@ public abstract sealed class Statement
                 RevokeRoles,
                 Rollback,
                 SetAuthorizationStatement,
+                SetCollation,
                 SetColumnType,
                 SetDefaultValue,
                 SetPath,

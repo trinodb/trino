@@ -43,6 +43,7 @@ import java.util.function.Function;
 import java.util.stream.IntStream;
 
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.SystemSessionProperties.SESSION_COLLATION;
 import static io.trino.spi.StandardErrorCode.COLLATION_MISMATCH;
 import static io.trino.spi.StandardErrorCode.COLLATION_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
@@ -1495,6 +1496,42 @@ public class TestCollateExpression
                 .isEqualTo("varchar");
         assertThat(assertions.query(session, "EXECUTE collation_for USING 'a' COLLATE unicode_ci"))
                 .matches("VALUES varchar 'unicode_ci'");
+    }
+
+    @Test
+    public void testSessionCollation()
+    {
+        Session ci = assertions.sessionBuilder().setSystemProperty(SESSION_COLLATION, "unicode_ci").build();
+        String columns = " FROM (VALUES ('a' COLLATE unicode, 'A' COLLATE unicode_ci, CAST('A' AS varchar))) t(u, ci, plain)";
+        // different implicit collations compare under the SQL-session collation (ISO/IEC 9075-2 9.15 SR 4c)
+        assertThat(assertions.query("SELECT u = ci" + columns))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query(ci, "SELECT u = ci, u = plain, CASE u WHEN plain THEN 1 END" + columns))
+                .matches("VALUES (true, true, 1)");
+        // an IN list combines its items first, and an item of derivation none takes no part, so
+        // u's unicode decides without a conflict
+        assertThat(assertions.query(ci, "SELECT u IN (ci, plain), u IN (ci)" + columns))
+                .matches("VALUES (false, true)");
+        assertThat(assertions.query(ci, "SELECT count(*) FROM (VALUES 'a' COLLATE unicode) l(x) JOIN (VALUES 'A' COLLATE unicode_ci) r(y) ON l.x = r.y"))
+                .matches("VALUES BIGINT '1'");
+        // a value of derivation none compared with literals uses it too
+        assertThat(assertions.query(ci, "SELECT (CASE WHEN true THEN u ELSE plain END) = 'A'" + columns))
+                .matches("VALUES true");
+        // an explicit collation still decides, and explicit collations still conflict
+        assertThat(assertions.query(ci, "SELECT u COLLATE unicode = ci" + columns))
+                .matches("VALUES false");
+        assertThat(assertions.query(ci, "SELECT u COLLATE unicode = ci COLLATE ucs_basic" + columns))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        // operands of one implicit collation keep it
+        assertThat(assertions.query(ci, "SELECT u = 'A' COLLATE unicode, u = u" + columns))
+                .matches("VALUES (false, true)");
+        // sorting or grouping a value without a collation still needs COLLATE
+        assertThat(assertions.query(ci, "SELECT u" + columns + " ORDER BY CASE WHEN true THEN u ELSE ci END"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        // the pad attribute is part of the session collation
+        Session padSpace = assertions.sessionBuilder().setSystemProperty(SESSION_COLLATION, "unicode_ci pad space").build();
+        assertThat(assertions.query(padSpace, "SELECT u = concat(plain, ' ')" + columns))
+                .matches("VALUES true");
     }
 
     public static final class ProbeMatchFunctions

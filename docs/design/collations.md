@@ -28,8 +28,7 @@ behavior, plans, and performance: the default collation is the existing type wit
 existing operators.
 
 The design does not cover character sets other than Unicode, user-defined collations
-(`CREATE COLLATION`), the SQL-session collation (`SET COLLATION`), collations on `char`,
-or collation-aware pattern matching. `LIKE` and the functions that search a string's
+(`CREATE COLLATION`), collations on `char`, or collation-aware pattern matching. `LIKE` and the functions that search a string's
 contents reject non-default collations instead of silently comparing code points.
 
 ## Vocabulary
@@ -309,6 +308,36 @@ The analyzer records each relabeled operand as a coercion to the collated type, 
 existing common-type and operator resolution sees operands of one collation, and one
 coercion carries both a collation change and a length change.
 
+### SQL-session collation
+
+`SET COLLATION name [PAD SPACE | NO PAD]` sets the SQL-session collation (19.10), and
+`SET NO COLLATION` removes it. A session has at most one, as for its one character set
+(4.45 rule 14). When no operand of a determination is explicit and the implicit operands'
+collations differ, or no operand has a collation, the determination uses the session
+collation instead of failing (9.15 SR 4c), so a join of `unicode` and `unicode_ci` columns
+compares under it:
+
+```sql
+SET COLLATION unicode_ci;
+u = ci                                        -- unicode_ci: the session collation
+(CASE WHEN f THEN ci ELSE p END) = 'x'        -- unicode_ci
+u = ci COLLATE unicode                        -- unicode: explicit wins
+u COLLATE unicode = ci COLLATE ucs_basic      -- error: explicit collations differ
+```
+
+It applies only to determination. Combining values, as in `CASE`, still gives derivation
+none for different implicit collations, and a sort, grouping, or partitioning key of
+derivation none still needs `COLLATE`. A map's keys are still looked up under their own
+collation only.
+
+The session collation is the `session_collation` system session property, by its
+descriptor, so clients keep it as they keep any session property, and `SET SESSION` and
+`RESET SESSION` set and remove it as well, under the same access control. A view's,
+materialized view's, row filter's, or column mask's query is analyzed in a session without
+system session properties, so a view's analysis never uses it; creating a view or a
+materialized view and refreshing one analyze the query without it too, so the stored
+definition and its output collations do not depend on the creating session.
+
 ### Composite values and relations
 
 A value of an array, map, or row type has a **collation shape**: the derivation of each
@@ -569,6 +598,7 @@ The implementation follows ISO/IEC 9075-2:2023 except as listed here.
 | Comparing a value of derivation none with literals | The literal is implicit and decides. | It fails, because no operand has a collation of its own. |
 | `WITH` query columns | A string column of a `WITH` query must have a collation (7.17 SR 3d). | A column of derivation none is accepted; comparing it still fails. A view's column must have one. |
 | Collate clause | `COLLATE name` (10.7); the pad attribute belongs to `CREATE COLLATION` (11.43). | `COLLATE name PAD SPACE` and `COLLATE name NO PAD`. `COLLATION FOR` and `information_schema.columns.collation_name` report `unicode_ci PAD SPACE`, which `information_schema.collations` does not list. |
+| `SET COLLATION` | `SET COLLATION name [FOR character set list]` (19.10). | A pad attribute may follow the name, as in a collate clause. `FOR` is not supported: `varchar` has one character set. |
 | Collation names | Regular identifiers fold to upper case; the names are `UCS_BASIC` and `UNICODE`. | Unquoted names fold to lower case, and a quoted name must be lower case. |
 | `NO PAD` and ignorable characters | The shorter value is less (4.3.2). | ICU collations follow ISO/IEC 14651, under which a completely ignorable character, such as a zero-width space, has no weight: `'a'` equals `'a' \|\| chr(8203)`. |
 | `PAD SPACE` under ICU | The shorter value is extended with spaces (4.3.2). | Weights are padded, not characters (see Pad attribute). |
@@ -581,7 +611,7 @@ implementation-defined (10.5 GR 3). The default collation is `ucs_basic` with `N
 the existing comparison. The default collation of a standard character set such as `UTF8`
 would be `PAD SPACE` (10.5 GR 2).
 
-Not supported: the SQL-session and client-module collations (9.15 SR 4c, 4d), `CREATE` and
+Not supported: the client-module collation (9.15 SR 4d), `CREATE` and
 `DROP COLLATION` and the `USAGE` privilege (11.43, 11.44), schema-qualified collation names,
 character sets other than Unicode, collations on `char`, a column-level collate clause after
 column constraints (11.4), `GROUP BY x COLLATE c` with `SELECT x`, and a collate clause on

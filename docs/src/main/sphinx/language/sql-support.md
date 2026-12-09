@@ -39,6 +39,7 @@ any connector:
 - {doc}`/sql/explain-analyze`
 - {doc}`/sql/prepare`
 - {doc}`/sql/reset-session`
+- {doc}`/sql/set-collation`
 - {doc}`/sql/set-session`
 - {doc}`/sql/set-time-zone`
 - {doc}`/sql/show-functions`

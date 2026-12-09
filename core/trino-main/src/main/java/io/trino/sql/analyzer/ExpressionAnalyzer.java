@@ -239,6 +239,7 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.SystemSessionProperties.getSessionCollation;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.metadata.LanguageFunctionManager.isTrinoSqlLanguageFunction;
@@ -533,6 +534,8 @@ public class ExpressionAnalyzer
     private final Map<NodeRef<Parameter>, Expression> parameters;
     private final WarningCollector warningCollector;
     private final TypeCoercion typeCoercion;
+    // the SQL-session collation, which determination uses where implicit collations conflict
+    private final Optional<Collation> sessionCollation;
     private final Function<Expression, Type> getPreanalyzedType;
     private final Function<Node, ResolvedWindow> getResolvedWindow;
     private final List<Field> sourceFields = new ArrayList<>();
@@ -582,6 +585,7 @@ public class ExpressionAnalyzer
         this.isDescribe = isDescribe;
         this.warningCollector = requireNonNull(warningCollector, "warningCollector is null");
         this.typeCoercion = new TypeCoercion(plannerContext.getTypeManager()::getType, charVarcharCoercion);
+        this.sessionCollation = getSessionCollation(session);
         this.getPreanalyzedType = requireNonNull(getPreanalyzedType, "getPreanalyzedType is null");
         this.getResolvedWindow = requireNonNull(getResolvedWindow, "getResolvedWindow is null");
         this.functionResolver = plannerContext.getFunctionResolver(warningCollector);
@@ -3691,7 +3695,7 @@ public class ExpressionAnalyzer
                 CollationShape item = CollationSemantics.combineShapes(items.stream()
                         .map(this::shape)
                         .collect(toImmutableList()));
-                determined = CollationSemantics.determineShapes(ImmutableList.of(shape(value), item));
+                determined = CollationSemantics.determineShapes(ImmutableList.of(shape(value), item), sessionCollation);
             }
             catch (CollationConflictException e) {
                 throw collationMismatch(anchor, e);
@@ -3723,7 +3727,7 @@ public class ExpressionAnalyzer
             }
             CollationShape determined;
             try {
-                determined = CollationSemantics.determineShapes(shapes);
+                determined = CollationSemantics.determineShapes(shapes, sessionCollation);
             }
             catch (CollationConflictException e) {
                 throw collationMismatch(anchor, e);
@@ -4184,7 +4188,7 @@ public class ExpressionAnalyzer
                     continue;
                 }
                 try {
-                    determined.put(variable, CollationSemantics.determineShapes(variableShapes));
+                    determined.put(variable, CollationSemantics.determineShapes(variableShapes, sessionCollation));
                 }
                 catch (CollationConflictException e) {
                     throw collationMismatch(node, e);
@@ -4626,7 +4630,7 @@ public class ExpressionAnalyzer
             Collated value = collated(key).orElseThrow();
             Collation collation;
             try {
-                collation = CollationSemantics.determine(ImmutableList.of(keys, value));
+                collation = CollationSemantics.determine(ImmutableList.of(keys, value), sessionCollation);
             }
             catch (CollationConflictException e) {
                 throw collationMismatch(anchor, e);
@@ -4644,7 +4648,7 @@ public class ExpressionAnalyzer
                 case Leaf(Collated keys) when indexShape instanceof Leaf(Collated value) -> {
                     Collation collation;
                     try {
-                        collation = CollationSemantics.determine(ImmutableList.of(keys, value));
+                        collation = CollationSemantics.determine(ImmutableList.of(keys, value), sessionCollation);
                     }
                     catch (CollationConflictException e) {
                         throw collationMismatch(anchor, e);
@@ -5202,7 +5206,7 @@ public class ExpressionAnalyzer
                 if (!CollationShapes.isTrivial(valueShape, valueRow) || !CollationShapes.isTrivial(subqueryShape, subqueryRow)) {
                     CollationShape determined;
                     try {
-                        determined = CollationSemantics.determineShapes(ImmutableList.of(valueShape, subqueryShape));
+                        determined = CollationSemantics.determineShapes(ImmutableList.of(valueShape, subqueryShape), sessionCollation);
                     }
                     catch (CollationConflictException e) {
                         throw collationMismatch(predicate, e);

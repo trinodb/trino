@@ -131,6 +131,25 @@ Literals yielding is a departure from the SQL standard, which makes literals imp
 in the default collation: `ci_name = 'Alice'` would be an error, and the `CASE` above
 would have derivation none.
 
+(session-collation)=
+## Session collation
+
+{doc}`/sql/set-collation` sets the SQL-session collation. Where a comparison's operands have
+different implicit collations and none has an explicit one, which is otherwise an error,
+the comparison uses the session collation, as it does for a value of derivation none
+compared only with literals:
+
+```sql
+SET COLLATION unicode_ci;
+SELECT u_name = ci_name FROM t;                                  -- unicode_ci
+SELECT u_name COLLATE unicode = ci_name FROM t;                  -- unicode
+SELECT (CASE WHEN flag THEN ci_name ELSE plain_name END) = 'Alice' FROM t;  -- unicode_ci
+```
+
+The session collation does not apply where operands agree, so `u_name = 'a'` still compares
+under `unicode`, nor to sorting or grouping a value of derivation none, which still needs
+`COLLATE`. Views and materialized views are analyzed without it.
+
 (collation-for)=
 ## COLLATION FOR
 

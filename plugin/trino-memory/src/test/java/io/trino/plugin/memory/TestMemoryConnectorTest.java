@@ -42,6 +42,7 @@ import java.util.List;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
+import static io.trino.SystemSessionProperties.SESSION_COLLATION;
 import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.BROADCAST;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -534,6 +535,30 @@ public class TestMemoryConnectorTest
         }
         finally {
             assertUpdate("DROP VIEW " + view);
+            assertUpdate("DROP TABLE " + source);
+        }
+    }
+
+    @Test
+    public void testViewsDoNotUseSessionCollation()
+    {
+        Session sessionCollation = Session.builder(getSession())
+                .setSystemProperty(SESSION_COLLATION, "unicode_ci")
+                .build();
+        String source = "test_session_collation_" + randomNameSuffix();
+        String view = "test_session_collation_view_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE %s (u varchar COLLATE unicode, ci varchar COLLATE unicode_ci)".formatted(source));
+        assertUpdate("INSERT INTO %s VALUES ('a', 'A')".formatted(source), 1);
+        try {
+            // a query compares different implicit collations under the SQL-session collation
+            assertQuery(sessionCollation, "SELECT u = ci FROM " + source, "VALUES true");
+            // a view's definition does not depend on it, so it does not where reading the view would not
+            assertQueryFails(sessionCollation, "CREATE VIEW %s AS SELECT u = ci x FROM %s".formatted(view, source), ".*conflict.*");
+            assertUpdate("CREATE VIEW %s AS SELECT u, ci FROM %s".formatted(view, source));
+            assertQuery(sessionCollation, "SELECT u = ci FROM " + view, "VALUES true");
+        }
+        finally {
+            assertUpdate("DROP VIEW IF EXISTS " + view);
             assertUpdate("DROP TABLE " + source);
         }
     }

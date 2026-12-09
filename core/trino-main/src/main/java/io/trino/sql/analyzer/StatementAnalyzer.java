@@ -251,6 +251,7 @@ import io.trino.sql.tree.SecurityCharacteristic;
 import io.trino.sql.tree.Select;
 import io.trino.sql.tree.SelectItem;
 import io.trino.sql.tree.SetAuthorizationStatement;
+import io.trino.sql.tree.SetCollation;
 import io.trino.sql.tree.SetColumnType;
 import io.trino.sql.tree.SetDefaultValue;
 import io.trino.sql.tree.SetOperation;
@@ -327,8 +328,10 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getLast;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.trino.SystemSessionProperties.SESSION_COLLATION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.getMaxGroupingSets;
+import static io.trino.SystemSessionProperties.getSessionCollation;
 import static io.trino.metadata.FunctionResolver.toPath;
 import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
 import static io.trino.metadata.MetadataUtil.createQualifiedObjectName;
@@ -625,6 +628,7 @@ class StatementAnalyzer
                 case SetSession node -> createAndAssignScope(node, context);
                 case SetSessionAuthorization node -> createAndAssignScope(node, context);
                 case SetTimeZone node -> createAndAssignScope(node, context);
+                case SetCollation node -> createAndAssignScope(node, context);
                 case StartTransaction node -> createAndAssignScope(node, context);
                 case SubqueryExpression node -> process(node.getQuery(), context);
                 case Table node -> visitTable(node, context);
@@ -819,7 +823,9 @@ class StatementAnalyzer
 
             // analyze the query that creates the data
             Query query = parseView(view.getOriginalSql(), name, refreshMaterializedView);
-            Scope queryScope = process(query, scope);
+            // as at creation, without the SQL-session collation
+            Scope queryScope = statementAnalyzerFactory.createStatementAnalyzer(analysis, session.withoutSystemProperty(SESSION_COLLATION), warningCollector, CorrelationSupport.ALLOWED)
+                    .analyze(query);
             // the stored definition fixed the output collations; a query that no longer produces one
             // is as invalid as at creation
             validateViewColumnCollations(refreshMaterializedView, queryScope.getRelationType());
@@ -1126,8 +1132,9 @@ class StatementAnalyzer
                 throw semanticException(NOT_SUPPORTED, function, "Views cannot contain inline functions");
             });
 
-            // analyze the query that creates the view
-            StatementAnalyzer analyzer = statementAnalyzerFactory.createStatementAnalyzer(analysis, session, warningCollector, CorrelationSupport.ALLOWED);
+            // analyze the query that creates the view; a view's definition does not depend on the
+            // SQL-session collation, as reading it does not
+            StatementAnalyzer analyzer = statementAnalyzerFactory.createStatementAnalyzer(analysis, session.withoutSystemProperty(SESSION_COLLATION), warningCollector, CorrelationSupport.ALLOWED);
 
             Scope queryScope = analyzer.analyze(node.getQuery());
 
@@ -1395,8 +1402,9 @@ class StatementAnalyzer
                 analyzeExpression(gracePeriod, Scope.create());
             });
 
-            // analyze the query that creates the view
-            StatementAnalyzer analyzer = statementAnalyzerFactory.createStatementAnalyzer(analysis, session, warningCollector, CorrelationSupport.ALLOWED);
+            // analyze the query that creates the view; a view's definition does not depend on the
+            // SQL-session collation, as reading it does not
+            StatementAnalyzer analyzer = statementAnalyzerFactory.createStatementAnalyzer(analysis, session.withoutSystemProperty(SESSION_COLLATION), warningCollector, CorrelationSupport.ALLOWED);
 
             Scope queryScope = analyzer.analyze(node.getQuery());
 
@@ -3204,7 +3212,7 @@ class StatementAnalyzer
                     if (!CollationShapes.isTrivial(columnShape, pivotColumnType) || !CollationShapes.isTrivial(valueShape, valueType)) {
                         CollationShape determined;
                         try {
-                            determined = CollationSemantics.determineShapes(ImmutableList.of(columnShape, valueShape));
+                            determined = CollationSemantics.determineShapes(ImmutableList.of(columnShape, valueShape), getSessionCollation(session));
                         }
                         catch (CollationSemantics.CollationConflictException e) {
                             throw semanticException(COLLATION_MISMATCH, value, "Collations %s of pivot column and value conflict; use COLLATE to choose a collation", e.collations());
@@ -4397,7 +4405,7 @@ class StatementAnalyzer
                 if (!CollationShapes.isTrivial(leftShape, leftType) || !CollationShapes.isTrivial(rightShape, rightType)) {
                     CollationShape determined;
                     try {
-                        determined = CollationSemantics.determineShapes(ImmutableList.of(leftShape, rightShape));
+                        determined = CollationSemantics.determineShapes(ImmutableList.of(leftShape, rightShape), getSessionCollation(session));
                     }
                     catch (CollationSemantics.CollationConflictException e) {
                         throw semanticException(COLLATION_MISMATCH, column, "Collations %s of column '%s' conflict in USING; use COLLATE to choose a collation", e.collations(), column.getValue());

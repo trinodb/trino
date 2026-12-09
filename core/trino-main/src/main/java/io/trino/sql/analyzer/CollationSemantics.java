@@ -262,6 +262,18 @@ public final class CollationSemantics
     /// @throws CollationConflictException if the operands' collations conflict, or none has one
     public static Collation determine(List<Collated> operands)
     {
+        return determine(operands, Optional.empty());
+    }
+
+    /// [#determine(List)] in a SQL-session with a SQL-session collation: when no operand is
+    /// explicit and the implicit operands' collations differ, or no operand has a collation, the
+    /// SQL-session collation is used instead of failing (rule 4c). Different explicit collations
+    /// still conflict.
+    ///
+    /// @throws CollationConflictException if the operands' collations conflict and there is no
+    ///         SQL-session collation
+    public static Collation determine(List<Collated> operands, Optional<Collation> sessionCollation)
+    {
         Optional<Collation> explicit = Optional.empty();
         for (Collated operand : operands) {
             if (operand.derivation() == Derivation.EXPLICIT) {
@@ -280,6 +292,9 @@ public final class CollationSemantics
                 .map(Collated::collation)
                 .collect(toImmutableSet());
         if (implicit.size() > 1) {
+            if (sessionCollation.isPresent()) {
+                return sessionCollation.get();
+            }
             throw new CollationConflictException(Derivation.IMPLICIT, implicit.stream().map(Collation::descriptor).collect(toImmutableSortedSet(naturalOrder())));
         }
         if (implicit.size() == 1) {
@@ -292,6 +307,9 @@ public final class CollationSemantics
                 .collect(toImmutableSortedSet(naturalOrder()));
         if (!conflicting.isEmpty()) {
             // every operand that has a collation is coercible, and at least one has none
+            if (sessionCollation.isPresent()) {
+                return sessionCollation.get();
+            }
             throw new CollationConflictException(Derivation.IMPLICIT, conflicting);
         }
         return UCS_BASIC;
@@ -313,7 +331,13 @@ public final class CollationSemantics
     /// @throws CollationConflictException if the collations at a position conflict
     public static CollationShape determineShapes(List<CollationShape> operands)
     {
-        return structurally(operands, leaves -> Collated.implicit(determine(leaves)));
+        return determineShapes(operands, Optional.empty());
+    }
+
+    /// [#determineShapes(List)] with [#determine(List,Optional)] at each position.
+    public static CollationShape determineShapes(List<CollationShape> operands, Optional<Collation> sessionCollation)
+    {
+        return structurally(operands, leaves -> Collated.implicit(determine(leaves, sessionCollation)));
     }
 
     private static CollationShape structurally(List<CollationShape> operands, Function<List<Collated>, Collated> rule)
