@@ -17,8 +17,11 @@ import io.airlift.slice.Slice;
 
 import java.util.Arrays;
 
+import static io.trino.spi.variant.Header.BasicType.ARRAY;
+import static io.trino.spi.variant.Header.BasicType.OBJECT;
 import static io.trino.spi.variant.Header.arrayFieldOffsetSize;
 import static io.trino.spi.variant.Header.arrayIsLarge;
+import static io.trino.spi.variant.Header.getBasicType;
 import static io.trino.spi.variant.Header.getPrimitiveType;
 import static io.trino.spi.variant.Header.objectFieldIdSize;
 import static io.trino.spi.variant.Header.objectFieldOffsetSize;
@@ -41,6 +44,7 @@ import static io.trino.spi.variant.VariantEncoder.ENCODED_TIME_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_UUID_SIZE;
 import static io.trino.spi.variant.VariantUtils.checkState;
 import static io.trino.spi.variant.VariantUtils.readOffset;
+import static java.util.Objects.checkIndex;
 
 public final class VariantDecoder
 {
@@ -96,6 +100,50 @@ public final class VariantDecoder
         return valuesStart - offset + readOffset(data, offsetsStart + count * offsetSize, offsetSize);
     }
 
+    public static ObjectHeader decodeObjectHeader(Slice data, int offset)
+    {
+        byte header = data.getByte(offset);
+        checkState(getBasicType(header) == OBJECT, () -> "Expected OBJECT but got " + getBasicType(header));
+        boolean large = objectIsLarge(header);
+        int idSize = objectFieldIdSize(header);
+        int offsetSize = objectFieldOffsetSize(header);
+        int count = large ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
+        checkState(count >= 0, () -> "Corrupt object field count: " + count);
+        int idsStart = offset + 1 + (large ? 4 : 1);
+        int offsetsStart = idsStart + count * idSize;
+        int valuesStart = offsetsStart + (count + 1) * offsetSize;
+        return new ObjectHeader(data, count, idSize, offsetSize, idsStart, offsetsStart, valuesStart);
+    }
+
+    public static ArrayLayout decodeArray(Slice data, int offset)
+    {
+        byte header = data.getByte(offset);
+        checkState(getBasicType(header) == ARRAY, () -> "Expected ARRAY but got " + getBasicType(header));
+        return ArrayLayout.decode(data, offset, header);
+    }
+
+    public record ObjectHeader(
+            Slice data,
+            int count,
+            int idSize,
+            int offsetSize,
+            int idsStart,
+            int offsetsStart,
+            int valuesStart)
+    {
+        public int fieldId(int position)
+        {
+            checkIndex(position, count);
+            return readOffset(data, idsStart + position * idSize, idSize);
+        }
+
+        public int valueOffset(int position)
+        {
+            checkIndex(position, count);
+            return valuesStart + readOffset(data, offsetsStart + position * offsetSize, offsetSize);
+        }
+    }
+
     public static VariantLayout decode(Slice data, int offset)
     {
         byte header = data.getByte(offset);
@@ -132,6 +180,7 @@ public final class VariantDecoder
             int offsetSize = arrayFieldOffsetSize(header);
 
             int count = large ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
+            checkState(count >= 0, () -> "Corrupt array count: " + count);
             int offsetsStart = offset + 1 + (large ? 4 : 1);
             int valuesStart = offsetsStart + (count + 1) * offsetSize;
 
@@ -141,6 +190,12 @@ public final class VariantDecoder
         int headerSize()
         {
             return valuesStart - offset;
+        }
+
+        public int elementOffset(int index)
+        {
+            checkIndex(index, count);
+            return elementStart(index);
         }
 
         int elementStart(int index)

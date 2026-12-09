@@ -48,6 +48,7 @@ public final class Metadata
     private final boolean sorted;
     private final int dictionarySize;
     private final int offsetSize;
+    private final int dictionaryStart;
 
     private Metadata(Slice metadata, boolean sorted, int dictionarySize, int offsetSize)
     {
@@ -57,6 +58,7 @@ public final class Metadata
         checkArgument(offsetSize >= 1 && offsetSize <= 4, () -> "offsetSize is out of range: " + offsetSize);
         this.dictionarySize = dictionarySize;
         this.offsetSize = offsetSize;
+        this.dictionaryStart = 1 + offsetSize + (dictionarySize + 1) * offsetSize;
     }
 
     public static Metadata from(Slice metadata)
@@ -269,16 +271,30 @@ public final class Metadata
     {
         checkIndex(id, dictionarySize);
 
-        int offsetsBase = 1 + offsetSize;
-
-        int offsetPosition = offsetsBase + (id * offsetSize);
+        int offsetPosition = 1 + offsetSize + (id * offsetSize);
         int start = readOffset(metadata, offsetPosition, offsetSize);
         int end = readOffset(metadata, offsetPosition + offsetSize, offsetSize);
-        int length = end - start;
+        return metadata.slice(dictionaryStart + start, end - start);
+    }
 
-        // Offsets are relative to the start of the dictionary region
-        int dictionaryStart = offsetsBase + (dictionarySize + 1) * offsetSize;
-        return metadata.slice(dictionaryStart + start, length);
+    /// Returns the starting byte offset in [#toSlice()] of the field name for an ID in metadata.
+    ///
+    /// @throws IndexOutOfBoundsException if the id is out of range
+    public int getFieldNameOffset(int id)
+    {
+        checkIndex(id, dictionarySize);
+        int offsetPosition = 1 + offsetSize + (id * offsetSize);
+        return dictionaryStart + readOffset(metadata, offsetPosition, offsetSize);
+    }
+
+    /// Returns the exclusive ending byte offset in [#toSlice()] of the field name for an ID in metadata.
+    ///
+    /// @throws IndexOutOfBoundsException if the id is out of range
+    public int getFieldNameEndOffset(int id)
+    {
+        checkIndex(id, dictionarySize);
+        int offsetPosition = 1 + offsetSize + ((id + 1) * offsetSize);
+        return dictionaryStart + readOffset(metadata, offsetPosition, offsetSize);
     }
 
     /// Returns the size of the metadata dictionary.
