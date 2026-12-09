@@ -13,6 +13,9 @@
  */
 package io.trino.spi.predicate;
 
+import io.trino.spi.block.Block;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
 import io.trino.spi.type.ArrayType;
@@ -27,6 +30,8 @@ import io.trino.spi.type.TypeOperators;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Optional;
+import java.util.stream.LongStream;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.block.MapValueBuilder.buildMapValue;
@@ -66,11 +71,13 @@ import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_PICOS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_SECONDS;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static io.trino.spi.type.TypeUtils.writeNativeValues;
 import static io.trino.spi.type.UuidType.UUID;
 import static io.trino.spi.type.UuidType.javaUuidToTrinoUuid;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static java.lang.Double.doubleToRawLongBits;
 import static java.lang.Double.longBitsToDouble;
 import static java.lang.Float.floatToIntBits;
 import static java.lang.Float.floatToRawIntBits;
@@ -150,6 +157,25 @@ public class TestValueSet
                 .as("ValueSet.copyOf %s with non-null values and a null value", type)
                 .isInstanceOf(NullPointerException.class)
                 .hasMessage("value is null");
+
+        assertThatThrownBy(() -> ValueSet.copyOf(type, writeNativeValues(type, asList(exampleValueA, exampleValueB, null, exampleValueC))))
+                .as("ValueSet.copyOf %s with a block of non-null values and a null value", type)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("values contain null");
+
+        List<Object> values = List.of(exampleValueC, exampleValueA, exampleValueB, exampleValueA, exampleValueC);
+        assertThat(ValueSet.copyOf(type, writeNativeValues(type, values)))
+                .as("ValueSet.copyOf %s with a block", type)
+                .isEqualTo(ValueSet.copyOf(type, values));
+
+        Block dictionaryBlock = DictionaryBlock.create(5, writeNativeValues(type, List.of(exampleValueA, exampleValueB, exampleValueC)), new int[] {2, 0, 1, 0, 2});
+        assertThat(ValueSet.copyOf(type, dictionaryBlock))
+                .as("ValueSet.copyOf %s with a dictionary block", type)
+                .isEqualTo(ValueSet.copyOf(type, values));
+
+        assertThat(ValueSet.copyOf(type, writeNativeValues(type, List.of())))
+                .as("ValueSet.copyOf %s with an empty block", type)
+                .isEqualTo(ValueSet.none(type));
     }
 
     private static SqlRow rowValue(RowType rowType, long first, String second)
@@ -166,6 +192,24 @@ public class TestValueSet
             BIGINT.writeLong(keyBuilder, key);
             VARCHAR.writeSlice(valueBuilder, utf8Slice(value));
         });
+    }
+
+    @Test
+    public void testCopyOfBlockDoesNotRetainBlock()
+    {
+        testCopyOfBlockDoesNotRetainBlock(BIGINT, LongStream.range(0, 10_000).boxed().toList());
+        testCopyOfBlockDoesNotRetainBlock(DOUBLE, LongStream.range(0, 10_000).mapToObj(value -> (double) value).toList());
+        testCopyOfBlockDoesNotRetainBlock(VARCHAR, LongStream.range(0, 10_000).mapToObj(value -> utf8Slice("value " + value)).toList());
+        testCopyOfBlockDoesNotRetainBlock(TIMESTAMP_PICOS, LongStream.range(0, 10_000).mapToObj(value -> new LongTimestamp(value, 0)).toList());
+    }
+
+    private static void testCopyOfBlockDoesNotRetainBlock(Type type, List<?> dictionaryValues)
+    {
+        Block dictionary = writeNativeValues(type, dictionaryValues);
+        Block values = DictionaryBlock.create(3, dictionary, new int[] {7, 3, 7});
+        assertThat(ValueSet.copyOf(type, values).getRetainedSizeInBytes())
+                .as("ValueSet.copyOf %s retained size", type)
+                .isLessThan(dictionary.getRetainedSizeInBytes() / 10);
     }
 
     @Test
@@ -194,6 +238,10 @@ public class TestValueSet
         // ValueSet.copyOf with NaN first, in case the method has a special treatment for first value
         assertThat(ValueSet.copyOf(DOUBLE, List.of(Double.NaN, 42., 123., 127.)).containsValue(Double.NaN))
                 .isTrue();
+
+        // ValueSet.copyOf with a block with different NaNs
+        assertThat(ValueSet.copyOf(DOUBLE, new LongArrayBlock(4, Optional.empty(), new long[] {doubleToRawLongBits(42.), 0x7FF8123412341234L, doubleToRawLongBits(123.), doubleToRawLongBits(Double.NaN)})))
+                .isEqualTo(ValueSet.copyOf(DOUBLE, List.of(42., 123., Double.NaN)));
     }
 
     @Test
@@ -222,6 +270,24 @@ public class TestValueSet
         // ValueSet.copyOf with NaN first, in case the method has a special treatment for first value
         assertThat(ValueSet.copyOf(REAL, List.of(real(Float.NaN), real(42), real(123), real(127))).containsValue(real(Float.NaN)))
                 .isTrue();
+
+        // ValueSet.copyOf with a block with different NaNs
+        assertThat(ValueSet.copyOf(REAL, writeNativeValues(REAL, List.of(real(42), 0x7FC01234L, real(123), real(Float.NaN)))))
+                .isEqualTo(ValueSet.copyOf(REAL, List.of(real(42), real(123), real(Float.NaN))));
+    }
+
+    @Test
+    public void testNumberNaNOnCreate()
+    {
+        TrinoNumber nan = TrinoNumber.from(new TrinoNumber.NotANumber());
+
+        // ValueSet.copyOf with NaN
+        assertThat(ValueSet.copyOf(NUMBER, List.of(TrinoNumber.from(ONE), nan, TrinoNumber.from(TEN))).containsValue(nan))
+                .isTrue();
+
+        // ValueSet.copyOf with a block with NaN
+        assertThat(ValueSet.copyOf(NUMBER, writeNativeValues(NUMBER, List.of(TrinoNumber.from(ONE), nan, TrinoNumber.from(TEN), nan))))
+                .isEqualTo(ValueSet.copyOf(NUMBER, List.of(TrinoNumber.from(ONE), TrinoNumber.from(TEN), nan)));
     }
 
     private static long real(float value)

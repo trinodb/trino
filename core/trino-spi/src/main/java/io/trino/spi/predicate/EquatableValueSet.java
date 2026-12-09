@@ -115,6 +115,15 @@ public class EquatableValueSet
                 .collect(toLinkedSet()), false);
     }
 
+    static EquatableValueSet copyOf(Type type, Block values)
+    {
+        Set<ValueEntry> entries = new LinkedHashSet<>();
+        for (int position = 0; position < values.getPositionCount(); position++) {
+            entries.add(new ValueEntry(type, values.getSingleValueBlock(position)));
+        }
+        return new EquatableValueSet(type, true, entries, false);
+    }
+
     @JsonProperty
     @Override
     public Type getType()
