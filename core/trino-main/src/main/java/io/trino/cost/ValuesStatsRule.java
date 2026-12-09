@@ -18,11 +18,8 @@ import io.trino.cost.ComposableStatsCalculator.Rule;
 import io.trino.cost.StatsCalculator.Context;
 import io.trino.matching.Pattern;
 import io.trino.spi.block.SqlRow;
-import io.trino.spi.type.CharType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
-import io.trino.spi.type.VarbinaryType;
-import io.trino.spi.type.VarcharType;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Row;
 import io.trino.sql.planner.Symbol;
@@ -39,6 +36,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.spi.statistics.StatsUtil.toStatsRepresentation;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
+import static io.trino.sql.analyzer.ExpressionAnalyzer.isStringType;
 import static io.trino.sql.planner.plan.Patterns.values;
 import static io.trino.type.UnknownType.UNKNOWN;
 import static java.util.stream.Collectors.toList;
@@ -126,7 +124,7 @@ public class ValuesStatsRule
                 .setLowValue(lowValue)
                 .setHighValue(highValue)
                 .setDistinctValuesCount(distinctValuesCount);
-        if (type instanceof VarcharType || type instanceof CharType || type instanceof VarbinaryType) {
+        if (isStringType(type)) {
             statistics.setAverageRowSize(nonNullValues.stream()
                     .mapToInt(value -> ((Slice) value).length())
                     .average()

@@ -15,6 +15,7 @@ package io.trino.cost;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
+import io.airlift.slice.Slice;
 import io.trino.Session;
 import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.type.BigintType;
@@ -44,6 +45,7 @@ import static io.trino.spi.function.OperatorType.MULTIPLY;
 import static io.trino.spi.function.OperatorType.NEGATION;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.statistics.StatsUtil.toStatsRepresentation;
+import static io.trino.sql.analyzer.ExpressionAnalyzer.isStringType;
 import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
 import static io.trino.util.MoreMath.max;
 import static io.trino.util.MoreMath.min;
@@ -109,6 +111,9 @@ public class ScalarStatsCalculator
             if (doubleValue.isPresent()) {
                 estimate.setLowValue(doubleValue.orElseThrow());
                 estimate.setHighValue(doubleValue.orElseThrow());
+            }
+            if (isStringType(type)) {
+                estimate.setAverageRowSize(((Slice) value).length());
             }
             return estimate.build();
         }
