@@ -503,6 +503,7 @@ public final class AstTraversal
             case SetSession node -> {
                 action.accept(node.getValue());
             }
+            case SetCollation node -> node.getCollation().ifPresent(action);
             case ShowStats node -> {
                 action.accept(node.getRelation());
             }

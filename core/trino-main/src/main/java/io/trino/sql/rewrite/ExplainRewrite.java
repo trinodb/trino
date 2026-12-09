@@ -109,6 +109,10 @@ public final class ExplainRewrite
         private Statement rewriteExplainAnalyze(ExplainAnalyze node)
         {
             Statement statement = process(node.getStatement());
+            if (statement == node.getStatement()) {
+                // the user's own query, so it keeps the SQL-session collation of the user's queries
+                return node;
+            }
             return new ExplainAnalyze(node.getLocation().orElseThrow(), statement, node.isVerbose());
         }
 

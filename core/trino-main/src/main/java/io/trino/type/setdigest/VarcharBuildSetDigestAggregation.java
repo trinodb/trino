@@ -34,7 +34,7 @@ import static io.trino.type.collation.CollationRegistry.collationRegistry;
 
 /// `make_set_digest` over character strings. A set holds strings that are distinct under their
 /// collation, so the function compares them: the analyzer determines their collation, as for a
-/// comparison, and the digest adds each string's collation key.
+/// comparison, including a SQL-session collation, and the digest adds each string's collation key.
 @AggregationFunction("make_set_digest")
 public final class VarcharBuildSetDigestAggregation
 {

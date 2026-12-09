@@ -277,6 +277,7 @@ import io.trino.sql.tree.Select;
 import io.trino.sql.tree.SelectItem;
 import io.trino.sql.tree.SessionProperty;
 import io.trino.sql.tree.SetAuthorizationStatement;
+import io.trino.sql.tree.SetCollation;
 import io.trino.sql.tree.SetColumnType;
 import io.trino.sql.tree.SetDefaultValue;
 import io.trino.sql.tree.SetPath;
@@ -1970,6 +1971,19 @@ class AstBuilder
             timeZone = Optional.of((Expression) visit(context.expression()));
         }
         return new SetTimeZone(getLocation(context), timeZone);
+    }
+
+    @Override
+    public Node visitSetCollation(SqlBaseParser.SetCollationContext context)
+    {
+        Expression collation = context.collation != null ? (Identifier) visit(context.collation) : (Expression) visit(context.expression());
+        return new SetCollation(getLocation(context), Optional.of(collation));
+    }
+
+    @Override
+    public Node visitSetNoCollation(SqlBaseParser.SetNoCollationContext context)
+    {
+        return new SetCollation(getLocation(context), Optional.empty());
     }
 
     // ***************** boolean expressions ******************

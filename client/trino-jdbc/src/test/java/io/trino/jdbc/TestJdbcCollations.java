@@ -23,6 +23,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
 import java.sql.ParameterMetaData;
 import java.sql.PreparedStatement;
@@ -36,6 +37,7 @@ import java.util.List;
 
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.lang.String.format;
+import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -104,6 +106,127 @@ public class TestJdbcCollations
         finally {
             drop(table);
             drop(table + "_pad");
+        }
+    }
+
+    @Test
+    public void testPreparedStatementKeepsSessionCollation()
+            throws Exception
+    {
+        testPreparedStatementKeepsSessionCollation(false);
+        testPreparedStatementKeepsSessionCollation(true);
+    }
+
+    private void testPreparedStatementKeepsSessionCollation(boolean explicitPrepare)
+            throws Exception
+    {
+        String table = "test_prepared_session_collation_" + randomNameSuffix();
+        try (Connection connection = createConnection(explicitPrepare);
+                Statement statement = connection.createStatement()) {
+            statement.execute(format("CREATE TABLE %s (id integer, name varchar)", table));
+            statement.execute("SET COLLATION unicode_ci");
+            // any statement can be prepared under the session collation
+            try (PreparedStatement insert = connection.prepareStatement(format("INSERT INTO %s VALUES (?, ?)", table))) {
+                insert.setInt(1, 1);
+                insert.setString(2, "alice");
+                assertThat(insert.executeUpdate()).isEqualTo(1);
+            }
+            try (PreparedStatement query = connection.prepareStatement(format("SELECT count(*) FROM %s WHERE name = ?", table))) {
+                query.setString(1, "ALICE");
+                assertThat(count(query)).isEqualTo(1);
+                statement.execute("SET NO COLLATION");
+                // a statement the driver prepared keeps the collation it was prepared in, as does
+                // its metadata; one it executes at once uses the current one
+                assertThat(count(query)).isEqualTo(explicitPrepare ? 1 : 0);
+                assertThat(query.getMetaData().getColumnCount()).isEqualTo(1);
+                assertThat(query.getParameterMetaData().getParameterCount()).isEqualTo(1);
+            }
+        }
+        finally {
+            drop(table);
+        }
+    }
+
+    @Test
+    public void testMetadataIgnoresSessionCollation()
+            throws Exception
+    {
+        String table = "test_metadata_collation_" + randomNameSuffix();
+        try (Connection connection = createConnection(false);
+                Statement statement = connection.createStatement()) {
+            statement.execute(format("CREATE TABLE %s (name varchar)", table));
+            statement.execute("SET COLLATION unicode_ci");
+            // the metadata calls match names as stored, with patterns and exact names
+            DatabaseMetaData metaData = connection.getMetaData();
+            try (ResultSet tables = metaData.getTables("memory", "default", table.substring(0, 20) + "%", null)) {
+                assertThat(tables.next()).isTrue();
+                assertThat(tables.getString("TABLE_NAME")).isEqualTo(table);
+            }
+            try (ResultSet tables = metaData.getTables("memory", "default", table.toUpperCase(ENGLISH), null)) {
+                assertThat(tables.next()).isFalse();
+            }
+            try (ResultSet columns = metaData.getColumns("memory", "default", table, "NAME")) {
+                assertThat(columns.next()).isFalse();
+            }
+            try (ResultSet columns = metaData.getColumns("memory", "default", table, "name")) {
+                assertThat(columns.next()).isTrue();
+            }
+            // a query over the metadata tables uses the session collation
+            try (ResultSet tables = statement.executeQuery(format("SELECT count(*) FROM system.jdbc.tables WHERE table_cat = 'memory' AND table_name = '%s'", table.toUpperCase(ENGLISH)))) {
+                assertThat(tables.next()).isTrue();
+                assertThat(tables.getLong(1)).isEqualTo(1);
+            }
+            // and the connection keeps it
+            try (ResultSet result = statement.executeQuery("SELECT 'a' = 'A'")) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getBoolean(1)).isTrue();
+            }
+        }
+        finally {
+            drop(table);
+        }
+    }
+
+    @Test
+    public void testSessionCollationInUrl()
+            throws Exception
+    {
+        // the collation connection property sets the initial SQL-session collation, as an
+        // unquoted, case-insensitive collation name with an optional pad attribute
+        String url = format("jdbc:trino://%s/memory/default?collation=UNICODE_CI_PAD", server.getAddress());
+        try (Connection connection = DriverManager.getConnection(url, "test", null);
+                Statement statement = connection.createStatement();
+                ResultSet result = statement.executeQuery("SELECT 'a' = 'A  '")) {
+            assertThat(result.next()).isTrue();
+            assertThat(result.getBoolean(1)).isTrue();
+        }
+    }
+
+    @Test
+    public void testSetCollationParameter()
+            throws Exception
+    {
+        testSetCollationParameter(false);
+        testSetCollationParameter(true);
+    }
+
+    private void testSetCollationParameter(boolean explicitPrepare)
+            throws Exception
+    {
+        try (Connection connection = createConnection(explicitPrepare);
+                Statement statement = connection.createStatement()) {
+            // the collation name can be bound, as a character string value
+            try (PreparedStatement setCollation = connection.prepareStatement("SET COLLATION ?")) {
+                // and is described as a string, before it is bound
+                assertThat(setCollation.getParameterMetaData().getParameterCount()).isEqualTo(1);
+                assertThat(setCollation.getParameterMetaData().getParameterTypeName(1)).isEqualTo("varchar");
+                setCollation.setString(1, "unicode_ci");
+                setCollation.execute();
+            }
+            try (ResultSet rs = statement.executeQuery("SELECT 'a' = 'A'")) {
+                assertThat(rs.next()).isTrue();
+                assertThat(rs.getBoolean(1)).isTrue();
+            }
         }
     }
 

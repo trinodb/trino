@@ -13,6 +13,7 @@
  */
 package io.trino.type.collation;
 
+import com.google.common.base.CharMatcher;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -34,6 +35,7 @@ import static com.google.common.base.Suppliers.memoize;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.spi.StandardErrorCode.COLLATION_NOT_FOUND;
 import static io.trino.spi.type.Collation.UCS_BASIC;
+import static java.util.Locale.ENGLISH;
 
 /// The built-in collation catalog: a fixed set of well-known collations.
 ///
@@ -87,6 +89,18 @@ public final class CollationRegistry
     public Collation getCollation(String name)
     {
         return findCollation(name).orElseThrow(() -> new TrinoException(COLLATION_NOT_FOUND, "Collation not found: " + name));
+    }
+
+    /// Resolves a collation as a client spells it: its name, in any case, with surrounding
+    /// white space ignored, as the `X-Trino-Collation` header and the JDBC `collation` property
+    /// carry it.
+    public Collation parseCollation(String value)
+    {
+        String name = CharMatcher.whitespace().trimFrom(value).toLowerCase(ENGLISH);
+        if (name.isEmpty()) {
+            throw new IllegalArgumentException("Collation is empty");
+        }
+        return getCollation(name);
     }
 
     public Optional<Collation> findCollation(String name)

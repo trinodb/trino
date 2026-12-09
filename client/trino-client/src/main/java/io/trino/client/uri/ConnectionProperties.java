@@ -122,6 +122,7 @@ final class ConnectionProperties
     public static final ConnectionProperty<String, LoggingLevel> HTTP_LOGGING_LEVEL = new HttpLoggingLevel();
     public static final ConnectionProperty<String, Map<String, String>> RESOURCE_ESTIMATES = new ResourceEstimates();
     public static final ConnectionProperty<String, List<String>> SQL_PATH = new SqlPath();
+    public static final ConnectionProperty<String, String> COLLATION = new Collation();
     public static final ConnectionProperty<String, Boolean> VALIDATE_CONNECTION = new ValidateConnection();
     public static final ConnectionProperty<String, Boolean> DISALLOW_LOCAL_REDIRECT = new LocalRedirectDisallowed();
     public static final ConnectionProperty<String, Boolean> LEGACY_SEND_CREDENTIALS_ON_ALL_REQUESTS = new LegacySendCredentialsOnAllRequests();
@@ -175,6 +176,7 @@ final class ConnectionProperties
             .add(SOCKS_PROXY)
             .add(SOURCE)
             .add(SQL_PATH)
+            .add(COLLATION)
             .add(SSL)
             .add(SSL_KEY_STORE_PASSWORD)
             .add(SSL_KEY_STORE_PATH)
@@ -348,6 +350,17 @@ final class ConnectionProperties
         public ApplicationNamePrefix()
         {
             super(PropertyName.APPLICATION_NAME_PREFIX, NOT_REQUIRED, ALLOWED, STRING_CONVERTER);
+        }
+    }
+
+    // the initial SQL-session collation: an unquoted, case-insensitive collation name, such as
+    // `unicode_ci_pad`
+    private static class Collation
+            extends AbstractConnectionProperty<String, String>
+    {
+        public Collation()
+        {
+            super(PropertyName.COLLATION, NOT_REQUIRED, ALLOWED, NON_EMPTY_STRING_CONVERTER);
         }
     }
 

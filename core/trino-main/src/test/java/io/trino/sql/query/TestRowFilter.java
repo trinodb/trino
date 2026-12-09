@@ -49,6 +49,7 @@ import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.PERMISSION_DENIED;
 import static io.trino.spi.StandardErrorCode.TYPE_MISMATCH;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
@@ -168,6 +169,29 @@ public class TestRowFilter
                 USER,
                 ViewExpression.builder().expression("NULL").build());
         assertThat(assertions.query("SELECT count(*) FROM orders")).matches("VALUES BIGINT '0'");
+    }
+
+    @Test
+    public void testFilterIgnoresSessionCollation()
+    {
+        // a row filter is analyzed without the SQL-session collation, so SET COLLATION does not
+        // widen it to strings equal under another collation
+        accessControl.reset();
+        accessControl.rowFilter(
+                new QualifiedObjectName(LOCAL_CATALOG, "tiny", "nation"),
+                USER,
+                ViewExpression.builder().expression("name = 'ALGERIA'").build());
+        Session caseInsensitive = Session.builder(SESSION)
+                .setCollation(Optional.of(collationRegistry().parseCollation("unicode_ci")))
+                .build();
+        assertThat(assertions.query(caseInsensitive, "SELECT nationkey FROM nation")).matches("VALUES BIGINT '0'");
+
+        accessControl.reset();
+        accessControl.rowFilter(
+                new QualifiedObjectName(LOCAL_CATALOG, "tiny", "nation"),
+                USER,
+                ViewExpression.builder().expression("name = 'algeria'").build());
+        assertThat(assertions.query(caseInsensitive, "SELECT count(*) FROM nation")).matches("VALUES BIGINT '0'");
     }
 
     @Test

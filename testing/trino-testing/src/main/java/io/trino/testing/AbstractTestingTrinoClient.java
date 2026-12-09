@@ -30,6 +30,7 @@ import io.trino.server.testing.TestingTrinoServer;
 import io.trino.spi.QueryId;
 import io.trino.spi.security.SelectedRole;
 import io.trino.spi.session.ResourceEstimates;
+import io.trino.spi.type.Collation;
 import io.trino.spi.type.Type;
 import okhttp3.OkHttpClient;
 import org.intellij.lang.annotations.Language;
@@ -166,6 +167,7 @@ public abstract class AbstractTestingTrinoClient<T>
                 .catalog(session.getCatalog().orElse(null))
                 .schema(session.getSchema().orElse(null))
                 .path(Splitter.on(",").splitToList(session.getPath().getRawPath()))
+                .collation(session.getCollation().map(Collation::name))
                 .timeZone(session.getTimeZoneKey().getZoneId())
                 .locale(session.getLocale())
                 .resourceEstimates(resourceEstimates.buildOrThrow())

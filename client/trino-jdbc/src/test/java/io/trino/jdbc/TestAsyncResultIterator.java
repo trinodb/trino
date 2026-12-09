@@ -348,6 +348,18 @@ class TestAsyncResultIterator
         }
 
         @Override
+        public Optional<String> getSetCollation()
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean isResetCollation()
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
         public Set<ClientSelectedRole> getSetOriginalRoles()
         {
             throw new UnsupportedOperationException();

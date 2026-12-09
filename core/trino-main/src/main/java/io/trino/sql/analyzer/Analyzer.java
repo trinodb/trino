@@ -92,7 +92,10 @@ public class Analyzer
     {
         Statement rewrittenStatement = statementRewrite.rewrite(analyzerFactory, session, statement, parameters, parameterLookup, warningCollector, planOptimizersStatsCollector);
         Analysis analysis = new Analysis(rewrittenStatement, parameterLookup, queryType);
-        StatementAnalyzer analyzer = statementAnalyzerFactory.createStatementAnalyzer(analysis, session, warningCollector, CorrelationSupport.ALLOWED);
+        // a statement such as SHOW TABLES is rewritten to a query of the system's own, whose
+        // comparisons do not follow the SQL-session collation of the user's queries
+        Session analysisSession = rewrittenStatement == statement ? session : session.withoutCollation();
+        StatementAnalyzer analyzer = statementAnalyzerFactory.createStatementAnalyzer(analysis, analysisSession, warningCollector, CorrelationSupport.ALLOWED);
 
         try (var _ = scopedSpan(tracer, "analyze")) {
             analyzer.analyze(rewrittenStatement);

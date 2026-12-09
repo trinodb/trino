@@ -30,6 +30,8 @@ record QueryResultsResponse(
         Optional<String> setPath,
         Optional<String> setAuthorizationUser,
         boolean resetAuthorizationUser,
+        Optional<String> setCollation,
+        boolean resetCollation,
         Set<SelectedRole> setOriginalRoles,
         Map<String, String> setSessionProperties,
         Set<String> resetSessionProperties,
@@ -48,6 +50,7 @@ record QueryResultsResponse(
         requireNonNull(setSchema, "setSchema is null");
         requireNonNull(setPath, "setPath is null");
         requireNonNull(setAuthorizationUser, "setAuthorizationUser is null");
+        requireNonNull(setCollation, "setCollation is null");
         requireNonNull(setOriginalRoles, "setOriginalRoles is null");
         requireNonNull(setSessionProperties, "setSessionProperties is null");
         requireNonNull(resetSessionProperties, "resetSessionProperties is null");
