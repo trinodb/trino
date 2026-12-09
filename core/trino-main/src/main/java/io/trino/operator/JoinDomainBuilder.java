@@ -14,10 +14,10 @@
 package io.trino.operator;
 
 import com.google.common.base.Throwables;
-import com.google.common.collect.ImmutableList;
 import io.airlift.units.DataSize;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
@@ -37,9 +37,9 @@ import static io.trino.operator.AppendOnlyVariableWidthData.getChunkOffset;
 import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FLAT;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.BLOCK_BUILDER;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FLAT_RETURN;
-import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.predicate.Range.range;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -47,7 +47,6 @@ import static io.trino.spi.type.NumberType.NUMBER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
-import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static java.lang.Math.multiplyExact;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static java.util.Objects.requireNonNull;
@@ -125,9 +124,7 @@ public class JoinDomainBuilder
         // Skipping REAL, DOUBLE and NUMBER in collectMinMaxValues to avoid dealing with NaN values
         this.collectMinMax = minMaxEnabled && type.isOrderable() && type != REAL && type != DOUBLE && type != NUMBER;
 
-        MethodHandle readOperator = typeOperators.getReadValueOperator(type, simpleConvention(NULLABLE_RETURN, FLAT));
-        readOperator = readOperator.asType(readOperator.type().changeReturnType(Object.class));
-        this.readFlat = readOperator;
+        this.readFlat = typeOperators.getReadValueOperator(type, simpleConvention(BLOCK_BUILDER, FLAT));
         this.writeFlat = typeOperators.getReadValueOperator(type, simpleConvention(FLAT_RETURN, VALUE_BLOCK_POSITION_NOT_NULL));
 
         this.hashFlat = typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, FLAT));
@@ -295,13 +292,13 @@ public class JoinDomainBuilder
     public Domain build()
     {
         if (collectDistinctValues) {
-            ImmutableList.Builder<Object> values = ImmutableList.builder();
+            BlockBuilder distinctValues = type.createBlockBuilder(null, distinctSize);
             for (int i = 0; i < distinctCapacity; i++) {
                 if (distinctControl[i] != 0) {
-                    values.add(readValueToObject(i));
+                    writeValue(i, distinctValues);
                 }
             }
-            return Domain.create(ValueSet.copyOf(type, values.build()), nullAllowed);
+            return Domain.create(ValueSet.copyOf(type, distinctValues.build()), nullAllowed);
         }
         if (collectMinMax) {
             if (minValue == null) {
@@ -520,7 +517,7 @@ public class JoinDomainBuilder
         return bucket * distinctRecordSize;
     }
 
-    private Object readValueToObject(int position)
+    private void writeValue(int position, BlockBuilder blockBuilder)
     {
         int recordOffset = getRecordOffset(position);
 
@@ -532,11 +529,12 @@ public class JoinDomainBuilder
                 variableChunkOffset = getChunkOffset(distinctRecords, recordOffset);
             }
 
-            return (Object) readFlat.invokeExact(
+            readFlat.invokeExact(
                     distinctRecords,
                     recordOffset + distinctRecordValueOffset,
                     variableWidthChunk,
-                    variableChunkOffset);
+                    variableChunkOffset,
+                    blockBuilder);
         }
         catch (Throwable throwable) {
             Throwables.throwIfUnchecked(throwable);
@@ -546,7 +544,9 @@ public class JoinDomainBuilder
 
     private ValueBlock readValueToBlock(int position)
     {
-        return writeNativeValue(type, readValueToObject(position));
+        BlockBuilder blockBuilder = type.createBlockBuilder(null, 1);
+        writeValue(position, blockBuilder);
+        return blockBuilder.buildValueBlock();
     }
 
     private long valueHashCode(byte[] values, int position)

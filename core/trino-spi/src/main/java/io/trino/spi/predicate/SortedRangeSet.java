@@ -233,7 +233,7 @@ public final class SortedRangeSet
         }
         Block block = blockBuilder.build();
 
-        return fromUnorderedValuesBlock(type, block);
+        return copyOfUnorderedValues(type, block);
     }
 
     static SortedRangeSet of(Type type, Collection<?> values)
@@ -269,13 +269,31 @@ public final class SortedRangeSet
         }
         Block block = blockBuilder.build();
 
-        return fromUnorderedValuesBlock(type, block);
+        return copyOfUnorderedValues(type, block);
     }
 
-    private static SortedRangeSet fromUnorderedValuesBlock(Type type, Block block)
+    /// Provided non-null values, which must not be NaN, are unioned together to form the SortedRangeSet.
+    static SortedRangeSet copyOfUnorderedValues(Type type, Block block)
     {
-        checkArgument(!isDirectLongComparisonValidType(type), "Unexpected type in generic builder: %s", type);
-        checkArgument(!isSliceOrderedType(type), "Unexpected type in generic builder: %s", type);
+        if (block.getPositionCount() == 0) {
+            return none(type);
+        }
+        if (isDirectLongComparisonValidType(type)) {
+            long[] values = new long[block.getPositionCount()];
+            for (int position = 0; position < block.getPositionCount(); position++) {
+                values[position] = type.getLong(block, position);
+            }
+            Arrays.sort(values);
+            return fromOrderedLongValues(type, values);
+        }
+        if (isSliceOrderedType(type)) {
+            Slice[] values = new Slice[block.getPositionCount()];
+            for (int position = 0; position < block.getPositionCount(); position++) {
+                values[position] = type.getSlice(block, position);
+            }
+            Arrays.sort(values);
+            return fromOrderedSliceValues(type, values);
+        }
 
         // choice of placing unordered values first or last does not matter for this code
         MethodHandle comparisonOperator = TUPLE_DOMAIN_TYPE_OPERATORS.getComparisonUnorderedLastOperator(type, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION, BLOCK_POSITION));
@@ -304,10 +322,19 @@ public final class SortedRangeSet
             dictionaryIndex++;
         }
 
+        // point the dictionary at a copy of the distinct values
+        int distinctCount = dictionaryIndex / 2;
+        int[] distinctPositions = new int[distinctCount];
+        for (int i = 0; i < distinctCount; i++) {
+            distinctPositions[i] = dictionary[2 * i];
+            dictionary[2 * i] = i;
+            dictionary[2 * i + 1] = i;
+        }
+
         return new SortedRangeSet(
                 type,
                 allInclusive(dictionaryIndex),
-                DictionaryBlock.create(dictionaryIndex, block, dictionary),
+                DictionaryBlock.create(dictionaryIndex, block.copyPositions(distinctPositions, 0, distinctCount), dictionary),
                 DISCRETE);
     }
 

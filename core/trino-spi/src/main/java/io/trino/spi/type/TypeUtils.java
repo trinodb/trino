@@ -19,6 +19,7 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ValueBlock;
 import jakarta.annotation.Nullable;
 
+import java.util.Collection;
 import java.util.function.Predicate;
 
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -71,6 +72,15 @@ public final class TypeUtils
     {
         BlockBuilder blockBuilder = type.createBlockBuilder(null, 1);
         writeNativeValue(type, blockBuilder, value);
+        return blockBuilder.buildValueBlock();
+    }
+
+    public static ValueBlock writeNativeValues(Type type, Collection<?> values)
+    {
+        BlockBuilder blockBuilder = type.createBlockBuilder(null, values.size());
+        for (Object value : values) {
+            writeNativeValue(type, blockBuilder, value);
+        }
         return blockBuilder.buildValueBlock();
     }
 
