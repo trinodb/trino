@@ -235,6 +235,8 @@ public class FailedDispatchQuery
                 Optional.empty(),
                 Optional.empty(),
                 false,
+                Optional.empty(),
+                false,
                 ImmutableSet.of(),
                 ImmutableMap.of(),
                 ImmutableSet.of(),

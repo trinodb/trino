@@ -118,6 +118,7 @@ public class TrinoConnection
     private final AtomicReference<String> catalog = new AtomicReference<>();
     private final AtomicReference<String> schema = new AtomicReference<>();
     private final AtomicReference<List<String>> path = new AtomicReference<>(ImmutableList.of());
+    private final AtomicReference<String> collation = new AtomicReference<>();
     private final AtomicReference<String> authorizationUser = new AtomicReference<>();
     private final Set<ClientSelectedRole> originalRoles = ConcurrentHashMap.newKeySet();
     private final AtomicReference<ZoneId> timeZoneId = new AtomicReference<>();
@@ -159,6 +160,7 @@ public class TrinoConnection
         uri.getSchema().ifPresent(schema::set);
         uri.getCatalog().ifPresent(catalog::set);
         uri.getPath().ifPresent(path::set);
+        uri.getCollation().ifPresent(collation::set);
         this.user = uri.getUser();
         this.sessionUser.set(uri.getSessionUser());
         this.applicationNamePrefix = uri.getApplicationNamePrefix();
@@ -893,7 +895,7 @@ public class TrinoConnection
                 readOnly.get() ? "ONLY" : "WRITE");
     }
 
-    StatementClient startQuery(String sql, Map<String, String> sessionPropertiesOverride)
+    StatementClient startQuery(String sql, Map<String, String> sessionPropertiesOverride, boolean withoutCollation)
     {
         String source = getActualSource();
 
@@ -920,6 +922,7 @@ public class TrinoConnection
                 .catalog(catalog.get())
                 .schema(schema.get())
                 .path(path.get())
+                .collation(withoutCollation ? Optional.empty() : Optional.ofNullable(collation.get()))
                 .timeZone(timeZoneId.get())
                 .locale(locale.get())
                 .properties(ImmutableMap.copyOf(allProperties))
@@ -947,6 +950,10 @@ public class TrinoConnection
         client.getSetCatalog().ifPresent(catalog::set);
         client.getSetSchema().ifPresent(schema::set);
         client.getSetPath().ifPresent(path::set);
+        client.getSetCollation().ifPresent(collation::set);
+        if (client.isResetCollation()) {
+            collation.set(null);
+        }
 
         if (client.getSetAuthorizationUser().isPresent()) {
             authorizationUser.set(client.getSetAuthorizationUser().get());

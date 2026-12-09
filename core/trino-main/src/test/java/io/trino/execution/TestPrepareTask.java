@@ -34,6 +34,7 @@ import io.trino.sql.tree.NodeLocation;
 import io.trino.sql.tree.Prepare;
 import io.trino.sql.tree.QualifiedName;
 import io.trino.sql.tree.Query;
+import io.trino.sql.tree.ShowCatalogs;
 import io.trino.sql.tree.Statement;
 import io.trino.transaction.TransactionManager;
 import org.junit.jupiter.api.AfterAll;
@@ -62,6 +63,7 @@ import static io.trino.testing.TestingSession.testSession;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.transaction.InMemoryTransactionManager.createTestTransactionManager;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -111,6 +113,28 @@ public class TestPrepareTask
         assertTrinoExceptionThrownBy(() -> executePrepare("my_query", statement, sqlString, TEST_SESSION))
                 .hasErrorCode(NOT_SUPPORTED)
                 .hasMessage("Invalid statement type for prepared statement: EXECUTE");
+    }
+
+    @Test
+    public void testPrepareRecordsSessionCollation()
+    {
+        Session session = testSessionBuilder()
+                .setCollation(Optional.of(collationRegistry().parseCollation("unicode_ci")))
+                .build();
+        Query query = simpleQuery(selectList(new AllColumns()), table(QualifiedName.of("foo")));
+        Map<String, String> statements = executePrepare("my_query", query, "PREPARE my_query FROM SELECT * FROM foo", session);
+        assertThat(statements).isEqualTo(ImmutableMap.of("my_query", "$collation=unicode_ci;SELECT *\nFROM\n  foo\n"));
+        assertThat(StoredPreparedStatement.parse(statements.get("my_query")))
+                .isEqualTo(new StoredPreparedStatement("SELECT *\nFROM\n  foo\n", Optional.of("unicode_ci")));
+
+        // the collation is recorded beside the statement, so any statement can be prepared with it
+        Statement show = new ShowCatalogs(new NodeLocation(1, 1), Optional.empty(), Optional.empty());
+        assertThat(executePrepare("my_statement", show, "PREPARE my_statement FROM SHOW CATALOGS", session))
+                .isEqualTo(ImmutableMap.of("my_statement", "$collation=unicode_ci;SHOW CATALOGS"));
+
+        // a statement prepared without one is stored as its SQL
+        assertThat(executePrepare("my_query", query, "PREPARE my_query FROM SELECT * FROM foo", TEST_SESSION))
+                .isEqualTo(ImmutableMap.of("my_query", "SELECT *\nFROM\n  foo\n"));
     }
 
     private Map<String, String> executePrepare(String statementName, Statement statement, String sqlString, Session session)

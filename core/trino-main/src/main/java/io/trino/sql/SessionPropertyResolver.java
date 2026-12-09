@@ -20,6 +20,7 @@ import com.google.inject.Inject;
 import io.trino.Session;
 import io.trino.execution.QueryPreparer.PreparedQuery;
 import io.trino.execution.SessionPropertyEvaluator;
+import io.trino.execution.StoredPreparedStatement;
 import io.trino.security.AccessControl;
 import io.trino.security.SecurityContext;
 import io.trino.sql.tree.Expression;
@@ -34,6 +35,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -41,6 +43,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static io.trino.execution.ParameterExtractor.bindParameters;
 import static io.trino.spi.StandardErrorCode.INVALID_SESSION_PROPERTY;
 import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static java.util.Objects.requireNonNull;
 
 public class SessionPropertyResolver
@@ -57,10 +60,29 @@ public class SessionPropertyResolver
 
     public SessionPropertiesApplier getSessionPropertiesApplier(PreparedQuery preparedQuery)
     {
+        // an executed prepared statement keeps the SQL-session collation it was prepared in
+        SessionPropertiesApplier collation = preparedQuery.getPrepareSql().isPresent()
+                ? session -> withPreparedSessionCollation(session, preparedQuery.getPreparedSessionCollation())
+                : session -> session;
         if (!(preparedQuery.getStatement() instanceof Query queryStatement)) {
-            return session -> session;
+            return collation;
         }
-        return session -> prepareSession(session, queryStatement.getSessionProperties(), bindParameters(preparedQuery.getStatement(), preparedQuery.getParameters()));
+        return session -> prepareSession(collation.apply(session), queryStatement.getSessionProperties(), bindParameters(preparedQuery.getStatement(), preparedQuery.getParameters()));
+    }
+
+    /// The session a prepared statement is described in: the SQL-session collation it was prepared
+    /// in, as executing it uses. Its `WITH SESSION` clause is not applied, as the parameters it may
+    /// take have no values.
+    public SessionPropertiesApplier getDescribedSessionPropertiesApplier(StoredPreparedStatement preparedStatement)
+    {
+        return session -> withPreparedSessionCollation(session, preparedStatement.sessionCollation());
+    }
+
+    // The session with a prepared statement's collation in place of its own. Any user may set
+    // any collation, so restoring one grants nothing and is not checked.
+    private static Session withPreparedSessionCollation(Session session, Optional<String> preparedCollation)
+    {
+        return session.withCollation(preparedCollation.map(collationRegistry()::parseCollation));
     }
 
     private Session prepareSession(Session session, List<SessionProperty> sessionProperties, Map<NodeRef<Parameter>, Expression> parameters)

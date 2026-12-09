@@ -17,6 +17,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.inject.Inject;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.spi.TrinoException;
+import io.trino.spi.type.Collation;
 import io.trino.sql.parser.SqlParser;
 import io.trino.sql.tree.Deallocate;
 import io.trino.sql.tree.Execute;
@@ -25,6 +26,7 @@ import io.trino.sql.tree.Prepare;
 import io.trino.sql.tree.Statement;
 
 import java.util.List;
+import java.util.Optional;
 
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
@@ -62,8 +64,10 @@ public class PrepareTask
             throw new TrinoException(NOT_SUPPORTED, "Invalid statement type for prepared statement: " + type);
         }
 
+        // the statement keeps the SQL-session collation it is prepared in
         String sql = getFormattedSql(statement, sqlParser);
-        stateMachine.addPreparedStatement(prepare.getName().getValue(), sql);
+        Optional<String> sessionCollation = stateMachine.getSession().getCollation().map(Collation::name);
+        stateMachine.addPreparedStatement(prepare.getName().getValue(), new StoredPreparedStatement(sql, sessionCollation).format());
         return immediateVoidFuture();
     }
 }

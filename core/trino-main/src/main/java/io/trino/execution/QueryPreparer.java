@@ -30,6 +30,7 @@ import io.trino.sql.tree.Statement;
 import java.util.List;
 import java.util.Optional;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.execution.ParameterExtractor.getParameterCount;
 import static io.trino.spi.StandardErrorCode.INVALID_PARAMETER_USAGE;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
@@ -60,8 +61,11 @@ public class QueryPreparer
     {
         Statement statement = wrappedStatement;
         Optional<String> prepareSql = Optional.empty();
+        Optional<String> preparedSessionCollation = Optional.empty();
         if (statement instanceof Execute executeStatement) {
-            prepareSql = Optional.of(session.getPreparedStatementFromExecute(executeStatement));
+            StoredPreparedStatement prepared = session.getStoredPreparedStatement(executeStatement.getName().getValue());
+            prepareSql = Optional.of(prepared.sql());
+            preparedSessionCollation = prepared.sessionCollation();
             statement = sqlParser.createStatement(prepareSql.get());
         }
         else if (statement instanceof ExecuteImmediate executeImmediateStatement) {
@@ -86,7 +90,7 @@ public class QueryPreparer
         }
         validateParameters(statement, parameters);
 
-        return new PreparedQuery(statement, parameters, prepareSql);
+        return new PreparedQuery(statement, parameters, prepareSql, preparedSessionCollation);
     }
 
     private static void validateParameters(Statement node, List<Expression> parameterValues)
@@ -105,12 +109,15 @@ public class QueryPreparer
         private final Statement statement;
         private final List<Expression> parameters;
         private final Optional<String> prepareSql;
+        private final Optional<String> preparedSessionCollation;
 
-        public PreparedQuery(Statement statement, List<Expression> parameters, Optional<String> prepareSql)
+        public PreparedQuery(Statement statement, List<Expression> parameters, Optional<String> prepareSql, Optional<String> preparedSessionCollation)
         {
             this.statement = requireNonNull(statement, "statement is null");
             this.parameters = ImmutableList.copyOf(requireNonNull(parameters, "parameters is null"));
             this.prepareSql = requireNonNull(prepareSql, "prepareSql is null");
+            this.preparedSessionCollation = requireNonNull(preparedSessionCollation, "preparedSessionCollation is null");
+            checkArgument(prepareSql.isPresent() || preparedSessionCollation.isEmpty(), "only a prepared statement has a prepare-time collation");
         }
 
         public Statement getStatement()
@@ -126,6 +133,12 @@ public class QueryPreparer
         public Optional<String> getPrepareSql()
         {
             return prepareSql;
+        }
+
+        /// The SQL-session collation a prepared statement was prepared in, which executing it uses.
+        public Optional<String> getPreparedSessionCollation()
+        {
+            return preparedSessionCollation;
         }
     }
 }

@@ -468,6 +468,14 @@ public class Console
                 builder = builder.roles(ImmutableMap.of());
             }
 
+            // update the SQL-session collation if set or reset
+            if (query.getSetCollation().isPresent()) {
+                builder = builder.collation(query.getSetCollation());
+            }
+            if (query.isResetCollation()) {
+                builder = builder.collation(Optional.empty());
+            }
+
             // update session properties if present
             if (!query.getSetSessionProperties().isEmpty() || !query.getResetSessionProperties().isEmpty()) {
                 Map<String, String> sessionProperties = new HashMap<>(session.getProperties());

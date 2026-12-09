@@ -25,6 +25,7 @@ import io.trino.spi.security.BasicPrincipal;
 import io.trino.spi.security.Identity;
 import io.trino.spi.security.SelectedRole;
 import io.trino.spi.session.ResourceEstimates;
+import io.trino.spi.type.Collation;
 import io.trino.spi.type.TimeZoneKey;
 import io.trino.sql.SqlPath;
 import io.trino.transaction.TransactionId;
@@ -56,6 +57,7 @@ public final class SessionRepresentation
     private final Optional<String> catalog;
     private final Optional<String> schema;
     private final SqlPath path;
+    private final Optional<String> collation;
     private final Optional<String> traceToken;
     private final TimeZoneKey timeZoneKey;
     private final Locale locale;
@@ -90,6 +92,7 @@ public final class SessionRepresentation
             @JsonProperty("catalog") Optional<String> catalog,
             @JsonProperty("schema") Optional<String> schema,
             @JsonProperty("path") SqlPath path,
+            @JsonProperty("collation") Optional<String> collation,
             @JsonProperty("traceToken") Optional<String> traceToken,
             @JsonProperty("timeZoneKey") TimeZoneKey timeZoneKey,
             @JsonProperty("locale") Locale locale,
@@ -122,6 +125,7 @@ public final class SessionRepresentation
         this.catalog = requireNonNull(catalog, "catalog is null");
         this.schema = requireNonNull(schema, "schema is null");
         this.path = requireNonNull(path, "path is null");
+        this.collation = requireNonNull(collation, "collation is null");
         this.traceToken = requireNonNull(traceToken, "traceToken is null");
         this.timeZoneKey = requireNonNull(timeZoneKey, "timeZoneKey is null");
         this.locale = requireNonNull(locale, "locale is null");
@@ -239,6 +243,12 @@ public final class SessionRepresentation
     public SqlPath getPath()
     {
         return path;
+    }
+
+    @JsonProperty
+    public Optional<String> getCollation()
+    {
+        return collation;
     }
 
     @JsonProperty
@@ -381,6 +391,7 @@ public final class SessionRepresentation
                 catalog,
                 schema,
                 path,
+                collation.map(Collation::of),
                 traceToken,
                 timeZoneKey,
                 locale,

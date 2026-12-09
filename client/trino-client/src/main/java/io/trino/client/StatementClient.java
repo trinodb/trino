@@ -63,6 +63,11 @@ public interface StatementClient
 
     boolean isResetAuthorizationUser();
 
+    /// The SQL-session collation the statement set, in its SQL form.
+    Optional<String> getSetCollation();
+
+    boolean isResetCollation();
+
     Set<ClientSelectedRole> getSetOriginalRoles();
 
     Map<String, String> getSetSessionProperties();

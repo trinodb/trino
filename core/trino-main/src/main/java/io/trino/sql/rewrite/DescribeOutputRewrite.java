@@ -17,10 +17,12 @@ import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
 import io.trino.Session;
 import io.trino.client.ClientCapabilities;
+import io.trino.execution.StoredPreparedStatement;
 import io.trino.execution.querystats.PlanOptimizersStatsCollector;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.metadata.QualifiedObjectName;
 import io.trino.spi.type.FixedWidthType;
+import io.trino.sql.SessionPropertyResolver;
 import io.trino.sql.analyzer.Analysis;
 import io.trino.sql.analyzer.Analyzer;
 import io.trino.sql.analyzer.AnalyzerFactory;
@@ -67,11 +69,13 @@ public final class DescribeOutputRewrite
         implements StatementRewrite.Rewrite
 {
     private final SqlParser parser;
+    private final SessionPropertyResolver sessionPropertyResolver;
 
     @Inject
-    public DescribeOutputRewrite(SqlParser parser)
+    public DescribeOutputRewrite(SqlParser parser, SessionPropertyResolver sessionPropertyResolver)
     {
         this.parser = requireNonNull(parser, "parser is null");
+        this.sessionPropertyResolver = requireNonNull(sessionPropertyResolver, "sessionPropertyResolver is null");
     }
 
     @Override
@@ -84,7 +88,7 @@ public final class DescribeOutputRewrite
             WarningCollector warningCollector,
             PlanOptimizersStatsCollector planOptimizersStatsCollector)
     {
-        return new Rewriter(session, parser, analyzerFactory, parameters, parameterLookup, warningCollector, planOptimizersStatsCollector).process(node);
+        return new Rewriter(session, parser, sessionPropertyResolver, analyzerFactory, parameters, parameterLookup, warningCollector, planOptimizersStatsCollector).process(node);
     }
 
     private static final class Rewriter
@@ -103,6 +107,7 @@ public final class DescribeOutputRewrite
 
         private final Session session;
         private final SqlParser parser;
+        private final SessionPropertyResolver sessionPropertyResolver;
         private final AnalyzerFactory analyzerFactory;
         private final List<Expression> parameters;
         private final Map<NodeRef<Parameter>, Expression> parameterLookup;
@@ -112,6 +117,7 @@ public final class DescribeOutputRewrite
         public Rewriter(
                 Session session,
                 SqlParser parser,
+                SessionPropertyResolver sessionPropertyResolver,
                 AnalyzerFactory analyzerFactory,
                 List<Expression> parameters,
                 Map<NodeRef<Parameter>, Expression> parameterLookup,
@@ -120,6 +126,7 @@ public final class DescribeOutputRewrite
         {
             this.session = requireNonNull(session, "session is null");
             this.parser = requireNonNull(parser, "parser is null");
+            this.sessionPropertyResolver = requireNonNull(sessionPropertyResolver, "sessionPropertyResolver is null");
             this.analyzerFactory = requireNonNull(analyzerFactory, "analyzerFactory is null");
             this.parameters = parameters;
             this.parameterLookup = parameterLookup;
@@ -137,9 +144,22 @@ public final class DescribeOutputRewrite
 
         private Query rewriteDescribeOutput(DescribeOutput node)
         {
-            Statement statement = getStatement(node);
+            Statement statement;
+            Session describedSession;
+            switch (node.getTarget()) {
+                case PreparedStatement(Identifier name) -> {
+                    // a prepared statement is described in the SQL-session collation it is executed in
+                    StoredPreparedStatement preparedStatement = session.getStoredPreparedStatement(name.getValue());
+                    statement = parser.createStatement(preparedStatement.sql());
+                    describedSession = sessionPropertyResolver.getDescribedSessionPropertiesApplier(preparedStatement).apply(session);
+                }
+                case InlineQuery(Query query) -> {
+                    statement = query;
+                    describedSession = session;
+                }
+            }
 
-            Analyzer analyzer = analyzerFactory.createAnalyzer(session, parameters, parameterLookup, warningCollector, planOptimizersStatsCollector);
+            Analyzer analyzer = analyzerFactory.createAnalyzer(describedSession, parameters, parameterLookup, warningCollector, planOptimizersStatsCollector);
             Analysis analysis = analyzer.analyze(statement, DESCRIBE);
 
             Optional<Node> limit = Optional.empty();
@@ -148,14 +168,6 @@ public final class DescribeOutputRewrite
                 return EMPTY_OUTPUT;
             }
             return createDescribeOutputQuery(rows, limit);
-        }
-
-        private Statement getStatement(DescribeOutput node)
-        {
-            return switch (node.getTarget()) {
-                case PreparedStatement(Identifier name) -> parser.createStatement(session.getPreparedStatement(name.getValue()));
-                case InlineQuery(Query query) -> query;
-            };
         }
 
         private static Query createDescribeOutputQuery(Row[] rows, Optional<Node> limit)

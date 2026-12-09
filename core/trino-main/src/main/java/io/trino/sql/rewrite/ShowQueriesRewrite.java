@@ -259,15 +259,23 @@ public final class ShowQueriesRewrite
             this.session = requireNonNull(session, "session is null");
         }
 
+        // an explained statement that is not rewritten stays the user's own, so it keeps the
+        // SQL-session collation of the user's queries
         private Node visitExplain(Explain node)
         {
             Statement statement = (Statement) process(node.getStatement());
+            if (statement == node.getStatement()) {
+                return node;
+            }
             return new Explain(node.getLocation().orElseThrow(), statement, node.getOptions());
         }
 
         private Node visitExplainAnalyze(ExplainAnalyze node)
         {
             Statement statement = (Statement) process(node.getStatement());
+            if (statement == node.getStatement()) {
+                return node;
+            }
             return new ExplainAnalyze(node.getLocation().orElseThrow(), statement, node.isVerbose());
         }
 
