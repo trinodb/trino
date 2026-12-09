@@ -35,6 +35,8 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.function.IntConsumer;
+import java.util.function.LongConsumer;
 
 import static io.trino.parquet.ParquetTestUtils.toTrinoDictionaryPage;
 import static io.trino.parquet.reader.flat.BinaryColumnAdapter.BINARY_ADAPTER;
@@ -516,6 +518,91 @@ public class TestDictionaryWriter
         fallbackValuesWriter.resetDictionary();
 
         roundTripFloat(fallbackValuesWriter, decoder, maxDictionaryByteSize);
+    }
+
+    @Test
+    public void testPrimitiveDictionaryEdgeValuesAndReset()
+            throws IOException
+    {
+        // verify 0, signed zeros, extrema, and NaN bit patterns round-trip, and that reset releases dictionary storage
+        long[] longEdgeBits = {
+                0L,
+                1L,
+                -1L,
+                Long.MIN_VALUE,
+                Long.MAX_VALUE,
+                Double.doubleToRawLongBits(0.0),
+                Double.doubleToRawLongBits(-0.0),
+                Double.doubleToRawLongBits(Double.NaN),
+                Double.doubleToRawLongBits(Double.NaN) | 1L,
+                0L,
+                Long.MIN_VALUE,
+        };
+        // 0L/+0.0 share bits 0 and Long.MIN_VALUE/-0.0 share the sign bit, plus two trailing duplicates => 7 distinct bit patterns
+        PlainLongDictionaryValuesWriter longWriter = new PlainLongDictionaryValuesWriter(1_000_000, getDictionaryEncoding(), getDictionaryEncoding());
+        assertLongBitsEdgeValues(longWriter, longEdgeBits, 7, longWriter::writeLong);
+
+        PlainDoubleDictionaryValuesWriter doubleWriter = new PlainDoubleDictionaryValuesWriter(1_000_000, getDictionaryEncoding(), getDictionaryEncoding());
+        assertLongBitsEdgeValues(doubleWriter, longEdgeBits, 7, bits -> doubleWriter.writeDouble(Double.longBitsToDouble(bits)));
+
+        int[] intEdgeBits = {
+                0,
+                1,
+                -1,
+                Integer.MIN_VALUE,
+                Integer.MAX_VALUE,
+                Float.floatToRawIntBits(0.0f),
+                Float.floatToRawIntBits(-0.0f),
+                Float.floatToRawIntBits(Float.NaN),
+                Float.floatToRawIntBits(Float.NaN) | 1,
+                0,
+                Integer.MIN_VALUE,
+        };
+        PlainIntegerDictionaryValuesWriter intWriter = new PlainIntegerDictionaryValuesWriter(1_000_000, getDictionaryEncoding(), getDictionaryEncoding());
+        assertIntBitsEdgeValues(intWriter, intEdgeBits, 7, intWriter::writeInteger);
+
+        PlainFloatDictionaryValuesWriter floatWriter = new PlainFloatDictionaryValuesWriter(1_000_000, getDictionaryEncoding(), getDictionaryEncoding());
+        assertIntBitsEdgeValues(floatWriter, intEdgeBits, 7, bits -> floatWriter.writeFloat(Float.intBitsToFloat(bits)));
+    }
+
+    private static void assertLongBitsEdgeValues(DictionaryValuesWriter writer, long[] expectedBits, int distinctCount, LongConsumer writeBits)
+            throws IOException
+    {
+        assertThat(writer.getDictionaryAllocatedSize()).isZero();
+        for (long bits : expectedBits) {
+            writeBits.accept(bits);
+        }
+        assertThat(writer.getDictionarySize()).isEqualTo(distinctCount);
+        assertThat(writer.getDictionaryAllocatedSize()).isPositive();
+        BytesInput bytes = writer.getBytes();
+        DictionaryDecoder<long[]> decoder = getDictionaryDecoder(writer, LONG_ADAPTER, new PlainValueDecoders.LongPlainValueDecoder());
+        decoder.init(new SimpleSliceInputStream(Slices.wrappedBuffer(bytes.toByteArray())));
+        long[] decodedBits = new long[expectedBits.length];
+        decoder.read(decodedBits, 0, expectedBits.length);
+        assertThat(decodedBits).isEqualTo(expectedBits);
+        writer.resetDictionary();
+        assertThat(writer.getDictionarySize()).isZero();
+        assertThat(writer.getDictionaryAllocatedSize()).isZero();
+    }
+
+    private static void assertIntBitsEdgeValues(DictionaryValuesWriter writer, int[] expectedBits, int distinctCount, IntConsumer writeBits)
+            throws IOException
+    {
+        assertThat(writer.getDictionaryAllocatedSize()).isZero();
+        for (int bits : expectedBits) {
+            writeBits.accept(bits);
+        }
+        assertThat(writer.getDictionarySize()).isEqualTo(distinctCount);
+        assertThat(writer.getDictionaryAllocatedSize()).isPositive();
+        BytesInput bytes = writer.getBytes();
+        DictionaryDecoder<int[]> decoder = getDictionaryDecoder(writer, INT_ADAPTER, new PlainValueDecoders.IntPlainValueDecoder());
+        decoder.init(new SimpleSliceInputStream(Slices.wrappedBuffer(bytes.toByteArray())));
+        int[] decodedBits = new int[expectedBits.length];
+        decoder.read(decodedBits, 0, expectedBits.length);
+        assertThat(decodedBits).isEqualTo(expectedBits);
+        writer.resetDictionary();
+        assertThat(writer.getDictionarySize()).isZero();
+        assertThat(writer.getDictionaryAllocatedSize()).isZero();
     }
 
     private void roundTripLong(DictionaryFallbackValuesWriter fallbackValuesWriter, ValueDecoder<long[]> decoder, int maxDictionaryByteSize)
