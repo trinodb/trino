@@ -1108,6 +1108,18 @@ public class TestJdbcConnection
         }
 
         @Override
+        public Optional<String> getSetCollation()
+        {
+            return Optional.empty();
+        }
+
+        @Override
+        public boolean isResetCollation()
+        {
+            return false;
+        }
+
+        @Override
         public Set<ClientSelectedRole> getSetOriginalRoles()
         {
             return Set.of();

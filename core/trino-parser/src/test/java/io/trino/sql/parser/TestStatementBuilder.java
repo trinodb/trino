@@ -35,6 +35,10 @@ public class TestStatementBuilder
     {
         printStatement("select * from foo");
         printStatement("explain select * from foo");
+        printStatement("set collation unicode_ci_pad");
+        printStatement("set collation 'unicode_ci'");
+        printStatement("set collation ?");
+        printStatement("set no collation");
         printStatement("explain (type distributed, format graphviz) select * from foo");
 
         printStatement("select * from foo /* end */");
@@ -344,6 +348,9 @@ public class TestStatementBuilder
                 """);
 
         printStatement("set session authorization user");
+        printStatement("set collation unicode_ci");
+        printStatement("set collation \"unicode_ci_pad\"");
+        printStatement("set no collation");
         printStatement("reset session authorization");
     }
 

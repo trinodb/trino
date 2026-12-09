@@ -61,6 +61,7 @@ sql/revoke
 sql/revoke-roles
 sql/rollback
 sql/select
+sql/set-collation
 sql/set-path
 sql/set-role
 sql/set-session

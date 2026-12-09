@@ -15,6 +15,7 @@ package io.trino.sql.analyzer;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.CharType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
@@ -145,7 +146,59 @@ public final class CollationShapes
         return !hasNonDefaultCollation(type) && shape.firstNone().isEmpty() && !hasExplicit(shape);
     }
 
-    private static boolean hasExplicit(CollationShape shape)
+    /// Whether comparing values of the types, of the shapes, compares a char under a SQL-session
+    /// collation: some position holds a char and no operand's string there is explicit. A char
+    /// has no collation, so comparing it compares code points. Map keys are compared under their
+    /// own collations, not the SQL-session collation.
+    static boolean charUnderSessionCollation(List<CollationShape> shapes, List<Type> types)
+    {
+        if (types.stream().anyMatch(CharType.class::isInstance)) {
+            return shapes.stream().noneMatch(shape -> shape instanceof Leaf(Collated collated) && collated.derivation() == Derivation.EXPLICIT);
+        }
+        if (types.stream().anyMatch(ArrayType.class::isInstance)) {
+            ImmutableList.Builder<CollationShape> elementShapes = ImmutableList.builder();
+            ImmutableList.Builder<Type> elementTypes = ImmutableList.builder();
+            for (int i = 0; i < types.size(); i++) {
+                if (types.get(i) instanceof ArrayType array) {
+                    elementTypes.add(array.getElementType());
+                    elementShapes.add(i < shapes.size() && shapes.get(i) instanceof ArrayShape(CollationShape element) ? element : CollationShape.Opaque.OPAQUE);
+                }
+            }
+            return charUnderSessionCollation(elementShapes.build(), elementTypes.build());
+        }
+        if (types.stream().anyMatch(MapType.class::isInstance)) {
+            ImmutableList.Builder<CollationShape> valueShapes = ImmutableList.builder();
+            ImmutableList.Builder<Type> valueTypes = ImmutableList.builder();
+            for (int i = 0; i < types.size(); i++) {
+                if (types.get(i) instanceof MapType map) {
+                    valueTypes.add(map.getValueType());
+                    valueShapes.add(i < shapes.size() && shapes.get(i) instanceof MapShape(CollationShape _, CollationShape value) ? value : CollationShape.Opaque.OPAQUE);
+                }
+            }
+            return charUnderSessionCollation(valueShapes.build(), valueTypes.build());
+        }
+        int fields = types.stream()
+                .filter(RowType.class::isInstance)
+                .mapToInt(type -> type.getTypeParameters().size())
+                .min()
+                .orElse(0);
+        for (int field = 0; field < fields; field++) {
+            ImmutableList.Builder<CollationShape> fieldShapes = ImmutableList.builder();
+            ImmutableList.Builder<Type> fieldTypes = ImmutableList.builder();
+            for (int i = 0; i < types.size(); i++) {
+                if (types.get(i) instanceof RowType row) {
+                    fieldTypes.add(row.getTypeParameters().get(field));
+                    fieldShapes.add(i < shapes.size() && shapes.get(i) instanceof RowShape(List<CollationShape> rowFields) && field < rowFields.size() ? rowFields.get(field) : CollationShape.Opaque.OPAQUE);
+                }
+            }
+            if (charUnderSessionCollation(fieldShapes.build(), fieldTypes.build())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean hasExplicit(CollationShape shape)
     {
         return switch (shape) {
             case Leaf(Collated collated) -> collated.derivation() == Derivation.EXPLICIT;

@@ -61,6 +61,7 @@ public enum PropertyName
     OAUTH2_TOKEN_ENDPOINT("oauth2TokenEndpoint"),
     PASSWORD("password"),
     SQL_PATH("path"),
+    COLLATION("collation"),
     RESOURCE_ESTIMATES("resourceEstimates"),
     ROLES("roles"),
     SCHEMA("schema"), // this is not actual property but part of the path

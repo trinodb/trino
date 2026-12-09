@@ -91,6 +91,8 @@ class StatementClientV1
     private final AtomicReference<List<String>> setPath = new AtomicReference<>();
     private final AtomicReference<String> setAuthorizationUser = new AtomicReference<>();
     private final AtomicBoolean resetAuthorizationUser = new AtomicBoolean();
+    private final AtomicReference<String> setCollation = new AtomicReference<>();
+    private final AtomicBoolean resetCollation = new AtomicBoolean();
     private final Set<ClientSelectedRole> setOriginalRoles = ConcurrentHashMap.newKeySet();
     private final Map<String, String> setSessionProperties = new ConcurrentHashMap<>();
     private final Set<String> resetSessionProperties = ConcurrentHashMap.newKeySet();
@@ -180,6 +182,7 @@ class StatementClientV1
         if (session.getPath() != null && !session.getPath().isEmpty()) {
             builder.addHeader(TRINO_HEADERS.requestPath(), Joiner.on(",").join(session.getPath()));
         }
+        session.getCollation().ifPresent(value -> builder.addHeader(TRINO_HEADERS.requestCollation(), value));
         builder.addHeader(TRINO_HEADERS.requestTimeZone(), session.getTimeZone().getId());
         if (session.getLocale() != null) {
             builder.addHeader(TRINO_HEADERS.requestLanguage(), session.getLocale().toLanguageTag());
@@ -332,6 +335,18 @@ class StatementClientV1
     public boolean isResetAuthorizationUser()
     {
         return resetAuthorizationUser.get();
+    }
+
+    @Override
+    public Optional<String> getSetCollation()
+    {
+        return Optional.ofNullable(setCollation.get());
+    }
+
+    @Override
+    public boolean isResetCollation()
+    {
+        return resetCollation.get();
     }
 
     @Override
@@ -558,6 +573,15 @@ class StatementClientV1
         String resetAuthorizationUser = headers.get(TRINO_HEADERS.responseResetAuthorizationUser());
         if (resetAuthorizationUser != null) {
             this.resetAuthorizationUser.set(Boolean.parseBoolean(resetAuthorizationUser));
+        }
+
+        String setCollation = headers.get(TRINO_HEADERS.responseSetCollation());
+        if (setCollation != null) {
+            this.setCollation.set(setCollation);
+        }
+        String resetCollation = headers.get(TRINO_HEADERS.responseResetCollation());
+        if (resetCollation != null) {
+            this.resetCollation.set(Boolean.parseBoolean(resetCollation));
         }
 
         setOriginalRoles.addAll(headers.values(TRINO_HEADERS.responseOriginalRole())

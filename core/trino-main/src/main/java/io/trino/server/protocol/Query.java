@@ -186,6 +186,12 @@ class Query
     private boolean resetAuthorizationUser;
 
     @GuardedBy("this")
+    private Optional<String> setCollation = Optional.empty();
+
+    @GuardedBy("this")
+    private boolean resetCollation;
+
+    @GuardedBy("this")
     private Map<String, String> setSessionProperties = ImmutableMap.of();
 
     @GuardedBy("this")
@@ -523,6 +529,10 @@ class Query
         setAuthorizationUser = queryInfo.setAuthorizationUser();
         resetAuthorizationUser = queryInfo.resetAuthorizationUser();
 
+        // update the SQL-session collation
+        setCollation = queryInfo.setCollation();
+        resetCollation = queryInfo.resetCollation();
+
         // update setOriginalRoles
         setOriginalRoles = queryInfo.setOriginalRoles();
 
@@ -570,6 +580,8 @@ class Query
                 setPath,
                 setAuthorizationUser,
                 resetAuthorizationUser,
+                setCollation,
+                resetCollation,
                 setOriginalRoles,
                 setSessionProperties,
                 resetSessionProperties,

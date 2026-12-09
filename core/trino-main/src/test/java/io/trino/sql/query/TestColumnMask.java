@@ -53,6 +53,7 @@ import static io.trino.testing.TestingAccessControlManager.branchPrivilege;
 import static io.trino.testing.TestingAccessControlManager.privilege;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
@@ -246,6 +247,26 @@ public class TestColumnMask
                         .expression("NULL")
                         .build());
         assertThat(assertions.query("SELECT custkey FROM orders WHERE orderkey = 1")).matches("VALUES CAST(NULL AS BIGINT)");
+    }
+
+    @Test
+    public void testMaskIgnoresSessionCollation()
+    {
+        // a column mask is analyzed without the SQL-session collation, so SET COLLATION does not
+        // change which values it treats as equal
+        accessControl.reset();
+        accessControl.columnMask(
+                new QualifiedObjectName(LOCAL_CATALOG, "tiny", "nation"),
+                "name",
+                USER,
+                ViewExpression.builder()
+                        .identity(USER)
+                        .expression("CASE WHEN name = 'algeria' THEN '***' ELSE name END")
+                        .build());
+        Session caseInsensitive = Session.builder(SESSION)
+                .setCollation(Optional.of(collationRegistry().parseCollation("unicode_ci")))
+                .build();
+        assertThat(assertions.query(caseInsensitive, "SELECT name FROM nation WHERE nationkey = 0")).matches("VALUES CAST('ALGERIA' AS varchar(25))");
     }
 
     @Test

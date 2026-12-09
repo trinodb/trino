@@ -211,6 +211,7 @@ import io.trino.sql.tree.Select;
 import io.trino.sql.tree.SelectItem;
 import io.trino.sql.tree.SessionProperty;
 import io.trino.sql.tree.SetAuthorizationStatement;
+import io.trino.sql.tree.SetCollation;
 import io.trino.sql.tree.SetColumnType;
 import io.trino.sql.tree.SetDefaultValue;
 import io.trino.sql.tree.SetPath;
@@ -6078,6 +6079,24 @@ public class TestSqlParser
         assertThatThrownBy(() -> SQL_PARSER.createStatement("SET PATH "))
                 .isInstanceOf(ParsingException.class)
                 .hasMessage("line 1:10: mismatched input '<EOF>'. Expecting: <identifier>");
+    }
+
+    @Test
+    public void testSetCollation()
+    {
+        assertThat(statement("SET COLLATION unicode_ci"))
+                .isEqualTo(new SetCollation(location(1, 1), Optional.of(new Identifier(location(1, 15), "unicode_ci", false))));
+        assertThat(statement("SET COLLATION \"unicode_ci_pad\""))
+                .isEqualTo(new SetCollation(location(1, 1), Optional.of(new Identifier(location(1, 15), "unicode_ci_pad", true))));
+        assertThat(statement("SET COLLATION 'unicode_ci'"))
+                .isEqualTo(new SetCollation(location(1, 1), Optional.of(new StringLiteral(location(1, 15), "unicode_ci"))));
+        assertThat(statement("SET COLLATION ?"))
+                .isEqualTo(new SetCollation(location(1, 1), Optional.of(new Parameter(location(1, 15), 0))));
+        assertThat(statement("SET NO COLLATION"))
+                .isEqualTo(new SetCollation(location(1, 1), Optional.empty()));
+        // the pad attribute is part of the collation, which the statement names
+        assertThatThrownBy(() -> SQL_PARSER.createStatement("SET COLLATION unicode_ci PAD SPACE"))
+                .isInstanceOf(ParsingException.class);
     }
 
     @Test

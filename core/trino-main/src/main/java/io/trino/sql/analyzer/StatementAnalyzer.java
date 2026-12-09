@@ -97,6 +97,8 @@ import io.trino.spi.security.GroupProvider;
 import io.trino.spi.security.Identity;
 import io.trino.spi.security.ViewExpression;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.CharType;
+import io.trino.spi.type.Collation;
 import io.trino.spi.type.DateType;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.MapType;
@@ -251,6 +253,7 @@ import io.trino.sql.tree.SecurityCharacteristic;
 import io.trino.sql.tree.Select;
 import io.trino.sql.tree.SelectItem;
 import io.trino.sql.tree.SetAuthorizationStatement;
+import io.trino.sql.tree.SetCollation;
 import io.trino.sql.tree.SetColumnType;
 import io.trino.sql.tree.SetDefaultValue;
 import io.trino.sql.tree.SetOperation;
@@ -625,6 +628,7 @@ class StatementAnalyzer
                 case SetSession node -> createAndAssignScope(node, context);
                 case SetSessionAuthorization node -> createAndAssignScope(node, context);
                 case SetTimeZone node -> createAndAssignScope(node, context);
+                case SetCollation node -> visitSetCollation(node, context);
                 case StartTransaction node -> createAndAssignScope(node, context);
                 case SubqueryExpression node -> process(node.getQuery(), context);
                 case Table node -> visitTable(node, context);
@@ -819,7 +823,9 @@ class StatementAnalyzer
 
             // analyze the query that creates the data
             Query query = parseView(view.getOriginalSql(), name, refreshMaterializedView);
-            Scope queryScope = process(query, scope);
+            // as at creation, without the SQL-session collation
+            Scope queryScope = statementAnalyzerFactory.createStatementAnalyzer(analysis, session.withoutCollation(), warningCollector, CorrelationSupport.ALLOWED)
+                    .analyze(query);
             // the stored definition fixed the output collations; a query that no longer produces one
             // is as invalid as at creation
             validateViewColumnCollations(refreshMaterializedView, queryScope.getRelationType());
@@ -1126,8 +1132,9 @@ class StatementAnalyzer
                 throw semanticException(NOT_SUPPORTED, function, "Views cannot contain inline functions");
             });
 
-            // analyze the query that creates the view
-            StatementAnalyzer analyzer = statementAnalyzerFactory.createStatementAnalyzer(analysis, session, warningCollector, CorrelationSupport.ALLOWED);
+            // analyze the query that creates the view; a view's definition does not depend on the
+            // SQL-session collation, as reading it does not
+            StatementAnalyzer analyzer = statementAnalyzerFactory.createStatementAnalyzer(analysis, session.withoutCollation(), warningCollector, CorrelationSupport.ALLOWED);
 
             Scope queryScope = analyzer.analyze(node.getQuery());
 
@@ -1395,8 +1402,9 @@ class StatementAnalyzer
                 analyzeExpression(gracePeriod, Scope.create());
             });
 
-            // analyze the query that creates the view
-            StatementAnalyzer analyzer = statementAnalyzerFactory.createStatementAnalyzer(analysis, session, warningCollector, CorrelationSupport.ALLOWED);
+            // analyze the query that creates the view; a view's definition does not depend on the
+            // SQL-session collation, as reading it does not
+            StatementAnalyzer analyzer = statementAnalyzerFactory.createStatementAnalyzer(analysis, session.withoutCollation(), warningCollector, CorrelationSupport.ALLOWED);
 
             Scope queryScope = analyzer.analyze(node.getQuery());
 
@@ -2002,6 +2010,7 @@ class StatementAnalyzer
                     validateAndGetInputField(partitioningColumn, argumentScope);
                     Type type = analyzeExpression(partitioningColumn, argumentScope).getType(partitioningColumn);
                     requireCollation(partitioningColumn);
+                    rejectTableFunctionKeyUnderSessionCollation(partitioningColumn, type, "PARTITION BY");
                     if (!type.isComparable()) {
                         throw semanticException(TYPE_MISMATCH, partitioningColumn, "%s is not comparable, and therefore cannot be used in PARTITION BY", type);
                     }
@@ -2028,6 +2037,7 @@ class StatementAnalyzer
                             validateAndGetInputField(orderingColumn, argumentScope);
                             Type type = analyzeExpression(orderingColumn, argumentScope).getType(orderingColumn);
                             requireCollation(orderingColumn);
+                            rejectTableFunctionKeyUnderSessionCollation(orderingColumn, type, "ORDER BY");
                             if (!type.isOrderable()) {
                                 throw semanticException(TYPE_MISMATCH, orderingColumn, "%s is not orderable, and therefore cannot be used in ORDER BY", type);
                             }
@@ -2219,6 +2229,10 @@ class StatementAnalyzer
                     // find common supertype
                     for (List<Expression> columnList : partitioningColumns) {
                         Optional<Type> superType = typeCoercion.getCommonSuperType(commonSuperType, analysis.getType(columnList.get(index)));
+                        if (superType.isEmpty() && collationsDiffer(commonSuperType, analysis.getType(columnList.get(index)))) {
+                            // copartitioning compares the columns' strings, which have no common collation
+                            throw semanticException(NOT_SUPPORTED, nameList.get(0).getOriginalParts().get(0), "Partitioning columns of different collations in copartitioned tables are not supported");
+                        }
                         if (superType.isEmpty()) {
                             throw semanticException(TYPE_MISMATCH, nameList.get(0).getOriginalParts().get(0), "Partitioning columns in copartitioned tables have incompatible types");
                         }
@@ -2823,6 +2837,7 @@ class StatementAnalyzer
                 Type type = analyzeExpression(expression, inputScope).getType(expression);
                 // a partitioning column is grouped (ISO/IEC 9075-2 7.7), so it needs a collation
                 requireCollation(expression);
+                recordKeyComparisonType(expression);
                 if (!type.isComparable()) {
                     throw semanticException(TYPE_MISMATCH, expression, "%s is not comparable, and therefore cannot be used in PARTITION BY", type);
                 }
@@ -2835,6 +2850,7 @@ class StatementAnalyzer
                 validateAndGetInputField(expression, inputScope);
                 Type type = analyzeExpression(expression, inputScope).getType(sortItem.getSortKey());
                 requireCollation(expression);
+                recordKeyComparisonType(expression);
                 if (!type.isOrderable()) {
                     throw semanticException(TYPE_MISMATCH, sortItem, "%s is not orderable, and therefore cannot be used in ORDER BY", type);
                 }
@@ -3205,10 +3221,11 @@ class StatementAnalyzer
                     // the value is compared with the column, under the collation determined from the two
                     CollationShape columnShape = expressionShape(pivotColumn, pivotColumnType);
                     CollationShape valueShape = expressionShape(value, valueType);
-                    if (!CollationShapes.isTrivial(columnShape, pivotColumnType) || !CollationShapes.isTrivial(valueShape, valueType)) {
+                    rejectCharUnderSessionCollation(value, ImmutableList.of(columnShape, valueShape), ImmutableList.of(pivotColumnType, valueType));
+                    if (!isTrivialComparison(columnShape, pivotColumnType) || !isTrivialComparison(valueShape, valueType)) {
                         CollationShape determined;
                         try {
-                            determined = CollationSemantics.determineShapes(ImmutableList.of(columnShape, valueShape));
+                            determined = CollationSemantics.determineShapes(ImmutableList.of(columnShape, valueShape), session.getCollation());
                         }
                         catch (CollationSemantics.CollationConflictException e) {
                             throw semanticException(COLLATION_MISMATCH, value, "Collations %s of pivot column and value conflict; use COLLATE to choose a collation", e.collations());
@@ -3668,7 +3685,41 @@ class StatementAnalyzer
                 }
             }
 
-            if (node instanceof Intersect || node instanceof Except || (node instanceof Union && node.isDistinct())) {
+            if ((node instanceof Intersect || node instanceof Except || (node instanceof Union && node.isDistinct())) && session.getCollation().isPresent()) {
+                // the columns are compared under the SQL-session collation, which takes precedence
+                // over their implicit and coercible collations (ISO/IEC 9075-2 9.15 SR 4), while the
+                // output columns keep their combined collations
+                List<Type> comparisonTypes = new ArrayList<>();
+                for (int i = 0; i < outputFieldTypes.length; i++) {
+                    List<CollationShape> operands = new ArrayList<>();
+                    List<Type> operandTypes = new ArrayList<>();
+                    for (RelationType relationType : childrenTypes) {
+                        Field field = relationType.getFieldByIndex(i);
+                        operands.add(field.getCollation().orElseGet(() -> CollationShapes.implicit(field.getType())));
+                        operandTypes.add(field.getType());
+                    }
+                    rejectCharUnderSessionCollation(node, operands, operandTypes);
+                    CollationShape determined;
+                    try {
+                        determined = CollationSemantics.determineShapes(operands, session.getCollation());
+                    }
+                    catch (CollationSemantics.CollationConflictException e) {
+                        throw semanticException(
+                                COLLATION_MISMATCH,
+                                node,
+                                "Collations %s of column %d conflict in %s%s; use COLLATE to choose a collation",
+                                e.collations(),
+                                i + 1,
+                                setOperationName,
+                                node instanceof Union ? " DISTINCT" : "");
+                    }
+                    comparisonTypes.add(CollationShapes.applyTo(outputFieldTypes[i], determined, plannerContext.getTypeManager()));
+                }
+                if (!comparisonTypes.equals(ImmutableList.copyOf(outputFieldTypes))) {
+                    analysis.setSetOperationComparisonTypes(node, comparisonTypes);
+                }
+            }
+            else if (node instanceof Intersect || node instanceof Except || (node instanceof Union && node.isDistinct())) {
                 for (int i = 0; i < outputCollations.size(); i++) {
                     Optional<Collated> none = outputCollations.get(i).flatMap(CollationShape::firstNone);
                     if (none.isPresent()) {
@@ -3682,6 +3733,8 @@ class StatementAnalyzer
                                 node instanceof Union ? " DISTINCT" : "");
                     }
                 }
+            }
+            if (node instanceof Intersect || node instanceof Except || (node instanceof Union && node.isDistinct())) {
                 for (Type type : outputFieldTypes) {
                     if (!type.isComparable()) {
                         throw semanticException(
@@ -4409,10 +4462,11 @@ class StatementAnalyzer
                 // the key columns are references, so a literal column is implicit
                 CollationShape leftShape = leftField.getField().getCollation().map(CollationShape::asReference).orElseGet(() -> CollationShapes.implicit(leftField.getType()));
                 CollationShape rightShape = rightField.getField().getCollation().map(CollationShape::asReference).orElseGet(() -> CollationShapes.implicit(rightField.getType()));
-                if (!CollationShapes.isTrivial(leftShape, leftType) || !CollationShapes.isTrivial(rightShape, rightType)) {
+                rejectCharUnderSessionCollation(column, ImmutableList.of(leftShape, rightShape), ImmutableList.of(leftType, rightType));
+                if (!isTrivialComparison(leftShape, leftType) || !isTrivialComparison(rightShape, rightType)) {
                     CollationShape determined;
                     try {
-                        determined = CollationSemantics.determineShapes(ImmutableList.of(leftShape, rightShape));
+                        determined = CollationSemantics.determineShapes(ImmutableList.of(leftShape, rightShape), session.getCollation());
                     }
                     catch (CollationSemantics.CollationConflictException e) {
                         throw semanticException(COLLATION_MISMATCH, column, "Collations %s of column '%s' conflict in USING; use COLLATE to choose a collation", e.collations(), column.getValue());
@@ -4436,19 +4490,27 @@ class StatementAnalyzer
                 analysis.addTypes(ImmutableMap.of(NodeRef.of(column), type));
 
                 // the output column is COALESCE(l.k, r.k) (ISO/IEC 9075-2 7.10 SR 10f), so its strings
-                // combine the derivations of the two keys; one of derivation none gives none
+                // combine the derivations of the two keys; one of derivation none gives none. The keys
+                // are compared under a SQL-session collation, which the output column does not take.
+                Type outputType = type;
                 Optional<CollationShape> outputShape = Optional.empty();
-                if (!CollationShapes.isTrivial(leftShape, leftField.getType()) || !CollationShapes.isTrivial(rightShape, rightField.getType())) {
+                if (!isTrivialComparison(leftShape, leftField.getType()) || !isTrivialComparison(rightShape, rightField.getType())) {
+                    CollationShape combined;
                     try {
-                        outputShape = Optional.of(CollationSemantics.combineShapes(ImmutableList.of(leftShape, rightShape)))
-                                .filter(shape -> shape != CollationShape.Opaque.OPAQUE)
-                                .filter(shape -> !shape.equals(CollationShapes.implicit(type)));
+                        combined = CollationSemantics.combineShapes(ImmutableList.of(leftShape, rightShape));
                     }
                     catch (CollationSemantics.CollationConflictException e) {
                         throw semanticException(COLLATION_MISMATCH, column, "Collations %s of column '%s' conflict in USING; use COLLATE to choose a collation", e.collations(), column.getValue());
                     }
+                    if (combined != CollationShape.Opaque.OPAQUE) {
+                        if (session.getCollation().isPresent()) {
+                            outputType = CollationShapes.applyTo(type, combined, plannerContext.getTypeManager());
+                        }
+                        Type combinedType = outputType;
+                        outputShape = Optional.of(combined).filter(shape -> !shape.equals(CollationShapes.implicit(combinedType)));
+                    }
                 }
-                joinFields.add(Field.newUnqualified(column.getValue(), type)
+                joinFields.add(Field.newUnqualified(column.getValue(), outputType)
                         .rebuild()
                         .collation(outputShape)
                         .build());
@@ -5363,6 +5425,7 @@ class StatementAnalyzer
                     throw semanticException(TYPE_MISMATCH, node, "%s is not comparable, and therefore cannot be used in GROUP BY", type);
                 }
                 requireCollation(expression);
+                recordKeyComparisonType(expression);
             }
 
             GroupingSetAnalysis groupingSets = new GroupingSetAnalysis(expressions, cubes.build(), rollups.build(), sets.build(), complexExpressions.build());
@@ -5666,6 +5729,7 @@ class StatementAnalyzer
                     if (none.isPresent()) {
                         throw semanticException(COLLATION_MISMATCH, node.getSelect(), "Collations %s of column %s conflict in DISTINCT; use COLLATE to choose a collation", none.get().conflicting(), field.getName().orElse(String.valueOf(i + 1)));
                     }
+                    recordKeyComparisonType(fieldExpression);
                 }
             }
             analysis.setSelectAllResultFields(allColumns, itemOutputFieldBuilder.build());
@@ -5786,6 +5850,7 @@ class StatementAnalyzer
             Type type = expressionAnalysis.getType(expression);
             if (node.getSelect().isDistinct()) {
                 requireCollation(expression);
+                recordKeyComparisonType(expression);
             }
             if (node.getSelect().isDistinct() && !type.isComparable()) {
                 throw semanticException(
@@ -6023,6 +6088,72 @@ class StatementAnalyzer
         }
 
         /// Requires a sort, grouping, or partitioning key to have a collation.
+        // whether comparing values of the shape needs no collation work: no SQL-session collation
+        // takes precedence over the default collation of every contained string (ISO/IEC 9075-2 9.15 SR 4)
+        private boolean isTrivialComparison(CollationShape shape, Type type)
+        {
+            return CollationShapes.isTrivial(shape, type) && (session.getCollation().isEmpty() || CollationShapes.implicit(type) == CollationShape.Opaque.OPAQUE);
+        }
+
+        /// Records the type a grouping, partitioning, or sort key of a query is compared in under a
+        /// SQL-session collation, which takes precedence over the key's implicit and coercible
+        /// collations (ISO/IEC 9075-2 9.15 SR 4). The key's value keeps its type.
+        private void recordKeyComparisonType(Expression key)
+        {
+            Optional<Collation> sessionCollation = session.getCollation();
+            if (sessionCollation.isEmpty()) {
+                return;
+            }
+            Type type = analysis.getType(key);
+            CollationShape shape = analysis.getFieldCollation(key)
+                    .map(recorded -> CollationShapes.reconcile(recorded, type))
+                    .orElseGet(() -> CollationShapes.implicit(type));
+            rejectCharUnderSessionCollation(key, ImmutableList.of(shape), ImmutableList.of(type));
+            CollationShape determined;
+            try {
+                determined = CollationSemantics.determineShapes(ImmutableList.of(shape), sessionCollation);
+            }
+            catch (CollationSemantics.CollationConflictException e) {
+                throw semanticException(COLLATION_MISMATCH, key, "Collations conflict in %s; use COLLATE to choose a collation", key);
+            }
+            Type comparisonType = CollationShapes.applyTo(type, determined, plannerContext.getTypeManager());
+            if (!comparisonType.equals(type)) {
+                analysis.addKeyComparisonType(key, comparisonType);
+            }
+        }
+
+        private static boolean containsChar(Type type)
+        {
+            return type instanceof CharType || type.getTypeParameters().stream().anyMatch(parameter -> containsChar(parameter));
+        }
+
+        // a table argument is partitioned and ordered by its columns' own collations, which a column
+        // reference cannot change with COLLATE, so a SQL-session collation that would compare them
+        // otherwise (ISO/IEC 9075-2 9.15 SR 4) is not supported; one that agrees with them is
+        private void rejectTableFunctionKeyUnderSessionCollation(Expression column, Type type, String clause)
+        {
+            Optional<Collation> sessionCollation = session.getCollation();
+            if (sessionCollation.isEmpty()) {
+                return;
+            }
+            CollationShape shape = CollationShapes.implicit(type);
+            boolean differs = (containsChar(type) && !sessionCollation.get().isDefault())
+                    || (shape != CollationShape.Opaque.OPAQUE
+                    && !CollationShapes.applyTo(type, CollationSemantics.determineShapes(ImmutableList.of(shape), sessionCollation), plannerContext.getTypeManager()).equals(type));
+            if (differs) {
+                throw semanticException(NOT_SUPPORTED, column, "Table argument %s of strings is not supported under the SQL-session collation %s, which differs from the column's collation", clause, sessionCollation.get().name());
+            }
+        }
+
+        // fails when a char, which has no collation and compares code points, would be compared
+        // under a SQL-session collation other than the default
+        private void rejectCharUnderSessionCollation(Node anchor, List<CollationShape> shapes, List<Type> types)
+        {
+            if (session.getCollation().filter(collation -> !collation.isDefault()).isPresent() && CollationShapes.charUnderSessionCollation(shapes, types)) {
+                throw semanticException(NOT_SUPPORTED, anchor, "A char cannot be compared under the SQL-session collation %s; cast it to varchar", session.getCollation().orElseThrow().name());
+            }
+        }
+
         private void requireCollation(Expression expression)
         {
             requireCollation(expression, expression);
@@ -6655,6 +6786,7 @@ class StatementAnalyzer
                 }
                 // an ordinal is reported as written, not as the field it refers to
                 requireCollation(expression, item.getSortKey());
+                recordKeyComparisonType(expression);
 
                 orderByFieldsBuilder.add(expression);
             }
@@ -6770,6 +6902,21 @@ class StatementAnalyzer
                 throw semanticException(INVALID_ARGUMENTS, parameter, "Parameter value provided for %s is NULL: %s", context, providedValue);
             }
             return OptionalLong.of((long) value);
+        }
+
+        private Scope visitSetCollation(SetCollation node, Optional<Scope> context)
+        {
+            Scope scope = createAndAssignScope(node, context);
+            // a value other than an identifier is a character string naming the collation (ISO/IEC
+            // 9075-2 19.10 SR 1), so a parameter is bound as one, which DESCRIBE INPUT reports
+            node.getCollation()
+                    .filter(collation -> !(collation instanceof Identifier))
+                    .ifPresent(collation -> {
+                        if (analyzeExpression(collation, scope).getType(collation).equals(UNKNOWN)) {
+                            analysis.addCoercion(collation, VARCHAR);
+                        }
+                    });
+            return scope;
         }
 
         private Scope createAndAssignScope(Node node, Optional<Scope> parentScope)

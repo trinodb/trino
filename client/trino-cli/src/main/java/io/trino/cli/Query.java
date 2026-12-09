@@ -113,6 +113,16 @@ public class Query
         return client.isResetAuthorizationUser();
     }
 
+    public Optional<String> getSetCollation()
+    {
+        return client.getSetCollation();
+    }
+
+    public boolean isResetCollation()
+    {
+        return client.isResetCollation();
+    }
+
     public Set<ClientSelectedRole> getSetOriginalRoles()
     {
         return client.getSetOriginalRoles();

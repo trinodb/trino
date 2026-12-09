@@ -19,6 +19,8 @@ import io.trino.Session;
 import io.trino.execution.querystats.PlanOptimizersStatsCollector;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.sql.analyzer.AnalyzerFactory;
+import io.trino.sql.tree.Explain;
+import io.trino.sql.tree.ExplainAnalyze;
 import io.trino.sql.tree.Expression;
 import io.trino.sql.tree.NodeRef;
 import io.trino.sql.tree.Parameter;
@@ -49,11 +51,15 @@ public final class StatementRewrite
             WarningCollector warningCollector,
             PlanOptimizersStatsCollector planOptimizersStatsCollector)
     {
+        Statement original = node;
         for (Rewrite rewrite : rewrites) {
+            // a statement an earlier rewrite turned into a query of the system's own, such as an
+            // explained SHOW TABLES, is planned as that query runs: without the SQL-session collation
+            Session rewriteSession = isRewrittenExplain(original, node) ? session.withoutCollation() : session;
             node = requireNonNull(
                     rewrite.rewrite(
                             analyzerFactory,
-                            session,
+                            rewriteSession,
                             node,
                             parameters,
                             parameterLookup,
@@ -62,6 +68,16 @@ public final class StatementRewrite
                     "Statement rewrite returned null");
         }
         return node;
+    }
+
+    // whether the explained statement of an EXPLAIN was replaced by a rewrite
+    private static boolean isRewrittenExplain(Statement original, Statement node)
+    {
+        return switch (node) {
+            case Explain explain when original instanceof Explain originalExplain -> explain.getStatement() != originalExplain.getStatement();
+            case ExplainAnalyze explain when original instanceof ExplainAnalyze originalExplain -> explain.getStatement() != originalExplain.getStatement();
+            default -> false;
+        };
     }
 
     public interface Rewrite

@@ -144,6 +144,13 @@ may not be specified using both methods.
 * - `path`
   - Set the default [SQL path](/sql/set-path) for the session. Useful for
     setting a catalog and schema location for [](udf-catalog).
+* - `collation`
+  - Set the initial [SQL-session collation](/sql/set-collation). The value is an
+    unquoted, case-insensitive collation name. Example: `unicode_ci_pad`. The driver
+    sends it with every query, and a
+    server that does not support session collations ignores it, so queries run without it.
+    Where server support is uncertain, run `SET COLLATION` instead, which such a server
+    rejects.
 * - `traceToken`
   - Trace token for correlating requests across systems.
 * - `source`

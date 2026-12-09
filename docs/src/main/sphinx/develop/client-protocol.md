@@ -303,6 +303,10 @@ requests, just like browser cookies.
 * - `X-Trino-Schema`
   - The schema context for query processing. Set by response header
     `X-Trino-Set-Schema`.
+* - `X-Trino-Collation`
+  - The [SQL-session collation](/sql/set-collation), as a collation name, for example
+    `unicode_ci_pad`. Set by response
+    header `X-Trino-Set-Collation` and removed by `X-Trino-Reset-Collation`.
 * - `X-Trino-Time-Zone`
   - The timezone for query processing. Defaults to the timezone of the Trino
     cluster, and not the timezone of the client.
@@ -342,7 +346,9 @@ requests, just like browser cookies.
 * - `X-Trino-Client-Capabilities`
   - A comma-separated list of optional protocol features supported by the
     client. Supported values include `PATH`, `PARAMETRIC_DATETIME`, `PARAMETRIC_INTERVAL`, `NUMBER`,
-    `VARIANT`, `VARIANT_BINARY`, and `SESSION_AUTHORIZATION`.
+    `VARIANT`, `VARIANT_BINARY`, `SESSION_AUTHORIZATION`, and `COLLATION`.
+    `COLLATION` declares that the client keeps the SQL-session collation; without
+    it, `SET COLLATION` fails.
     `PARAMETRIC_INTERVAL` enables interval qualifier and precision parameters in
     type metadata and full-precision day-time values. Without it, interval types
     use the legacy bare family names and day-time values are rounded to
@@ -393,6 +399,12 @@ subsequent requests to be consistent with the response headers received.
   - Instructs the client to reset `X-Trino-User` request header to its original
     value in subsequent client requests and remove `X-Trino-Original-User`
     to reset the authorization user back to the original user.
+* - `X-Trino-Set-Collation`
+  - Instructs the client to set the SQL-session collation in the
+    `X-Trino-Collation` request header in subsequent client requests.
+* - `X-Trino-Reset-Collation`
+  - Instructs the client to remove the `X-Trino-Collation` request header in
+    subsequent client requests.
 * - `X-Trino-Set-Original-Roles`
   - Instructs the client to set the roles of the original user in the
     `X-Trino-Original-Roles` request header in subsequent client requests.

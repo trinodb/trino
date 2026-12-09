@@ -49,6 +49,7 @@ public class TrinoStatement
     private final AtomicInteger fetchSize = new AtomicInteger();
     private final AtomicBoolean closeOnCompletion = new AtomicBoolean();
     private final AtomicReference<TrinoConnection> connection;
+    private volatile boolean withoutCollation;
     private final Consumer<TrinoStatement> onClose;
     private final AtomicReference<StatementClient> executingClient = new AtomicReference<>();
     private final AtomicReference<ResultSet> currentResult = new AtomicReference<>();
@@ -241,6 +242,13 @@ public class TrinoStatement
         // ignore: positioned modifications not supported
     }
 
+    /// Runs this statement's queries without the connection's SQL-session collation, as the
+    /// driver's own metadata queries run.
+    void withoutCollation()
+    {
+        withoutCollation = true;
+    }
+
     private Map<String, String> getStatementSessionProperties()
     {
         ImmutableMap.Builder<String, String> sessionProperties = ImmutableMap.builder();
@@ -269,7 +277,7 @@ public class TrinoStatement
         StatementClient client = null;
         TrinoResultSet resultSet = null;
         try {
-            client = connection().startQuery(sql, getStatementSessionProperties());
+            client = connection().startQuery(sql, getStatementSessionProperties(), withoutCollation);
             if (client.isFinished()) {
                 QueryStatusInfo finalStatusInfo = client.finalStatusInfo();
                 if (finalStatusInfo.getError() != null) {

@@ -38,6 +38,7 @@ import org.junit.jupiter.api.Timeout;
 
 import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
@@ -46,6 +47,7 @@ import static io.trino.SystemSessionProperties.JOIN_SHORT_CIRCUIT_ENABLED;
 import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.BROADCAST;
 import static io.trino.testing.TestingNames.randomNameSuffix;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -550,6 +552,63 @@ public class TestMemoryConnectorTest
         }
         finally {
             assertUpdate("DROP VIEW " + view);
+            assertUpdate("DROP TABLE " + source);
+        }
+    }
+
+    @Test
+    public void testViewsDoNotUseSessionCollation()
+    {
+        Session sessionCollation = Session.builder(getSession())
+                .setCollation(Optional.of(collationRegistry().parseCollation("unicode_ci")))
+                .build();
+        String source = "test_session_collation_" + randomNameSuffix();
+        String view = "test_session_collation_view_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE %s (u varchar COLLATE unicode, ci varchar COLLATE unicode_ci)".formatted(source));
+        assertUpdate("INSERT INTO %s VALUES ('a', 'A')".formatted(source), 1);
+        try {
+            // a query compares different implicit collations under the SQL-session collation
+            assertQuery(sessionCollation, "SELECT u = ci FROM " + source, "VALUES true");
+            // a view's definition does not depend on it, so it does not where reading the view would not
+            assertQueryFails(sessionCollation, "CREATE VIEW %s AS SELECT u = ci x FROM %s".formatted(view, source), ".*conflict.*");
+            assertUpdate("CREATE VIEW %s AS SELECT u, ci FROM %s".formatted(view, source));
+            assertQuery(sessionCollation, "SELECT u = ci FROM " + view, "VALUES true");
+        }
+        finally {
+            assertUpdate("DROP VIEW IF EXISTS " + view);
+            assertUpdate("DROP TABLE " + source);
+        }
+    }
+
+    @Test
+    public void testCreateTableAsSelectDoesNotStoreSessionCollation()
+    {
+        String source = "test_session_collation_ctas_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE %s (u varchar COLLATE unicode, ci varchar COLLATE unicode_ci)".formatted(source));
+        assertUpdate("INSERT INTO %s VALUES ('a', 'A')".formatted(source), 1);
+        try {
+            for (String collation : ImmutableList.of("unicode_ci", "ucs_basic_pad")) {
+                Session sessionCollation = Session.builder(getSession())
+                        .setCollation(Optional.of(collationRegistry().parseCollation(collation)))
+                        .build();
+                String target = "test_session_collation_ctas_target_" + randomNameSuffix();
+                // the session collation applies to the comparisons, and the stored columns keep the
+                // compared values' collations; one of derivation none has the default collation
+                assertUpdate(
+                        sessionCollation,
+                        "CREATE TABLE %1$s AS SELECT k, greatest(u, u) g, array_intersect(ARRAY[u], ARRAY[u]) a, greatest(u, ci) n FROM (SELECT u k, u, ci FROM %2$s) JOIN (SELECT u k FROM %2$s) USING (k)".formatted(target, source),
+                        1);
+                try {
+                    assertQuery(
+                            "SELECT COLLATION FOR (k), COLLATION FOR (g), COLLATION FOR (a[1]), COLLATION FOR (n) FROM " + target,
+                            "VALUES ('unicode', 'unicode', 'unicode', 'ucs_basic')");
+                }
+                finally {
+                    assertUpdate("DROP TABLE " + target);
+                }
+            }
+        }
+        finally {
             assertUpdate("DROP TABLE " + source);
         }
     }

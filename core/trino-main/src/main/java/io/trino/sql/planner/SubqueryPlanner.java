@@ -387,6 +387,28 @@ class SubqueryPlanner
 
         RelationPlan relationPlan = planSubquery(subqueryExpression, subPlan.getTranslations());
         List<Symbol> subqueryFields = visibleFieldMappings(relationPlan);
+        if (analysis.getCoercion(subqueryExpression) instanceof RowType comparisonType) {
+            // the rows are grouped in the SQL-session collation: by copies of the fields relabeled to it
+            Assignments.Builder assignments = Assignments.builder().putIdentities(relationPlan.getRoot().getOutputSymbols());
+            ImmutableList.Builder<Symbol> compared = ImmutableList.builder();
+            for (int i = 0; i < subqueryFields.size(); i++) {
+                Symbol field = subqueryFields.get(i);
+                Type type = comparisonType.getFields().get(i).getType();
+                if (type.equals(field.type())) {
+                    compared.add(field);
+                    continue;
+                }
+                Symbol copy = symbolAllocator.newSymbol(field.name(), type);
+                assignments.put(copy, cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), field.toSymbolReference(), type));
+                compared.add(copy);
+            }
+            relationPlan = new RelationPlan(
+                    new ProjectNode(idAllocator.getNextId(), relationPlan.getRoot(), assignments.build()),
+                    relationPlan.getScope(),
+                    relationPlan.getFieldMappings(),
+                    relationPlan.getOuterContext());
+            subqueryFields = compared.build();
+        }
 
         // Filter out any row that contains a NULL — such rows can't form duplicates per the spec.
         Expression noneNullFilter = combineAnd(subqueryFields.stream()

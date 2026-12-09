@@ -89,6 +89,7 @@ import io.trino.sql.tree.RangeQuantifier;
 import io.trino.sql.tree.Relation;
 import io.trino.sql.tree.RowPattern;
 import io.trino.sql.tree.SampledRelation;
+import io.trino.sql.tree.SetOperation;
 import io.trino.sql.tree.Statement;
 import io.trino.sql.tree.SubqueryExpression;
 import io.trino.sql.tree.SubsetDefinition;
@@ -230,6 +231,8 @@ public class Analysis
     private final Map<NodeRef<Expression>, Type> betweenOperandComparisonTypes = new LinkedHashMap<>();
     private final Set<NodeRef<Expression>> uncollatedExpressions = new LinkedHashSet<>();
     private final Map<NodeRef<Expression>, CollationSemantics.CollationShape> fieldCollations = new LinkedHashMap<>();
+    private final Map<NodeRef<Expression>, Type> keyComparisonTypes = new LinkedHashMap<>();
+    private final Map<NodeRef<SetOperation>, List<Type>> setOperationComparisonTypes = new LinkedHashMap<>();
 
     private final Map<NodeRef<Expression>, Type> sortKeyCoercionsForFrameBoundCalculation = new LinkedHashMap<>();
     private final Map<NodeRef<Expression>, Type> sortKeyCoercionsForFrameBoundComparison = new LinkedHashMap<>();
@@ -836,6 +839,31 @@ public class Analysis
     public boolean isUncollated(Expression expression)
     {
         return uncollatedExpressions.contains(NodeRef.of(expression));
+    }
+
+    public void addKeyComparisonType(Expression key, Type type)
+    {
+        keyComparisonTypes.put(NodeRef.of(key), type);
+    }
+
+    /// The type a grouping, partitioning, or sort key of a query is compared in, when a
+    /// SQL-session collation takes precedence over the key's collations (ISO/IEC 9075-2 9.15 SR 4).
+    /// The key's value keeps its own type.
+    public Optional<Type> getKeyComparisonType(Expression key)
+    {
+        return Optional.ofNullable(keyComparisonTypes.get(NodeRef.of(key)));
+    }
+
+    public void setSetOperationComparisonTypes(SetOperation node, List<Type> types)
+    {
+        setOperationComparisonTypes.put(NodeRef.of(node), ImmutableList.copyOf(types));
+    }
+
+    /// The types the columns of a set operation are compared in, when a SQL-session collation
+    /// takes precedence over their collations. The output columns keep their own types.
+    public Optional<List<Type>> getSetOperationComparisonTypes(SetOperation node)
+    {
+        return Optional.ofNullable(setOperationComparisonTypes.get(NodeRef.of(node)));
     }
 
     public void addNullIfComparisonTypes(Map<NodeRef<NullIfExpression>, Type> types)
