@@ -671,9 +671,4 @@ public final class FormatTestUtils
         lineBuffer.write(value.getInput(), value.length());
         return lineBuffer;
     }
-
-    public static boolean isScalarType(Type type)
-    {
-        return !(type instanceof ArrayType) && !(type instanceof MapType) && !(type instanceof RowType);
-    }
 }

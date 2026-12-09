@@ -33,9 +33,6 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.operator.project.InputChannels;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
-import io.trino.spi.type.ArrayType;
-import io.trino.spi.type.MapType;
-import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.Binding;
@@ -82,6 +79,7 @@ import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.function.OperatorType.HASH_CODE;
 import static io.trino.spi.function.OperatorType.INDETERMINATE;
 import static io.trino.spi.type.TypeUtils.isDirectLongComparisonValidType;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.sql.gen.BytecodeUtils.invoke;
 import static io.trino.sql.gen.BytecodeUtils.loadConstant;
 import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.createClassInstanceWithoutTemplate;
@@ -272,7 +270,7 @@ public class InColumnarFilterGenerator
         // https://github.com/trinodb/trino/issues/17213
         // Until we support HASH_SWITCH strategy for code generation here, we treat structural type as an unsupported case
         // and fall back to existing expression evaluator for small lists
-        if (type instanceof ArrayType || type instanceof MapType || type instanceof RowType) {
+        if (isStructural(type)) {
             throw new UnsupportedOperationException("Structural type not supported");
         }
         if (values.size() >= MAX_SWITCH_CASE_VALUES) {
