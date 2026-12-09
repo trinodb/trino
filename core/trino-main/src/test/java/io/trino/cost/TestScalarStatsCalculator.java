@@ -15,6 +15,7 @@ package io.trino.cost;
 
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slices;
+import io.airlift.stats.cardinality.HyperLogLog;
 import io.trino.Session;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
@@ -38,9 +39,12 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 
+import static io.trino.operator.scalar.CharacterStringCasts.varcharToCharCast;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.HyperLogLogType.HYPER_LOG_LOG;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
@@ -108,7 +112,14 @@ public class TestScalarStatsCalculator
                 .distinctValuesCount(1.0)
                 .lowValueUnknown()
                 .highValueUnknown()
-                .nullsFraction(0.0);
+                .nullsFraction(0.0)
+                .averageRowSize(4);
+
+        assertCalculate(new Constant(VarcharType.VARCHAR, Slices.utf8Slice("é-ab")))
+                .averageRowSize(5);
+
+        assertCalculate(new Constant(createCharType(10), varcharToCharCast(10, Slices.utf8Slice("ab   "))))
+                .averageRowSize(2);
 
         assertCalculate(new Constant(UnknownType.UNKNOWN, null))
                 .distinctValuesCount(0.0)
@@ -151,7 +162,15 @@ public class TestScalarStatsCalculator
                 .distinctValuesCount(1.0)
                 .lowValueUnknown()
                 .highValueUnknown()
-                .nullsFraction(0.0);
+                .nullsFraction(0.0)
+                .averageRowSize(11);
+    }
+
+    @Test
+    public void testNonStringConstantAverageRowSizeUnknown()
+    {
+        assertCalculate(new Constant(HYPER_LOG_LOG, HyperLogLog.newInstance(4096).serialize()))
+                .dataSizeUnknown();
     }
 
     @Test
