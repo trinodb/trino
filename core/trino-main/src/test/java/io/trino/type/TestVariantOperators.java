@@ -1047,6 +1047,98 @@ class TestVariantOperators
     }
 
     @Test
+    void testVariantToRowCast()
+    {
+        // Field names match the lowercase form of the variant field name, and unknown fields are ignored
+        Variant object = Variant.ofObject(Map.of(
+                utf8Slice("Name"), Variant.ofString("alice"),
+                utf8Slice("ÉTAT"), Variant.ofInt(7),
+                utf8Slice("extra"), Variant.ofBoolean(true)));
+        assertThat(assertions.expression("CAST(a AS ROW(name VARCHAR, \"état\" INTEGER, missing BIGINT))")
+                .binding("a", toVariantLiteral(object)))
+                .asInstanceOf(list(Object.class))
+                .containsExactly("alice", 7, null);
+
+        Variant array = Variant.ofArray(Arrays.asList(
+                Variant.ofObject(Map.of(utf8Slice("KEY"), Variant.ofString("a"), utf8Slice("value"), Variant.ofString("x"))),
+                Variant.ofObject(Map.of(utf8Slice("key"), Variant.ofString("b"))),
+                Variant.NULL_VALUE));
+        assertThat(assertions.expression("CAST(a AS ARRAY(ROW(key VARCHAR, value VARCHAR)))")
+                .binding("a", toVariantLiteral(array)))
+                .asInstanceOf(list(List.class))
+                .containsExactly(
+                        Arrays.asList("a", "x"),
+                        Arrays.asList("b", null),
+                        null);
+
+        assertCastFromVariantThrows(Variant.ofObject(Map.of(utf8Slice("Name"), Variant.ofString("a"), utf8Slice("NAME"), Variant.ofString("b"))), "ROW(name VARCHAR)")
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Duplicate field: name");
+        assertCastFromVariantThrows(Variant.ofObject(Map.of(utf8Slice("état"), Variant.ofString("a"), utf8Slice("ÉTAT"), Variant.ofString("b"))), "ROW(\"état\" VARCHAR)")
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Duplicate field: état");
+        // The Kelvin sign lowercases to an ASCII k, so duplicates are detected across the ASCII and Unicode paths
+        assertCastFromVariantThrows(Variant.ofObject(Map.of(utf8Slice("K"), Variant.ofString("a"), utf8Slice("\u212A"), Variant.ofString("b"))), "ROW(k VARCHAR)")
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Duplicate field: k");
+
+        // More than 255 fields need a 4-byte count and 2-byte field ids
+        assertThat(assertions.expression("CAST(a AS ROW(a299 INTEGER))")
+                .binding("a", toVariantLiteral(objectVariantWithManyFields(300, "a"))))
+                .asInstanceOf(list(Object.class))
+                .containsExactly(299);
+
+        assertThat(assertions.expression("CAST(a AS ROW(a ARRAY(INTEGER)))")
+                .binding("a", toVariantLiteral(Variant.ofObject(Map.of(utf8Slice("a"), Variant.ofArray(List.of(Variant.ofInt(1), Variant.ofInt(2))))))))
+                .asInstanceOf(list(Object.class))
+                .containsExactly(List.of(1, 2));
+
+        // An empty array with 3-byte offsets is the last value, so its offset ends the data
+        assertThat(assertions.expression("CAST(decode_variant(X'1101000161', X'02010000050B00000000') AS ROW(a ARRAY(INTEGER)))"))
+                .asInstanceOf(list(Object.class))
+                .containsExactly(List.of());
+
+        // Long ASCII field names (> 8 bytes), shared 8-byte prefix collision, and non-ASCII byte after the first 8 bytes
+        Variant longNames = Variant.ofObject(Map.of(
+                utf8Slice("LongField9"), Variant.ofInt(9),
+                utf8Slice("LongFieldX"), Variant.ofInt(99),
+                utf8Slice("SixteenByteName!"), Variant.ofInt(16),
+                utf8Slice("SeventeenByteName"), Variant.ofInt(17),
+                utf8Slice("Prefix12É"), Variant.ofInt(20)));
+        assertThat(assertions.expression("CAST(a AS ROW(longfield9 INTEGER, \"sixteenbytename!\" INTEGER, seventeenbytename INTEGER, \"prefix12é\" INTEGER))")
+                .binding("a", toVariantLiteral(longNames)))
+                .asInstanceOf(list(Object.class))
+                .containsExactly(9, 16, 17, 20);
+
+        // Cached field-id lookup across elements in ARRAY(ROW(...)) with known, unknown, missing, and long names
+        Variant cachedArray = Variant.ofArray(List.of(
+                Variant.ofObject(Map.of(
+                        utf8Slice("LongField9"), Variant.ofInt(1),
+                        utf8Slice("extra"), Variant.ofString("skip"),
+                        utf8Slice("Name"), Variant.ofString("first"))),
+                Variant.ofObject(Map.of(
+                        utf8Slice("LongField9"), Variant.ofInt(2),
+                        utf8Slice("extra"), Variant.ofString("skip2"))),
+                Variant.ofObject(Map.of(
+                        utf8Slice("Name"), Variant.ofString("a".repeat(80))))));
+        assertThat(assertions.expression("CAST(a AS ARRAY(ROW(longfield9 INTEGER, name VARCHAR)))")
+                .binding("a", toVariantLiteral(cachedArray)))
+                .asInstanceOf(list(List.class))
+                .containsExactly(
+                        Arrays.asList(1, "first"),
+                        Arrays.asList(2, null),
+                        Arrays.asList(null, "a".repeat(80)));
+
+        // Duplicate detection via cached field-id lookup in a later array element
+        Variant duplicateInSecondElement = Variant.ofArray(List.of(
+                Variant.ofObject(Map.of(utf8Slice("K"), Variant.ofString("ok"))),
+                Variant.ofObject(Map.of(utf8Slice("K"), Variant.ofString("a"), utf8Slice("\u212A"), Variant.ofString("b")))));
+        assertCastFromVariantThrows(duplicateInSecondElement, "ARRAY(ROW(k VARCHAR))")
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Duplicate field: k");
+    }
+
+    @Test
     void testArrayToVariantCast()
     {
         List<Integer> intElements = Arrays.asList(1, 10, 20, 30, 40, 50, 60, 70);

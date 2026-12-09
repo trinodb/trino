@@ -26,6 +26,8 @@ import io.trino.spi.function.Signature;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Type;
 import io.trino.spi.variant.Variant;
+import io.trino.spi.variant.VariantDecoder;
+import io.trino.spi.variant.VariantDecoder.ArrayLayout;
 import io.trino.util.variant.VariantUtil.BlockBuilderAppender;
 
 import java.lang.invoke.MethodHandle;
@@ -40,6 +42,7 @@ import static io.trino.spi.type.TypeTemplates.arrayType;
 import static io.trino.spi.type.TypeTemplates.typeVariable;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.util.Failures.checkCondition;
+import static io.trino.util.variant.VariantUtil.appendArrayElements;
 import static io.trino.util.variant.VariantUtil.canCastFromVariant;
 import static java.lang.invoke.MethodType.methodType;
 
@@ -95,8 +98,9 @@ public class VariantToArrayCast
             return null;
         }
 
-        BlockBuilder blockBuilder = elementType.createBlockBuilder(null, variant.getArrayLength());
-        variant.arrayElements().forEach(element -> elementAppender.append(element, blockBuilder));
+        ArrayLayout array = VariantDecoder.decodeArray(variant.data(), 0);
+        BlockBuilder blockBuilder = elementType.createBlockBuilder(null, array.count());
+        appendArrayElements(variant.metadata(), array, elementAppender, blockBuilder);
         return blockBuilder.build();
     }
 }

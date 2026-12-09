@@ -26,6 +26,7 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.VariableWidthBlockBuilder;
+import io.trino.spi.block.VariantBlockBuilder;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.BigintType;
 import io.trino.spi.type.BooleanType;
@@ -51,8 +52,12 @@ import io.trino.spi.type.VarbinaryType;
 import io.trino.spi.type.VarcharType;
 import io.trino.spi.type.VariantType;
 import io.trino.spi.variant.Header;
+import io.trino.spi.variant.Header.PrimitiveType;
 import io.trino.spi.variant.Metadata;
 import io.trino.spi.variant.Variant;
+import io.trino.spi.variant.VariantDecoder;
+import io.trino.spi.variant.VariantDecoder.ArrayLayout;
+import io.trino.spi.variant.VariantDecoder.ObjectHeader;
 import io.trino.type.BigintOperators;
 import io.trino.type.BooleanOperators;
 import io.trino.type.DateOperators;
@@ -111,9 +116,10 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.UuidType.UUID;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.UNBOUNDED_LENGTH;
-import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.spi.variant.Header.BasicType.PRIMITIVE;
 import static io.trino.spi.variant.Header.PrimitiveType.BINARY;
+import static io.trino.spi.variant.Header.primitiveHeader;
+import static io.trino.spi.variant.Metadata.EMPTY_METADATA_SLICE;
 import static io.trino.type.BooleanOperators.castToVarchar;
 import static io.trino.type.DateTimes.formatTimestamp;
 import static io.trino.type.DateTimes.formatTimestampWithTimeZone;
@@ -126,6 +132,7 @@ import static java.lang.Math.floorDiv;
 import static java.lang.Math.floorMod;
 import static java.lang.String.format;
 import static java.math.RoundingMode.HALF_UP;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.time.ZoneOffset.UTC;
 import static tools.jackson.core.TokenStreamFactory.Feature.CANONICALIZE_PROPERTY_NAMES;
 import static tools.jackson.core.json.JsonWriteFeature.COMBINE_UNICODE_SURROGATES_IN_UTF8;
@@ -133,6 +140,19 @@ import static tools.jackson.core.json.JsonWriteFeature.ESCAPE_NON_ASCII;
 
 public final class VariantUtil
 {
+    private static final byte NULL_HEADER = primitiveHeader(PrimitiveType.NULL);
+    private static final byte BOOLEAN_TRUE_HEADER = primitiveHeader(PrimitiveType.BOOLEAN_TRUE);
+    private static final byte BOOLEAN_FALSE_HEADER = primitiveHeader(PrimitiveType.BOOLEAN_FALSE);
+    private static final byte INT8_HEADER = primitiveHeader(PrimitiveType.INT8);
+    private static final byte INT16_HEADER = primitiveHeader(PrimitiveType.INT16);
+    private static final byte INT32_HEADER = primitiveHeader(PrimitiveType.INT32);
+    private static final byte INT64_HEADER = primitiveHeader(PrimitiveType.INT64);
+    private static final byte FLOAT_HEADER = primitiveHeader(PrimitiveType.FLOAT);
+    private static final byte DOUBLE_HEADER = primitiveHeader(PrimitiveType.DOUBLE);
+    private static final byte STRING_HEADER = primitiveHeader(PrimitiveType.STRING);
+
+    private static final int MAX_CACHED_DICTIONARY_SIZE = 4096;
+
     private static final JsonMapper JSON_MAPPER = new JsonMapper(jsonFactoryBuilder()
             .disable(CANONICALIZE_PROPERTY_NAMES)
             // Deliberately overrides jsonFactoryBuilder(), which disables this feature:
@@ -731,6 +751,15 @@ public final class VariantUtil
     {
         void append(Variant variant, BlockBuilder blockBuilder);
 
+        default void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
+        {
+            if (data.getByte(offset) == NULL_HEADER) {
+                blockBuilder.appendNull();
+                return;
+            }
+            append(variantAt(metadata, data, offset), blockBuilder);
+        }
+
         static BlockBuilderAppender createBlockBuilderAppender(Type type)
         {
             if (type instanceof BooleanType) {
@@ -810,11 +839,40 @@ public final class VariantUtil
                 for (int i = 0; i < fieldAppenders.length; i++) {
                     fieldAppenders[i] = createBlockBuilderAppender(rowFields.get(i).getType());
                 }
-                return new RowBlockBuilderAppender(fieldAppenders, getFieldNameToIndex(rowFields));
+                byte[][] fieldNames = getFieldNames(rowFields);
+                return new RowBlockBuilderAppender(fieldAppenders, getFieldNameToIndex(rowFields), fieldNames, buildFieldSlots(fieldNames));
             }
 
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, format("Unsupported type: %s", type));
         }
+    }
+
+    public static void appendArrayElements(Metadata metadata, ArrayLayout array, BlockBuilderAppender elementAppender, BlockBuilder elementBuilder)
+    {
+        int count = array.count();
+        Slice data = array.data();
+        if (count > 1 && elementAppender instanceof RowBlockBuilderAppender rowAppender) {
+            int dictionarySize = metadata.dictionarySize();
+            if (dictionarySize > 0 && dictionarySize <= MAX_CACHED_DICTIONARY_SIZE) {
+                int[] fieldIdToRowField = new int[dictionarySize];
+                RowBlockBuilder rowBlockBuilder = (RowBlockBuilder) elementBuilder;
+                for (int i = 0; i < count; i++) {
+                    rowAppender.append(metadata, data, array.elementOffset(i), rowBlockBuilder, fieldIdToRowField);
+                }
+                return;
+            }
+        }
+        for (int i = 0; i < count; i++) {
+            elementAppender.append(metadata, data, array.elementOffset(i), elementBuilder);
+        }
+    }
+
+    private static Variant variantAt(Metadata metadata, Slice data, int offset)
+    {
+        if (offset == 0) {
+            return Variant.from(metadata, data);
+        }
+        return Variant.from(metadata, data.slice(offset, VariantDecoder.valueSize(data, offset)));
     }
 
     private static class BooleanBlockBuilderAppender
@@ -829,6 +887,21 @@ public final class VariantUtil
             }
             else {
                 BOOLEAN.writeBoolean(blockBuilder, result);
+            }
+        }
+
+        @Override
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
+        {
+            byte header = data.getByte(offset);
+            if (header == BOOLEAN_TRUE_HEADER) {
+                BOOLEAN.writeBoolean(blockBuilder, true);
+            }
+            else if (header == BOOLEAN_FALSE_HEADER) {
+                BOOLEAN.writeBoolean(blockBuilder, false);
+            }
+            else {
+                BlockBuilderAppender.super.append(metadata, data, offset, blockBuilder);
             }
         }
     }
@@ -879,6 +952,24 @@ public final class VariantUtil
                 INTEGER.writeLong(blockBuilder, result);
             }
         }
+
+        @Override
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
+        {
+            byte header = data.getByte(offset);
+            if (header == INT32_HEADER) {
+                INTEGER.writeLong(blockBuilder, data.getInt(offset + 1));
+            }
+            else if (header == INT8_HEADER) {
+                INTEGER.writeLong(blockBuilder, data.getByte(offset + 1));
+            }
+            else if (header == INT16_HEADER) {
+                INTEGER.writeLong(blockBuilder, data.getShort(offset + 1));
+            }
+            else {
+                BlockBuilderAppender.super.append(metadata, data, offset, blockBuilder);
+            }
+        }
     }
 
     private static class BigintBlockBuilderAppender
@@ -893,6 +984,27 @@ public final class VariantUtil
             }
             else {
                 BIGINT.writeLong(blockBuilder, result);
+            }
+        }
+
+        @Override
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
+        {
+            byte header = data.getByte(offset);
+            if (header == INT64_HEADER) {
+                BIGINT.writeLong(blockBuilder, data.getLong(offset + 1));
+            }
+            else if (header == INT32_HEADER) {
+                BIGINT.writeLong(blockBuilder, data.getInt(offset + 1));
+            }
+            else if (header == INT16_HEADER) {
+                BIGINT.writeLong(blockBuilder, data.getShort(offset + 1));
+            }
+            else if (header == INT8_HEADER) {
+                BIGINT.writeLong(blockBuilder, data.getByte(offset + 1));
+            }
+            else {
+                BlockBuilderAppender.super.append(metadata, data, offset, blockBuilder);
             }
         }
     }
@@ -925,6 +1037,21 @@ public final class VariantUtil
             }
             else {
                 DOUBLE.writeDouble(blockBuilder, result);
+            }
+        }
+
+        @Override
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
+        {
+            byte header = data.getByte(offset);
+            if (header == DOUBLE_HEADER) {
+                DOUBLE.writeDouble(blockBuilder, data.getDouble(offset + 1));
+            }
+            else if (header == FLOAT_HEADER) {
+                DOUBLE.writeDouble(blockBuilder, data.getFloat(offset + 1));
+            }
+            else {
+                BlockBuilderAppender.super.append(metadata, data, offset, blockBuilder);
             }
         }
     }
@@ -975,6 +1102,21 @@ public final class VariantUtil
             }
             else {
                 type.writeSlice(blockBuilder, result);
+            }
+        }
+
+        @Override
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
+        {
+            byte header = data.getByte(offset);
+            if (Header.getBasicType(header) == Header.BasicType.SHORT_STRING) {
+                type.writeSlice(blockBuilder, data, offset + 1, Header.shortStringLength(header));
+            }
+            else if (header == STRING_HEADER) {
+                type.writeSlice(blockBuilder, data, offset + 5, data.getInt(offset + 1));
+            }
+            else {
+                BlockBuilderAppender.super.append(metadata, data, offset, blockBuilder);
             }
         }
     }
@@ -1113,7 +1255,16 @@ public final class VariantUtil
         @Override
         public void append(Variant variant, BlockBuilder blockBuilder)
         {
-            VARIANT.writeObject(blockBuilder, variant);
+            ((VariantBlockBuilder) blockBuilder).writeEntry(variant);
+        }
+
+        @Override
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
+        {
+            byte header = data.getByte(offset);
+            Slice metadataSlice = Header.getBasicType(header).isContainer() ? metadata.toSlice() : EMPTY_METADATA_SLICE;
+            Slice valueSlice = offset == 0 ? data : data.slice(offset, VariantDecoder.valueSize(data, offset));
+            ((VariantBlockBuilder) blockBuilder).writeEntry(metadataSlice, valueSlice);
         }
     }
 
@@ -1139,16 +1290,22 @@ public final class VariantUtil
         @Override
         public void append(Variant variant, BlockBuilder blockBuilder)
         {
-            if (variant.isNull()) {
+            append(variant.metadata(), variant.data(), 0, blockBuilder);
+        }
+
+        @Override
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
+        {
+            byte header = data.getByte(offset);
+            if (header == NULL_HEADER) {
                 blockBuilder.appendNull();
                 return;
             }
 
-            if (variant.basicType() != Header.BasicType.ARRAY) {
-                throw new VariantCastException("Expected a variant array, but got " + variant.basicType());
+            if (Header.getBasicType(header) != Header.BasicType.ARRAY) {
+                throw new VariantCastException("Expected a variant array, but got " + Header.getBasicType(header));
             }
-            ((ArrayBlockBuilder) blockBuilder).buildEntry(elementBuilder ->
-                    variant.arrayElements().forEach(element -> elementAppender.append(element, elementBuilder)));
+            ((ArrayBlockBuilder) blockBuilder).buildEntry(elementBuilder -> appendArrayElements(metadata, VariantDecoder.decodeArray(data, offset), elementAppender, elementBuilder));
         }
     }
 
@@ -1158,41 +1315,70 @@ public final class VariantUtil
         @Override
         public void append(Variant variant, BlockBuilder blockBuilder)
         {
-            if (variant.isNull()) {
+            append(variant.metadata(), variant.data(), 0, blockBuilder);
+        }
+
+        @Override
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
+        {
+            byte header = data.getByte(offset);
+            if (header == NULL_HEADER) {
                 blockBuilder.appendNull();
                 return;
             }
 
-            if (variant.basicType() != Header.BasicType.OBJECT) {
-                throw new VariantCastException(format("Expected a variant object, but got %s", variant.basicType()));
+            if (Header.getBasicType(header) != Header.BasicType.OBJECT) {
+                throw new VariantCastException(format("Expected a variant object, but got %s", Header.getBasicType(header)));
             }
 
+            ObjectHeader object = VariantDecoder.decodeObjectHeader(data, offset);
+            Slice metadataSlice = metadata.toSlice();
             MapBlockBuilder mapBlockBuilder = (MapBlockBuilder) blockBuilder;
-            Metadata metadata = variant.metadata();
-            mapBlockBuilder.buildEntry((keyBuilder, valueBuilder) ->
-                    variant.objectFields().forEach(fieldIdValue -> {
-                        ((VariableWidthBlockBuilder) keyBuilder).writeEntry(metadata.get(fieldIdValue.fieldId()));
-                        valueAppender.append(fieldIdValue.value(), valueBuilder);
-                    }));
+            mapBlockBuilder.buildEntry((keyBuilder, valueBuilder) -> {
+                VariableWidthBlockBuilder variableWidthKeyBuilder = (VariableWidthBlockBuilder) keyBuilder;
+                int count = object.count();
+                for (int i = 0; i < count; i++) {
+                    int fieldId = object.fieldId(i);
+                    int nameStart = metadata.getFieldNameOffset(fieldId);
+                    variableWidthKeyBuilder.writeEntry(metadataSlice, nameStart, metadata.getFieldNameEndOffset(fieldId) - nameStart);
+                    valueAppender.append(metadata, data, object.valueOffset(i), valueBuilder);
+                }
+            });
         }
     }
 
-    private record RowBlockBuilderAppender(BlockBuilderAppender[] fieldAppenders, Optional<Map<String, Integer>> fieldNameToIndex)
+    private record RowBlockBuilderAppender(
+            BlockBuilderAppender[] fieldAppenders,
+            Optional<Map<String, Integer>> fieldNameToIndex,
+            byte[][] fieldNames,
+            long[] fieldSlots)
             implements BlockBuilderAppender
     {
         @Override
         public void append(Variant variant, BlockBuilder blockBuilder)
         {
-            if (variant.isNull()) {
-                blockBuilder.appendNull();
+            append(variant.metadata(), variant.data(), 0, (RowBlockBuilder) blockBuilder, null);
+        }
+
+        @Override
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
+        {
+            append(metadata, data, offset, (RowBlockBuilder) blockBuilder, null);
+        }
+
+        void append(Metadata metadata, Slice data, int offset, RowBlockBuilder rowBlockBuilder, int[] fieldIdToRowField)
+        {
+            byte header = data.getByte(offset);
+            if (header == NULL_HEADER) {
+                rowBlockBuilder.appendNull();
                 return;
             }
 
-            if (variant.basicType() != Header.BasicType.OBJECT) {
-                throw new VariantCastException("Expected an object, but got " + variant.basicType());
+            if (Header.getBasicType(header) != Header.BasicType.OBJECT) {
+                throw new VariantCastException("Expected an object, but got " + Header.getBasicType(header));
             }
 
-            ((RowBlockBuilder) blockBuilder).buildEntry(fieldBuilders -> parseVariantToSingleRowBlock(variant, fieldBuilders, fieldAppenders, fieldNameToIndex));
+            rowBlockBuilder.buildEntry(fieldBuilders -> parseVariantToSingleRowBlock(metadata, data, offset, fieldBuilders, this, fieldIdToRowField));
         }
     }
 
@@ -1209,35 +1395,168 @@ public final class VariantUtil
         return Optional.of(fieldNameToIndex.buildOrThrow());
     }
 
-    private static void parseVariantToSingleRowBlock(
-            Variant variant,
-            List<BlockBuilder> fieldBuilders,
-            BlockBuilderAppender[] fieldAppenders,
-            Optional<Map<String, Integer>> fieldNameToIndex)
+    private static byte[][] getFieldNames(List<Field> rowFields)
     {
-        if (fieldNameToIndex.isEmpty()) {
+        return rowFields.stream()
+                .map(field -> field.getName().map(name -> name.getBytes(UTF_8)).orElse(new byte[0]))
+                .toArray(byte[][]::new);
+    }
+
+    /// Builds an open-addressing table packing `(hash << 32) | (fieldIndex + 1)` for lowercase ASCII row field names.
+    private static long[] buildFieldSlots(byte[][] fieldNames)
+    {
+        long[] slots = new long[Integer.highestOneBit(Math.max(fieldNames.length, 1) * 4 - 1) << 1];
+        int mask = slots.length - 1;
+        for (int fieldIndex = 0; fieldIndex < fieldNames.length; fieldIndex++) {
+            byte[] name = fieldNames[fieldIndex];
+            if (!isLowerCaseAscii(name)) {
+                continue;
+            }
+            int hash = hashAsciiBytes(name);
+            int slot = hash & mask;
+            while (slots[slot] != 0) {
+                slot = (slot + 1) & mask;
+            }
+            slots[slot] = (((long) hash) << 32) | (fieldIndex + 1L);
+        }
+        return slots;
+    }
+
+    private static boolean isLowerCaseAscii(byte[] name)
+    {
+        for (byte value : name) {
+            if (value < 0 || (value >= 'A' && value <= 'Z')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int hashAsciiBytes(byte[] name)
+    {
+        int hash = 0;
+        for (byte value : name) {
+            hash = 31 * hash + value;
+        }
+        return mixHash(hash);
+    }
+
+    private static int mixHash(int hash)
+    {
+        hash ^= hash >>> 16;
+        hash *= 0x85EBCA6B;
+        hash ^= hash >>> 13;
+        return hash;
+    }
+
+    private static void parseVariantToSingleRowBlock(
+            Metadata metadata,
+            Slice data,
+            int offset,
+            List<BlockBuilder> fieldBuilders,
+            RowBlockBuilderAppender appender,
+            int[] fieldIdToRowField)
+    {
+        if (appender.fieldNameToIndex().isEmpty()) {
             throw new VariantCastException("Cannot cast VARIANT object to anonymous row type. Row fields must have names.");
         }
-        boolean[] fieldWritten = new boolean[fieldAppenders.length];
+        BlockBuilderAppender[] fieldAppenders = appender.fieldAppenders();
+        // RowBlockBuilder keeps every field builder at the row position count, so a field
+        // builder past this position was written by an earlier field of this object
+        int rowPosition = fieldBuilders.getFirst().getPositionCount();
 
-        Metadata metadata = variant.metadata();
-        variant.objectFields().forEach(field -> {
-            String fieldName = metadata.get(field.fieldId()).toStringUtf8().toLowerCase(Locale.ENGLISH);
-            Integer fieldIndex = fieldNameToIndex.get().get(fieldName);
-            if (fieldIndex != null) {
-                if (fieldWritten[fieldIndex]) {
-                    throw new VariantCastException("Duplicate field: " + fieldName);
-                }
-                fieldWritten[fieldIndex] = true;
-                fieldAppenders[fieldIndex].append(field.value(), fieldBuilders.get(fieldIndex));
+        ObjectHeader object = VariantDecoder.decodeObjectHeader(data, offset);
+        Slice metadataSlice = metadata.toSlice();
+        int count = object.count();
+        int writtenFields = 0;
+        for (int i = 0; i < count; i++) {
+            int fieldId = object.fieldId(i);
+            int fieldIndex = resolveFieldIndex(metadata, metadataSlice, fieldId, appender, fieldIdToRowField);
+            if (fieldIndex < 0) {
+                continue;
             }
-        });
+            BlockBuilder fieldBuilder = fieldBuilders.get(fieldIndex);
+            if (fieldBuilder.getPositionCount() > rowPosition) {
+                throw new VariantCastException("Duplicate field: " + metadata.get(fieldId).toStringUtf8().toLowerCase(Locale.ENGLISH));
+            }
+            fieldAppenders[fieldIndex].append(metadata, data, object.valueOffset(i), fieldBuilder);
+            writtenFields++;
+        }
 
-        for (int i = 0; i < fieldWritten.length; i++) {
-            if (!fieldWritten[i]) {
-                fieldBuilders.get(i).appendNull();
+        if (writtenFields < fieldAppenders.length) {
+            for (int i = 0; i < fieldAppenders.length; i++) {
+                BlockBuilder fieldBuilder = fieldBuilders.get(i);
+                if (fieldBuilder.getPositionCount() == rowPosition) {
+                    fieldBuilder.appendNull();
+                }
             }
         }
+    }
+
+    private static int resolveFieldIndex(Metadata metadata, Slice metadataSlice, int fieldId, RowBlockBuilderAppender appender, int[] fieldIdToRowField)
+    {
+        if (fieldIdToRowField != null) {
+            int cached = fieldIdToRowField[fieldId];
+            if (cached != 0) {
+                return cached - 1;
+            }
+        }
+        int nameStart = metadata.getFieldNameOffset(fieldId);
+        int fieldIndex = findFieldIndex(metadataSlice, nameStart, metadata.getFieldNameEndOffset(fieldId) - nameStart, appender);
+        if (fieldIdToRowField != null) {
+            fieldIdToRowField[fieldId] = fieldIndex < 0 ? -1 : fieldIndex + 1;
+        }
+        return fieldIndex;
+    }
+
+    /// Returns the index of the row field matching the lowercase form of a variant field name, or -1.
+    private static int findFieldIndex(Slice slice, int offset, int length, RowBlockBuilderAppender appender)
+    {
+        // Hash the lowercased ASCII bytes while checking that the name is ASCII
+        int hash = 0;
+        for (int i = 0; i < length; i++) {
+            byte value = slice.getByte(offset + i);
+            if (value < 0) {
+                // Non-ASCII names need full Unicode lowercasing, which can even produce ASCII (the Kelvin sign lowercases to k)
+                Integer fieldIndex = appender.fieldNameToIndex().orElseThrow().get(slice.toString(offset, length, UTF_8).toLowerCase(Locale.ENGLISH));
+                return fieldIndex == null ? -1 : fieldIndex;
+            }
+            if (value >= 'A' && value <= 'Z') {
+                value = (byte) (value + ('a' - 'A'));
+            }
+            hash = 31 * hash + value;
+        }
+        hash = mixHash(hash);
+
+        long[] slots = appender.fieldSlots();
+        int mask = slots.length - 1;
+        long entry;
+        for (int slot = hash & mask; (entry = slots[slot]) != 0; slot = (slot + 1) & mask) {
+            if ((int) (entry >>> 32) == hash) {
+                int fieldIndex = (int) entry - 1;
+                if (equalsLowerCaseAscii(slice, offset, length, appender.fieldNames()[fieldIndex])) {
+                    return fieldIndex;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static boolean equalsLowerCaseAscii(Slice asciiName, int offset, int length, byte[] rowFieldName)
+    {
+        if (length != rowFieldName.length) {
+            return false;
+        }
+        for (int i = 0; i < rowFieldName.length; i++) {
+            byte value = asciiName.getByte(offset + i);
+            if (value >= 'A' && value <= 'Z') {
+                value = (byte) (value + ('a' - 'A'));
+            }
+            if (value != rowFieldName[i]) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static Slice asJson(Variant variant)
