@@ -39,6 +39,7 @@ import java.util.List;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.JOIN_SHORT_CIRCUIT_ENABLED;
+import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.BROADCAST;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -63,7 +64,7 @@ public class TestMemoryConnectorTest
                         .put("dynamic-filtering.partitioned.range-row-limit-per-driver", "100000")
                         .put("dynamic-filtering.partitioned.max-size-per-driver", "50kB")
                         // apply dynamic row filters regardless of selectivity to keep the probe row counts
-                        // in testJoinLargeBuildSideDynamicFiltering and testSemiJoinLargeBuildSideDynamicFiltering exact
+                        // in the dynamic filtering tests exact
                         .put("dynamic-row-filtering.selectivity-threshold", "1.0")
                         // disable semi join to inner join rewrite to test semi join operators explicitly
                         .put("optimizer.rewrite-filtering-semi-join-to-inner-join", "false")
@@ -294,6 +295,25 @@ public class TestMemoryConnectorTest
                 6,
                 6,
                 1);
+    }
+
+    @Test
+    public void testJoinDynamicFilteringLegacyVarcharToCharCoercion()
+    {
+        try (TestTable probe = newTrinoTable("legacy_coercion_probe", "AS SELECT CAST(v AS varchar(5)) v FROM (VALUES 'ab', 'ab ', 'ab  ', 'abc', 'x', 'x ', 'y', 'b', NULL) t(v)");
+                TestTable build = newTrinoTable("legacy_coercion_build", "AS SELECT CAST(c AS char(5)) c FROM (VALUES 'ab', 'x') t(c)")) {
+            Session legacyCoercion = Session.builder(noJoinReordering(BROADCAST))
+                    .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
+                    .build();
+            // Probe rows starting with a build value pass the filter, and the join keeps those that cast to it
+            // 'abc' starts with 'ab', so it passes the filter but does not join
+            assertDynamicFiltering(
+                    "SELECT * FROM %s p JOIN %s b ON p.v = b.c".formatted(probe.getName(), build.getName()),
+                    legacyCoercion,
+                    5,
+                    6,
+                    2);
+        }
     }
 
     @Test

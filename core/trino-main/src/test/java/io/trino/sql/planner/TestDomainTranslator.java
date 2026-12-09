@@ -2285,6 +2285,15 @@ public class TestDomainTranslator
         assertUnsupportedPredicate(greaterThan(cast(C_VARCHAR_10, castType), new Constant(castType, utf8Slice("abc"))));
         // No range can be derived for an all non-ASCII constant
         assertUnsupportedPredicate(equal(cast(C_VARCHAR_10, castType), new Constant(castType, utf8Slice("\u00ff"))));
+        // Each IN value contributes its prefix range
+        Expression inList = in(cast(C_VARCHAR_10, castType), castType, ImmutableList.of(utf8Slice("abc"), utf8Slice("x")));
+        Domain inListPreimage = Domain.create(ValueSet.ofRanges(
+                Range.range(createVarcharType(10), utf8Slice("abc"), true, utf8Slice("abd"), false),
+                Range.range(createVarcharType(10), utf8Slice("x"), true, utf8Slice("y"), false)), false);
+        assertPredicateDerives(inList, tupleDomain(C_VARCHAR_10, inListPreimage));
+        assertPredicateDerives(LEGACY_CHAR_VARCHAR_COERCION_SESSION, inList, tupleDomain(C_VARCHAR_10, inListPreimage));
+        assertUnsupportedPredicate(not(inList));
+        assertUnsupportedPredicate(in(cast(C_VARCHAR_10, castType), castType, ImmutableList.of(utf8Slice("abc"), utf8Slice("\u00ff"))));
     }
 
     @Test
