@@ -152,6 +152,26 @@ public final class TypeUtils
         return false;
     }
 
+    public static boolean isFloatingPointNaN(Type type, Block block, int position)
+    {
+        requireNonNull(type, "type is null");
+        requireNonNull(block, "block is null");
+
+        if (block.isNull(position)) {
+            return false;
+        }
+        if (type == REAL) {
+            return Float.isNaN(REAL.getFloat(block, position));
+        }
+        if (type == DOUBLE) {
+            return Double.isNaN(DOUBLE.getDouble(block, position));
+        }
+        if (type == NUMBER) {
+            return ((TrinoNumber) NUMBER.getObject(block, position)).isNaN();
+        }
+        return false;
+    }
+
     /**
      * Returns whether {@code type}, or any type nested in it through arrays, maps and rows, matches {@code predicate}.
      */

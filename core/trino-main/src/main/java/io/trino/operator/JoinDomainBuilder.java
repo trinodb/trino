@@ -298,11 +298,7 @@ public class JoinDomainBuilder
             ImmutableList.Builder<Object> values = ImmutableList.builder();
             for (int i = 0; i < distinctCapacity; i++) {
                 if (distinctControl[i] != 0) {
-                    Object value = readValueToObject(i);
-                    // join doesn't match rows with NaN values.
-                    if (!isFloatingPointNaN(type, value)) {
-                        values.add(value);
-                    }
+                    values.add(readValueToObject(i));
                 }
             }
             return Domain.create(ValueSet.copyOf(type, values.build()), nullAllowed);
@@ -343,6 +339,10 @@ public class JoinDomainBuilder
 
             int emptyIndex = findEmptyInVector(controlVector, hashBucket);
             if (emptyIndex >= 0) {
+                // join doesn't match rows with NaN values.
+                if (isFloatingPointNaN(type, block, position)) {
+                    return;
+                }
                 insert(emptyIndex, block, position, hashPrefix);
                 distinctSize++;
 
