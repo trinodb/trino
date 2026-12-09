@@ -210,7 +210,7 @@
         <dep.snowflake.version>4.4.1</dep.snowflake.version>
         <dep.swagger.version>3.0.0</dep.swagger.version>
         <dep.takari.version>2.4.0</dep.takari.version>
-        <dep.tcnative.version>2.0.86.Final</dep.tcnative.version>
+        <dep.tcnative.version>2.0.87.Final</dep.tcnative.version>
         <dep.testng.version>7.8.0</dep.testng.version>
         <dep.zookeeper.version>3.10.0</dep.zookeeper.version>
         <dep.zstd-jni.version>1.6.0-1</dep.zstd-jni.version>
