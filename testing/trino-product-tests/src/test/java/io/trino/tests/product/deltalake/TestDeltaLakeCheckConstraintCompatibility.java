@@ -104,7 +104,25 @@ class TestDeltaLakeCheckConstraintCompatibility
                 Arguments.of("a STRING", "a = 'valid'", "'valid'", row("valid"), "'invalid'"),
                 Arguments.of("a STRING", "a = \"double-quote\"", "'double-quote'", row("double-quote"), "'invalid'"),
                 // Identifier
-                Arguments.of("`a.dot` INT", "`a.dot` = 1", "1", row(1), "2"));
+                Arguments.of("`a.dot` INT", "`a.dot` = 1", "1", row(1), "2"),
+                // Logical operators
+                Arguments.of("a INT", "NOT a = 1", "2", row(2), "1"),
+                Arguments.of("a INT, b INT", "(a > 0 OR b > 0) AND a < 10", "1, 0", row(1, 0), "10, 1"),
+                Arguments.of("a INT", "a == 1", "1", row(1), "2"),
+                // Predicates
+                Arguments.of("a INT", "a IS NOT NULL", "1", row(1), "NULL"),
+                Arguments.of("a INT", "a IN (1, 2)", "2", row(2), "3"),
+                Arguments.of("a INT", "a NOT IN (1, 2)", "3", row(3), "2"),
+                Arguments.of("a STRING", "a LIKE 'x%'", "'xyz'", row("xyz"), "'yz'"),
+                Arguments.of("a STRING", "a LIKE 'x\\\\_%'", "'x_y'", row("x_y"), "'xay'"),
+                // Literals
+                Arguments.of("a DOUBLE", "a < 1.5", "1.25", row(1.25), "1.5"),
+                Arguments.of("a DOUBLE", "a < 1.5E1", "1.25", row(1.25), "15.0"),
+                // Functions
+                Arguments.of("a INT, b INT", "a = abs(b)", "1, -1", row(1, -1), "1, -2"),
+                Arguments.of("a STRING", "length(a) <= 3", "'abc'", row("abc"), "'abcd'"),
+                Arguments.of("a INT, b INT", "coalesce(a, b) > 0", "NULL, 1", row(null, 1), "NULL, 0"),
+                Arguments.of("a INT", "isnotnull(a)", "1", row(1), "NULL"));
     }
 
     @Test
@@ -317,7 +335,7 @@ class TestDeltaLakeCheckConstraintCompatibility
 
         try {
             // This constraint should be changed to a new one if the connector supports the expression
-            env.executeSparkUpdate("ALTER TABLE default." + tableName + " ADD CONSTRAINT test_constraint CHECK (a = abs(b))");
+            env.executeSparkUpdate("ALTER TABLE default." + tableName + " ADD CONSTRAINT test_constraint CHECK (a = greatest(b, -b))");
             env.executeSparkUpdate("INSERT INTO default." + tableName + " VALUES (1, -1), (2, -2)");
 
             assertThatThrownBy(() -> env.executeTrinoUpdate("INSERT INTO delta.default." + tableName + " VALUES (1, -1)"))
