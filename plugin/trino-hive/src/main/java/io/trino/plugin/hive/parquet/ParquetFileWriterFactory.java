@@ -107,6 +107,7 @@ public class ParquetFileWriterFactory
         }
 
         ParquetWriterOptions parquetWriterOptions = ParquetWriterOptions.builder()
+                .setPageIndexEnabled(HiveSessionProperties.isParquetWriterPageIndexEnabled(session))
                 .setMaxPageSize(HiveSessionProperties.getParquetWriterPageSize(session))
                 .setMaxPageValueCount(HiveSessionProperties.getParquetWriterPageValueCount(session))
                 .setMaxBlockSize(HiveSessionProperties.getParquetWriterRowGroupSize(session))

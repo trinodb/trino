@@ -58,6 +58,7 @@ import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWri
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterPageValueCount;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterRowGroupMaxRowCount;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterRowGroupSize;
+import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.isParquetWriterPageIndexEnabled;
 import static io.trino.plugin.deltalake.util.DeltaLakeWriteUtils.createDataFilePath;
 import static io.trino.plugin.hive.HiveCompressionCodecs.toCompressionCodec;
 import static java.lang.String.format;
@@ -431,6 +432,7 @@ public abstract class AbstractDeltaLakePageSink
         ParquetWriterOptions parquetWriterOptions = ParquetWriterOptions.builder()
                 .setMaxBlockSize(getParquetWriterRowGroupSize(session))
                 .setMaxRowGroupRowCount(getParquetWriterRowGroupMaxRowCount(session))
+                .setPageIndexEnabled(isParquetWriterPageIndexEnabled(session))
                 .setMaxPageSize(getParquetWriterPageSize(session))
                 .setMaxPageValueCount(getParquetWriterPageValueCount(session))
                 .setUseDeltaLengthByteArrayEncoding(useDeltaLengthByteArrayEncoding)

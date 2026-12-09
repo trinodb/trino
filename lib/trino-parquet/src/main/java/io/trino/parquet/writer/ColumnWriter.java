@@ -14,7 +14,9 @@
 package io.trino.parquet.writer;
 
 import org.apache.parquet.column.values.bloomfilter.BloomFilter;
+import org.apache.parquet.format.ColumnIndex;
 import org.apache.parquet.format.ColumnMetaData;
+import org.apache.parquet.internal.column.columnindex.OffsetIndexBuilder;
 
 import java.io.IOException;
 import java.util.List;
@@ -64,16 +66,30 @@ public interface ColumnWriter
     class BufferData
     {
         private final ColumnMetaData metaData;
+        private final Optional<ColumnIndex> columnIndex;
+        private final OffsetIndexBuilder offsetIndexBuilder;
         private final List<ParquetDataOutput> data;
         private final OptionalInt dictionaryPageSize;
         private final Optional<BloomFilter> bloomFilter;
 
-        public BufferData(List<ParquetDataOutput> data, OptionalInt dictionaryPageSize, Optional<BloomFilter> bloomFilter, ColumnMetaData metaData)
+        public BufferData(List<ParquetDataOutput> data, OptionalInt dictionaryPageSize, Optional<BloomFilter> bloomFilter, ColumnMetaData metaData, Optional<ColumnIndex> columnIndex, OffsetIndexBuilder offsetIndexBuilder)
         {
+            this.columnIndex = requireNonNull(columnIndex, "columnIndex is null");
+            this.offsetIndexBuilder = requireNonNull(offsetIndexBuilder, "offsetIndexBuilder is null");
             this.data = requireNonNull(data, "data is null");
             this.dictionaryPageSize = requireNonNull(dictionaryPageSize, "dictionaryPageSize is null");
             this.bloomFilter = requireNonNull(bloomFilter, "bloomFilter is null");
             this.metaData = requireNonNull(metaData, "metaData is null");
+        }
+
+        public Optional<ColumnIndex> getColumnIndex()
+        {
+            return columnIndex;
+        }
+
+        public OffsetIndexBuilder getOffsetIndexBuilder()
+        {
+            return offsetIndexBuilder;
         }
 
         public ColumnMetaData getMetaData()

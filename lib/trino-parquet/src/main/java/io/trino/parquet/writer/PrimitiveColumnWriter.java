@@ -32,6 +32,7 @@ import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.EncodingStats;
 import org.apache.parquet.column.page.DictionaryPage;
+import org.apache.parquet.column.statistics.BinaryStatistics;
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.format.ColumnMetaData;
 import org.apache.parquet.format.CompressionCodec;
@@ -40,6 +41,9 @@ import org.apache.parquet.format.DictionaryPageHeader;
 import org.apache.parquet.format.PageEncodingStats;
 import org.apache.parquet.format.PageHeader;
 import org.apache.parquet.format.PageType;
+import org.apache.parquet.internal.column.columnindex.BinaryTruncator;
+import org.apache.parquet.internal.column.columnindex.ColumnIndexBuilder;
+import org.apache.parquet.internal.column.columnindex.OffsetIndexBuilder;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -63,6 +67,7 @@ import static io.trino.parquet.writer.repdef.RepLevelWriterProvider.getRootRepet
 import static io.trino.parquet.writer.valuewriter.PrimitiveValueWriter.createStatistics;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
+import static org.apache.parquet.column.ParquetProperties.DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH;
 import static org.apache.parquet.format.Util.writePageHeader;
 
 public class PrimitiveColumnWriter
@@ -90,6 +95,11 @@ public class PrimitiveColumnWriter
 
     // current page stats
     private int valueCount;
+    private long currentPageRowCount;
+    private long columnIndexRetainedBytes;
+    private long offsetIndexRetainedBytes;
+    private ColumnIndexBuilder columnIndexBuilder;
+    private final OffsetIndexBuilder offsetIndexBuilder;
     private int currentPageNullCounts;
 
     // column meta data stats
@@ -127,6 +137,7 @@ public class PrimitiveColumnWriter
             CompressionBuffers compressionBuffers,
             int pageSizeThreshold,
             int pageValueCountLimit,
+            boolean pageIndexEnabled,
             Optional<FoldingBloomFilter> bloomFilter)
     {
         this.columnDescriptor = requireNonNull(columnDescriptor, "columnDescriptor is null");
@@ -140,6 +151,10 @@ public class PrimitiveColumnWriter
         this.pageSizeThreshold = pageSizeThreshold;
         this.pageValueCountLimit = pageValueCountLimit;
         this.columnStatistics = createStatistics(columnDescriptor.getPrimitiveType());
+        this.offsetIndexBuilder = pageIndexEnabled ? OffsetIndexBuilder.getBuilder() : OffsetIndexBuilder.getNoOpBuilder();
+        this.columnIndexBuilder = pageIndexEnabled && ParquetMetadataConverter.isMinMaxStatsSupported(columnStatistics.type())
+                ? ColumnIndexBuilder.getBuilder(columnStatistics.type(), DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH)
+                : ColumnIndexBuilder.getNoOpBuilder();
         this.compressedOutputStream = new ChunkedSliceOutput(MINIMUM_OUTPUT_BUFFER_CHUNK_SIZE, MAXIMUM_OUTPUT_BUFFER_CHUNK_SIZE);
         this.bloomFilter = requireNonNull(bloomFilter, "bloomFilter is null");
     }
@@ -160,6 +175,7 @@ public class PrimitiveColumnWriter
 
         DefLevelWriterProvider.ValuesCount valuesCount = rootDefinitionLevelWriter.writeDefinitionLevels();
         currentPageNullCounts += valuesCount.totalValuesCount() - valuesCount.maxDefinitionLevelValuesCount();
+        currentPageRowCount += columnChunk.getRowCount();
         valueCount += valuesCount.totalValuesCount();
 
         if (columnDescriptor.getMaxRepetitionLevel() > 0) {
@@ -199,7 +215,9 @@ public class PrimitiveColumnWriter
                 dataStreams.data(),
                 dataStreams.dictionaryPageSize(),
                 isOnlyDictionaryEncodingPages ? Optional.empty() : bloomFilter.map(FoldingBloomFilter::fold),
-                columnMetaData));
+                columnMetaData,
+                Optional.ofNullable(columnIndexBuilder.build()).map(ParquetMetadataConverter::toParquetColumnIndex),
+                offsetIndexBuilder));
     }
 
     // Returns ColumnMetaData that offset is invalid
@@ -275,6 +293,13 @@ public class PrimitiveColumnWriter
         Statistics<?> statistics = primitiveValueWriter.resetAndGetStatistics();
         statistics.incrementNumNulls(currentPageNullCounts);
         columnStatistics.mergeStatistics(statistics);
+        if (offsetIndexBuilder != OffsetIndexBuilder.getNoOpBuilder()) {
+            offsetIndexBuilder.add(pageCompressedSize, currentPageRowCount);
+            // Compressed size, page offset and first row index.
+            offsetIndexRetainedBytes += Integer.BYTES + 2 * Long.BYTES;
+            addColumnIndexPage(statistics);
+        }
+        currentPageRowCount = 0;
 
         // reset page stats
         valueCount = 0;
@@ -282,6 +307,31 @@ public class PrimitiveColumnWriter
 
         repetitionLevelWriter.reset();
         definitionLevelWriter.reset();
+    }
+
+    private void addColumnIndexPage(Statistics<?> statistics)
+    {
+        if (columnIndexBuilder == ColumnIndexBuilder.getNoOpBuilder()) {
+            return;
+        }
+
+        long boundsSize = 0;
+        if (statistics.hasNonNullValue()) {
+            boundsSize = 2 * Long.BYTES;
+            if (statistics instanceof BinaryStatistics binary) {
+                BinaryTruncator truncator = BinaryTruncator.getTruncator(statistics.type());
+                boundsSize = (long) truncator.truncateMin(binary.genericGetMin(), DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH).length() +
+                        truncator.truncateMax(binary.genericGetMax(), DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH).length();
+            }
+        }
+        if (boundsSize > ParquetMetadataConverter.MAX_STATS_SIZE) {
+            columnIndexBuilder = ColumnIndexBuilder.getNoOpBuilder();
+            columnIndexRetainedBytes = 0;
+            return;
+        }
+        columnIndexBuilder.add(statistics);
+        // Allow for the null flag, page index, null count and optional NaN count.
+        columnIndexRetainedBytes += boundsSize + Byte.BYTES + Integer.BYTES + 2 * Long.BYTES;
     }
 
     private DataStreams getDataStreams()
@@ -380,6 +430,8 @@ public class PrimitiveColumnWriter
     public long getRetainedBytes()
     {
         return INSTANCE_SIZE +
+                columnIndexRetainedBytes +
+                offsetIndexRetainedBytes +
                 compressedOutputStream.getRetainedSize() +
                 primitiveValueWriter.getAllocatedSize() +
                 definitionLevelWriter.getAllocatedSize() +

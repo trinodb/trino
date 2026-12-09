@@ -18,9 +18,14 @@ import io.trino.testing.containers.environment.RequiresEnvironment;
 import io.trino.tests.product.TestGroup;
 import org.junit.jupiter.api.Test;
 
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.Statement;
+
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
 import static io.trino.testing.containers.environment.Row.row;
+import static io.trino.tests.product.utils.ParquetPageIndexTestUtils.assertPageIndexReads;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -73,5 +78,16 @@ class TestDeltaLakeWriteDatabricksCompatibility
 
         // Clean up in case the table was somehow created
         env.executeSparkUpdate("DROP TABLE IF EXISTS default." + tableName);
+    }
+
+    @Test
+    void testReadTrinoParquetPageIndexes(DeltaLakeOssEnvironment env)
+            throws SQLException
+    {
+        String tableName = "test_page_indexes_" + randomNameSuffix();
+        try (Connection connection = env.createSparkConnection();
+                Statement reader = connection.createStatement()) {
+            assertPageIndexReads(env, reader, "delta", tableName, "location = 's3://" + env.getBucketName() + "/" + tableName + "'");
+        }
     }
 }

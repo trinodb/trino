@@ -533,6 +533,7 @@ public class NestedColumnReader<BufferType>
             // and the output keeps it while later pages are read, so it must not be reused across pages.
             repetitionBuffer = new int[pageValueCount];
             repetitionLevelDecoder.read(repetitionBuffer, 0, pageValueCount);
+            pageReader.validateRepetitionLevels(page.getPageIndex(), repetitionBuffer);
         }
         remainingPageValueCount = pageValueCount;
         rowRanges.resetForNewPage(page.getFirstRowIndex());

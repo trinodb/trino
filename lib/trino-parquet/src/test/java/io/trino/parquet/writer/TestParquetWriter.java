@@ -29,18 +29,26 @@ import io.airlift.units.DataSize;
 import io.trino.parquet.BloomFilterStore;
 import io.trino.parquet.DataPage;
 import io.trino.parquet.DiskRange;
+import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.parquet.ParquetWriteValidation.ParquetWriteValidationBuilder;
 import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
+import io.trino.parquet.metadata.IndexReference;
 import io.trino.parquet.metadata.ParquetMetadata;
+import io.trino.parquet.predicate.PredicateUtils;
+import io.trino.parquet.predicate.TupleDomainParquetPredicate;
 import io.trino.parquet.reader.ChunkedInputStream;
 import io.trino.parquet.reader.MetadataReader;
 import io.trino.parquet.reader.PageReader;
 import io.trino.parquet.reader.ParquetReader;
+import io.trino.parquet.reader.RowGroupInfo;
 import io.trino.parquet.reader.TestingParquetDataSource;
+import io.trino.parquet.reader.TrinoColumnIndexStore;
 import io.trino.spi.Page;
+import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -67,18 +75,22 @@ import org.apache.parquet.VersionParser;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.values.bloomfilter.BloomFilter;
+import org.apache.parquet.filter2.compat.FilterCompat;
 import org.apache.parquet.format.CompressionCodec;
 import org.apache.parquet.format.LogicalTypes;
 import org.apache.parquet.format.PageHeader;
+import org.apache.parquet.format.PageLocation;
 import org.apache.parquet.format.PageType;
 import org.apache.parquet.format.RowGroup;
 import org.apache.parquet.format.Util;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
+import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.assertj.core.data.Percentage;
+import org.joda.time.DateTimeZone;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -122,6 +134,7 @@ import static io.trino.parquet.ParquetTestUtils.createParquetWriter;
 import static io.trino.parquet.ParquetTestUtils.createRowBlock;
 import static io.trino.parquet.ParquetTestUtils.generateInputPages;
 import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
+import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
 import static io.trino.parquet.metadata.HiddenColumnChunkMetadata.isHiddenColumn;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
@@ -147,6 +160,9 @@ import static io.trino.type.JsonType.JSON;
 import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Math.toIntExact;
 import static java.util.stream.Collectors.toList;
+import static org.apache.parquet.filter2.predicate.FilterApi.eq;
+import static org.apache.parquet.filter2.predicate.FilterApi.longColumn;
+import static org.apache.parquet.internal.filter2.columnindex.ColumnIndexFilter.calculateRowRanges;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.listType;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.mapType;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.stringType;
@@ -156,6 +172,7 @@ import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 import static org.apache.parquet.schema.Type.Repetition.REQUIRED;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestParquetWriter
 {
@@ -166,6 +183,290 @@ public class TestParquetWriter
             .named("v")
             .named("trino_schema");
     private static final RowType VARIANT_ROW_TYPE = rowType(field("v", VARIANT), field("i", INTEGER));
+
+    @Test
+    public void testPageIndexes()
+            throws IOException
+    {
+        List<Type> types = ImmutableList.of(BIGINT);
+        ParquetDataSource dataSource = new TestingParquetDataSource(
+                writeParquetFile(
+                        ParquetWriterOptions.builder().setMaxPageValueCount(100).setBatchSize(50).build(),
+                        types,
+                        ImmutableList.of("id"),
+                        generateInputPages(types, 100, LongStream.range(0, 300).boxed().toList())),
+                ParquetReaderOptions.defaultOptions());
+        BlockMetadata block = getOnlyElement(MetadataReader.readFooter(dataSource, Optional.empty()).getBlocks());
+        ColumnChunkMetadata column = getOnlyElement(block.columns());
+        Set<ColumnPath> paths = ImmutableSet.of(column.getPath());
+        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, paths, paths, Optional.empty());
+        OffsetIndex offsets = indexes.getOffsetIndex(column.getPath());
+        assertThat(offsets.getPageCount()).isEqualTo(3);
+        long offset = column.getFirstDataPageOffset();
+        for (int page = 0; page < offsets.getPageCount(); page++) {
+            assertThat(offsets.getOffset(page)).isEqualTo(offset);
+            assertThat(offsets.getFirstRowIndex(page)).isEqualTo(page * 100L);
+            offset += offsets.getCompressedPageSize(page);
+        }
+        assertThat(offset).isEqualTo(column.getStartingPos() + column.getTotalSize());
+        var range = getOnlyElement(calculateRowRanges(FilterCompat.get(eq(longColumn("id"), 125L)), indexes, paths, block.rowCount()).getRanges());
+        assertThat(range.from).isEqualTo(100);
+        assertThat(range.to).isEqualTo(199);
+    }
+
+    @Test
+    public void testPageIndexesDisabled()
+            throws IOException
+    {
+        List<Type> types = ImmutableList.of(BIGINT);
+        ParquetDataSource dataSource = new TestingParquetDataSource(
+                writeParquetFile(
+                        ParquetWriterOptions.builder().setPageIndexEnabled(false).build(),
+                        types,
+                        ImmutableList.of("id"),
+                        generateInputPages(types, 100, 1)),
+                ParquetReaderOptions.defaultOptions());
+        BlockMetadata block = getOnlyElement(MetadataReader.readFooter(dataSource, Optional.empty()).getBlocks());
+        ColumnChunkMetadata column = getOnlyElement(block.columns());
+        assertThat(column.getColumnIndexReference()).isNull();
+        assertThat(column.getOffsetIndexReference()).isNull();
+    }
+
+    @Test
+    public void testRepeatedColumnOffsetIndex()
+            throws IOException
+    {
+        ArrayType arrayType = new ArrayType(BIGINT);
+        Page page = new Page(ArrayBlock.fromElementBlock(
+                100,
+                Optional.empty(),
+                IntStream.rangeClosed(0, 100).map(row -> row * 2).toArray(),
+                new LongArrayBlock(200, Optional.empty(), new long[200])));
+        Page nulls = new Page(RunLengthEncodedBlock.create(arrayType, null, 100));
+        ParquetDataSource dataSource = new TestingParquetDataSource(
+                writeParquetFile(
+                        ParquetWriterOptions.builder().setMaxPageValueCount(100).setBatchSize(100).build(),
+                        ImmutableList.of(arrayType),
+                        ImmutableList.of("items"),
+                        ImmutableList.of(page, nulls, page)),
+                ParquetReaderOptions.defaultOptions());
+        BlockMetadata block = getOnlyElement(MetadataReader.readFooter(dataSource, Optional.empty()).getBlocks());
+        ColumnPath path = getOnlyElement(block.columns()).getPath();
+        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, ImmutableSet.of(path), ImmutableSet.of(path), Optional.empty());
+        OffsetIndex offsets = indexes.getOffsetIndex(path);
+        assertThat(offsets.getPageCount()).isEqualTo(3);
+        assertThat(offsets.getFirstRowIndex(1)).isEqualTo(100);
+        assertThat(offsets.getFirstRowIndex(2)).isEqualTo(200);
+        assertThat(indexes.getColumnIndex(path).getNullPages()).containsExactly(false, true, false);
+    }
+
+    @Test
+    public void testMapColumnOffsetIndex()
+            throws IOException
+    {
+        MapType mapType = new MapType(BIGINT, BIGINT, new TypeOperators());
+        Block entries = new LongArrayBlock(200, Optional.empty(), LongStream.range(0, 200).toArray());
+        Page page = new Page(mapType.createBlockFromKeyValue(
+                Optional.empty(),
+                IntStream.rangeClosed(0, 100).map(row -> row * 2).toArray(),
+                entries,
+                entries));
+        ParquetDataSource dataSource = new TestingParquetDataSource(
+                writeParquetFile(
+                        ParquetWriterOptions.builder().setMaxPageValueCount(100).setBatchSize(100).build(),
+                        ImmutableList.of(mapType),
+                        ImmutableList.of("entries"),
+                        ImmutableList.of(page, page, page)),
+                ParquetReaderOptions.defaultOptions());
+        BlockMetadata block = getOnlyElement(MetadataReader.readFooter(dataSource, Optional.empty()).getBlocks());
+        Set<ColumnPath> paths = block.columns().stream()
+                .map(ColumnChunkMetadata::getPath)
+                .collect(toImmutableSet());
+        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, paths, paths, Optional.empty());
+        assertThat(paths).hasSize(2);
+        for (ColumnPath path : paths) {
+            OffsetIndex offsets = indexes.getOffsetIndex(path);
+            assertThat(offsets.getPageCount()).isEqualTo(3);
+            assertThat(offsets.getFirstRowIndex(1)).isEqualTo(100);
+            assertThat(offsets.getFirstRowIndex(2)).isEqualTo(200);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testValidateOffsetIndex(boolean repeated)
+            throws IOException
+    {
+        Block values = new LongArrayBlock(200, Optional.empty(), LongStream.range(0, 200).toArray());
+        List<Type> types = ImmutableList.of(repeated ? new ArrayType(BIGINT) : BIGINT);
+        List<String> names = ImmutableList.of("items");
+        if (repeated) {
+            values = ArrayBlock.fromElementBlock(100, Optional.empty(), IntStream.rangeClosed(0, 100).map(row -> row * 2).toArray(), values);
+        }
+        ParquetSchemaConverter schema = new ParquetSchemaConverter(types, names, false, false);
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        ParquetWriter writer = new ParquetWriter(
+                output,
+                schema.getMessageType(),
+                schema.getPrimitiveTypes(),
+                ParquetWriterOptions.builder().setMaxPageValueCount(100).setBatchSize(100).build(),
+                CompressionCodec.SNAPPY,
+                "test-version",
+                Optional.of(DateTimeZone.UTC),
+                Optional.of(new ParquetWriteValidationBuilder(types, names)));
+        try (writer) {
+            writer.write(new Page(values));
+            writer.write(new Page(values));
+        }
+        Slice file = Slices.wrappedBuffer(output.toByteArray());
+        TestingParquetDataSource source = new TestingParquetDataSource(file, ParquetReaderOptions.defaultOptions());
+        writer.validate(source);
+        BlockMetadata block = getOnlyElement(MetadataReader.readFooter(source, Optional.empty()).getBlocks());
+        IndexReference reference = getOnlyElement(block.columns()).getOffsetIndexReference();
+        Slice indexBytes = file.slice(toIntExact(reference.getOffset()), reference.getLength());
+        org.apache.parquet.format.OffsetIndex index = Util.readOffsetIndex(indexBytes.getInput());
+        PageLocation page = index.getPage_locations().get(1);
+        for (PageLocation invalid : ImmutableList.of(
+                page.deepCopy().setOffset(page.getOffset() + 1),
+                page.deepCopy().setCompressed_page_size(page.getCompressed_page_size() + 1),
+                page.deepCopy().setFirst_row_index(page.getFirst_row_index() + 1))) {
+            index.getPage_locations().set(1, invalid);
+            Util.writeOffsetIndex(index, indexBytes.getOutput());
+            assertThatThrownBy(() -> writer.validate(source))
+                    .isInstanceOf(ParquetCorruptionException.class)
+                    .hasMessageContaining("Invalid offset index for column")
+                    .hasMessageContaining("at page 1");
+        }
+    }
+
+    @Test
+    public void testValidateOffsetIndexBatchesReads()
+            throws IOException
+    {
+        int columnCount = 20;
+        List<Type> types = Collections.nCopies(columnCount, BIGINT);
+        List<String> names = IntStream.range(0, columnCount)
+                .mapToObj(i -> "col_" + i)
+                .toList();
+        ParquetSchemaConverter schema = new ParquetSchemaConverter(types, names, false, false);
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        ParquetWriter writer = new ParquetWriter(
+                output,
+                schema.getMessageType(),
+                schema.getPrimitiveTypes(),
+                ParquetWriterOptions.builder()
+                        .setMaxPageValueCount(100)
+                        .setBatchSize(50)
+                        .setMaxRowGroupRowCount(200)
+                        .build(),
+                CompressionCodec.SNAPPY,
+                "test-version",
+                Optional.of(DateTimeZone.UTC),
+                Optional.of(new ParquetWriteValidationBuilder(types, names)));
+        try (writer) {
+            Block column = new LongArrayBlock(200, Optional.empty(), LongStream.range(0, 200).toArray());
+            Page page = new Page(Collections.nCopies(columnCount, column).toArray(Block[]::new));
+            for (int rowGroup = 0; rowGroup < 3; rowGroup++) {
+                writer.write(page);
+            }
+        }
+        Slice file = Slices.wrappedBuffer(output.toByteArray());
+        AtomicInteger readCount = new AtomicInteger();
+        TestingParquetDataSource source = new TestingParquetDataSource(file, ParquetReaderOptions.defaultOptions())
+        {
+            @Override
+            protected void readInternal(long position, byte[] buffer, int bufferOffset, int bufferLength)
+                    throws IOException
+            {
+                readCount.incrementAndGet();
+                super.readInternal(position, buffer, bufferOffset, bufferLength);
+            }
+        };
+        writer.validate(source);
+        // 1 footer read + 1 data read + 1 batched offset-index read per row group (3), instead of 60+ per-column reads.
+        assertThat(readCount.get()).isLessThanOrEqualTo(5);
+    }
+
+    @Test
+    public void testDuplicateCaseInsensitiveColumnPathPageIndex()
+            throws IOException
+    {
+        List<Type> types = ImmutableList.of(BIGINT, BIGINT);
+        List<String> names = ImmutableList.of("A", "a");
+        Block firstColumn = new LongArrayBlock(300, Optional.empty(), LongStream.range(0, 300).toArray());
+        Block secondColumn = new LongArrayBlock(300, Optional.empty(), LongStream.range(1000, 1300).toArray());
+        Slice file = writeParquetFile(
+                ParquetWriterOptions.builder().setMaxPageValueCount(100).setBatchSize(50).build(),
+                types,
+                names,
+                ImmutableList.of(new Page(firstColumn, secondColumn)));
+        ParquetDataSource dataSource = new TestingParquetDataSource(file, ParquetReaderOptions.defaultOptions());
+        ParquetMetadata metadata = MetadataReader.readFooter(dataSource, Optional.empty());
+        MessageType schema = metadata.getFileMetaData().getSchema();
+        Map<List<String>, ColumnDescriptor> descriptors = getDescriptors(schema, schema);
+        ColumnDescriptor columnDescriptor = descriptors.get(ImmutableList.of("a"));
+        TupleDomain<ColumnDescriptor> domain = TupleDomain.withColumnDomains(ImmutableMap.of(columnDescriptor, Domain.singleValue(BIGINT, 125L)));
+        TupleDomainParquetPredicate predicate = PredicateUtils.buildPredicate(schema, domain, descriptors, DateTimeZone.UTC);
+
+        List<RowGroupInfo> rowGroups = PredicateUtils.getFilteredRowGroups(
+                0,
+                dataSource.getEstimatedSize(),
+                dataSource,
+                metadata,
+                ImmutableList.of(domain),
+                ImmutableList.of(predicate),
+                descriptors,
+                DateTimeZone.UTC,
+                100,
+                ParquetReaderOptions.defaultOptions());
+        assertThat(rowGroups).hasSize(1);
+        ColumnPath path = ColumnPath.get("a");
+        assertThat(rowGroups.getFirst().columnIndexStore()).isPresent();
+        assertThat(rowGroups.getFirst().columnIndexStore().orElseThrow().getOffsetIndex(path).getPageCount()).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testFloatingPointPageIndex(boolean hasNaN)
+            throws IOException
+    {
+        List<Type> types = ImmutableList.of(DOUBLE);
+        ParquetDataSource dataSource = new TestingParquetDataSource(
+                writeParquetFile(
+                        ParquetWriterOptions.builder().setMaxPageValueCount(2).setBatchSize(2).build(),
+                        types,
+                        ImmutableList.of("value"),
+                        generateInputPages(types, 2, ImmutableList.of(1.0, 2.0, 3.0, hasNaN ? Double.NaN : 4.0))),
+                ParquetReaderOptions.defaultOptions());
+        BlockMetadata block = getOnlyElement(MetadataReader.readFooter(dataSource, Optional.empty()).getBlocks());
+        ColumnChunkMetadata column = getOnlyElement(block.columns());
+        ColumnPath path = column.getPath();
+        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, ImmutableSet.of(path), ImmutableSet.of(path), Optional.empty());
+        assertThat(indexes.getOffsetIndex(path).getPageCount()).isEqualTo(2);
+        assertThat(indexes.getColumnIndex(path) == null).isEqualTo(hasNaN);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testOversizedPageBound(boolean canTruncate)
+            throws IOException
+    {
+        byte[] value = new byte[6000];
+        Arrays.fill(value, canTruncate ? (byte) 'a' : (byte) 0xFF);
+        List<Type> types = ImmutableList.of(VARBINARY);
+        Slice smallValue = Slices.utf8Slice("a");
+        ParquetDataSource dataSource = new TestingParquetDataSource(
+                writeParquetFile(
+                        ParquetWriterOptions.builder().setMaxPageValueCount(1).setBatchSize(1).build(),
+                        types,
+                        ImmutableList.of("value"),
+                        generateInputPages(types, 1, ImmutableList.of(smallValue, Slices.wrappedBuffer(value), smallValue))),
+                ParquetReaderOptions.defaultOptions());
+        BlockMetadata block = getOnlyElement(MetadataReader.readFooter(dataSource, Optional.empty()).getBlocks());
+        ColumnChunkMetadata column = getOnlyElement(block.columns());
+        assertThat(column.getOffsetIndexReference()).isNotNull();
+        assertThat(column.getColumnIndexReference() != null).isEqualTo(canTruncate);
+    }
 
     @Test
     public void testCreatedByIsParsable()
@@ -896,11 +1197,23 @@ public class TestParquetWriter
         assertThat(blocks.size()).isGreaterThan(1);
 
         ColumnChunkMetadata lastRowGroupLastColumn = blocks.getLast().columns().getLast();
-        long lastColumnEndOffset = lastRowGroupLastColumn.getStartingPos() + lastRowGroupLastColumn.getTotalSize();
-        // First bloom filter should start after the data of the last row-group
-        assertThat(blocks.getFirst().columns().getFirst().getBloomFilterOffset()).isEqualTo(lastColumnEndOffset);
-
-        long expectedOffset = lastColumnEndOffset;
+        long expectedOffset = lastRowGroupLastColumn.getStartingPos() + lastRowGroupLastColumn.getTotalSize();
+        for (BlockMetadata block : blocks) {
+            for (ColumnChunkMetadata column : block.columns()) {
+                IndexReference index = column.getColumnIndexReference();
+                if (index != null) {
+                    assertThat(index.getOffset()).isEqualTo(expectedOffset);
+                    expectedOffset += index.getLength();
+                }
+            }
+        }
+        for (BlockMetadata block : blocks) {
+            for (ColumnChunkMetadata column : block.columns()) {
+                IndexReference index = column.getOffsetIndexReference();
+                assertThat(index.getOffset()).isEqualTo(expectedOffset);
+                expectedOffset += index.getLength();
+            }
+        }
         for (BlockMetadata block : blocks) {
             for (int i = 0; i < block.columns().size(); i++) {
                 ColumnChunkMetadata chunkMetaData = block.columns().get(i);

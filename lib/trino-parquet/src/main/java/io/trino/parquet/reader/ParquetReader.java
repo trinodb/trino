@@ -32,6 +32,7 @@ import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.ParquetWriteValidation;
+import io.trino.parquet.ParquetWriteValidation.OffsetIndexValidation;
 import io.trino.parquet.ParquetWriteValidation.StatisticsValidation;
 import io.trino.parquet.ParquetWriteValidation.WriteChecksumBuilder;
 import io.trino.parquet.PrimitiveField;
@@ -196,7 +197,7 @@ public class ParquetReader
             AggregatedMemoryContext memoryContext,
             ParquetReaderOptions options,
             Function<Exception, RuntimeException> exceptionTransform,
-            Optional<TupleDomainParquetPredicate> parquetPredicate,
+            List<TupleDomainParquetPredicate> parquetPredicates,
             Optional<ParquetWriteValidation> writeValidation,
             Optional<FileDecryptionContext> decryptionContext)
             throws IOException
@@ -210,7 +211,7 @@ public class ParquetReader
                 memoryContext,
                 options,
                 exceptionTransform,
-                parquetPredicate,
+                parquetPredicates,
                 writeValidation,
                 decryptionContext,
                 false);
@@ -227,7 +228,7 @@ public class ParquetReader
             AggregatedMemoryContext memoryContext,
             ParquetReaderOptions options,
             Function<Exception, RuntimeException> exceptionTransform,
-            Optional<TupleDomainParquetPredicate> parquetPredicate,
+            List<TupleDomainParquetPredicate> parquetPredicates,
             Optional<ParquetWriteValidation> writeValidation,
             Optional<FileDecryptionContext> decryptionContext,
             boolean forceSelectedPositionsPushdown)
@@ -261,12 +262,8 @@ public class ParquetReader
         this.writeChecksumBuilder = writeValidation.map(validation -> createWriteChecksumBuilder(validation.getTypes()));
         this.rowGroupStatisticsValidation = writeValidation.map(validation -> createStatisticsValidationBuilder(validation.getTypes()));
 
-        requireNonNull(parquetPredicate, "parquetPredicate is null");
-        Optional<FilterPredicate> filter = Optional.empty();
-        if (parquetPredicate.isPresent() && options.isUseColumnIndex()) {
-            filter = parquetPredicate.get().toParquetFilter(timeZone);
-        }
-        this.blockRowRanges = calculateFilteredRowRanges(rowGroups, filter, primitiveFields);
+        requireNonNull(parquetPredicates, "parquetPredicates is null");
+        this.blockRowRanges = calculateFilteredRowRanges(rowGroups, options.isUseColumnIndex() ? parquetPredicates : ImmutableList.of(), primitiveFields);
 
         this.exceptionTransform = exceptionTransform;
         ListMultimap<ChunkKey, DiskRange> ranges = ArrayListMultimap.create();
@@ -1348,17 +1345,22 @@ public class ParquetReader
             ChunkKey chunkKey = new ChunkKey(fieldId, currentRowGroup);
             OffsetIndex offsetIndex = filteredOffsetIndexes.remove(chunkKey);
             ChunkedInputStream columnChunkInputStream = chunkReaders.get(chunkKey);
-            columnReader.setPageReader(
-                    createPageReader(
-                            dataSource.getId(),
-                            columnChunkInputStream,
-                            metadata,
-                            columnDescriptor,
-                            offsetIndex,
-                            fileCreatedBy,
-                            decryptionContext,
-                            options.getMaxPageReadSize().toBytes()),
-                    Optional.ofNullable(rowRanges));
+            PageReader pageReader = createPageReader(
+                    dataSource.getId(),
+                    columnChunkInputStream,
+                    metadata,
+                    columnDescriptor,
+                    offsetIndex,
+                    fileCreatedBy,
+                    decryptionContext,
+                    options.getMaxPageReadSize().toBytes());
+            if (writeValidation.isPresent() && metadata.getOffsetIndexReference() != null) {
+                OffsetIndex validationOffsetIndex = rowGroups.get(currentRowGroup).columnIndexStore()
+                        .map(store -> store.getOffsetIndex(metadata.getPath()))
+                        .orElseThrow(() -> new ParquetCorruptionException(dataSource.getId(), "Write validation failed: missing offset index for column %s", metadata.getPath()));
+                pageReader.validateOffsetIndex(new OffsetIndexValidation(dataSource.getId(), metadata, columnDescriptor, validationOffsetIndex), columnChunkInputStream);
+            }
+            columnReader.setPageReader(pageReader, Optional.ofNullable(rowRanges));
         }
         return columnReader;
     }
@@ -1464,16 +1466,20 @@ public class ParquetReader
 
     private static FilteredRowRanges[] calculateFilteredRowRanges(
             List<RowGroupInfo> rowGroups,
-            Optional<FilterPredicate> filter,
+            List<TupleDomainParquetPredicate> parquetPredicates,
             List<PrimitiveField> primitiveFields)
     {
         FilteredRowRanges[] blockRowRanges = new FilteredRowRanges[rowGroups.size()];
-        if (filter.isEmpty()) {
+        if (parquetPredicates.isEmpty()) {
             return blockRowRanges;
         }
         Set<ColumnPath> paths = primitiveFields.stream()
                 .map(field -> ColumnPath.get(field.getDescriptor().getPath()))
                 .collect(toImmutableSet());
+        Optional<FilterPredicate> filter = TupleDomainParquetPredicate.toParquetFilter(parquetPredicates, paths);
+        if (filter.isEmpty()) {
+            return blockRowRanges;
+        }
         for (int rowGroup = 0; rowGroup < rowGroups.size(); rowGroup++) {
             RowGroupInfo rowGroupInfo = rowGroups.get(rowGroup);
             Optional<ColumnIndexStore> rowGroupColumnIndexStore = rowGroupInfo.columnIndexStore();

@@ -224,7 +224,7 @@ public class TestCheckpointWriterManager
                 TESTING_TYPE_MANAGER,
                 checkpointSchemaManager,
                 fileSystemFactory,
-                new CheckpointWriter(TESTING_TYPE_MANAGER, checkpointSchemaManager, "test", parquetWriterOptions),
+                _ -> new CheckpointWriter(TESTING_TYPE_MANAGER, checkpointSchemaManager, "test", parquetWriterOptions),
                 transactionLogAccess,
                 stats,
                 jsonCodec(LastCheckpoint.class),

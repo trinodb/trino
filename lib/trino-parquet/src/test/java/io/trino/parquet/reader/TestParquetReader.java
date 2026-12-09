@@ -350,7 +350,7 @@ public class TestParquetReader
             }
         }
 
-        try (ParquetReader reader = createParquetReaderWithRowNumbers(new FileParquetDataSource(file, options), parquetMetadata, options, types, columnNames, sortedLineitemPageSkippingPredicate())) {
+        try (ParquetReader reader = createParquetReaderWithRowNumbers(new FileParquetDataSource(file, options), parquetMetadata, options, types, columnNames, ImmutableList.of(sortedLineitemPageSkippingPredicate()))) {
             int rowsRead = 0;
             for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
                 rowsRead += page.getPositionCount();
@@ -487,13 +487,52 @@ public class TestParquetReader
                         "l_commitdate", Domain.create(ValueSet.ofRanges(Range.greaterThan(DATE, LocalDate.of(1995, 1, 1).toEpochDay())), false)));
     }
 
+    @Test
+    public void testPageIndexWithDisjuncts()
+            throws IOException
+    {
+        List<Type> types = ImmutableList.of(BIGINT, BIGINT);
+        List<String> columnNames = ImmutableList.of("a", "b");
+        ParquetReaderOptions options = ParquetReaderOptions.defaultOptions();
+        ParquetDataSource source = new TestingParquetDataSource(
+                writeParquetFile(
+                        ParquetWriterOptions.builder().setMaxPageValueCount(100).setBatchSize(50).build(),
+                        types,
+                        columnNames,
+                        generateInputPages(types, 100, LongStream.range(0, 300).boxed().toList())),
+                options);
+        ParquetMetadata metadata = MetadataReader.readFooter(source, Optional.empty());
+        List<TupleDomain<String>> disjuncts = ImmutableList.of(
+                TupleDomain.withColumnDomains(ImmutableMap.of("a", Domain.singleValue(BIGINT, 5L))),
+                TupleDomain.withColumnDomains(ImmutableMap.of("b", Domain.singleValue(BIGINT, 250L))));
+        try (ParquetReader reader = createParquetReaderWithRowNumbers(source, metadata, options, types, columnNames, disjuncts)) {
+            ImmutableList.Builder<Long> values = ImmutableList.builder();
+            for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                values.addAll(blockValues(page.getBlock(0)));
+            }
+            assertThat(values.build()).containsExactlyElementsOf(LongStream.range(0, 300)
+                    .filter(value -> value < 100 || value >= 200)
+                    .boxed()
+                    .toList());
+        }
+
+        // Without b in the projection, its disjunct cannot exclude any page.
+        try (ParquetReader reader = createParquetReaderWithRowNumbers(source, metadata, options, ImmutableList.of(BIGINT), ImmutableList.of("a"), disjuncts)) {
+            long rows = 0;
+            for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                rows += page.getPositionCount();
+            }
+            assertThat(rows).isEqualTo(300);
+        }
+    }
+
     private static ParquetReader createParquetReaderWithRowNumbers(
             ParquetDataSource dataSource,
             ParquetMetadata parquetMetadata,
             ParquetReaderOptions options,
             List<Type> types,
             List<String> columnNames,
-            TupleDomain<String> predicate)
+            List<TupleDomain<String>> disjuncts)
             throws IOException
     {
         MessageType fileSchema = parquetMetadata.getFileMetaData().getSchema();
@@ -503,15 +542,19 @@ public class TestParquetReader
             columnFields.add(new Column(columnNames.get(i), constructField(types.get(i), lookupColumnByName(messageColumnIO, columnNames.get(i))).orElseThrow()));
         }
         Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(fileSchema, fileSchema);
-        TupleDomain<ColumnDescriptor> parquetTupleDomain = predicate.transformKeys(columnName -> descriptorsByPath.get(ImmutableList.of(columnName)));
-        TupleDomainParquetPredicate parquetPredicate = buildPredicate(fileSchema, parquetTupleDomain, descriptorsByPath, UTC);
+        List<TupleDomain<ColumnDescriptor>> parquetTupleDomains = disjuncts.stream()
+                .map(predicate -> predicate.transformKeys(columnName -> descriptorsByPath.get(ImmutableList.of(columnName))))
+                .collect(toImmutableList());
+        List<TupleDomainParquetPredicate> parquetPredicates = parquetTupleDomains.stream()
+                .map(domain -> buildPredicate(fileSchema, domain, descriptorsByPath, UTC))
+                .collect(toImmutableList());
         List<RowGroupInfo> rowGroups = getFilteredRowGroups(
                 0,
                 dataSource.getEstimatedSize(),
                 dataSource,
                 parquetMetadata,
-                ImmutableList.of(parquetTupleDomain),
-                ImmutableList.of(parquetPredicate),
+                parquetTupleDomains,
+                parquetPredicates,
                 descriptorsByPath,
                 UTC,
                 1000,
@@ -526,7 +569,7 @@ public class TestParquetReader
                 newSimpleAggregatedMemoryContext(),
                 options,
                 RuntimeException::new,
-                Optional.of(parquetPredicate),
+                parquetPredicates,
                 Optional.empty(),
                 Optional.empty());
     }

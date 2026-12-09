@@ -53,6 +53,11 @@ public final class ChunkedInputStream
         this.chunks = chunks.iterator();
     }
 
+    long getFilePosition()
+    {
+        return currentChunkReader.getDiskOffset() + current.position();
+    }
+
     public Slice getSlice(int length)
             throws IOException
     {

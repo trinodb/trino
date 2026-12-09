@@ -91,12 +91,12 @@ public class CheckpointWriter
     private final String trinoVersion;
     private final ParquetWriterOptions parquetWriterOptions;
 
+    @VisibleForTesting
     public CheckpointWriter(TypeManager typeManager, CheckpointSchemaManager checkpointSchemaManager, String trinoVersion)
     {
         this(typeManager, checkpointSchemaManager, trinoVersion, ParquetWriterOptions.builder().build());
     }
 
-    @VisibleForTesting
     public CheckpointWriter(TypeManager typeManager, CheckpointSchemaManager checkpointSchemaManager, String trinoVersion, ParquetWriterOptions parquetWriterOptions)
     {
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
