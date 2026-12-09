@@ -1246,7 +1246,8 @@ public final class DomainTranslator
         protected ExtractionResult visitIsNull(IsNull node, Boolean complement)
         {
             if (!(node.value() instanceof Reference reference)) {
-                return super.visitIsNull(node, complement);
+                return extractPreimage(node, complement)
+                        .orElseGet(() -> super.visitIsNull(node, complement));
             }
 
             Symbol symbol = Symbol.from(reference);

@@ -22,11 +22,11 @@ how the engine consumes that contract.
 
 ## Scope
 
-The design covers scalar comparisons in expression-bearing plan nodes. It supports
-ordinary equality and ordering comparisons, `IDENTICAL`, `BETWEEN`, bounded
-`IN` lists, and their negations when a function supplies the required metadata.
-It covers explicit casts and implicit coercions because both resolve to registered
-cast functions.
+The design covers scalar comparisons and null checks (`IS NULL`, `IS NOT NULL`) in
+expression-bearing plan nodes. It supports ordinary equality and ordering comparisons,
+`IDENTICAL`, `BETWEEN`, bounded `IN` lists, and their negations when a function supplies
+the required metadata. It covers explicit casts and implicit coercions because both
+resolve to registered cast functions.
 
 The design does not attempt algebraic inversion of arbitrary expressions. It does
 not infer monotonicity from Java code, sample function results, or function names.
@@ -177,6 +177,8 @@ values.
 
 Truth domains compose according to SQL's truth tables: `NOT` swaps them, `AND`
 intersects true domains and unions false domains, and `OR` does the reverse.
+`IS NULL` has true domain `Domain.onlyNull` and false domain `Domain.notNull`;
+`IS NOT NULL` swaps them through `NOT`.
 `BETWEEN` composes as `AND` and `IN` as `OR`, so `y BETWEEN NULL AND 6` is false for
 values above 6 and unknown otherwise, and `y IN (1, 2, NULL)` is never false.
 

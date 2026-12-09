@@ -55,6 +55,7 @@ import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
+import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.optimizer.IrExpressionEvaluator;
@@ -163,6 +164,23 @@ public class TestComparisonPreimages
         assertThat(result.tupleDomain()).isEqualTo(TupleDomain.withColumnDomains(Map.of(
                 Symbol.from(DATE_INPUT), Domain.create(ValueSet.ofRanges(Range.range(DATE, date("2025-01-01"), true, date("2026-01-01"), false)), false))));
         assertThat(result.remainingExpression()).isEqualTo(TRUE);
+    }
+
+    @Test
+    void testIsNullOverPreimageFunctions()
+    {
+        assertEquivalent(new IsNull(year(DATE_INPUT)), DATES);
+        assertEquivalent(negate(new IsNull(year(DATE_INPUT))), DATES);
+        assertEquivalent(new IsNull(new Cast(SMALLINT_INPUT, BIGINT)), List.of(-1L, 0L, 1L));
+        assertEquivalent(negate(new IsNull(new Cast(SMALLINT_INPUT, BIGINT))), List.of(-1L, 0L, 1L));
+
+        var isNull = getExtractionResult(FUNCTIONS.getPlannerContext(), SESSION, new IsNull(year(DATE_INPUT)));
+        assertThat(isNull.tupleDomain()).isEqualTo(TupleDomain.withColumnDomains(Map.of(Symbol.from(DATE_INPUT), Domain.onlyNull(DATE))));
+        assertThat(isNull.remainingExpression()).isEqualTo(TRUE);
+
+        var isNotNull = getExtractionResult(FUNCTIONS.getPlannerContext(), SESSION, negate(new IsNull(year(DATE_INPUT))));
+        assertThat(isNotNull.tupleDomain()).isEqualTo(TupleDomain.withColumnDomains(Map.of(Symbol.from(DATE_INPUT), Domain.notNull(DATE))));
+        assertThat(isNotNull.remainingExpression()).isEqualTo(TRUE);
     }
 
     @Test
