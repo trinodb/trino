@@ -24,12 +24,11 @@ import io.trino.spi.type.CharType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 
 import static io.airlift.slice.SliceUtf8.countCodePoints;
-import static io.airlift.slice.SliceUtf8.getCodePointAt;
-import static io.airlift.slice.SliceUtf8.lengthOfCodePoint;
-import static io.airlift.slice.SliceUtf8.setCodePointAt;
 import static io.trino.spi.function.PreimageResult.Exactness.CONSERVATIVE;
 import static io.trino.spi.function.PreimageResult.Exactness.EXACT;
 
@@ -65,38 +64,45 @@ public final class VarcharToCharPreimage
         return Optional.empty();
     }
 
-    /// Bounds the strings that the cast maps to one char value. The cast truncates and trims
-    /// trailing spaces, so every string it maps to a value starts with that value.
+    /// Bounds the strings that the cast maps to a set of char values. The cast truncates and
+    /// trims trailing spaces, so every string it maps to a value starts with that value.
     private static Optional<PreimageResult> prefixes(Domain resultDomain, VarcharType source)
     {
         ValueSet values = resultDomain.getValues();
-        if (!values.isSingleValue()) {
-            return Optional.empty();
-        }
-        Slice value = (Slice) values.getSingleValue();
-        if (!source.isUnbounded() && source.getBoundedLength() < countCodePoints(value)) {
-            // No string of the source type is long enough to cast to the value
+        if (values.isNone()) {
             return Optional.of(new PreimageResult(Domain.create(ValueSet.none(source), resultDomain.isNullAllowed()), EXACT));
         }
-        return prefixRange(source, value)
-                .map(range -> new PreimageResult(Domain.create(ValueSet.ofRanges(range), resultDomain.isNullAllowed()), CONSERVATIVE));
-    }
-
-    /// Strings starting with `prefix`, bounded above by the prefix up to its last ASCII
-    /// character, incremented. Keeping the bound ASCII leaves its byte length unchanged.
-    private static Optional<Range> prefixRange(VarcharType source, Slice prefix)
-    {
-        int lastIncrementable = -1;
-        for (int position = 0; position < prefix.length(); position += lengthOfCodePoint(prefix, position)) {
-            if (getCodePointAt(prefix, position) < 127) {
-                lastIncrementable = position;
-            }
-        }
-        if (lastIncrementable == -1) {
+        if (!values.isDiscreteSet()) {
             return Optional.empty();
         }
-        Slice upper = prefix.slice(0, lastIncrementable + lengthOfCodePoint(prefix, lastIncrementable)).copy();
-        setCodePointAt(getCodePointAt(prefix, lastIncrementable) + 1, upper, lastIncrementable);
-        return Optional.of(Range.range(source, prefix, true, upper, false));
+        List<Range> ranges = new ArrayList<>();
+        for (Object value : values.getDiscreteSet()) {
+            Slice slice = (Slice) value;
+            // A value longer than the source type has an empty preimage
+            if (source.isUnbounded() || countCodePoints(slice) <= source.getBoundedLength()) {
+                Optional<Range> range = prefixRange(source, slice);
+                if (range.isEmpty()) {
+                    return Optional.empty();
+                }
+                ranges.add(range.get());
+            }
+        }
+        return Optional.of(new PreimageResult(Domain.create(ValueSet.copyOfRanges(source, ranges), resultDomain.isNullAllowed()), CONSERVATIVE));
+    }
+
+    /// Strings starting with `prefix`, bounded above by the prefix up to its last ASCII byte
+    /// below DEL, incremented. An ASCII byte is never part of a multi-byte character, so the
+    /// bound works on bytes and accepts invalid UTF-8.
+    private static Optional<Range> prefixRange(VarcharType source, Slice prefix)
+    {
+        for (int position = prefix.length() - 1; position >= 0; position--) {
+            byte value = prefix.getByte(position);
+            if (value >= 0 && value < 127) {
+                Slice upper = prefix.slice(0, position + 1).copy();
+                upper.setByte(position, value + 1);
+                return Optional.of(Range.range(source, prefix, true, upper, false));
+            }
+        }
+        return Optional.empty();
     }
 }
