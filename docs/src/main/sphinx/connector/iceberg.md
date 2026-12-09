@@ -165,6 +165,10 @@ implementation is used:
 * - `iceberg.register-table-procedure.enabled`
   - Enable to allow user to call [`register_table` procedure](iceberg-register-table).
   - `false`
+* - `iceberg.register-table-procedure.table-location-optional`
+  - Allow the [`register_table` procedure](iceberg-register-table) to be called
+    without `table_location`, taking the table location from the metadata file.
+  - `false`
 * - `iceberg.add-files-procedure.enabled`
   - Enable to allow user to call [`add_files` procedure](iceberg-add-files).
   - `false`
@@ -678,6 +682,23 @@ CALL example.system.register_table(
   table_name => 'orders', 
   table_location => 'hdfs://hadoop-master:9000/user/hive/warehouse/orders', 
   metadata_location => 'hdfs://hadoop-master:9000/user/hive/warehouse/orders/custom_metadata', 
+  metadata_file_name => '00003-409702ba-4735-4645-8f14-09537cc0b2c8.metadata.json');
+```
+
+When `iceberg.register-table-procedure.table-location-optional` is set to
+`true`, the `table_location` argument can be omitted when `metadata_location` is
+provided. The table location is then taken from the `location` field in the
+metadata file. When `table_location` is provided, it must match that field.
+Without it, there is no location to compare against, so a copy of another
+table's metadata file registers a table at that other table's location.
+Omitting `metadata_file_name` may affect performance, as it requires listing
+the metadata directory to find the latest metadata file:
+
+```sql
+CALL example.system.register_table(
+  schema_name => 'testdb',
+  table_name => 'orders',
+  metadata_location => 'hdfs://hadoop-master:9000/user/hive/warehouse/orders/custom_metadata',
   metadata_file_name => '00003-409702ba-4735-4645-8f14-09537cc0b2c8.metadata.json');
 ```
 
