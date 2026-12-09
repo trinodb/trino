@@ -27,6 +27,7 @@ import io.opentelemetry.context.Context;
 import io.trino.plugin.exchange.filesystem.FileSystemExchangeSourceHandle.SourceFile;
 import io.trino.plugin.exchange.filesystem.MetricsBuilder.CounterMetricBuilder;
 import io.trino.plugin.exchange.filesystem.MetricsBuilder.DistributionMetricBuilder;
+import io.trino.spi.QueryId;
 import io.trino.spi.exchange.Exchange;
 import io.trino.spi.exchange.ExchangeContext;
 import io.trino.spi.exchange.ExchangeId;
@@ -47,6 +48,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -76,6 +78,7 @@ public class FileSystemExchange
     private static final Pattern PARTITION_FILE_NAME_PATTERN = Pattern.compile("(\\d+)_(\\d+)\\.data");
     private static final char[] RANDOMIZED_HEX_PREFIX_ALPHABET = "abcdef0123456789".toCharArray();
     private static final int RANDOMIZED_HEX_PREFIX_LENGTH = 6;
+    private static final Pattern TASK_OUTPUT_DIRECTORY_NAME_PATTERN = Pattern.compile("[0-9a-f]{%s}\\.(?<queryId>[^.]+)\\.[a-zA-Z0-9_-]+\\.\\d+".formatted(RANDOMIZED_HEX_PREFIX_LENGTH));
 
     private final List<URI> baseDirectories;
     private final FileSystemExchangeStorage exchangeStorage;
@@ -392,6 +395,27 @@ public class FileSystemExchange
             value[i] = RANDOMIZED_HEX_PREFIX_ALPHABET[ThreadLocalRandom.current().nextInt(RANDOMIZED_HEX_PREFIX_ALPHABET.length)];
         }
         return new String(value);
+    }
+
+    static Optional<QueryId> extractQueryId(URI taskOutputDirectory)
+    {
+        String path = taskOutputDirectory.getPath();
+        int pathEnd = path.endsWith(PATH_SEPARATOR) ? path.length() - 1 : path.length();
+        int pathStart = path.lastIndexOf(PATH_SEPARATOR, pathEnd - 1);
+        if (pathStart < 0) {
+            return Optional.empty();
+        }
+
+        Matcher matcher = TASK_OUTPUT_DIRECTORY_NAME_PATTERN.matcher(path.substring(pathStart + 1, pathEnd));
+        if (!matcher.matches()) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(QueryId.valueOf(matcher.group("queryId")));
+        }
+        catch (IllegalArgumentException _) {
+            return Optional.empty();
+        }
     }
 
     private record CommittedTaskAttempt(int partitionId, int attemptId)
