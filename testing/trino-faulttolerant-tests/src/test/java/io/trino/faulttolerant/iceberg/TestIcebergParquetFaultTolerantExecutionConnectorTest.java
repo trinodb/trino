@@ -26,7 +26,6 @@ import static io.trino.plugin.exchange.filesystem.s3.ExchangeS3Config.S3SseType.
 import static io.trino.plugin.iceberg.IcebergTestUtils.checkParquetFileSorting;
 import static io.trino.testing.FaultTolerantExecutionConnectorTestHelper.getExtraProperties;
 import static io.trino.testing.TestingNames.randomNameSuffix;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.abort;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
@@ -51,27 +50,6 @@ public class TestIcebergParquetFaultTolerantExecutionConnectorTest
         return super.createQueryRunnerBuilder()
                 .addExtraProperties(getExtraProperties())
                 .withExchange("filesystem", storage.getExchangeManagerProperties());
-    }
-
-    @Test
-    @Override
-    public void testSplitPruningForFilterOnPartitionColumn()
-    {
-        // TODO: figure out why
-        assertThatThrownBy(super::testSplitPruningForFilterOnPartitionColumn)
-                .hasMessageContaining("Couldn't find operator summary, probably due to query statistic collection error");
-        abort("fails currently on FTE");
-    }
-
-    @Test
-    @Override
-    public void testSplitPruningForAtTimeZoneFilterOnPartitionColumn()
-    {
-        // Operator summaries are not collected reliably under fault-tolerant execution, and verifySplitCount
-        // depends on them, same as in testSplitPruningForFilterOnPartitionColumn above
-        assertThatThrownBy(super::testSplitPruningForAtTimeZoneFilterOnPartitionColumn)
-                .hasMessageContaining("Couldn't find operator summary, probably due to query statistic collection error");
-        abort("fails currently on FTE");
     }
 
     @Test
