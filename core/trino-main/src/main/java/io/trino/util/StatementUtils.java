@@ -57,6 +57,7 @@ import io.trino.execution.RevokeRolesTask;
 import io.trino.execution.RevokeTask;
 import io.trino.execution.RollbackTask;
 import io.trino.execution.SetAuthorizationTask;
+import io.trino.execution.SetCollationTask;
 import io.trino.execution.SetColumnTypeTask;
 import io.trino.execution.SetDefaultValueTask;
 import io.trino.execution.SetPathTask;
@@ -122,6 +123,7 @@ import io.trino.sql.tree.Revoke;
 import io.trino.sql.tree.RevokeRoles;
 import io.trino.sql.tree.Rollback;
 import io.trino.sql.tree.SetAuthorizationStatement;
+import io.trino.sql.tree.SetCollation;
 import io.trino.sql.tree.SetColumnType;
 import io.trino.sql.tree.SetDefaultValue;
 import io.trino.sql.tree.SetPath;
@@ -261,6 +263,7 @@ public final class StatementUtils
             .add(dataDefinitionStatement(SetSessionAuthorization.class, SetSessionAuthorizationTask.class))
             .add(dataDefinitionStatement(SetProperties.class, SetPropertiesTask.class))
             .add(dataDefinitionStatement(SetTimeZone.class, SetTimeZoneTask.class))
+            .add(dataDefinitionStatement(SetCollation.class, SetCollationTask.class))
             .add(dataDefinitionStatement(StartTransaction.class, StartTransactionTask.class))
             .add(dataDefinitionStatement(Use.class, UseTask.class))
             .build().stream()

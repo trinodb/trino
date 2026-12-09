@@ -15,6 +15,7 @@ package io.trino.sql.query;
 
 import io.airlift.slice.Slice;
 import io.trino.Session;
+import io.trino.execution.StoredPreparedStatement;
 import io.trino.metadata.InternalFunctionBundle;
 import io.trino.operator.scalar.ArrayAnyMatchFunction;
 import io.trino.operator.scalar.ArrayContains;
@@ -39,10 +40,12 @@ import java.lang.invoke.MethodHandle;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Function;
 import java.util.stream.IntStream;
 
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.SystemSessionProperties.SESSION_COLLATION;
 import static io.trino.spi.StandardErrorCode.COLLATION_MISMATCH;
 import static io.trino.spi.StandardErrorCode.COLLATION_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
@@ -1536,6 +1539,253 @@ public class TestCollateExpression
                 .isEqualTo("varchar");
         assertThat(assertions.query(session, "EXECUTE collation_for USING 'a' COLLATE unicode_ci"))
                 .matches("VALUES varchar 'unicode_ci'");
+    }
+
+    @Test
+    public void testSessionCollation()
+    {
+        Session ci = assertions.sessionBuilder().setSystemProperty(SESSION_COLLATION, "unicode_ci").build();
+        String columns = " FROM (VALUES ('a' COLLATE unicode, 'A' COLLATE unicode_ci, CAST('A' AS varchar))) t(u, ci, plain)";
+        // the SQL-session collation takes precedence over implicit and coercible collations, even
+        // when they agree (ISO/IEC 9075-2 9.15 SR 4)
+        assertThat(assertions.query("SELECT u = ci" + columns))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query(ci, "SELECT u = ci, u = plain, CASE u WHEN plain THEN 1 END" + columns))
+                .matches("VALUES (true, true, 1)");
+        assertThat(assertions.query("SELECT u = 'A', 'a' = 'A'" + columns))
+                .matches("VALUES (false, false)");
+        assertThat(assertions.query(ci, "SELECT u = 'A', 'a' = 'A', u = u" + columns))
+                .matches("VALUES (true, true, true)");
+        assertThat(assertions.query(ci, "SELECT u IN (ci, plain), u IN (ci), u IN ('A')" + columns))
+                .matches("VALUES (true, true, true)");
+        assertThat(assertions.query(ci, "SELECT count(*) FROM (VALUES 'a' COLLATE unicode) l(x) JOIN (VALUES 'A' COLLATE unicode_ci) r(y) ON l.x = r.y"))
+                .matches("VALUES BIGINT '1'");
+        // a value of derivation none compared with a value that has a collation uses it too
+        assertThat(assertions.query(ci, "SELECT (CASE WHEN true THEN u ELSE plain END) = 'A'" + columns))
+                .matches("VALUES true");
+        // but some operand needs a collation (rule 2), which the SQL-session collation does not
+        // make up for
+        assertThat(assertions.query(ci, "SELECT (CASE WHEN true THEN u ELSE plain END) = (CASE WHEN true THEN ci ELSE plain END)" + columns))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        // an explicit collation still decides, and explicit collations still conflict
+        assertThat(assertions.query(ci, "SELECT u COLLATE unicode = ci, u = 'A' COLLATE unicode" + columns))
+                .matches("VALUES (false, false)");
+        assertThat(assertions.query(ci, "SELECT u COLLATE unicode = ci COLLATE ucs_basic" + columns))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        // the pad attribute is part of the session collation
+        Session padSpace = assertions.sessionBuilder().setSystemProperty(SESSION_COLLATION, "unicode_ci pad space").build();
+        assertThat(assertions.query(padSpace, "SELECT u = concat(plain, ' ')" + columns))
+                .matches("VALUES true");
+        // LIKE supports only the default collation
+        assertThat(assertions.query(ci, "SELECT plain LIKE 'a%'" + columns))
+                .failure().hasErrorCode(NOT_SUPPORTED);
+        assertThat(assertions.query(ci, "SELECT plain LIKE 'a%' COLLATE ucs_basic" + columns))
+                .matches("VALUES false");
+    }
+
+    @Test
+    public void testSessionCollationDoesNotChangeTypes()
+    {
+        Session ci = assertions.sessionBuilder().setSystemProperty(SESSION_COLLATION, "unicode_ci").build();
+        String columns = " FROM (VALUES ('a' COLLATE unicode, 'A' COLLATE unicode_ci, CAST('A' AS varchar(1)))) t(u, ci, plain)";
+        // COLLATION FOR reports the value's own collation
+        assertThat(assertions.query(ci, "SELECT COLLATION FOR (u), COLLATION FOR (plain)" + columns))
+                .matches("VALUES (varchar 'unicode', varchar 'ucs_basic')");
+        assertThat(assertions.query(ci, "SELECT COLLATION FOR (CASE WHEN true THEN u ELSE ci END)" + columns))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        // a function compares its arguments under the SQL-session collation, and its result keeps
+        // their combined collations; one of derivation none has the default collation
+        assertThat(assertions.query(ci, "SELECT COLLATION FOR (greatest(u, u)), COLLATION FOR (element_at(array_intersect(ARRAY[u], ARRAY['A']), 1))" + columns))
+                .matches("VALUES (varchar 'unicode', varchar 'unicode')");
+        assertThat(assertions.query(ci, "SELECT typeof(greatest(u, ci)), typeof(array_intersect(ARRAY[u], ARRAY[ci])), cardinality(array_intersect(ARRAY[u], ARRAY[ci]))" + columns))
+                .matches("VALUES (varchar 'varchar(1)', varchar 'array(varchar(1))', BIGINT '1')");
+        assertThat(assertions.query(ci, "SELECT greatest(u, u) = 'A' COLLATE unicode" + columns))
+                .matches("VALUES false");
+        // the column JOIN USING merges keeps the keys' combined collations
+        assertThat(assertions.query(ci, "SELECT COLLATION FOR (k), count(*) OVER () FROM (SELECT u k" + columns + ") JOIN (SELECT 'A' COLLATE unicode k) USING (k)"))
+                .matches("VALUES (varchar 'unicode', BIGINT '1')");
+        assertThat(assertions.query(ci, "SELECT typeof(k) FROM (SELECT u k" + columns + ") JOIN (SELECT ci k" + columns + ") USING (k)"))
+                .matches("VALUES varchar 'varchar(1)'");
+        assertThat(assertions.query(ci, "SELECT typeof(k), COLLATION FOR (k) FROM (SELECT plain k" + columns + ") JOIN (SELECT plain k" + columns + ") USING (k)"))
+                .matches("VALUES (varchar 'varchar(1)', varchar 'ucs_basic')");
+        // a map's keys are looked up under their own collation
+        assertThat(assertions.query(ci, "SELECT element_at(MAP(ARRAY[u], ARRAY[1]), 'A'), element_at(MAP(ARRAY[u], ARRAY[1]), 'a'), MAP(ARRAY[u], ARRAY[1])['a']" + columns))
+                .matches("VALUES (CAST(NULL AS integer), 1, 1)");
+    }
+
+    @Test
+    public void testSessionCollationGroupsAndOrders()
+    {
+        Session ci = assertions.sessionBuilder().setSystemProperty(SESSION_COLLATION, "unicode_ci").build();
+        String data = " FROM (VALUES 'b', 'B', 'a') t(x)";
+        assertThat(assertions.query("SELECT count(*) FROM (SELECT x" + data + " GROUP BY x)"))
+                .matches("VALUES BIGINT '3'");
+        assertThat(assertions.query(ci, "SELECT count(*) FROM (SELECT x" + data + " GROUP BY x)"))
+                .matches("VALUES BIGINT '2'");
+        // a grouping column keeps its type
+        assertThat(assertions.query(ci, "SELECT COLLATION FOR (x), count(*)" + data + " GROUP BY x HAVING x = 'a' COLLATE ucs_basic"))
+                .matches("VALUES (varchar 'ucs_basic', BIGINT '1')");
+        assertThat(assertions.query(ci, "SELECT count(*) FROM (SELECT x" + data + " GROUP BY ROLLUP (x))"))
+                .matches("VALUES BIGINT '3'");
+        assertThat(assertions.query(ci, "SELECT count(*) FROM (SELECT concat(x, '')" + data + " GROUP BY concat(x, ''))"))
+                .matches("VALUES BIGINT '2'");
+        assertThat(assertions.query(ci, "SELECT count(*) FROM (SELECT x COLLATE ucs_basic" + data + " GROUP BY x COLLATE ucs_basic)"))
+                .matches("VALUES BIGINT '3'");
+        assertThat(assertions.query(ci, "SELECT count(*), min(COLLATION FOR (x)) FROM (SELECT DISTINCT x" + data + ")"))
+                .matches("VALUES (BIGINT '2', varchar 'ucs_basic')");
+        assertThat(assertions.query(ci, "SELECT count(*) FROM (SELECT DISTINCT *" + data + ")"))
+                .matches("VALUES BIGINT '2'");
+        assertThat(assertions.query(ci, "SELECT count(DISTINCT x), typeof(array_agg(DISTINCT x)), cardinality(array_agg(DISTINCT x))" + data))
+                .matches("VALUES (BIGINT '2', varchar 'array(varchar(1))', BIGINT '2')");
+        assertThat(assertions.query(ci, "SELECT count(*) OVER (PARTITION BY x)" + data))
+                .matches("VALUES BIGINT '2', 2, 1");
+        assertThat(assertions.query(ci, "SELECT count(*) FROM (SELECT x FROM (VALUES 'a') t(x) UNION SELECT y FROM (VALUES 'A') s(y))"))
+                .matches("VALUES BIGINT '1'");
+        assertThat(assertions.query(ci, "SELECT COLLATION FOR (x) FROM (SELECT x FROM (VALUES 'a') t(x) INTERSECT SELECT y FROM (VALUES 'A') s(y))"))
+                .matches("VALUES varchar 'ucs_basic'");
+        // ordering, with code points breaking the ties under the SQL-session collation
+        assertThat(assertions.query("SELECT x" + data + " ORDER BY x"))
+                .ordered()
+                .matches("VALUES 'B', 'a', 'b'");
+        assertThat(assertions.query(ci, "SELECT x" + data + " ORDER BY x, x COLLATE ucs_basic"))
+                .ordered()
+                .matches("VALUES 'a', 'B', 'b'");
+        assertThat(assertions.query(ci, "SELECT x" + data + " ORDER BY 1, x COLLATE ucs_basic LIMIT 2"))
+                .ordered()
+                .matches("VALUES 'a', 'B'");
+        assertThat(assertions.query(ci, "SELECT array_agg(x ORDER BY x, x COLLATE ucs_basic)" + data))
+                .matches("VALUES ARRAY['a', 'B', 'b']");
+        assertThat(assertions.query(ci, "SELECT x, rank() OVER (ORDER BY x)" + data))
+                .matches("VALUES ('a', BIGINT '1'), ('B', 2), ('b', 2)");
+        assertThat(assertions.query(ci, "SELECT m FROM (VALUES (1, 'a'), (2, 'A'), (3, 'b')) t(id, x) MATCH_RECOGNIZE (PARTITION BY x ORDER BY id MEASURES count(*) AS m PATTERN (A+) DEFINE A AS true)"))
+                .matches("VALUES BIGINT '2', 1");
+        // sorting or grouping a value without a collation still needs COLLATE (rule 2)
+        String columns = " FROM (VALUES ('a' COLLATE unicode, 'A' COLLATE unicode_ci)) t(u, ci)";
+        assertThat(assertions.query(ci, "SELECT u" + columns + " ORDER BY CASE WHEN true THEN u ELSE ci END"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        assertThat(assertions.query(ci, "SELECT count(*)" + columns + " GROUP BY CASE WHEN true THEN u ELSE ci END"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+    }
+
+    @Test
+    public void testSessionCollationKeepsMapKeys()
+    {
+        Session ci = assertions.sessionBuilder().setSystemProperty(SESSION_COLLATION, "unicode_ci").build();
+        // a map's keys are distinct under their own collation, which comparing, grouping, or
+        // deduplicating maps keeps
+        String maps = " FROM (VALUES MAP(ARRAY['a', 'A'], ARRAY[1, 2])) t(m)";
+        assertThat(assertions.query(ci, "SELECT m = m, cardinality(m)" + maps))
+                .matches("VALUES (true, BIGINT '2')");
+        assertThat(assertions.query(ci, "SELECT count(*) FROM (SELECT m" + maps + " GROUP BY m)"))
+                .matches("VALUES BIGINT '1'");
+        assertThat(assertions.query(ci, "SELECT count(*) FROM (SELECT DISTINCT m" + maps + ")"))
+                .matches("VALUES BIGINT '1'");
+        assertThat(assertions.query(ci, "SELECT m = m FROM (VALUES MAP(ARRAY[ROW('a'), ROW('A')], ARRAY[1, 2])) t(m)"))
+                .matches("VALUES true");
+        // the values are compared under the SQL-session collation
+        assertThat(assertions.query(ci, "SELECT MAP(ARRAY['k'], ARRAY['a']) = MAP(ARRAY['k'], ARRAY['A'])"))
+                .matches("VALUES true");
+    }
+
+    @Test
+    public void testSessionCollationUnsupportedComparisons()
+    {
+        Session ci = assertions.sessionBuilder().setSystemProperty(SESSION_COLLATION, "unicode_ci").build();
+        // searching, trimming characters, and comparing a char compare code points, so another
+        // SQL-session collation is not supported, unless an explicit collation decides
+        assertThat(assertions.query(ci, "SELECT position('A' IN 'a')"))
+                .failure().hasErrorCode(NOT_SUPPORTED).hasMessageContaining("SQL-session collation unicode_ci");
+        assertThat(assertions.query(ci, "SELECT position('A' COLLATE ucs_basic IN 'a')"))
+                .matches("VALUES BIGINT '0'");
+        assertThat(assertions.query(ci, "SELECT trim(LEADING 'a' FROM 'AaX')"))
+                .failure().hasErrorCode(NOT_SUPPORTED);
+        assertThat(assertions.query(ci, "SELECT trim(LEADING 'a' COLLATE ucs_basic FROM 'AaX')"))
+                .matches("VALUES CAST('AaX' AS varchar(3))");
+        assertThat(assertions.query(ci, "SELECT CAST('a' AS char(1)) = CAST('A' AS char(1))"))
+                .failure().hasErrorCode(NOT_SUPPORTED).hasMessageContaining("char");
+        assertThat(assertions.query(ci, "SELECT c FROM (VALUES CAST('a' AS char(1))) t(c) GROUP BY c"))
+                .failure().hasErrorCode(NOT_SUPPORTED);
+        assertThat(assertions.query(ci, "SELECT CAST('a' AS char(1)) = 'A' COLLATE ucs_basic, length(CAST('a' AS char(1)))"))
+                .matches("VALUES (false, BIGINT '1')");
+        Session basic = assertions.sessionBuilder().setSystemProperty(SESSION_COLLATION, "ucs_basic").build();
+        assertThat(assertions.query(basic, "SELECT position('A' IN 'a'), CAST('a' AS char(1)) = CAST('A' AS char(1))"))
+                .matches("VALUES (BIGINT '0', false)");
+        // DISTINCT compares the values it deduplicates, and not a separator the same in every row
+        String data = " FROM (VALUES 'b', 'B', 'a') t(x)";
+        assertThat(assertions.query(ci, "SELECT listagg(DISTINCT x COLLATE ucs_basic, ',') WITHIN GROUP (ORDER BY x COLLATE ucs_basic)" + data))
+                .matches("VALUES varchar 'B,a,b'");
+        assertThat(assertions.query(ci, "SELECT listagg(DISTINCT x, ',') WITHIN GROUP (ORDER BY x)" + data))
+                .failure().hasErrorCode(NOT_SUPPORTED).hasMessageContaining("COLLATE ucs_basic");
+        // a value computed from literals still varies by row
+        assertThat(assertions.query(ci, "SELECT count(DISTINCT CASE WHEN b THEN 'a' ELSE 'A' END) FROM (VALUES true, false) t(b)"))
+                .matches("VALUES BIGINT '1'");
+        // a char is compared by code point at its own position, which an explicit collation of
+        // another field does not decide, and a map's keys are not compared under the session
+        // collation
+        assertThat(assertions.query(ci, "SELECT ROW(CAST('a' AS char(1)), 'x' COLLATE ucs_basic) = ROW(CAST('A' AS char(1)), 'x')"))
+                .failure().hasErrorCode(NOT_SUPPORTED);
+        assertThat(assertions.query(ci, "SELECT MAP(ARRAY[CAST('a' AS char(1))], ARRAY['x']) = MAP(ARRAY[CAST('a' AS char(1))], ARRAY['X'])"))
+                .matches("VALUES true");
+    }
+
+    @Test
+    public void testSessionCollationOfDescribedStatement()
+    {
+        // a prepared statement is described in the SQL-session collation it was prepared in
+        String query = "SELECT u = ci AS x FROM (VALUES ('a' COLLATE unicode, 'A' COLLATE unicode_ci)) t(u, ci) WHERE u = ?";
+        Session preparedWith = assertions.sessionBuilder()
+                .addPreparedStatement("q", new StoredPreparedStatement(query, Optional.of("unicode_ci")).format())
+                .build();
+        assertThat(assertions.execute(preparedWith, "DESCRIBE OUTPUT q").getRowCount()).isEqualTo(1);
+        assertThat(assertions.execute(preparedWith, "DESCRIBE INPUT q").getRowCount()).isEqualTo(1);
+        assertThat(assertions.query(preparedWith, "EXECUTE q USING 'A'"))
+                .matches("VALUES true");
+        Session preparedWithout = assertions.sessionBuilder()
+                .setSystemProperty(SESSION_COLLATION, "unicode_ci")
+                .addPreparedStatement("q", query)
+                .build();
+        assertThat(assertions.query(preparedWithout, "DESCRIBE OUTPUT q"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+        // a WITH SESSION clause is not applied when describing, so it may take parameters
+        Session withSessionParameter = assertions.sessionBuilder()
+                .addPreparedStatement("q", new StoredPreparedStatement("WITH SESSION query_max_run_time = ? SELECT ? AS x", Optional.of("unicode_ci")).format())
+                .build();
+        assertThat(assertions.execute(withSessionParameter, "DESCRIBE OUTPUT q").getRowCount()).isEqualTo(1);
+        assertThat(assertions.execute(withSessionParameter, "DESCRIBE INPUT q").getRowCount()).isEqualTo(2);
+        assertThat(assertions.query(withSessionParameter, "EXECUTE q USING '1h', 5"))
+                .matches("VALUES 5");
+    }
+
+    @Test
+    public void testSessionCollationOfPreparedStatement()
+    {
+        Session ci = assertions.sessionBuilder().setSystemProperty(SESSION_COLLATION, "unicode_ci").build();
+        // a statement prepared without a SQL-session collation is executed without one
+        Session preparedWithout = Session.builder(ci)
+                .addPreparedStatement("q", "SELECT 'a' = 'A'")
+                .build();
+        assertThat(assertions.query(preparedWithout, "EXECUTE q"))
+                .matches("VALUES false");
+        // and one prepared with one is executed with it, whatever the current one
+        Session preparedWith = assertions.sessionBuilder()
+                .addPreparedStatement("q", new StoredPreparedStatement("SELECT 'a' = 'A'", Optional.of("unicode_ci")).format())
+                .build();
+        assertThat(assertions.query(preparedWith, "EXECUTE q"))
+                .matches("VALUES true");
+        Session preparedWithOther = Session.builder(ci)
+                .addPreparedStatement("q", new StoredPreparedStatement("SELECT 'a' = 'A'", Optional.of("ucs_basic")).format())
+                .build();
+        assertThat(assertions.query(preparedWithOther, "EXECUTE q"))
+                .matches("VALUES false");
+        // a query's own WITH SESSION clause still sets it
+        Session withSession = assertions.sessionBuilder()
+                .addPreparedStatement("q", "WITH SESSION session_collation = 'unicode_ci' SELECT 'a' = 'A'")
+                .build();
+        assertThat(assertions.query(withSession, "EXECUTE q"))
+                .matches("VALUES true");
+        // a statement executed at once uses the SQL-session collation it is executed in
+        assertThat(assertions.query(ci, "EXECUTE IMMEDIATE 'SELECT ''a'' = ''A'''"))
+                .matches("VALUES true");
     }
 
     public static final class ProbeMatchFunctions

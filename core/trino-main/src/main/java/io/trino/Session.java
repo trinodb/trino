@@ -25,6 +25,7 @@ import io.airlift.units.Duration;
 import io.opentelemetry.api.trace.Span;
 import io.trino.client.ProtocolHeaders;
 import io.trino.connector.CatalogHandle;
+import io.trino.execution.StoredPreparedStatement;
 import io.trino.metadata.SessionPropertyManager;
 import io.trino.security.AccessControl;
 import io.trino.security.SecurityContext;
@@ -57,6 +58,8 @@ import java.util.stream.Collectors;
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
 import static io.trino.spi.StandardErrorCode.CATALOG_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.NOT_FOUND;
@@ -315,9 +318,15 @@ public final class Session
 
     public String getPreparedStatement(String name)
     {
-        String sql = preparedStatements.get(name);
-        checkCondition(sql != null, NOT_FOUND, "Prepared statement not found: %s", name);
-        return sql;
+        return getStoredPreparedStatement(name).sql();
+    }
+
+    /// A prepared statement with the SQL-session collation it was prepared in.
+    public StoredPreparedStatement getStoredPreparedStatement(String name)
+    {
+        String stored = preparedStatements.get(name);
+        checkCondition(stored != null, NOT_FOUND, "Prepared statement not found: %s", name);
+        return StoredPreparedStatement.parse(stored);
     }
 
     public ProtocolHeaders getProtocolHeaders()
@@ -553,6 +562,46 @@ public final class Session
                 protocolHeaders,
                 exchangeEncryptionKey,
                 Optional.empty());
+    }
+
+    /// This session without a system property, so the property has its default value, as for
+    /// analysis that must not depend on it.
+    public Session withoutSystemProperty(String name)
+    {
+        return new Session(
+                queryId,
+                querySpan,
+                transactionId,
+                clientTransactionSupport,
+                identity,
+                originalIdentity,
+                source,
+                catalog,
+                schema,
+                path,
+                traceToken,
+                timeZoneKey,
+                locale,
+                remoteUserAddress,
+                userAgent,
+                clientInfo,
+                clientTags,
+                clientCapabilities,
+                resourceEstimates,
+                start,
+                systemProperties.entrySet().stream()
+                        .filter(entry -> !entry.getKey().equals(name))
+                        .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue)),
+                defaultedSystemProperties.stream()
+                        .filter(property -> !property.equals(name))
+                        .collect(toImmutableSet()),
+                catalogProperties,
+                defaultedCatalogProperties,
+                sessionPropertyManager,
+                preparedStatements,
+                protocolHeaders,
+                exchangeEncryptionKey,
+                queryDataEncoding);
     }
 
     public ConnectorSession toConnectorSession()

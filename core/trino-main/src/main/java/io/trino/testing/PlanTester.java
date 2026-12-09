@@ -1027,8 +1027,8 @@ public class PlanTester
         return new AnalyzerFactory(
                 statementAnalyzerFactory,
                 new StatementRewrite(ImmutableSet.of(
-                        new DescribeInputRewrite(sqlParser),
-                        new DescribeOutputRewrite(sqlParser),
+                        new DescribeInputRewrite(sqlParser, sessionPropertyResolver),
+                        new DescribeOutputRewrite(sqlParser, sessionPropertyResolver),
                         new ShowQueriesRewrite(
                                 new SqlEnvironmentConfig(),
                                 plannerContext.getMetadata(),

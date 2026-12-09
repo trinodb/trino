@@ -262,6 +262,18 @@ public final class CollationSemantics
     /// @throws CollationConflictException if the operands' collations conflict, or none has one
     public static Collation determine(List<Collated> operands)
     {
+        return determine(operands, Optional.empty());
+    }
+
+    /// [#determine(List)] in a SQL-session that may have a SQL-session collation. When no operand
+    /// is explicit, the SQL-session collation takes precedence over the implicit and coercible
+    /// collations, even when they agree (rule 4c). It does not make up for operands none of
+    /// which has a collation (rule 2), and different explicit collations still conflict.
+    ///
+    /// @throws CollationConflictException if explicit collations conflict, no operand has a
+    ///         collation, or, without a SQL-session collation, the implicit collations conflict
+    public static Collation determine(List<Collated> operands, Optional<Collation> sessionCollation)
+    {
         Optional<Collation> explicit = Optional.empty();
         for (Collated operand : operands) {
             if (operand.derivation() == Derivation.EXPLICIT) {
@@ -275,6 +287,19 @@ public final class CollationSemantics
             return explicit.get();
         }
 
+        Set<String> conflicting = operands.stream()
+                .filter(operand -> operand.derivation() == Derivation.NONE)
+                .flatMap(operand -> operand.conflicting().stream())
+                .collect(toImmutableSortedSet(naturalOrder()));
+        if (!operands.isEmpty() && operands.stream().allMatch(operand -> operand.derivation() == Derivation.NONE)) {
+            // no operand has a collation, which no SQL-session collation makes up for (rule 2)
+            throw new CollationConflictException(Derivation.IMPLICIT, conflicting);
+        }
+        if (sessionCollation.isPresent()) {
+            // the SQL-session collation takes precedence over every implicit collation (rule 4c)
+            return sessionCollation.get();
+        }
+
         Set<Collation> implicit = operands.stream()
                 .filter(operand -> operand.derivation() == Derivation.IMPLICIT)
                 .map(Collated::collation)
@@ -286,10 +311,6 @@ public final class CollationSemantics
             return getOnlyElement(implicit);
         }
 
-        Set<String> conflicting = operands.stream()
-                .filter(operand -> operand.derivation() == Derivation.NONE)
-                .flatMap(operand -> operand.conflicting().stream())
-                .collect(toImmutableSortedSet(naturalOrder()));
         if (!conflicting.isEmpty()) {
             // every operand that has a collation is coercible, and at least one has none
             throw new CollationConflictException(Derivation.IMPLICIT, conflicting);
@@ -304,7 +325,7 @@ public final class CollationSemantics
     /// @throws CollationConflictException if explicit operands at a position have different collations
     public static CollationShape combineShapes(List<CollationShape> operands)
     {
-        return structurally(operands, CollationSemantics::combine);
+        return structurally(operands, CollationSemantics::combine, CollationSemantics::combine);
     }
 
     /// The collation each string position is compared with, as [#determine(List)] at each
@@ -313,10 +334,22 @@ public final class CollationSemantics
     /// @throws CollationConflictException if the collations at a position conflict
     public static CollationShape determineShapes(List<CollationShape> operands)
     {
-        return structurally(operands, leaves -> Collated.implicit(determine(leaves)));
+        return determineShapes(operands, Optional.empty());
     }
 
-    private static CollationShape structurally(List<CollationShape> operands, Function<List<Collated>, Collated> rule)
+    /// [#determineShapes(List)] with [#determine(List,Optional)] at each position. The keys of a
+    /// map are determined without the SQL-session collation: a map's keys are distinct only under
+    /// their own collation, so comparing maps under another would make keys equal.
+    public static CollationShape determineShapes(List<CollationShape> operands, Optional<Collation> sessionCollation)
+    {
+        return structurally(
+                operands,
+                leaves -> Collated.implicit(determine(leaves, sessionCollation)),
+                leaves -> Collated.implicit(determine(leaves, Optional.empty())));
+    }
+
+    // applies the rule at each string position, and the key rule within the keys of maps
+    private static CollationShape structurally(List<CollationShape> operands, Function<List<Collated>, Collated> rule, Function<List<Collated>, Collated> keyRule)
     {
         List<CollationShape> present = operands.stream()
                 .filter(operand -> !(operand instanceof CollationShape.Opaque))
@@ -344,7 +377,7 @@ public final class CollationSemantics
                     }
                     elements.add(element);
                 }
-                yield new CollationShape.ArrayShape(structurally(elements.build(), rule));
+                yield new CollationShape.ArrayShape(structurally(elements.build(), rule, keyRule));
             }
             case CollationShape.MapShape _ -> {
                 ImmutableList.Builder<CollationShape> keys = ImmutableList.builder();
@@ -356,7 +389,7 @@ public final class CollationSemantics
                     keys.add(key);
                     values.add(value);
                 }
-                yield new CollationShape.MapShape(structurally(keys.build(), rule), structurally(values.build(), rule));
+                yield new CollationShape.MapShape(structurally(keys.build(), keyRule, keyRule), structurally(values.build(), rule, keyRule));
             }
             case CollationShape.RowShape(List<CollationShape> firstFields) -> {
                 int arity = firstFields.size();
@@ -372,7 +405,7 @@ public final class CollationSemantics
                     }
                 }
                 yield new CollationShape.RowShape(fields.stream()
-                        .map(field -> structurally(field.build(), rule))
+                        .map(field -> structurally(field.build(), rule, keyRule))
                         .collect(toImmutableList()));
             }
             case CollationShape.Opaque opaque -> opaque;

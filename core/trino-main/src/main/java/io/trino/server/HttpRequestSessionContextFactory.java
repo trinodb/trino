@@ -24,10 +24,12 @@ import io.airlift.units.Duration;
 import io.trino.Session.ResourceEstimateBuilder;
 import io.trino.client.ProtocolDetectionException;
 import io.trino.client.ProtocolHeaders;
+import io.trino.execution.StoredPreparedStatement;
 import io.trino.metadata.Metadata;
 import io.trino.security.AccessControl;
 import io.trino.server.protocol.PreparedStatementEncoder;
 import io.trino.server.protocol.spooling.QueryDataEncoder;
+import io.trino.spi.TrinoException;
 import io.trino.spi.security.AccessDeniedException;
 import io.trino.spi.security.GroupProvider;
 import io.trino.spi.security.Identity;
@@ -60,6 +62,7 @@ import static com.google.common.net.HttpHeaders.USER_AGENT;
 import static io.trino.client.ProtocolHeaders.detectProtocol;
 import static io.trino.server.ServletSecurityUtils.authenticatedIdentity;
 import static io.trino.spi.security.AccessDeniedException.denySetRole;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Locale.ENGLISH;
@@ -438,18 +441,20 @@ public class HttpRequestSessionContextFactory
             catch (IllegalArgumentException e) {
                 throw new BadRequestException(format("Invalid %s header: %s", protocolHeaders.requestPreparedStatement(), e.getMessage()));
             }
-            String sqlString = preparedStatementEncoder.decodePreparedStatementFromHeader(value);
+            String stored = preparedStatementEncoder.decodePreparedStatementFromHeader(value);
 
             // Validate statement
             SqlParser sqlParser = new SqlParser();
             try {
-                sqlParser.createStatement(sqlString);
+                StoredPreparedStatement preparedStatement = StoredPreparedStatement.parse(stored);
+                sqlParser.createStatement(preparedStatement.sql());
+                preparedStatement.sessionCollation().ifPresent(collationRegistry()::getCollationByDescriptor);
             }
-            catch (ParsingException e) {
+            catch (ParsingException | IllegalArgumentException | TrinoException e) {
                 throw new BadRequestException(format("Invalid %s header: %s", protocolHeaders.requestPreparedStatement(), e.getMessage()));
             }
 
-            preparedStatements.put(statementName, sqlString);
+            preparedStatements.put(statementName, stored);
         });
 
         return preparedStatements.buildOrThrow();

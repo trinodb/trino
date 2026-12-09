@@ -28,8 +28,7 @@ behavior, plans, and performance: the default collation is the existing type wit
 existing operators.
 
 The design does not cover character sets other than Unicode, user-defined collations
-(`CREATE COLLATION`), the SQL-session collation (`SET COLLATION`), collations on `char`,
-or collation-aware pattern matching. `LIKE` and the functions that search a string's
+(`CREATE COLLATION`), collations on `char`, or collation-aware pattern matching. `LIKE` and the functions that search a string's
 contents reject non-default collations instead of silently comparing code points.
 
 ## Vocabulary
@@ -309,6 +308,65 @@ The analyzer records each relabeled operand as a coercion to the collated type, 
 existing common-type and operator resolution sees operands of one collation, and one
 coercion carries both a collation change and a length change.
 
+### SQL-session collation
+
+`SET COLLATION name [PAD SPACE | NO PAD]` sets the SQL-session collation (19.10), and
+`SET NO COLLATION` removes it. A session has at most one, as for its one character set
+(4.45 rule 14). When no operand of a determination is explicit, the determination uses the
+session collation, which takes precedence over the implicit and coercible collations even
+when they agree (9.15 SR 4). Some operand must still have a collation (9.15 SR 2), so the
+session collation does not make up for operands all of derivation none:
+
+```sql
+SET COLLATION unicode_ci;
+u = 'x'                                       -- unicode_ci: the session collation
+u = ci                                        -- unicode_ci
+(CASE WHEN f THEN ci ELSE p END) = 'x'        -- unicode_ci
+(CASE WHEN f THEN ci ELSE p END) = (CASE WHEN f THEN u ELSE p END)  -- error: no collation
+u = ci COLLATE unicode                        -- unicode: explicit wins
+u COLLATE unicode = ci COLLATE ucs_basic      -- error: explicit collations differ
+```
+
+Every operation that determines a collation uses it: comparisons, `IN`, quantified
+comparisons, `CASE` operands, joins and `JOIN ... USING`, the grouping of `GROUP BY`,
+`DISTINCT`, set operations, `DISTINCT` aggregation arguments, and `PARTITION BY`, the
+ordering of `ORDER BY`, window, aggregation, and row pattern recognition sort keys, and
+functions that compare their arguments. It changes only how values are compared, never a
+value's type or derivation. Combination still gives derivation none for different implicit
+collations; `COLLATION FOR` reports a value's own collation; a grouping column, the merged
+column of `JOIN ... USING`, and a function result keep the collations combined from their
+values. The analyzer relabels an operand to the session collation only where it is compared:
+a function's arguments are bound in it and its result relabeled back to the combined
+collations, and the planner groups, sorts, and partitions by relabeled copies of a query's
+keys, relabeling a grouping column back after the aggregation.
+
+The session collation does not apply to map keys, which are looked up, compared, and grouped
+under their own collation only, or to the queries Trino rewrites statements such as
+`SHOW TABLES` into. Where an operation can compare only code points, a non-default session
+collation is rejected with `NOT_SUPPORTED` unless an operand is explicit: `LIKE`,
+`position`, `TRIM` with characters, the other code-point searches, `char` comparisons and
+keys, `DISTINCT` aggregations over `varchar`-declared functions, and the string partitioning
+and ordering columns of table function arguments, which `COLLATE` cannot reach.
+`COPARTITION` of different collations is not supported.
+
+The session collation is the `session_collation` system session property, by its
+descriptor, so clients keep it as they keep any session property, and `SET SESSION` and
+`RESET SESSION` set and remove it as well, under the same access control. A view's,
+materialized view's, row filter's, or column mask's query is analyzed in a session without
+system session properties, so a view's analysis never uses it; creating a view or a
+materialized view and refreshing one analyze the query without it too, so the stored
+definition and its output collations do not depend on the creating session.
+
+A prepared statement's collations are determined when it is prepared. The session stores a
+prepared statement with the session collation it was prepared in, beside its SQL rather than
+in it: clients keep a session's prepared statements and send them back verbatim, as they do
+for compressed ones, so a statement prepared with a session collation is stored as
+`$collation=<descriptor>;<sql>` (`StoredPreparedStatement`), and one prepared without one as
+its SQL. `EXECUTE`, `DESCRIBE INPUT`, and `DESCRIBE OUTPUT` analyze the statement in that
+collation, or without one. Restoring the collation the session already has is not access
+checked, so a collation an administrator configures applies; a different one is checked as
+setting the property, since a client sends it.
+
 ### Composite values and relations
 
 A value of an array, map, or row type has a **collation shape**: the derivation of each
@@ -571,6 +629,8 @@ The implementation follows ISO/IEC 9075-2:2023 except as listed here.
 | Comparing a value of derivation none with literals | The literal is implicit and decides. | It fails, because no operand has a collation of its own. |
 | `WITH` query columns | A string column of a `WITH` query must have a collation (7.17 SR 3d). | A column of derivation none is accepted; comparing it still fails. A view's column must have one. |
 | Collate clause | `COLLATE name` (10.7); the pad attribute belongs to `CREATE COLLATION` (11.43). | `COLLATE name PAD SPACE` and `COLLATE name NO PAD`. `COLLATION FOR` and `information_schema.columns.collation_name` report `unicode_ci PAD SPACE`, which `information_schema.collations` does not list. |
+| `SET COLLATION` | `SET COLLATION <value specification> [FOR character set list]` (19.10): a string names the collation. | A collation name, which a pad attribute may follow as in a collate clause. `FOR` is not supported: `varchar` has one character set. |
+| SQL-session collation scope | Every determination uses it (9.15 SR 4). | Map keys, views, materialized views, and the queries of statements such as `SHOW TABLES` do not use it. Code-point operations (`LIKE`, `position`, `TRIM` characters, `char`), `DISTINCT` over `varchar`-declared aggregations, and table function partitioning and ordering reject a non-default one unless a collation is explicit. |
 | Collation names | Regular identifiers fold to upper case; the names are `UCS_BASIC` and `UNICODE`. | Unquoted names fold to lower case, and a quoted name must be lower case. |
 | `NO PAD` and ignorable characters | The shorter value is less (4.3.2). | ICU collations follow ISO/IEC 14651, under which a completely ignorable character, such as a zero-width space, has no weight: `'a'` equals `'a' \|\| chr(8203)`. |
 | `PAD SPACE` under ICU | The shorter value is extended with spaces (4.3.2). | Weights are padded, not characters (see Pad attribute). |
@@ -583,7 +643,7 @@ implementation-defined (10.5 GR 3). The default collation is `ucs_basic` with `N
 the existing comparison. The default collation of a standard character set such as `UTF8`
 would be `PAD SPACE` (10.5 GR 2).
 
-Not supported: the SQL-session and client-module collations (9.15 SR 4c, 4d), `CREATE` and
+Not supported: the client-module collation (9.15 SR 4d), `CREATE` and
 `DROP COLLATION` and the `USAGE` privilege (11.43, 11.44), schema-qualified collation names,
 character sets other than Unicode, collations on `char`, a column-level collate clause after
 column constraints (11.4), `GROUP BY x COLLATE c` with `SELECT x`, and a collate clause on

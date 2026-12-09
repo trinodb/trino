@@ -162,6 +162,7 @@ import io.trino.sql.tree.OrderBy;
 import io.trino.sql.tree.OrdinalityColumn;
 import io.trino.sql.tree.OverlapsPredicate;
 import io.trino.sql.tree.Overlay;
+import io.trino.sql.tree.PadAttribute;
 import io.trino.sql.tree.Parameter;
 import io.trino.sql.tree.PathElement;
 import io.trino.sql.tree.PathSpecification;
@@ -211,6 +212,7 @@ import io.trino.sql.tree.Select;
 import io.trino.sql.tree.SelectItem;
 import io.trino.sql.tree.SessionProperty;
 import io.trino.sql.tree.SetAuthorizationStatement;
+import io.trino.sql.tree.SetCollation;
 import io.trino.sql.tree.SetColumnType;
 import io.trino.sql.tree.SetDefaultValue;
 import io.trino.sql.tree.SetPath;
@@ -6078,6 +6080,17 @@ public class TestSqlParser
         assertThatThrownBy(() -> SQL_PARSER.createStatement("SET PATH "))
                 .isInstanceOf(ParsingException.class)
                 .hasMessage("line 1:10: mismatched input '<EOF>'. Expecting: <identifier>");
+    }
+
+    @Test
+    public void testSetCollation()
+    {
+        assertThat(statement("SET COLLATION unicode_ci"))
+                .isEqualTo(new SetCollation(location(1, 1), Optional.of(new Identifier(location(1, 15), "unicode_ci", false)), Optional.empty()));
+        assertThat(statement("SET COLLATION \"unicode_ci\" PAD SPACE"))
+                .isEqualTo(new SetCollation(location(1, 1), Optional.of(new Identifier(location(1, 15), "unicode_ci", true)), Optional.of(PadAttribute.PAD_SPACE)));
+        assertThat(statement("SET NO COLLATION"))
+                .isEqualTo(new SetCollation(location(1, 1), Optional.empty(), Optional.empty()));
     }
 
     @Test

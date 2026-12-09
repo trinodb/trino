@@ -211,6 +211,7 @@ import static io.trino.sql.planner.QueryPlanner.coerceIfNecessary;
 import static io.trino.sql.planner.QueryPlanner.extractPatternRecognitionExpressions;
 import static io.trino.sql.planner.QueryPlanner.planWindowSpecification;
 import static io.trino.sql.planner.QueryPlanner.pruneInvisibleFields;
+import static io.trino.sql.planner.QueryPlanner.relabelKeys;
 import static io.trino.sql.planner.QueryPlanner.translateOrderingScheme;
 import static io.trino.sql.planner.plan.AggregationNode.singleAggregation;
 import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
@@ -674,13 +675,34 @@ class RelationPlanner
 
         // no handleSubqueries because subqueries are not allowed here
         planBuilder = planBuilder.appendProjections(inputs, symbolAllocator, idAllocator);
+        // the keys compared under a SQL-session collation partition and order the rows as copies
+        // relabeled to it
+        Map<NodeRef<io.trino.sql.tree.Expression>, Symbol> relabeledKeys = new HashMap<>();
+        planBuilder = relabelKeys(plannerContext, session, analysis, symbolAllocator, idAllocator, planBuilder, inputs, relabeledKeys);
 
         ImmutableList.Builder<Symbol> outputLayout = ImmutableList.builder();
         RowsPerMatch rowsPerMatch = mapRowsPerMatch(node.getRowsPerMatch().orElse(ONE));
         boolean oneRowOutput = rowsPerMatch.isOneRow();
 
-        DataOrganizationSpecification specification = planWindowSpecification(node.getPartitionBy(), node.getOrderBy(), planBuilder::translate);
-        outputLayout.addAll(specification.partitionBy());
+        PlanBuilder keyedPlan = planBuilder;
+        DataOrganizationSpecification specification = planWindowSpecification(
+                node.getPartitionBy(),
+                node.getOrderBy(),
+                key -> Optional.ofNullable(relabeledKeys.get(NodeRef.of(key))).orElseGet(() -> keyedPlan.translate(key)));
+        // one row per match has the partitioning columns, which are the relabeled copies relabeled back
+        Assignments.Builder restoredKeys = Assignments.builder();
+        for (io.trino.sql.tree.Expression partitionKey : node.getPartitionBy()) {
+            Symbol original = planBuilder.translate(partitionKey);
+            Symbol relabeled = relabeledKeys.get(NodeRef.of(partitionKey));
+            if (oneRowOutput && relabeled != null) {
+                Symbol restored = symbolAllocator.newSymbol(original.name(), original.type());
+                restoredKeys.put(restored, cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), relabeled.toSymbolReference(), original.type()));
+                outputLayout.add(restored);
+            }
+            else {
+                outputLayout.add(original);
+            }
+        }
         if (!oneRowOutput) {
             getSortItemsFromOrderBy(node.getOrderBy()).stream()
                     .map(SortItem::getSortKey)
@@ -724,6 +746,14 @@ class RelationPlanner
                 components.getPattern(),
                 components.getVariableDefinitions());
 
+        Assignments restorations = restoredKeys.build();
+        if (!restorations.isEmpty()) {
+            return new RelationPlan(
+                    new ProjectNode(idAllocator.getNextId(), planNode, Assignments.builder().putIdentities(planNode.getOutputSymbols()).putAll(restorations).build()),
+                    analysis.getScope(node),
+                    outputLayout.build(),
+                    outerContext);
+        }
         return new RelationPlan(planNode, analysis.getScope(node), outputLayout.build(), outerContext);
     }
 
@@ -1250,12 +1280,22 @@ class RelationPlanner
         Assignments.Builder assignments = Assignments.builder();
 
         ImmutableList.Builder<Symbol> outputs = ImmutableList.builder();
-        for (Identifier column : joinColumns) {
-            Symbol output = symbolAllocator.newSymbol(column.getValue(), analysis.getType(column));
-            outputs.add(output);
-            assignments.put(output, new Coalesce(
+        RelationType outputDescriptor = analysis.getScope(node).getRelationType();
+        for (int i = 0; i < joinColumns.size(); i++) {
+            Identifier column = joinColumns.get(i);
+            // the keys are compared in the column's type, while the output column has the keys'
+            // combined collations, which a SQL-session collation the keys are compared under does
+            // not replace
+            Type outputType = outputDescriptor.getFieldByIndex(i).getType();
+            io.trino.sql.ir.Expression coalesce = new Coalesce(
                     leftJoinColumns.get(column).toSymbolReference(),
-                    rightJoinColumns.get(column).toSymbolReference()));
+                    rightJoinColumns.get(column).toSymbolReference());
+            if (!outputType.equals(analysis.getType(column))) {
+                coalesce = cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), coalesce, outputType);
+            }
+            Symbol output = symbolAllocator.newSymbol(column.getValue(), outputType);
+            outputs.add(output);
+            assignments.put(output, coalesce);
         }
 
         for (int field : joinAnalysis.getOtherLeftFields()) {
@@ -2022,7 +2062,7 @@ class RelationPlanner
         if (node.isDistinct()) {
             planNode = distinct(planNode);
         }
-        return new RelationPlan(planNode, analysis.getScope(node), planNode.getOutputSymbols(), outerContext);
+        return setOperationPlan(node, planNode);
     }
 
     private RelationPlan visitIntersect(Intersect node)
@@ -2033,7 +2073,7 @@ class RelationPlanner
 
         PlanNode planNode = new IntersectNode(idAllocator.getNextId(), setOperationPlan.getSources(), setOperationPlan.getSymbolMapping(), ImmutableList.copyOf(setOperationPlan.getSymbolMapping()
                 .keySet()), node.isDistinct());
-        return new RelationPlan(planNode, analysis.getScope(node), planNode.getOutputSymbols(), outerContext);
+        return setOperationPlan(node, planNode);
     }
 
     private RelationPlan visitExcept(Except node)
@@ -2044,15 +2084,44 @@ class RelationPlanner
 
         PlanNode planNode = new ExceptNode(idAllocator.getNextId(), setOperationPlan.getSources(), setOperationPlan.getSymbolMapping(), ImmutableList.copyOf(setOperationPlan.getSymbolMapping()
                 .keySet()), node.isDistinct());
-        return new RelationPlan(planNode, analysis.getScope(node), planNode.getOutputSymbols(), outerContext);
+        return setOperationPlan(node, planNode);
+    }
+
+    // The columns a set operation compares under a SQL-session collation are relabeled back to
+    // the output columns' types, which keep the columns' combined collations
+    private RelationPlan setOperationPlan(SetOperation node, PlanNode planNode)
+    {
+        if (analysis.getSetOperationComparisonTypes(node).isEmpty()) {
+            return new RelationPlan(planNode, analysis.getScope(node), planNode.getOutputSymbols(), outerContext);
+        }
+        RelationType outputFields = analysis.getOutputDescriptor(node);
+        Assignments.Builder assignments = Assignments.builder();
+        ImmutableList.Builder<Symbol> outputs = ImmutableList.builder();
+        for (int i = 0; i < planNode.getOutputSymbols().size(); i++) {
+            Symbol symbol = planNode.getOutputSymbols().get(i);
+            Type type = outputFields.getFieldByIndex(i).getType();
+            if (symbol.type().equals(type)) {
+                assignments.putIdentity(symbol);
+                outputs.add(symbol);
+                continue;
+            }
+            Symbol output = symbolAllocator.newSymbol(symbol.name(), type);
+            assignments.put(output, cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), symbol.toSymbolReference(), type));
+            outputs.add(output);
+        }
+        PlanNode relabeled = new ProjectNode(idAllocator.getNextId(), planNode, assignments.build());
+        return new RelationPlan(relabeled, analysis.getScope(node), outputs.build(), outerContext);
     }
 
     private SetOperationPlan process(SetOperation node)
     {
         RelationType outputFields = analysis.getOutputDescriptor(node);
-        List<Symbol> outputs = outputFields
-                .getAllFields().stream()
-                .map(symbolAllocator::newSymbol)
+        // the columns are compared, and so combined, in their comparison types, if any
+        Optional<List<Type>> comparisonTypes = analysis.getSetOperationComparisonTypes(node);
+        List<Symbol> outputs = IntStream.range(0, outputFields.getAllFieldCount())
+                .mapToObj(i -> symbolAllocator.newSymbol(
+                        outputFields.getFieldByIndex(i).getName().orElse("field"),
+                        comparisonTypes.map(types -> types.get(i)).orElseGet(() -> outputFields.getFieldByIndex(i).getType())))
                 .collect(toImmutableList());
 
         ImmutableListMultimap.Builder<Symbol, Symbol> symbolMapping = ImmutableListMultimap.builder();
@@ -2086,7 +2155,7 @@ class RelationPlanner
             }
 
             NodeAndMappings planAndMappings;
-            List<Type> types = analysis.getRelationCoercion(child);
+            List<Type> types = comparisonTypes.orElseGet(() -> analysis.getRelationCoercion(child));
             if (types == null) {
                 // no coercion required, only prune invisible fields from child outputs
                 planAndMappings = pruneInvisibleFields(plan, idAllocator);

@@ -25,8 +25,10 @@ import io.trino.sql.tree.Prepare;
 import io.trino.sql.tree.Statement;
 
 import java.util.List;
+import java.util.Optional;
 
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static io.trino.SystemSessionProperties.SESSION_COLLATION;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.sql.SqlFormatterUtil.getFormattedSql;
 import static java.util.Locale.ENGLISH;
@@ -62,8 +64,10 @@ public class PrepareTask
             throw new TrinoException(NOT_SUPPORTED, "Invalid statement type for prepared statement: " + type);
         }
 
+        // the statement keeps the SQL-session collation it is prepared in
         String sql = getFormattedSql(statement, sqlParser);
-        stateMachine.addPreparedStatement(prepare.getName().getValue(), sql);
+        Optional<String> sessionCollation = Optional.ofNullable(stateMachine.getSession().getSystemProperty(SESSION_COLLATION, String.class));
+        stateMachine.addPreparedStatement(prepare.getName().getValue(), new StoredPreparedStatement(sql, sessionCollation).format());
         return immediateVoidFuture();
     }
 }

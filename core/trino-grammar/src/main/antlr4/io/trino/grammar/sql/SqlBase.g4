@@ -222,6 +222,8 @@ statement
     | DESCRIBE OUTPUT '(' rootQuery ')'                                #describeQueryOutput
     | SET PATH pathSpecification                                       #setPath
     | SET TIME ZONE (LOCAL | expression)                               #setTimeZone
+    | SET COLLATION collation=identifier padAttribute?                 #setCollation
+    | SET NO COLLATION                                                 #setNoCollation
     | UPDATE qualifiedName ('@' branch=identifier)?
         SET updateAssignment (',' updateAssignment)*
         (WHERE where=booleanExpression)?                               #update

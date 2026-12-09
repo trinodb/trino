@@ -203,6 +203,7 @@ import static io.trino.type.LikeFunctions.LIKE_FUNCTION_NAME;
 import static io.trino.type.LikeFunctions.LIKE_PATTERN_FUNCTION_NAME;
 import static io.trino.type.LikePatternType.LIKE_PATTERN;
 import static io.trino.type.collation.Collations.displayName;
+import static io.trino.type.collation.Collations.withoutCollations;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
@@ -299,6 +300,22 @@ public class TranslationMap
     public TranslationMap withNewMappings(Map<ScopeAware<Expression>, Symbol> mappings, List<Symbol> fields)
     {
         return new TranslationMap(outerContext, scope, analysis, lambdaArguments, fields, mappings, session, plannerContext, symbolAllocator);
+    }
+
+    /// The translations with each replaced symbol mapped to its replacement, for a plan node that
+    /// produces the replacements in place of the replaced symbols.
+    public TranslationMap withReplacedSymbols(Map<Symbol, Symbol> replacements)
+    {
+        Symbol[] fields = Arrays.stream(fieldSymbols)
+                .map(symbol -> symbol == null ? null : replacements.getOrDefault(symbol, symbol))
+                .toArray(Symbol[]::new);
+        Map<ScopeAware<Expression>, Symbol> mappings = new HashMap<>();
+        astToSymbols.forEach((expression, symbol) -> mappings.put(expression, replacements.getOrDefault(symbol, symbol)));
+        Map<NodeRef<Expression>, Symbol> newSubstitutions = new HashMap<>();
+        substitutions.forEach((expression, symbol) -> newSubstitutions.put(expression, replacements.getOrDefault(symbol, symbol)));
+        Map<RelationalPredicateKey, Symbol> newPredicateSubstitutions = new HashMap<>();
+        predicateSubstitutions.forEach((predicate, symbol) -> newPredicateSubstitutions.put(predicate, replacements.getOrDefault(symbol, symbol)));
+        return new TranslationMap(outerContext, scope, analysis, lambdaArguments, fields, mappings, newSubstitutions, newPredicateSubstitutions, session, plannerContext, symbolAllocator);
     }
 
     public TranslationMap withAdditionalMappings(Map<ScopeAware<Expression>, Symbol> mappings)
@@ -481,13 +498,14 @@ public class TranslationMap
     }
 
     // A string function returns its declared, default-collation type, while the analysis types the
-    // call in the collation of its arguments; the result is the same value in that collation
+    // call in the collation of its arguments, and a function comparing its arguments under the
+    // SQL-session collation returns them in it, while the analysis types the call in the
+    // arguments' collations; the result is the same value in the analyzed collations
     private io.trino.sql.ir.Expression relabelCollation(Expression expression, io.trino.sql.ir.Expression result)
     {
-        if (analysis.getType(expression) instanceof VarcharType analyzed
-                && result.type() instanceof VarcharType translated
-                && !analyzed.equals(translated)
-                && analyzed.withCollation(translated.getCollation()).equals(translated)) {
+        Type analyzed = analysis.getType(expression);
+        if (!analyzed.equals(result.type())
+                && withoutCollations(analyzed.getTypeDescriptor()).equals(withoutCollations(result.type().getTypeDescriptor()))) {
             return cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), result, analyzed);
         }
         return result;

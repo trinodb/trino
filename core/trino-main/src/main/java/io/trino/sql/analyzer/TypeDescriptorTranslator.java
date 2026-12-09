@@ -557,7 +557,7 @@ public final class TypeDescriptorTranslator
         return new IntervalDataType(Optional.empty(), qualifier);
     }
 
-    static String canonicalize(Identifier identifier)
+    public static String canonicalize(Identifier identifier)
     {
         if (identifier.isDelimited()) {
             return identifier.getValue();

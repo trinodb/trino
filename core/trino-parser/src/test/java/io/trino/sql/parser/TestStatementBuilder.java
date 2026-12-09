@@ -344,6 +344,9 @@ public class TestStatementBuilder
                 """);
 
         printStatement("set session authorization user");
+        printStatement("set collation unicode_ci");
+        printStatement("set collation \"unicode_ci\" pad space");
+        printStatement("set no collation");
         printStatement("reset session authorization");
     }
 

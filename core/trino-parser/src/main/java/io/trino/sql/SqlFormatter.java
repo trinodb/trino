@@ -200,6 +200,7 @@ import io.trino.sql.tree.Select;
 import io.trino.sql.tree.SelectItem;
 import io.trino.sql.tree.SessionProperty;
 import io.trino.sql.tree.SetAuthorizationStatement;
+import io.trino.sql.tree.SetCollation;
 import io.trino.sql.tree.SetColumnType;
 import io.trino.sql.tree.SetDefaultValue;
 import io.trino.sql.tree.SetPath;
@@ -483,6 +484,7 @@ public final class SqlFormatter
                 case SetSession node -> visitSetSession(node);
                 case SetSessionAuthorization node -> visitSetSessionAuthorization(node);
                 case SetTimeZone node -> visitSetTimeZone(node);
+                case SetCollation node -> visitSetCollation(node);
                 case ShowBranches node -> visitShowBranches(node);
                 case ShowCatalogs node -> visitShowCatalogs(node);
                 case ShowCollations node -> visitShowCollations(node);
@@ -2415,6 +2417,13 @@ public final class SqlFormatter
         {
             builder.append("SET TIME ZONE ");
             builder.append(node.getTimeZone().map(SqlFormatter::formatExpression).orElse("LOCAL"));
+        }
+
+        private void visitSetCollation(SetCollation node)
+        {
+            builder.append(node.getCollation()
+                    .map(collation -> "SET COLLATION " + formatName(collation) + node.getPadAttribute().map(pad -> " " + pad.toSql()).orElse(""))
+                    .orElse("SET NO COLLATION"));
         }
 
         private void visitCreateFunction(CreateFunction node, Integer indent)

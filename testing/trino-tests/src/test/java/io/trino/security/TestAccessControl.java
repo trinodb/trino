@@ -22,6 +22,7 @@ import io.trino.Session;
 import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.MockConnectorPlugin;
 import io.trino.connector.MockConnectorTableHandle;
+import io.trino.execution.StoredPreparedStatement;
 import io.trino.metadata.QualifiedObjectName;
 import io.trino.metadata.SystemSecurityMetadata;
 import io.trino.plugin.base.security.AllowAllSystemAccessControl;
@@ -90,6 +91,7 @@ import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 import static io.trino.SystemSessionProperties.QUERY_MAX_MEMORY;
 import static io.trino.SystemSessionProperties.QUERY_MAX_RUN_TIME;
+import static io.trino.SystemSessionProperties.SESSION_COLLATION;
 import static io.trino.spi.connector.MaterializedViewFreshness.Freshness.STALE;
 import static io.trino.spi.security.PrincipalType.USER;
 import static io.trino.spi.security.SelectedRole.Type.ROLE;
@@ -142,6 +144,7 @@ public class TestAccessControl
     private static final String REDIRECTED_SOURCE = "redirected_source";
     private static final String REDIRECTED_TARGET = "redirected_target";
     private static final String SESSION_PROPERTY_DEFAULTS_USER = "session_property_defaults_user";
+    private static final String SESSION_COLLATION_DEFAULT_USER = "session_collation_default_user";
     private static final String SESSION_PROPERTY_DEFAULT_VALUE = "1h";
     private static final String SESSION_PROPERTY_OVERRIDE_VALUE = "2h";
     private static final String MOCK_CATALOG = "mock";
@@ -158,6 +161,12 @@ public class TestAccessControl
                   "%s": "%s",
                   "%s": "%s"
                 }
+              },
+              {
+                "user": "%s",
+                "sessionProperties": {
+                  "%s": "unicode_ci"
+                }
               }
             ]
             """.formatted(
@@ -165,7 +174,9 @@ public class TestAccessControl
             QUERY_MAX_RUN_TIME,
             SESSION_PROPERTY_DEFAULT_VALUE,
             QUALIFIED_CATALOG_SESSION_PROPERTY_NAME,
-            CATALOG_SESSION_PROPERTY_DEFAULT_VALUE);
+            CATALOG_SESSION_PROPERTY_DEFAULT_VALUE,
+            SESSION_COLLATION_DEFAULT_USER,
+            SESSION_COLLATION);
     @TempDir
     private static Path tempDir;
     private final AtomicReference<SystemAccessControl> systemAccessControl = new AtomicReference<>(new DefaultSystemAccessControl());
@@ -1170,6 +1181,30 @@ public class TestAccessControl
             // There is no clean exception message for authorization failure.  We simply get a 403
             assertThat(e).hasMessageContaining("statusCode=403");
         }
+    }
+
+    @Test
+    public void testPreparedStatementSessionCollation()
+    {
+        reset();
+
+        // a statement prepared under an administrator-configured session collation is executed and
+        // described under it, though the user cannot set the collation
+        getQueryRunner().getAccessControl().deny(privilege(SESSION_COLLATION_DEFAULT_USER, SESSION_COLLATION, SET_SESSION));
+        Session prepared = Session.builder(getSession())
+                .setIdentity(Identity.ofUser(SESSION_COLLATION_DEFAULT_USER))
+                .addPreparedStatement("q", new StoredPreparedStatement("SELECT 'a' = ?", Optional.of("unicode_ci")).format())
+                .build();
+        assertThat(computeActual(prepared, "EXECUTE q USING 'A'").getOnlyValue()).isEqualTo(true);
+        assertThat(computeActual(prepared, "DESCRIBE OUTPUT q").getRowCount()).isEqualTo(1);
+
+        // one prepared under another collation would set it, which the user cannot
+        Session other = Session.builder(getSession())
+                .setIdentity(Identity.ofUser(SESSION_COLLATION_DEFAULT_USER))
+                .addPreparedStatement("q", new StoredPreparedStatement("SELECT 'a' = ?", Optional.of("unicode")).format())
+                .build();
+        assertThatThrownBy(() -> computeActual(other, "EXECUTE q USING 'A'"))
+                .hasMessageContaining("Cannot set system session property " + SESSION_COLLATION);
     }
 
     @Test

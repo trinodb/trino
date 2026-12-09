@@ -16,6 +16,7 @@ package io.trino.tests;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import io.trino.Session;
 import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.MockConnectorPlugin;
 import io.trino.connector.TestingTableFunctions;
@@ -33,9 +34,11 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
 
+import static io.trino.SystemSessionProperties.SESSION_COLLATION;
 import static io.trino.connector.MockConnector.MockConnectorSplit.MOCK_CONNECTOR_SPLIT;
 import static io.trino.connector.TestingTableFunctions.ConstantFunction.getConstantFunctionSplitSource;
 import static io.trino.spi.StandardErrorCode.COLLATION_MISMATCH;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.testing.TestingAccessControlManager.TestingPrivilegeType.SELECT_COLUMN;
 import static io.trino.testing.TestingAccessControlManager.privilege;
 import static io.trino.testing.TestingSession.testSessionBuilder;
@@ -536,6 +539,35 @@ public class TestTableFunctionInvocation
                                input_4 => TABLE(VALUES 4, 5) t4(x4) PARTITION BY x4))
                 """))
                 .returnsEmptyResult();
+    }
+
+    @Test
+    public void testSessionCollationPartitioning()
+    {
+        // a table argument is partitioned under its columns' own collations, which COLLATE cannot
+        // change for a column reference, so another SQL-session collation is not supported
+        Session ci = Session.builder(getSession())
+                .setSystemProperty(SESSION_COLLATION, "unicode_ci")
+                .build();
+        assertThat(query(ci, "SELECT payload FROM TABLE(system.identity_pass_through_function(input => TABLE(VALUES ('A', 'A')) t(k, payload) PARTITION BY k))"))
+                .failure().hasErrorCode(NOT_SUPPORTED);
+        Session basic = Session.builder(getSession())
+                .setSystemProperty(SESSION_COLLATION, "ucs_basic")
+                .build();
+        assertThat(query(basic, "SELECT payload FROM TABLE(system.identity_pass_through_function(input => TABLE(VALUES ('A', 'A')) t(k, payload) PARTITION BY k))"))
+                .matches("VALUES 'A'");
+        // copartitioned columns need one collation
+        assertThat(query(
+                """
+                SELECT count(*)
+                FROM TABLE(system.test_inputs_function(
+                               input_1 => TABLE(VALUES 1),
+                               input_2 => TABLE(VALUES 'A' COLLATE unicode_ci) t2(x2) PARTITION BY x2,
+                               input_3 => TABLE(VALUES 6) t3(x3),
+                               input_4 => TABLE(VALUES 'a' COLLATE unicode) t4(x4) PARTITION BY x4
+                               COPARTITION (t2, t4)))
+                """))
+                .failure().hasErrorCode(NOT_SUPPORTED);
     }
 
     @Test

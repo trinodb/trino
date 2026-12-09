@@ -106,6 +106,44 @@ public class TestJdbcCollations
     }
 
     @Test
+    public void testPreparedStatementKeepsSessionCollation()
+            throws Exception
+    {
+        testPreparedStatementKeepsSessionCollation(false);
+        testPreparedStatementKeepsSessionCollation(true);
+    }
+
+    private void testPreparedStatementKeepsSessionCollation(boolean explicitPrepare)
+            throws Exception
+    {
+        String table = "test_prepared_session_collation_" + randomNameSuffix();
+        try (Connection connection = createConnection(explicitPrepare);
+                Statement statement = connection.createStatement()) {
+            statement.execute(format("CREATE TABLE %s (id integer, name varchar)", table));
+            statement.execute("SET COLLATION unicode_ci");
+            // any statement can be prepared under the session collation
+            try (PreparedStatement insert = connection.prepareStatement(format("INSERT INTO %s VALUES (?, ?)", table))) {
+                insert.setInt(1, 1);
+                insert.setString(2, "alice");
+                assertThat(insert.executeUpdate()).isEqualTo(1);
+            }
+            try (PreparedStatement query = connection.prepareStatement(format("SELECT count(*) FROM %s WHERE name = ?", table))) {
+                query.setString(1, "ALICE");
+                assertThat(count(query)).isEqualTo(1);
+                statement.execute("SET NO COLLATION");
+                // a statement the driver prepared keeps the collation it was prepared in, as does
+                // its metadata; one it executes at once uses the current one
+                assertThat(count(query)).isEqualTo(explicitPrepare ? 1 : 0);
+                assertThat(query.getMetaData().getColumnCount()).isEqualTo(1);
+                assertThat(query.getParameterMetaData().getParameterCount()).isEqualTo(1);
+            }
+        }
+        finally {
+            drop(table);
+        }
+    }
+
+    @Test
     public void testCollationForParameter()
             throws Exception
     {
