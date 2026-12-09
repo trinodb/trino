@@ -45,6 +45,7 @@ import org.apache.parquet.format.BlockCipher;
 import org.apache.parquet.format.DictionaryPageHeader;
 import org.apache.parquet.format.PageHeader;
 import org.apache.parquet.format.PageType;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.internal.filter2.columnindex.ColumnIndexStore;
 import org.apache.parquet.io.ParquetDecodingException;
@@ -59,7 +60,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
+import static com.google.common.base.Suppliers.memoize;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.parquet.BloomFilterStore.getBloomFilterStore;
 import static io.trino.parquet.ParquetCompressionUtils.decompress;
 import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
@@ -184,6 +188,15 @@ public final class PredicateUtils
             ParquetReaderOptions options)
             throws IOException
     {
+        Set<ColumnPath> columnsRead = descriptorsByPath.values().stream()
+                .map(column -> ColumnPath.get(column.getPath()))
+                .collect(toImmutableSet());
+        Set<ColumnPath> columnsFiltered = parquetTupleDomains.stream()
+                .flatMap(domain -> domain.getDomains().stream())
+                .flatMap(domains -> domains.keySet().stream())
+                .map(column -> ColumnPath.get(column.getPath()))
+                .collect(toImmutableSet());
+
         ImmutableList.Builder<RowGroupInfo> rowGroupInfoBuilder = ImmutableList.builder();
         for (BlockMetadata block : parquetMetadata.getBlocks(splitStart, splitLength)) {
             PrunedBlockMetadata columnsMetadata = createPrunedColumnsMetadata(block, dataSource.getId(), descriptorsByPath);
@@ -192,6 +205,7 @@ public final class PredicateUtils
             }
             Map<ColumnDescriptor, Statistics<?>> columnStatistics = getStatistics(columnsMetadata, descriptorsByPath);
             Map<ColumnDescriptor, Long> columnValueCounts = getColumnValueCounts(columnsMetadata, descriptorsByPath);
+            Supplier<Optional<ColumnIndexStore>> indexStore = memoize(() -> getColumnIndexStore(dataSource, block, columnsRead, columnsFiltered, parquetMetadata.getDecryptionContext()));
             for (int i = 0; i < parquetTupleDomains.size(); i++) {
                 TupleDomain<ColumnDescriptor> parquetTupleDomain = parquetTupleDomains.get(i);
                 Optional<List<ColumnDescriptor>> candidateColumns = parquetPredicates.get(i).getIndexLookupCandidates(columnValueCounts, columnStatistics, dataSource.getId());
@@ -208,7 +222,7 @@ public final class PredicateUtils
                 // This prevents unnecessary filesystem reads and decoding work when the predicate on a column comes from
                 // file-level min/max stats or more generally when the predicate selects a range equal to or wider than row-group min/max.
                 TupleDomainParquetPredicate indexPredicate = new TupleDomainParquetPredicate(parquetTupleDomain, candidateColumns.get(), timeZone);
-                Optional<ColumnIndexStore> columnIndex = getColumnIndexStore(dataSource, block, descriptorsByPath, parquetTupleDomain, options, parquetMetadata.getDecryptionContext());
+                Optional<ColumnIndexStore> columnIndex = options.isUseColumnIndex() ? indexStore.get() : Optional.empty();
                 Optional<BloomFilterStore> bloomFilterStore = getBloomFilterStore(dataSource, block, parquetTupleDomain, options, parquetMetadata.getDecryptionContext());
                 if (predicateMatches(
                         indexPredicate,

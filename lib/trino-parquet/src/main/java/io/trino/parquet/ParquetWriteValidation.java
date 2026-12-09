@@ -32,9 +32,11 @@ import org.apache.parquet.format.ColumnChunk;
 import org.apache.parquet.format.ColumnMetaData;
 import org.apache.parquet.format.RowGroup;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
+import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 
+import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
@@ -253,7 +255,9 @@ public class ParquetWriteValidation
                 IndexReferenceValidation expectedOffsetIndexReference = new IndexReferenceValidation(columnChunk.getOffset_index_offset(), columnChunk.getOffset_index_length());
                 IndexReference actualOffsetIndexReference = actualColumnMetadata.getOffsetIndexReference();
                 verifyColumnMetadataMatch(
-                        actualOffsetIndexReference == null || fromIndexReference(actualOffsetIndexReference).equals(expectedOffsetIndexReference),
+                        actualOffsetIndexReference == null
+                                ? !columnChunk.isSetOffset_index_offset() && !columnChunk.isSetOffset_index_length()
+                                : fromIndexReference(actualOffsetIndexReference).equals(expectedOffsetIndexReference),
                         "Offset index reference",
                         actualOffsetIndexReference,
                         actualColumnMetadata.getPath(),
@@ -261,6 +265,79 @@ public class ParquetWriteValidation
                         dataSourceId,
                         expectedOffsetIndexReference);
             }
+        }
+    }
+
+    public static final class OffsetIndexValidation
+    {
+        private final ParquetDataSourceId dataSourceId;
+        private final ColumnChunkMetadata column;
+        private final OffsetIndex offsetIndex;
+        private final boolean repeated;
+        private long nextOffset;
+        private long valuesRead;
+        private long rowsRead;
+
+        public OffsetIndexValidation(ParquetDataSourceId dataSourceId, ColumnChunkMetadata column, ColumnDescriptor descriptor, OffsetIndex offsetIndex)
+        {
+            this.dataSourceId = requireNonNull(dataSourceId, "dataSourceId is null");
+            this.column = requireNonNull(column, "column is null");
+            this.offsetIndex = requireNonNull(offsetIndex, "offsetIndex is null");
+            repeated = descriptor.getMaxRepetitionLevel() > 0;
+            nextOffset = column.getStartingPos();
+        }
+
+        public void validatePage(io.trino.parquet.Page page, long endOffset)
+        {
+            if (page instanceof DataPage dataPage) {
+                int ordinal = dataPage.getPageIndex();
+                if (ordinal >= offsetIndex.getPageCount()) {
+                    throw invalidIndex(ordinal, "missing page location");
+                }
+                if (offsetIndex.getOffset(ordinal) != nextOffset || offsetIndex.getCompressedPageSize(ordinal) != endOffset - nextOffset) {
+                    throw invalidIndex(ordinal, "incorrect offset or compressed page size");
+                }
+                if (!repeated) {
+                    validateFirstRow(ordinal, valuesRead);
+                }
+                valuesRead += dataPage.getValueCount();
+                if (valuesRead == column.getValueCount() && ordinal + 1 != offsetIndex.getPageCount()) {
+                    throw invalidIndex(ordinal, "extra page locations");
+                }
+            }
+            nextOffset = endOffset;
+        }
+
+        public void validateRepetitionLevels(int ordinal, int[] levels)
+        {
+            validateFirstRow(ordinal, rowsRead);
+            // Indexed pages start at a row boundary. A zero repetition level starts a top-level row.
+            if (levels.length == 0 || levels[0] != 0) {
+                throw invalidIndex(ordinal, "page does not start at a row boundary");
+            }
+            for (int level : levels) {
+                if (level == 0) {
+                    rowsRead++;
+                }
+            }
+        }
+
+        private void validateFirstRow(int ordinal, long firstRowIndex)
+        {
+            if (offsetIndex.getFirstRowIndex(ordinal) != firstRowIndex) {
+                throw invalidIndex(ordinal, "incorrect first row index");
+            }
+        }
+
+        private UncheckedIOException invalidIndex(int ordinal, String message)
+        {
+            return new UncheckedIOException(new ParquetCorruptionException(
+                    dataSourceId,
+                    "Invalid offset index for column %s in row group %s at page %s: %s",
+                    column.getPath(),
+                    column.getRowGroupOrdinal(),
+                    ordinal,
+                    message));
         }
     }
 

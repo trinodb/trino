@@ -15,6 +15,7 @@ package io.trino.parquet.reader;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterators;
 import io.airlift.slice.Slice;
 import io.trino.parquet.DataPage;
 import io.trino.parquet.DataPageV1;
@@ -22,6 +23,7 @@ import io.trino.parquet.DataPageV2;
 import io.trino.parquet.DictionaryPage;
 import io.trino.parquet.Page;
 import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.ParquetWriteValidation.OffsetIndexValidation;
 import io.trino.parquet.crypto.AesCipherUtils;
 import io.trino.parquet.crypto.ColumnDecryptionContext;
 import io.trino.parquet.crypto.FileDecryptionContext;
@@ -55,7 +57,9 @@ public final class PageReader
     private final CompressionCodec codec;
     private final boolean hasOnlyDictionaryEncodedPages;
     private final boolean hasNoNulls;
-    private final Iterator<? extends Page> compressedPages;
+    private Iterator<? extends Page> compressedPages;
+    @Nullable
+    private OffsetIndexValidation offsetIndexValidation;
     private final ArrayDeque<BufferedPage> bufferedPages = new ArrayDeque<>();
     private final Optional<BlockCipher.Decryptor> blockDecryptor;
 
@@ -130,6 +134,23 @@ public final class PageReader
         if (blockDecryptor.isPresent()) {
             dataPageAad = AesCipherUtils.createModuleAAD(decryptionContext.get().fileAad(), ModuleType.DataPage, rowGroupOrdinal, columnOrdinal, 0);
             dictionaryPageAad = AesCipherUtils.createModuleAAD(decryptionContext.get().fileAad(), ModuleType.DictionaryPage, rowGroupOrdinal, columnOrdinal, -1);
+        }
+    }
+
+    void validateOffsetIndex(OffsetIndexValidation validation, ChunkedInputStream input)
+    {
+        checkState(!dictionaryAlreadyRead);
+        offsetIndexValidation = requireNonNull(validation, "validation is null");
+        compressedPages = Iterators.transform(compressedPages, page -> {
+            validation.validatePage(page, input.getFilePosition());
+            return page;
+        });
+    }
+
+    void validateRepetitionLevels(int ordinal, int[] levels)
+    {
+        if (offsetIndexValidation != null) {
+            offsetIndexValidation.validateRepetitionLevels(ordinal, levels);
         }
     }
 

@@ -241,7 +241,7 @@ public class ParquetTestUtils
                 memoryContext,
                 options,
                 exceptionTransform,
-                Optional.of(parquetPredicate),
+                ImmutableList.of(parquetPredicate),
                 Optional.empty(),
                 Optional.empty(),
                 forceSelectedPositionsPushdown);

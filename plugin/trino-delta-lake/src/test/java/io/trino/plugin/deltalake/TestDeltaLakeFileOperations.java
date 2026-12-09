@@ -19,12 +19,16 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableMultiset;
 import com.google.common.collect.Multiset;
 import com.google.common.io.Resources;
+import io.airlift.slice.Slices;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.trino.Session;
 import io.trino.SystemSessionProperties;
 import io.trino.metastore.HiveMetastore;
 import io.trino.metastore.HiveMetastoreFactory;
 import io.trino.metastore.Table;
+import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.metadata.ParquetMetadata;
+import io.trino.parquet.reader.MetadataReader;
 import io.trino.plugin.deltalake.metastore.DeltaLakeTableMetadataScheduler;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
@@ -74,6 +78,7 @@ import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
 import static java.util.stream.Collectors.toCollection;
+import static org.assertj.core.api.Assertions.assertThat;
 
 // single-threaded as DistributedQueryRunner.spans is shared mutable state
 @Execution(ExecutionMode.SAME_THREAD)
@@ -106,6 +111,87 @@ public class TestDeltaLakeFileOperations
         metastore = getConnectorService(queryRunner, HiveMetastoreFactory.class).createMetastore(Optional.empty());
         metadataScheduler = getConnectorService(queryRunner, DeltaLakeTableMetadataScheduler.class);
         return queryRunner;
+    }
+
+    @Test
+    public void testPageIndexReads()
+            throws IOException
+    {
+        try (TestTable table = new TestTable(getQueryRunner()::execute, "test_page_index_reads", "AS SELECT (x * 7919) % 10000 AS key, x AS data FROM UNNEST(sequence(1, 10000)) t(x)")) {
+            String dataFile = (String) computeScalar("SELECT DISTINCT \"$path\" FROM " + table.getName());
+            ParquetMetadata metadata = readParquetMetadata(dataFile);
+            assertThat(metadata.getBlocks())
+                    .isNotEmpty()
+                    .allSatisfy(block -> assertThat(block.columns())
+                            .isNotEmpty()
+                            .allSatisfy(column -> {
+                                assertThat(column.getColumnIndexReference()).isNotNull();
+                                assertThat(column.getOffsetIndexReference()).isNotNull();
+                            }));
+            for (boolean useColumnIndex : ImmutableList.of(false, true)) {
+                Session session = Session.builder(getSession())
+                        .setCatalogSessionProperty("delta", "parquet_small_file_threshold", "0B")
+                        .setCatalogSessionProperty("delta", "parquet_use_column_index", Boolean.toString(useColumnIndex))
+                        .build();
+                var result = getDistributedQueryRunner().executeWithPlan(session, "SELECT data FROM " + table.getName() + " WHERE key = 5000");
+                assertThat(result.result().getOnlyValue()).isEqualTo(5000L);
+                List<String> reads = getDistributedQueryRunner().getSpans().stream()
+                        .filter(span -> span.getName().startsWith("Input."))
+                        .filter(span -> dataFile.equals(span.getAttributes().get(FILE_LOCATION)))
+                        .map(SpanData::getName)
+                        .toList();
+                if (useColumnIndex) {
+                    // Column and offset indexes share one additional range read.
+                    assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully", "Input.readFully");
+                }
+                else {
+                    assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully");
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testPageIndexWriterDisabled()
+            throws IOException
+    {
+        Session writeSession = Session.builder(getSession())
+                .setCatalogSessionProperty("delta", "parquet_writer_page_index_enabled", "false")
+                .build();
+        try (TestTable table = new TestTable(
+                sql -> getQueryRunner().execute(writeSession, sql),
+                "test_page_index_writer_disabled",
+                "AS SELECT (x * 7919) % 10000 AS key, x AS data FROM UNNEST(sequence(1, 10000)) t(x)")) {
+            String dataFile = (String) computeScalar("SELECT DISTINCT \"$path\" FROM " + table.getName());
+            ParquetMetadata metadata = readParquetMetadata(dataFile);
+            assertThat(metadata.getBlocks())
+                    .isNotEmpty()
+                    .allSatisfy(block -> assertThat(block.columns())
+                            .isNotEmpty()
+                            .allSatisfy(column -> {
+                                assertThat(column.getColumnIndexReference()).isNull();
+                                assertThat(column.getOffsetIndexReference()).isNull();
+                            }));
+            Session readSession = Session.builder(getSession())
+                    .setCatalogSessionProperty("delta", "parquet_small_file_threshold", "0B")
+                    .setCatalogSessionProperty("delta", "parquet_use_column_index", "true")
+                    .build();
+            var result = getDistributedQueryRunner().executeWithPlan(readSession, "SELECT data FROM " + table.getName() + " WHERE key = 5000");
+            assertThat(result.result().getOnlyValue()).isEqualTo(5000L);
+            List<String> reads = getDistributedQueryRunner().getSpans().stream()
+                    .filter(span -> span.getName().startsWith("Input."))
+                    .filter(span -> dataFile.equals(span.getAttributes().get(FILE_LOCATION)))
+                    .map(SpanData::getName)
+                    .toList();
+            assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully");
+        }
+    }
+
+    private static ParquetMetadata readParquetMetadata(String dataFile)
+            throws IOException
+    {
+        byte[] fileBytes = Files.readAllBytes(Path.of(URI.create(dataFile)));
+        return MetadataReader.parseFooter(new ParquetDataSourceId(dataFile), fileBytes.length, Slices.wrappedBuffer(fileBytes), Optional.empty(), Optional.empty());
     }
 
     @Test

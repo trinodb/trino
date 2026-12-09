@@ -927,7 +927,7 @@ public final class TestParquetEncryption
                 newSimpleAggregatedMemoryContext(),
                 ParquetReaderOptions.builder().build(),
                 RuntimeException::new,
-                Optional.of(predicate),
+                ImmutableList.of(predicate),
                 Optional.empty(),
                 metadata.getDecryptionContext())) {
             List<Integer> out = new ArrayList<>();
@@ -1010,7 +1010,7 @@ public final class TestParquetEncryption
                 newSimpleAggregatedMemoryContext(),
                 ParquetReaderOptions.builder().build(),
                 RuntimeException::new,
-                Optional.of(predicate),
+                ImmutableList.of(predicate),
                 Optional.empty(),
                 metadata.getDecryptionContext())) {
             List<Integer> ages = new ArrayList<>();

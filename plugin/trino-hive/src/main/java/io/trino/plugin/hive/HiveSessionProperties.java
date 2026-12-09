@@ -102,6 +102,7 @@ public final class HiveSessionProperties
     private static final String PARQUET_WRITER_ROW_GROUP_SIZE = "parquet_writer_row_group_size";
     private static final String LEGACY_PARQUET_WRITER_BLOCK_SIZE = "parquet_writer_block_size";
     private static final String PARQUET_WRITER_ROW_GROUP_MAX_ROW_COUNT = "parquet_writer_row_group_max_row_count";
+    private static final String PARQUET_WRITER_PAGE_INDEX_ENABLED = "parquet_writer_page_index_enabled";
     private static final String PARQUET_WRITER_PAGE_SIZE = "parquet_writer_page_size";
     private static final String PARQUET_WRITER_PAGE_VALUE_COUNT = "parquet_writer_page_value_count";
     private static final String PARQUET_WRITER_BATCH_SIZE = "parquet_writer_batch_size";
@@ -401,6 +402,11 @@ public final class HiveSessionProperties
                             validateMinDataSize(PARQUET_WRITER_PAGE_SIZE, value, DataSize.valueOf(PARQUET_WRITER_MIN_PAGE_SIZE));
                             validateMaxDataSize(PARQUET_WRITER_PAGE_SIZE, value, DataSize.valueOf(PARQUET_WRITER_MAX_PAGE_SIZE));
                         },
+                        false),
+                booleanProperty(
+                        PARQUET_WRITER_PAGE_INDEX_ENABLED,
+                        "Write Parquet column and offset indexes for data pages",
+                        parquetWriterConfig.isPageIndexEnabled(),
                         false),
                 integerProperty(
                         PARQUET_WRITER_PAGE_VALUE_COUNT,
@@ -787,6 +793,11 @@ public final class HiveSessionProperties
     public static int getParquetWriterRowGroupMaxRowCount(ConnectorSession session)
     {
         return session.getProperty(PARQUET_WRITER_ROW_GROUP_MAX_ROW_COUNT, Integer.class);
+    }
+
+    public static boolean isParquetWriterPageIndexEnabled(ConnectorSession session)
+    {
+        return session.getProperty(PARQUET_WRITER_PAGE_INDEX_ENABLED, Boolean.class);
     }
 
     public static DataSize getParquetWriterPageSize(ConnectorSession session)

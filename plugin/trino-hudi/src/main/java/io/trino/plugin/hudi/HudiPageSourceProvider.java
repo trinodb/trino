@@ -276,7 +276,7 @@ public class HudiPageSourceProvider
                     aggregatedMemoryContext,
                     options,
                     exception -> handleException(dataSourceId, exception),
-                    Optional.of(parquetPredicate),
+                    ImmutableList.of(parquetPredicate),
                     Optional.empty(),
                     parquetMetadata.getDecryptionContext());
             return createParquetPageSource(columns, fileSchema, messageColumn, useColumnNames, parquetReaderProvider);

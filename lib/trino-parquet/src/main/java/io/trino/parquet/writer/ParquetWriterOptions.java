@@ -28,8 +28,6 @@ public class ParquetWriterOptions
     private static final DataSize DEFAULT_MAX_ROW_GROUP_SIZE = DataSize.of(128, MEGABYTE);
     public static final int DEFAULT_MAX_ROW_GROUP_ROW_COUNT = Integer.MAX_VALUE;
     private static final DataSize DEFAULT_MAX_PAGE_SIZE = DataSize.ofBytes(ParquetProperties.DEFAULT_PAGE_SIZE);
-    // org.apache.parquet.column.DEFAULT_PAGE_ROW_COUNT_LIMIT is 20_000 to improve selectivity of page indexes
-    // This value should be revisited when TODO https://github.com/trinodb/trino/issues/9359 is implemented
     public static final int DEFAULT_MAX_PAGE_VALUE_COUNT = 60_000;
     public static final int DEFAULT_BATCH_SIZE = 10_000;
     public static final DataSize DEFAULT_MAX_BLOOM_FILTER_SIZE = DataSize.of(1, MEGABYTE);
@@ -45,6 +43,7 @@ public class ParquetWriterOptions
     private final int maxRowGroupRowCount;
     private final int maxPageSize;
     private final int maxPageValueCount;
+    private final boolean pageIndexEnabled;
     private final int batchSize;
     private final int maxBloomFilterSize;
     private final double bloomFilterFpp;
@@ -59,6 +58,7 @@ public class ParquetWriterOptions
             int maxRowGroupRowCount,
             DataSize maxPageSize,
             int maxPageValueCount,
+            boolean pageIndexEnabled,
             int batchSize,
             DataSize maxBloomFilterSize,
             double bloomFilterFpp,
@@ -70,6 +70,7 @@ public class ParquetWriterOptions
         this.maxRowGroupRowCount = maxRowGroupRowCount;
         this.maxPageSize = Ints.saturatedCast(maxPageSize.toBytes());
         this.maxPageValueCount = maxPageValueCount;
+        this.pageIndexEnabled = pageIndexEnabled;
         this.batchSize = batchSize;
         this.maxBloomFilterSize = Ints.saturatedCast(maxBloomFilterSize.toBytes());
         this.bloomFilterFpp = bloomFilterFpp;
@@ -98,6 +99,11 @@ public class ParquetWriterOptions
     public int getMaxPageValueCount()
     {
         return maxPageValueCount;
+    }
+
+    public boolean isPageIndexEnabled()
+    {
+        return pageIndexEnabled;
     }
 
     public int getBatchSize()
@@ -136,6 +142,7 @@ public class ParquetWriterOptions
         private int maxRowGroupRowCount = DEFAULT_MAX_ROW_GROUP_ROW_COUNT;
         private DataSize maxPageSize = DEFAULT_MAX_PAGE_SIZE;
         private int maxPageValueCount = DEFAULT_MAX_PAGE_VALUE_COUNT;
+        private boolean pageIndexEnabled = true;
         private int batchSize = DEFAULT_BATCH_SIZE;
         private DataSize maxBloomFilterSize = DEFAULT_MAX_BLOOM_FILTER_SIZE;
         private Set<String> bloomFilterColumns = ImmutableSet.of();
@@ -164,6 +171,12 @@ public class ParquetWriterOptions
         public Builder setMaxPageValueCount(int maxPageValueCount)
         {
             this.maxPageValueCount = maxPageValueCount;
+            return this;
+        }
+
+        public Builder setPageIndexEnabled(boolean pageIndexEnabled)
+        {
+            this.pageIndexEnabled = pageIndexEnabled;
             return this;
         }
 
@@ -198,6 +211,7 @@ public class ParquetWriterOptions
                     maxRowGroupRowCount,
                     maxPageSize,
                     maxPageValueCount,
+                    pageIndexEnabled,
                     batchSize,
                     maxBloomFilterSize,
                     bloomFilterFpp,
