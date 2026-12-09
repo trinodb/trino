@@ -78,6 +78,7 @@ public class IcebergConfig
     private boolean collectExtendedStatisticsOnWrite = true;
     private boolean projectionPushdownEnabled = true;
     private boolean registerTableProcedureEnabled;
+    private boolean registerTableProcedureTableLocationOptional;
     private boolean addFilesProcedureEnabled;
     private Optional<String> hiveCatalogName = Optional.empty();
     private int formatVersion = 2;
@@ -305,6 +306,19 @@ public class IcebergConfig
     public IcebergConfig setRegisterTableProcedureEnabled(boolean registerTableProcedureEnabled)
     {
         this.registerTableProcedureEnabled = registerTableProcedureEnabled;
+        return this;
+    }
+
+    public boolean isRegisterTableProcedureTableLocationOptional()
+    {
+        return registerTableProcedureTableLocationOptional;
+    }
+
+    @Config("iceberg.register-table-procedure.table-location-optional")
+    @ConfigDescription("Allow the register_table procedure to take the table location from the metadata file when table_location is omitted")
+    public IcebergConfig setRegisterTableProcedureTableLocationOptional(boolean registerTableProcedureTableLocationOptional)
+    {
+        this.registerTableProcedureTableLocationOptional = registerTableProcedureTableLocationOptional;
         return this;
     }
 
