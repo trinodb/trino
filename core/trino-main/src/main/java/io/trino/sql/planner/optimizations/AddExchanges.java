@@ -598,7 +598,10 @@ public class AddExchanges
         {
             PlanWithProperties child = planChild(node, PreferredProperties.undistributed());
 
-            if (isDistributedSortEnabled(session)) {
+            // distributed sort requires all stages of the query to run concurrently, which
+            // task-level retries do not guarantee (stages may run independently). Query-level
+            // retries re-run the whole query with pipelined execution, so they are compatible.
+            if (getRetryPolicy(session) != RetryPolicy.TASK && isDistributedSortEnabled(session)) {
                 child = planChild(node, PreferredProperties.any());
                 // insert round robin exchange to eliminate skewness issues
                 PlanNode source = roundRobinExchange(idAllocator.getNextId(), REMOTE, child.getNode());

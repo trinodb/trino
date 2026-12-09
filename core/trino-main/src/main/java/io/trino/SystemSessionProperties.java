@@ -1531,13 +1531,6 @@ public final class SystemSessionProperties
 
     public static boolean isDistributedSortEnabled(Session session)
     {
-        if (getRetryPolicy(session) == RetryPolicy.TASK) {
-            // distributed sort requires all stages of the query to run concurrently, which
-            // task-level retries do not guarantee (stages may run independently). Query-level
-            // retries re-run the whole query with pipelined execution, so they are compatible.
-            return false;
-        }
-
         return session.getSystemProperty(DISTRIBUTED_SORT, Boolean.class);
     }
 

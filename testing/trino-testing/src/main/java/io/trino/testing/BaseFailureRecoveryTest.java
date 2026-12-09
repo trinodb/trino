@@ -79,7 +79,6 @@ import static java.util.stream.Collectors.toMap;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.data.Percentage.withPercentage;
-import static org.junit.jupiter.api.Assumptions.abort;
 
 public abstract class BaseFailureRecoveryTest
         extends AbstractTestQueryFramework
@@ -317,13 +316,23 @@ public abstract class BaseFailureRecoveryTest
     @Test
     protected void testOrderBy()
     {
-        // The failure-free reference run always uses retry_policy NONE, so under task-level
-        // retries the two runs plan different stage trees and the stage id picked for failure
-        // injection is not found
-        if (getRetryPolicy() != RetryPolicy.QUERY) {
-            abort("distributed sort runs only with query-level retries");
+        String query = "SELECT * FROM orders ORDER BY orderkey";
+        if (getRetryPolicy() == RetryPolicy.QUERY) {
+            testSelect(query);
         }
-        testSelect("SELECT * FROM orders ORDER BY orderkey");
+
+        // Under task-level retries the stage tree below the root differs from the retry_policy NONE reference run
+        assertThatQuery(query)
+                .experiencing(TASK_FAILURE, Optional.of(ErrorType.INTERNAL_ERROR))
+                .at(rootStage())
+                .failsWithoutRetries(failure -> failure.hasMessageContaining(FAILURE_INJECTION_MESSAGE))
+                .finishesSuccessfullyInOrder();
+
+        assertThatQuery(query)
+                .experiencing(TASK_FAILURE, Optional.of(ErrorType.EXTERNAL))
+                .at(rootStage())
+                .failsWithoutRetries(failure -> failure.hasMessageContaining(FAILURE_INJECTION_MESSAGE))
+                .finishesSuccessfullyInOrder();
     }
 
     @Test
@@ -699,15 +708,20 @@ public abstract class BaseFailureRecoveryTest
 
         public FailureRecoveryAssert finishesSuccessfullyWithoutTaskFailures()
         {
-            return finishesSuccessfully(_ -> {}, false);
+            return finishesSuccessfully(_ -> {}, false, false);
+        }
+
+        public FailureRecoveryAssert finishesSuccessfullyInOrder()
+        {
+            return finishesSuccessfully(_ -> {}, true, true);
         }
 
         private FailureRecoveryAssert finishesSuccessfully(Consumer<QueryId> queryAssertion)
         {
-            return finishesSuccessfully(queryAssertion, true);
+            return finishesSuccessfully(queryAssertion, true, false);
         }
 
-        public FailureRecoveryAssert finishesSuccessfully(Consumer<QueryId> queryAssertion, boolean expectTaskFailures)
+        public FailureRecoveryAssert finishesSuccessfully(Consumer<QueryId> queryAssertion, boolean expectTaskFailures, boolean ordered)
         {
             verifyFailureTypeAndStageSelector();
             ExecutionResult expected = executeExpected();
@@ -785,6 +799,11 @@ public abstract class BaseFailureRecoveryTest
             }
             else if (isExplain) {
                 assertThat(actualQueryResult.getRowCount()).isEqualTo(expectedQueryResult.getRowCount());
+            }
+            else if (ordered) {
+                assertThat(actualQueryResult.getMaterializedRows())
+                        .as("Rows for query [%s]".formatted(query))
+                        .isEqualTo(expectedQueryResult.getMaterializedRows());
             }
             else {
                 assertEqualsIgnoreOrder(actualQueryResult, expectedQueryResult, "Rows for query [%s]".formatted(query));

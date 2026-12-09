@@ -47,6 +47,12 @@ public abstract class AbstractTestOrderByQueries
     }
 
     @Test
+    public void testOrderByOffset()
+    {
+        assertQueryOrdered("SELECT orderkey FROM orders ORDER BY orderkey OFFSET 100 ROWS");
+    }
+
+    @Test
     public void testOrderByWithOutputColumnReference()
     {
         assertQueryOrdered("SELECT a*2 AS b FROM (VALUES -1, 0, 2) t(a) ORDER BY b*-1", "VALUES 4, 0, -2");
