@@ -159,6 +159,43 @@ class TestNodeStateManager
     }
 
     @Test
+    void testWaitActiveTasksToFinishWhenShuttingDownDrained()
+            throws URISyntaxException
+    {
+        nodeStateManager.transitionState(DRAINING);
+        ticker.increment(1, SECONDS);
+        executor.run();
+        assertEventually(
+                new Duration(2 * GRACE_PERIOD_MILLIS + 100, MILLISECONDS),
+                () -> assertThat(nodeStateManager.getServerState()).isEqualTo(DRAINED));
+
+        TaskInfo task = TaskInfo.createInitialTask(
+                new TaskId(new StageId("query1", 1), 1, 1),
+                new URI(""),
+                "1",
+                false,
+                Optional.empty(),
+                new TaskStats(Instant.now(), null));
+        tasks.set(ImmutableList.of(task));
+
+        nodeStateManager.transitionState(SHUTTING_DOWN);
+        assertThat(nodeStateManager.getServerState()).isEqualTo(SHUTTING_DOWN);
+
+        assertEventually(
+                new Duration(1, SECONDS),
+                () -> assertThat(sqlTasksObservable.getTasks()).hasSize(1));
+        assertThat(shutdownAction.isShuttingDown()).isFalse();
+
+        tasks.set(ImmutableList.of());
+        sqlTasksObservable.getTasks().get(task.taskStatus().taskId())
+                .stateChanged(TaskState.FINISHED);
+
+        assertEventually(
+                new Duration(GRACE_PERIOD_MILLIS + 1000, MILLISECONDS),
+                () -> assertThat(shutdownAction.isShuttingDown()).isTrue());
+    }
+
+    @Test
     void testWaitActiveTasksToFinishDuringShutdown()
             throws URISyntaxException
     {
