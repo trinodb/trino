@@ -23,6 +23,7 @@ import io.trino.plugin.kafka.encoder.RowEncoder;
 import io.trino.plugin.kafka.encoder.RowEncoderSpec;
 import io.trino.plugin.kafka.encoder.protobuf.ProtobufRowEncoder;
 import io.trino.plugin.kafka.encoder.protobuf.ProtobufRowEncoderFactory;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -46,6 +47,7 @@ import static io.trino.decoder.protobuf.ProtobufRowDecoderFactory.DEFAULT_MESSAG
 import static io.trino.decoder.protobuf.ProtobufUtils.getFileDescriptor;
 import static io.trino.decoder.protobuf.ProtobufUtils.getProtoFile;
 import static io.trino.plugin.kafka.encoder.KafkaFieldType.MESSAGE;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.block.ArrayBlock.fromElementBlock;
 import static io.trino.spi.block.RowBlock.fromFieldBlocks;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -62,6 +64,7 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.testing.DateTimeTestingUtils.sqlTimestampOf;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
+import static io.trino.type.JsonType.JSON;
 import static java.lang.Float.floatToIntBits;
 import static java.lang.Math.PI;
 import static java.lang.Math.floorDiv;
@@ -70,6 +73,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.stream.Collectors.joining;
 import static java.util.stream.IntStream.range;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestProtobufEncoder
 {
@@ -509,6 +513,15 @@ public class TestProtobufEncoder
                 .setSeconds(floorDiv(sqlTimestamp.getEpochMicros(), MICROSECONDS_PER_SECOND))
                 .setNanos(floorMod(sqlTimestamp.getEpochMicros(), MICROSECONDS_PER_SECOND) * NANOSECONDS_PER_MICROSECOND)
                 .build();
+    }
+
+    @Test
+    public void testJsonColumnIsNotSupported()
+    {
+        // fields of the well-known Struct, Value and ListValue types are read as JSON columns, which the encoder does not write
+        assertThatThrownBy(() -> createRowEncoder("test_struct.proto", ImmutableList.of(createEncoderColumnHandle("object", JSON, "object"))))
+                .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
+                .hasMessage("Unsupported column type 'json' for column 'object'");
     }
 
     private RowEncoder createRowEncoder(String fileName, List<EncoderColumnHandle> columns)

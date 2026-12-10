@@ -13,6 +13,7 @@
  */
 package io.trino.decoder.protobuf;
 
+import com.google.common.collect.ImmutableSet;
 import com.google.common.io.Resources;
 import com.google.protobuf.DescriptorProtos.DescriptorProto;
 import com.google.protobuf.DescriptorProtos.EnumDescriptorProto;
@@ -23,7 +24,10 @@ import com.google.protobuf.DescriptorProtos.FileDescriptorProto;
 import com.google.protobuf.DescriptorProtos.MessageOptions;
 import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.Descriptors.DescriptorValidationException;
+import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.Descriptors.FileDescriptor;
+import com.google.protobuf.Message;
+import com.google.protobuf.StructProto;
 import com.squareup.wire.schema.Field;
 import com.squareup.wire.schema.Location;
 import com.squareup.wire.schema.ProtoType;
@@ -66,7 +70,32 @@ import static java.util.Objects.requireNonNull;
 
 public final class ProtobufUtils
 {
+    // the well-known types that hold a JSON value: an object, any value and an array
+    private static final String STRUCT_PROTO = "google/protobuf/struct.proto";
+    private static final Set<String> JSON_MESSAGE_TYPES = ImmutableSet.of("google.protobuf.Struct", "google.protobuf.Value", "google.protobuf.ListValue");
+
     private ProtobufUtils() {}
+
+    /**
+     * Whether the message type is one of the well-known types {@code Struct}, {@code Value} and
+     * {@code ListValue}, whose values are JSON values and are mapped to a {@code JSON} column.
+     */
+    public static boolean isJsonMessageType(Descriptor descriptor)
+    {
+        return JSON_MESSAGE_TYPES.contains(descriptor.getFullName());
+    }
+
+    /**
+     * Whether the field is a singular {@code Struct}, {@code Value} or {@code ListValue} field
+     * that is not set, which is {@code NULL} rather than the JSON value of the type's default instance.
+     */
+    public static boolean isUnsetJsonField(Message message, FieldDescriptor field)
+    {
+        return !field.isRepeated()
+                && field.getJavaType() == FieldDescriptor.JavaType.MESSAGE
+                && isJsonMessageType(field.getMessageType())
+                && !message.hasField(field);
+    }
 
     public static FileDescriptor getFileDescriptor(String protoFile)
             throws DescriptorValidationException
@@ -89,7 +118,10 @@ public final class ProtobufUtils
         int index = 0;
         for (String importStatement : protoFileElement.getImports()) {
             try {
-                FileDescriptor fileDescriptor = getFileDescriptor(Optional.of(importStatement), getProtoFile(importStatement));
+                // struct.proto declares messages that refer to later ones and uses a oneof, so use its compiled descriptor
+                FileDescriptor fileDescriptor = importStatement.equals(STRUCT_PROTO)
+                        ? StructProto.getDescriptor()
+                        : getFileDescriptor(Optional.of(importStatement), getProtoFile(importStatement));
                 fileDescriptor.getMessageTypes().stream()
                         .map(Descriptor::getFullName)
                         .forEach(definedMessages::add);
