@@ -36,6 +36,7 @@ import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTableLayout;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.ConnectorTableProperties;
+import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.ConnectorViewDefinition;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
@@ -45,6 +46,7 @@ import io.trino.spi.connector.JoinType;
 import io.trino.spi.connector.MaterializedViewFreshness;
 import io.trino.spi.connector.ProjectionApplicationResult;
 import io.trino.spi.connector.RelationColumnsMetadata;
+import io.trino.spi.connector.SaveMode;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SchemaTablePrefix;
 import io.trino.spi.connector.SortItem;
@@ -147,6 +149,7 @@ public class MockConnectorFactory
 
     // access control
     private final ListRoleGrants roleGrants;
+    private final Optional<Function<ConnectorSession, Set<String>>> listEnabledRoles;
     private final Optional<ConnectorAccessControl> accessControl;
     private final OptionalInt maxWriterTasks;
     private final BiFunction<ConnectorSession, ConnectorTableExecuteHandle, Optional<ConnectorTableLayout>> getLayoutForTableExecute;
@@ -154,6 +157,11 @@ public class MockConnectorFactory
     private final WriterScalingOptions writerScalingOptions;
     private final Supplier<Set<ConnectorCapabilities>> capabilities;
     private final boolean allowSplittingReadIntoMultipleSubQueries;
+    private final boolean singleStatementWritesOnly;
+    private final Supplier<ConnectorTransactionHandle> beginTransaction;
+    private final Consumer<ConnectorTransactionHandle> commit;
+    private final Consumer<ConnectorTransactionHandle> rollback;
+    private final CreateTable createTable;
 
     private MockConnectorFactory(
             String name,
@@ -204,6 +212,7 @@ public class MockConnectorFactory
             Supplier<List<PropertyMetadata<?>>> columnProperties,
             Optional<ConnectorNodePartitioningProvider> partitioningProvider,
             ListRoleGrants roleGrants,
+            Optional<Function<ConnectorSession, Set<String>>> listEnabledRoles,
             Optional<ConnectorAccessControl> accessControl,
             boolean allowMissingColumnsOnInsert,
             Function<ConnectorTableFunctionHandle, ConnectorSplitSource> tableFunctionSplitsSources,
@@ -211,7 +220,12 @@ public class MockConnectorFactory
             BiFunction<ConnectorSession, ConnectorTableExecuteHandle, Optional<ConnectorTableLayout>> getLayoutForTableExecute,
             WriterScalingOptions writerScalingOptions,
             Supplier<Set<ConnectorCapabilities>> capabilities,
-            boolean allowSplittingReadIntoMultipleSubQueries)
+            boolean allowSplittingReadIntoMultipleSubQueries,
+            boolean singleStatementWritesOnly,
+            Supplier<ConnectorTransactionHandle> beginTransaction,
+            Consumer<ConnectorTransactionHandle> commit,
+            Consumer<ConnectorTransactionHandle> rollback,
+            CreateTable createTable)
     {
         this.name = requireNonNull(name, "name is null");
         this.sessionProperties = ImmutableList.copyOf(requireNonNull(sessionProperties, "sessionProperties is null"));
@@ -253,6 +267,7 @@ public class MockConnectorFactory
         this.columnProperties = requireNonNull(columnProperties, "columnProperties is null");
         this.partitioningProvider = requireNonNull(partitioningProvider, "partitioningProvider is null");
         this.roleGrants = requireNonNull(roleGrants, "roleGrants is null");
+        this.listEnabledRoles = requireNonNull(listEnabledRoles, "listEnabledRoles is null");
         this.accessControl = requireNonNull(accessControl, "accessControl is null");
         this.data = requireNonNull(data, "data is null");
         this.metrics = requireNonNull(metrics, "metrics is null");
@@ -269,6 +284,11 @@ public class MockConnectorFactory
         this.writerScalingOptions = requireNonNull(writerScalingOptions, "writerScalingOptions is null");
         this.capabilities = requireNonNull(capabilities, "capabilities is null");
         this.allowSplittingReadIntoMultipleSubQueries = allowSplittingReadIntoMultipleSubQueries;
+        this.singleStatementWritesOnly = singleStatementWritesOnly;
+        this.beginTransaction = requireNonNull(beginTransaction, "beginTransaction is null");
+        this.commit = requireNonNull(commit, "commit is null");
+        this.rollback = requireNonNull(rollback, "rollback is null");
+        this.createTable = requireNonNull(createTable, "createTable is null");
     }
 
     @Override
@@ -315,6 +335,7 @@ public class MockConnectorFactory
                 functions,
                 branches,
                 roleGrants,
+                listEnabledRoles,
                 partitioningProvider,
                 accessControl,
                 data,
@@ -335,7 +356,12 @@ public class MockConnectorFactory
                 getLayoutForTableExecute,
                 writerScalingOptions,
                 capabilities,
-                allowSplittingReadIntoMultipleSubQueries);
+                allowSplittingReadIntoMultipleSubQueries,
+                singleStatementWritesOnly,
+                beginTransaction,
+                commit,
+                rollback,
+                createTable);
     }
 
     public static MockConnectorFactory create()
@@ -432,6 +458,12 @@ public class MockConnectorFactory
         Set<RoleGrant> apply(ConnectorSession session, Optional<Set<String>> roles, Optional<Set<String>> grantees, OptionalLong limit);
     }
 
+    @FunctionalInterface
+    public interface CreateTable
+    {
+        void apply(ConnectorSession session, ConnectorTransactionHandle transaction, ConnectorTableMetadata tableMetadata, SaveMode saveMode);
+    }
+
     public static final class Builder
     {
         private String name = "mock";
@@ -489,6 +521,7 @@ public class MockConnectorFactory
         // access control
         private boolean provideAccessControl;
         private ListRoleGrants roleGrants = defaultRoleAuthorizations();
+        private Optional<Function<ConnectorSession, Set<String>>> listEnabledRoles = Optional.empty();
         private Grants<String> schemaGrants = new AllowAllGrants<>();
         private Grants<SchemaTableName> tableGrants = new AllowAllGrants<>();
         private Function<SchemaTableName, ViewExpression> rowFilter = _ -> null;
@@ -499,6 +532,12 @@ public class MockConnectorFactory
         private WriterScalingOptions writerScalingOptions = WriterScalingOptions.DISABLED;
         private Supplier<Set<ConnectorCapabilities>> capabilities = ImmutableSet::of;
         private boolean allowSplittingReadIntoMultipleSubQueries;
+
+        private boolean singleStatementWritesOnly = true;
+        private Supplier<ConnectorTransactionHandle> beginTransaction = () -> MockConnectorTransactionHandle.INSTANCE;
+        private Consumer<ConnectorTransactionHandle> commit = _ -> {};
+        private Consumer<ConnectorTransactionHandle> rollback = _ -> {};
+        private CreateTable createTable = (_, _, _, _) -> {};
 
         private Builder() {}
 
@@ -814,6 +853,12 @@ public class MockConnectorFactory
             return this;
         }
 
+        public Builder withListEnabledRoles(Function<ConnectorSession, Set<String>> listEnabledRoles)
+        {
+            this.listEnabledRoles = Optional.of(requireNonNull(listEnabledRoles, "listEnabledRoles is null"));
+            return this;
+        }
+
         public Builder withSchemaGrants(Grants<String> schemaGrants)
         {
             provideAccessControl = true;
@@ -872,6 +917,36 @@ public class MockConnectorFactory
             return this;
         }
 
+        public Builder withSingleStatementWritesOnly(boolean singleStatementWritesOnly)
+        {
+            this.singleStatementWritesOnly = singleStatementWritesOnly;
+            return this;
+        }
+
+        public Builder withBeginTransaction(Supplier<ConnectorTransactionHandle> beginTransaction)
+        {
+            this.beginTransaction = requireNonNull(beginTransaction, "beginTransaction is null");
+            return this;
+        }
+
+        public Builder withCommit(Consumer<ConnectorTransactionHandle> commit)
+        {
+            this.commit = requireNonNull(commit, "commit is null");
+            return this;
+        }
+
+        public Builder withRollback(Consumer<ConnectorTransactionHandle> rollback)
+        {
+            this.rollback = requireNonNull(rollback, "rollback is null");
+            return this;
+        }
+
+        public Builder withCreateTable(CreateTable createTable)
+        {
+            this.createTable = requireNonNull(createTable, "createTable is null");
+            return this;
+        }
+
         public MockConnectorFactory build()
         {
             Optional<ConnectorAccessControl> accessControl = Optional.empty();
@@ -927,6 +1002,7 @@ public class MockConnectorFactory
                     columnProperties,
                     partitioningProvider,
                     roleGrants,
+                    listEnabledRoles,
                     accessControl,
                     allowMissingColumnsOnInsert,
                     tableFunctionSplitsSources,
@@ -934,7 +1010,12 @@ public class MockConnectorFactory
                     getLayoutForTableExecute,
                     writerScalingOptions,
                     capabilities,
-                    allowSplittingReadIntoMultipleSubQueries);
+                    allowSplittingReadIntoMultipleSubQueries,
+                    singleStatementWritesOnly,
+                    beginTransaction,
+                    commit,
+                    rollback,
+                    createTable);
         }
 
         public static Function<ConnectorSession, List<String>> defaultListSchemaNames()
