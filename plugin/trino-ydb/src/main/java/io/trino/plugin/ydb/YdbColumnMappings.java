@@ -36,7 +36,7 @@ import static tech.ydb.jdbc.YdbConst.SQL_KIND_PRIMITIVE;
 
 final class YdbColumnMappings
 {
-    // https://github.com/ydb-platform/ydb-jdbc-driver/blob/v2.4.1/jdbc/src/main/java/tech/ydb/jdbc/common/YdbTypes.java#L64-L77
+    // https://github.com/ydb-platform/ydb-jdbc-driver/blob/v2.4.2/jdbc/src/main/java/tech/ydb/jdbc/common/YdbTypes.java#L64-L77
     static final int YDB_DATE32_SQL_TYPE = SQL_KIND_PRIMITIVE + 25;
     private static final BigInteger MAX_UINT64 = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
 
