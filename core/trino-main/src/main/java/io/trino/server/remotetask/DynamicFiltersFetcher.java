@@ -125,9 +125,13 @@ class DynamicFiltersFetcher
         fetchDynamicFiltersIfNecessary();
     }
 
-    private synchronized void stop()
+    synchronized void stop()
     {
         running = false;
+        if (future != null) {
+            future.cancel(true);
+            future = null;
+        }
     }
 
     @VisibleForTesting

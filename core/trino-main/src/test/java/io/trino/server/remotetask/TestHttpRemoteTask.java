@@ -108,6 +108,7 @@ import org.junit.jupiter.api.Timeout;
 
 import java.io.EOFException;
 import java.net.ConnectException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -399,6 +400,96 @@ public class TestHttpRemoteTask
 
     @Test
     @Timeout(30)
+    public void testCancelWhenDeleteTimesOutStopsPollsAndRetriesCleanup()
+            throws Exception
+    {
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.NO_FAILURE);
+        TaskManagerConfig taskManagerConfig = new TaskManagerConfig()
+                .setStatusRefreshMaxWait(TASK_MANAGER_CONFIG.getStatusRefreshMaxWait())
+                .setInfoUpdateInterval(new Duration(100, MILLISECONDS))
+                .setTaskTerminationTimeout(new Duration(500, MILLISECONDS));
+        QueryManagerConfig queryManagerConfig = new QueryManagerConfig()
+                .setRemoteTaskMaxErrorDuration(new Duration(10, SECONDS));
+
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource, createDynamicFilterService(), queryManagerConfig, taskManagerConfig);
+        RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+
+        testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+        remoteTask.start();
+        poll(() -> testingTaskResource.getCreateOrUpdateCounter() == 1);
+        poll(() -> testingTaskResource.getStatusFetchCounter() >= 1);
+
+        // Simulate an overloaded/impaired worker where DELETE requests time out
+        testingTaskResource.setDeleteFailures(Integer.MAX_VALUE);
+        remoteTask.cancel();
+
+        // Allow any single in-flight poll cancelled by cancel() to settle, then verify no further polls are sent
+        Thread.sleep(150);
+        long statusFetchesAfterCancel = testingTaskResource.getStatusFetchCounter();
+        long infoFetchesAfterCancel = testingTaskResource.getTaskInfoFetchCounter();
+
+        // Termination timeout starts on cancel() without waiting for worker acknowledgement, finalizing both status and info
+        poll(() -> remoteTask.getTaskStatus().state().isDone());
+        poll(() -> remoteTask.getTaskInfo().taskStatus().state().isDone());
+        assertThat(remoteTask.getTaskStatus().state()).isEqualTo(FAILED);
+        ExecutionFailureInfo failure = remoteTask.getTaskStatus().failures().getFirst();
+        assertThat(failure.errorCode()).isEqualTo(REMOTE_TASK_ERROR.toErrorCode());
+        assertThat(failure.message()).contains("failed to terminate after");
+
+        // Coordinator polls stayed paused while cancel was unacknowledged, so worker heartbeat was not refreshed
+        assertThat(testingTaskResource.getStatusFetchCounter()).isEqualTo(statusFetchesAfterCancel);
+        assertThat(testingTaskResource.getTaskInfoFetchCounter()).isEqualTo(infoFetchesAfterCancel);
+        assertThat(testingTaskResource.getDeletedNodeInstanceIds()).isEmpty();
+
+        // Cleanup DELETE continues retrying even after local TaskInfo finalized as FAILED; once reachable, worker cancels or aborts the task
+        int remainingFailuresBeforeWait = testingTaskResource.getDeleteFailures();
+        poll(() -> testingTaskResource.getDeleteFailures() < remainingFailuresBeforeWait);
+        testingTaskResource.setDeleteFailures(0);
+        poll(() -> !testingTaskResource.getDeletedNodeInstanceIds().isEmpty());
+        assertThat(testingTaskResource.getTaskState()).isIn(CANCELED, TaskState.ABORTED);
+
+        waitUntilIdle(lastActivityNanos);
+        httpRemoteTaskFactory.stop();
+    }
+
+    @Test
+    @Timeout(30)
+    public void testFailLocallyImmediatelyKeepsTaskInfoPollingUntilFinalInfo()
+            throws Exception
+    {
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.STUCK_TERMINATING);
+        TaskManagerConfig taskManagerConfig = new TaskManagerConfig()
+                .setStatusRefreshMaxWait(TASK_MANAGER_CONFIG.getStatusRefreshMaxWait())
+                .setInfoUpdateInterval(new Duration(100, MILLISECONDS));
+
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource, createDynamicFilterService(), new QueryManagerConfig(), taskManagerConfig);
+        RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+
+        testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+        remoteTask.start();
+        poll(() -> testingTaskResource.getCreateOrUpdateCounter() == 1);
+
+        remoteTask.failLocallyImmediately(new RuntimeException("local failure"));
+        assertThat(remoteTask.getTaskStatus().state()).isEqualTo(FAILED);
+
+        // Cleanup DELETE returns ABORTING while worker drivers exit; TaskInfoFetcher must keep polling until final TaskInfo arrives
+        poll(() -> testingTaskResource.getTaskState() == TaskState.ABORTING);
+        long infoFetchesWhenAborting = testingTaskResource.getTaskInfoFetchCounter();
+        poll(() -> testingTaskResource.getTaskInfoFetchCounter() > infoFetchesWhenAborting);
+        assertThat(remoteTask.getTaskInfo().taskStatus().state().isDone()).isFalse();
+
+        testingTaskResource.completeTermination(TaskState.ABORTED);
+        poll(() -> remoteTask.getTaskInfo().taskStatus().state().isDone());
+        assertThat(remoteTask.getTaskInfo().taskStatus().state()).isEqualTo(FAILED);
+
+        waitUntilIdle(lastActivityNanos);
+        httpRemoteTaskFactory.stop();
+    }
+
+    @Test
+    @Timeout(30)
     public void testDynamicFilterFetcherFailure()
             throws Exception
     {
@@ -580,6 +671,65 @@ public class TestHttpRemoteTask
                 .isEqualTo(2L);
         assertThat(testingTaskResource.getStatusFetchCounter()).isGreaterThanOrEqualTo(4L);
 
+        httpRemoteTaskFactory.stop();
+    }
+
+    @Test
+    @Timeout(30)
+    public void testDynamicFiltersFetchedWhenTaskFinishes()
+            throws Exception
+    {
+        DynamicFilterId filterId = new DynamicFilterId("df1");
+        SymbolAllocator symbolAllocator = emptySymbolAllocator();
+        Symbol symbol = symbolAllocator.newSymbol("DF_SYMBOL", BIGINT);
+        Reference df = symbol.toSymbolReference();
+        ColumnHandle handle = new TestingColumnHandle("column1");
+        QueryId queryId = new QueryId("test");
+
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.NO_FAILURE);
+        DynamicFilterService dynamicFilterService = new DynamicFilterService(
+                PLANNER_CONTEXT.getMetadata(),
+                PLANNER_CONTEXT.getFunctionManager(),
+                PLANNER_CONTEXT.getTypeManager(),
+                new DynamicFilterConfig());
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource, dynamicFilterService);
+        RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+        // Simulate schedulers (such as FTE StagePartition.taskFinished or SqlStage.finish) calling abort/cancel once a build task finishes
+        remoteTask.addFinalTaskInfoListener(_ -> {
+            remoteTask.abort();
+            remoteTask.cancel();
+        });
+
+        testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+        dynamicFilterService.registerQuery(
+                queryId,
+                TEST_SESSION,
+                ImmutableSet.of(filterId),
+                ImmutableSet.of(filterId),
+                ImmutableSet.of());
+        dynamicFilterService.stageCannotScheduleMoreTasks(new StageId(queryId, 1), 0, 1);
+        DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
+                queryId,
+                ImmutableList.of(new DynamicFilters.Descriptor(filterId, df)),
+                ImmutableMap.of(symbol, handle));
+
+        CompletableFuture<?> blockedFuture = dynamicFilter.isBlocked();
+        remoteTask.start();
+        poll(() -> testingTaskResource.getCreateOrUpdateCounter() == 1);
+
+        // Force one retry on GET /dynamicfilters so cleanUpTask(FINISHED) and abort()/cancel() run before the dynamic filter fetch completes
+        testingTaskResource.setDynamicFilterFailure(new RuntimeException("Transient DF delay"), 1);
+        testingTaskResource.finishTaskWithDynamicFilterDomains(new VersionedDynamicFilterDomains(
+                1L,
+                ImmutableMap.of(filterId, Domain.singleValue(BIGINT, 42L))));
+
+        blockedFuture.get();
+        assertThat(dynamicFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
+                handle, Domain.singleValue(BIGINT, 42L))));
+        poll(() -> remoteTask.getTaskInfo().taskStatus().state() == TaskState.FINISHED);
+
+        waitUntilIdle(lastActivityNanos);
         httpRemoteTaskFactory.stop();
     }
 
@@ -904,6 +1054,9 @@ public class TestHttpRemoteTask
                             if (request.getMethod().equals("POST") && testingTaskResource.takeConnectFailure()) {
                                 throw new ConnectException("Connection refused");
                             }
+                            if (request.getMethod().equals("DELETE") && testingTaskResource.takeDeleteFailure()) {
+                                throw new SocketTimeoutException("Delete timed out");
+                            }
                             var response = jaxrsTestingHttpProcessor.handle(request);
                             if (request.getMethod().equals("POST") && testingTaskResource.takeTaskUpdateResponseLost()) {
                                 throw new EOFException("Connection closed before the response was received");
@@ -1002,6 +1155,7 @@ public class TestHttpRemoteTask
         private boolean nodeRestarted;
         private boolean taskUpdateResponseLost;
         private int connectFailures;
+        private int deleteFailures;
         private boolean planReceived;
         private final List<String> deletedNodeInstanceIds = new ArrayList<>();
 
@@ -1097,6 +1251,31 @@ public class TestHttpRemoteTask
             return true;
         }
 
+        public synchronized void setDeleteFailures(int deleteFailures)
+        {
+            this.deleteFailures = deleteFailures;
+        }
+
+        public synchronized int getDeleteFailures()
+        {
+            return deleteFailures;
+        }
+
+        public synchronized boolean takeDeleteFailure()
+        {
+            if (deleteFailures == 0) {
+                return false;
+            }
+            deleteFailures--;
+            lastActivityNanos.set(System.nanoTime());
+            return true;
+        }
+
+        public synchronized TaskState getTaskState()
+        {
+            return taskState;
+        }
+
         public synchronized boolean isPlanReceived()
         {
             return planReceived;
@@ -1181,12 +1360,12 @@ public class TestHttpRemoteTask
             deletedNodeInstanceIds.add(expectedNodeInstanceId);
             lastActivityNanos.set(System.nanoTime());
 
-            if (failureScenario == FailureScenario.STUCK_TERMINATING) {
+            if (failureScenario == FailureScenario.STUCK_TERMINATING && !taskState.isDone()) {
                 // the worker accepts the request (a new status version), but never finishes terminating the task
                 taskState = abort ? TaskState.ABORTING : TaskState.CANCELING;
                 version++;
             }
-            else {
+            else if (!taskState.isDone()) {
                 taskState = abort ? TaskState.ABORTED : TaskState.CANCELED;
             }
             return buildTaskInfo();
@@ -1226,6 +1405,20 @@ public class TestHttpRemoteTask
         public synchronized void setDynamicFilterDomains(VersionedDynamicFilterDomains dynamicFilterDomains)
         {
             this.dynamicFilterDomains = Optional.of(dynamicFilterDomains);
+        }
+
+        public synchronized void finishTaskWithDynamicFilterDomains(VersionedDynamicFilterDomains dynamicFilterDomains)
+        {
+            this.dynamicFilterDomains = Optional.of(dynamicFilterDomains);
+            this.taskState = TaskState.FINISHED;
+            notifyAll();
+        }
+
+        public synchronized void completeTermination(TaskState terminalState)
+        {
+            this.taskState = terminalState;
+            this.version++;
+            notifyAll();
         }
 
         public synchronized void setDynamicFilterFailure(Exception exception, int failureCount)

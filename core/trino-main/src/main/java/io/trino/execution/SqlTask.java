@@ -284,7 +284,9 @@ public class SqlTask
 
     public void recordHeartbeat()
     {
-        lastHeartbeat.set(Instant.now());
+        if (!taskStateMachine.getState().isTerminatingOrDone()) {
+            lastHeartbeat.set(Instant.now());
+        }
     }
 
     public Instant lastHeartbeat()
