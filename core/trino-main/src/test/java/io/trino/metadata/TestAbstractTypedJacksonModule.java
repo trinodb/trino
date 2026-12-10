@@ -34,6 +34,7 @@ import tools.jackson.databind.ser.ValueSerializerModifier;
 
 import java.lang.reflect.Type;
 import java.util.List;
+import java.util.Objects;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -78,13 +79,29 @@ public class TestAbstractTypedJacksonModule
                 .withModules(ImmutableSet.of(new TestHandleModule()))
                 .get();
 
-        List<Handle> handles = ImmutableList.of(new TestHandle("table"));
-        String json = "[{\"@type\":\"test\",\"name\":\"table\"}]";
+        List<Handle> handles = ImmutableList.of(new TestHandle("table"), new TestSubHandle("table", "table value"));
+        String json = "[{\"@type\":\"test\",\"name\":\"table\"},{\"@type\":\"sub\",\"name\":\"table\",\"value\":\"table value\"}]";
 
         var listOfHandles = new TypeReference<List<Handle>>() {};
         assertThat(serialization.toJson(mapper, listOfHandles.getType(), handles))
                 .isEqualTo(json);
         assertThat(mapper.readValue(json, listOfHandles)).isEqualTo(handles);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Serialization.class)
+    public void testTypeIdWrittenForIntermediateTypes(Serialization serialization)
+    {
+        JsonMapper mapper = new JsonMapperProvider()
+                .withModules(ImmutableSet.of(new TestHandleModule()))
+                .get();
+        TestSubHandle handle = new TestSubHandle("table", "table value");
+        String json = "{\"@type\":\"sub\",\"name\":\"table\",\"value\":\"table value\"}";
+
+        assertThat(serialization.toJson(mapper, SubHandle.class, handle)).isEqualTo(json);
+        assertThat(serialization.toJson(mapper, AbstractHandle.class, handle)).isEqualTo(json);
+        assertThat(serialization.toJson(mapper, new TypeReference<List<SubHandle>>() {}.getType(), ImmutableList.of(handle))).isEqualTo("[" + json + "]");
+        assertThat(mapper.readValue(json, Handle.class)).isEqualTo(handle);
     }
 
     @ParameterizedTest
@@ -192,12 +209,86 @@ public class TestAbstractTypedJacksonModule
         }
     }
 
+    public interface SubHandle
+            extends Handle {}
+
+    public abstract static class AbstractHandle
+            implements Handle
+    {
+        private final String name;
+
+        protected AbstractHandle(String name)
+        {
+            this.name = requireNonNull(name, "name is null");
+        }
+
+        @JsonProperty
+        public String getName()
+        {
+            return name;
+        }
+
+        @Override
+        public boolean equals(Object other)
+        {
+            return other instanceof AbstractHandle that && name.equals(that.name);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return name.hashCode();
+        }
+    }
+
+    public static class TestSubHandle
+            extends AbstractHandle
+            implements SubHandle
+    {
+        private final String value;
+
+        @JsonCreator
+        public TestSubHandle(@JsonProperty("name") String name, @JsonProperty("value") String value)
+        {
+            super(name);
+            this.value = requireNonNull(value, "value is null");
+        }
+
+        @JsonProperty
+        public String getValue()
+        {
+            return value;
+        }
+
+        @Override
+        public boolean equals(Object other)
+        {
+            return other instanceof TestSubHandle that && super.equals(that) && value.equals(that.value);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return Objects.hash(super.hashCode(), value);
+        }
+    }
+
     private static class TestHandleModule
             extends AbstractTypedJacksonModule<Handle>
     {
         public TestHandleModule()
         {
-            super(Handle.class, _ -> "test", _ -> TestHandle.class);
+            super(Handle.class,
+                    handle -> switch (handle) {
+                        case TestHandle _ -> "test";
+                        case TestSubHandle _ -> "sub";
+                        case Object other -> throw new IllegalStateException("Unknown handle type: " + other.getClass());
+                    },
+                    type -> switch (type) {
+                        case "test" -> TestHandle.class;
+                        case "sub" -> TestSubHandle.class;
+                        default -> throw new IllegalStateException("Unknown handle type: " + type);
+                    });
         }
     }
 }
