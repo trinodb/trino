@@ -16,8 +16,10 @@ package io.trino.metadata;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ArrayListMultimap;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
+import com.google.common.reflect.TypeToken;
 import io.airlift.json.JsonCodec;
 import io.airlift.json.JsonCodecFactory;
 import io.airlift.json.JsonMapperProvider;
@@ -67,6 +69,19 @@ public class TestAbstractTypedJacksonModule
 
         assertThat(serialization.toJson(mapper, Handle.class, new TestHandle("table"))).isEqualTo("{\"@type\":\"test\",\"name\":\"table\"}");
         assertThat(mapper.writeValueAsString(new TestBean("bean"))).isEqualTo("{\"name\":\"bean\"}");
+    }
+
+    @ParameterizedTest
+    @EnumSource(Serialization.class)
+    public void testTypeIdWrittenForListElements(Serialization serialization)
+    {
+        JsonMapper mapper = new JsonMapperProvider()
+                .withModules(ImmutableSet.of(new TestHandleModule()))
+                .get();
+        Type listOfHandles = new TypeToken<List<Handle>>() {}.getType();
+
+        assertThat(serialization.toJson(mapper, listOfHandles, ImmutableList.of(new TestHandle("table"))))
+                .isEqualTo("[{\"@type\":\"test\",\"name\":\"table\"}]");
     }
 
     @ParameterizedTest
