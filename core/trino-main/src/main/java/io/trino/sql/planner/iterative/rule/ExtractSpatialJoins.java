@@ -80,6 +80,7 @@ import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.SystemSessionProperties.getJoinDistributionType;
 import static io.trino.SystemSessionProperties.getSpatialPartitioningTableName;
 import static io.trino.SystemSessionProperties.isSpatialJoinEnabled;
 import static io.trino.matching.Capture.newCapture;
@@ -92,6 +93,7 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.planner.ExpressionNodeInliner.replaceExpression;
+import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.AUTOMATIC;
 import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
@@ -126,7 +128,11 @@ import static java.util.Objects.requireNonNull;
  * <p>
  * - arguments of the spatial function are non-scalar expressions;
  * - one of the arguments uses symbols from left side of the join, the other from right;
- * - radius is either scalar expression or uses symbols only from the right (build) side of the join.
+ * - radius is either scalar expression or uses symbols only from the build side of the join.
+ * <p>
+ * For inner joins with AUTOMATIC {@code join_distribution_type}, the smaller estimated input
+ * is preferred as the build side when that orientation is eligible. The criteria above apply
+ * to the chosen orientation.
  * <p>
  * For inner join, replaces cross join node and a qualifying filter on top with a single
  * spatial join node.
@@ -156,6 +162,8 @@ public class ExtractSpatialJoins
     private static final TypeDescriptor GEOMETRY_TYPE_SIGNATURE = new TypeDescriptor("Geometry");
     private static final TypeDescriptor SPHERICAL_GEOGRAPHY_TYPE_SIGNATURE = new TypeDescriptor("SphericalGeography");
     private static final String KDB_TREE_TYPENAME = "KdbTree";
+    // Minimum ratio of right to left estimated size that flips an inner join
+    private static final double BUILD_SIDE_SIZE_RATIO = 2;
 
     private final PlannerContext plannerContext;
     private final SplitManager splitManager;
@@ -212,22 +220,53 @@ public class ExtractSpatialJoins
             JoinNode joinNode = captures.get(JOIN);
             Expression filter = node.getPredicate();
             List<Call> spatialFunctions = extractSupportedSpatialFunctions(filter);
-            for (Call spatialFunction : spatialFunctions) {
-                Result result = tryCreateSpatialJoin(context, joinNode, filter, node.getId(), node.getOutputSymbols(), spatialFunction, Optional.empty(), plannerContext, splitManager, pageSourceManager);
-                if (!result.isEmpty()) {
-                    return result;
+            List<Call> spatialComparisons = extractSupportedSpatialComparisons(filter);
+            if (spatialFunctions.isEmpty() && spatialComparisons.isEmpty()) {
+                return Result.empty();
+            }
+
+            // The right side becomes the build side. When it is much larger, try the flipped join first.
+            List<JoinNode> orientations = ImmutableList.of(joinNode);
+            if (getJoinDistributionType(context.getSession()) == AUTOMATIC) {
+                JoinNode flippedJoin = joinNode.flipChildren();
+                if (shouldPreferFlippedJoin(joinNode, context)) {
+                    orientations = ImmutableList.of(flippedJoin, joinNode);
+                }
+                else {
+                    orientations = ImmutableList.of(joinNode, flippedJoin);
                 }
             }
 
-            List<Call> spatialComparisons = extractSupportedSpatialComparisons(filter);
-            for (Call spatialComparison : spatialComparisons) {
-                Result result = tryCreateSpatialJoin(context, joinNode, filter, node.getId(), node.getOutputSymbols(), spatialComparison, plannerContext, splitManager, pageSourceManager);
-                if (!result.isEmpty()) {
-                    return result;
+            for (JoinNode orientedJoin : orientations) {
+                for (Call spatialFunction : spatialFunctions) {
+                    Result result = tryCreateSpatialJoin(context, orientedJoin, filter, node.getId(), spatialFunction, Optional.empty(), plannerContext, splitManager, pageSourceManager);
+                    if (!result.isEmpty()) {
+                        return result;
+                    }
+                }
+
+                for (Call spatialComparison : spatialComparisons) {
+                    Result result = tryCreateSpatialJoin(context, orientedJoin, filter, node.getId(), spatialComparison, plannerContext, splitManager, pageSourceManager);
+                    if (!result.isEmpty()) {
+                        return result;
+                    }
                 }
             }
 
             return Result.empty();
+        }
+
+        private static boolean shouldPreferFlippedJoin(JoinNode joinNode, Context context)
+        {
+            double leftSize = outputSizeInBytes(joinNode.getLeft(), context);
+            double rightSize = outputSizeInBytes(joinNode.getRight(), context);
+            // Unknown sizes are NaN and keep the written order
+            return rightSize > leftSize * BUILD_SIDE_SIZE_RATIO;
+        }
+
+        private static double outputSizeInBytes(PlanNode node, Context context)
+        {
+            return context.getStatsProvider().getStats(node).getOutputSizeInBytes(node.getOutputSymbols());
         }
     }
 
@@ -266,7 +305,7 @@ public class ExtractSpatialJoins
             Expression filter = joinNode.getFilter().get();
             List<Call> spatialFunctions = extractSupportedSpatialFunctions(filter);
             for (Call spatialFunction : spatialFunctions) {
-                Result result = tryCreateSpatialJoin(context, joinNode, filter, joinNode.getId(), joinNode.getOutputSymbols(), spatialFunction, Optional.empty(), plannerContext, splitManager, pageSourceManager);
+                Result result = tryCreateSpatialJoin(context, joinNode, filter, joinNode.getId(), spatialFunction, Optional.empty(), plannerContext, splitManager, pageSourceManager);
                 if (!result.isEmpty()) {
                     return result;
                 }
@@ -274,7 +313,7 @@ public class ExtractSpatialJoins
 
             List<Call> spatialComparisons = extractSupportedSpatialComparisons(filter);
             for (Call spatialComparison : spatialComparisons) {
-                Result result = tryCreateSpatialJoin(context, joinNode, filter, joinNode.getId(), joinNode.getOutputSymbols(), spatialComparison, plannerContext, splitManager, pageSourceManager);
+                Result result = tryCreateSpatialJoin(context, joinNode, filter, joinNode.getId(), spatialComparison, plannerContext, splitManager, pageSourceManager);
                 if (!result.isEmpty()) {
                     return result;
                 }
@@ -289,7 +328,6 @@ public class ExtractSpatialJoins
             JoinNode joinNode,
             Expression filter,
             PlanNodeId nodeId,
-            List<Symbol> outputSymbols,
             Call spatialComparison,
             PlannerContext plannerContext,
             SplitManager splitManager,
@@ -334,7 +372,7 @@ public class ExtractSpatialJoins
                 joinNode.getDynamicFilters(),
                 joinNode.getReorderJoinStatsAndCost());
 
-        return tryCreateSpatialJoin(context, newJoinNode, newFilter, nodeId, outputSymbols, (Call) distance, Optional.of(newRadius), plannerContext, splitManager, pageSourceManager);
+        return tryCreateSpatialJoin(context, newJoinNode, newFilter, nodeId, (Call) distance, Optional.of(newRadius), plannerContext, splitManager, pageSourceManager);
     }
 
     private static Result tryCreateSpatialJoin(
@@ -342,17 +380,12 @@ public class ExtractSpatialJoins
             JoinNode joinNode,
             Expression filter,
             PlanNodeId nodeId,
-            List<Symbol> outputSymbols,
             Call spatialFunction,
             Optional<Expression> radius,
             PlannerContext plannerContext,
             SplitManager splitManager,
             PageSourceManager pageSourceManager)
     {
-        // TODO Add support for distributed left spatial joins
-        Optional<String> spatialPartitioningTableName = joinNode.getType() == INNER ? getSpatialPartitioningTableName(context.getSession()) : Optional.empty();
-        Optional<KdbTree> kdbTree = spatialPartitioningTableName.map(tableName -> loadKdbTree(tableName, context.getSession(), plannerContext.getMetadata(), splitManager, pageSourceManager));
-
         List<Expression> arguments = spatialFunction.arguments();
         verify(arguments.size() == 2);
 
@@ -398,6 +431,10 @@ public class ExtractSpatialJoins
         Expression newFirstArgument = toExpression(newFirstSymbol, firstArgument);
         Expression newSecondArgument = toExpression(newSecondSymbol, secondArgument);
 
+        // TODO Add support for distributed left spatial joins
+        Optional<String> spatialPartitioningTableName = joinNode.getType() == INNER ? getSpatialPartitioningTableName(context.getSession()) : Optional.empty();
+        Optional<KdbTree> kdbTree = spatialPartitioningTableName.map(tableName -> loadKdbTree(tableName, context.getSession(), plannerContext.getMetadata(), splitManager, pageSourceManager));
+
         Optional<Symbol> leftPartitionSymbol = Optional.empty();
         Optional<Symbol> rightPartitionSymbol = Optional.empty();
         if (kdbTree.isPresent()) {
@@ -426,7 +463,7 @@ public class ExtractSpatialJoins
                 SpatialJoinNode.Type.fromJoinNodeType(joinNode.getType()),
                 newLeftNode,
                 newRightNode,
-                outputSymbols,
+                joinNode.getOutputSymbols(),
                 newFilter,
                 leftPartitionSymbol,
                 rightPartitionSymbol,
