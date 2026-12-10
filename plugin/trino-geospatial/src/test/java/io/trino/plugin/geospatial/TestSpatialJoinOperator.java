@@ -18,6 +18,8 @@ import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.airlift.units.DataSize;
+import io.trino.ExceededMemoryLimitException;
 import io.trino.RowPagesBuilder;
 import io.trino.geospatial.KdbTree;
 import io.trino.geospatial.KdbTreeUtils;
@@ -26,6 +28,7 @@ import io.trino.operator.Driver;
 import io.trino.operator.DriverContext;
 import io.trino.operator.Operator;
 import io.trino.operator.OperatorFactory;
+import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndex.TestingFactory;
 import io.trino.operator.PagesSpatialIndex;
 import io.trino.operator.PagesSpatialIndexFactory;
@@ -528,6 +531,47 @@ public class TestSpatialJoinOperator
         }
         joinOperatorFactory.noMoreOperators();
         runDriverInThread(executor, buildDriver);
+    }
+
+    @Test
+    public void testBuildOverMemoryLimitFailsWhileAddingInput()
+            throws Exception
+    {
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR))
+                .row(POLYGON_A, "A")
+                .row(POLYGON_B, "B");
+        Page buildPage = buildPages.buildPage();
+        PagesIndex pagesIndex = new TestingFactory(false).newPagesIndex(buildPages.getTypes(), 10_000);
+        pagesIndex.addPage(buildPage);
+
+        // The limit fits the pages index and leaves no room for the R-tree
+        DataSize memoryLimit = pagesIndex.getEstimatedSize();
+        DriverContext driverContext = TestingTaskContext.createTaskContext(executor, scheduledExecutor, TEST_SESSION, memoryLimit)
+                .addPipelineContext(0, true, true, false)
+                .addDriverContext();
+        try (Operator buildOperator = createBuildOperator(buildPages, driverContext)) {
+            assertThatThrownBy(() -> buildOperator.addInput(buildPage))
+                    .isInstanceOf(ExceededMemoryLimitException.class);
+        }
+    }
+
+    private static Operator createBuildOperator(RowPagesBuilder buildPages, DriverContext driverContext)
+    {
+        SpatialIndexBuilderOperatorFactory buildOperatorFactory = new SpatialIndexBuilderOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                buildPages.getTypes(),
+                Ints.asList(1),
+                0,
+                OptionalInt.empty(),
+                OptionalDouble.empty(),
+                OptionalInt.empty(),
+                BUILD_CONTAINS_PROBE,
+                Optional.empty(),
+                Optional.empty(),
+                10_000,
+                new TestingFactory(false));
+        return buildOperatorFactory.createOperator(driverContext);
     }
 
     @Test

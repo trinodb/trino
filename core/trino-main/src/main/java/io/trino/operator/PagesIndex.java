@@ -24,6 +24,7 @@ import io.trino.Session;
 import io.trino.geospatial.Rectangle;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate;
+import io.trino.operator.SpatialRTreeBuilder.SpatialRTree;
 import io.trino.operator.join.JoinHashSupplier;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.LookupSourceSupplier;
@@ -513,10 +514,9 @@ public class PagesIndex
 
     public PagesSpatialIndexSupplier createPagesSpatialIndex(
             Session session,
-            int geometryChannel,
+            SpatialRTree rtree,
             OptionalInt radiusChannel,
             OptionalDouble constantRadius,
-            OptionalInt partitionChannel,
             SpatialPredicate spatialPredicate,
             Optional<JoinFilterFunctionFactory> filterFunctionFactory,
             List<Integer> outputChannels,
@@ -525,7 +525,7 @@ public class PagesIndex
     {
         // TODO probably shouldn't copy to reduce memory and for memory accounting's sake
         List<ObjectArrayList<Block>> channels = ImmutableList.copyOf(this.channels);
-        return new PagesSpatialIndexSupplier(session, valueAddresses, outputChannels, channels, geometryChannel, radiusChannel, constantRadius, partitionChannel, spatialPredicate, filterFunctionFactory, partitions, pointLocatorMemoryContext);
+        return new PagesSpatialIndexSupplier(session, valueAddresses, outputChannels, channels, rtree, radiusChannel, constantRadius, spatialPredicate, filterFunctionFactory, partitions, pointLocatorMemoryContext);
     }
 
     public LookupSourceSupplier createLookupSourceSupplier(
