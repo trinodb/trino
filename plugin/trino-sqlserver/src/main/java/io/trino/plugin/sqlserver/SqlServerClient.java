@@ -30,6 +30,7 @@ import io.trino.plugin.base.aggregation.AggregateFunctionRewriter;
 import io.trino.plugin.base.aggregation.AggregateFunctionRule;
 import io.trino.plugin.base.expression.ConnectorExpressionRewriter;
 import io.trino.plugin.base.mapping.IdentifierMapping;
+import io.trino.plugin.base.mapping.RemoteIdentifiers;
 import io.trino.plugin.jdbc.BaseJdbcClient;
 import io.trino.plugin.jdbc.BaseJdbcConfig;
 import io.trino.plugin.jdbc.CaseSensitivity;
@@ -127,6 +128,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
@@ -134,6 +136,7 @@ import java.util.stream.Stream;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.throwIfInstanceOf;
+import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.MoreCollectors.toOptional;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
@@ -479,6 +482,38 @@ public class SqlServerClient
     public List<JdbcColumnHandle> getColumns(ConnectorSession session, SchemaTableName schemaTableName, RemoteTableName remoteTableName)
     {
         return retryOnDeadlock(() -> super.getColumns(session, schemaTableName, remoteTableName), "error when getting columns for table '%s'".formatted(remoteTableName));
+    }
+
+    @Override
+    public RemoteIdentifiers getRemoteIdentifiers(Connection connection)
+    {
+        RemoteIdentifiers delegate = super.getRemoteIdentifiers(connection);
+        return new RemoteIdentifiers()
+        {
+            @Override
+            public Set<String> getRemoteSchemas()
+            {
+                return delegate.getRemoteSchemas();
+            }
+
+            @Override
+            public Set<String> getRemoteTables(String remoteSchema)
+            {
+                return retryOnDeadlock(
+                        () -> {
+                            // A deadlock rolls back the whole transaction so a retry must not follow uncommitted writes
+                            verify(connection.getAutoCommit());
+                            return delegate.getRemoteTables(remoteSchema);
+                        },
+                        "error when getting remote tables for '%s'".formatted(remoteSchema));
+            }
+
+            @Override
+            public boolean storesUpperCaseIdentifiers()
+            {
+                return delegate.storesUpperCaseIdentifiers();
+            }
+        };
     }
 
     @Override
