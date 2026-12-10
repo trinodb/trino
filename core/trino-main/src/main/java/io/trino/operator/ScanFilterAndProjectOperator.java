@@ -48,9 +48,7 @@ import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.function.LongConsumer;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
@@ -73,6 +71,9 @@ public class ScanFilterAndProjectOperator
 
     @Nullable
     private ConnectorPageSource pageSource;
+    // the consumer may decode channels after the page is emitted, so its size is accounted on the next page or on close
+    @Nullable
+    private SourcePage unaccountedPage;
 
     private long processedPositions;
     private long processedBytes;
@@ -171,6 +172,7 @@ public class ScanFilterAndProjectOperator
     @Override
     public void close()
     {
+        accountProcessedBytes();
         splitToPages.close();
         try {
             if (pageSource != null) {
@@ -275,15 +277,7 @@ public class ScanFilterAndProjectOperator
         {
             ConnectorSession connectorSession = session.toConnectorSession();
             return sourcePages
-                    .flatMap(page -> {
-                        WorkProcessor<Page> workProcessor = pageProcessor.createWorkProcessor(
-                                connectorSession,
-                                outputMemoryContext,
-                                pageProcessorMetrics,
-                                page);
-                        // Note this is monitoring the original source page not the result page
-                        return workProcessor.withProcessStateMonitor(new ProcessedBytesMonitor(page, bytes -> processedBytes += bytes));
-                    })
+                    .flatMap(page -> pageProcessor.createWorkProcessor(connectorSession, outputMemoryContext, pageProcessorMetrics, page))
                     .transformProcessor(processor -> mergePages(types, minOutputPageSize.toBytes(), minOutputPageRowCount, processor, localAggregatedMemoryContext))
                     .blocking(() -> memoryContext.setBytes(localAggregatedMemoryContext.getBytes()));
         }
@@ -294,32 +288,11 @@ public class ScanFilterAndProjectOperator
         }
     }
 
-    static class ProcessedBytesMonitor
-            implements Consumer<ProcessState<Page>>
+    private void accountProcessedBytes()
     {
-        private final SourcePage page;
-        private final LongConsumer processedBytesConsumer;
-        private long localProcessedBytes;
-
-        public ProcessedBytesMonitor(SourcePage page, LongConsumer processedBytesConsumer)
-        {
-            this.page = requireNonNull(page, "page is null");
-            this.processedBytesConsumer = requireNonNull(processedBytesConsumer, "processedBytesConsumer is null");
-            localProcessedBytes = page.getSizeInBytes();
-            processedBytesConsumer.accept(localProcessedBytes);
-        }
-
-        @Override
-        public void accept(ProcessState<Page> state)
-        {
-            update();
-        }
-
-        void update()
-        {
-            long newProcessedBytes = page.getSizeInBytes();
-            processedBytesConsumer.accept(newProcessedBytes - localProcessedBytes);
-            localProcessedBytes = newProcessedBytes;
+        if (unaccountedPage != null) {
+            processedBytes += unaccountedPage.getSizeInBytes();
+            unaccountedPage = null;
         }
     }
 
@@ -329,6 +302,8 @@ public class ScanFilterAndProjectOperator
         @Override
         public ProcessState<SourcePage> process()
         {
+            accountProcessedBytes();
+
             if (pageSource.isFinished()) {
                 return ProcessState.finished();
             }
@@ -354,6 +329,7 @@ public class ScanFilterAndProjectOperator
                 return ProcessState.yielded();
             }
 
+            unaccountedPage = page;
             return ProcessState.ofResult(page);
         }
     }
