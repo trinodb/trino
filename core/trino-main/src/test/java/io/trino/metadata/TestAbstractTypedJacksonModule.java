@@ -27,7 +27,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import tools.jackson.databind.BeanDescription;
 import tools.jackson.databind.SerializationConfig;
-import tools.jackson.databind.exc.InvalidDefinitionException;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.module.SimpleModule;
 import tools.jackson.databind.ser.BeanPropertyWriter;
@@ -38,7 +37,6 @@ import java.util.List;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestAbstractTypedJacksonModule
 {
@@ -68,7 +66,8 @@ public class TestAbstractTypedJacksonModule
                 .get();
 
         assertThat(serialization.toJson(mapper, Handle.class, new TestHandle("table"))).isEqualTo("{\"@type\":\"test\",\"name\":\"table\"}");
-        assertThat(mapper.writeValueAsString(new TestBean("bean"))).isEqualTo("{\"name\":\"bean\"}");
+        assertThat(serialization.toJson(mapper, TestHandle.class, new TestHandle("table"))).isEqualTo("{\"@type\":\"test\",\"name\":\"table\"}");
+        assertThat(serialization.toJson(mapper, TestBean.class, new TestBean("bean"))).isEqualTo("{\"name\":\"bean\"}");
     }
 
     @ParameterizedTest
@@ -93,7 +92,7 @@ public class TestAbstractTypedJacksonModule
                 .withModules(ImmutableSet.of(recordingModule("first", modifiers), recordingModule("second", modifiers), new TestHandleModule()))
                 .get();
 
-        mapper.writeValueAsString(new TestBean("bean"));
+        serialization.toJson(mapper, TestBean.class, new TestBean("bean"));
         serialization.toJson(mapper, Handle.class, new TestHandle("table"));
 
         assertThat(modifiers.get(TestBean.class)).containsExactlyInAnyOrder("first", "second");
@@ -148,14 +147,7 @@ public class TestAbstractTypedJacksonModule
             String toJson(JsonMapper mapper, Type declaredType, Object value)
             {
                 JsonCodec<Object> codec = new JsonCodecFactory(mapper).jsonCodec(declaredType);
-                // FIXME: JsonCodec's customization by AbstractTypedJacksonModule uses wrong type to deserialize
-                //  when the declared type is an abstract base type
-                assertThatThrownBy(() -> codec.toJson(value))
-                        .cause()
-                        .isInstanceOf(InvalidDefinitionException.class)
-                        .hasMessageContaining("No serializer found for class");
-                // fallback so that the tests can proceed
-                return JSON_MAPPER.toJson(mapper, declaredType, value);
+                return codec.toJson(value);
             }
         };
 
