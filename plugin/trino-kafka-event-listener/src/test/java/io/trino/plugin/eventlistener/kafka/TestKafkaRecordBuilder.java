@@ -46,7 +46,7 @@ final class TestKafkaRecordBuilder
     @Test
     void testBuildKafkaRecord()
     {
-        KafkaRecordBuilder builder = new KafkaRecordBuilder("TestQueryStartedEvent", "TestQueryCompletedEvent", EXCLUDED_FIELDS, TEST_PROVIDER);
+        KafkaRecordBuilder builder = new KafkaRecordBuilder("TestQueryStartedEvent", "TestQueryCompletedEvent", EXCLUDED_FIELDS, TEST_PROVIDER, KafkaRecordKey.NONE);
         QueryCompletedEvent queryCompletedEvent = TestUtils.queryCompletedEvent;
 
         ProducerRecord<String, String> record = builder.buildCompletedRecord(queryCompletedEvent);
@@ -62,7 +62,7 @@ final class TestKafkaRecordBuilder
     void testBuildKafkaRecordWithExclusions()
     {
         Set<String> exclude = Sets.union(EXCLUDED_FIELDS, Set.of("query", "principal", "analysisTime", "writtenBytes"));
-        KafkaRecordBuilder builder = new KafkaRecordBuilder("TestQueryStartedEvent", "TestQueryCompletedEvent", exclude, TEST_PROVIDER);
+        KafkaRecordBuilder builder = new KafkaRecordBuilder("TestQueryStartedEvent", "TestQueryCompletedEvent", exclude, TEST_PROVIDER, KafkaRecordKey.NONE);
         QueryCompletedEvent queryCompletedEvent = TestUtils.queryCompletedEvent;
 
         ProducerRecord<String, String> record = builder.buildCompletedRecord(queryCompletedEvent);
@@ -82,7 +82,7 @@ final class TestKafkaRecordBuilder
     void testBuildKafkaRecordWithMetadata()
     {
         Set<String> exclude = Sets.union(EXCLUDED_FIELDS, Set.of("context", "payload", "analysisTime"));
-        KafkaRecordBuilder builder = new KafkaRecordBuilder("TestQueryStartedEvent", "TestQueryCompletedEvent", exclude, TEST_PROVIDER);
+        KafkaRecordBuilder builder = new KafkaRecordBuilder("TestQueryStartedEvent", "TestQueryCompletedEvent", exclude, TEST_PROVIDER, KafkaRecordKey.NONE);
         QueryCompletedEvent queryCompletedEvent = TestUtils.queryCompletedEvent;
 
         ProducerRecord<String, String> record = builder.buildCompletedRecord(queryCompletedEvent);
@@ -92,6 +92,30 @@ final class TestKafkaRecordBuilder
         Map<String, String> metadata = MAPPER.readValue(MAPPER.readTree(record.value()).get("eventMetadata").toString(), Map.class);
 
         assertThat(metadata).containsExactly(entry("baz", "yoo"));
+    }
+
+    @Test
+    void testRecordKey()
+    {
+        assertRecordKey(KafkaRecordKey.NONE, null);
+        assertRecordKey(KafkaRecordKey.QUERY_ID, "queryId");
+        assertRecordKey(KafkaRecordKey.USER, "user");
+        assertRecordKey(KafkaRecordKey.SOURCE, "source");
+        assertRecordKey(KafkaRecordKey.CATALOG, "catalog");
+        assertRecordKey(KafkaRecordKey.ENVIRONMENT, "environment");
+    }
+
+    private static void assertRecordKey(KafkaRecordKey recordKey, String expectedKey)
+    {
+        KafkaRecordBuilder builder = new KafkaRecordBuilder("TestQueryStartedEvent", "TestQueryCompletedEvent", EXCLUDED_FIELDS, TEST_PROVIDER, recordKey);
+
+        ProducerRecord<String, String> startedRecord = builder.buildStartedRecord(TestUtils.queryCreatedEvent);
+        assertThat(startedRecord.topic()).isEqualTo("TestQueryStartedEvent");
+        assertThat(startedRecord.key()).isEqualTo(expectedKey);
+
+        ProducerRecord<String, String> completedRecord = builder.buildCompletedRecord(TestUtils.queryCompletedEvent);
+        assertThat(completedRecord.topic()).isEqualTo("TestQueryCompletedEvent");
+        assertThat(completedRecord.key()).isEqualTo(expectedKey);
     }
 
     static class TestMetadataProvider
