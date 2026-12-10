@@ -19,6 +19,7 @@ import io.airlift.slice.Slice;
 import io.trino.geospatial.KdbTreeUtils;
 import io.trino.geospatial.Rectangle;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.operator.SpatialRTreeBuilder.SpatialRTree;
 import io.trino.spi.Page;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
@@ -152,15 +153,14 @@ public class SpatialIndexBuilderOperator
     private final PagesSpatialIndexFactory pagesSpatialIndexFactory;
 
     private final List<Integer> outputChannels;
-    private final int indexChannel;
     private final OptionalInt radiusChannel;
     private final OptionalDouble constantRadius;
-    private final OptionalInt partitionChannel;
     private final SpatialPredicate spatialPredicate;
     private final Optional<JoinFilterFunctionFactory> filterFunctionFactory;
     private final Map<Integer, Rectangle> partitions;
 
     private final PagesIndex index;
+    private SpatialRTreeBuilder rtreeBuilder;
     private ListenableFuture<Void> indexNotNeeded;
 
     private boolean finishing;
@@ -190,10 +190,9 @@ public class SpatialIndexBuilderOperator
         this.index = pagesIndexFactory.newPagesIndex(pagesSpatialIndexFactory.getTypes(), expectedPositions);
 
         this.outputChannels = requireNonNull(outputChannels, "outputChannels is null");
-        this.indexChannel = indexChannel;
         this.radiusChannel = radiusChannel;
         this.constantRadius = constantRadius;
-        this.partitionChannel = requireNonNull(partitionChannel, "partitionChannel is null");
+        this.rtreeBuilder = new SpatialRTreeBuilder(indexChannel, radiusChannel, constantRadius, partitionChannel);
 
         this.partitions = requireNonNull(partitions, "partitions is null");
     }
@@ -216,11 +215,13 @@ public class SpatialIndexBuilderOperator
         requireNonNull(page, "page is null");
         checkState(!isFinished(), "Operator is already finished");
 
+        rtreeBuilder.addPage(page, index.getPositionCount());
         index.addPage(page);
 
-        if (!localUserMemoryContext.trySetBytes(index.getEstimatedSize().toBytes())) {
+        long rtreeItemsSize = rtreeBuilder.itemsSizeInBytes();
+        if (!localUserMemoryContext.trySetBytes(index.getEstimatedSize().toBytes() + rtreeItemsSize)) {
             index.compact();
-            localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes());
+            localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes() + rtreeItemsSize);
         }
 
         operatorContext.recordOutput(page.getSizeInBytes(), page.getPositionCount());
@@ -249,7 +250,9 @@ public class SpatialIndexBuilderOperator
         }
 
         finishing = true;
-        PagesSpatialIndexSupplier spatialIndex = index.createPagesSpatialIndex(operatorContext.getSession(), indexChannel, radiusChannel, constantRadius, partitionChannel, spatialPredicate, filterFunctionFactory, outputChannels, partitions, pointLocatorMemoryContext);
+        SpatialRTree rtree = rtreeBuilder.build();
+        rtreeBuilder = null;
+        PagesSpatialIndexSupplier spatialIndex = index.createPagesSpatialIndex(operatorContext.getSession(), rtree, radiusChannel, constantRadius, spatialPredicate, filterFunctionFactory, outputChannels, partitions, pointLocatorMemoryContext);
         localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes() + spatialIndex.getEstimatedSize().toBytes());
         indexNotNeeded = pagesSpatialIndexFactory.lendPagesSpatialIndex(spatialIndex);
     }
@@ -274,6 +277,7 @@ public class SpatialIndexBuilderOperator
     @Override
     public void close()
     {
+        rtreeBuilder = null;
         index.clear();
         localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes());
         pointLocatorMemoryContext.close();
