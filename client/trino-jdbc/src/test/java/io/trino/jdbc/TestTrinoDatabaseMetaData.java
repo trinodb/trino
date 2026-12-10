@@ -19,7 +19,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Multiset;
 import io.airlift.log.Logging;
 import io.trino.plugin.blackhole.BlackHolePlugin;
-import io.trino.plugin.hive.HivePlugin;
+import io.trino.plugin.memory.MemoryPlugin;
 import io.trino.plugin.tpch.TpchMetadata;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.server.BasicQueryInfo;
@@ -115,14 +115,8 @@ public class TestTrinoDatabaseMetaData
         server.installPlugin(new BlackHolePlugin());
         server.createCatalog("blackhole", "blackhole");
 
-        server.installPlugin(new HivePlugin());
-        server.createCatalog("hive", "hive", ImmutableMap.<String, String>builder()
-                .put("hive.metastore", "file")
-                .put("hive.metastore.catalog.dir", server.getBaseDataDir().resolve("hive").toAbsolutePath().toString())
-                .put("hive.security", "sql-standard")
-                .put("bootstrap.quiet", "true")
-                .put("fs.hadoop.enabled", "true")
-                .buildOrThrow());
+        server.installPlugin(new MemoryPlugin());
+        server.createCatalog("memory", "memory");
 
         countingMockConnector = new CountingMockConnector();
         server.installPlugin(countingMockConnector.getPlugin());
@@ -136,12 +130,10 @@ public class TestTrinoDatabaseMetaData
         }
 
         try (Connection connection = createConnection()) {
-            connection.setCatalog("hive");
+            connection.setCatalog("memory");
             try (Statement statement = connection.createStatement()) {
-                statement.execute("SET ROLE admin IN hive");
-                statement.execute("CREATE SCHEMA default");
                 statement.execute("CREATE TABLE default.test_table (a varchar)");
-                statement.execute("CREATE VIEW default.test_view AS SELECT * FROM hive.default.test_table");
+                statement.execute("CREATE VIEW default.test_view AS SELECT * FROM memory.default.test_table");
             }
         }
     }
@@ -285,7 +277,7 @@ public class TestTrinoDatabaseMetaData
         try (Connection connection = createConnection()) {
             try (ResultSet rs = connection.getMetaData().getCatalogs()) {
                 assertThat(readRows(rs))
-                        .isEqualTo(list(list("blackhole"), list("hive"), list(COUNTING_CATALOG), list("system"), list(TEST_CATALOG)));
+                        .isEqualTo(list(list("blackhole"), list("memory"), list(COUNTING_CATALOG), list("system"), list(TEST_CATALOG)));
 
                 ResultSetMetaData metadata = rs.getMetaData();
                 assertThat(metadata.getColumnCount()).isEqualTo(1);
@@ -299,9 +291,9 @@ public class TestTrinoDatabaseMetaData
     public void testGetSchemas()
             throws Exception
     {
-        List<List<String>> hive = new ArrayList<>();
-        hive.add(list("hive", "information_schema"));
-        hive.add(list("hive", "default"));
+        List<List<String>> memory = new ArrayList<>();
+        memory.add(list("memory", "information_schema"));
+        memory.add(list("memory", "default"));
 
         List<List<String>> countingCatalog = new ArrayList<>();
         countingCatalog.add(list(COUNTING_CATALOG, "information_schema"));
@@ -329,7 +321,7 @@ public class TestTrinoDatabaseMetaData
         }
 
         List<List<String>> all = new ArrayList<>();
-        all.addAll(hive);
+        all.addAll(memory);
         all.addAll(countingCatalog);
         all.addAll(system);
         all.addAll(test);
@@ -366,7 +358,7 @@ public class TestTrinoDatabaseMetaData
                         list(TEST_CATALOG, "information_schema"),
                         list(COUNTING_CATALOG, "information_schema"),
                         list("blackhole", "information_schema"),
-                        list("hive", "information_schema"),
+                        list("memory", "information_schema"),
                         list("system", "information_schema")));
             }
 
@@ -587,14 +579,14 @@ public class TestTrinoDatabaseMetaData
                     List<List<Object>> expected = new ArrayList<>();
                     if (includeTable) {
                         types.add("TABLE");
-                        expected.add(getTablesRow("hive", "default", "test_table", "TABLE"));
+                        expected.add(getTablesRow("memory", "default", "test_table", "TABLE"));
                     }
                     if (includeView) {
                         types.add("VIEW");
-                        expected.add(getTablesRow("hive", "default", "test_view", "VIEW"));
+                        expected.add(getTablesRow("memory", "default", "test_view", "VIEW"));
                     }
 
-                    try (ResultSet rs = connection.getMetaData().getTables("hive", "default", "test_%", types.toArray(new String[0]))) {
+                    try (ResultSet rs = connection.getMetaData().getTables("memory", "default", "test_%", types.toArray(new String[0]))) {
                         assertTableMetadata(rs);
                         Multiset<List<Object>> rows = ImmutableMultiset.copyOf(readRows(rs));
                         assertThat(rows).isEqualTo(ImmutableMultiset.copyOf(expected));
@@ -685,7 +677,7 @@ public class TestTrinoDatabaseMetaData
                 assertThat(rs.getString("IS_NULLABLE")).isEqualTo("YES");
                 assertThat(rs.getInt("DATA_TYPE")).isEqualTo(Types.VARCHAR);
                 assertThat(rs.next()).isTrue();
-                assertThat(rs.getString("TABLE_CAT")).isEqualTo("hive");
+                assertThat(rs.getString("TABLE_CAT")).isEqualTo("memory");
                 assertThat(rs.getString("TABLE_SCHEM")).isEqualTo("information_schema");
                 assertThat(rs.next()).isTrue();
                 assertThat(rs.getString("TABLE_CAT")).isEqualTo(COUNTING_CATALOG);
@@ -1081,8 +1073,8 @@ public class TestTrinoDatabaseMetaData
                             list("blackhole", "default"),
                             list("blackhole", "blackhole"),
                             list("blackhole", "test_schema1"),
-                            list("hive", "information_schema"),
-                            list("hive", "default"),
+                            list("memory", "information_schema"),
+                            list("memory", "default"),
                             list(COUNTING_CATALOG, "information_schema"),
                             list(COUNTING_CATALOG, "test_schema1"),
                             list(COUNTING_CATALOG, "test_schema2"),
@@ -1261,7 +1253,7 @@ public class TestTrinoDatabaseMetaData
                             databaseMetaData -> databaseMetaData.getTables(null, null, null, null),
                             list("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "TABLE_TYPE")),
                     lists -> assertThat(lists.stream().map(list -> list.get(0)).collect(toImmutableSet()))
-                            .isEqualTo(ImmutableSet.of("blackhole", "hive", COUNTING_CATALOG, "system", TEST_CATALOG)),
+                            .isEqualTo(ImmutableSet.of("blackhole", "memory", COUNTING_CATALOG, "system", TEST_CATALOG)),
                     ImmutableMultiset.<String>builder()
                             .add("ConnectorMetadata.getRelationTypes")
                             .build());
@@ -1550,7 +1542,7 @@ public class TestTrinoDatabaseMetaData
                             databaseMetaData -> databaseMetaData.getColumns(null, null, null, null),
                             list("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "COLUMN_NAME", "TYPE_NAME")),
                     lists -> assertThat(lists.stream().map(list -> list.get(0)).collect(toImmutableSet()))
-                            .isEqualTo(ImmutableSet.of("blackhole", "hive", COUNTING_CATALOG, "system", TEST_CATALOG)),
+                            .isEqualTo(ImmutableSet.of("blackhole", "memory", COUNTING_CATALOG, "system", TEST_CATALOG)),
                     ImmutableMultiset.of("ConnectorMetadata.streamRelationColumns"));
 
             // set a different catalog to check if current catalog is used
