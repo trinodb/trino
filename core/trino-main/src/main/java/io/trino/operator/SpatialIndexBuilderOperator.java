@@ -21,6 +21,8 @@ import io.trino.geospatial.Rectangle;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.SpatialRTreeBuilder.SpatialRTree;
 import io.trino.spi.Page;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import io.trino.sql.planner.plan.PlanNodeId;
@@ -61,6 +63,7 @@ public class SpatialIndexBuilderOperator
         private final PagesSpatialIndexFactory pagesSpatialIndexFactory;
         private final List<Integer> outputChannels;
         private final int indexChannel;
+        private final boolean discardGeometryBlocks;
         private final OptionalInt radiusChannel;
         private final OptionalDouble constantRadius;
         private final OptionalInt partitionChannel;
@@ -79,6 +82,7 @@ public class SpatialIndexBuilderOperator
                 List<Type> types,
                 List<Integer> outputChannels,
                 int indexChannel,
+                boolean discardGeometryBlocks,
                 OptionalInt radiusChannel,
                 OptionalDouble constantRadius,
                 OptionalInt partitionChannel,
@@ -98,6 +102,7 @@ public class SpatialIndexBuilderOperator
             pagesSpatialIndexFactory = new PagesSpatialIndexFactory(types, outputTypes);
 
             this.indexChannel = indexChannel;
+            this.discardGeometryBlocks = discardGeometryBlocks;
             this.radiusChannel = radiusChannel;
             this.constantRadius = constantRadius;
             this.partitionChannel = requireNonNull(partitionChannel, "partitionChannel is null");
@@ -123,6 +128,7 @@ public class SpatialIndexBuilderOperator
                     pagesSpatialIndexFactory,
                     outputChannels,
                     indexChannel,
+                    discardGeometryBlocks,
                     radiusChannel,
                     constantRadius,
                     partitionChannel,
@@ -153,6 +159,10 @@ public class SpatialIndexBuilderOperator
     private final PagesSpatialIndexFactory pagesSpatialIndexFactory;
 
     private final List<Integer> outputChannels;
+    private final int indexChannel;
+    // Set when neither the join output nor the join filter reads the build geometry, so the pages index stores nulls in its place
+    private final boolean discardGeometryBlocks;
+    private final Block nullGeometryBlock;
     private final OptionalInt radiusChannel;
     private final OptionalDouble constantRadius;
     private final SpatialPredicate spatialPredicate;
@@ -171,6 +181,7 @@ public class SpatialIndexBuilderOperator
             PagesSpatialIndexFactory pagesSpatialIndexFactory,
             List<Integer> outputChannels,
             int indexChannel,
+            boolean discardGeometryBlocks,
             OptionalInt radiusChannel,
             OptionalDouble constantRadius,
             OptionalInt partitionChannel,
@@ -190,9 +201,12 @@ public class SpatialIndexBuilderOperator
         this.index = pagesIndexFactory.newPagesIndex(pagesSpatialIndexFactory.getTypes(), expectedPositions);
 
         this.outputChannels = requireNonNull(outputChannels, "outputChannels is null");
+        this.indexChannel = indexChannel;
+        this.discardGeometryBlocks = discardGeometryBlocks;
         this.radiusChannel = radiusChannel;
         this.constantRadius = constantRadius;
         this.rtreeBuilder = new SpatialRTreeBuilder(indexChannel, radiusChannel, constantRadius, partitionChannel);
+        this.nullGeometryBlock = pagesSpatialIndexFactory.getTypes().get(indexChannel).createNullBlock();
 
         this.partitions = requireNonNull(partitions, "partitions is null");
     }
@@ -216,7 +230,12 @@ public class SpatialIndexBuilderOperator
         checkState(!isFinished(), "Operator is already finished");
 
         rtreeBuilder.addPage(page, index.getPositionCount());
-        index.addPage(page);
+        if (discardGeometryBlocks) {
+            index.addPage(withNullGeometry(page));
+        }
+        else {
+            index.addPage(page);
+        }
 
         long rtreeItemsSize = rtreeBuilder.itemsSizeInBytes();
         if (!localUserMemoryContext.trySetBytes(index.getEstimatedSize().toBytes() + rtreeItemsSize)) {
@@ -225,6 +244,17 @@ public class SpatialIndexBuilderOperator
         }
 
         operatorContext.recordOutput(page.getSizeInBytes(), page.getPositionCount());
+    }
+
+    // Keeps the channel layout that the output and filter channels refer to
+    private Page withNullGeometry(Page page)
+    {
+        Block[] blocks = new Block[page.getChannelCount()];
+        for (int channel = 0; channel < blocks.length; channel++) {
+            blocks[channel] = page.getBlock(channel);
+        }
+        blocks[indexChannel] = RunLengthEncodedBlock.create(nullGeometryBlock, page.getPositionCount());
+        return new Page(page.getPositionCount(), blocks);
     }
 
     @Override

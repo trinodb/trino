@@ -42,6 +42,8 @@ import io.trino.operator.join.InternalJoinFilterFunction;
 import io.trino.operator.join.StandardJoinFilterFunction;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.sql.gen.JoinFilterFunctionCompiler;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.SpatialJoinNode.Type;
@@ -497,6 +499,7 @@ public class TestSpatialJoinOperator
                 buildPages.getTypes(),
                 Ints.asList(1),
                 0,
+                true,
                 OptionalInt.empty(),
                 OptionalDouble.empty(),
                 OptionalInt.empty(),
@@ -549,13 +552,37 @@ public class TestSpatialJoinOperator
         DriverContext driverContext = TestingTaskContext.createTaskContext(executor, scheduledExecutor, TEST_SESSION, memoryLimit)
                 .addPipelineContext(0, true, true, false)
                 .addDriverContext();
-        try (Operator buildOperator = createBuildOperator(buildPages, driverContext)) {
+        try (Operator buildOperator = createBuildOperator(buildPages, false, driverContext)) {
             assertThatThrownBy(() -> buildOperator.addInput(buildPage))
                     .isInstanceOf(ExceededMemoryLimitException.class);
         }
     }
 
-    private static Operator createBuildOperator(RowPagesBuilder buildPages, DriverContext driverContext)
+    @Test
+    public void testDiscardedGeometryBlocksAreNotStored()
+            throws Exception
+    {
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR))
+                .row(POLYGON_A, "A")
+                .row(POLYGON_B, "B");
+        Page buildPage = buildPages.buildPage();
+        Block nullGeometryBlock = RunLengthEncodedBlock.create(GEOMETRY.createNullBlock(), buildPage.getPositionCount());
+
+        assertThat(memoryReservedByInput(buildPages, false) - memoryReservedByInput(buildPages, true))
+                .isEqualTo(buildPage.getBlock(0).getRetainedSizeInBytes() - nullGeometryBlock.getRetainedSizeInBytes());
+    }
+
+    private long memoryReservedByInput(RowPagesBuilder buildPages, boolean discardGeometryBlocks)
+            throws Exception
+    {
+        DriverContext driverContext = createTaskContext().addPipelineContext(0, true, true, false).addDriverContext();
+        try (Operator buildOperator = createBuildOperator(buildPages, discardGeometryBlocks, driverContext)) {
+            buildOperator.addInput(buildPages.buildPage());
+            return driverContext.getMemoryUsage();
+        }
+    }
+
+    private static Operator createBuildOperator(RowPagesBuilder buildPages, boolean discardGeometryBlocks, DriverContext driverContext)
     {
         SpatialIndexBuilderOperatorFactory buildOperatorFactory = new SpatialIndexBuilderOperatorFactory(
                 0,
@@ -563,6 +590,7 @@ public class TestSpatialJoinOperator
                 buildPages.getTypes(),
                 Ints.asList(1),
                 0,
+                discardGeometryBlocks,
                 OptionalInt.empty(),
                 OptionalDouble.empty(),
                 OptionalInt.empty(),
@@ -964,6 +992,7 @@ public class TestSpatialJoinOperator
                 buildPages.getTypes(),
                 Ints.asList(1),
                 0,
+                true,
                 radiusChannel,
                 OptionalDouble.empty(),
                 partitionChannel,

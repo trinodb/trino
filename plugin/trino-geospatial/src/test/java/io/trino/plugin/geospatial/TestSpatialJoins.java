@@ -174,6 +174,24 @@ public class TestSpatialJoins
                 "VALUES ('a', 'x1'), ('a', 'x2'), ('b', 'y1')");
     }
 
+    @Test
+    public void testBroadcastSpatialJoinReadsBuildGeometry()
+    {
+        String polygons = "SELECT ST_GeometryFromText(wkt) AS geometry, name FROM (" + POLYGONS_SQL + ") AS t (wkt, name, id)";
+
+        assertQuery(
+                "SELECT b.name, a.name, ST_XMax(b.geometry) " +
+                        "FROM (" + POINTS_SQL + ") AS a (latitude, longitude, name, id), (" + polygons + ") AS b " +
+                        "WHERE ST_Contains(b.geometry, ST_Point(longitude, latitude))",
+                "VALUES ('a', 'x', 1.5), ('b', 'y', 3.0), ('c', 'y', 5.0), ('d', 'z', 11.0)");
+
+        assertQuery(
+                "SELECT b.name, a.name " +
+                        "FROM (" + POINTS_SQL + ") AS a (latitude, longitude, name, id), (" + polygons + ") AS b " +
+                        "WHERE ST_Contains(b.geometry, ST_Point(longitude, latitude)) AND ST_Area(b.geometry) < a.id",
+                "VALUES ('b', 'y')");
+    }
+
     private static String generatePointsSql(double minX, double minY, double maxX, double maxY, int pointCount, String prefix)
     {
         return format(
