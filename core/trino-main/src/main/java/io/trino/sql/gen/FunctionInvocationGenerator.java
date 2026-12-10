@@ -19,6 +19,7 @@ import io.airlift.classfile.BytecodeExpression;
 import io.airlift.classfile.CodeBlock;
 import io.airlift.classfile.IfStatement;
 import io.airlift.classfile.Variable;
+import io.trino.connector.CatalogHandle;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.spi.connector.ConnectorSession;
@@ -52,6 +53,8 @@ import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
 import static io.airlift.classfile.CodeBlock.block;
 import static io.airlift.classfile.CodeBlock.blockBuilder;
 import static io.airlift.classfile.DescriptorUtils.classDesc;
+import static io.trino.metadata.FunctionManager.FunctionSource.CONNECTOR;
+import static io.trino.metadata.FunctionManager.sourceOf;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BOXED_NULLABLE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FUNCTION;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
@@ -177,6 +180,7 @@ final class FunctionInvocationGenerator
                     boundPattern.orElseThrow(),
                     null,
                     null,
+                    null,
                     ImmutableList.of(),
                     new ExpressionArguments(ImmutableList.of(input)),
                     new InputReferenceExpression[1],
@@ -241,6 +245,7 @@ final class FunctionInvocationGenerator
                 implementation.getMethodHandle(),
                 instance,
                 instanceFactory != null ? accessibleType(instanceFactory.type().returnType()) : null,
+                sourceOf(function) == CONNECTOR ? function.catalogHandle() : null,
                 implementation.getLambdaInterfaces(),
                 argumentSource,
                 inputReferences,
@@ -254,6 +259,7 @@ final class FunctionInvocationGenerator
             MethodHandle methodHandle,
             @Nullable BytecodeExpression instance,
             @Nullable Class<?> instanceType,
+            @Nullable CatalogHandle connectorCatalogHandle,
             List<Class<?>> lambdaInterfaces,
             ArgumentSource argumentSource,
             InputReferenceExpression[] inputReferences,
@@ -321,6 +327,7 @@ final class FunctionInvocationGenerator
                 expressionType,
                 instance,
                 instanceType,
+                connectorCatalogHandle,
                 lambdaInterfaces,
                 argumentSource,
                 inputReferences,
@@ -349,6 +356,8 @@ final class FunctionInvocationGenerator
         private final BytecodeExpression instance;
         @Nullable
         private final Class<?> instanceType;
+        @Nullable
+        private final CatalogHandle connectorCatalogHandle;
         private final List<Class<?>> lambdaInterfaces;
         private final ArgumentSource argumentSource;
         private final InputReferenceExpression[] inputReferences;
@@ -383,6 +392,7 @@ final class FunctionInvocationGenerator
                 Class<?> expressionType,
                 @Nullable BytecodeExpression instance,
                 @Nullable Class<?> instanceType,
+                @Nullable CatalogHandle connectorCatalogHandle,
                 List<Class<?>> lambdaInterfaces,
                 ArgumentSource argumentSource,
                 InputReferenceExpression[] inputReferences,
@@ -404,6 +414,7 @@ final class FunctionInvocationGenerator
             this.expressionType = expressionType;
             this.instance = instance;
             this.instanceType = instanceType;
+            this.connectorCatalogHandle = connectorCatalogHandle;
             this.lambdaInterfaces = lambdaInterfaces;
             this.argumentSource = argumentSource;
             this.inputReferences = inputReferences;
@@ -435,7 +446,7 @@ final class FunctionInvocationGenerator
                     continue;
                 }
                 if (parameterType == ConnectorSession.class) {
-                    invocationArguments.add(context.session());
+                    invocationArguments.add(connectorCatalogHandle == null ? context.session() : context.connectorSession(connectorCatalogHandle));
                     parameterIndex++;
                     continue;
                 }

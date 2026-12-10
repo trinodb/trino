@@ -24,6 +24,8 @@ import io.airlift.slice.XxHash64;
 import io.trino.metadata.InternalFunctionBundle;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.SqlScalarFunction;
+import io.trino.metadata.TestingCatalogFunction;
+import io.trino.metadata.TestingCatalogFunction.BindingCountingSession;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.scalar.ChoicesSpecializedSqlScalarFunction;
 import io.trino.operator.scalar.SpecializedSqlScalarFunction;
@@ -152,6 +154,40 @@ public class TestColumnarFilterCompiler
     private static final CharVarcharCoercion CHAR_VARCHAR_COERCION = getCharVarcharCoercion(TEST_SESSION);
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
     private static final Expression FILTER = comparison(GREATER_THAN, new Reference(BIGINT, "$col_0"), new Constant(BIGINT, 2L));
+
+    @Test
+    public void testCatalogFunctionReadsItsOwnCatalogSessionProperty()
+    {
+        TestingFunctionResolution functionResolution = TestingCatalogFunction.functionResolution();
+        Expression filter = new Call(TestingCatalogFunction.EXCEEDS_MULTIPLIER, ImmutableList.of(new Reference(BIGINT, "$col_0")));
+
+        ColumnarFilter columnarFilter = functionResolution.getColumnarFilterCompiler()
+                .generateFilter(CHAR_VARCHAR_COERCION, filter, ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0))
+                .orElseThrow()
+                .get();
+
+        SourcePage page = columnarFilter.getInputChannels().getInputChannels(SourcePage.create(new Page(createLongSequenceBlock(0, 5))));
+        int[] output = new int[5];
+        BindingCountingSession session = new BindingCountingSession(TestingCatalogFunction.session());
+        // value > 3 holds only for value 4
+        assertThat(columnarFilter.filterPositionsRange(session, output, 0, 5, page)).isEqualTo(1);
+        // the session is bound once for the page
+        assertThat(session.getBindings()).isEqualTo(1);
+    }
+
+    @Test
+    public void testBuiltInFunctionDoesNotBindSession()
+    {
+        ColumnarFilter columnarFilter = TestingCatalogFunction.functionResolution().getColumnarFilterCompiler()
+                .generateFilter(CHAR_VARCHAR_COERCION, FILTER, ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0))
+                .orElseThrow()
+                .get();
+
+        SourcePage page = columnarFilter.getInputChannels().getInputChannels(SourcePage.create(new Page(createLongSequenceBlock(0, 5))));
+        BindingCountingSession session = new BindingCountingSession(TestingCatalogFunction.session());
+        assertThat(columnarFilter.filterPositionsRange(session, new int[5], 0, 5, page)).isEqualTo(2);
+        assertThat(session.getBindings()).isEqualTo(0);
+    }
 
     @Test
     public void testCache()
