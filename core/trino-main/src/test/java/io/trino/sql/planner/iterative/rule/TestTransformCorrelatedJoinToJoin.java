@@ -14,15 +14,21 @@
 package io.trino.sql.planner.iterative.rule;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.spi.type.Type;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
+import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
+import io.trino.sql.planner.plan.AggregationNode;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinType;
+import io.trino.sql.planner.plan.PlanNode;
 import org.junit.jupiter.api.Test;
 
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
@@ -31,9 +37,11 @@ import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 
 public class TestTransformCorrelatedJoinToJoin
         extends BaseRuleTest
@@ -148,6 +156,36 @@ public class TestTransformCorrelatedJoinToJoin
                                         filter(
                                                 TRUE,
                                                 values("b")))));
+    }
+
+    @Test
+    public void testCollatedEqualityDoesNotAliasSymbols()
+    {
+        // under unicode_ci an outer 'A' matches an inner 'a', but the aggregation must still see 'A'
+        Type collated = VARCHAR.withCollation(collationRegistry().getCollation("unicode_ci"));
+        tester().assertThat(new TransformCorrelatedJoinToJoin(tester().getPlannerContext()))
+                .on(p -> correlatedAggregationOfOuterSymbol(p, collated))
+                .doesNotFire();
+        tester().assertThat(new TransformCorrelatedJoinToJoin(tester().getPlannerContext()))
+                .on(p -> correlatedAggregationOfOuterSymbol(p, VARCHAR))
+                .matches(join(JoinType.INNER, builder -> builder
+                        .filter(comparison(EQUAL, new Reference(VARCHAR, "a"), new Reference(VARCHAR, "corr")))
+                        .left(values("corr"))
+                        .right(node(AggregationNode.class, node(FilterNode.class, values("a", "b"))))));
+    }
+
+    private static PlanNode correlatedAggregationOfOuterSymbol(PlanBuilder p, Type type)
+    {
+        Symbol corr = p.symbol("corr", type);
+        Symbol a = p.symbol("a", type);
+        Symbol b = p.symbol("b");
+        return p.correlatedJoin(
+                ImmutableList.of(corr),
+                p.values(corr),
+                p.aggregation(ab -> ab
+                        .source(p.filter(comparison(EQUAL, a.toSymbolReference(), corr.toSymbolReference()), p.values(a, b)))
+                        .addAggregation(p.symbol("value", type), PlanBuilder.aggregation("arbitrary", ImmutableList.of(corr.toSymbolReference())), ImmutableList.of(type))
+                        .singleGroupingSet(b)));
     }
 
     @Test

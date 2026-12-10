@@ -19,10 +19,12 @@ import io.trino.Session;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.expression.ConnectorExpression;
+import io.trino.spi.expression.Variable;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.RowType;
+import io.trino.spi.type.Type;
 import io.trino.sql.ir.Bind;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
@@ -39,18 +41,22 @@ import org.junit.jupiter.api.Test;
 import java.util.Map;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.operator.scalar.ArrayTransformFunction.ARRAY_TRANSFORM_NAME;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.IrExpressions.between;
 import static io.trino.sql.ir.IrExpressions.nullIf;
+import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.ConnectorExpressionTranslator.translate;
 import static io.trino.sql.planner.PartialTranslator.extractPartialTranslations;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestPartialTranslator
@@ -99,6 +105,18 @@ public class TestPartialTranslator
                                 new Call(ADD_BIGINT, ImmutableList.of(argument.toSymbolReference(), new Constant(BIGINT, 1L))))));
 
         assertFullTranslation(transform);
+    }
+
+    @Test
+    public void testCollatedComparisonRequestsItsColumn()
+    {
+        // the engine evaluates a collated comparison, so the connector supplies its column
+        Type collated = VARCHAR.withCollation(collationRegistry().getCollation("unicode_ci"));
+        Reference name = new Reference(collated, "name");
+        Expression comparison = comparison(EQUAL, name, new Constant(collated, utf8Slice("alice")));
+
+        assertThat(extractPartialTranslations(comparison, TEST_SESSION))
+                .containsExactly(Map.entry(NodeRef.of(name), new Variable("name", collated)));
     }
 
     @Test

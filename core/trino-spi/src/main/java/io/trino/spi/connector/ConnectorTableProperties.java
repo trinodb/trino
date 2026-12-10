@@ -21,6 +21,12 @@ import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
 
+/// The layout properties of a table. A partitioning, grouping, or ordering reported on a column
+/// of a collated character string type holds under the column's collation: strings equal under
+/// it are in the same partition or group, and are ordered by it. This applies to any connector
+/// that exposes collated columns, including one that only reads them. A layout computed from
+/// the bytes of collated strings must not be reported, so that the engine adds the exchanges and
+/// sorts the collation needs.
 public class ConnectorTableProperties
 {
     private final TupleDomain<ColumnHandle> predicate;

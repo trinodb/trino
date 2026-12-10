@@ -1046,12 +1046,25 @@ public final class IcebergUtil
         AtomicInteger nextFieldId = new AtomicInteger(1);
         for (ViewColumn column : columns) {
             Type trinoType = typeManager.fromPersistedSqlType(column.getType().getId());
+            if (containsCollatedString(trinoType)) {
+                // an Iceberg string has no collation, so reading the view back would compare the
+                // column under another rule than the view's query
+                throw new TrinoException(NOT_SUPPORTED, "View column %s has a collated type, which this catalog cannot store: %s".formatted(column.getName(), trinoType.getDisplayName()));
+            }
             org.apache.iceberg.types.Type type = toIcebergTypeForNewColumn(trinoType, nextFieldId);
             NestedField field = NestedField.required(nextFieldId.getAndIncrement(), column.getName(), type, column.getComment().orElse(null));
             icebergColumns.add(field);
         }
         org.apache.iceberg.types.Type icebergSchema = StructType.of(icebergColumns);
         return new Schema(icebergSchema.asStructType().fields());
+    }
+
+    private static boolean containsCollatedString(Type type)
+    {
+        if (type instanceof VarcharType varchar) {
+            return !varchar.getCollation().isDefault();
+        }
+        return type.getTypeParameters().stream().anyMatch(IcebergUtil::containsCollatedString);
     }
 
     public static List<ViewColumn> viewColumnsFromSchema(TypeManager typeManager, Schema schema)

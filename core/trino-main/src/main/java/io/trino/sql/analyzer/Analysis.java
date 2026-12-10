@@ -96,6 +96,7 @@ import io.trino.sql.tree.Table;
 import io.trino.sql.tree.TableFunctionInvocation;
 import io.trino.sql.tree.UniquePredicate;
 import io.trino.sql.tree.Unnest;
+import io.trino.sql.tree.WhenClause;
 import io.trino.sql.tree.WindowFrame;
 import io.trino.sql.tree.WindowOperation;
 import io.trino.transaction.TransactionId;
@@ -224,6 +225,11 @@ public class Analysis
     private final Map<NodeRef<Expression>, Type> types = new LinkedHashMap<>();
     private final Map<NodeRef<Expression>, Type> coercions = new LinkedHashMap<>();
     private final Map<NodeRef<NullIfExpression>, Type> nullIfComparisonTypes = new LinkedHashMap<>();
+    private final Map<NodeRef<WhenClause>, Type> caseOperandComparisonTypes = new LinkedHashMap<>();
+    private final Map<NodeRef<Expression>, Type> pivotColumnComparisonTypes = new LinkedHashMap<>();
+    private final Map<NodeRef<Expression>, Type> betweenOperandComparisonTypes = new LinkedHashMap<>();
+    private final Set<NodeRef<Expression>> uncollatedExpressions = new LinkedHashSet<>();
+    private final Map<NodeRef<Expression>, CollationSemantics.CollationShape> fieldCollations = new LinkedHashMap<>();
 
     private final Map<NodeRef<Expression>, Type> sortKeyCoercionsForFrameBoundCalculation = new LinkedHashMap<>();
     private final Map<NodeRef<Expression>, Type> sortKeyCoercionsForFrameBoundComparison = new LinkedHashMap<>();
@@ -808,6 +814,30 @@ public class Analysis
         this.sortKeyCoercionsForFrameBoundComparison.putAll(sortKeyCoercionsForFrameBoundComparison);
     }
 
+    public void addFieldCollations(Map<NodeRef<Expression>, CollationSemantics.CollationShape> collations)
+    {
+        fieldCollations.putAll(collations);
+    }
+
+    /// The derivations an expression gives the strings of a relation field when they are not
+    /// implicit from the expression's type.
+    public Optional<CollationSemantics.CollationShape> getFieldCollation(Expression expression)
+    {
+        return Optional.ofNullable(fieldCollations.get(NodeRef.of(expression)));
+    }
+
+    public void addUncollatedExpressions(Set<NodeRef<Expression>> expressions)
+    {
+        uncollatedExpressions.addAll(expressions);
+    }
+
+    /// Whether a character string expression has no collation because it combines different
+    /// implicit collations, so that it cannot be compared, grouped, or ordered.
+    public boolean isUncollated(Expression expression)
+    {
+        return uncollatedExpressions.contains(NodeRef.of(expression));
+    }
+
     public void addNullIfComparisonTypes(Map<NodeRef<NullIfExpression>, Type> types)
     {
         this.nullIfComparisonTypes.putAll(types);
@@ -816,6 +846,42 @@ public class Analysis
     public Type getNullIfComparisonType(NullIfExpression expression)
     {
         return nullIfComparisonTypes.get(NodeRef.of(expression));
+    }
+
+    public void addCaseOperandComparisonTypes(Map<NodeRef<WhenClause>, Type> types)
+    {
+        this.caseOperandComparisonTypes.putAll(types);
+    }
+
+    /// The type a simple `CASE` operand is compared at in a `WHEN` clause, when the clause
+    /// compares under a different collation from the operand's.
+    public Optional<Type> getCaseOperandComparisonType(WhenClause clause)
+    {
+        return Optional.ofNullable(caseOperandComparisonTypes.get(NodeRef.of(clause)));
+    }
+
+    public void addPivotColumnComparisonType(Expression pivotValue, Type type)
+    {
+        pivotColumnComparisonTypes.put(NodeRef.of(pivotValue), type);
+    }
+
+    /// The type a pivot column is compared at with a pivot value, when the comparison uses a
+    /// different collation from the column's.
+    public Optional<Type> getPivotColumnComparisonType(Expression pivotValue)
+    {
+        return Optional.ofNullable(pivotColumnComparisonTypes.get(NodeRef.of(pivotValue)));
+    }
+
+    public void addBetweenOperandComparisonTypes(Map<NodeRef<Expression>, Type> types)
+    {
+        this.betweenOperandComparisonTypes.putAll(types);
+    }
+
+    /// The type a `BETWEEN` operand is compared at with one of its bounds, when that comparison
+    /// uses a different collation from the operand's.
+    public Optional<Type> getBetweenOperandComparisonType(Expression bound)
+    {
+        return Optional.ofNullable(betweenOperandComparisonTypes.get(NodeRef.of(bound)));
     }
 
     public Type getSortKeyCoercionForFrameBoundCalculation(Expression frameOffset)

@@ -119,6 +119,7 @@ import static io.trino.type.JoniRegexpType.JONI_REGEXP;
 import static io.trino.type.JsonPathType.JSON_PATH;
 import static io.trino.type.LikeFunctions.likePattern;
 import static io.trino.type.LikePatternType.LIKE_PATTERN;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -137,6 +138,8 @@ public class TestConnectorExpressionTranslator
     private static final ResolvedFunction NEGATION_DOUBLE = FUNCTIONS.resolveOperator(OperatorType.NEGATION, ImmutableList.of(DOUBLE));
     private static final ResolvedFunction TRANSFORM_BIGINT = FUNCTIONS.resolveFunction(ARRAY_TRANSFORM_NAME, fromTypes(BIGINT_ARRAY_TYPE, BIGINT_TO_BIGINT));
 
+    private static final Type UNICODE_CI_TYPE = VARCHAR_TYPE.withCollation(collationRegistry().getCollation("unicode_ci"));
+
     private static final Map<Symbol, Type> symbols = ImmutableMap.<Symbol, Type>builder()
             .put(new Symbol(BIGINT, "bigint_symbol"), BIGINT)
             .put(new Symbol(BIGINT_ARRAY_TYPE, "array_bigint_symbol"), BIGINT_ARRAY_TYPE)
@@ -144,6 +147,7 @@ public class TestConnectorExpressionTranslator
             .put(new Symbol(DOUBLE, "double_symbol_2"), DOUBLE)
             .put(new Symbol(ROW_TYPE, "row_symbol_1"), ROW_TYPE)
             .put(new Symbol(VARCHAR_TYPE, "varchar_symbol_1"), VARCHAR_TYPE)
+            .put(new Symbol(UNICODE_CI_TYPE, "ci_symbol_1"), UNICODE_CI_TYPE)
             .put(new Symbol(createCharType(5), "char_symbol_1"), createCharType(5))
             .put(new Symbol(BOOLEAN, "boolean_symbol_1"), BOOLEAN)
             .buildOrThrow();
@@ -473,6 +477,72 @@ public class TestConnectorExpressionTranslator
                         VARCHAR_TYPE,
                         CAST_FUNCTION_NAME,
                         List.of(new Variable("varchar_symbol_1", VARCHAR_TYPE))));
+    }
+
+    @Test
+    public void testCollatedExpressionsAreNotTranslated()
+    {
+        // a connector compares strings by its own rules, so collated strings are evaluated by the engine
+        Type collated = VARCHAR_TYPE.withCollation(collationRegistry().getCollation("unicode_ci"));
+        Reference value = new Reference(VARCHAR_TYPE, "varchar_symbol_1");
+        assertTranslationToConnectorExpression(TEST_SESSION, new Cast(value, collated), Optional.empty());
+        assertTranslationToConnectorExpression(TEST_SESSION, comparison(ComparisonOperator.EQUAL, new Cast(value, collated), new Constant(collated, utf8Slice("a"))), Optional.empty());
+        assertTranslationToConnectorExpression(TEST_SESSION, new IsNull(new Cast(value, collated)), Optional.empty());
+        // a bare collated column compares nothing, so the connector can supply it
+        assertTranslationToConnectorExpression(TEST_SESSION, new Reference(collated, "name"), Optional.of(new Variable("name", collated)));
+    }
+
+    @Test
+    public void testCollatedPredicatesForOptedInConnectors()
+    {
+        // a connector with COLLATED_PREDICATES receives comparisons whose operands have the
+        // comparison's collated type: columns, constants, and casts to the collated type
+        Reference ci = new Reference(UNICODE_CI_TYPE, "ci_symbol_1");
+        Reference plain = new Reference(VARCHAR_TYPE, "varchar_symbol_1");
+        Constant a = new Constant(UNICODE_CI_TYPE, utf8Slice("a"));
+        Constant b = new Constant(UNICODE_CI_TYPE, utf8Slice("b"));
+        Variable ciVariable = new Variable("ci_symbol_1", UNICODE_CI_TYPE);
+        io.trino.spi.expression.Constant aConstant = new io.trino.spi.expression.Constant(utf8Slice("a"), UNICODE_CI_TYPE);
+        io.trino.spi.expression.Constant bConstant = new io.trino.spi.expression.Constant(utf8Slice("b"), UNICODE_CI_TYPE);
+
+        assertCollatedTranslationRoundTrips(
+                comparison(ComparisonOperator.EQUAL, ci, a),
+                new io.trino.spi.expression.Call(BOOLEAN, StandardFunctions.EQUAL_OPERATOR_FUNCTION_NAME, List.of(ciVariable, aConstant)));
+        assertCollatedTranslationRoundTrips(
+                comparison(ComparisonOperator.LESS_THAN, new Cast(plain, UNICODE_CI_TYPE), a),
+                new io.trino.spi.expression.Call(BOOLEAN, StandardFunctions.LESS_THAN_OPERATOR_FUNCTION_NAME, List.of(
+                        new io.trino.spi.expression.Call(UNICODE_CI_TYPE, CAST_FUNCTION_NAME, List.of(new Variable("varchar_symbol_1", VARCHAR_TYPE))),
+                        aConstant)));
+        assertCollatedTranslationRoundTrips(
+                comparison(ComparisonOperator.IDENTICAL, ci, a),
+                new io.trino.spi.expression.Call(BOOLEAN, StandardFunctions.IDENTICAL_OPERATOR_FUNCTION_NAME, List.of(ciVariable, aConstant)));
+        assertCollatedTranslationRoundTrips(
+                new In(ci, List.of(a, b)),
+                new io.trino.spi.expression.Call(BOOLEAN, StandardFunctions.IN_PREDICATE_FUNCTION_NAME, List.of(
+                        ciVariable,
+                        new io.trino.spi.expression.Call(new ArrayType(UNICODE_CI_TYPE), ARRAY_CONSTRUCTOR_FUNCTION_NAME, List.of(aConstant, bConstant)))));
+
+        // other expressions over collated strings are evaluated by the engine
+        assertCollatedTranslation(new IsNull(ci), Optional.empty());
+        // a cast of a computation is not a column, so lower(c) COLLATE unicode_ci = 'a' stays with the engine
+        Call lower = new Call(FUNCTIONS.resolveFunction("lower", fromTypes(VARCHAR_TYPE)), List.of(plain));
+        assertCollatedTranslation(comparison(ComparisonOperator.EQUAL, new Cast(lower, UNICODE_CI_TYPE), a), Optional.empty());
+        assertCollatedTranslation(comparison(ComparisonOperator.EQUAL, new Coalesce(ci, a), a), Optional.empty());
+        // and no collated predicate reaches a connector without the capability
+        assertTranslationToConnectorExpression(TEST_SESSION, comparison(ComparisonOperator.EQUAL, ci, a), Optional.empty());
+        assertTranslationToConnectorExpression(TEST_SESSION, new In(ci, List.of(a, b)), Optional.empty());
+    }
+
+    private void assertCollatedTranslationRoundTrips(Expression expression, ConnectorExpression connectorExpression)
+    {
+        assertCollatedTranslation(expression, Optional.of(connectorExpression));
+        assertTranslationFromConnectorExpression(TEST_SESSION, connectorExpression, expression);
+    }
+
+    private static void assertCollatedTranslation(Expression expression, Optional<ConnectorExpression> connectorExpression)
+    {
+        assertThat(new ConnectorExpressionTranslator.SqlToConnectorExpressionTranslator(TEST_SESSION, true).process(expression))
+                .isEqualTo(connectorExpression);
     }
 
     @Test

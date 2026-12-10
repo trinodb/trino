@@ -33,6 +33,8 @@ import io.trino.sql.tree.CaseStatement;
 import io.trino.sql.tree.CaseStatementWhenClause;
 import io.trino.sql.tree.Cast;
 import io.trino.sql.tree.CoalesceExpression;
+import io.trino.sql.tree.CollateExpression;
+import io.trino.sql.tree.CollationFor;
 import io.trino.sql.tree.ColumnDefinition;
 import io.trino.sql.tree.ColumnPosition;
 import io.trino.sql.tree.Comment;
@@ -198,6 +200,7 @@ import io.trino.sql.tree.Select;
 import io.trino.sql.tree.SelectItem;
 import io.trino.sql.tree.SessionProperty;
 import io.trino.sql.tree.SetAuthorizationStatement;
+import io.trino.sql.tree.SetCollation;
 import io.trino.sql.tree.SetColumnType;
 import io.trino.sql.tree.SetDefaultValue;
 import io.trino.sql.tree.SetPath;
@@ -208,6 +211,7 @@ import io.trino.sql.tree.SetSessionAuthorization;
 import io.trino.sql.tree.SetTimeZone;
 import io.trino.sql.tree.ShowBranches;
 import io.trino.sql.tree.ShowCatalogs;
+import io.trino.sql.tree.ShowCollations;
 import io.trino.sql.tree.ShowColumns;
 import io.trino.sql.tree.ShowCreate;
 import io.trino.sql.tree.ShowFunctions;
@@ -324,6 +328,8 @@ public final class SqlFormatter
                 case AssignmentStatement node -> visitAssignmentStatement(node, context);
                 case AtLocal node -> visitExpression(node, context);
                 case AtTimeZone node -> visitExpression(node, context);
+                case CollateExpression node -> visitExpression(node, context);
+                case CollationFor node -> visitExpression(node, context);
                 case Call node -> visitCall(node, context);
                 case CallArgument node -> visitCallArgument(node);
                 case CaseStatement node -> visitCaseStatement(node, context);
@@ -478,8 +484,10 @@ public final class SqlFormatter
                 case SetSession node -> visitSetSession(node);
                 case SetSessionAuthorization node -> visitSetSessionAuthorization(node);
                 case SetTimeZone node -> visitSetTimeZone(node);
+                case SetCollation node -> visitSetCollation(node);
                 case ShowBranches node -> visitShowBranches(node);
                 case ShowCatalogs node -> visitShowCatalogs(node);
+                case ShowCollations node -> visitShowCollations(node);
                 case ShowColumns node -> visitShowColumns(node);
                 case ShowCreate node -> visitShowCreate(node);
                 case ShowFunctions node -> visitShowFunctions(node);
@@ -1562,6 +1570,19 @@ public final class SqlFormatter
             process(node.getStatement(), indent);
         }
 
+        private void visitShowCollations(ShowCollations node)
+        {
+            builder.append("SHOW COLLATIONS");
+
+            node.getLikePattern().ifPresent(value -> builder
+                    .append(" LIKE ")
+                    .append(formatStringLiteral(value)));
+
+            node.getEscape().ifPresent(value -> builder
+                    .append(" ESCAPE ")
+                    .append(formatStringLiteral(value)));
+        }
+
         private void visitShowCatalogs(ShowCatalogs node)
         {
             builder.append("SHOW CATALOGS");
@@ -2396,6 +2417,13 @@ public final class SqlFormatter
         {
             builder.append("SET TIME ZONE ");
             builder.append(node.getTimeZone().map(SqlFormatter::formatExpression).orElse("LOCAL"));
+        }
+
+        private void visitSetCollation(SetCollation node)
+        {
+            builder.append(node.getCollation()
+                    .map(collation -> "SET COLLATION " + formatName(collation) + node.getPadAttribute().map(pad -> " " + pad.toSql()).orElse(""))
+                    .orElse("SET NO COLLATION"));
         }
 
         private void visitCreateFunction(CreateFunction node, Integer indent)

@@ -69,6 +69,7 @@ import static io.trino.sql.planner.optimizations.SymbolMapper.symbolMapper;
 import static io.trino.sql.planner.plan.AggregationNode.singleAggregation;
 import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
 import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.ROW_NUMBER;
+import static io.trino.type.collation.Collations.hasNonDefaultCollation;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
@@ -479,6 +480,11 @@ public class PlanNodeDecorrelator
 
                 Symbol left = Symbol.from(referenceLeft);
                 Symbol right = Symbol.from(referenceRight);
+                if (hasNonDefaultCollation(left.type()) || hasNonDefaultCollation(right.type())) {
+                    // strings equal under a collation need not be the same string, so one does not
+                    // stand for the other
+                    continue;
+                }
 
                 if (correlation.contains(left) && !correlation.contains(right)) {
                     mapping.put(left, right);
