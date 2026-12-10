@@ -95,6 +95,12 @@ final class PriorityQueue<T>
         return entries.isEmpty();
     }
 
+    public void clear()
+    {
+        queue.clear();
+        entries.clear();
+    }
+
     public Set<T> values()
     {
         return entries.keySet();

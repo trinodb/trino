@@ -43,7 +43,7 @@ public class TestBlockingSchedulingQueue
     public void testStartsTasksWhileSlotsAreFree()
     {
         TestingDispatcher dispatcher = new TestingDispatcher(1);
-        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1);
+        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1, List::of);
 
         queue.startGroup("G1");
         queue.enqueue("G1", "T1", 1);
@@ -62,7 +62,7 @@ public class TestBlockingSchedulingQueue
     public void testDispatchRequestStartsRunnableTask()
     {
         TestingDispatcher dispatcher = new TestingDispatcher(0);
-        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1);
+        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1, List::of);
 
         queue.startGroup("G1");
         queue.enqueue("G1", "T1", 1);
@@ -78,7 +78,7 @@ public class TestBlockingSchedulingQueue
     public void testRejectsTaskOfRemovedGroup()
     {
         TestingDispatcher dispatcher = new TestingDispatcher(1);
-        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1);
+        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1, List::of);
 
         queue.startGroup("G1");
         assertThat(queue.finishGroup("G1")).isEmpty();
@@ -96,7 +96,7 @@ public class TestBlockingSchedulingQueue
     public void testBlockedTaskStartsAfterEnqueue()
     {
         TestingDispatcher dispatcher = new TestingDispatcher(1);
-        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1);
+        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1, List::of);
 
         queue.startGroup("G1");
         queue.enqueue("G1", "T1", 1);
@@ -116,7 +116,7 @@ public class TestBlockingSchedulingQueue
     public void testFinishGroupGivesSlotToRemainingTask()
     {
         TestingDispatcher dispatcher = new TestingDispatcher(0);
-        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1);
+        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1, List::of);
 
         queue.startGroup("G1");
         queue.startGroup("G2");
@@ -134,7 +134,7 @@ public class TestBlockingSchedulingQueue
     public void testDispatchesAgainWhenStartFails()
     {
         TestingDispatcher dispatcher = new TestingDispatcher(0);
-        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1);
+        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1, List::of);
 
         queue.startGroup("G1");
         queue.enqueue("G1", "T1", 1);
@@ -151,7 +151,7 @@ public class TestBlockingSchedulingQueue
     public void testFinishAllRemovesGroups()
     {
         TestingDispatcher dispatcher = new TestingDispatcher(1);
-        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1);
+        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1, List::of);
 
         queue.startGroup("G1");
         queue.startGroup("G2");
@@ -172,7 +172,7 @@ public class TestBlockingSchedulingQueue
     public void testFailedUpdateRejectsItsTask()
     {
         TestingDispatcher dispatcher = new TestingDispatcher(1);
-        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1);
+        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1, List::of);
 
         queue.startGroup("G1");
         queue.enqueue("G1", "T1", 1);
@@ -192,7 +192,7 @@ public class TestBlockingSchedulingQueue
     public void testFailedStartRejectsItsTask()
     {
         TestingDispatcher dispatcher = new TestingDispatcher(0);
-        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1);
+        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1, List::of);
 
         queue.startGroup("G1");
         queue.enqueue("G1", "T1", 1);
@@ -226,7 +226,7 @@ public class TestBlockingSchedulingQueue
                 return super.start(task);
             }
         };
-        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1);
+        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1, List::of);
         queue.startGroup("G1");
 
         ExecutorService executor = newSingleThreadExecutor(daemonThreadsNamed("lock-holder"));
@@ -298,7 +298,7 @@ public class TestBlockingSchedulingQueue
     {
         int pendingUpdates = 200;
         TestingDispatcher dispatcher = new TestingDispatcher(1);
-        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1);
+        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1, List::of);
         queue.startGroup("G1");
 
         ExecutorService executor = newSingleThreadExecutor(daemonThreadsNamed("lock-holder"));
@@ -332,7 +332,7 @@ public class TestBlockingSchedulingQueue
             throws Exception
     {
         TestingDispatcher dispatcher = new TestingDispatcher(2);
-        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1);
+        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1, List::of);
         queue.startGroup("G1");
         queue.startGroup("G2");
         queue.enqueue("G1", "T1", 1);
@@ -385,7 +385,7 @@ public class TestBlockingSchedulingQueue
                 return started;
             }
         };
-        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1);
+        BlockingSchedulingQueue<String, String> queue = new BlockingSchedulingQueue<>(dispatcher, 1, List::of);
 
         ExecutorService executor = newFixedThreadPool(posters, daemonThreadsNamed("poster-%s"));
         try {
