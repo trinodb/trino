@@ -2851,7 +2851,7 @@ public class LocalExecutionPlanner
             Map<Symbol, Integer> buildLayout = buildSource.getLayout();
             List<Integer> buildOutputChannels = ImmutableList.copyOf(getChannelsForSymbols(buildOutputSymbols, buildLayout));
             Function<Symbol, OptionalInt> buildChannelGetter = channelGetter(buildSource);
-            OptionalInt buildChannel = buildChannelGetter.apply(buildSymbol);
+            int geometryChannel = buildChannelGetter.apply(buildSymbol).orElseThrow();
             OptionalInt radiusChannel = radiusSymbol.map(buildChannelGetter)
                     .orElse(OptionalInt.empty());
 
@@ -2865,12 +2865,19 @@ public class LocalExecutionPlanner
                     .map(buildChannelGetter)
                     .orElse(OptionalInt.empty());
 
+            boolean filterReadsGeometry = joinFilter.map(SymbolsExtractor::extractUnique).orElse(ImmutableSet.of()).stream()
+                    .filter(buildLayout::containsKey)
+                    .map(buildLayout::get)
+                    .anyMatch(channel -> channel == geometryChannel);
+            boolean discardGeometryBlocks = !buildOutputChannels.contains(geometryChannel) && !filterReadsGeometry;
+
             SpatialIndexBuilderOperatorFactory builderOperatorFactory = new SpatialIndexBuilderOperatorFactory(
                     buildContext.getNextOperatorId(),
                     node.getId(),
                     buildSource.getTypes(),
                     buildOutputChannels,
-                    buildChannel.orElseThrow(),
+                    geometryChannel,
+                    discardGeometryBlocks,
                     radiusChannel,
                     constantRadius,
                     partitionChannel,
