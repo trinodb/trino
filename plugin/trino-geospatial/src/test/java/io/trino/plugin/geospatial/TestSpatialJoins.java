@@ -14,14 +14,24 @@
 package io.trino.plugin.geospatial;
 
 import io.trino.Session;
+import io.trino.plugin.hive.HiveTableHandle;
 import io.trino.plugin.hive.TestingHivePlugin;
+import io.trino.sql.planner.Plan;
+import io.trino.sql.planner.plan.SpatialJoinNode;
+import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.query.QueryAssertions;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.SPATIAL_PARTITIONING_TABLE_NAME;
+import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.AUTOMATIC;
+import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -94,6 +104,49 @@ public class TestSpatialJoins
                 .setSystemProperty(SPATIAL_PARTITIONING_TABLE_NAME, "contains_partitioning")
                 .build();
         testSpatialJoinContains(session);
+    }
+
+    @Test
+    public void testSpatialJoinWithLargerRightSide()
+    {
+        assertUpdate("CREATE TABLE larger_right_points AS SELECT * FROM (" + POINTS_SQL + ") AS t (latitude, longitude, name, id)", 4);
+        assertUpdate("CREATE TABLE larger_right_polygons AS SELECT * FROM (" + POLYGONS_SQL + ") AS t (wkt, name, id)", 6);
+
+        Session session = Session.builder(getSession())
+                .setSystemProperty(JOIN_DISTRIBUTION_TYPE, AUTOMATIC.name())
+                .build();
+
+        assertQuery(
+                session,
+                "SELECT b.name, a.name " +
+                        "FROM larger_right_points a, larger_right_polygons b " +
+                        "WHERE ST_Contains(ST_GeometryFromText(wkt), ST_Point(longitude, latitude))",
+                "VALUES ('a', 'x'), ('b', 'y'), ('c', 'y'), ('d', 'z')",
+                plan -> assertBuildSideTable(plan, "larger_right_points"));
+
+        assertQuery(
+                session,
+                "SELECT a.name, b.id, a.id, b.name " +
+                        "FROM larger_right_points a JOIN larger_right_polygons b " +
+                        "ON ST_Within(ST_Point(longitude, latitude), ST_GeometryFromText(wkt))",
+                "VALUES ('x', 1, 1, 'a'), ('y', 2, 2, 'b'), ('y', 3, 2, 'c'), ('z', 4, 3, 'd')",
+                plan -> assertBuildSideTable(plan, "larger_right_points"));
+
+        assertUpdate("DROP TABLE larger_right_points");
+        assertUpdate("DROP TABLE larger_right_polygons");
+    }
+
+    private static void assertBuildSideTable(Plan plan, String tableName)
+    {
+        SpatialJoinNode join = (SpatialJoinNode) searchFrom(plan.getRoot())
+                .where(SpatialJoinNode.class::isInstance)
+                .findOnlyElement();
+        List<String> buildTables = searchFrom(join.getRight())
+                .where(TableScanNode.class::isInstance)
+                .findAll().stream()
+                .map(node -> ((HiveTableHandle) ((TableScanNode) node).getTable().connectorHandle()).getTableName())
+                .collect(toImmutableList());
+        assertThat(buildTables).containsExactly(tableName);
     }
 
     private void testSpatialJoinContains(Session session)
