@@ -16,6 +16,7 @@ package io.trino.metadata;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ArrayListMultimap;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
 import io.airlift.json.JsonCodec;
@@ -23,6 +24,7 @@ import io.airlift.json.JsonCodecFactory;
 import io.airlift.json.JsonMapperProvider;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.BeanDescription;
 import tools.jackson.databind.SerializationConfig;
 import tools.jackson.databind.exc.InvalidDefinitionException;
@@ -67,6 +69,23 @@ public class TestAbstractTypedJacksonModule
 
         assertThat(serialization.toJson(mapper, Handle.class, new TestHandle("table"))).isEqualTo("{\"@type\":\"test\",\"name\":\"table\"}");
         assertThat(mapper.writeValueAsString(new TestBean("bean"))).isEqualTo("{\"name\":\"bean\"}");
+    }
+
+    @ParameterizedTest
+    @EnumSource(Serialization.class)
+    public void testTypeIdWrittenForListElements(Serialization serialization)
+    {
+        JsonMapper mapper = new JsonMapperProvider()
+                .withModules(ImmutableSet.of(new TestHandleModule()))
+                .get();
+
+        List<Handle> handles = ImmutableList.of(new TestHandle("table"));
+        String json = "[{\"@type\":\"test\",\"name\":\"table\"}]";
+
+        var listOfHandles = new TypeReference<List<Handle>>() {};
+        assertThat(serialization.toJson(mapper, listOfHandles.getType(), handles))
+                .isEqualTo(json);
+        assertThat(mapper.readValue(json, listOfHandles)).isEqualTo(handles);
     }
 
     @ParameterizedTest
