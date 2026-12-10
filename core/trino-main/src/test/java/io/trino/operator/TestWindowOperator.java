@@ -19,6 +19,7 @@ import io.airlift.units.DataSize;
 import io.trino.ExceededMemoryLimitException;
 import io.trino.RowPagesBuilder;
 import io.trino.operator.WindowOperator.WindowOperatorFactory;
+import io.trino.operator.window.AggregateWindowFunction;
 import io.trino.operator.window.FirstValueFunction;
 import io.trino.operator.window.FrameInfo;
 import io.trino.operator.window.LagFunction;
@@ -30,7 +31,12 @@ import io.trino.operator.window.ReflectionWindowFunctionSupplier;
 import io.trino.operator.window.RegularPartitionerSupplier;
 import io.trino.operator.window.RowNumberFunction;
 import io.trino.spi.Page;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.function.WindowAccumulator;
+import io.trino.spi.function.WindowFunction;
+import io.trino.spi.function.WindowFunctionSupplier;
+import io.trino.spi.function.WindowIndex;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.SpillerFactory;
@@ -47,6 +53,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.units.DataSize.succinctBytes;
@@ -62,10 +71,12 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
 import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
 import static io.trino.sql.planner.plan.WindowFrameType.RANGE;
+import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
 import static io.trino.testing.MaterializedResult.resultBuilder;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
 import static java.lang.String.format;
@@ -81,6 +92,7 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 public class TestWindowOperator
 {
     private static final TypeOperators TYPE_OPERATORS_CACHE = new TypeOperators();
+    private static final long ACCUMULATOR_BYTES_PER_POSITION = 100;
     private static final FrameInfo UNBOUNDED_FRAME = new FrameInfo(RANGE, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), NO_OTHERS);
 
     public static final List<WindowFunctionDefinition> ROW_NUMBER = ImmutableList.of(
@@ -429,6 +441,118 @@ public class TestWindowOperator
         })
                 .isInstanceOf(ExceededMemoryLimitException.class)
                 .hasMessageMatching("Query exceeded per-node memory limit of 10B.*");
+    }
+
+    @Test
+    public void testWindowAccumulatorMemoryIsReserved()
+            throws Exception
+    {
+        FrameInfo growingFrame = new FrameInfo(ROWS, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), NO_OTHERS);
+        for (FrameInfo frame : ImmutableList.of(growingFrame, UNBOUNDED_FRAME)) {
+            assertThat(measureAccumulatorReservation(frame, 50_000).growthDuringInput()).isPositive();
+        }
+
+        int positions = 5_000;
+        long baseline = measureAccumulatorReservation(ROW_NUMBER.getFirst(), positions).peak();
+        assertThat(measureAccumulatorReservation(UNBOUNDED_FRAME, positions).peak() - baseline)
+                .isGreaterThanOrEqualTo(positions * ACCUMULATOR_BYTES_PER_POSITION);
+    }
+
+    private record AccumulatorReservation(long growthDuringInput, long peak) {}
+
+    private AccumulatorReservation measureAccumulatorReservation(FrameInfo frame, int positions)
+            throws Exception
+    {
+        AtomicReference<OperatorContext> operatorContext = new AtomicReference<>();
+        AtomicLong firstReservation = new AtomicLong(-1);
+        AtomicLong maxReservation = new AtomicLong();
+        Runnable recordReservation = () -> {
+            long bytes = operatorContext.get().aggregateUserMemoryContext().getBytes();
+            firstReservation.compareAndSet(-1, bytes);
+            maxReservation.accumulateAndGet(bytes, Math::max);
+        };
+        WindowFunctionSupplier supplier = new WindowFunctionSupplier()
+        {
+            @Override
+            public WindowFunction createWindowFunction(boolean ignoreNulls, List<Supplier<Object>> lambdaProviders)
+            {
+                return new AggregateWindowFunction(() -> new SizedWindowAccumulator(recordReservation), false);
+            }
+
+            @Override
+            public List<Class<?>> getLambdaInterfaces()
+            {
+                return ImmutableList.of();
+            }
+        };
+        AccumulatorReservation reservation = measureAccumulatorReservation(window(supplier, BIGINT, frame, false, ImmutableList.of(), 0), positions, operatorContext);
+        return new AccumulatorReservation(maxReservation.get() - firstReservation.get(), reservation.peak());
+    }
+
+    private AccumulatorReservation measureAccumulatorReservation(WindowFunctionDefinition function, int positions)
+            throws Exception
+    {
+        return measureAccumulatorReservation(function, positions, new AtomicReference<>());
+    }
+
+    private AccumulatorReservation measureAccumulatorReservation(WindowFunctionDefinition function, int positions, AtomicReference<OperatorContext> operatorContext)
+            throws Exception
+    {
+        RowPagesBuilder input = rowPagesBuilder(BIGINT);
+        for (int start = 0; start < positions; start += 1_000) {
+            input.addSequencePage(1_000, start);
+        }
+        WindowOperatorFactory operatorFactory = createFactoryUnbounded(
+                ImmutableList.of(BIGINT),
+                Ints.asList(0),
+                ImmutableList.of(function),
+                Ints.asList(),
+                Ints.asList(0),
+                ImmutableList.of(SortOrder.ASC_NULLS_LAST),
+                new DummySpillerFactory(),
+                false);
+        try (Operator operator = operatorFactory.createOperator(createDriverContext())) {
+            operatorContext.set(operator.getOperatorContext());
+            toPages(operator, input.build().iterator());
+            return new AccumulatorReservation(0, operator.getOperatorContext().getOperatorStats().getPeakUserMemoryReservation().toBytes());
+        }
+    }
+
+    private static class SizedWindowAccumulator
+            implements WindowAccumulator
+    {
+        private final Runnable onInput;
+        private long positions;
+
+        SizedWindowAccumulator(Runnable onInput)
+        {
+            this.onInput = onInput;
+        }
+
+        @Override
+        public long getEstimatedSize()
+        {
+            return positions * ACCUMULATOR_BYTES_PER_POSITION;
+        }
+
+        @Override
+        public WindowAccumulator copy()
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void addInput(WindowIndex index, int startPosition, int endPosition)
+        {
+            onInput.run();
+            positions += endPosition - startPosition + 1;
+        }
+
+        @Override
+        public void output(BlockBuilder blockBuilder)
+        {
+            BIGINT.writeLong(blockBuilder, positions);
+        }
     }
 
     @Test

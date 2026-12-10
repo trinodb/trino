@@ -84,7 +84,7 @@ public class OrderedWindowAccumulator
     @Override
     public long getEstimatedSize()
     {
-        return delegate.getEstimatedSize() + initialDelegate.getEstimatedSize() + pagesIndex.getEstimatedSize().toBytes() + pageBuilder.getRetainedSizeInBytes();
+        return delegate.getEstimatedSize() + pagesIndex.getEstimatedSize().toBytes() + pageBuilder.getRetainedSizeInBytes();
     }
 
     @Override
