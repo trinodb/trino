@@ -17,6 +17,9 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.Descriptors.EnumValueDescriptor;
 import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.DynamicMessage;
+import com.google.protobuf.InvalidProtocolBufferException;
+import com.google.protobuf.Message;
+import com.google.protobuf.util.JsonFormat;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.decoder.FieldValueProvider;
@@ -56,6 +59,9 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.decoder.DecoderErrorCode.DECODER_CONVERSION_NOT_SUPPORTED;
+import static io.trino.decoder.protobuf.ProtobufUtils.isJsonMessageType;
+import static io.trino.decoder.protobuf.ProtobufUtils.isUnsetJsonField;
+import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.block.MapValueBuilder.buildMapValue;
 import static io.trino.spi.block.RowValueBuilder.buildRowValue;
 import static io.trino.spi.type.StandardTypes.JSON;
@@ -72,6 +78,11 @@ import static java.util.Objects.requireNonNull;
 public class ProtobufValueProvider
         extends FieldValueProvider
 {
+    // Trino JSON types are expected to be sorted by key
+    private static final JsonFormat.Printer JSON_PRINTER = JsonFormat.printer()
+            .omittingInsignificantWhitespace()
+            .sortingMapKeys();
+
     @Nullable
     private final Object value;
     private final Type columnType;
@@ -156,9 +167,26 @@ public class ProtobufValueProvider
         }
 
         if (type.equals(jsonType)) {
-            return (Slice) value;
+            return getJsonText(value, type, columnName);
         }
 
+        throw new TrinoException(DECODER_CONVERSION_NOT_SUPPORTED, format("cannot decode object of '%s' as '%s' for column '%s'", value.getClass(), type, columnName));
+    }
+
+    private static Slice getJsonText(Object value, Type type, String columnName)
+    {
+        if (value instanceof Slice slice) {
+            return slice;
+        }
+        // a Struct, Value or ListValue is a JSON value, which can be a field of a message, an element of a list or a value of a map
+        if (value instanceof Message message && isJsonMessageType(message.getDescriptorForType())) {
+            try {
+                return utf8Slice(JSON_PRINTER.print(message));
+            }
+            catch (InvalidProtocolBufferException e) {
+                throw new TrinoException(GENERIC_INTERNAL_ERROR, format("Failed to print JSON from '%s' message type", message.getDescriptorForType().getFullName()), e);
+            }
+        }
         throw new TrinoException(DECODER_CONVERSION_NOT_SUPPORTED, format("cannot decode object of '%s' as '%s' for column '%s'", value.getClass(), type, columnName));
     }
 
@@ -176,7 +204,7 @@ public class ProtobufValueProvider
         }
 
         if (type.equals(jsonType)) {
-            return serializeJson(builder, value, type);
+            return serializeJson(builder, value, type, columnName);
         }
 
         serializePrimitive(builder, value, type, columnName);
@@ -305,17 +333,22 @@ public class ProtobufValueProvider
             checkState(fieldDescriptor != null, "Unknown Field %s", field.getName().get());
             serializeObject(
                     fieldBuilders.get(i),
-                    record.getField(fieldDescriptor),
+                    isUnsetJsonField(record, fieldDescriptor) ? null : record.getField(fieldDescriptor),
                     field.getType(),
                     columnName);
         }
     }
 
     @Nullable
-    private static Object serializeJson(BlockBuilder builder, Object value, Type type)
+    private static Object serializeJson(BlockBuilder builder, @Nullable Object value, Type type, String columnName)
     {
+        if (value == null) {
+            checkState(builder != null, "parent block builder is null");
+            builder.appendNull();
+            return null;
+        }
         // The decoder carries the JSON value as its canonical text; JsonType's native value is Json.
-        Json json = JsonItems.fromText((Slice) value);
+        Json json = JsonItems.fromText(getJsonText(value, type, columnName));
         if (builder != null) {
             type.writeObject(builder, json);
             return null;
