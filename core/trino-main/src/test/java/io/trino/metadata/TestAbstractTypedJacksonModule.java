@@ -18,24 +18,31 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
+import io.airlift.json.JsonCodec;
+import io.airlift.json.JsonCodecFactory;
 import io.airlift.json.JsonMapperProvider;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import tools.jackson.databind.BeanDescription;
 import tools.jackson.databind.SerializationConfig;
+import tools.jackson.databind.exc.InvalidDefinitionException;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.module.SimpleModule;
 import tools.jackson.databind.ser.BeanPropertyWriter;
 import tools.jackson.databind.ser.ValueSerializerModifier;
 
+import java.lang.reflect.Type;
 import java.util.List;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestAbstractTypedJacksonModule
 {
-    @Test
-    public void testSerializerModifiersApplyToSubtypes()
+    @ParameterizedTest
+    @EnumSource(Serialization.class)
+    public void testSerializerModifiersApplyToSubtypes(Serialization serialization)
     {
         ListMultimap<Class<?>, String> modifiers = ArrayListMultimap.create();
         JsonMapper mapper = new JsonMapperProvider()
@@ -43,26 +50,28 @@ public class TestAbstractTypedJacksonModule
                 .get();
 
         TestHandle handle = new TestHandle("table");
-        String json = mapper.writeValueAsString(handle);
+        String json = serialization.toJson(mapper, Handle.class, handle);
 
         assertThat(modifiers.get(TestHandle.class)).containsExactly("recording");
         assertThat(json).contains("\"@type\":\"test\"");
         assertThat(mapper.readValue(json, Handle.class)).isEqualTo(handle);
     }
 
-    @Test
-    public void testTypeIdOnlyWrittenForSubtypes()
+    @ParameterizedTest
+    @EnumSource(Serialization.class)
+    public void testTypeIdOnlyWrittenForSubtypes(Serialization serialization)
     {
         JsonMapper mapper = new JsonMapperProvider()
                 .withModules(ImmutableSet.of(new TestHandleModule()))
                 .get();
 
-        assertThat(mapper.writeValueAsString(new TestHandle("table"))).isEqualTo("{\"@type\":\"test\",\"name\":\"table\"}");
+        assertThat(serialization.toJson(mapper, Handle.class, new TestHandle("table"))).isEqualTo("{\"@type\":\"test\",\"name\":\"table\"}");
         assertThat(mapper.writeValueAsString(new TestBean("bean"))).isEqualTo("{\"name\":\"bean\"}");
     }
 
-    @Test
-    public void testSerializerModifiersKeepMapperOrder()
+    @ParameterizedTest
+    @EnumSource(Serialization.class)
+    public void testSerializerModifiersKeepMapperOrder(Serialization serialization)
     {
         ListMultimap<Class<?>, String> modifiers = ArrayListMultimap.create();
         JsonMapper mapper = new JsonMapperProvider()
@@ -70,14 +79,15 @@ public class TestAbstractTypedJacksonModule
                 .get();
 
         mapper.writeValueAsString(new TestBean("bean"));
-        mapper.writeValueAsString(new TestHandle("table"));
+        serialization.toJson(mapper, Handle.class, new TestHandle("table"));
 
         assertThat(modifiers.get(TestBean.class)).containsExactlyInAnyOrder("first", "second");
         assertThat(modifiers.get(TestHandle.class)).isEqualTo(modifiers.get(TestBean.class));
     }
 
-    @Test
-    public void testSerializerModifiersPerMapper()
+    @ParameterizedTest
+    @EnumSource(Serialization.class)
+    public void testSerializerModifiersPerMapper(Serialization serialization)
     {
         ListMultimap<Class<?>, String> modifiers = ArrayListMultimap.create();
         TestHandleModule handleModule = new TestHandleModule();
@@ -88,8 +98,8 @@ public class TestAbstractTypedJacksonModule
                 .withModules(ImmutableSet.of(recordingModule("right", modifiers), handleModule))
                 .get();
 
-        left.writeValueAsString(new TestHandle("table"));
-        right.writeValueAsString(new TestHandle("table"));
+        serialization.toJson(left, Handle.class, new TestHandle("table"));
+        serialization.toJson(right, Handle.class, new TestHandle("table"));
 
         assertThat(modifiers.get(TestHandle.class)).containsExactly("left", "right");
     }
@@ -105,6 +115,36 @@ public class TestAbstractTypedJacksonModule
                 return beanProperties;
             }
         });
+    }
+
+    enum Serialization
+    {
+        // Serializes the value as its runtime class
+        JSON_MAPPER {
+            @Override
+            String toJson(JsonMapper mapper, Type declaredType, Object value)
+            {
+                return mapper.writeValueAsString(value);
+            }
+        },
+        // Serializes the value as the declared type, which also applies to the elements of a declared container type
+        JSON_CODEC {
+            @Override
+            String toJson(JsonMapper mapper, Type declaredType, Object value)
+            {
+                JsonCodec<Object> codec = new JsonCodecFactory(mapper).jsonCodec(declaredType);
+                // FIXME: JsonCodec's customization by AbstractTypedJacksonModule uses wrong type to deserialize
+                //  when the declared type is an abstract base type
+                assertThatThrownBy(() -> codec.toJson(value))
+                        .cause()
+                        .isInstanceOf(InvalidDefinitionException.class)
+                        .hasMessageContaining("No serializer found for class");
+                // fallback so that the tests can proceed
+                return JSON_MAPPER.toJson(mapper, declaredType, value);
+            }
+        };
+
+        abstract String toJson(JsonMapper mapper, Type declaredType, Object value);
     }
 
     public record TestBean(String name) {}
