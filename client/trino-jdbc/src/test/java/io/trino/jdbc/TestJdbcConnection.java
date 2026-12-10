@@ -26,11 +26,14 @@ import io.trino.client.QueryStatusInfo;
 import io.trino.client.ResultRows;
 import io.trino.client.StatementClient;
 import io.trino.client.StatementStats;
+import io.trino.connector.MockConnectorFactory;
+import io.trino.connector.MockConnectorPlugin;
+import io.trino.connector.MockConnectorTableHandle;
 import io.trino.plugin.blackhole.BlackHolePlugin;
-import io.trino.plugin.hive.HivePlugin;
 import io.trino.server.security.PasswordAuthenticatorManager;
 import io.trino.server.testing.TestingTrinoServer;
 import io.trino.spi.QueryId;
+import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.ConnectorTransactionHandle;
@@ -41,6 +44,10 @@ import io.trino.spi.connector.SystemTable;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.security.AccessDeniedException;
 import io.trino.spi.security.BasicPrincipal;
+import io.trino.spi.security.PrincipalType;
+import io.trino.spi.security.RoleGrant;
+import io.trino.spi.security.SelectedRole;
+import io.trino.spi.security.TrinoPrincipal;
 import io.trino.spi.session.ResourceEstimates;
 import jakarta.annotation.Nullable;
 import org.junit.jupiter.api.AfterAll;
@@ -72,6 +79,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 
@@ -87,6 +95,8 @@ import static io.trino.client.ClientSelectedRole.Type.ROLE;
 import static io.trino.metadata.MetadataUtil.TableMetadataBuilder.tableMetadataBuilder;
 import static io.trino.server.security.jwt.JwtUtil.newJwtBuilder;
 import static io.trino.spi.connector.SystemTable.Distribution.ALL_NODES;
+import static io.trino.spi.session.PropertyMetadata.booleanProperty;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.lang.String.format;
@@ -152,24 +162,14 @@ public class TestJdbcConnection
                         .buildOrThrow())
                 .setAdditionalModule(systemTables)
                 .build();
-        server.installPlugin(new HivePlugin());
-        server.createCatalog("hive", "hive", ImmutableMap.<String, String>builder()
-                .put("hive.metastore", "file")
-                .put("hive.metastore.catalog.dir", server.getBaseDataDir().resolve("hive").toAbsolutePath().toString())
-                .put("hive.security", "sql-standard")
-                .put("fs.hadoop.enabled", "true")
-                .buildOrThrow());
+        server.installPlugin(createTestPlugin());
+        server.createCatalog("test", "test");
         server.getInstance(com.google.inject.Key.get(PasswordAuthenticatorManager.class)).setAuthenticators(TestJdbcConnection::authenticate);
         server.installPlugin(new BlackHolePlugin());
         server.createCatalog("blackhole", "blackhole", ImmutableMap.of());
 
         try (Connection connection = createConnection();
                 Statement statement = connection.createStatement()) {
-            statement.execute("SET ROLE admin IN hive");
-            statement.execute("CREATE SCHEMA default");
-            statement.execute("CREATE TABLE hive.default.dummy(a bigint)");
-
-            statement.execute("CREATE SCHEMA fruit");
             statement.execute(
                     "CREATE TABLE blackhole.default.devzero(dummy bigint) " +
                             "WITH (split_count = 100000, pages_per_split = 100000, rows_per_page = 10000)");
@@ -279,7 +279,7 @@ public class TestJdbcConnection
             throws SQLException
     {
         try (Connection connection = createConnection()) {
-            assertThat(connection.getCatalog()).isEqualTo("hive");
+            assertThat(connection.getCatalog()).isEqualTo("test");
             assertThat(connection.getSchema()).isEqualTo("default");
 
             // change schema
@@ -287,7 +287,7 @@ public class TestJdbcConnection
                 statement.execute("USE fruit");
             }
 
-            assertThat(connection.getCatalog()).isEqualTo("hive");
+            assertThat(connection.getCatalog()).isEqualTo("test");
             assertThat(connection.getSchema()).isEqualTo("fruit");
 
             // change catalog and schema
@@ -306,8 +306,8 @@ public class TestJdbcConnection
 
             // invalid schema
             try (Statement statement = connection.createStatement()) {
-                assertThatThrownBy(() -> statement.execute("USE hive.xyz"))
-                        .hasMessageEndingWith("Schema does not exist: hive.xyz");
+                assertThatThrownBy(() -> statement.execute("USE test.xyz"))
+                        .hasMessageEndingWith("Schema does not exist: test.xyz");
             }
 
             // catalog and schema are unchanged
@@ -326,7 +326,7 @@ public class TestJdbcConnection
             throws SQLException
     {
         try (Connection connection = createConnection()) {
-            assertThat(connection.getCatalog()).isEqualTo("hive");
+            assertThat(connection.getCatalog()).isEqualTo("test");
             assertThat(connection.getSchema()).isEqualTo("default");
 
             // change schema via a prepared statement (regression: USE could not be prepared)
@@ -334,7 +334,7 @@ public class TestJdbcConnection
                 statement.execute();
             }
 
-            assertThat(connection.getCatalog()).isEqualTo("hive");
+            assertThat(connection.getCatalog()).isEqualTo("test");
             assertThat(connection.getSchema()).isEqualTo("fruit");
 
             // change catalog and schema via a prepared statement
@@ -382,8 +382,7 @@ public class TestJdbcConnection
                     .contains("exchange_compression_codec|LZ4|NONE");
 
             try (Statement statement = connection.createStatement()) {
-                // setting Hive session properties requires the admin role
-                statement.execute("SET ROLE admin IN hive");
+                statement.execute("SET ROLE admin IN test");
             }
 
             for (String part : ImmutableList.of(",", "=", ":", "|", "/", "\\", "'", "\\'", "''", "\"", "\\\"", "[", "]")) {
@@ -515,11 +514,11 @@ public class TestJdbcConnection
     public void testPath()
             throws SQLException
     {
-        try (Connection connection = createConnection("path=hive.default");
+        try (Connection connection = createConnection("path=test.default");
                 Statement statement = connection.createStatement();
                 ResultSet rs = statement.executeQuery("SELECT CURRENT_PATH")) {
             assertThat(rs.next()).isTrue();
-            assertThat(rs.getString(1)).isEqualTo("hive.default");
+            assertThat(rs.getString(1)).isEqualTo("test.default");
         }
     }
 
@@ -563,9 +562,9 @@ public class TestJdbcConnection
     private void testRole(String roleParameterValue, ClientSelectedRole clientSelectedRole, Set<String> currentRoles)
             throws SQLException
     {
-        try (Connection connection = createConnection("roles=hive:" + roleParameterValue)) {
+        try (Connection connection = createConnection("roles=test:" + roleParameterValue)) {
             TrinoConnection trinoConnection = connection.unwrap(TrinoConnection.class);
-            assertThat(trinoConnection.getRoles()).isEqualTo(ImmutableMap.of("hive", clientSelectedRole));
+            assertThat(trinoConnection.getRoles()).isEqualTo(ImmutableMap.of("test", clientSelectedRole));
             assertThat(listCurrentRoles(connection)).isEqualTo(currentRoles);
         }
     }
@@ -574,14 +573,14 @@ public class TestJdbcConnection
     public void testSessionProperties()
             throws SQLException
     {
-        try (Connection connection = createConnection("roles=hive:admin&sessionProperties=hive.hive_views_legacy_translation:true;execution_policy:all-at-once")) {
+        try (Connection connection = createConnection("roles=test:admin&sessionProperties=test.test_boolean_property:true;execution_policy:all-at-once")) {
             TrinoConnection trinoConnection = connection.unwrap(TrinoConnection.class);
             assertThat(trinoConnection.getSessionProperties())
-                    .extractingByKeys("hive.hive_views_legacy_translation", "execution_policy")
+                    .extractingByKeys("test.test_boolean_property", "execution_policy")
                     .containsExactly("true", "all-at-once");
             assertThat(listSession(connection)).containsAll(ImmutableSet.of(
                     "execution_policy|all-at-once|phased",
-                    "hive.hive_views_legacy_translation|true|false"));
+                    "test.test_boolean_property|true|false"));
         }
     }
 
@@ -739,7 +738,7 @@ public class TestJdbcConnection
     public void testMixedCaseSchema()
             throws SQLException
     {
-        try (Connection conn = createConnectionCatalogSchema("hive", "DeFaUlT")) {
+        try (Connection conn = createConnectionCatalogSchema("test", "DeFaUlT")) {
             assertThat(conn.createStatement().execute("select * from dummy")).isTrue();
         }
     }
@@ -748,7 +747,7 @@ public class TestJdbcConnection
     public void testMixedCaseCatalog()
             throws SQLException
     {
-        try (Connection conn = createConnectionCatalogSchema("HiVe", "default")) {
+        try (Connection conn = createConnectionCatalogSchema("TeSt", "default")) {
             assertThat(conn.createStatement().execute("select * from dummy")).isTrue();
         }
     }
@@ -799,7 +798,7 @@ public class TestJdbcConnection
     private Connection createConnection(String extra)
             throws SQLException
     {
-        String url = format("jdbc:trino://localhost:%s/hive/default?%s", server.getHttpsAddress().getPort(), extra);
+        String url = format("jdbc:trino://localhost:%s/test/default?%s", server.getHttpsAddress().getPort(), extra);
         Properties properties = new Properties();
         properties.put("user", TEST_USER);
         properties.put("password", TEST_PASSWORD);
@@ -812,7 +811,7 @@ public class TestJdbcConnection
     private Connection createConnectionUsingInvalidHost(String extra)
             throws SQLException
     {
-        String url = format("jdbc:trino://invalidhost:%s/hive/default?%s", server.getHttpsAddress().getPort(), extra);
+        String url = format("jdbc:trino://invalidhost:%s/test/default?%s", server.getHttpsAddress().getPort(), extra);
         Properties properties = new Properties();
         properties.put("user", TEST_USER);
         properties.put("password", TEST_PASSWORD);
@@ -825,7 +824,7 @@ public class TestJdbcConnection
     private Connection createConnectionUsingInvalidPassword(String extra)
             throws SQLException
     {
-        String url = format("jdbc:trino://localhost:%s/hive/default?%s", server.getHttpsAddress().getPort(), extra);
+        String url = format("jdbc:trino://localhost:%s/test/default?%s", server.getHttpsAddress().getPort(), extra);
         Properties properties = new Properties();
         properties.put("user", TEST_USER);
         properties.put("password", "invalid_" + TEST_PASSWORD);
@@ -838,7 +837,7 @@ public class TestJdbcConnection
     private Connection createConnectionUsingAccessToken(String accessToken, String extra)
             throws SQLException
     {
-        String url = format("jdbc:trino://localhost:%s/hive/default?%s", server.getHttpsAddress().getPort(), extra);
+        String url = format("jdbc:trino://localhost:%s/test/default?%s", server.getHttpsAddress().getPort(), extra);
         Properties properties = new Properties();
         properties.put("accessToken", accessToken);
         properties.setProperty("SSL", "true");
@@ -895,7 +894,7 @@ public class TestJdbcConnection
     {
         ImmutableSet.Builder<String> builder = ImmutableSet.builder();
         try (Statement statement = connection.createStatement();
-                ResultSet rs = statement.executeQuery("SHOW CURRENT ROLES IN hive")) {
+                ResultSet rs = statement.executeQuery("SHOW CURRENT ROLES IN test")) {
             while (rs.next()) {
                 builder.add(rs.getString("role"));
             }
@@ -1168,4 +1167,55 @@ public class TestJdbcConnection
         @Override
         public void close() {}
     }
+
+    private static MockConnectorPlugin createTestPlugin()
+    {
+        SchemaTableName dummyTable = new SchemaTableName("default", "dummy");
+        Set<SchemaTableName> committedTables = ConcurrentHashMap.newKeySet();
+        committedTables.add(dummyTable);
+        Map<ConnectorTransactionHandle, Set<SchemaTableName>> pendingTables = new ConcurrentHashMap<>();
+
+        return new MockConnectorPlugin(MockConnectorFactory.builder()
+                .withName("test")
+                .withListSchemaNames(session -> ImmutableList.of("default", "fruit"))
+                .withListTables((session, schemaName) -> committedTables.stream()
+                        .filter(table -> table.getSchemaName().equals(schemaName))
+                        .map(SchemaTableName::getTableName)
+                        .collect(toImmutableList()))
+                .withGetTableHandle((session, tableName) -> tableName.equals(dummyTable) ? new MockConnectorTableHandle(tableName) : null)
+                .withGetColumns(tableName -> ImmutableList.of(new ColumnMetadata("a", BIGINT)))
+                .withSessionProperty(booleanProperty("test_boolean_property", "Test boolean property", false, false))
+                .withListRoleGrants((session, roles, grantees, limit) -> {
+                    TrinoPrincipal user = new TrinoPrincipal(PrincipalType.USER, session.getUser());
+                    return ImmutableSet.of(
+                            new RoleGrant(user, "admin", false),
+                            new RoleGrant(user, "public", false));
+                })
+                .withListEnabledRoles(session -> {
+                    Optional<SelectedRole> selectedRole = session.getIdentity().getConnectorRole();
+                    if (selectedRole.isPresent() && selectedRole.get().getType() == SelectedRole.Type.ROLE && selectedRole.get().getRole().equals(Optional.of("admin"))) {
+                        return ImmutableSet.of("public", "admin");
+                    }
+                    return ImmutableSet.of("public");
+                })
+                .withSingleStatementWritesOnly(false)
+                .withBeginTransaction(() -> {
+                    ConnectorTransactionHandle transactionHandle = new TestTransactionHandle();
+                    pendingTables.put(transactionHandle, ConcurrentHashMap.newKeySet());
+                    return transactionHandle;
+                })
+                .withCreateTable((session, transaction, tableMetadata, saveMode) ->
+                        pendingTables.computeIfAbsent(transaction, ignored -> ConcurrentHashMap.newKeySet()).add(tableMetadata.getTable()))
+                .withCommit(transaction -> {
+                    Set<SchemaTableName> created = pendingTables.remove(transaction);
+                    if (created != null) {
+                        committedTables.addAll(created);
+                    }
+                })
+                .withRollback(pendingTables::remove)
+                .build());
+    }
+
+    private static final class TestTransactionHandle
+            implements ConnectorTransactionHandle {}
 }
