@@ -53,12 +53,12 @@ public abstract class AbstractTypedJacksonModule<T>
 
     protected AbstractTypedJacksonModule(
             Class<T> baseClass,
-            Function<Object, String> nameResolver,
+            Function<? super T, String> nameResolver,
             Function<String, Class<?>> classResolver)
     {
         super(baseClass.getSimpleName() + "Module", Version.unknownVersion());
 
-        TypeIdResolver typeResolver = new InternalTypeResolver(nameResolver, classResolver);
+        TypeIdResolver typeResolver = new InternalTypeResolver(nameResolver.compose(baseClass::cast), classResolver);
 
         // Wrap the mapper-built bean serializers so the mapper's modifiers (e.g. Blackbird) still apply
         setSerializerModifier(new TypeIdSerializerModifier(baseClass, new AsPropertyTypeSerializer(typeResolver, null, TYPE_PROPERTY, null)));

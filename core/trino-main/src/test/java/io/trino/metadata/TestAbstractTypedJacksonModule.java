@@ -85,6 +85,21 @@ public class TestAbstractTypedJacksonModule
 
     @ParameterizedTest
     @EnumSource(Serialization.class)
+    public void testTypeIdWrittenForIntermediateTypes(Serialization serialization)
+    {
+        JsonMapper mapper = new JsonMapperProvider()
+                .withModules(ImmutableSet.of(new TestHandleModule()))
+                .get();
+        TestSubHandle handle = new TestSubHandle("table", "table value");
+        String json = "{\"@type\":\"sub\",\"name\":\"table\",\"value\":\"table value\"}";
+
+        assertThat(serialization.toJson(mapper, SubHandle.class, handle)).isEqualTo(json);
+        assertThat(serialization.toJson(mapper, AbstractHandle.class, handle)).isEqualTo(json);
+        assertThat(serialization.toJson(mapper, new TypeToken<List<SubHandle>>() {}.getType(), ImmutableList.of(handle))).isEqualTo("[" + json + "]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(Serialization.class)
     public void testSerializerModifiersKeepMapperOrder(Serialization serialization)
     {
         ListMultimap<Class<?>, String> modifiers = ArrayListMultimap.create();
@@ -156,9 +171,9 @@ public class TestAbstractTypedJacksonModule
 
     public record TestBean(String name) {}
 
-    public interface Handle {}
+    public sealed interface Handle {}
 
-    public static class TestHandle
+    public static final class TestHandle
             implements Handle
     {
         private final String name;
@@ -188,12 +203,60 @@ public class TestAbstractTypedJacksonModule
         }
     }
 
+    public sealed interface SubHandle
+            extends Handle {}
+
+    public abstract static sealed class AbstractHandle
+            implements Handle
+    {
+        private final String name;
+
+        protected AbstractHandle(String name)
+        {
+            this.name = requireNonNull(name, "name is null");
+        }
+
+        @JsonProperty
+        public String getName()
+        {
+            return name;
+        }
+    }
+
+    public static final class TestSubHandle
+            extends AbstractHandle
+            implements SubHandle
+    {
+        private final String value;
+
+        public TestSubHandle(String name, String value)
+        {
+            super(name);
+            this.value = requireNonNull(value, "value is null");
+        }
+
+        @JsonProperty
+        public String getValue()
+        {
+            return value;
+        }
+    }
+
     private static class TestHandleModule
             extends AbstractTypedJacksonModule<Handle>
     {
         public TestHandleModule()
         {
-            super(Handle.class, _ -> "test", _ -> TestHandle.class);
+            super(Handle.class,
+                    handle -> switch (handle) {
+                        case TestHandle _ -> "test";
+                        case SubHandle _ -> "sub";
+                    },
+                    type -> switch (type) {
+                        case "test" -> TestHandle.class;
+                        case "sub" -> SubHandle.class;
+                        default -> throw new IllegalStateException("Unknown handle type: " + type);
+                    });
         }
     }
 }
