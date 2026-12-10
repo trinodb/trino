@@ -49,6 +49,7 @@ import static com.google.protobuf.Descriptors.FieldDescriptor.JavaType.MESSAGE;
 import static com.google.protobuf.util.Timestamps.checkValid;
 import static io.trino.decoder.protobuf.ProtobufErrorCode.INVALID_TIMESTAMP;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -79,7 +80,9 @@ public class ProtobufRowEncoder
             checkArgument(columnHandle.getFormatHint() == null, "formatHint must be null");
             checkArgument(columnHandle.getDataFormat() == null, "dataFormat must be null");
 
-            checkArgument(isSupportedType(columnHandle.getType()), "Unsupported column type '%s' for column '%s'", columnHandle.getType(), columnHandle.getName());
+            if (!isSupportedType(columnHandle.getType())) {
+                throw new TrinoException(NOT_SUPPORTED, format("Unsupported column type '%s' for column '%s'", columnHandle.getType(), columnHandle.getName()));
+            }
         }
         this.descriptor = requireNonNull(descriptor, "descriptor is null");
         this.messageBuilder = DynamicMessage.newBuilder(this.descriptor);
