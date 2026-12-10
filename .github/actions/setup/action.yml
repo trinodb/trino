@@ -16,6 +16,9 @@ inputs:
   cleanup-node:
     description: "Clean up node (true/false) to increase free disk space"
     default: false # Disabled by default as it adds ~4 minutes of test runtime. Should be enabled case by case.
+  root-pom-impacted-modules:
+    description: "JSON array of module paths impacted by root pom.xml changes, used to limit GIB to them"
+    default: ''
 
 runs:
   using: composite
@@ -167,3 +170,24 @@ runs:
       - name: Display disk usage
         shell: bash
         run: df -h .
+      - name: Limit GIB to modules impacted by root pom.xml changes
+        if: ${{ inputs.root-pom-impacted-modules != '' }}
+        shell: bash
+        env:
+          MODULES: ${{ inputs.root-pom-impacted-modules }}
+        run: |
+          if jq -e 'any(. == ".")' <<<"${MODULES}" > /dev/null; then
+            echo "Root pom.xml changes impact the root module, so GIB builds all modules"
+            exit 0
+          fi
+          # GIB detects untracked files as changes
+          jq -r '.[]' <<<"${MODULES}" | while read -r module; do
+            echo "Marking ${module} as changed"
+            touch "${module}/.gib-root-pom-impacted"
+          done
+          exclude='^pom\.xml$'
+          {
+            echo "GIB_EXCLUDE_ROOT_POM=${exclude}"
+            echo "MAVEN_GIB=${MAVEN_GIB} -Dgib.excludePathsMatching=${exclude}"
+            echo "MAVEN_TEST=${MAVEN_TEST} -Dgib.excludePathsMatching=${exclude}"
+          } >> "${GITHUB_ENV}"
