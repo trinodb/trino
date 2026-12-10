@@ -1626,16 +1626,16 @@ The output of the query has the following columns:
     suffix is repeated if that name is also taken, for example `x_1000_1000`.
 * - `record_count`
   - `BIGINT`
-  - The number of records in the partition.
+  - The number of records in the data files of the partition.
 * - `file_count`
   - `BIGINT`
-  - The number of files mapped in the partition.
+  - The number of data files mapped in the partition.
 * - `total_size`
   - `BIGINT`
-  - The size of all the files in the partition.
+  - The size of all the data files in the partition.
 * - `data`
   - `ROW(... ROW (min ..., max ... , null_count BIGINT, nan_count BIGINT))`
-  - Partition range metadata.
+  - Partition range metadata from the data files of the partition.
 :::
 
 ##### `$files` table
