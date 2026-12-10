@@ -205,7 +205,6 @@ public class TupleDomainOrcPredicate
         return onMillisecondBoundary && bloomFilter.testLong(epochMillis - 1);
     }
 
-    @VisibleForTesting
     public static Domain getDomain(Type type, long rowCount, ColumnStatistics columnStatistics)
     {
         if (rowCount == 0) {

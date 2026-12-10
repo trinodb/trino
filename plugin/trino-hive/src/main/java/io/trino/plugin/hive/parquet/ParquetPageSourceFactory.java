@@ -537,7 +537,7 @@ public class ParquetPageSourceFactory
         return transforms.build(pageSource);
     }
 
-    private static Optional<org.apache.parquet.schema.Type> getBaseColumnParquetType(HiveColumnHandle column, MessageType messageType, boolean useParquetColumnNames)
+    public static Optional<org.apache.parquet.schema.Type> getBaseColumnParquetType(HiveColumnHandle column, MessageType messageType, boolean useParquetColumnNames)
     {
         if (useParquetColumnNames) {
             return Optional.ofNullable(getParquetTypeByName(column.getBaseColumnName(), messageType));
