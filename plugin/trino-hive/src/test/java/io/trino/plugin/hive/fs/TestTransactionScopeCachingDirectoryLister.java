@@ -62,6 +62,7 @@ public class TestTransactionScopeCachingDirectoryLister
             "database",
             "table",
             Optional.of("owner"),
+            Optional.empty(),
             "table_type",
             TABLE_STORAGE,
             ImmutableList.of(TABLE_COLUMN),

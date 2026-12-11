@@ -9450,6 +9450,7 @@ public abstract class BaseHiveConnectorTest
                         "tpch",
                         "test_timestamptz",
                         Optional.of("hive"),
+                        Optional.empty(),
                         "EXTERNAL_TABLE",
                         new Storage(
                                 HiveStorageFormat.PARQUET.toStorageFormat(),

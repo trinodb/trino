@@ -200,6 +200,7 @@ public final class ThriftMetastoreUtil
         result.setDbName(table.getDatabaseName());
         result.setTableName(table.getTableName());
         result.setOwner(table.getOwner().orElse(null));
+        result.setOwnerType(table.getOwnerType().map(ThriftMetastoreUtil::fromTrinoPrincipalType).orElse(null));
         result.setTableType(table.getTableType());
         result.setParameters(table.getParameters());
         result.setPartitionKeys(table.getPartitionColumns().stream().map(ThriftMetastoreUtil::toMetastoreApiFieldSchema).collect(toImmutableList()));
@@ -411,6 +412,7 @@ public final class ThriftMetastoreUtil
                 .setDatabaseName(table.getDbName())
                 .setTableName(table.getTableName())
                 .setOwner(Optional.ofNullable(table.getOwner()))
+                .setOwnerType(fromMetastoreApiTableOwnerType(table.getOwnerType()))
                 .setTableType(table.getTableType())
                 .setDataColumns(schema.stream()
                         .map(ThriftMetastoreUtil::fromMetastoreApiFieldSchema)
@@ -708,6 +710,18 @@ public final class ThriftMetastoreUtil
             case USER -> USER;
             case ROLE -> ROLE;
             case GROUP -> throw new IllegalArgumentException("Unsupported principal type: " + principalType);
+        };
+    }
+
+    private static Optional<PrincipalType> fromMetastoreApiTableOwnerType(io.trino.hive.thrift.metastore.PrincipalType principalType)
+    {
+        if (principalType == null) {
+            return Optional.empty();
+        }
+        return switch (principalType) {
+            case USER -> Optional.of(USER);
+            case ROLE -> Optional.of(ROLE);
+            case GROUP -> Optional.empty();
         };
     }
 

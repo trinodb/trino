@@ -288,11 +288,7 @@ public class BridgingHiveMetastore
         Table table = fromMetastoreApiTable(delegate.getTable(databaseName, tableName)
                 .orElseThrow(() -> new TableNotFoundException(new SchemaTableName(databaseName, tableName))));
 
-        Table newTable = Table.builder(table)
-                .setOwner(Optional.of(principal.getName()))
-                .build();
-
-        delegate.alterTable(databaseName, tableName, toMetastoreApiTable(newTable), ImmutableMap.of());
+        delegate.alterTable(databaseName, tableName, toMetastoreApiTable(table.withOwner(principal)), ImmutableMap.of());
     }
 
     @Override
