@@ -42,9 +42,11 @@ import static io.trino.plugin.base.session.PropertyMetadataUtil.durationProperty
 import static io.trino.plugin.base.session.PropertyMetadataUtil.validateMaxDataSize;
 import static io.trino.plugin.base.session.PropertyMetadataUtil.validateMinDataSize;
 import static io.trino.plugin.hive.parquet.ParquetReaderConfig.PARQUET_READER_MAX_SMALL_FILE_THRESHOLD;
+import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MAX_DICTIONARY_PAGE_SIZE;
 import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MAX_PAGE_SIZE;
 import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MAX_PAGE_VALUE_COUNT;
 import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MAX_ROW_GROUP_SIZE;
+import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MIN_DICTIONARY_PAGE_SIZE;
 import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MIN_PAGE_SIZE;
 import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MIN_PAGE_VALUE_COUNT;
 import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MIN_ROW_GROUP_ROW_COUNT;
@@ -104,6 +106,7 @@ public final class HiveSessionProperties
     private static final String PARQUET_WRITER_ROW_GROUP_MAX_ROW_COUNT = "parquet_writer_row_group_max_row_count";
     private static final String PARQUET_WRITER_PAGE_INDEX_ENABLED = "parquet_writer_page_index_enabled";
     private static final String PARQUET_WRITER_PAGE_SIZE = "parquet_writer_page_size";
+    private static final String PARQUET_WRITER_DICTIONARY_PAGE_SIZE = "parquet_writer_dictionary_page_size";
     private static final String PARQUET_WRITER_PAGE_VALUE_COUNT = "parquet_writer_page_value_count";
     private static final String PARQUET_WRITER_BATCH_SIZE = "parquet_writer_batch_size";
     private static final String PARQUET_OPTIMIZED_WRITER_VALIDATION_PERCENTAGE = "parquet_optimized_writer_validation_percentage";
@@ -401,6 +404,15 @@ public final class HiveSessionProperties
                         value -> {
                             validateMinDataSize(PARQUET_WRITER_PAGE_SIZE, value, DataSize.valueOf(PARQUET_WRITER_MIN_PAGE_SIZE));
                             validateMaxDataSize(PARQUET_WRITER_PAGE_SIZE, value, DataSize.valueOf(PARQUET_WRITER_MAX_PAGE_SIZE));
+                        },
+                        false),
+                dataSizeProperty(
+                        PARQUET_WRITER_DICTIONARY_PAGE_SIZE,
+                        "Parquet: Writer dictionary page size",
+                        parquetWriterConfig.getDictionaryPageSize(),
+                        value -> {
+                            validateMinDataSize(PARQUET_WRITER_DICTIONARY_PAGE_SIZE, value, DataSize.valueOf(PARQUET_WRITER_MIN_DICTIONARY_PAGE_SIZE));
+                            validateMaxDataSize(PARQUET_WRITER_DICTIONARY_PAGE_SIZE, value, DataSize.valueOf(PARQUET_WRITER_MAX_DICTIONARY_PAGE_SIZE));
                         },
                         false),
                 booleanProperty(
@@ -803,6 +815,11 @@ public final class HiveSessionProperties
     public static DataSize getParquetWriterPageSize(ConnectorSession session)
     {
         return session.getProperty(PARQUET_WRITER_PAGE_SIZE, DataSize.class);
+    }
+
+    public static DataSize getParquetWriterDictionaryPageSize(ConnectorSession session)
+    {
+        return session.getProperty(PARQUET_WRITER_DICTIONARY_PAGE_SIZE, DataSize.class);
     }
 
     public static int getParquetWriterPageValueCount(ConnectorSession session)

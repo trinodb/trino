@@ -54,6 +54,7 @@ import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.metastore.Partitions.HIVE_DEFAULT_DYNAMIC_PARTITION;
 import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_BAD_WRITE;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getCompressionCodec;
+import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterDictionaryPageSize;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterPageSize;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterPageValueCount;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterRowGroupMaxRowCount;
@@ -434,6 +435,7 @@ public abstract class AbstractDeltaLakePageSink
                 .setMaxRowGroupRowCount(getParquetWriterRowGroupMaxRowCount(session))
                 .setPageIndexEnabled(isParquetWriterPageIndexEnabled(session))
                 .setMaxPageSize(getParquetWriterPageSize(session))
+                .setMaxDictionaryPageSize(getParquetWriterDictionaryPageSize(session))
                 .setMaxPageValueCount(getParquetWriterPageValueCount(session))
                 .setUseDeltaLengthByteArrayEncoding(useDeltaLengthByteArrayEncoding)
                 .build();

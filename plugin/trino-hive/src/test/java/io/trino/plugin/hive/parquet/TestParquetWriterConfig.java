@@ -35,6 +35,7 @@ public class TestParquetWriterConfig
                 .setRowGroupSize(DataSize.of(128, MEGABYTE))
                 .setRowGroupMaxRowCount(ParquetWriterOptions.DEFAULT_MAX_ROW_GROUP_ROW_COUNT)
                 .setPageSize(DataSize.ofBytes(ParquetProperties.DEFAULT_PAGE_SIZE))
+                .setDictionaryPageSize(ParquetWriterOptions.DEFAULT_MAX_DICTIONARY_PAGE_SIZE)
                 .setPageValueCount(ParquetWriterOptions.DEFAULT_MAX_PAGE_VALUE_COUNT)
                 .setPageIndexEnabled(true)
                 .setBatchSize(ParquetWriterOptions.DEFAULT_BATCH_SIZE)
@@ -49,6 +50,7 @@ public class TestParquetWriterConfig
                 "parquet.writer.row-group-size", "234MB",
                 "parquet.writer.row-group-max-row-count", "50000",
                 "parquet.writer.page-size", "6MB",
+                "parquet.writer.dictionary-page-size", "8MB",
                 "parquet.writer.page-value-count", "10000",
                 "parquet.writer.page-index-enabled", "false",
                 "parquet.writer.batch-size", "100",
@@ -59,6 +61,7 @@ public class TestParquetWriterConfig
                 .setRowGroupSize(DataSize.of(234, MEGABYTE))
                 .setRowGroupMaxRowCount(50_000)
                 .setPageSize(DataSize.of(6, MEGABYTE))
+                .setDictionaryPageSize(DataSize.of(8, MEGABYTE))
                 .setPageValueCount(10_000)
                 .setPageIndexEnabled(false)
                 .setBatchSize(100)
@@ -71,6 +74,7 @@ public class TestParquetWriterConfig
                 "parquet.writer.block-size", "234MB",
                 "parquet.writer.row-group-max-row-count", "50000",
                 "parquet.writer.page-size", "6MB",
+                "parquet.writer.dictionary-page-size", "8MB",
                 "parquet.writer.page-value-count", "10000",
                 "parquet.writer.page-index-enabled", "false",
                 "parquet.writer.batch-size", "100",

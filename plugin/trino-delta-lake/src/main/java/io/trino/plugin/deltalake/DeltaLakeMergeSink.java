@@ -78,6 +78,7 @@ import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_FILESYSTEM
 import static io.trino.plugin.deltalake.DeltaLakeMetadata.relativePath;
 import static io.trino.plugin.deltalake.DeltaLakeMetadata.toUriFormat;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getCompressionCodec;
+import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterDictionaryPageSize;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterPageSize;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterPageValueCount;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterRowGroupMaxRowCount;
@@ -544,6 +545,7 @@ public class DeltaLakeMergeSink
                 .setMaxRowGroupRowCount(getParquetWriterRowGroupMaxRowCount(session))
                 .setPageIndexEnabled(isParquetWriterPageIndexEnabled(session))
                 .setMaxPageSize(getParquetWriterPageSize(session))
+                .setMaxDictionaryPageSize(getParquetWriterDictionaryPageSize(session))
                 .setMaxPageValueCount(getParquetWriterPageValueCount(session))
                 .setUseDeltaLengthByteArrayEncoding(useDeltaLengthByteArrayEncoding)
                 .build();

@@ -101,9 +101,9 @@ public class TestTrinoValuesWriterFactory
         TrinoValuesWriterFactory factory = new TrinoValuesWriterFactory(
                 ParquetWriterOptions.builder()
                         .setMaxPageSize(DataSize.ofBytes(1024))
+                        .setMaxDictionaryPageSize(DataSize.ofBytes(1024))
                         .setDictionaryDisabledColumns(ImmutableSet.of("plain"))
-                        .build(),
-                1024);
+                        .build());
 
         validateWriterType(factory.newValuesWriter(path, Optional.empty()), DeltaLengthByteArrayValuesWriter.class);
     }
@@ -208,9 +208,9 @@ public class TestTrinoValuesWriterFactory
         return new TrinoValuesWriterFactory(
                 ParquetWriterOptions.builder()
                         .setMaxPageSize(DataSize.ofBytes(1024))
+                        .setMaxDictionaryPageSize(DataSize.ofBytes(1024))
                         .setUseDeltaLengthByteArrayEncoding(useDeltaLengthByteArrayEncoding)
-                        .build(),
-                1024);
+                        .build());
     }
 
     private ColumnDescriptor createColumnDescriptor(PrimitiveTypeName typeName)

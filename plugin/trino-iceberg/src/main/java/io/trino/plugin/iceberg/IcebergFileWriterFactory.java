@@ -84,6 +84,7 @@ import static io.trino.plugin.iceberg.IcebergSessionProperties.getOrcWriterMinSt
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getOrcWriterValidateMode;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getParquetWriterBatchSize;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getParquetWriterDeltaLengthByteArrayEncodingEnabled;
+import static io.trino.plugin.iceberg.IcebergSessionProperties.getParquetWriterDictionaryPageSize;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getParquetWriterPageSize;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getParquetWriterPageValueCount;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getParquetWriterRowGroupMaxRowCount;
@@ -202,6 +203,7 @@ public class IcebergFileWriterFactory
             ParquetWriterOptions parquetWriterOptions = ParquetWriterOptions.builder()
                     .setPageIndexEnabled(isParquetWriterPageIndexEnabled(session))
                     .setMaxPageSize(getParquetWriterPageSize(session))
+                    .setMaxDictionaryPageSize(getParquetWriterDictionaryPageSize(session))
                     .setMaxPageValueCount(getParquetWriterPageValueCount(session))
                     .setMaxBlockSize(getParquetWriterRowGroupSize(storageProperties, parquetRowGroupSize))
                     .setMaxRowGroupRowCount(getParquetWriterRowGroupMaxRowCount(session))

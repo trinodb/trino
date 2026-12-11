@@ -37,10 +37,10 @@ public class TrinoValuesWriterFactory
     private final boolean useDeltaLengthByteArrayEncoding;
     private final Set<String> dictionaryDisabledColumns;
 
-    public TrinoValuesWriterFactory(ParquetWriterOptions writerOptions, int maxDictionaryPageSize)
+    public TrinoValuesWriterFactory(ParquetWriterOptions writerOptions)
     {
         this.maxPageSize = writerOptions.getMaxPageSize();
-        this.maxDictionaryPageSize = maxDictionaryPageSize;
+        this.maxDictionaryPageSize = writerOptions.getMaxDictionaryPageSize();
         this.useDeltaLengthByteArrayEncoding = writerOptions.isUseDeltaLengthByteArrayEncoding();
         this.dictionaryDisabledColumns = writerOptions.getDictionaryDisabledColumns();
     }
