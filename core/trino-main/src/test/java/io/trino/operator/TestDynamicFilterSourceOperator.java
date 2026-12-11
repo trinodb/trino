@@ -19,6 +19,8 @@ import io.airlift.units.DataSize;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
@@ -714,6 +716,87 @@ public class TestDynamicFilterSourceOperator
                 ImmutableList.of(largePage, nullsPage),
                 ImmutableList.of(TupleDomain.withColumnDomains(ImmutableMap.of(
                         new DynamicFilterId("0"), Domain.create(ValueSet.of(BIGINT, 7L), true)))));
+    }
+
+    @Test
+    public void testIntegerDistinctValuesFitInFilterSize()
+            throws Exception
+    {
+        // limits of a partitioned join
+        int distinctValues = 16_000;
+        assertDynamicFilters(
+                20_000,
+                DataSize.of(200, KILOBYTE),
+                30_000,
+                ImmutableList.of(INTEGER),
+                ImmutableList.of(new Page(createIntsBlock(IntStream.range(0, distinctValues).boxed().collect(toImmutableList())))),
+                ImmutableList.of(TupleDomain.withColumnDomains(ImmutableMap.of(
+                        new DynamicFilterId("0"), Domain.multipleValues(INTEGER, LongStream.range(0, distinctValues).boxed().collect(toImmutableList()))))));
+    }
+
+    @Test
+    public void testBigintDistinctValuesExceedFilterSize()
+            throws Exception
+    {
+        int distinctValues = 16_000;
+        assertDynamicFilters(
+                20_000,
+                DataSize.of(200, KILOBYTE),
+                30_000,
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(new Page(createLongSequenceBlock(-1, distinctValues))),
+                ImmutableList.of(TupleDomain.withColumnDomains(ImmutableMap.of(
+                        new DynamicFilterId("0"), Domain.create(ValueSet.ofRanges(range(BIGINT, -1L, true, distinctValues - 1L, true)), false)))));
+    }
+
+    @Test
+    public void testBigintZeroExceedsDistinctValues()
+            throws Exception
+    {
+        assertDynamicFilters(
+                2,
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(new Page(createLongsBlock(5, 9, 0))),
+                ImmutableList.of(TupleDomain.withColumnDomains(ImmutableMap.of(
+                        new DynamicFilterId("0"), Domain.create(ValueSet.ofRanges(range(BIGINT, 0L, true, 9L, true)), false)))));
+    }
+
+    @Test
+    public void testCollectBigintDictionaryAndRunLengthEncoded()
+            throws Exception
+    {
+        assertDynamicFilters(
+                100,
+                ImmutableList.of(BIGINT),
+                bigintDictionaryAndRunLengthEncodedPages(),
+                ImmutableList.of(TupleDomain.withColumnDomains(ImmutableMap.of(
+                        new DynamicFilterId("0"), Domain.create(ValueSet.of(BIGINT, 0L, 3L, 5L, 7L), true)))));
+    }
+
+    @Test
+    public void testCollectBigintMinMaxDictionaryAndRunLengthEncoded()
+            throws Exception
+    {
+        // the first page exceeds the distinct values, so the others only update the range
+        assertDynamicFilters(
+                1,
+                ImmutableList.of(BIGINT),
+                ImmutableList.<Page>builder()
+                        .add(new Page(createLongsBlock(4, 6)))
+                        .addAll(bigintDictionaryAndRunLengthEncodedPages())
+                        .build(),
+                ImmutableList.of(TupleDomain.withColumnDomains(ImmutableMap.of(
+                        new DynamicFilterId("0"), Domain.create(ValueSet.ofRanges(range(BIGINT, 0L, true, 7L, true)), true)))));
+    }
+
+    private static List<Page> bigintDictionaryAndRunLengthEncodedPages()
+    {
+        // 99 is in the dictionary, but no position uses it
+        Block dictionary = createLongsBlock(3L, null, 99L, 5L, 0L);
+        return ImmutableList.of(
+                new Page(DictionaryBlock.create(6, dictionary, new int[] {3, 0, 1, 0, 4, 3})),
+                new Page(RunLengthEncodedBlock.create(BIGINT, 7L, 10)),
+                new Page(RunLengthEncodedBlock.create(BIGINT, null, 10)));
     }
 
     @Test
