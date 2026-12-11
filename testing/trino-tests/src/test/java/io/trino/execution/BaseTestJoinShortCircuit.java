@@ -13,19 +13,28 @@
  */
 package io.trino.execution;
 
+import io.airlift.units.Duration;
 import io.trino.Session;
+import io.trino.client.ClientSession;
+import io.trino.client.StatementClient;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.server.DynamicFilterService.DynamicFiltersStats;
+import io.trino.spi.QueryId;
 import io.trino.spi.predicate.Domain;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
+import okhttp3.OkHttpClient;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
+import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.testing.Closeables.closeAllSuppress;
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
@@ -33,8 +42,12 @@ import static io.trino.SystemSessionProperties.EXECUTION_POLICY;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.SystemSessionProperties.JOIN_SHORT_CIRCUIT_ENABLED;
+import static io.trino.client.StatementClientFactory.newStatementClient;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static io.trino.testing.assertions.Assert.assertEventually;
+import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -87,9 +100,16 @@ public abstract class BaseTestJoinShortCircuit
     @Timeout(120)
     void testProbeWithoutSplitsOverPartitionedExchange()
     {
-        MaterializedResultWithPlan result = execute(withJoinDistribution("PARTITIONED"), PROBE_WITHOUT_SPLITS);
-        assertScannedRows(result, PARTSUPP_ROWS);
-        DynamicFiltersStats dynamicFiltersStats = getDynamicFilteringStats(result.queryId());
+        Session session = withJoinDistribution("PARTITIONED");
+        QueryId queryId;
+        if (isDynamicFilteringEnabled()) {
+            queryId = executeWaitingForDynamicFilters(session, PROBE_WITHOUT_SPLITS);
+        }
+        else {
+            queryId = execute(session, PROBE_WITHOUT_SPLITS).queryId();
+        }
+        assertScannedRows(queryId, PARTSUPP_ROWS);
+        DynamicFiltersStats dynamicFiltersStats = getDynamicFilteringStats(queryId);
         if (!isDynamicFilteringEnabled()) {
             assertThat(dynamicFiltersStats.getTotalDynamicFilters()).isZero();
             return;
@@ -149,6 +169,63 @@ public abstract class BaseTestJoinShortCircuit
                 .build();
     }
 
+    /**
+     * Dynamic filters are fetched asynchronously from workers, so a query whose probe side does not wait
+     * for dynamic filters can finish and unregister from {@code DynamicFilterService} before all task filters
+     * arrive. Keep the query open before consuming results until the dynamic filter completes.
+     */
+    private QueryId executeWaitingForDynamicFilters(Session session, String sql)
+    {
+        verify(session.getCatalogProperties().isEmpty(), "Unexpected catalog properties: %s", session.getCatalogProperties());
+        OkHttpClient httpClient = new OkHttpClient();
+        try {
+            ClientSession clientSession = ClientSession.builder()
+                    .server(getDistributedQueryRunner().getCoordinator().getBaseUrl())
+                    .user(Optional.of(session.getIdentity().getUser()))
+                    .source(session.getSource().orElse("test"))
+                    .catalog(session.getCatalog().orElse(null))
+                    .schema(session.getSchema().orElse(null))
+                    .timeZone(session.getTimeZoneKey().getZoneId())
+                    .locale(session.getLocale())
+                    .properties(session.getSystemProperties())
+                    .clientRequestTimeout(new Duration(2, MINUTES))
+                    .compressionDisabled(true)
+                    .build();
+
+            try (StatementClient client = newStatementClient(httpClient, clientSession, sql)) {
+                while (client.isRunning()
+                        && client.currentStatusInfo().getNextUri() != null
+                        && client.currentStatusInfo().getNextUri().getPath().contains("/queued/")) {
+                    client.advance();
+                }
+
+                QueryId queryId = new QueryId(client.currentStatusInfo().getId());
+                if (client.isRunning()) {
+                    assertEventually(new Duration(60, SECONDS), () -> {
+                        QueryInfo queryInfo = getDistributedQueryRunner().getCoordinator().getQueryManager().getFullQueryInfo(queryId);
+                        assertThat(queryInfo.getState().isDone() || queryInfo.getQueryStats().getDynamicFiltersStats().getDynamicFiltersCompleted() == 1).isTrue();
+                    });
+                }
+
+                List<Object> values = new ArrayList<>();
+                while (client.isRunning()) {
+                    for (List<Object> row : client.currentRows()) {
+                        values.add(getOnlyElement(row));
+                    }
+                    client.advance();
+                }
+
+                assertThat(client.finalStatusInfo().getError()).isNull();
+                assertThat(values).containsExactly(0L);
+                return queryId;
+            }
+        }
+        finally {
+            httpClient.dispatcher().executorService().shutdown();
+            httpClient.connectionPool().evictAll();
+        }
+    }
+
     private MaterializedResultWithPlan execute(Session session, String sql)
     {
         MaterializedResultWithPlan result = getDistributedQueryRunner().executeWithPlan(session, sql);
@@ -158,16 +235,26 @@ public abstract class BaseTestJoinShortCircuit
 
     private void assertScannedRows(MaterializedResultWithPlan result, long otherSideRows)
     {
+        assertScannedRows(result.queryId(), otherSideRows);
+    }
+
+    private void assertScannedRows(QueryId queryId, long otherSideRows)
+    {
         if (expectScanStoppedWithJoin()) {
-            assertThat(getScannedRows(result)).isLessThan(otherSideRows);
+            assertThat(getScannedRows(queryId)).isLessThan(otherSideRows);
         }
         else {
-            assertThat(getScannedRows(result)).isEqualTo(otherSideRows);
+            assertThat(getScannedRows(queryId)).isEqualTo(otherSideRows);
         }
     }
 
     private long getScannedRows(MaterializedResultWithPlan result)
     {
-        return getDistributedQueryRunner().getCoordinator().getQueryManager().getFullQueryInfo(result.queryId()).getQueryStats().getPhysicalInputPositions();
+        return getScannedRows(result.queryId());
+    }
+
+    private long getScannedRows(QueryId queryId)
+    {
+        return getDistributedQueryRunner().getCoordinator().getQueryManager().getFullQueryInfo(queryId).getQueryStats().getPhysicalInputPositions();
     }
 }
