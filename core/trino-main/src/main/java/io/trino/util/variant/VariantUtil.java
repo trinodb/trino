@@ -74,7 +74,6 @@ import tools.jackson.core.JsonGenerator;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -152,6 +151,7 @@ public final class VariantUtil
     private static final byte INT64_HEADER = primitiveHeader(PrimitiveType.INT64);
     private static final byte FLOAT_HEADER = primitiveHeader(PrimitiveType.FLOAT);
     private static final byte DOUBLE_HEADER = primitiveHeader(PrimitiveType.DOUBLE);
+    private static final byte DATE_HEADER = primitiveHeader(PrimitiveType.DATE);
     private static final byte STRING_HEADER = primitiveHeader(PrimitiveType.STRING);
 
     private static final int MAX_CACHED_DICTIONARY_SIZE = 4096;
@@ -253,237 +253,336 @@ public final class VariantUtil
     // utility classes and functions for cast from VARIANT
     public static Slice asVarchar(Variant variant)
     {
-        return switch (variant.basicType()) {
-            case PRIMITIVE -> switch (variant.primitiveType()) {
-                case NULL -> null;
-                case STRING -> variant.getString();
-                case BOOLEAN_TRUE -> castToVarchar(UNBOUNDED_LENGTH, true);
-                case BOOLEAN_FALSE -> castToVarchar(UNBOUNDED_LENGTH, false);
-                case INT8 -> utf8Slice(String.valueOf(variant.getByte()));
-                case INT16 -> utf8Slice(String.valueOf(variant.getShort()));
-                case INT32 -> utf8Slice(String.valueOf(variant.getInt()));
-                case INT64 -> utf8Slice(String.valueOf(variant.getLong()));
-                case DECIMAL4, DECIMAL8, DECIMAL16 -> utf8Slice(variant.getDecimal().toString());
-                case FLOAT -> DoubleOperators.castToVarchar(UNBOUNDED_LENGTH, variant.getFloat());
-                case DOUBLE -> DoubleOperators.castToVarchar(UNBOUNDED_LENGTH, variant.getDouble());
-                case DATE -> DateOperators.castToVarchar(UNBOUNDED_LENGTH, variant.getDate());
-                case TIME_NTZ_MICROS -> TimeOperators.castToVarchar(UNBOUNDED_LENGTH, 6, variant.getTimeMicros() * PICOSECONDS_PER_MICROSECOND);
-                case TIMESTAMP_UTC_MICROS -> {
-                    long micros = variant.getTimestampMicros();
-                    long epochMillis = floorDiv(micros, MICROSECONDS_PER_MILLISECOND);
-                    int picosOfMilli = floorMod(micros, MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND;
-                    yield utf8Slice(formatTimestampWithTimeZone(6, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
-                }
-                case TIMESTAMP_NTZ_MICROS -> utf8Slice(formatTimestamp(6, variant.getTimestampMicros(), 0, UTC));
-                case TIMESTAMP_UTC_NANOS -> {
-                    long nanos = variant.getTimestampNanos();
-                    long epochMillis = floorDiv(nanos, NANOSECONDS_PER_MILLISECOND);
-                    int picosOfMilli = floorMod(nanos, NANOSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_NANOSECOND;
-                    yield utf8Slice(formatTimestampWithTimeZone(9, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
-                }
-                case TIMESTAMP_NTZ_NANOS -> {
-                    long nanos = variant.getTimestampNanos();
-                    long epochMicros = floorDiv(nanos, NANOSECONDS_PER_MICROSECOND);
-                    int picosOfMicros = floorMod(nanos, NANOSECONDS_PER_MICROSECOND) * PICOSECONDS_PER_NANOSECOND;
-                    yield utf8Slice(formatTimestamp(9, epochMicros, picosOfMicros, UTC));
-                }
-                case UUID -> utf8Slice(variant.getUuid().toString());
-                default -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to VARCHAR: " + variant.primitiveType());
-            };
-            case SHORT_STRING -> variant.getString();
-            default -> throw new VariantCastException("Unsupported VARIANT type for cast to VARCHAR: " + variant.basicType());
+        return asVarchar(variant.data(), 0);
+    }
+
+    private static Slice asVarchar(Slice data, int offset)
+    {
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
+        return switch (basicType) {
+            case PRIMITIVE -> {
+                PrimitiveType primitiveType = Header.getPrimitiveType(header);
+                yield switch (primitiveType) {
+                    case NULL -> null;
+                    case STRING -> VariantDecoder.getString(data, offset);
+                    case BOOLEAN_TRUE -> castToVarchar(UNBOUNDED_LENGTH, true);
+                    case BOOLEAN_FALSE -> castToVarchar(UNBOUNDED_LENGTH, false);
+                    case INT8 -> utf8Slice(String.valueOf(VariantDecoder.getByte(data, offset)));
+                    case INT16 -> utf8Slice(String.valueOf(VariantDecoder.getShort(data, offset)));
+                    case INT32 -> utf8Slice(String.valueOf(VariantDecoder.getInt(data, offset)));
+                    case INT64 -> utf8Slice(String.valueOf(VariantDecoder.getLong(data, offset)));
+                    case DECIMAL4, DECIMAL8, DECIMAL16 -> utf8Slice(VariantDecoder.getDecimal(data, offset).toString());
+                    case FLOAT -> DoubleOperators.castToVarchar(UNBOUNDED_LENGTH, VariantDecoder.getFloat(data, offset));
+                    case DOUBLE -> DoubleOperators.castToVarchar(UNBOUNDED_LENGTH, VariantDecoder.getDouble(data, offset));
+                    case DATE -> DateOperators.castToVarchar(UNBOUNDED_LENGTH, VariantDecoder.getDate(data, offset));
+                    case TIME_NTZ_MICROS -> TimeOperators.castToVarchar(UNBOUNDED_LENGTH, 6, VariantDecoder.getTimeMicros(data, offset) * PICOSECONDS_PER_MICROSECOND);
+                    case TIMESTAMP_UTC_MICROS -> {
+                        long micros = VariantDecoder.getTimestampMicros(data, offset);
+                        long epochMillis = floorDiv(micros, MICROSECONDS_PER_MILLISECOND);
+                        int picosOfMilli = floorMod(micros, MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND;
+                        yield utf8Slice(formatTimestampWithTimeZone(6, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
+                    }
+                    case TIMESTAMP_NTZ_MICROS -> utf8Slice(formatTimestamp(6, VariantDecoder.getTimestampMicros(data, offset), 0, UTC));
+                    case TIMESTAMP_UTC_NANOS -> {
+                        long nanos = VariantDecoder.getTimestampNanos(data, offset);
+                        long epochMillis = floorDiv(nanos, NANOSECONDS_PER_MILLISECOND);
+                        int picosOfMilli = floorMod(nanos, NANOSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_NANOSECOND;
+                        yield utf8Slice(formatTimestampWithTimeZone(9, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
+                    }
+                    case TIMESTAMP_NTZ_NANOS -> {
+                        long nanos = VariantDecoder.getTimestampNanos(data, offset);
+                        long epochMicros = floorDiv(nanos, NANOSECONDS_PER_MICROSECOND);
+                        int picosOfMicros = floorMod(nanos, NANOSECONDS_PER_MICROSECOND) * PICOSECONDS_PER_NANOSECOND;
+                        yield utf8Slice(formatTimestamp(9, epochMicros, picosOfMicros, UTC));
+                    }
+                    case UUID -> utf8Slice(VariantDecoder.getUuid(data, offset).toString());
+                    case BINARY -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to VARCHAR: " + primitiveType);
+                };
+            }
+            case SHORT_STRING -> VariantDecoder.getString(data, offset);
+            case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to VARCHAR: " + basicType);
         };
     }
 
     public static Boolean asBoolean(Variant variant)
     {
-        return switch (variant.basicType()) {
-            case PRIMITIVE -> switch (variant.primitiveType()) {
-                case NULL -> null;
-                case BOOLEAN_TRUE -> true;
-                case BOOLEAN_FALSE -> false;
-                case STRING -> VarcharOperators.castToBoolean(variant.getString());
-                case INT8 -> TinyintOperators.castToBoolean(variant.getByte());
-                case INT16 -> SmallintOperators.castToBoolean(variant.getShort());
-                case INT32 -> IntegerOperators.castToBoolean(variant.getInt());
-                case INT64 -> BigintOperators.castToBoolean(variant.getLong());
-                case DECIMAL4, DECIMAL8, DECIMAL16 -> variant.getDecimal().compareTo(BigDecimal.ZERO) != 0;
-                case FLOAT -> DoubleOperators.castToBoolean(variant.getFloat());
-                case DOUBLE -> DoubleOperators.castToBoolean(variant.getDouble());
-                default -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to BOOLEAN: " + variant.primitiveType());
-            };
-            case SHORT_STRING -> VarcharOperators.castToBoolean(variant.getString());
-            default -> throw new VariantCastException("Unsupported VARIANT type for cast to BOOLEAN: " + variant.basicType());
+        return asBoolean(variant.data(), 0);
+    }
+
+    private static Boolean asBoolean(Slice data, int offset)
+    {
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
+        return switch (basicType) {
+            case PRIMITIVE -> {
+                PrimitiveType primitiveType = Header.getPrimitiveType(header);
+                yield switch (primitiveType) {
+                    case NULL -> null;
+                    case BOOLEAN_TRUE -> true;
+                    case BOOLEAN_FALSE -> false;
+                    case STRING -> VarcharOperators.castToBoolean(VariantDecoder.getString(data, offset));
+                    case INT8 -> TinyintOperators.castToBoolean(VariantDecoder.getByte(data, offset));
+                    case INT16 -> SmallintOperators.castToBoolean(VariantDecoder.getShort(data, offset));
+                    case INT32 -> IntegerOperators.castToBoolean(VariantDecoder.getInt(data, offset));
+                    case INT64 -> BigintOperators.castToBoolean(VariantDecoder.getLong(data, offset));
+                    case DECIMAL4, DECIMAL8, DECIMAL16 -> VariantDecoder.getDecimal(data, offset).compareTo(BigDecimal.ZERO) != 0;
+                    case FLOAT -> DoubleOperators.castToBoolean(VariantDecoder.getFloat(data, offset));
+                    case DOUBLE -> DoubleOperators.castToBoolean(VariantDecoder.getDouble(data, offset));
+                    case BINARY, DATE, TIME_NTZ_MICROS,
+                         TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS, TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS,
+                         UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to BOOLEAN: " + primitiveType);
+                };
+            }
+            case SHORT_STRING -> VarcharOperators.castToBoolean(VariantDecoder.getString(data, offset));
+            case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to BOOLEAN: " + basicType);
         };
     }
 
     public static Long asTinyint(Variant variant)
     {
-        return switch (variant.basicType()) {
-            case PRIMITIVE -> switch (variant.primitiveType()) {
-                case NULL -> null;
-                case BOOLEAN_TRUE -> BooleanOperators.castToTinyint(true);
-                case BOOLEAN_FALSE -> BooleanOperators.castToTinyint(false);
-                case STRING -> VarcharOperators.castToTinyint(variant.getString());
-                case INT8 -> (long) variant.getByte();
-                case INT16 -> SmallintOperators.castToTinyint(variant.getShort());
-                case INT32 -> IntegerOperators.castToTinyint(variant.getInt());
-                case INT64 -> BigintOperators.castToTinyint(variant.getLong());
-                case DECIMAL4, DECIMAL8, DECIMAL16 -> {
-                    BigDecimal decimalValue = variant.getDecimal();
-                    try {
-                        yield (long) decimalValue.byteValueExact();
+        return asTinyint(variant.data(), 0);
+    }
+
+    private static Long asTinyint(Slice data, int offset)
+    {
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
+        return switch (basicType) {
+            case PRIMITIVE -> {
+                PrimitiveType primitiveType = Header.getPrimitiveType(header);
+                yield switch (primitiveType) {
+                    case NULL -> null;
+                    case BOOLEAN_TRUE -> BooleanOperators.castToTinyint(true);
+                    case BOOLEAN_FALSE -> BooleanOperators.castToTinyint(false);
+                    case STRING -> VarcharOperators.castToTinyint(VariantDecoder.getString(data, offset));
+                    case INT8 -> (long) VariantDecoder.getByte(data, offset);
+                    case INT16 -> SmallintOperators.castToTinyint(VariantDecoder.getShort(data, offset));
+                    case INT32 -> IntegerOperators.castToTinyint(VariantDecoder.getInt(data, offset));
+                    case INT64 -> BigintOperators.castToTinyint(VariantDecoder.getLong(data, offset));
+                    case DECIMAL4, DECIMAL8, DECIMAL16 -> {
+                        BigDecimal decimalValue = VariantDecoder.getDecimal(data, offset);
+                        try {
+                            yield (long) decimalValue.byteValueExact();
+                        }
+                        catch (ArithmeticException e) {
+                            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Out of range for tinyint: " + decimalValue, e);
+                        }
                     }
-                    catch (ArithmeticException e) {
-                        throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Out of range for tinyint: " + decimalValue, e);
-                    }
-                }
-                case FLOAT -> DoubleOperators.castToTinyint(variant.getFloat());
-                case DOUBLE -> DoubleOperators.castToTinyint(variant.getDouble());
-                default -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to TINYINT: " + variant.primitiveType());
-            };
-            case SHORT_STRING -> VarcharOperators.castToTinyint(variant.getString());
-            default -> throw new VariantCastException("Unsupported VARIANT type for cast to TINYINT: " + variant.basicType());
+                    case FLOAT -> DoubleOperators.castToTinyint(VariantDecoder.getFloat(data, offset));
+                    case DOUBLE -> DoubleOperators.castToTinyint(VariantDecoder.getDouble(data, offset));
+                    case BINARY, DATE, TIME_NTZ_MICROS,
+                         TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS, TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS,
+                         UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to TINYINT: " + primitiveType);
+                };
+            }
+            case SHORT_STRING -> VarcharOperators.castToTinyint(VariantDecoder.getString(data, offset));
+            case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to TINYINT: " + basicType);
         };
     }
 
     public static Long asSmallint(Variant variant)
     {
-        return switch (variant.basicType()) {
-            case PRIMITIVE -> switch (variant.primitiveType()) {
-                case NULL -> null;
-                case BOOLEAN_TRUE -> BooleanOperators.castToSmallint(true);
-                case BOOLEAN_FALSE -> BooleanOperators.castToSmallint(false);
-                case STRING -> VarcharOperators.castToSmallint(variant.getString());
-                case INT8 -> (long) variant.getByte();
-                case INT16 -> (long) variant.getShort();
-                case INT32 -> IntegerOperators.castToSmallint(variant.getInt());
-                case INT64 -> BigintOperators.castToSmallint(variant.getLong());
-                case DECIMAL4, DECIMAL8, DECIMAL16 -> {
-                    BigDecimal decimalValue = variant.getDecimal();
-                    try {
-                        yield (long) decimalValue.shortValueExact();
+        return asSmallint(variant.data(), 0);
+    }
+
+    private static Long asSmallint(Slice data, int offset)
+    {
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
+        return switch (basicType) {
+            case PRIMITIVE -> {
+                PrimitiveType primitiveType = Header.getPrimitiveType(header);
+                yield switch (primitiveType) {
+                    case NULL -> null;
+                    case BOOLEAN_TRUE -> BooleanOperators.castToSmallint(true);
+                    case BOOLEAN_FALSE -> BooleanOperators.castToSmallint(false);
+                    case STRING -> VarcharOperators.castToSmallint(VariantDecoder.getString(data, offset));
+                    case INT8 -> (long) VariantDecoder.getByte(data, offset);
+                    case INT16 -> (long) VariantDecoder.getShort(data, offset);
+                    case INT32 -> IntegerOperators.castToSmallint(VariantDecoder.getInt(data, offset));
+                    case INT64 -> BigintOperators.castToSmallint(VariantDecoder.getLong(data, offset));
+                    case DECIMAL4, DECIMAL8, DECIMAL16 -> {
+                        BigDecimal decimalValue = VariantDecoder.getDecimal(data, offset);
+                        try {
+                            yield (long) decimalValue.shortValueExact();
+                        }
+                        catch (ArithmeticException e) {
+                            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Out of range for smallint: " + decimalValue, e);
+                        }
                     }
-                    catch (ArithmeticException e) {
-                        throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Out of range for smallint: " + decimalValue, e);
-                    }
-                }
-                case FLOAT -> DoubleOperators.castToSmallint(variant.getFloat());
-                case DOUBLE -> DoubleOperators.castToSmallint(variant.getDouble());
-                default -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to SMALLINT: " + variant.primitiveType());
-            };
-            case SHORT_STRING -> VarcharOperators.castToSmallint(variant.getString());
-            default -> throw new VariantCastException("Unsupported VARIANT type for cast to SMALLINT: " + variant.basicType());
+                    case FLOAT -> DoubleOperators.castToSmallint(VariantDecoder.getFloat(data, offset));
+                    case DOUBLE -> DoubleOperators.castToSmallint(VariantDecoder.getDouble(data, offset));
+                    case BINARY, DATE, TIME_NTZ_MICROS,
+                         TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS, TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS,
+                         UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to SMALLINT: " + primitiveType);
+                };
+            }
+            case SHORT_STRING -> VarcharOperators.castToSmallint(VariantDecoder.getString(data, offset));
+            case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to SMALLINT: " + basicType);
         };
     }
 
     public static Long asInteger(Variant variant)
     {
-        return switch (variant.basicType()) {
-            case PRIMITIVE -> switch (variant.primitiveType()) {
-                case NULL -> null;
-                case BOOLEAN_TRUE -> BooleanOperators.castToInteger(true);
-                case BOOLEAN_FALSE -> BooleanOperators.castToInteger(false);
-                case STRING -> VarcharOperators.castToInteger(variant.getString());
-                case INT8 -> (long) variant.getByte();
-                case INT16 -> (long) variant.getShort();
-                case INT32 -> (long) variant.getInt();
-                case INT64 -> BigintOperators.castToInteger(variant.getLong());
-                case DECIMAL4, DECIMAL8, DECIMAL16 -> {
-                    BigDecimal decimalValue = variant.getDecimal();
-                    try {
-                        yield (long) decimalValue.intValueExact();
+        return asInteger(variant.data(), 0);
+    }
+
+    private static Long asInteger(Slice data, int offset)
+    {
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
+        return switch (basicType) {
+            case PRIMITIVE -> {
+                PrimitiveType primitiveType = Header.getPrimitiveType(header);
+                yield switch (primitiveType) {
+                    case NULL -> null;
+                    case BOOLEAN_TRUE -> BooleanOperators.castToInteger(true);
+                    case BOOLEAN_FALSE -> BooleanOperators.castToInteger(false);
+                    case STRING -> VarcharOperators.castToInteger(VariantDecoder.getString(data, offset));
+                    case INT8 -> (long) VariantDecoder.getByte(data, offset);
+                    case INT16 -> (long) VariantDecoder.getShort(data, offset);
+                    case INT32 -> (long) VariantDecoder.getInt(data, offset);
+                    case INT64 -> BigintOperators.castToInteger(VariantDecoder.getLong(data, offset));
+                    case DECIMAL4, DECIMAL8, DECIMAL16 -> {
+                        BigDecimal decimalValue = VariantDecoder.getDecimal(data, offset);
+                        try {
+                            yield (long) decimalValue.intValueExact();
+                        }
+                        catch (ArithmeticException e) {
+                            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Out of range for integer: " + decimalValue, e);
+                        }
                     }
-                    catch (ArithmeticException e) {
-                        throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Out of range for integer: " + decimalValue, e);
-                    }
-                }
-                case FLOAT -> DoubleOperators.castToInteger(variant.getFloat());
-                case DOUBLE -> DoubleOperators.castToInteger(variant.getDouble());
-                default -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to INTEGER: " + variant.primitiveType());
-            };
-            case SHORT_STRING -> VarcharOperators.castToInteger(variant.getString());
-            default -> throw new VariantCastException("Unsupported VARIANT type for cast to INTEGER: " + variant.basicType());
+                    case FLOAT -> DoubleOperators.castToInteger(VariantDecoder.getFloat(data, offset));
+                    case DOUBLE -> DoubleOperators.castToInteger(VariantDecoder.getDouble(data, offset));
+                    case BINARY, DATE, TIME_NTZ_MICROS,
+                         TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS, TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS,
+                         UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to INTEGER: " + primitiveType);
+                };
+            }
+            case SHORT_STRING -> VarcharOperators.castToInteger(VariantDecoder.getString(data, offset));
+            case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to INTEGER: " + basicType);
         };
     }
 
     public static Long asBigint(Variant variant)
     {
-        return switch (variant.basicType()) {
-            case PRIMITIVE -> switch (variant.primitiveType()) {
-                case NULL -> null;
-                case BOOLEAN_TRUE -> BooleanOperators.castToBigint(true);
-                case BOOLEAN_FALSE -> BooleanOperators.castToBigint(false);
-                case STRING -> VarcharOperators.castToBigint(variant.getString());
-                case INT8 -> (long) variant.getByte();
-                case INT16 -> (long) variant.getShort();
-                case INT32 -> (long) variant.getInt();
-                case INT64 -> variant.getLong();
-                case DECIMAL4, DECIMAL8, DECIMAL16 -> {
-                    BigDecimal decimalValue = variant.getDecimal();
-                    try {
-                        yield decimalValue.longValueExact();
+        return asBigint(variant.data(), 0);
+    }
+
+    private static Long asBigint(Slice data, int offset)
+    {
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
+        return switch (basicType) {
+            case PRIMITIVE -> {
+                PrimitiveType primitiveType = Header.getPrimitiveType(header);
+                yield switch (primitiveType) {
+                    case NULL -> null;
+                    case BOOLEAN_TRUE -> BooleanOperators.castToBigint(true);
+                    case BOOLEAN_FALSE -> BooleanOperators.castToBigint(false);
+                    case STRING -> VarcharOperators.castToBigint(VariantDecoder.getString(data, offset));
+                    case INT8 -> (long) VariantDecoder.getByte(data, offset);
+                    case INT16 -> (long) VariantDecoder.getShort(data, offset);
+                    case INT32 -> (long) VariantDecoder.getInt(data, offset);
+                    case INT64 -> VariantDecoder.getLong(data, offset);
+                    case DECIMAL4, DECIMAL8, DECIMAL16 -> {
+                        BigDecimal decimalValue = VariantDecoder.getDecimal(data, offset);
+                        try {
+                            yield decimalValue.longValueExact();
+                        }
+                        catch (ArithmeticException e) {
+                            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Out of range for bigint: " + decimalValue, e);
+                        }
                     }
-                    catch (ArithmeticException e) {
-                        throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Out of range for bigint: " + decimalValue, e);
-                    }
-                }
-                case FLOAT -> DoubleOperators.castToBigint(variant.getFloat());
-                case DOUBLE -> DoubleOperators.castToBigint(variant.getDouble());
-                default -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to BIGINT: " + variant.primitiveType());
-            };
-            case SHORT_STRING -> VarcharOperators.castToBigint(variant.getString());
-            default -> throw new VariantCastException("Unsupported VARIANT type for cast to BIGINT: " + variant.basicType());
+                    case FLOAT -> DoubleOperators.castToBigint(VariantDecoder.getFloat(data, offset));
+                    case DOUBLE -> DoubleOperators.castToBigint(VariantDecoder.getDouble(data, offset));
+                    case BINARY, DATE, TIME_NTZ_MICROS,
+                         TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS, TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS,
+                         UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to BIGINT: " + primitiveType);
+                };
+            }
+            case SHORT_STRING -> VarcharOperators.castToBigint(VariantDecoder.getString(data, offset));
+            case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to BIGINT: " + basicType);
         };
     }
 
     public static Long asReal(Variant variant)
     {
-        return switch (variant.basicType()) {
-            case PRIMITIVE -> switch (variant.primitiveType()) {
-                case NULL -> null;
-                case BOOLEAN_TRUE -> BooleanOperators.castToReal(true);
-                case BOOLEAN_FALSE -> BooleanOperators.castToReal(false);
-                case STRING -> VarcharOperators.castToReal(variant.getString());
-                case INT8 -> TinyintOperators.castToReal(variant.getByte());
-                case INT16 -> SmallintOperators.castToReal(variant.getShort());
-                case INT32 -> IntegerOperators.castToReal(variant.getInt());
-                case INT64 -> BigintOperators.castToReal(variant.getLong());
-                case DECIMAL4, DECIMAL8, DECIMAL16 -> (long) floatToRawIntBits(variant.getDecimal().floatValue());
-                case FLOAT -> (long) floatToRawIntBits(variant.getFloat());
-                case DOUBLE -> DoubleOperators.castToReal(variant.getDouble());
-                default -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to REAL: " + variant.primitiveType());
-            };
-            case SHORT_STRING -> VarcharOperators.castToReal(variant.getString());
-            default -> throw new VariantCastException("Unsupported VARIANT type for cast to REAL: " + variant.basicType());
+        return asReal(variant.data(), 0);
+    }
+
+    private static Long asReal(Slice data, int offset)
+    {
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
+        return switch (basicType) {
+            case PRIMITIVE -> {
+                PrimitiveType primitiveType = Header.getPrimitiveType(header);
+                yield switch (primitiveType) {
+                    case NULL -> null;
+                    case BOOLEAN_TRUE -> BooleanOperators.castToReal(true);
+                    case BOOLEAN_FALSE -> BooleanOperators.castToReal(false);
+                    case STRING -> VarcharOperators.castToReal(VariantDecoder.getString(data, offset));
+                    case INT8 -> TinyintOperators.castToReal(VariantDecoder.getByte(data, offset));
+                    case INT16 -> SmallintOperators.castToReal(VariantDecoder.getShort(data, offset));
+                    case INT32 -> IntegerOperators.castToReal(VariantDecoder.getInt(data, offset));
+                    case INT64 -> BigintOperators.castToReal(VariantDecoder.getLong(data, offset));
+                    case DECIMAL4, DECIMAL8, DECIMAL16 -> (long) floatToRawIntBits(VariantDecoder.getDecimal(data, offset).floatValue());
+                    case FLOAT -> (long) floatToRawIntBits(VariantDecoder.getFloat(data, offset));
+                    case DOUBLE -> DoubleOperators.castToReal(VariantDecoder.getDouble(data, offset));
+                    case BINARY, DATE, TIME_NTZ_MICROS,
+                         TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS, TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS,
+                         UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to REAL: " + primitiveType);
+                };
+            }
+            case SHORT_STRING -> VarcharOperators.castToReal(VariantDecoder.getString(data, offset));
+            case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to REAL: " + basicType);
         };
     }
 
     public static Double asDouble(Variant variant)
     {
-        return switch (variant.basicType()) {
-            case PRIMITIVE -> switch (variant.primitiveType()) {
-                case NULL -> null;
-                case BOOLEAN_TRUE -> BooleanOperators.castToDouble(true);
-                case BOOLEAN_FALSE -> BooleanOperators.castToDouble(false);
-                case STRING -> VarcharOperators.castToDouble(variant.getString());
-                case INT8 -> TinyintOperators.castToDouble(variant.getByte());
-                case INT16 -> SmallintOperators.castToDouble(variant.getShort());
-                case INT32 -> IntegerOperators.castToDouble(variant.getInt());
-                case INT64 -> BigintOperators.castToDouble(variant.getLong());
-                case DECIMAL4, DECIMAL8, DECIMAL16 -> variant.getDecimal().doubleValue();
-                case FLOAT -> (double) variant.getFloat();
-                case DOUBLE -> variant.getDouble();
-                default -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to DOUBLE: " + variant.primitiveType());
-            };
-            case SHORT_STRING -> VarcharOperators.castToDouble(variant.getString());
-            default -> throw new VariantCastException("Unsupported VARIANT type for cast to DOUBLE: " + variant.basicType());
+        return asDouble(variant.data(), 0);
+    }
+
+    private static Double asDouble(Slice data, int offset)
+    {
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
+        return switch (basicType) {
+            case PRIMITIVE -> {
+                PrimitiveType primitiveType = Header.getPrimitiveType(header);
+                yield switch (primitiveType) {
+                    case NULL -> null;
+                    case BOOLEAN_TRUE -> BooleanOperators.castToDouble(true);
+                    case BOOLEAN_FALSE -> BooleanOperators.castToDouble(false);
+                    case STRING -> VarcharOperators.castToDouble(VariantDecoder.getString(data, offset));
+                    case INT8 -> TinyintOperators.castToDouble(VariantDecoder.getByte(data, offset));
+                    case INT16 -> SmallintOperators.castToDouble(VariantDecoder.getShort(data, offset));
+                    case INT32 -> IntegerOperators.castToDouble(VariantDecoder.getInt(data, offset));
+                    case INT64 -> BigintOperators.castToDouble(VariantDecoder.getLong(data, offset));
+                    case DECIMAL4, DECIMAL8, DECIMAL16 -> VariantDecoder.getDecimal(data, offset).doubleValue();
+                    case FLOAT -> (double) VariantDecoder.getFloat(data, offset);
+                    case DOUBLE -> VariantDecoder.getDouble(data, offset);
+                    case BINARY, DATE, TIME_NTZ_MICROS,
+                         TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS, TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS,
+                         UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to DOUBLE: " + primitiveType);
+                };
+            }
+            case SHORT_STRING -> VarcharOperators.castToDouble(VariantDecoder.getString(data, offset));
+            case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to DOUBLE: " + basicType);
         };
     }
 
     public static Long asShortDecimal(Variant variant, int precision, int scale)
     {
-        BigDecimal bigDecimal = asJavaDecimal(variant, precision, scale);
+        return asShortDecimal(variant.data(), 0, precision, scale);
+    }
+
+    private static Long asShortDecimal(Slice data, int offset, int precision, int scale)
+    {
+        BigDecimal bigDecimal = asJavaDecimal(data, offset, precision, scale);
         if (bigDecimal == null) {
             return null;
         }
@@ -492,34 +591,46 @@ public final class VariantUtil
 
     public static Int128 asLongDecimal(Variant variant, int precision, int scale)
     {
-        BigDecimal bigDecimal = asJavaDecimal(variant, precision, scale);
+        return asLongDecimal(variant.data(), 0, precision, scale);
+    }
+
+    private static Int128 asLongDecimal(Slice data, int offset, int precision, int scale)
+    {
+        BigDecimal bigDecimal = asJavaDecimal(data, offset, precision, scale);
         if (bigDecimal == null) {
             return null;
         }
         return Int128.valueOf(bigDecimal.unscaledValue());
     }
 
-    private static BigDecimal asJavaDecimal(Variant variant, int precision, int scale)
+    private static BigDecimal asJavaDecimal(Slice data, int offset, int precision, int scale)
     {
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
         BigDecimal bigDecimal;
         try {
-            bigDecimal = switch (variant.basicType()) {
-                case PRIMITIVE -> switch (variant.primitiveType()) {
-                    case NULL -> null;
-                    case BOOLEAN_TRUE -> BigDecimal.ONE;
-                    case BOOLEAN_FALSE -> BigDecimal.ZERO;
-                    case STRING -> new BigDecimal(variant.getString().toStringUtf8());
-                    case INT8 -> BigDecimal.valueOf(variant.getByte());
-                    case INT16 -> BigDecimal.valueOf(variant.getShort());
-                    case INT32 -> BigDecimal.valueOf(variant.getInt());
-                    case INT64 -> BigDecimal.valueOf(variant.getLong());
-                    case DECIMAL4, DECIMAL8, DECIMAL16 -> variant.getDecimal();
-                    case FLOAT -> BigDecimal.valueOf(variant.getFloat());
-                    case DOUBLE -> BigDecimal.valueOf(variant.getDouble());
-                    default -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to DECIMAL(%s,%s): %s".formatted(precision, scale, variant.primitiveType()));
-                };
-                case SHORT_STRING -> new BigDecimal(variant.getString().toStringUtf8());
-                default -> throw new VariantCastException("Unsupported VARIANT type for cast to DECIMAL(%s,%s): %s".formatted(precision, scale, variant.basicType()));
+            bigDecimal = switch (basicType) {
+                case PRIMITIVE -> {
+                    PrimitiveType primitiveType = Header.getPrimitiveType(header);
+                    yield switch (primitiveType) {
+                        case NULL -> null;
+                        case BOOLEAN_TRUE -> BigDecimal.ONE;
+                        case BOOLEAN_FALSE -> BigDecimal.ZERO;
+                        case STRING -> new BigDecimal(VariantDecoder.getStringUtf8(data, offset));
+                        case INT8 -> BigDecimal.valueOf(VariantDecoder.getByte(data, offset));
+                        case INT16 -> BigDecimal.valueOf(VariantDecoder.getShort(data, offset));
+                        case INT32 -> BigDecimal.valueOf(VariantDecoder.getInt(data, offset));
+                        case INT64 -> BigDecimal.valueOf(VariantDecoder.getLong(data, offset));
+                        case DECIMAL4, DECIMAL8, DECIMAL16 -> VariantDecoder.getDecimal(data, offset);
+                        case FLOAT -> BigDecimal.valueOf(VariantDecoder.getFloat(data, offset));
+                        case DOUBLE -> BigDecimal.valueOf(VariantDecoder.getDouble(data, offset));
+                        case BINARY, DATE, TIME_NTZ_MICROS,
+                             TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS, TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS,
+                             UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to DECIMAL(%s,%s): %s".formatted(precision, scale, primitiveType));
+                    };
+                }
+                case SHORT_STRING -> new BigDecimal(VariantDecoder.getStringUtf8(data, offset));
+                case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to DECIMAL(%s,%s): %s".formatted(precision, scale, basicType));
             };
         }
         catch (NumberFormatException e) {
@@ -537,246 +648,344 @@ public final class VariantUtil
 
     public static Long asDate(Variant variant)
     {
-        return switch (variant.basicType()) {
-            case PRIMITIVE -> switch (variant.primitiveType()) {
-                case NULL -> null;
-                case DATE -> (long) variant.getDate();
-                case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> {
-                    long micros = variant.getTimestampMicros();
-                    long epochSeconds = floorDiv(micros, MICROSECONDS_PER_SECOND);
-                    int nanoAdjustment = floorMod(micros, MICROSECONDS_PER_SECOND) * NANOSECONDS_PER_MICROSECOND;
-                    yield Instant.ofEpochSecond(epochSeconds, nanoAdjustment)
-                            .atZone(UTC)
-                            .toLocalDate()
-                            .toEpochDay();
-                }
-                case TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> {
-                    long nanos = variant.getTimestampNanos();
-                    long epochSeconds = floorDiv(nanos, NANOSECONDS_PER_SECOND);
-                    long nanoAdjustment = floorMod(nanos, NANOSECONDS_PER_SECOND);
-                    yield Instant.ofEpochSecond(epochSeconds, nanoAdjustment)
-                            .atZone(UTC)
-                            .toLocalDate()
-                            .toEpochDay();
-                }
-                case STRING -> DateOperators.castFromVarchar(variant.getString());
-                default -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to DATE: " + variant.primitiveType());
-            };
-            case SHORT_STRING -> DateOperators.castFromVarchar(variant.getString());
-            default -> throw new VariantCastException("Unsupported VARIANT type for cast to DATE: " + variant.basicType());
+        return asDate(variant.data(), 0);
+    }
+
+    private static Long asDate(Slice data, int offset)
+    {
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
+        return switch (basicType) {
+            case PRIMITIVE -> {
+                PrimitiveType primitiveType = Header.getPrimitiveType(header);
+                yield switch (primitiveType) {
+                    case NULL -> null;
+                    case DATE -> (long) VariantDecoder.getDate(data, offset);
+                    case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> {
+                        long micros = VariantDecoder.getTimestampMicros(data, offset);
+                        long epochSeconds = floorDiv(micros, MICROSECONDS_PER_SECOND);
+                        int nanoAdjustment = floorMod(micros, MICROSECONDS_PER_SECOND) * NANOSECONDS_PER_MICROSECOND;
+                        yield Instant.ofEpochSecond(epochSeconds, nanoAdjustment)
+                                .atZone(UTC)
+                                .toLocalDate()
+                                .toEpochDay();
+                    }
+                    case TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> {
+                        long nanos = VariantDecoder.getTimestampNanos(data, offset);
+                        long epochSeconds = floorDiv(nanos, NANOSECONDS_PER_SECOND);
+                        long nanoAdjustment = floorMod(nanos, NANOSECONDS_PER_SECOND);
+                        yield Instant.ofEpochSecond(epochSeconds, nanoAdjustment)
+                                .atZone(UTC)
+                                .toLocalDate()
+                                .toEpochDay();
+                    }
+                    case STRING -> DateOperators.castFromVarchar(VariantDecoder.getString(data, offset));
+                    case BOOLEAN_TRUE, BOOLEAN_FALSE,
+                         INT8, INT16, INT32, INT64, DECIMAL4, DECIMAL8, DECIMAL16, FLOAT, DOUBLE,
+                         BINARY, TIME_NTZ_MICROS, UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to DATE: " + primitiveType);
+                };
+            }
+            case SHORT_STRING -> DateOperators.castFromVarchar(VariantDecoder.getString(data, offset));
+            case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to DATE: " + basicType);
         };
     }
 
     public static Long asTime(Variant variant, int precision)
     {
-        return switch (variant.basicType()) {
-            case PRIMITIVE -> switch (variant.primitiveType()) {
-                case NULL -> null;
-                case TIME_NTZ_MICROS -> {
-                    long timePicos = variant.getTimeMicros() * PICOSECONDS_PER_MICROSECOND;
-                    // round can round up to a value equal to 24h, so we need to compute module 24h
-                    yield round(timePicos, MAX_PRECISION - precision) % PICOSECONDS_PER_DAY;
-                }
-                case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> {
-                    long micros = floorMod(variant.getTimestampMicros(), MICROSECONDS_PER_DAY);
-                    long timePicos = micros * PICOSECONDS_PER_MICROSECOND;
-                    // round can round up to a value equal to 24h, so we need to compute module 24h
-                    yield round(timePicos, MAX_PRECISION - precision) % PICOSECONDS_PER_DAY;
-                }
-                case TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> {
-                    long nanos = floorMod(variant.getTimestampNanos(), NANOSECONDS_PER_DAY);
-                    long timePicos = nanos * PICOSECONDS_PER_NANOSECOND;
-                    // round can round up to a value equal to 24h, so we need to compute module 24h
-                    yield round(timePicos, MAX_PRECISION - precision) % PICOSECONDS_PER_DAY;
-                }
-                case STRING -> TimeOperators.castFromVarchar(precision, variant.getString());
-                default -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to TIME: " + variant.primitiveType());
-            };
-            case SHORT_STRING -> TimeOperators.castFromVarchar(precision, variant.getString());
-            default -> throw new VariantCastException("Unsupported VARIANT type for cast to TIME: " + variant.basicType());
+        return asTime(variant.data(), 0, precision);
+    }
+
+    private static Long asTime(Slice data, int offset, int precision)
+    {
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
+        return switch (basicType) {
+            case PRIMITIVE -> {
+                PrimitiveType primitiveType = Header.getPrimitiveType(header);
+                yield switch (primitiveType) {
+                    case NULL -> null;
+                    case TIME_NTZ_MICROS -> {
+                        long timePicos = VariantDecoder.getTimeMicros(data, offset) * PICOSECONDS_PER_MICROSECOND;
+                        // round can round up to a value equal to 24h, so we need to compute modulo 24h
+                        yield round(timePicos, MAX_PRECISION - precision) % PICOSECONDS_PER_DAY;
+                    }
+                    case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> {
+                        long micros = floorMod(VariantDecoder.getTimestampMicros(data, offset), MICROSECONDS_PER_DAY);
+                        long timePicos = micros * PICOSECONDS_PER_MICROSECOND;
+                        // round can round up to a value equal to 24h, so we need to compute modulo 24h
+                        yield round(timePicos, MAX_PRECISION - precision) % PICOSECONDS_PER_DAY;
+                    }
+                    case TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> {
+                        long nanos = floorMod(VariantDecoder.getTimestampNanos(data, offset), NANOSECONDS_PER_DAY);
+                        long timePicos = nanos * PICOSECONDS_PER_NANOSECOND;
+                        // round can round up to a value equal to 24h, so we need to compute modulo 24h
+                        yield round(timePicos, MAX_PRECISION - precision) % PICOSECONDS_PER_DAY;
+                    }
+                    case STRING -> TimeOperators.castFromVarchar(precision, VariantDecoder.getString(data, offset));
+                    case BOOLEAN_TRUE, BOOLEAN_FALSE,
+                         INT8, INT16, INT32, INT64, DECIMAL4, DECIMAL8, DECIMAL16, FLOAT, DOUBLE,
+                         BINARY, DATE, UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to TIME: " + primitiveType);
+                };
+            }
+            case SHORT_STRING -> TimeOperators.castFromVarchar(precision, VariantDecoder.getString(data, offset));
+            case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to TIME: " + basicType);
         };
     }
 
     public static Long asShortTimestamp(Variant variant, int precision)
     {
+        return asShortTimestamp(variant.data(), 0, precision);
+    }
+
+    private static Long asShortTimestamp(Slice data, int offset, int precision)
+    {
         if (precision < 0 || precision > TimestampType.MAX_SHORT_PRECISION) {
             throw new IllegalArgumentException("precision must be between 0 and " + TimestampType.MAX_SHORT_PRECISION);
         }
 
-        return switch (variant.basicType()) {
-            case PRIMITIVE -> switch (variant.primitiveType()) {
-                case NULL -> null;
-                case DATE -> TimeUnit.DAYS.toMicros(variant.getDate());
-                case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> {
-                    long micros = variant.getTimestampMicros();
-                    if (precision == 6) {
-                        yield micros;
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
+        return switch (basicType) {
+            case PRIMITIVE -> {
+                PrimitiveType primitiveType = Header.getPrimitiveType(header);
+                yield switch (primitiveType) {
+                    case NULL -> null;
+                    case DATE -> TimeUnit.DAYS.toMicros(VariantDecoder.getDate(data, offset));
+                    case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> {
+                        long micros = VariantDecoder.getTimestampMicros(data, offset);
+                        if (precision == 6) {
+                            yield micros;
+                        }
+                        try {
+                            yield round(micros, 6 - precision);
+                        }
+                        catch (ArithmeticException e) {
+                            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp out of range", e);
+                        }
                     }
-                    try {
-                        yield round(micros, 6 - precision);
+                    case TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> {
+                        long nanos = VariantDecoder.getTimestampNanos(data, offset);
+                        // round is always required since the max precision is 6 (microseconds)
+                        yield rescale(roundDiv(nanos, scaleFactor(precision, 9)), precision, 6);
                     }
-                    catch (ArithmeticException e) {
-                        throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp out of range", e);
-                    }
-                }
-                case TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> {
-                    long nanos = variant.getTimestampNanos();
-                    // round is always required since the max precision is 6 (microseconds)
-                    yield rescale(roundDiv(nanos, scaleFactor(precision, 9)), precision, 6);
-                }
-                case STRING -> VarcharToTimestampCast.castToShortTimestamp(precision, variant.getString().toStringUtf8());
-                default -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to TIMESTAMP(%d): %s".formatted(precision, variant.primitiveType()));
-            };
-            case SHORT_STRING -> VarcharToTimestampCast.castToShortTimestamp(precision, variant.getString().toStringUtf8());
-            default -> throw new VariantCastException("Unsupported VARIANT type for cast to TIMESTAMP(%d): %s".formatted(precision, variant.basicType()));
+                    case STRING -> VarcharToTimestampCast.castToShortTimestamp(precision, VariantDecoder.getStringUtf8(data, offset));
+                    case BOOLEAN_TRUE, BOOLEAN_FALSE,
+                         INT8, INT16, INT32, INT64, DECIMAL4, DECIMAL8, DECIMAL16, FLOAT, DOUBLE,
+                         BINARY, TIME_NTZ_MICROS, UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to TIMESTAMP(%d): %s".formatted(precision, primitiveType));
+                };
+            }
+            case SHORT_STRING -> VarcharToTimestampCast.castToShortTimestamp(precision, VariantDecoder.getStringUtf8(data, offset));
+            case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to TIMESTAMP(%d): %s".formatted(precision, basicType));
         };
     }
 
     public static LongTimestamp asLongTimestamp(Variant variant, int precision)
     {
+        return asLongTimestamp(variant.data(), 0, precision);
+    }
+
+    private static LongTimestamp asLongTimestamp(Slice data, int offset, int precision)
+    {
         if (precision <= TimestampType.MAX_SHORT_PRECISION || precision > TimestampType.MAX_PRECISION) {
             throw new IllegalArgumentException("precision must be between %d and %d".formatted(TimestampType.MAX_SHORT_PRECISION, TimestampType.MAX_PRECISION));
         }
 
-        return switch (variant.basicType()) {
-            case PRIMITIVE -> switch (variant.primitiveType()) {
-                case NULL -> null;
-                case DATE -> new LongTimestamp(TimeUnit.DAYS.toMicros(variant.getDate()), 0);
-                case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> new LongTimestamp(variant.getTimestampMicros(), 0);
-                case TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> {
-                    long nanos = variant.getTimestampNanos();
-                    long micros = floorDiv(nanos, NANOSECONDS_PER_MICROSECOND);
-                    int nanosOfMicro = floorMod(nanos, NANOSECONDS_PER_MICROSECOND);
-                    if (precision < 9) {
-                        nanosOfMicro = (int) round(nanosOfMicro, 9 - precision);
-                        if (nanosOfMicro == NANOSECONDS_PER_MICROSECOND) {
-                            micros++;
-                            nanosOfMicro = 0;
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
+        return switch (basicType) {
+            case PRIMITIVE -> {
+                PrimitiveType primitiveType = Header.getPrimitiveType(header);
+                yield switch (primitiveType) {
+                    case NULL -> null;
+                    case DATE -> new LongTimestamp(TimeUnit.DAYS.toMicros(VariantDecoder.getDate(data, offset)), 0);
+                    case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> new LongTimestamp(VariantDecoder.getTimestampMicros(data, offset), 0);
+                    case TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> {
+                        long nanos = VariantDecoder.getTimestampNanos(data, offset);
+                        long micros = floorDiv(nanos, NANOSECONDS_PER_MICROSECOND);
+                        int nanosOfMicro = floorMod(nanos, NANOSECONDS_PER_MICROSECOND);
+                        if (precision < 9) {
+                            nanosOfMicro = (int) round(nanosOfMicro, 9 - precision);
+                            if (nanosOfMicro == NANOSECONDS_PER_MICROSECOND) {
+                                micros++;
+                                nanosOfMicro = 0;
+                            }
                         }
+                        yield new LongTimestamp(micros, nanosOfMicro * PICOSECONDS_PER_NANOSECOND);
                     }
-                    yield new LongTimestamp(micros, nanosOfMicro * PICOSECONDS_PER_NANOSECOND);
-                }
-                case STRING -> VarcharToTimestampCast.castToLongTimestamp(precision, variant.getString().toStringUtf8());
-                default -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to TIMESTAMP(%d): %s".formatted(precision, variant.primitiveType()));
-            };
-            case SHORT_STRING -> VarcharToTimestampCast.castToLongTimestamp(precision, variant.getString().toStringUtf8());
-            default -> throw new VariantCastException("Unsupported VARIANT type for cast to TIMESTAMP(%d): %s".formatted(precision, variant.basicType()));
+                    case STRING -> VarcharToTimestampCast.castToLongTimestamp(precision, VariantDecoder.getStringUtf8(data, offset));
+                    case BOOLEAN_TRUE, BOOLEAN_FALSE,
+                         INT8, INT16, INT32, INT64, DECIMAL4, DECIMAL8, DECIMAL16, FLOAT, DOUBLE,
+                         BINARY, TIME_NTZ_MICROS, UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to TIMESTAMP(%d): %s".formatted(precision, primitiveType));
+                };
+            }
+            case SHORT_STRING -> VarcharToTimestampCast.castToLongTimestamp(precision, VariantDecoder.getStringUtf8(data, offset));
+            case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to TIMESTAMP(%d): %s".formatted(precision, basicType));
         };
     }
 
     public static Long asShortTimestampWithTimeZone(Variant variant, int precision)
     {
+        return asShortTimestampWithTimeZone(variant.data(), 0, precision);
+    }
+
+    private static Long asShortTimestampWithTimeZone(Slice data, int offset, int precision)
+    {
         if (precision < 0 || precision > TimestampWithTimeZoneType.MAX_SHORT_PRECISION) {
             throw new IllegalArgumentException("precision must be between 0 and " + TimestampWithTimeZoneType.MAX_SHORT_PRECISION);
         }
 
-        return switch (variant.basicType()) {
-            case PRIMITIVE -> switch (variant.primitiveType()) {
-                case NULL -> null;
-                case DATE -> packDateTimeWithZone(TimeUnit.DAYS.toMillis(variant.getDate()), UTC_KEY);
-                // round is always required as the max precision is 3 (milliseconds), and both micros and nanos have higher precision
-                case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> packDateTimeWithZone(rescale(roundDiv(variant.getTimestampMicros(), scaleFactor(precision, 6)), precision, 3), UTC_KEY);
-                case TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> packDateTimeWithZone(rescale(roundDiv(variant.getTimestampNanos(), scaleFactor(precision, 9)), precision, 3), UTC_KEY);
-                case STRING -> asShortTimestampWithTimeZone(variant.getString(), precision);
-                default -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to TIMESTAMP(%d) WITH TIME ZONE: %s".formatted(precision, variant.primitiveType()));
-            };
-            case SHORT_STRING -> asShortTimestampWithTimeZone(variant.getString(), precision);
-            default -> throw new VariantCastException("Unsupported VARIANT type for cast to TIMESTAMP(%d) WITH TIME ZONE: %s".formatted(precision, variant.basicType()));
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
+        return switch (basicType) {
+            case PRIMITIVE -> {
+                PrimitiveType primitiveType = Header.getPrimitiveType(header);
+                yield switch (primitiveType) {
+                    case NULL -> null;
+                    case DATE -> packDateTimeWithZone(TimeUnit.DAYS.toMillis(VariantDecoder.getDate(data, offset)), UTC_KEY);
+                    // round is always required as the max precision is 3 (milliseconds), and both micros and nanos have higher precision
+                    case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> {
+                        long micros = VariantDecoder.getTimestampMicros(data, offset);
+                        yield packDateTimeWithZone(rescale(roundDiv(micros, scaleFactor(precision, 6)), precision, 3), UTC_KEY);
+                    }
+                    case TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> {
+                        long nanos = VariantDecoder.getTimestampNanos(data, offset);
+                        yield packDateTimeWithZone(rescale(roundDiv(nanos, scaleFactor(precision, 9)), precision, 3), UTC_KEY);
+                    }
+                    case STRING -> parseShortTimestampWithTimeZone(VariantDecoder.getStringUtf8(data, offset), precision);
+                    case BOOLEAN_TRUE, BOOLEAN_FALSE,
+                         INT8, INT16, INT32, INT64, DECIMAL4, DECIMAL8, DECIMAL16, FLOAT, DOUBLE,
+                         BINARY, TIME_NTZ_MICROS,
+                         UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to TIMESTAMP(%d) WITH TIME ZONE: %s".formatted(precision, primitiveType));
+                };
+            }
+            case SHORT_STRING -> parseShortTimestampWithTimeZone(VariantDecoder.getStringUtf8(data, offset), precision);
+            case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to TIMESTAMP(%d) WITH TIME ZONE: %s".formatted(precision, basicType));
         };
     }
 
-    private static long asShortTimestampWithTimeZone(Slice varchar, int precision)
+    private static long parseShortTimestampWithTimeZone(String value, int precision)
     {
-        return VarcharToTimestampWithTimeZoneCast.toShort(precision, varchar.toStringUtf8(), timezone -> timezone == null ? UTC : ZoneId.of(timezone));
+        return VarcharToTimestampWithTimeZoneCast.toShort(precision, value, timezone -> timezone == null ? UTC : ZoneId.of(timezone));
     }
 
     public static LongTimestampWithTimeZone asLongTimestampWithTimeZone(Variant variant, int precision)
+    {
+        return asLongTimestampWithTimeZone(variant.data(), 0, precision);
+    }
+
+    private static LongTimestampWithTimeZone asLongTimestampWithTimeZone(Slice data, int offset, int precision)
     {
         if (precision <= TimestampWithTimeZoneType.MAX_SHORT_PRECISION || precision > TimestampWithTimeZoneType.MAX_PRECISION) {
             throw new IllegalArgumentException("precision must be between %d and %d".formatted(TimestampWithTimeZoneType.MAX_SHORT_PRECISION, TimestampWithTimeZoneType.MAX_PRECISION));
         }
 
-        return switch (variant.basicType()) {
-            case PRIMITIVE -> switch (variant.primitiveType()) {
-                case NULL -> null;
-                case DATE -> fromEpochMillisAndFraction(TimeUnit.DAYS.toMillis(variant.getDate()), 0, UTC_KEY);
-                case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> {
-                    long micros = variant.getTimestampMicros();
-                    long millis = floorDiv(micros, MICROSECONDS_PER_MILLISECOND);
-                    int microsOfMilli = floorMod(micros, MICROSECONDS_PER_MILLISECOND);
-                    if (precision < 6) {
-                        microsOfMilli = (int) round(microsOfMilli, 6 - precision);
-                        if (microsOfMilli == MICROSECONDS_PER_MILLISECOND) {
-                            millis++;
-                            microsOfMilli = 0;
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
+        return switch (basicType) {
+            case PRIMITIVE -> {
+                PrimitiveType primitiveType = Header.getPrimitiveType(header);
+                yield switch (primitiveType) {
+                    case NULL -> null;
+                    case DATE -> fromEpochMillisAndFraction(TimeUnit.DAYS.toMillis(VariantDecoder.getDate(data, offset)), 0, UTC_KEY);
+                    case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> {
+                        long micros = VariantDecoder.getTimestampMicros(data, offset);
+                        long millis = floorDiv(micros, MICROSECONDS_PER_MILLISECOND);
+                        int microsOfMilli = floorMod(micros, MICROSECONDS_PER_MILLISECOND);
+                        if (precision < 6) {
+                            microsOfMilli = (int) round(microsOfMilli, 6 - precision);
+                            if (microsOfMilli == MICROSECONDS_PER_MILLISECOND) {
+                                millis++;
+                                microsOfMilli = 0;
+                            }
                         }
+                        yield fromEpochMillisAndFraction(millis, microsOfMilli * PICOSECONDS_PER_MICROSECOND, UTC_KEY);
                     }
-                    yield fromEpochMillisAndFraction(millis, microsOfMilli * PICOSECONDS_PER_MICROSECOND, UTC_KEY);
-                }
-                case TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> {
-                    long nanos = variant.getTimestampNanos();
-                    long millis = floorDiv(nanos, NANOSECONDS_PER_MILLISECOND);
-                    int nanosOfMilli = floorMod(nanos, NANOSECONDS_PER_MILLISECOND);
-                    if (precision < 9) {
-                        nanosOfMilli = (int) round(nanosOfMilli, 9 - precision);
-                        if (nanosOfMilli == NANOSECONDS_PER_MILLISECOND) {
-                            millis++;
-                            nanosOfMilli = 0;
+                    case TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> {
+                        long nanos = VariantDecoder.getTimestampNanos(data, offset);
+                        long millis = floorDiv(nanos, NANOSECONDS_PER_MILLISECOND);
+                        int nanosOfMilli = floorMod(nanos, NANOSECONDS_PER_MILLISECOND);
+                        if (precision < 9) {
+                            nanosOfMilli = (int) round(nanosOfMilli, 9 - precision);
+                            if (nanosOfMilli == NANOSECONDS_PER_MILLISECOND) {
+                                millis++;
+                                nanosOfMilli = 0;
+                            }
                         }
+                        yield fromEpochMillisAndFraction(millis, nanosOfMilli * PICOSECONDS_PER_NANOSECOND, UTC_KEY);
                     }
-                    yield fromEpochMillisAndFraction(millis, nanosOfMilli * PICOSECONDS_PER_NANOSECOND, UTC_KEY);
-                }
-                case STRING -> asLongTimestampWithTimeZone(variant.getString(), precision);
-                default -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to TIMESTAMP(%d) WITH TIME ZONE: %s".formatted(precision, variant.primitiveType()));
-            };
-            case SHORT_STRING -> asLongTimestampWithTimeZone(variant.getString(), precision);
-            default -> throw new VariantCastException("Unsupported VARIANT type for cast to TIMESTAMP(%d) WITH TIME ZONE: %s".formatted(precision, variant.basicType()));
+                    case STRING -> parseLongTimestampWithTimeZone(VariantDecoder.getStringUtf8(data, offset), precision);
+                    case BOOLEAN_TRUE, BOOLEAN_FALSE,
+                         INT8, INT16, INT32, INT64, DECIMAL4, DECIMAL8, DECIMAL16, FLOAT, DOUBLE,
+                         BINARY, TIME_NTZ_MICROS,
+                         UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to TIMESTAMP(%d) WITH TIME ZONE: %s".formatted(precision, primitiveType));
+                };
+            }
+            case SHORT_STRING -> parseLongTimestampWithTimeZone(VariantDecoder.getStringUtf8(data, offset), precision);
+            case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to TIMESTAMP(%d) WITH TIME ZONE: %s".formatted(precision, basicType));
         };
     }
 
-    private static LongTimestampWithTimeZone asLongTimestampWithTimeZone(Slice varchar, int precision)
+    private static LongTimestampWithTimeZone parseLongTimestampWithTimeZone(String value, int precision)
     {
-        return VarcharToTimestampWithTimeZoneCast.toLong(precision, varchar.toStringUtf8(), timezone -> timezone == null ? UTC : ZoneId.of(timezone));
+        return VarcharToTimestampWithTimeZoneCast.toLong(precision, value, timezone -> timezone == null ? UTC : ZoneId.of(timezone));
     }
 
     public static Slice asUuid(Variant variant)
     {
-        return switch (variant.basicType()) {
-            case PRIMITIVE -> switch (variant.primitiveType()) {
-                case NULL -> null;
-                case UUID -> variant.getUuidSlice();
-                case STRING -> UuidOperators.castFromVarcharToUuid(variant.getString());
-                default -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to UUID: " + variant.primitiveType());
-            };
-            case SHORT_STRING -> UuidOperators.castFromVarcharToUuid(variant.getString());
-            default -> throw new VariantCastException("Unsupported VARIANT type for cast to UUID: " + variant.basicType());
+        return asUuid(variant.data(), 0);
+    }
+
+    private static Slice asUuid(Slice data, int offset)
+    {
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
+        return switch (basicType) {
+            case PRIMITIVE -> {
+                PrimitiveType primitiveType = Header.getPrimitiveType(header);
+                yield switch (primitiveType) {
+                    case NULL -> null;
+                    case UUID -> VariantDecoder.getUuidSlice(data, offset);
+                    case STRING -> UuidOperators.castFromVarcharToUuid(VariantDecoder.getString(data, offset));
+                    case BOOLEAN_TRUE, BOOLEAN_FALSE,
+                         INT8, INT16, INT32, INT64, DECIMAL4, DECIMAL8, DECIMAL16, FLOAT, DOUBLE,
+                         BINARY, DATE, TIME_NTZ_MICROS,
+                         TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS, TIMESTAMP_UTC_NANOS,
+                         TIMESTAMP_NTZ_NANOS -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to UUID: " + primitiveType);
+                };
+            }
+            case SHORT_STRING -> UuidOperators.castFromVarcharToUuid(VariantDecoder.getString(data, offset));
+            case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to UUID: " + basicType);
         };
     }
 
     public static Slice asVarbinary(Variant variant)
     {
-        if (variant.isNull()) {
-            return null;
-        }
-        if (variant.basicType() != PRIMITIVE || variant.primitiveType() != BINARY) {
-            throw new VariantCastException("Unsupported VARIANT type for cast to VARBINARY: " + variant.basicType() + "/" + variant.primitiveType());
-        }
-        return variant.getBinary();
+        return asVarbinary(variant.data(), 0);
     }
 
-    // given a VARIANT parser, write to the BlockBuilder
+    private static Slice asVarbinary(Slice data, int offset)
+    {
+        byte header = data.getByte(offset);
+        Header.BasicType basicType = Header.getBasicType(header);
+        PrimitiveType primitiveType = basicType == PRIMITIVE ? Header.getPrimitiveType(header) : null;
+        if (primitiveType == PrimitiveType.NULL) {
+            return null;
+        }
+        if (primitiveType != BINARY) {
+            throw new VariantCastException("Unsupported VARIANT type for cast to VARBINARY: " + basicType + "/" + primitiveType);
+        }
+        return VariantDecoder.getBinary(data, offset);
+    }
+
+    // Appends the value at offset; append(Variant) delegates at offset 0.
     public interface BlockBuilderAppender
     {
-        void append(Variant variant, BlockBuilder blockBuilder);
-
-        default void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
+        default void append(Variant variant, BlockBuilder blockBuilder)
         {
-            if (data.getByte(offset) == NULL_HEADER) {
-                blockBuilder.appendNull();
-                return;
-            }
-            append(variantAt(metadata, data, offset), blockBuilder);
+            append(variant.metadata(), variant.data(), 0, blockBuilder);
         }
+
+        void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder);
 
         static BlockBuilderAppender createBlockBuilderAppender(Type type)
         {
@@ -885,41 +1094,27 @@ public final class VariantUtil
         }
     }
 
-    private static Variant variantAt(Metadata metadata, Slice data, int offset)
-    {
-        if (offset == 0) {
-            return Variant.from(metadata, data);
-        }
-        return Variant.from(metadata, data.slice(offset, VariantDecoder.valueSize(data, offset)));
-    }
-
     private static class BooleanBlockBuilderAppender
             implements BlockBuilderAppender
     {
-        @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
-        {
-            Boolean result = asBoolean(variant);
-            if (result == null) {
-                blockBuilder.appendNull();
-            }
-            else {
-                BOOLEAN.writeBoolean(blockBuilder, result);
-            }
-        }
-
         @Override
         public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
             byte header = data.getByte(offset);
             if (header == BOOLEAN_TRUE_HEADER) {
                 BOOLEAN.writeBoolean(blockBuilder, true);
+                return;
             }
-            else if (header == BOOLEAN_FALSE_HEADER) {
+            if (header == BOOLEAN_FALSE_HEADER) {
                 BOOLEAN.writeBoolean(blockBuilder, false);
+                return;
+            }
+            Boolean result = asBoolean(data, offset);
+            if (result == null) {
+                blockBuilder.appendNull();
             }
             else {
-                BlockBuilderAppender.super.append(metadata, data, offset, blockBuilder);
+                BOOLEAN.writeBoolean(blockBuilder, result);
             }
         }
     }
@@ -928,9 +1123,14 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            Long result = asTinyint(variant);
+            byte header = data.getByte(offset);
+            if (header == INT8_HEADER) {
+                TINYINT.writeLong(blockBuilder, VariantDecoder.getByte(data, offset));
+                return;
+            }
+            Long result = asTinyint(data, offset);
             if (result == null) {
                 blockBuilder.appendNull();
             }
@@ -944,9 +1144,18 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            Long result = asSmallint(variant);
+            byte header = data.getByte(offset);
+            if (header == INT16_HEADER) {
+                SMALLINT.writeLong(blockBuilder, VariantDecoder.getShort(data, offset));
+                return;
+            }
+            if (header == INT8_HEADER) {
+                SMALLINT.writeLong(blockBuilder, VariantDecoder.getByte(data, offset));
+                return;
+            }
+            Long result = asSmallint(data, offset);
             if (result == null) {
                 blockBuilder.appendNull();
             }
@@ -960,32 +1169,27 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            Long result = asInteger(variant);
+            byte header = data.getByte(offset);
+            if (header == INT32_HEADER) {
+                INTEGER.writeLong(blockBuilder, VariantDecoder.getInt(data, offset));
+                return;
+            }
+            if (header == INT8_HEADER) {
+                INTEGER.writeLong(blockBuilder, VariantDecoder.getByte(data, offset));
+                return;
+            }
+            if (header == INT16_HEADER) {
+                INTEGER.writeLong(blockBuilder, VariantDecoder.getShort(data, offset));
+                return;
+            }
+            Long result = asInteger(data, offset);
             if (result == null) {
                 blockBuilder.appendNull();
             }
             else {
                 INTEGER.writeLong(blockBuilder, result);
-            }
-        }
-
-        @Override
-        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
-        {
-            byte header = data.getByte(offset);
-            if (header == INT32_HEADER) {
-                INTEGER.writeLong(blockBuilder, data.getInt(offset + 1));
-            }
-            else if (header == INT8_HEADER) {
-                INTEGER.writeLong(blockBuilder, data.getByte(offset + 1));
-            }
-            else if (header == INT16_HEADER) {
-                INTEGER.writeLong(blockBuilder, data.getShort(offset + 1));
-            }
-            else {
-                BlockBuilderAppender.super.append(metadata, data, offset, blockBuilder);
             }
         }
     }
@@ -994,35 +1198,31 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            Long result = asBigint(variant);
+            byte header = data.getByte(offset);
+            if (header == INT64_HEADER) {
+                BIGINT.writeLong(blockBuilder, VariantDecoder.getLong(data, offset));
+                return;
+            }
+            if (header == INT32_HEADER) {
+                BIGINT.writeLong(blockBuilder, VariantDecoder.getInt(data, offset));
+                return;
+            }
+            if (header == INT16_HEADER) {
+                BIGINT.writeLong(blockBuilder, VariantDecoder.getShort(data, offset));
+                return;
+            }
+            if (header == INT8_HEADER) {
+                BIGINT.writeLong(blockBuilder, VariantDecoder.getByte(data, offset));
+                return;
+            }
+            Long result = asBigint(data, offset);
             if (result == null) {
                 blockBuilder.appendNull();
             }
             else {
                 BIGINT.writeLong(blockBuilder, result);
-            }
-        }
-
-        @Override
-        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
-        {
-            byte header = data.getByte(offset);
-            if (header == INT64_HEADER) {
-                BIGINT.writeLong(blockBuilder, data.getLong(offset + 1));
-            }
-            else if (header == INT32_HEADER) {
-                BIGINT.writeLong(blockBuilder, data.getInt(offset + 1));
-            }
-            else if (header == INT16_HEADER) {
-                BIGINT.writeLong(blockBuilder, data.getShort(offset + 1));
-            }
-            else if (header == INT8_HEADER) {
-                BIGINT.writeLong(blockBuilder, data.getByte(offset + 1));
-            }
-            else {
-                BlockBuilderAppender.super.append(metadata, data, offset, blockBuilder);
             }
         }
     }
@@ -1031,9 +1231,14 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            Long result = asReal(variant);
+            byte header = data.getByte(offset);
+            if (header == FLOAT_HEADER) {
+                REAL.writeLong(blockBuilder, floatToRawIntBits(VariantDecoder.getFloat(data, offset)));
+                return;
+            }
+            Long result = asReal(data, offset);
             if (result == null) {
                 blockBuilder.appendNull();
             }
@@ -1047,29 +1252,23 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            Double result = asDouble(variant);
+            byte header = data.getByte(offset);
+            if (header == DOUBLE_HEADER) {
+                DOUBLE.writeDouble(blockBuilder, VariantDecoder.getDouble(data, offset));
+                return;
+            }
+            if (header == FLOAT_HEADER) {
+                DOUBLE.writeDouble(blockBuilder, VariantDecoder.getFloat(data, offset));
+                return;
+            }
+            Double result = asDouble(data, offset);
             if (result == null) {
                 blockBuilder.appendNull();
             }
             else {
                 DOUBLE.writeDouble(blockBuilder, result);
-            }
-        }
-
-        @Override
-        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
-        {
-            byte header = data.getByte(offset);
-            if (header == DOUBLE_HEADER) {
-                DOUBLE.writeDouble(blockBuilder, data.getDouble(offset + 1));
-            }
-            else if (header == FLOAT_HEADER) {
-                DOUBLE.writeDouble(blockBuilder, data.getFloat(offset + 1));
-            }
-            else {
-                BlockBuilderAppender.super.append(metadata, data, offset, blockBuilder);
             }
         }
     }
@@ -1078,10 +1277,9 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            Long result = asShortDecimal(variant, type.getPrecision(), type.getScale());
-
+            Long result = asShortDecimal(data, offset, type.getPrecision(), type.getScale());
             if (result == null) {
                 blockBuilder.appendNull();
             }
@@ -1095,10 +1293,9 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            Int128 result = asLongDecimal(variant, type.getPrecision(), type.getScale());
-
+            Int128 result = asLongDecimal(data, offset, type.getPrecision(), type.getScale());
             if (result == null) {
                 blockBuilder.appendNull();
             }
@@ -1112,29 +1309,19 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            Slice result = asVarchar(variant);
+            byte header = data.getByte(offset);
+            if (Header.getBasicType(header) == Header.BasicType.SHORT_STRING || header == STRING_HEADER) {
+                type.writeSlice(blockBuilder, data, VariantDecoder.getStringOffset(data, offset), VariantDecoder.getStringLength(data, offset));
+                return;
+            }
+            Slice result = asVarchar(data, offset);
             if (result == null) {
                 blockBuilder.appendNull();
             }
             else {
                 type.writeSlice(blockBuilder, result);
-            }
-        }
-
-        @Override
-        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
-        {
-            byte header = data.getByte(offset);
-            if (Header.getBasicType(header) == Header.BasicType.SHORT_STRING) {
-                type.writeSlice(blockBuilder, data, offset + 1, Header.shortStringLength(header));
-            }
-            else if (header == STRING_HEADER) {
-                type.writeSlice(blockBuilder, data, offset + 5, data.getInt(offset + 1));
-            }
-            else {
-                BlockBuilderAppender.super.append(metadata, data, offset, blockBuilder);
             }
         }
     }
@@ -1143,9 +1330,9 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            Slice result = asVarbinary(variant);
+            Slice result = asVarbinary(data, offset);
             if (result == null) {
                 blockBuilder.appendNull();
             }
@@ -1159,9 +1346,14 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            Long result = asDate(variant);
+            byte header = data.getByte(offset);
+            if (header == DATE_HEADER) {
+                DATE.writeLong(blockBuilder, VariantDecoder.getDate(data, offset));
+                return;
+            }
+            Long result = asDate(data, offset);
             if (result == null) {
                 blockBuilder.appendNull();
             }
@@ -1175,9 +1367,9 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            Long result = asTime(variant, type.getPrecision());
+            Long result = asTime(data, offset, type.getPrecision());
             if (result == null) {
                 blockBuilder.appendNull();
             }
@@ -1191,9 +1383,9 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            Long result = asShortTimestamp(variant, type.getPrecision());
+            Long result = asShortTimestamp(data, offset, type.getPrecision());
             if (result == null) {
                 blockBuilder.appendNull();
             }
@@ -1207,9 +1399,9 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            LongTimestamp result = asLongTimestamp(variant, type.getPrecision());
+            LongTimestamp result = asLongTimestamp(data, offset, type.getPrecision());
             if (result == null) {
                 blockBuilder.appendNull();
             }
@@ -1223,9 +1415,9 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            Long result = asShortTimestampWithTimeZone(variant, type.getPrecision());
+            Long result = asShortTimestampWithTimeZone(data, offset, type.getPrecision());
             if (result == null) {
                 blockBuilder.appendNull();
             }
@@ -1239,9 +1431,9 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            LongTimestampWithTimeZone result = asLongTimestampWithTimeZone(variant, type.getPrecision());
+            LongTimestampWithTimeZone result = asLongTimestampWithTimeZone(data, offset, type.getPrecision());
             if (result == null) {
                 blockBuilder.appendNull();
             }
@@ -1255,9 +1447,9 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            Slice result = asUuid(variant);
+            Slice result = asUuid(data, offset);
             if (result == null) {
                 blockBuilder.appendNull();
             }
@@ -1270,12 +1462,6 @@ public final class VariantUtil
     private record VariantBlockBuilderAppender()
             implements BlockBuilderAppender
     {
-        @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
-        {
-            ((VariantBlockBuilder) blockBuilder).writeEntry(variant);
-        }
-
         @Override
         public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
@@ -1290,27 +1476,19 @@ public final class VariantUtil
             implements BlockBuilderAppender
     {
         @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
-            Slice result = asJson(variant);
-            if (result == null) {
+            if (data.getByte(offset) == NULL_HEADER) {
                 blockBuilder.appendNull();
+                return;
             }
-            else {
-                JSON.writeSlice(blockBuilder, result);
-            }
+            JSON.writeSlice(blockBuilder, asJson(metadata, data, offset));
         }
     }
 
     private record ArrayBlockBuilderAppender(BlockBuilderAppender elementAppender)
             implements BlockBuilderAppender
     {
-        @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
-        {
-            append(variant.metadata(), variant.data(), 0, blockBuilder);
-        }
-
         @Override
         public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
@@ -1330,12 +1508,6 @@ public final class VariantUtil
     private record MapBlockBuilderAppender(BlockBuilderAppender valueAppender)
             implements BlockBuilderAppender
     {
-        @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
-        {
-            append(variant.metadata(), variant.data(), 0, blockBuilder);
-        }
-
         @Override
         public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
@@ -1372,12 +1544,6 @@ public final class VariantUtil
             long[] fieldSlots)
             implements BlockBuilderAppender
     {
-        @Override
-        public void append(Variant variant, BlockBuilder blockBuilder)
-        {
-            append(variant.metadata(), variant.data(), 0, (RowBlockBuilder) blockBuilder, null);
-        }
-
         @Override
         public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
         {
@@ -1579,8 +1745,13 @@ public final class VariantUtil
 
     public static Slice asJson(Variant variant)
     {
+        return asJson(variant.metadata(), variant.data(), 0);
+    }
+
+    private static Slice asJson(Metadata metadata, Slice data, int offset)
+    {
         try (SliceOutput output = new DynamicSliceOutput(40); JsonGenerator jsonGenerator = createJsonGenerator(JSON_MAPPER, output)) {
-            toJsonValue(jsonGenerator, variant);
+            toJsonValue(jsonGenerator, metadata, data, offset);
             jsonGenerator.flush();
             return output.slice();
         }
@@ -1589,79 +1760,73 @@ public final class VariantUtil
         }
     }
 
-    private static void toJsonValue(JsonGenerator generator, Variant variant)
-            throws IOException
+    private static void toJsonValue(JsonGenerator generator, Metadata metadata, Slice data, int offset)
     {
-        switch (variant.basicType()) {
+        byte header = data.getByte(offset);
+        switch (Header.getBasicType(header)) {
             case PRIMITIVE -> {
-                switch (variant.primitiveType()) {
+                switch (Header.getPrimitiveType(header)) {
                     case NULL -> generator.writeNull();
                     case BINARY -> {
-                        Slice binary = variant.getBinary();
+                        Slice binary = VariantDecoder.getBinary(data, offset);
                         generator.writeBinary(binary.byteArray(), binary.byteArrayOffset(), binary.length());
                     }
-                    case STRING -> generator.writeString(variant.getString().toStringUtf8());
+                    case STRING -> generator.writeString(VariantDecoder.getStringUtf8(data, offset));
                     case BOOLEAN_TRUE -> generator.writeBoolean(true);
                     case BOOLEAN_FALSE -> generator.writeBoolean(false);
-                    case INT8 -> generator.writeNumber(variant.getByte());
-                    case INT16 -> generator.writeNumber(variant.getShort());
-                    case INT32 -> generator.writeNumber(variant.getInt());
-                    case INT64 -> generator.writeNumber(variant.getLong());
-                    case DECIMAL4, DECIMAL8, DECIMAL16 -> generator.writeNumber(variant.getDecimal());
-                    case FLOAT -> generator.writeNumber(variant.getFloat());
-                    case DOUBLE -> generator.writeNumber(variant.getDouble());
-                    case DATE -> generator.writeString(DateOperators.castToVarchar(UNBOUNDED_LENGTH, variant.getDate()).toStringUtf8());
-                    case TIME_NTZ_MICROS -> generator.writeString(TimeOperators.castToVarchar(UNBOUNDED_LENGTH, 6, variant.getTimeMicros() * PICOSECONDS_PER_MICROSECOND).toStringUtf8());
+                    case INT8 -> generator.writeNumber(VariantDecoder.getByte(data, offset));
+                    case INT16 -> generator.writeNumber(VariantDecoder.getShort(data, offset));
+                    case INT32 -> generator.writeNumber(VariantDecoder.getInt(data, offset));
+                    case INT64 -> generator.writeNumber(VariantDecoder.getLong(data, offset));
+                    case DECIMAL4, DECIMAL8, DECIMAL16 -> generator.writeNumber(VariantDecoder.getDecimal(data, offset));
+                    case FLOAT -> generator.writeNumber(VariantDecoder.getFloat(data, offset));
+                    case DOUBLE -> generator.writeNumber(VariantDecoder.getDouble(data, offset));
+                    case DATE -> generator.writeString(DateOperators.castToVarchar(UNBOUNDED_LENGTH, VariantDecoder.getDate(data, offset)).toStringUtf8());
+                    case TIME_NTZ_MICROS -> generator.writeString(TimeOperators.castToVarchar(UNBOUNDED_LENGTH, 6, VariantDecoder.getTimeMicros(data, offset) * PICOSECONDS_PER_MICROSECOND).toStringUtf8());
                     case TIMESTAMP_UTC_MICROS -> {
-                        long micros = variant.getTimestampMicros();
+                        long micros = VariantDecoder.getTimestampMicros(data, offset);
                         long epochMillis = floorDiv(micros, MICROSECONDS_PER_MILLISECOND);
                         int picosOfMilli = floorMod(micros, MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND;
                         generator.writeString(formatTimestampWithTimeZone(6, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
                     }
-                    case TIMESTAMP_NTZ_MICROS -> generator.writeString(formatTimestamp(6, variant.getTimestampMicros(), 0, UTC));
+                    case TIMESTAMP_NTZ_MICROS -> generator.writeString(formatTimestamp(6, VariantDecoder.getTimestampMicros(data, offset), 0, UTC));
                     case TIMESTAMP_UTC_NANOS -> {
-                        long nanos = variant.getTimestampNanos();
+                        long nanos = VariantDecoder.getTimestampNanos(data, offset);
                         long epochMillis = floorDiv(nanos, NANOSECONDS_PER_MILLISECOND);
-
                         int picosOfMilli = floorMod(nanos, NANOSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_NANOSECOND;
                         generator.writeString(formatTimestampWithTimeZone(9, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
                     }
                     case TIMESTAMP_NTZ_NANOS -> {
-                        long nanos = variant.getTimestampNanos();
+                        long nanos = VariantDecoder.getTimestampNanos(data, offset);
                         long epochMicros = floorDiv(nanos, NANOSECONDS_PER_MICROSECOND);
-
                         int picosOfMicros = floorMod(nanos, NANOSECONDS_PER_MICROSECOND) * PICOSECONDS_PER_NANOSECOND;
                         generator.writeString(formatTimestamp(9, epochMicros, picosOfMicros, UTC));
                     }
-                    case UUID -> generator.writeString(variant.getUuid().toString());
+                    case UUID -> generator.writeString(VariantDecoder.getUuid(data, offset).toString());
                 }
             }
-            case SHORT_STRING -> generator.writeString(variant.getString().toStringUtf8());
+            case SHORT_STRING -> generator.writeString(VariantDecoder.getStringUtf8(data, offset));
             case ARRAY -> {
                 generator.writeStartArray();
-                variant.arrayElements().forEach(element -> {
-                    try {
-                        toJsonValue(generator, element);
-                    }
-                    catch (IOException e) {
-                        throw new UncheckedIOException(e);
-                    }
-                });
+                ArrayLayout array = VariantDecoder.decodeArray(data, offset);
+                int count = array.count();
+                for (int i = 0; i < count; i++) {
+                    toJsonValue(generator, metadata, data, array.elementOffset(i));
+                }
                 generator.writeEndArray();
             }
             case OBJECT -> {
-                Metadata metadata = variant.metadata();
                 generator.writeStartObject();
-                variant.objectFields().forEach(fieldIdValue -> {
-                    try {
-                        String fieldName = metadata.get(fieldIdValue.fieldId()).toStringUtf8();
-                        generator.writeName(fieldName);
-                        toJsonValue(generator, fieldIdValue.value());
-                    }
-                    catch (IOException e) {
-                        throw new UncheckedIOException(e);
-                    }
-                });
+                ObjectHeader object = VariantDecoder.decodeObjectHeader(data, offset);
+                Slice metadataSlice = metadata.toSlice();
+                int count = object.count();
+                for (int i = 0; i < count; i++) {
+                    int fieldId = object.fieldId(i);
+                    int nameStart = metadata.getFieldNameOffset(fieldId);
+                    int nameLength = metadata.getFieldNameEndOffset(fieldId) - nameStart;
+                    generator.writeName(metadataSlice.toString(nameStart, nameLength, UTF_8));
+                    toJsonValue(generator, metadata, data, object.valueOffset(i));
+                }
                 generator.writeEndObject();
             }
         }

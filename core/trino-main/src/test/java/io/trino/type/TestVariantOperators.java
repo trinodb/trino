@@ -1239,6 +1239,18 @@ class TestVariantOperators
         assertThat(assertions.expression("cast(cast(a as ARRAY<JSON>) as JSON)")
                 .binding("a", toVariantLiteral(jsonArrayVariant)))
                 .isEqualTo("[1,\"two\"]");
+
+        Variant jsonArrayWithObjectAndNull = Variant.ofArray(List.of(
+                Variant.ofObject(Map.of(utf8Slice("k"), Variant.ofInt(1))),
+                Variant.NULL_VALUE));
+        assertThat(assertions.expression("CAST(a AS ARRAY(JSON))")
+                .binding("a", toVariantLiteral(jsonArrayWithObjectAndNull)))
+                .asInstanceOf(list(String.class))
+                .containsExactly("{\"k\":1}", null);
+
+        // Off-spec Java-string-ordered small object remapped under a sorted dictionary
+        assertThat(assertions.expression("CAST(CAST(ARRAY[decode_variant(X'0102000307EFBDB1F09F9880', X'0202010000020405610562')] AS VARIANT)[1][U&'\\FF71'] AS VARCHAR)"))
+                .isEqualTo("b");
     }
 
     @Test
