@@ -219,6 +219,56 @@ public class TestIcebergV3
     }
 
     @Test
+    void testRowLineageColumnNamesReserved()
+    {
+        String reservedMessage = "Column name %s is reserved for Iceberg row lineage in format version 3";
+        for (String columnName : List.of("_row_id", "_last_updated_sequence_number", "$row_id", "$last_updated_sequence_number")) {
+            assertThat(query("CREATE TABLE test_reserved_column_name_" + randomNameSuffix() + " (id integer, \"" + columnName + "\" bigint) WITH (format_version = 3)"))
+                    .failure()
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessage(reservedMessage.formatted(columnName));
+        }
+
+        String tableName = "test_reserved_column_name_" + randomNameSuffix();
+        assertThat(query("CREATE TABLE " + tableName + " WITH (format_version = 3) AS SELECT 1 id, BIGINT '1' _last_updated_sequence_number"))
+                .failure()
+                .hasErrorCode(NOT_SUPPORTED)
+                .hasMessage(reservedMessage.formatted("_last_updated_sequence_number"));
+        assertThat(query("CREATE MATERIALIZED VIEW " + tableName + " WITH (format_version = 3) AS SELECT 1 id, BIGINT '1' \"_RoW_iD\""))
+                .failure()
+                .hasErrorCode(NOT_SUPPORTED)
+                .hasMessage(reservedMessage.formatted("_RoW_iD"));
+
+        try (TestTable table = newTrinoTable("test_reserved_column_name", "(id integer) WITH (format_version = 3)")) {
+            assertThat(query("ALTER TABLE " + table.getName() + " ADD COLUMN _row_id bigint"))
+                    .failure()
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessage(reservedMessage.formatted("_row_id"));
+            assertThat(query("ALTER TABLE " + table.getName() + " RENAME COLUMN id TO _row_id"))
+                    .failure()
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessage(reservedMessage.formatted("_row_id"));
+        }
+
+        try (TestTable table = newTrinoTable("test_reserved_column_name", "(id integer) WITH (format_version = 2)")) {
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN \"$row_id\" bigint");
+            assertThat(query("ALTER TABLE " + table.getName() + " SET PROPERTIES format_version = 3"))
+                    .failure()
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessage(reservedMessage.formatted("$row_id"));
+        }
+
+        // The catalog's default format version is 3, so migrate creates v3 tables
+        try (TestTable table = newTrinoTable("hive.tpch.test_reserved_column_name_migrate", "AS SELECT 1 id, BIGINT '1' _row_id")) {
+            assertThat(query("CALL iceberg.system.migrate('tpch', '" + table.getName().substring("hive.tpch.".length()) + "')"))
+                    .failure()
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessage(reservedMessage.formatted("_row_id"));
+            assertQuery("SELECT * FROM " + table.getName(), "VALUES (1, 1)");
+        }
+    }
+
+    @Test
     void testDeleteV3Table()
     {
         try (TestTable table = newTrinoTable("test_delete_v3", "(id integer) WITH (format_version = 3)")) {
