@@ -41,7 +41,6 @@ import io.trino.operator.PagesIndexComparator;
 import io.trino.operator.PagesIndexOrdering;
 import io.trino.operator.SimplePageWithPositionComparator;
 import io.trino.operator.SimplePagesIndexComparator;
-import io.trino.operator.SortKeyPrefix;
 import io.trino.operator.SortKeyPrefixFiller;
 import io.trino.operator.SortKeyPrefixFiller.SortKeyPrefixLayout;
 import io.trino.operator.SyntheticAddress;
@@ -59,7 +58,6 @@ import org.weakref.jmx.Nested;
 import java.lang.invoke.MethodHandle;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.bytecode.Access.FINAL;
@@ -79,12 +77,13 @@ import static io.airlift.bytecode.expression.BytecodeExpressions.shiftLeft;
 import static io.airlift.bytecode.expression.BytecodeExpressions.shiftRightUnsigned;
 import static io.airlift.bytecode.expression.BytecodeExpressions.subtract;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
+import static io.trino.operator.SimplePageWithPositionComparator.nullSortKeyPrefix;
+import static io.trino.operator.SimplePageWithPositionComparator.sortKeyPrefixXorMask;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.sql.gen.BytecodeUtils.invoke;
-import static io.trino.sql.gen.SqlTypeBytecodeExpression.constantType;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
 import static io.trino.util.CompilerUtils.makeClassName;
 import static java.util.Objects.requireNonNull;
@@ -579,32 +578,29 @@ public class OrderingCompiler
         return defineHiddenClass(classDefinition, PageWithPositionComparator.class, callSiteBinder.getClassData());
     }
 
-    private static void generateSortKeyPrefix(ClassDefinition classDefinition, CallSiteBinder callSiteBinder, Type sortType, int sortChannel, SortOrder sortOrder)
+    private void generateSortKeyPrefix(ClassDefinition classDefinition, CallSiteBinder callSiteBinder, Type sortType, int sortChannel, SortOrder sortOrder)
     {
-        Optional<SortKeyPrefix.Encoding> prefixEncoding = SortKeyPrefix.prefixEncoding(sortType);
-        if (prefixEncoding.isEmpty()) {
+        if (!typeOperators.isSortKeyPrefixSupported(sortType)) {
             // the default implementation returns the same prefix for every row
             return;
         }
+
+        MethodHandle prefixOperator = getSortKeyPrefixOperator(sortType, sortOrder);
 
         Parameter page = arg("page", Page.class);
         Parameter position = arg("position", int.class);
         MethodDefinition sortKeyPrefixMethod = classDefinition.declareMethod(a(PUBLIC), "sortKeyPrefix", type(long.class), page, position);
         Variable block = sortKeyPrefixMethod.getScope().declareVariable(Block.class, "block");
 
-        BytecodeExpression prefix = switch (prefixEncoding.orElseThrow()) {
-            case LONG -> constantType(callSiteBinder, sortType).invoke("getLong", long.class, block, position);
-            case BYTES -> invokeStatic(SortKeyPrefix.class, "bytesPrefix", long.class, block, position);
-        };
-        if (!sortOrder.isAscending()) {
-            prefix = invokeStatic(SortKeyPrefix.class, "descending", long.class, prefix);
-        }
+        BytecodeExpression prefix = bitwiseXor(
+                invoke(callSiteBinder.bind(prefixOperator), "sortKeyPrefix", block, position),
+                constantLong(sortKeyPrefixXorMask(sortOrder)));
 
         sortKeyPrefixMethod.getBody()
                 .append(block.set(page.invoke("getBlock", Block.class, constantInt(sortChannel))))
                 .append(new IfStatement()
                         .condition(block.invoke("isNull", boolean.class, position))
-                        .ifTrue(constantLong(SortKeyPrefix.nullPrefix(sortOrder)).ret()))
+                        .ifTrue(constantLong(nullSortKeyPrefix(sortOrder)).ret()))
                 .append(prefix.ret());
     }
 
