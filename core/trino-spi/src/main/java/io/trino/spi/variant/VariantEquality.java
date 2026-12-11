@@ -21,7 +21,6 @@ import io.trino.spi.variant.Header.PrimitiveType;
 import java.lang.runtime.ExactConversionsSupport;
 
 import static io.trino.spi.type.Decimals.longTenToNth;
-import static io.trino.spi.variant.Header.BasicType.SHORT_STRING;
 import static io.trino.spi.variant.Header.PrimitiveType.INT16;
 import static io.trino.spi.variant.Header.PrimitiveType.INT32;
 import static io.trino.spi.variant.Header.PrimitiveType.INT64;
@@ -33,7 +32,6 @@ import static io.trino.spi.variant.Header.getPrimitiveType;
 import static io.trino.spi.variant.Header.objectFieldIdSize;
 import static io.trino.spi.variant.Header.objectFieldOffsetSize;
 import static io.trino.spi.variant.Header.objectIsLarge;
-import static io.trino.spi.variant.Header.shortStringLength;
 import static io.trino.spi.variant.VariantUtils.readOffset;
 
 final class VariantEquality
@@ -70,7 +68,7 @@ final class VariantEquality
             case TIME_NTZ -> leftSlice.getLong(leftOffset + 1) == rightSlice.getLong(rightOffset + 1);
             case TIMESTAMP_UTC, TIMESTAMP_NTZ -> equalsTimestamp(leftHeader, leftSlice, leftOffset, rightHeader, rightSlice, rightOffset);
             case BINARY -> leftSlice.equals(leftOffset + 5, leftSlice.getInt(leftOffset + 1), rightSlice, rightOffset + 5, rightSlice.getInt(rightOffset + 1));
-            case STRING -> equalsStringLike(leftSlice, leftOffset, leftHeader, rightSlice, rightOffset, rightHeader);
+            case STRING -> equalsStringLike(leftSlice, leftOffset, rightSlice, rightOffset);
             case UUID -> leftSlice.equals(leftOffset + 1, 16, rightSlice, rightOffset + 1, 16);
             case OBJECT -> equalsObject(leftMetadata, leftSlice, leftOffset, rightMetadata, rightSlice, rightOffset);
             case ARRAY -> equalsArray(leftMetadata, leftSlice, leftOffset, rightMetadata, rightSlice, rightOffset);
@@ -277,34 +275,15 @@ final class VariantEquality
     private static boolean equalsStringLike(
             Slice leftSlice,
             int leftOffset,
-            byte leftHeader,
             Slice rightSlice,
-            int rightOffset,
-            byte rightHeader)
+            int rightOffset)
     {
-        int leftStringOffset;
-        int leftStringLength;
-        if (getBasicType(leftHeader) == SHORT_STRING) {
-            leftStringLength = shortStringLength(leftHeader);
-            leftStringOffset = leftOffset + 1;
-        }
-        else {
-            leftStringLength = leftSlice.getInt(leftOffset + 1);
-            leftStringOffset = leftOffset + 5;
-        }
-
-        int rightStringOffset;
-        int rightStringLength;
-        if (getBasicType(rightHeader) == SHORT_STRING) {
-            rightStringLength = shortStringLength(rightHeader);
-            rightStringOffset = rightOffset + 1;
-        }
-        else {
-            rightStringLength = rightSlice.getInt(rightOffset + 1);
-            rightStringOffset = rightOffset + 5;
-        }
-
-        return leftSlice.equals(leftStringOffset, leftStringLength, rightSlice, rightStringOffset, rightStringLength);
+        return leftSlice.equals(
+                VariantDecoder.getStringOffset(leftSlice, leftOffset),
+                VariantDecoder.getStringLength(leftSlice, leftOffset),
+                rightSlice,
+                VariantDecoder.getStringOffset(rightSlice, rightOffset),
+                VariantDecoder.getStringLength(rightSlice, rightOffset));
     }
 
     private static boolean equalsObject(

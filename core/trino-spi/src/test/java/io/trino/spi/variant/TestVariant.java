@@ -42,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.ToIntFunction;
 import java.util.stream.IntStream;
 
 import static io.airlift.slice.Slices.utf8Slice;
@@ -51,7 +52,10 @@ import static io.trino.spi.variant.Header.arrayIsLarge;
 import static io.trino.spi.variant.Header.metadataHeader;
 import static io.trino.spi.variant.Header.objectFieldIdSize;
 import static io.trino.spi.variant.Header.objectFieldOffsetSize;
+import static io.trino.spi.variant.Header.objectHeader;
 import static io.trino.spi.variant.Header.objectIsLarge;
+import static io.trino.spi.variant.Header.primitiveHeader;
+import static io.trino.spi.variant.Header.shortStringHeader;
 import static io.trino.spi.variant.Metadata.EMPTY_METADATA;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_DECIMAL16_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_DECIMAL4_SIZE;
@@ -1314,6 +1318,430 @@ class TestVariant
 
         Map<String, Object> javaObject = Map.of("b", 2, "a", 1, "c", "three");
         assertThat(Variant.fromObject(javaObject).toObject()).isEqualTo(object.toObject());
+    }
+
+    @Test
+    void testOffsetBasedScalarReaders()
+    {
+        LocalDate date = LocalDate.of(2025, 3, 14);
+        LocalTime time = LocalTime.of(12, 34, 56, 789_000_000);
+        Instant instantMicros = Instant.parse("2025-03-14T12:34:56.123456Z");
+        Instant instantNanos = Instant.parse("2025-03-14T12:34:56.123456789Z");
+        LocalDateTime dateTimeMicros = LocalDateTime.of(2025, 3, 14, 12, 34, 56, 123_456_000);
+        LocalDateTime dateTimeNanos = LocalDateTime.of(2025, 3, 14, 12, 34, 56, 123_456_789);
+        BigDecimal decimal4 = new BigDecimal("123.45");
+        BigDecimal decimal8 = new BigDecimal("123456789012.345");
+        BigDecimal decimal16 = new BigDecimal("123456789012345678901234567890.123456");
+        Slice binary = wrappedBuffer((byte) 1, (byte) 2, (byte) 3, (byte) 4);
+        String shortString = "hello";
+        String longString = "x".repeat(100);
+        UUID uuid = UUID.fromString("01234567-89ab-cdef-fedc-ba9876543210");
+        Slice expectedUuidSlice = wrappedBuffer(
+                (byte) 0x01,
+                (byte) 0x23,
+                (byte) 0x45,
+                (byte) 0x67,
+                (byte) 0x89,
+                (byte) 0xAB,
+                (byte) 0xCD,
+                (byte) 0xEF,
+                (byte) 0xFE,
+                (byte) 0xDC,
+                (byte) 0xBA,
+                (byte) 0x98,
+                (byte) 0x76,
+                (byte) 0x54,
+                (byte) 0x32,
+                (byte) 0x10);
+
+        Map<Slice, Variant> fields = new HashMap<>();
+        fields.put(utf8Slice("nullValue"), Variant.NULL_VALUE);
+        fields.put(utf8Slice("boolTrue"), Variant.ofBoolean(true));
+        fields.put(utf8Slice("boolFalse"), Variant.ofBoolean(false));
+        fields.put(utf8Slice("byteValue"), Variant.ofByte((byte) -7));
+        fields.put(utf8Slice("shortValue"), Variant.ofShort((short) 1234));
+        fields.put(utf8Slice("intValue"), Variant.ofInt(-987654));
+        fields.put(utf8Slice("longValue"), Variant.ofLong(123456789012345L));
+        fields.put(utf8Slice("floatValue"), Variant.ofFloat(3.5f));
+        fields.put(utf8Slice("doubleValue"), Variant.ofDouble(-12.75));
+        fields.put(utf8Slice("decimal4"), Variant.ofDecimal(decimal4));
+        fields.put(utf8Slice("decimal8"), Variant.ofDecimal(decimal8));
+        fields.put(utf8Slice("decimal16"), Variant.ofDecimal(decimal16));
+        fields.put(utf8Slice("dateValue"), Variant.ofDate(date));
+        fields.put(utf8Slice("timeValue"), Variant.ofTimeMicrosNtz(time));
+        fields.put(utf8Slice("timestampUtcMicros"), Variant.ofTimestampMicrosUtc(instantMicros));
+        fields.put(utf8Slice("timestampUtcNanos"), Variant.ofTimestampNanosUtc(instantNanos));
+        fields.put(utf8Slice("timestampNtzMicros"), Variant.ofTimestampMicrosNtz(dateTimeMicros));
+        fields.put(utf8Slice("timestampNtzNanos"), Variant.ofTimestampNanosNtz(dateTimeNanos));
+        fields.put(utf8Slice("binaryValue"), Variant.ofBinary(binary));
+        fields.put(utf8Slice("shortString"), Variant.ofString(shortString));
+        fields.put(utf8Slice("longString"), Variant.ofString(longString));
+        fields.put(utf8Slice("uuidValue"), Variant.ofUuid(uuid));
+
+        Variant object = Variant.ofObject(fields);
+        Metadata metadata = object.metadata();
+        Slice data = object.data();
+        ToIntFunction<String> fieldOffset = name -> VariantDecoder.getObjectFieldOffset(metadata, data, 0, utf8Slice(name));
+
+        int nullOffset = fieldOffset.applyAsInt("nullValue");
+        assertThat(nullOffset).isPositive();
+        assertThat(VariantDecoder.isNull(data, nullOffset)).isTrue();
+        assertThat(VariantDecoder.isNull(Variant.EMPTY_ARRAY.data(), 0)).isFalse();
+        assertThat(VariantDecoder.stringEquals(data, nullOffset, utf8Slice(""))).isFalse();
+
+        int trueOffset = fieldOffset.applyAsInt("boolTrue");
+        int falseOffset = fieldOffset.applyAsInt("boolFalse");
+        assertThat(VariantDecoder.isNull(data, trueOffset)).isFalse();
+        assertThat(VariantDecoder.getBoolean(data, trueOffset)).isTrue();
+        assertThat(VariantDecoder.getBoolean(data, falseOffset)).isFalse();
+
+        assertThat(VariantDecoder.getByte(data, fieldOffset.applyAsInt("byteValue"))).isEqualTo((byte) -7);
+        assertThat(VariantDecoder.getShort(data, fieldOffset.applyAsInt("shortValue"))).isEqualTo((short) 1234);
+        int intOffset = fieldOffset.applyAsInt("intValue");
+        assertThat(VariantDecoder.getInt(data, intOffset)).isEqualTo(-987654);
+        assertThat(VariantDecoder.getLong(data, fieldOffset.applyAsInt("longValue"))).isEqualTo(123456789012345L);
+        assertThat(VariantDecoder.getFloat(data, fieldOffset.applyAsInt("floatValue"))).isEqualTo(3.5f);
+        assertThat(VariantDecoder.getDouble(data, fieldOffset.applyAsInt("doubleValue"))).isEqualTo(-12.75);
+        assertThat(VariantDecoder.getDecimal(data, fieldOffset.applyAsInt("decimal4"))).isEqualTo(decimal4);
+        assertThat(VariantDecoder.getDecimal(data, fieldOffset.applyAsInt("decimal8"))).isEqualTo(decimal8);
+        assertThat(VariantDecoder.getDecimal(data, fieldOffset.applyAsInt("decimal16"))).isEqualTo(decimal16);
+
+        int dateOffset = fieldOffset.applyAsInt("dateValue");
+        assertThat(VariantDecoder.getDate(data, dateOffset)).isEqualTo(toIntExact(date.toEpochDay()));
+        assertThat(VariantDecoder.getLocalDate(data, dateOffset)).isEqualTo(date);
+
+        int timeOffset = fieldOffset.applyAsInt("timeValue");
+        assertThat(VariantDecoder.getTimeMicros(data, timeOffset)).isEqualTo(time.toNanoOfDay() / 1_000L);
+        assertThat(VariantDecoder.getLocalTime(data, timeOffset)).isEqualTo(time);
+
+        int timestampUtcMicrosOffset = fieldOffset.applyAsInt("timestampUtcMicros");
+        assertThat(VariantDecoder.getTimestampMicros(data, timestampUtcMicrosOffset)).isEqualTo(instantMicros.getEpochSecond() * 1_000_000L + instantMicros.getNano() / 1_000L);
+        assertThat(VariantDecoder.getInstant(data, timestampUtcMicrosOffset)).isEqualTo(instantMicros);
+
+        int timestampUtcNanosOffset = fieldOffset.applyAsInt("timestampUtcNanos");
+        assertThat(VariantDecoder.getTimestampNanos(data, timestampUtcNanosOffset)).isEqualTo(instantNanos.getEpochSecond() * 1_000_000_000L + instantNanos.getNano());
+        assertThat(VariantDecoder.getInstant(data, timestampUtcNanosOffset)).isEqualTo(instantNanos);
+
+        int timestampNtzMicrosOffset = fieldOffset.applyAsInt("timestampNtzMicros");
+        Instant ntzMicrosUtc = dateTimeMicros.toInstant(ZoneOffset.UTC);
+        assertThat(VariantDecoder.getTimestampMicros(data, timestampNtzMicrosOffset)).isEqualTo(ntzMicrosUtc.getEpochSecond() * 1_000_000L + ntzMicrosUtc.getNano() / 1_000L);
+        assertThat(VariantDecoder.getLocalDateTime(data, timestampNtzMicrosOffset)).isEqualTo(dateTimeMicros);
+
+        int timestampNtzNanosOffset = fieldOffset.applyAsInt("timestampNtzNanos");
+        Instant ntzNanosUtc = dateTimeNanos.toInstant(ZoneOffset.UTC);
+        assertThat(VariantDecoder.getTimestampNanos(data, timestampNtzNanosOffset)).isEqualTo(ntzNanosUtc.getEpochSecond() * 1_000_000_000L + ntzNanosUtc.getNano());
+        assertThat(VariantDecoder.getLocalDateTime(data, timestampNtzNanosOffset)).isEqualTo(dateTimeNanos);
+
+        assertThat(VariantDecoder.getBinary(data, fieldOffset.applyAsInt("binaryValue"))).isEqualTo(binary);
+
+        int shortStringOffset = fieldOffset.applyAsInt("shortString");
+        assertThat(VariantDecoder.getString(data, shortStringOffset)).isEqualTo(utf8Slice(shortString));
+        assertThat(VariantDecoder.getStringUtf8(data, shortStringOffset)).isEqualTo(shortString);
+        assertThat(VariantDecoder.stringEquals(data, shortStringOffset, utf8Slice(shortString))).isTrue();
+        assertThat(VariantDecoder.stringEquals(data, shortStringOffset, utf8Slice("other"))).isFalse();
+        assertThat(VariantDecoder.stringEquals(data, shortStringOffset, utf8Slice("hello world"))).isFalse();
+
+        int longStringOffset = fieldOffset.applyAsInt("longString");
+        assertThat(VariantDecoder.getString(data, longStringOffset)).isEqualTo(utf8Slice(longString));
+        assertThat(VariantDecoder.getStringUtf8(data, longStringOffset)).isEqualTo(longString);
+        assertThat(VariantDecoder.stringEquals(data, longStringOffset, utf8Slice(longString))).isTrue();
+        assertThat(VariantDecoder.stringEquals(data, longStringOffset, utf8Slice("x".repeat(99) + "y"))).isFalse();
+        assertThat(VariantDecoder.stringEquals(data, longStringOffset, utf8Slice("x".repeat(99)))).isFalse();
+
+        int uuidOffset = fieldOffset.applyAsInt("uuidValue");
+        assertThat(VariantDecoder.getUuid(data, uuidOffset)).isEqualTo(uuid);
+        assertThat(VariantDecoder.getUuidSlice(data, uuidOffset)).isEqualTo(expectedUuidSlice);
+
+        assertThat(VariantDecoder.stringEquals(data, intOffset, utf8Slice("-987654"))).isFalse();
+        assertThat(VariantDecoder.stringEquals(data, 0, utf8Slice("object"))).isFalse();
+        assertThatThrownBy(() -> VariantDecoder.getBoolean(data, intOffset)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> VariantDecoder.getBoolean(data, 0)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> VariantDecoder.getInt(data, shortStringOffset)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> VariantDecoder.getString(data, intOffset)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> VariantDecoder.getDecimal(data, intOffset)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> VariantDecoder.getInstant(data, timestampNtzMicrosOffset)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> VariantDecoder.getLocalDateTime(data, timestampUtcMicrosOffset)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void testOffsetBasedStringRangeReaders()
+    {
+        String emptyString = "";
+        String shortString = "hello";
+        String shortUtf8String = "zażółć 🚀";
+        String maxShortString = "a".repeat(Header.SHORT_STRING_MAX_LENGTH);
+        String minLongString = "b".repeat(Header.SHORT_STRING_MAX_LENGTH + 1);
+        String longString = "x".repeat(100);
+        String longUtf8String = "zażółć🚀".repeat(10);
+
+        Map<Slice, Variant> fields = new HashMap<>();
+        fields.put(utf8Slice("emptyString"), Variant.ofString(emptyString));
+        fields.put(utf8Slice("shortString"), Variant.ofString(shortString));
+        fields.put(utf8Slice("shortUtf8String"), Variant.ofString(shortUtf8String));
+        fields.put(utf8Slice("maxShortString"), Variant.ofString(maxShortString));
+        fields.put(utf8Slice("minLongString"), Variant.ofString(minLongString));
+        fields.put(utf8Slice("longString"), Variant.ofString(longString));
+        fields.put(utf8Slice("longUtf8String"), Variant.ofString(longUtf8String));
+        fields.put(utf8Slice("intValue"), Variant.ofInt(42));
+
+        Variant object = Variant.ofObject(fields);
+        Metadata metadata = object.metadata();
+        Slice data = object.data();
+        ToIntFunction<String> fieldOffset = name -> VariantDecoder.getObjectFieldOffset(metadata, data, 0, utf8Slice(name));
+
+        assertOffsetString(data, fieldOffset.applyAsInt("emptyString"), emptyString, 1);
+        assertOffsetString(data, fieldOffset.applyAsInt("shortString"), shortString, 1);
+        assertOffsetString(data, fieldOffset.applyAsInt("shortUtf8String"), shortUtf8String, 1);
+        assertOffsetString(data, fieldOffset.applyAsInt("maxShortString"), maxShortString, 1);
+        assertOffsetString(data, fieldOffset.applyAsInt("minLongString"), minLongString, 5);
+        assertOffsetString(data, fieldOffset.applyAsInt("longString"), longString, 5);
+        assertOffsetString(data, fieldOffset.applyAsInt("longUtf8String"), longUtf8String, 5);
+
+        // Explicitly encoded 0-byte long string (PrimitiveType.STRING with length 0)
+        Slice emptyLongString = wrappedBuffer(primitiveHeader(Header.PrimitiveType.STRING), (byte) 0, (byte) 0, (byte) 0, (byte) 0);
+        assertOffsetString(emptyLongString, 0, "", 5);
+
+        // Standalone 0-byte short string at end of slice
+        assertOffsetString(Variant.ofString("").data(), 0, "", 1);
+
+        // Non-string values throw IllegalStateException
+        int intOffset = fieldOffset.applyAsInt("intValue");
+        assertThatThrownBy(() -> VariantDecoder.getStringOffset(data, intOffset)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringLength(data, intOffset)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringOffset(data, 0)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringLength(data, 0)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringOffset(Variant.EMPTY_ARRAY.data(), 0)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringLength(Variant.EMPTY_ARRAY.data(), 0)).isInstanceOf(IllegalStateException.class);
+
+        // Truncated short string: header declares 5 bytes, only 2 payload bytes present
+        Slice truncatedShort = wrappedBuffer(shortStringHeader(5), (byte) 'a', (byte) 'b');
+        assertThatThrownBy(() -> VariantDecoder.getStringLength(truncatedShort, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantDecoder.getString(truncatedShort, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringUtf8(truncatedShort, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+
+        // Truncated long string header (< 5 bytes)
+        Slice truncatedLongHeader = wrappedBuffer(primitiveHeader(Header.PrimitiveType.STRING), (byte) 1, (byte) 0);
+        assertThatThrownBy(() -> VariantDecoder.getStringOffset(truncatedLongHeader, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringLength(truncatedLongHeader, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantDecoder.getString(truncatedLongHeader, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringUtf8(truncatedLongHeader, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+
+        // Long string with negative length (-1)
+        Slice negativeLongLength = wrappedBuffer(
+                primitiveHeader(Header.PrimitiveType.STRING),
+                (byte) 0xFF,
+                (byte) 0xFF,
+                (byte) 0xFF,
+                (byte) 0xFF);
+        assertThatThrownBy(() -> VariantDecoder.getStringLength(negativeLongLength, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantDecoder.getString(negativeLongLength, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringUtf8(negativeLongLength, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+
+        // Long string with length exceeding slice size
+        Slice truncatedLongPayload = wrappedBuffer(
+                primitiveHeader(Header.PrimitiveType.STRING),
+                (byte) 10,
+                (byte) 0,
+                (byte) 0,
+                (byte) 0,
+                (byte) 'a',
+                (byte) 'b');
+        assertThatThrownBy(() -> VariantDecoder.getStringLength(truncatedLongPayload, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantDecoder.getString(truncatedLongPayload, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringUtf8(truncatedLongPayload, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+    }
+
+    private static void assertOffsetString(Slice data, int offset, String expected, int expectedHeaderSize)
+    {
+        Slice expectedSlice = utf8Slice(expected);
+        int stringOffset = VariantDecoder.getStringOffset(data, offset);
+        int stringLength = VariantDecoder.getStringLength(data, offset);
+        assertThat(stringOffset).isEqualTo(offset + expectedHeaderSize);
+        assertThat(stringLength).isEqualTo(expectedSlice.length());
+        assertThat(data.slice(stringOffset, stringLength)).isEqualTo(expectedSlice);
+        assertThat(VariantDecoder.getString(data, offset)).isEqualTo(expectedSlice);
+        assertThat(VariantDecoder.getStringUtf8(data, offset)).isEqualTo(expected);
+        assertThat(VariantDecoder.stringEquals(data, offset, expectedSlice)).isTrue();
+    }
+
+    @Test
+    void testOffsetBasedObjectFieldLookup()
+    {
+        // Empty object
+        assertThat(VariantDecoder.getObjectFieldCount(Variant.EMPTY_OBJECT.data(), 0)).isEqualTo(0);
+        assertThat(VariantDecoder.getObjectFieldOffset(Variant.EMPTY_OBJECT.metadata(), Variant.EMPTY_OBJECT.data(), 0, utf8Slice("a"))).isEqualTo(-1);
+
+        // Large sorted object (> 255 fields, 2-byte field IDs, binary search) nested inside an outer object
+        Map<Slice, Variant> largeFields = new HashMap<>();
+        for (int i = 0; i < 300; i++) {
+            largeFields.put(utf8Slice("f%03d".formatted(i)), Variant.ofInt(i));
+        }
+        Variant nested = Variant.ofObject(Map.of(
+                utf8Slice("empty"), Variant.EMPTY_OBJECT,
+                utf8Slice("large"), Variant.ofObject(largeFields),
+                utf8Slice("small"), Variant.ofObject(Map.of(
+                        utf8Slice("f000"), Variant.ofInt(10),
+                        utf8Slice("f299"), Variant.ofInt(20)))));
+        Metadata metadata = nested.metadata();
+        Slice data = nested.data();
+        assertThat(metadata.isSorted()).isTrue();
+
+        int emptyOffset = VariantDecoder.getObjectFieldOffset(metadata, data, 0, utf8Slice("empty"));
+        assertThat(VariantDecoder.getObjectFieldCount(data, emptyOffset)).isEqualTo(0);
+        assertThat(VariantDecoder.getObjectFieldOffset(metadata, data, emptyOffset, utf8Slice("f000"))).isEqualTo(-1);
+        assertThat(VariantDecoder.getObjectFieldOffset(metadata, data, emptyOffset, metadata.id(utf8Slice("f000")))).isEqualTo(-1);
+
+        int smallOffset = VariantDecoder.getObjectFieldOffset(metadata, data, 0, utf8Slice("small"));
+        assertThat(VariantDecoder.getObjectFieldCount(data, smallOffset)).isEqualTo(2);
+        assertThat(VariantDecoder.getInt(data, VariantDecoder.getObjectFieldOffset(metadata, data, smallOffset, utf8Slice("f000")))).isEqualTo(10);
+        assertThat(VariantDecoder.getInt(data, VariantDecoder.getObjectFieldOffset(metadata, data, smallOffset, utf8Slice("f299")))).isEqualTo(20);
+        // Key exists in metadata dictionary, but is absent from the small object (exercises early exit in sorted linear scan)
+        assertThat(VariantDecoder.getObjectFieldOffset(metadata, data, smallOffset, utf8Slice("f100"))).isEqualTo(-1);
+        assertThat(VariantDecoder.getObjectFieldOffset(metadata, data, smallOffset, metadata.id(utf8Slice("f100")))).isEqualTo(-1);
+        assertThat(VariantDecoder.getObjectFieldOffset(metadata, data, smallOffset, utf8Slice("missing"))).isEqualTo(-1);
+
+        int largeOffset = VariantDecoder.getObjectFieldOffset(metadata, data, 0, utf8Slice("large"));
+        assertThat(VariantDecoder.getObjectFieldCount(data, largeOffset)).isEqualTo(300);
+        for (int index : new int[] {0, 1, 64, 150, 255, 256, 299}) {
+            Slice key = utf8Slice("f%03d".formatted(index));
+            int byName = VariantDecoder.getObjectFieldOffset(metadata, data, largeOffset, key);
+            int byId = VariantDecoder.getObjectFieldOffset(metadata, data, largeOffset, metadata.id(key));
+            assertThat(byName).isEqualTo(byId).isPositive();
+            assertThat(VariantDecoder.getInt(data, byName)).isEqualTo(index);
+        }
+        assertThat(VariantDecoder.getObjectFieldOffset(metadata, data, largeOffset, utf8Slice("missing"))).isEqualTo(-1);
+        assertThat(VariantDecoder.getObjectFieldOffset(metadata, data, largeOffset, metadata.id(utf8Slice("small")))).isEqualTo(-1);
+
+        // Unsorted metadata (both <= 64 fields linear path and > 64 fields binary search path)
+        for (int count : new int[] {5, 100}) {
+            List<Slice> unsortedNames = new ArrayList<>(count + 1);
+            for (int i = count - 1; i >= 0; i--) {
+                unsortedNames.add(utf8Slice("k%03d".formatted(i)));
+            }
+            unsortedNames.add(utf8Slice("onlyInDictionary"));
+            Metadata unsortedMetadata = Metadata.of(unsortedNames);
+            assertThat(unsortedMetadata.isSorted()).isFalse();
+
+            // Object field entries must still be sorted by field name, so field IDs run from count - 1 down to 0
+            List<ObjectField> objectFields = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                int fieldId = count - 1 - i;
+                objectFields.add(new ObjectField(fieldId, Variant.ofInt(i)));
+            }
+            Slice unsortedObjectData = encodeObjectWithSortedFields(objectFields);
+            assertThat(VariantDecoder.getObjectFieldCount(unsortedObjectData, 0)).isEqualTo(count);
+            for (int i : new int[] {0, count / 2, count - 1}) {
+                Slice key = utf8Slice("k%03d".formatted(i));
+                int fieldId = count - 1 - i;
+                int byName = VariantDecoder.getObjectFieldOffset(unsortedMetadata, unsortedObjectData, 0, key);
+                int byId = VariantDecoder.getObjectFieldOffset(unsortedMetadata, unsortedObjectData, 0, fieldId);
+                assertThat(byName).isEqualTo(byId).isPositive();
+                assertThat(VariantDecoder.getInt(unsortedObjectData, byName)).isEqualTo(i);
+            }
+            assertThat(VariantDecoder.getObjectFieldOffset(unsortedMetadata, unsortedObjectData, 0, utf8Slice("absent"))).isEqualTo(-1);
+            assertThat(VariantDecoder.getObjectFieldOffset(unsortedMetadata, unsortedObjectData, 0, count)).isEqualTo(-1);
+        }
+
+        // Small object under a 60-name sorted dictionary (exercises linear name compare under a shared document dictionary)
+        List<Slice> sixtyNames = IntStream.range(0, 60).mapToObj(i -> utf8Slice("d%02d".formatted(i))).toList();
+        Metadata sixtyNameMetadata = Metadata.of(sixtyNames);
+        assertThat(sixtyNameMetadata.isSorted()).isTrue();
+        Slice smallSharedDictObject = encodeObjectWithSortedFields(List.of(
+                new ObjectField(5, Variant.ofInt(50)),
+                new ObjectField(25, Variant.ofInt(250)),
+                new ObjectField(55, Variant.ofInt(550))));
+        assertThat(VariantDecoder.getInt(smallSharedDictObject, VariantDecoder.getObjectFieldOffset(sixtyNameMetadata, smallSharedDictObject, 0, utf8Slice("d05")))).isEqualTo(50);
+        assertThat(VariantDecoder.getInt(smallSharedDictObject, VariantDecoder.getObjectFieldOffset(sixtyNameMetadata, smallSharedDictObject, 0, utf8Slice("d25")))).isEqualTo(250);
+        assertThat(VariantDecoder.getInt(smallSharedDictObject, VariantDecoder.getObjectFieldOffset(sixtyNameMetadata, smallSharedDictObject, 0, utf8Slice("d55")))).isEqualTo(550);
+        assertThat(VariantDecoder.getObjectFieldOffset(sixtyNameMetadata, smallSharedDictObject, 0, utf8Slice("d30"))).isEqualTo(-1);
+        assertThat(VariantDecoder.getObjectFieldOffset(sixtyNameMetadata, smallSharedDictObject, 0, utf8Slice("missing"))).isEqualTo(-1);
+
+        // Off-spec small object with Java string order (U+1F600 emoji before U+FF71, opposite of UTF-8 byte order)
+        // wrapped in an array so Variant remaps metadata into sorted UTF-8 order while preserving object entry order
+        Variant offSpecObject = Variant.from(
+                Metadata.from(wrappedBuffer(
+                        (byte) 0x01,
+                        (byte) 0x02,
+                        (byte) 0x00,
+                        (byte) 0x03,
+                        (byte) 0x07,
+                        (byte) 0xEF,
+                        (byte) 0xBD,
+                        (byte) 0xB1,
+                        (byte) 0xF0,
+                        (byte) 0x9F,
+                        (byte) 0x98,
+                        (byte) 0x80)),
+                wrappedBuffer(
+                        (byte) 0x02,
+                        (byte) 0x02,
+                        (byte) 0x01,
+                        (byte) 0x00,
+                        (byte) 0x00,
+                        (byte) 0x02,
+                        (byte) 0x04,
+                        (byte) 0x05,
+                        (byte) 0x61,
+                        (byte) 0x05,
+                        (byte) 0x62));
+        Variant wrappedOffSpec = Variant.ofArray(List.of(offSpecObject));
+        assertThat(wrappedOffSpec.metadata().isSorted()).isTrue();
+        int offSpecElementOffset = VariantDecoder.getArrayElementOffset(wrappedOffSpec.data(), 0, 0);
+        int halfWidthFieldOffset = VariantDecoder.getObjectFieldOffset(wrappedOffSpec.metadata(), wrappedOffSpec.data(), offSpecElementOffset, utf8Slice("\uFF71"));
+        assertThat(halfWidthFieldOffset).isPositive();
+        assertThat(VariantDecoder.getStringUtf8(wrappedOffSpec.data(), halfWidthFieldOffset)).isEqualTo("b");
+        int emojiFieldOffset = VariantDecoder.getObjectFieldOffset(wrappedOffSpec.metadata(), wrappedOffSpec.data(), offSpecElementOffset, utf8Slice("\uD83D\uDE00"));
+        assertThat(emojiFieldOffset).isPositive();
+        assertThat(VariantDecoder.getStringUtf8(wrappedOffSpec.data(), emojiFieldOffset)).isEqualTo("a");
+
+        // Corrupt 4-byte negative field offset must throw rather than looking like a missing field
+        Metadata singleFieldMetadata = Metadata.of(List.of(utf8Slice("a")));
+        Slice corruptOffsetObject = Slices.allocate(1 + 1 + 1 + 2 * 4);
+        corruptOffsetObject.setByte(0, objectHeader(1, 4, false));
+        corruptOffsetObject.setByte(1, 1); // count = 1
+        corruptOffsetObject.setByte(2, 0); // fieldId = 0
+        corruptOffsetObject.setInt(3, -1); // corrupt negative offset
+        corruptOffsetObject.setInt(7, 0);
+        assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(singleFieldMetadata, corruptOffsetObject, 0, utf8Slice("a")))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(singleFieldMetadata, corruptOffsetObject, 0, 0))
+                .isInstanceOf(IllegalStateException.class);
+
+        assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(metadata, data, 0, -1)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(metadata, data, 0, metadata.dictionarySize())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> VariantDecoder.getObjectFieldCount(Variant.EMPTY_ARRAY.data(), 0)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(metadata, Variant.EMPTY_ARRAY.data(), 0, utf8Slice("a"))).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(metadata, Variant.EMPTY_ARRAY.data(), 0, 0)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void testOffsetBasedArrayReads()
+    {
+        assertThat(VariantDecoder.getArrayLength(Variant.EMPTY_ARRAY.data(), 0)).isEqualTo(0);
+        assertThatThrownBy(() -> VariantDecoder.getArrayElementOffset(Variant.EMPTY_ARRAY.data(), 0, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+
+        List<Variant> largeElements = IntStream.range(0, 300).mapToObj(Variant::ofInt).toList();
+        Variant container = Variant.ofObject(Map.of(
+                utf8Slice("small"), Variant.ofArray(List.of(Variant.ofString("first"), Variant.ofInt(42))),
+                utf8Slice("large"), Variant.ofArray(largeElements)));
+        Metadata metadata = container.metadata();
+        Slice data = container.data();
+
+        int smallArrayOffset = VariantDecoder.getObjectFieldOffset(metadata, data, 0, utf8Slice("small"));
+        assertThat(VariantDecoder.getArrayLength(data, smallArrayOffset)).isEqualTo(2);
+        assertThat(VariantDecoder.getStringUtf8(data, VariantDecoder.getArrayElementOffset(data, smallArrayOffset, 0))).isEqualTo("first");
+        assertThat(VariantDecoder.getInt(data, VariantDecoder.getArrayElementOffset(data, smallArrayOffset, 1))).isEqualTo(42);
+        assertThatThrownBy(() -> VariantDecoder.getArrayElementOffset(data, smallArrayOffset, -1)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantDecoder.getArrayElementOffset(data, smallArrayOffset, 2)).isInstanceOf(IndexOutOfBoundsException.class);
+
+        int largeArrayOffset = VariantDecoder.getObjectFieldOffset(metadata, data, 0, utf8Slice("large"));
+        assertThat(VariantDecoder.getArrayLength(data, largeArrayOffset)).isEqualTo(300);
+        for (int index : new int[] {0, 1, 255, 256, 299}) {
+            assertThat(VariantDecoder.getInt(data, VariantDecoder.getArrayElementOffset(data, largeArrayOffset, index))).isEqualTo(index);
+        }
+        assertThatThrownBy(() -> VariantDecoder.getArrayElementOffset(data, largeArrayOffset, 300)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantDecoder.getArrayLength(data, 0)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> VariantDecoder.getArrayElementOffset(data, 0, 0)).isInstanceOf(IllegalStateException.class);
     }
 
     @Test

@@ -20,7 +20,6 @@ import io.trino.spi.variant.Header.PrimitiveType;
 
 import java.lang.runtime.ExactConversionsSupport;
 
-import static io.trino.spi.variant.Header.BasicType.SHORT_STRING;
 import static io.trino.spi.variant.Header.arrayFieldOffsetSize;
 import static io.trino.spi.variant.Header.arrayIsLarge;
 import static io.trino.spi.variant.Header.getBasicType;
@@ -28,7 +27,6 @@ import static io.trino.spi.variant.Header.getPrimitiveType;
 import static io.trino.spi.variant.Header.objectFieldIdSize;
 import static io.trino.spi.variant.Header.objectFieldOffsetSize;
 import static io.trino.spi.variant.Header.objectIsLarge;
-import static io.trino.spi.variant.Header.shortStringLength;
 import static io.trino.spi.variant.VariantUtils.readOffset;
 import static java.lang.Double.doubleToLongBits;
 
@@ -72,7 +70,7 @@ final class VariantHashing
                 case TIME_NTZ -> addLong(slice.getLong(offset + 1));
                 case TIMESTAMP_UTC, TIMESTAMP_NTZ -> hashTimestamp(header, slice, offset);
                 case BINARY -> addBytesHash(slice, offset + 5, slice.getInt(offset + 1));
-                case STRING -> hashStringLike(slice, offset, header);
+                case STRING -> addBytesHash(slice, VariantDecoder.getStringOffset(slice, offset), VariantDecoder.getStringLength(slice, offset));
                 case UUID -> addBytesHash(slice, offset + 1, 16);
                 case OBJECT -> hashObject(metadata, slice, offset);
                 case ARRAY -> hashArray(metadata, slice, offset);
@@ -159,22 +157,6 @@ final class VariantHashing
             totalLength += length;
             hash ^= round(bytesXxHash);
             hash = Long.rotateLeft(hash, 27) * PRIME64_1 + PRIME64_4;
-        }
-
-        private void hashStringLike(Slice slice, int offset, byte header)
-        {
-            int stringOffset;
-            int stringLength;
-            if (getBasicType(header) == SHORT_STRING) {
-                stringLength = shortStringLength(header);
-                stringOffset = offset + 1;
-            }
-            else {
-                stringLength = slice.getInt(offset + 1);
-                stringOffset = offset + 5;
-            }
-
-            addBytesHash(slice, stringOffset, stringLength);
         }
 
         private void hashTimestamp(byte header, Slice slice, int offset)
