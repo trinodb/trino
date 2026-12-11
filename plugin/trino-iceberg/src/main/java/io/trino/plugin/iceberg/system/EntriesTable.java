@@ -32,6 +32,7 @@ import io.trino.spi.type.RowType;
 import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeManager;
 import org.apache.iceberg.MetadataTableType;
+import org.apache.iceberg.MetricsUtil;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.PartitionSpecParser;
@@ -55,7 +56,6 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.util.Objects.requireNonNull;
 import static org.apache.iceberg.MetadataTableType.ALL_ENTRIES;
 import static org.apache.iceberg.MetadataTableType.ENTRIES;
-import static org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance;
 
 // https://iceberg.apache.org/docs/latest/spark-queries/#all-entries
 // https://iceberg.apache.org/docs/latest/spark-queries/#entries
@@ -103,7 +103,9 @@ public class EntriesTable
                 icebergTable,
                 metadataTableType,
                 SchemaParser.toJson(icebergTable.schema()),
-                SchemaParser.toJson(createMetadataTableInstance(icebergTable, metadataTableType).schema()),
+                // Only readable_metrics schema, not full ENTRIES schema: the latter fails to build on
+                // tables with duplicate partition field names (e.g. after bucket/truncate evolution).
+                SchemaParser.toJson(MetricsUtil.readableMetricsSchema(icebergTable.schema(), icebergTable.schema())),
                 icebergTable.specs().entrySet().stream().collect(toImmutableMap(
                         Map.Entry::getKey,
                         partitionSpec -> PartitionSpecParser.toJson(partitionSpec.getValue())))));

@@ -110,6 +110,7 @@ public final class EntriesTablePageSource
     private final PageBuilder pageBuilder;
     private final long completedBytes;
     private long completedPositions;
+    private long readTimeNanos;
     private boolean closed;
 
     public EntriesTablePageSource(
@@ -134,9 +135,9 @@ public final class EntriesTablePageSource
                     .buildOrThrow();
             List<PartitionField> partitionFields = getAllPartitionFields(schema, idToPartitionSpecMapping);
             this.partitionColumn = getPartitionColumnType(typeManager, partitionFields, schema);
-            this.partitionTrinoTypes = partitionColumn.isPresent()
-                    ? partitionColumn.get().rowType().getFields().stream().map(RowType.Field::getType).collect(toImmutableList())
-                    : ImmutableList.of();
+            this.partitionTrinoTypes = partitionColumn
+                    .map(column -> column.rowType().getFields().stream().map(RowType.Field::getType).collect(toImmutableList()))
+                    .orElse(ImmutableList.of());
             this.partitionIcebergTypes = partitionTypes(partitionFields, idToTypeMapping);
             this.primitiveFields = IcebergUtil.primitiveFields(schema).stream()
                     .sorted(Comparator.comparing(NestedField::name))
@@ -201,7 +202,7 @@ public final class EntriesTablePageSource
     @Override
     public long getReadTimeNanos()
     {
-        return 0;
+        return readTimeNanos;
     }
 
     @Override
@@ -218,6 +219,7 @@ public final class EntriesTablePageSource
         }
 
         try {
+            long start = System.nanoTime();
             while (entryIterator.hasNext() && !pageBuilder.isFull()) {
                 pageBuilder.declarePosition();
                 ManifestEntryWithMetadata entry = entryIterator.next();
@@ -230,6 +232,7 @@ public final class EntriesTablePageSource
                 writeDataFile(contentFile);
                 writeReadableMetrics(contentFile);
             }
+            readTimeNanos += System.nanoTime() - start;
 
             if (!pageBuilder.isEmpty()) {
                 Page page = pageBuilder.build();
