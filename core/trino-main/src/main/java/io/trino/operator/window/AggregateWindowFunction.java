@@ -88,7 +88,9 @@ public class AggregateWindowFunction
         }
         else if ((frameStart == currentStart) && (frameEnd >= currentEnd)) {
             // same or expanding frame
-            accumulate(currentEnd + 1, frameEnd);
+            if (frameEnd > currentEnd) {
+                accumulate(currentEnd + 1, frameEnd);
+            }
             currentEnd = frameEnd;
         }
         else {
