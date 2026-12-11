@@ -19,9 +19,11 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.function.OperatorType;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
 import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.plan.Assignments;
@@ -53,6 +55,7 @@ public class TestTransformCorrelatedGlobalAggregationWithProjection
         extends BaseRuleTest
 {
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
+    private static final ResolvedFunction ADD_BIGINT = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(BIGINT, BIGINT));
     private static final ResolvedFunction ADD_INTEGER = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(INTEGER, INTEGER));
     private static final ResolvedFunction SUBTRACT_INTEGER = FUNCTIONS.resolveOperator(OperatorType.SUBTRACT, ImmutableList.of(INTEGER, INTEGER));
 
@@ -325,5 +328,45 @@ public class TestTransformCorrelatedGlobalAggregationWithProjection
                                                                 "unique",
                                                                 values(ImmutableMap.of("corr", 0))))
                                                 .right(values(ImmutableMap.of("subquery", 0)))))));
+    }
+
+    @Test
+    public void testRewritesOnSubqueryWithCorrelatedProjectionUnderAggregation()
+    {
+        tester().assertThat(new TransformCorrelatedGlobalAggregationWithProjection(tester().getPlannerContext()))
+                .on(p -> p.correlatedJoin(
+                        ImmutableList.of(p.symbol("corr")),
+                        p.values(p.symbol("corr")),
+                        p.project(
+                                Assignments.of(p.symbol("result"), new Call(ADD_BIGINT, ImmutableList.of(new Reference(BIGINT, "sum"), new Constant(BIGINT, 1L)))),
+                                p.aggregation(ab -> ab
+                                        .source(p.project(
+                                                Assignments.of(p.symbol("expr"), new Call(ADD_BIGINT, ImmutableList.of(new Reference(BIGINT, "a"), new Reference(BIGINT, "corr")))),
+                                                p.values(p.symbol("a"))))
+                                        .addAggregation(p.symbol("sum"), PlanBuilder.aggregation("sum", ImmutableList.of(new Reference(BIGINT, "expr"))), ImmutableList.of(BIGINT))
+                                        .globalGrouping()))))
+                .matches(
+                        project(
+                                ImmutableMap.of("result", expression(new Call(ADD_BIGINT, ImmutableList.of(new Reference(BIGINT, "sum"), new Constant(BIGINT, 1L))))),
+                                aggregation(
+                                        singleGroupingSet("corr", "unique"),
+                                        ImmutableMap.of(Optional.of("sum"), aggregationFunction("sum", ImmutableList.of("expr"))),
+                                        ImmutableList.of(),
+                                        ImmutableList.of("right_matched"),
+                                        Optional.empty(),
+                                        SINGLE,
+                                        project(
+                                                ImmutableMap.of("expr", expression(new Case(
+                                                        ImmutableList.of(new WhenClause(
+                                                                new Reference(BOOLEAN, "right_matched"),
+                                                                new Call(ADD_BIGINT, ImmutableList.of(new Reference(BIGINT, "a"), new Reference(BIGINT, "corr"))))),
+                                                        new Constant(BIGINT, null)))),
+                                                join(LEFT, builder -> builder
+                                                        .left(assignUniqueId(
+                                                                "unique",
+                                                                values(ImmutableMap.of("corr", 0))))
+                                                        .right(project(
+                                                                ImmutableMap.of("right_matched", expression(TRUE)),
+                                                                values(ImmutableMap.of("a", 0)))))))));
     }
 }
