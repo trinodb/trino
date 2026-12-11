@@ -637,28 +637,7 @@ public class AzureBlobFileSystemExchangeStorage
                 for (int i = 0; i < readableBlocks && fileOffset < fileSize; ++i) {
                     int length = (int) min(blockSize, fileSize - fileOffset);
 
-                    int finalBufferFill = bufferFill;
-                    FluentFuture<Void> downloadFuture = FluentFuture.from(toListenableFuture(blockBlobAsyncClient.downloadStreamWithResponse(new BlobRange(fileOffset, (long) length), null, null, false).toFuture()))
-                            .transformAsync(response -> toListenableFuture(response.getValue().collectList().toFuture()), directExecutor())
-                            .<Void>transform(byteBuffers -> {
-                                int offset = finalBufferFill;
-                                for (ByteBuffer byteBuffer : byteBuffers) {
-                                    int readableBytes = byteBuffer.remaining();
-                                    if (byteBuffer.hasArray()) {
-                                        arraycopy(byteBuffer.array(), byteBuffer.arrayOffset() + byteBuffer.position(), buffer, offset, readableBytes);
-                                    }
-                                    else {
-                                        byteBuffer.asReadOnlyBuffer().get(buffer, offset, readableBytes);
-                                    }
-                                    offset += readableBytes;
-                                }
-                                return null;
-                            }, directExecutor())
-                            // A single buffer fill spans multiple files, so the failed file is only known when the request is issued
-                            .catching(RuntimeException.class, failure -> {
-                                throw new UncheckedIOException(toReadFailure(failure, fileUri));
-                            }, directExecutor());
-                    downloadFutures.add(downloadFuture);
+                    downloadFutures.add(download(blockBlobAsyncClient, fileUri, fileOffset, length, buffer, bufferFill));
                     bufferFill += length;
                     fileOffset += length;
                 }
@@ -676,6 +655,32 @@ public class AzureBlobFileSystemExchangeStorage
             inProgressReadFuture = asVoid(Futures.allAsList(downloadFutures.build()));
             sliceInput = Slices.wrappedBuffer(buffer, 0, bufferFill).getInput();
             bufferRetainedSize = sliceInput.getRetainedSize();
+        }
+
+        private static ListenableFuture<Void> download(BlockBlobAsyncClient client, URI fileUri, long fileOffset, int length, byte[] buffer, int bufferOffset)
+        {
+            return FluentFuture.from(toListenableFuture(client.downloadStreamWithResponse(new BlobRange(fileOffset, (long) length), null, null, false).toFuture()))
+                    .transformAsync(response -> toListenableFuture(response.getValue().collectList().toFuture()), directExecutor())
+                    .<Void>transform(byteBuffers -> {
+                        int offset = bufferOffset;
+                        int end = bufferOffset + length;
+                        for (ByteBuffer byteBuffer : byteBuffers) {
+                            int readableBytes = byteBuffer.remaining();
+                            checkState(readableBytes <= end - offset, "Too many bytes in Azure range response");
+                            if (byteBuffer.hasArray()) {
+                                arraycopy(byteBuffer.array(), byteBuffer.arrayOffset() + byteBuffer.position(), buffer, offset, readableBytes);
+                            }
+                            else {
+                                byteBuffer.asReadOnlyBuffer().get(buffer, offset, readableBytes);
+                            }
+                            offset += readableBytes;
+                        }
+                        checkState(offset == end, "Incomplete Azure range response");
+                        return null;
+                    }, directExecutor())
+                    .catching(RuntimeException.class, failure -> {
+                        throw new UncheckedIOException(toReadFailure(failure, fileUri));
+                    }, directExecutor());
         }
     }
 
