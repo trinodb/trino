@@ -89,6 +89,8 @@ import static io.trino.spi.variant.VariantEncoder.encodeTimestampMicrosNtz;
 import static io.trino.spi.variant.VariantEncoder.encodeTimestampMicrosUtc;
 import static io.trino.spi.variant.VariantEncoder.encodeTimestampNanosNtz;
 import static io.trino.spi.variant.VariantEncoder.encodeTimestampNanosUtc;
+import static io.trino.spi.variant.VariantEncoder.encodeTimestampNtz;
+import static io.trino.spi.variant.VariantEncoder.encodeTimestampUtc;
 import static io.trino.spi.variant.VariantEncoder.encodeUuid;
 import static io.trino.spi.variant.VariantEncoder.encodedArraySize;
 import static io.trino.spi.variant.VariantEncoder.encodedBinarySize;
@@ -896,8 +898,8 @@ public record Variant(Slice data, Metadata metadata, BasicType basicType, Primit
     /// | {@code BigDecimal} | PRIMITIVE | DECIMAL4 / DECIMAL8 / DECIMAL16 |
     /// | {@code LocalDate} | PRIMITIVE | DATE |
     /// | {@code LocalTime} | PRIMITIVE | TIME_NTZ_MICROS |
-    /// | {@code Instant} | PRIMITIVE | TIMESTAMP_UTC_NANOS |
-    /// | {@code LocalDateTime} | PRIMITIVE | TIMESTAMP_NTZ_NANOS |
+    /// | {@code Instant} | PRIMITIVE | TIMESTAMP_UTC_NANOS / TIMESTAMP_UTC_MICROS |
+    /// | {@code LocalDateTime} | PRIMITIVE | TIMESTAMP_NTZ_NANOS / TIMESTAMP_NTZ_MICROS |
     /// | {@code UUID} | PRIMITIVE | UUID |
     /// | {@code Slice} | PRIMITIVE | BINARY |
     /// | {@code byte[]} | PRIMITIVE | BINARY |
@@ -1034,8 +1036,8 @@ public record Variant(Slice data, Metadata metadata, BasicType basicType, Primit
             case BigDecimal decimal -> encodeDecimal(decimal, out, offset);
             case LocalDate date -> encodeDate(date, out, offset);
             case LocalTime time -> encodeTimeMicrosNtz(time, out, offset);
-            case Instant instant -> encodeTimestampNanosUtc(instant, out, offset);
-            case LocalDateTime dateTime -> encodeTimestampNanosNtz(dateTime, out, offset);
+            case Instant instant -> encodeTimestampUtc(instant, out, offset);
+            case LocalDateTime dateTime -> encodeTimestampNtz(dateTime, out, offset);
             case UUID uuid -> encodeUuid(uuid, out, offset);
             case Slice slice -> encodeBinary(slice, out, offset);
             case byte[] bytes -> encodeBinary(wrappedBuffer(bytes), out, offset);

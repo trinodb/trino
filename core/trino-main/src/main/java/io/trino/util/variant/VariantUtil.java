@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
+import io.airlift.slice.Slices;
 import io.trino.operator.scalar.time.TimeOperators;
 import io.trino.operator.scalar.timestamp.VarcharToTimestampCast;
 import io.trino.operator.scalar.timestamptz.VarcharToTimestampWithTimeZoneCast;
@@ -119,7 +120,9 @@ import static io.trino.spi.type.VarcharType.UNBOUNDED_LENGTH;
 import static io.trino.spi.variant.Header.BasicType.PRIMITIVE;
 import static io.trino.spi.variant.Header.PrimitiveType.BINARY;
 import static io.trino.spi.variant.Header.primitiveHeader;
+import static io.trino.spi.variant.Metadata.EMPTY_METADATA;
 import static io.trino.spi.variant.Metadata.EMPTY_METADATA_SLICE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_TIMESTAMP_SIZE;
 import static io.trino.type.BooleanOperators.castToVarchar;
 import static io.trino.type.DateTimes.formatTimestamp;
 import static io.trino.type.DateTimes.formatTimestampWithTimeZone;
@@ -230,6 +233,21 @@ public final class VariantUtil
             return rowType.getFieldTypes().stream().allMatch(VariantUtil::canCastFromVariant);
         }
         return false;
+    }
+
+    // utility functions for cast to VARIANT
+    public static Variant fromLongTimestamp(LongTimestamp timestamp)
+    {
+        Slice data = Slices.allocate(ENCODED_TIMESTAMP_SIZE);
+        PrimitiveVariantEncoder.encodeLongTimestamp(timestamp, data, 0);
+        return Variant.from(EMPTY_METADATA, data);
+    }
+
+    public static Variant fromLongTimestampWithTimeZone(int precision, LongTimestampWithTimeZone timestamp)
+    {
+        Slice data = Slices.allocate(ENCODED_TIMESTAMP_SIZE);
+        PrimitiveVariantEncoder.encodeLongTimestampWithTimeZone(precision, timestamp, data, 0);
+        return Variant.from(EMPTY_METADATA, data);
     }
 
     // utility classes and functions for cast from VARIANT
