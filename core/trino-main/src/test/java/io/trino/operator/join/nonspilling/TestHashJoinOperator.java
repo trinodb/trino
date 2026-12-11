@@ -76,6 +76,7 @@ import static io.trino.operator.join.nonspilling.JoinTestUtils.instantiateBuildD
 import static io.trino.operator.join.nonspilling.JoinTestUtils.setupBuildSide;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -213,6 +214,52 @@ public class TestHashJoinOperator
                 .build();
         MaterializedResult actual = toMaterializedResult(expected.getTypes(), pages);
         assertThat(actual).containsExactlyElementsOf(expected);
+    }
+
+    @Test
+    public void testRleProbeWithFirstPositionSpanningOutputPages()
+    {
+        for (boolean singleBigintLookupSource : List.of(false, true)) {
+            for (int buildRowCount : List.of(52, 64, 65)) {
+                testRleProbeWithFirstPositionSpanningOutputPages(buildRowCount, singleBigintLookupSource);
+            }
+        }
+    }
+
+    private void testRleProbeWithFirstPositionSpanningOutputPages(int buildRowCount, boolean singleBigintLookupSource)
+    {
+        TaskContext taskContext = createTaskContext();
+
+        String payloadPrefix = "x".repeat(20_480);
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(BIGINT, VARCHAR));
+        for (int i = 0; i < buildRowCount; i++) {
+            buildPages.row(1L, payloadPrefix + i);
+        }
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, false, taskContext, buildPages, Ints.asList(0), Optional.empty(), singleBigintLookupSource);
+        JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = buildSideSetup.getLookupSourceFactoryManager();
+
+        RowPagesBuilder probePagesBuilder = rowPagesBuilder(ImmutableList.of(BIGINT, BIGINT))
+                .addBlocksPage(
+                        RunLengthEncodedBlock.create(BIGINT, 1L, 2),
+                        createLongsBlock(10L, 20L));
+        OperatorFactory joinOperatorFactory = innerJoinOperatorFactory(lookupSourceFactory, probePagesBuilder, Ints.asList(0), false);
+
+        instantiateBuildDrivers(buildSideSetup, taskContext);
+        buildLookupSource(executor, buildSideSetup);
+
+        DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
+        List<Page> pages = toPages(joinOperatorFactory, driverContext, probePagesBuilder.build(), true, true);
+
+        assertThat(pages.size()).isGreaterThan(1);
+        MaterializedResult.Builder expectedBuilder = MaterializedResult.resultBuilder(concat(probePagesBuilder.getTypes(), buildPages.getTypes()));
+        for (long probeValue : List.of(10L, 20L)) {
+            for (int i = 0; i < buildRowCount; i++) {
+                expectedBuilder.row(1L, probeValue, 1L, payloadPrefix + i);
+            }
+        }
+        MaterializedResult expected = expectedBuilder.build();
+        MaterializedResult actual = toMaterializedResult(expected.getTypes(), pages);
+        assertEqualsIgnoreOrder(actual, expected);
     }
 
     @Test
