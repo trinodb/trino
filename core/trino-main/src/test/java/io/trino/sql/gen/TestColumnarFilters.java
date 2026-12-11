@@ -108,6 +108,7 @@ import static io.trino.operator.project.SelectedPositions.positionsRange;
 import static io.trino.spi.block.Bitmap.isSet;
 import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.Bitmap.wordsForBits;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BOXED_NULLABLE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -191,7 +192,8 @@ public class TestColumnarFilters
             .scalar(CustomIsDistinctFrom.class)
             .scalar(FailOnSentinelFunction.class)
             .scalar(BlockPositionLessThanFunction.class)
-            .function(new AllPositiveFunction())
+            .function(new AllPositiveFunction("all_positive", false))
+            .function(new AllPositiveFunction("all_positive_nullable", true))
             .build();
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution(FUNCTION_BUNDLE);
     private static final ColumnarFilterCompiler COMPILER = FUNCTION_RESOLUTION.getColumnarFilterCompiler();
@@ -490,6 +492,17 @@ public class TestColumnarFilters
                 layout,
                 comparison(LESS_THAN, new Reference(INTEGER, rleColumn), new Reference(INTEGER, dictionaryColumn)),
                 position -> !dictionary.isNull(position) && INTEGER.getInt(rle, position) < INTEGER.getInt(dictionary, position));
+        ResolvedFunction customIsDistinctFrom = FUNCTION_RESOLUTION.resolveFunction("custom_is_distinct_from", fromTypes(INTEGER, INTEGER));
+        assertSelectedPositions(
+                page,
+                layout,
+                call(customIsDistinctFrom, new Reference(INTEGER, flatColumn), new Reference(INTEGER, dictionaryColumn)),
+                position -> {
+                    if (flat.isNull(position) || dictionary.isNull(position)) {
+                        return flat.isNull(position) != dictionary.isNull(position);
+                    }
+                    return INTEGER.getInt(flat, position) == INTEGER.getInt(dictionary, position);
+                });
         assertSelectedPositions(
                 page,
                 layout,
@@ -578,6 +591,28 @@ public class TestColumnarFilters
                 layout,
                 call(lessThan, new Reference(INTEGER, flatColumn), new Reference(INTEGER, dictionaryColumn)),
                 position -> !flat.isNull(position) && !dictionary.isNull(position) && INTEGER.getInt(flat, position) < INTEGER.getInt(dictionary, position));
+    }
+
+    @Test
+    public void testNullableArgumentsAtParameterSlotLimit()
+    {
+        String column = "$col_0";
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(INTEGER, column), 0);
+        int positionCount = 1000;
+        int[] values = new int[positionCount];
+        for (int position = 0; position < positionCount; position++) {
+            values[position] = RANDOM.nextInt(-20, 20);
+        }
+        Block block = new IntArrayBlock(positionCount, Optional.of(validityWithNulls(positionCount)), values);
+        // 85 nullable raw arguments need 255 parameter slots
+        int arity = 85;
+        ResolvedFunction allPositive = FUNCTION_RESOLUTION.resolveFunction("all_positive_nullable", fromTypes(nCopies(arity, INTEGER)));
+
+        assertSelectedPositions(
+                new Page(block),
+                layout,
+                new Call(allPositive, nCopies(arity, new Reference(INTEGER, column))),
+                position -> block.isNull(position) || INTEGER.getInt(block, position) > 0);
     }
 
     @Test
@@ -1522,23 +1557,35 @@ public class TestColumnarFilters
             extends SqlScalarFunction
     {
         private static final MethodHandle METHOD_HANDLE = methodHandle(AllPositiveFunction.class, "allPositive", long[].class);
+        private static final MethodHandle NULLABLE_METHOD_HANDLE = methodHandle(AllPositiveFunction.class, "allPositive", Long[].class);
 
-        public AllPositiveFunction()
+        private final boolean nullableArguments;
+
+        public AllPositiveFunction(String name, boolean nullableArguments)
         {
-            super(FunctionMetadata.scalarBuilder("all_positive")
+            super(FunctionMetadata.scalarBuilder(name)
                     .signature(Signature.builder()
                             .returnType(BOOLEAN)
                             .argumentType(INTEGER)
                             .variableArity()
                             .build())
-                    .description("Returns whether all arguments are positive")
+                    .argumentNullability(nullableArguments)
+                    .description("Returns whether all non-null arguments are positive")
                     .build());
+            this.nullableArguments = nullableArguments;
         }
 
         @Override
         public SpecializedSqlScalarFunction specialize(BoundSignature boundSignature, FunctionDependencies functionDependencies)
         {
             int arity = boundSignature.getArity();
+            if (nullableArguments) {
+                return new ChoicesSpecializedSqlScalarFunction(
+                        boundSignature,
+                        FAIL_ON_NULL,
+                        nCopies(arity, BOXED_NULLABLE),
+                        NULLABLE_METHOD_HANDLE.asCollector(Long[].class, arity));
+            }
             return new ChoicesSpecializedSqlScalarFunction(
                     boundSignature,
                     FAIL_ON_NULL,
@@ -1550,6 +1597,16 @@ public class TestColumnarFilters
         {
             for (long value : values) {
                 if (value <= 0) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        public static boolean allPositive(Long[] values)
+        {
+            for (Long value : values) {
+                if (value != null && value <= 0) {
                     return false;
                 }
             }
