@@ -231,6 +231,9 @@ public final class TestingSqlServer
         return sql -> {
             try (Connection connection = container.createConnection("");
                     Statement statement = connection.createStatement()) {
+                // CREATE DATABASE and ALTER DATABASE ignore lockTimeout
+                // https://learn.microsoft.com/en-us/sql/t-sql/statements/set-lock-timeout-transact-sql
+                statement.setQueryTimeout(120);
                 statement.execute(sql);
             }
             catch (Exception e) {
