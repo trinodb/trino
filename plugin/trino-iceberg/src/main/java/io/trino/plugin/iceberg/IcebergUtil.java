@@ -70,6 +70,7 @@ import org.apache.iceberg.IcebergManifestUtils;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestReader;
+import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Partitioning;
@@ -270,6 +271,14 @@ public final class IcebergUtil
     private static final String BROKEN_ORC_BLOOM_FILTER_FPP_KEY = "orc.bloom.filter.fpp";
     // For backward compatibility only. DO NOT USE.
     private static final String BROKEN_ORC_BLOOM_FILTER_COLUMNS_KEY = "orc.bloom.filter.columns";
+    // Iceberg v3 row lineage field names
+    private static final Set<String> ROW_LINEAGE_FIELD_NAMES = ImmutableSet.of(MetadataColumns.ROW_ID.name(), MetadataColumns.LAST_UPDATED_SEQUENCE_NUMBER.name());
+    // Row lineage field names and the hidden columns Trino exposes them as
+    private static final Set<String> RESERVED_ROW_LINEAGE_COLUMN_NAMES = ImmutableSet.<String>builder()
+            .addAll(ROW_LINEAGE_FIELD_NAMES)
+            .add(IcebergMetadataColumn.ROW_ID.getColumnName())
+            .add(IcebergMetadataColumn.LAST_UPDATED_SEQUENCE_NUMBER.getColumnName())
+            .build();
     private static final Pattern SIMPLE_NAME = Pattern.compile("[a-z][a-z0-9]*");
     // Metadata file name examples
     //  - 00001-409702ba-4735-4645-8f14-09537cc0b2c8.metadata.json
@@ -1338,6 +1347,25 @@ public final class IcebergUtil
                 .max(comparing(HistoryEntry::timestampMillis))
                 .orElseThrow(() -> new TrinoException(INVALID_ARGUMENTS, format("No version history table %s at or before %s", table.name(), Instant.ofEpochMilli(epochMillis))))
                 .snapshotId();
+    }
+
+    public static void checkColumnNameNotReserved(int formatVersion, String columnName)
+    {
+        checkColumnNameNotReserved(formatVersion, columnName, RESERVED_ROW_LINEAGE_COLUMN_NAMES);
+    }
+
+    // A materialized view may carry its source's row lineage in the hidden column names, which shadow the storage table's own lineage columns
+    public static void checkMaterializedViewColumnNameNotReserved(int formatVersion, String columnName)
+    {
+        checkColumnNameNotReserved(formatVersion, columnName, ROW_LINEAGE_FIELD_NAMES);
+    }
+
+    private static void checkColumnNameNotReserved(int formatVersion, String columnName, Set<String> reservedColumnNames)
+    {
+        // Row lineage exists only from format version 3
+        if (formatVersion >= 3 && reservedColumnNames.contains(columnName.toLowerCase(ENGLISH))) {
+            throw new TrinoException(NOT_SUPPORTED, "Column name %s is reserved for Iceberg row lineage in format version 3".formatted(columnName));
+        }
     }
 
     public static void checkFormatForProperty(FileFormat actualStorageFormat, FileFormat expectedStorageFormat, String propertyName)
