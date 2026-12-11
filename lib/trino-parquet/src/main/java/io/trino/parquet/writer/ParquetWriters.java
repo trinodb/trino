@@ -93,8 +93,6 @@ import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 
 final class ParquetWriters
 {
-    private static final int DEFAULT_DICTIONARY_PAGE_SIZE = 1024 * 1024;
-
     private ParquetWriters() {}
 
     static PrimitiveValueWriter getValueWriter(ValuesWriter valuesWriter, Type type, PrimitiveType parquetType, Optional<DateTimeZone> parquetTimeZone)
@@ -186,7 +184,7 @@ final class ParquetWriters
             ParquetWriterOptions writerOptions,
             Optional<DateTimeZone> parquetTimeZone)
     {
-        TrinoValuesWriterFactory valuesWriterFactory = new TrinoValuesWriterFactory(writerOptions, DEFAULT_DICTIONARY_PAGE_SIZE);
+        TrinoValuesWriterFactory valuesWriterFactory = new TrinoValuesWriterFactory(writerOptions);
         WriteBuilder writeBuilder = new WriteBuilder(
                 messageType,
                 trinoTypes,

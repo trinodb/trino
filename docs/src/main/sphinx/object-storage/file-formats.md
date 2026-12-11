@@ -71,6 +71,11 @@ with Parquet files performed by supported object storage connectors:
   - Maximum size of pages written by Parquet writer. The equivalent catalog 
     session property is `parquet_writer_page_size`.
   - `1 MB`
+* - `parquet.writer.dictionary-page-size`
+  - Maximum uncompressed size of a column's dictionary in a row group before
+    the Parquet writer falls back to non-dictionary encoding. The equivalent
+    catalog session property is `parquet_writer_dictionary_page_size`.
+  - `1 MB`
 * - `parquet.writer.page-value-count`
   - Maximum values count of pages written by Parquet writer. The equivalent 
     catalog session property is `parquet_writer_page_value_count`.

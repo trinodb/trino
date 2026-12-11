@@ -58,7 +58,7 @@ public abstract class AbstractColumnWriterBenchmark
     public BloomFilterType bloomFilterType;
 
     @Param({
-            "1", "1048576", // 1MB is default page size
+            "1", "1048576", // 1MB is the default dictionary page size
     })
     public int maxDictionaryPageSize;
 
@@ -100,9 +100,9 @@ public abstract class AbstractColumnWriterBenchmark
         TrinoValuesWriterFactory valuesWriterFactory = new TrinoValuesWriterFactory(
                 ParquetWriterOptions.builder()
                         .setMaxPageSize(MAX_PAGE_SIZE)
+                        .setMaxDictionaryPageSize(DataSize.ofBytes(maxDictionaryPageSize))
                         .setUseDeltaLengthByteArrayEncoding(false)
-                        .build(),
-                maxDictionaryPageSize);
+                        .build());
         ColumnDescriptor columnDescriptor = new ColumnDescriptor(new String[] {"test"}, getParquetType(), 0, 0);
         return getValueWriter(valuesWriterFactory.newValuesWriter(columnDescriptor, bloomFilterType.getBloomFilter()), getTrinoType(), columnDescriptor.getPrimitiveType(), Optional.empty());
     }

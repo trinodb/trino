@@ -1174,6 +1174,47 @@ public class TestParquetWriter
     }
 
     @Test
+    public void testMaxDictionaryPageSize()
+            throws IOException
+    {
+        List<String> columnNames = ImmutableList.of("payload");
+        List<Type> types = ImmutableList.of(VARBINARY);
+        // 2,000 distinct 1,000-byte values repeated across batches exceed the 1 MB default dictionary cap (~2 MB)
+        // while staying well within an 8 MB dictionary page cap
+        List<Page> inputPages = ImmutableList.of(dictionaryVarbinaryPage(32_000, 2_000, 1_000, false));
+
+        List<BlockMetadata> defaultRowGroups = writeParquetAndReadRowGroups(ParquetWriterOptions.builder().build(), types, columnNames, inputPages);
+        assertThat(defaultRowGroups).hasSize(1);
+        ColumnChunkMetadata defaultChunk = defaultRowGroups.getFirst().columns().getFirst();
+        assertThat(defaultChunk.getEncodingStats().hasDictionaryPages()).isFalse();
+        assertThat(defaultChunk.getEncodingStats().hasDictionaryEncodedPages()).isFalse();
+        assertThat(defaultChunk.getEncodingStats().hasNonDictionaryEncodedPages()).isTrue();
+
+        List<BlockMetadata> expandedRowGroups = writeParquetAndReadRowGroups(
+                ParquetWriterOptions.builder()
+                        .setMaxDictionaryPageSize(DataSize.of(8, MEGABYTE))
+                        .build(),
+                types,
+                columnNames,
+                inputPages);
+        assertThat(expandedRowGroups).hasSize(1);
+        ColumnChunkMetadata expandedChunk = expandedRowGroups.getFirst().columns().getFirst();
+        assertThat(expandedChunk.getEncodingStats().hasDictionaryPages()).isTrue();
+        assertThat(expandedChunk.getEncodingStats().hasDictionaryEncodedPages()).isTrue();
+        assertThat(expandedChunk.getEncodingStats().hasNonDictionaryEncodedPages()).isFalse();
+    }
+
+    @Test
+    public void testInvalidMaxDictionaryPageSize()
+    {
+        assertThatThrownBy(() -> ParquetWriterOptions.builder()
+                .setMaxDictionaryPageSize(DataSize.ofBytes(0))
+                .build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("maxDictionaryPageSize must be at least 1");
+    }
+
+    @Test
     void testRowGroupOffset()
             throws IOException
     {

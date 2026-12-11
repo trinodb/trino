@@ -28,6 +28,7 @@ public class ParquetWriterOptions
     private static final DataSize DEFAULT_MAX_ROW_GROUP_SIZE = DataSize.of(128, MEGABYTE);
     public static final int DEFAULT_MAX_ROW_GROUP_ROW_COUNT = Integer.MAX_VALUE;
     private static final DataSize DEFAULT_MAX_PAGE_SIZE = DataSize.ofBytes(ParquetProperties.DEFAULT_PAGE_SIZE);
+    public static final DataSize DEFAULT_MAX_DICTIONARY_PAGE_SIZE = DataSize.ofBytes(ParquetProperties.DEFAULT_DICTIONARY_PAGE_SIZE);
     public static final int DEFAULT_MAX_PAGE_VALUE_COUNT = 60_000;
     public static final int DEFAULT_BATCH_SIZE = 10_000;
     public static final DataSize DEFAULT_MAX_BLOOM_FILTER_SIZE = DataSize.of(1, MEGABYTE);
@@ -42,6 +43,7 @@ public class ParquetWriterOptions
     private final int maxRowGroupSize;
     private final int maxRowGroupRowCount;
     private final int maxPageSize;
+    private final int maxDictionaryPageSize;
     private final int maxPageValueCount;
     private final boolean pageIndexEnabled;
     private final int batchSize;
@@ -57,6 +59,7 @@ public class ParquetWriterOptions
             DataSize maxBlockSize,
             int maxRowGroupRowCount,
             DataSize maxPageSize,
+            DataSize maxDictionaryPageSize,
             int maxPageValueCount,
             boolean pageIndexEnabled,
             int batchSize,
@@ -69,6 +72,7 @@ public class ParquetWriterOptions
         this.maxRowGroupSize = Ints.saturatedCast(maxBlockSize.toBytes());
         this.maxRowGroupRowCount = maxRowGroupRowCount;
         this.maxPageSize = Ints.saturatedCast(maxPageSize.toBytes());
+        this.maxDictionaryPageSize = Ints.saturatedCast(maxDictionaryPageSize.toBytes());
         this.maxPageValueCount = maxPageValueCount;
         this.pageIndexEnabled = pageIndexEnabled;
         this.batchSize = batchSize;
@@ -78,6 +82,7 @@ public class ParquetWriterOptions
         this.dictionaryDisabledColumns = ImmutableSet.copyOf(dictionaryDisabledColumns);
         this.useDeltaLengthByteArrayEncoding = useDeltaLengthByteArrayEncoding;
         checkArgument(this.maxRowGroupRowCount >= 1, "maxRowGroupRowCount must be at least 1");
+        checkArgument(this.maxDictionaryPageSize >= 1, "maxDictionaryPageSize must be at least 1");
         checkArgument(this.bloomFilterFpp > 0.0 && this.bloomFilterFpp < 1.0, "bloomFilterFpp should be > 0.0 & < 1.0");
     }
 
@@ -94,6 +99,11 @@ public class ParquetWriterOptions
     public int getMaxPageSize()
     {
         return maxPageSize;
+    }
+
+    public int getMaxDictionaryPageSize()
+    {
+        return maxDictionaryPageSize;
     }
 
     public int getMaxPageValueCount()
@@ -141,6 +151,7 @@ public class ParquetWriterOptions
         private DataSize maxBlockSize = DEFAULT_MAX_ROW_GROUP_SIZE;
         private int maxRowGroupRowCount = DEFAULT_MAX_ROW_GROUP_ROW_COUNT;
         private DataSize maxPageSize = DEFAULT_MAX_PAGE_SIZE;
+        private DataSize maxDictionaryPageSize = DEFAULT_MAX_DICTIONARY_PAGE_SIZE;
         private int maxPageValueCount = DEFAULT_MAX_PAGE_VALUE_COUNT;
         private boolean pageIndexEnabled = true;
         private int batchSize = DEFAULT_BATCH_SIZE;
@@ -165,6 +176,12 @@ public class ParquetWriterOptions
         public Builder setMaxPageSize(DataSize maxPageSize)
         {
             this.maxPageSize = maxPageSize;
+            return this;
+        }
+
+        public Builder setMaxDictionaryPageSize(DataSize maxDictionaryPageSize)
+        {
+            this.maxDictionaryPageSize = maxDictionaryPageSize;
             return this;
         }
 
@@ -210,6 +227,7 @@ public class ParquetWriterOptions
                     maxBlockSize,
                     maxRowGroupRowCount,
                     maxPageSize,
+                    maxDictionaryPageSize,
                     maxPageValueCount,
                     pageIndexEnabled,
                     batchSize,
