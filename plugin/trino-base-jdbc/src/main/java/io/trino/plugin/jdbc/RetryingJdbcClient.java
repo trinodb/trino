@@ -528,6 +528,12 @@ public class RetryingJdbcClient
     }
 
     @Override
+    public Map<String, Object> getColumnProperties(ConnectorSession session, JdbcColumnHandle column)
+    {
+        return retry(policy, () -> delegate.getColumnProperties(session, column));
+    }
+
+    @Override
     public Optional<TableScanRedirectApplicationResult> getTableScanRedirection(ConnectorSession session, JdbcTableHandle tableHandle)
     {
         return retry(policy, () -> delegate.getTableScanRedirection(session, tableHandle));

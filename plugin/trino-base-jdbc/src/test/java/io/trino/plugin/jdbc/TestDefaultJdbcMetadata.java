@@ -67,6 +67,7 @@ import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExcept
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
 
 @TestInstance(PER_METHOD)
@@ -235,6 +236,33 @@ public class TestDefaultJdbcMetadata
         unknownTableMetadata(new JdbcTableHandle(new SchemaTableName("u", "numbers"), new RemoteTableName(Optional.empty(), Optional.of("unknown"), "unknown"), Optional.empty()));
         unknownTableMetadata(new JdbcTableHandle(new SchemaTableName("example", "numbers"), new RemoteTableName(Optional.empty(), Optional.of("example"), "unknown"), Optional.empty()));
         unknownTableMetadata(new JdbcTableHandle(new SchemaTableName("example", "numbers"), new RemoteTableName(Optional.empty(), Optional.of("unknown"), "numbers"), Optional.empty()));
+    }
+
+    @Test
+    public void testGetTableMetadataColumnProperties()
+    {
+        JdbcClient jdbcClient = new ForwardingJdbcClient()
+        {
+            @Override
+            protected JdbcClient delegate()
+            {
+                return database.getJdbcClient();
+            }
+
+            @Override
+            public Map<String, Object> getColumnProperties(ConnectorSession session, JdbcColumnHandle column)
+            {
+                return column.getColumnType().equals(BIGINT) ? ImmutableMap.of("remote_type", "BIGINT") : ImmutableMap.of();
+            }
+        };
+        metadata = new DefaultJdbcMetadata(jdbcClient, false, ImmutableSet.of());
+
+        assertThat(metadata.getTableMetadata(SESSION, tableHandle).getColumns())
+                .extracting(ColumnMetadata::getName, ColumnMetadata::getProperties)
+                .containsExactly(
+                        tuple("text", ImmutableMap.of()),
+                        tuple("text_short", ImmutableMap.of()),
+                        tuple("value", ImmutableMap.of("remote_type", "BIGINT")));
     }
 
     private void unknownTableMetadata(JdbcTableHandle tableHandle)

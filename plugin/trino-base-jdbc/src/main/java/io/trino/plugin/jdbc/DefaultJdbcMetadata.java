@@ -1086,7 +1086,9 @@ public class DefaultJdbcMetadata
         return new ConnectorTableMetadata(
                 schemaTableName,
                 jdbcClient.getColumns(session, schemaTableName, remoteTableName).stream()
-                        .map(JdbcColumnHandle::getColumnMetadata)
+                        .map(column -> ColumnMetadata.builderFrom(column.getColumnMetadata())
+                                .setProperties(jdbcClient.getColumnProperties(session, column))
+                                .build())
                         .collect(toImmutableList()),
                 jdbcClient.getTableProperties(session, handle),
                 getTableComment(handle));
