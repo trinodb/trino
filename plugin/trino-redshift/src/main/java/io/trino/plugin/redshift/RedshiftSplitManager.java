@@ -17,6 +17,7 @@ import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.s3.FileSystemS3;
+import io.trino.plugin.jdbc.ConstraintRenderingSplitManager;
 import io.trino.plugin.jdbc.ForJdbcClient;
 import io.trino.plugin.jdbc.JdbcClient;
 import io.trino.plugin.jdbc.JdbcColumnHandle;
@@ -28,7 +29,6 @@ import io.trino.plugin.jdbc.QueryBuilder;
 import io.trino.plugin.jdbc.logging.RemoteQueryModifier;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorSession;
-import io.trino.spi.connector.ConnectorSplitManager;
 import io.trino.spi.connector.ConnectorSplitSource;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
@@ -47,7 +47,7 @@ import static io.trino.plugin.redshift.RedshiftSessionProperties.isUnloadEnabled
 import static java.util.Objects.requireNonNull;
 
 public class RedshiftSplitManager
-        implements ConnectorSplitManager
+        implements ConstraintRenderingSplitManager
 {
     private static final Logger log = Logger.get(RedshiftSplitManager.class);
 

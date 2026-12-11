@@ -36,12 +36,15 @@ public class JdbcDynamicFilteringSplitManager
         implements ConnectorSplitManager
 {
     private final ConnectorSplitManager delegateSplitManager;
+    private final JdbcClient jdbcClient;
 
     @Inject
     public JdbcDynamicFilteringSplitManager(
-            @ForJdbcDynamicFiltering ConnectorSplitManager delegateSplitManager)
+            @ForJdbcDynamicFiltering ConnectorSplitManager delegateSplitManager,
+            JdbcClient jdbcClient)
     {
         this.delegateSplitManager = requireNonNull(delegateSplitManager, "delegateSplitManager is null");
+        this.jdbcClient = requireNonNull(jdbcClient, "jdbcClient is null");
     }
 
     @Override
@@ -64,6 +67,6 @@ public class JdbcDynamicFilteringSplitManager
             return delegateSplitManager.getSplits(transaction, session, table, dynamicFilterColumns, constraint);
         }
 
-        return new DynamicFilteringJdbcSplitSource(delegateSplitManager, transaction, session, tableHandle, dynamicFilterColumns, constraint);
+        return new DynamicFilteringJdbcSplitSource(delegateSplitManager, jdbcClient, delegateSplitManager instanceof ConstraintRenderingSplitManager, transaction, session, tableHandle, dynamicFilterColumns, constraint);
     }
 }
