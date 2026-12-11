@@ -27,6 +27,9 @@ import io.trino.spi.NodeVersion;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.io.IOException;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.util.Map;
 import java.util.Optional;
@@ -34,6 +37,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static com.google.common.net.MediaType.JSON_UTF_8;
@@ -96,10 +100,7 @@ class TestCoordinatorNodeManager
             if (serverInfo == null) {
                 throw new IllegalArgumentException("Unknown host: " + input.getUri().getHost());
             }
-            return new TestingResponse(
-                    OK,
-                    ImmutableListMultimap.of(CONTENT_TYPE, JSON_UTF_8.toString()),
-                    SERVER_INFO_JSON_CODEC.toJsonBytes(serverInfo));
+            return serverInfoResponse(serverInfo);
         });
     }
 
@@ -215,6 +216,48 @@ class TestCoordinatorNodeManager
         }
     }
 
+    @Test
+    void testMarksOnlyNodesRefusingConnectionsAsGone()
+    {
+        InternalNode node = new InternalNode("failing", "failing-instance", URI.create("https://192.0.6.1"), currentNode.getNodeVersion(), false);
+        AtomicReference<IOException> probeFailure = new AtomicReference<>();
+        TestingHttpClient httpClient = new TestingHttpClient(_ -> {
+            IOException failure = probeFailure.get();
+            if (failure != null) {
+                throw failure;
+            }
+            return serverInfoResponse(toServerInfo(node, ACTIVE, EXPECTED_ENVIRONMENT));
+        });
+        TestingTicker testingTicker = new TestingTicker();
+        CoordinatorNodeManager manager = new CoordinatorNodeManager(
+                () -> ImmutableSet.of(node.getInternalUri()),
+                copy(currentNode),
+                () -> ACTIVE,
+                EXPECTED_ENVIRONMENT,
+                httpClient,
+                testingTicker);
+        try {
+            manager.refreshNodes(true);
+            assertThat(manager.getAllNodes().activeNodes()).containsExactlyInAnyOrder(currentNode, node);
+            assertThat(manager.isGone(node.getHostAndPort())).isFalse();
+
+            probeFailure.set(new SocketTimeoutException("Read timed out"));
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.getAllNodes().inactiveNodes()).containsExactly(node);
+            assertThat(manager.isGone(node.getHostAndPort())).isFalse();
+
+            probeFailure.set(new ConnectException("Connection refused"));
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.getAllNodes().inactiveNodes()).isEmpty();
+            assertThat(manager.isGone(node.getHostAndPort())).isTrue();
+        }
+        finally {
+            manager.stop();
+        }
+    }
+
     private final class TestingNodeInventory
             implements NodeInventory
     {
@@ -248,6 +291,14 @@ class TestCoordinatorNodeManager
         {
             return nodes;
         }
+    }
+
+    private static TestingResponse serverInfoResponse(ServerInfo serverInfo)
+    {
+        return new TestingResponse(
+                OK,
+                ImmutableListMultimap.of(CONTENT_TYPE, JSON_UTF_8.toString()),
+                SERVER_INFO_JSON_CODEC.toJsonBytes(serverInfo));
     }
 
     private static InternalNode copy(InternalNode node)
