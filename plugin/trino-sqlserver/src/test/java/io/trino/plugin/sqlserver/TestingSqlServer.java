@@ -18,6 +18,7 @@ import dev.failsafe.RetryPolicy;
 import dev.failsafe.Timeout;
 import io.airlift.log.Logger;
 import io.trino.testing.sql.SqlExecutor;
+import org.testcontainers.containers.Container.ExecResult;
 import org.testcontainers.mssqlserver.MSSQLServerContainer;
 import org.testcontainers.utility.DockerImageName;
 
@@ -113,7 +114,21 @@ public final class TestingSqlServer
     private static InitializedState createContainer(String version, BiConsumer<SqlExecutor, String> databaseSetUp)
     {
         String databaseName = "database_" + UUID.randomUUID().toString().replace("-", "");
-        MSSQLServerContainer container = new MSSQLServerContainer(IMAGE_NAME.withTag(version));
+        MSSQLServerContainer container = new MSSQLServerContainer(IMAGE_NAME.withTag(version))
+        {
+            @Override
+            protected void waitUntilContainerStarted()
+            {
+                try {
+                    super.waitUntilContainerStarted();
+                }
+                catch (RuntimeException e) {
+                    // start() removes the container before it throws
+                    logSessions(this);
+                    throw e;
+                }
+            }
+        };
         container.acceptLicense();
 
         // TLS and certificate validation are on by default, and need
@@ -127,6 +142,7 @@ public final class TestingSqlServer
                 setUpDatabase(sqlExecutorForContainer(container), databaseName, databaseSetUp);
             }
             catch (Exception e) {
+                logSessions(container);
                 closeAllSuppress(e, cleanup);
                 throw e;
             }
@@ -137,6 +153,37 @@ public final class TestingSqlServer
             try (container) {
                 throw e;
             }
+        }
+    }
+
+    // TODO https://github.com/trinodb/trino/issues/23085 Remove once SQL Server no longer hangs on startup
+    private static void logSessions(MSSQLServerContainer container)
+    {
+        try {
+            if (!container.isRunning()) {
+                return;
+            }
+            // https://learn.microsoft.com/en-us/sql/tools/sqlcmd/sqlcmd-utility
+            ExecResult result = container.execInContainer(
+                    "/opt/mssql-tools18/bin/sqlcmd",
+                    // Port 1434 accepts connections when regular logins hang
+                    // https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/diagnostic-connection-for-database-administrators
+                    "-S127.0.0.1,1434",
+                    "-U" + container.getUsername(),
+                    "-P" + container.getPassword(),
+                    "-C",
+                    "-W",
+                    "-s|",
+                    "-t10",
+                    // https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/sys-dm-exec-requests-transact-sql
+                    "-QSELECT session_id, blocking_session_id, command, wait_type, wait_time, wait_resource FROM sys.dm_exec_requests");
+            log.warn("SQL Server sessions:\n%s%s", result.getStdout(), result.getStderr());
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        catch (Exception e) {
+            log.warn(e, "Failed to get SQL Server sessions");
         }
     }
 
