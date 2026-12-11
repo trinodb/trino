@@ -93,7 +93,11 @@ public class SpatialRTreeBuilder
                 radius = constantRadius.orElseThrow();
             }
             else if (radiusChannel.isPresent()) {
-                radius = DOUBLE.getDouble(page.getBlock(radiusChannel.orElseThrow()), pagePosition);
+                Block radiusBlock = page.getBlock(radiusChannel.orElseThrow());
+                if (radiusBlock.isNull(pagePosition)) {
+                    continue;
+                }
+                radius = DOUBLE.getDouble(radiusBlock, pagePosition);
             }
 
             if (radius < 0) {
