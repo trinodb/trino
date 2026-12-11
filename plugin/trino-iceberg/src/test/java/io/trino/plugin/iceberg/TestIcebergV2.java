@@ -400,6 +400,106 @@ public class TestIcebergV2
     }
 
     @Test
+    public void testParquetWithoutFieldIdsAndNameMapping()
+    {
+        try (TestTable hiveTable = newHiveTable("(a bigint, b varchar, part integer) WITH (format = 'PARQUET', partitioned_by = ARRAY['part'])");
+                TestTable table = newTrinoTable("test_parquet_no_ids", "(a bigint, b varchar, part integer) WITH (partitioning = ARRAY['part'])")) {
+            assertUpdate("INSERT INTO " + hiveTable.getName() + " VALUES (1, 'one', 10), (2, 'two', 10)", 2);
+            appendHiveFile(loadTable(table.getName()), hiveTable.getName(), Optional.of("part=10"));
+
+            assertThat(query("SELECT * FROM " + table.getName()))
+                    .matches("VALUES (BIGINT '1', VARCHAR 'one', 10), (BIGINT '2', VARCHAR 'two', 10)");
+            assertThat(query("SELECT b FROM " + table.getName() + " WHERE a = 2")).matches("VALUES VARCHAR 'two'");
+            assertThat(query("SELECT a FROM " + table.getName() + " WHERE b = 'three'")).returnsEmptyResult();
+
+            assertUpdate("ALTER TABLE " + table.getName() + " RENAME COLUMN b TO c");
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN d varchar");
+            assertThat(query("SELECT a, c, d FROM " + table.getName()))
+                    .matches("VALUES (BIGINT '1', VARCHAR 'one', CAST(NULL AS varchar)), (BIGINT '2', VARCHAR 'two', CAST(NULL AS varchar))");
+        }
+    }
+
+    @Test
+    public void testParquetWithoutFieldIdsNestedTypes()
+    {
+        String columns = "(a bigint, arr array(varchar), m map(varchar, bigint), s row(x bigint), arr_s array(row(x bigint)), m_arr_s map(varchar, array(row(x bigint))), arr_m_arr_s array(map(varchar, array(row(x bigint)))))";
+        try (TestTable hiveTable = newHiveTable(columns + " WITH (format = 'PARQUET')");
+                TestTable table = newTrinoTable("test_parquet_no_ids_nested", columns)) {
+            assertUpdate("INSERT INTO " + hiveTable.getName() + " VALUES (1, ARRAY['x'], MAP(ARRAY['k'], ARRAY[BIGINT '7']), ROW(2), ARRAY[ROW(3)], MAP(ARRAY['k'], ARRAY[ARRAY[ROW(4)]]), ARRAY[MAP(ARRAY['k'], ARRAY[ARRAY[ROW(5)]])])", 1);
+            appendHiveFile(loadTable(table.getName()), hiveTable.getName(), Optional.empty());
+
+            assertThat(query("SELECT a, arr, m FROM " + table.getName()))
+                    .matches("VALUES (BIGINT '1', ARRAY[VARCHAR 'x'], MAP(ARRAY[VARCHAR 'k'], ARRAY[BIGINT '7']))");
+            // Only top-level fields get fallback IDs, so columns containing structs read as NULL
+            assertThat(query("SELECT s, s.x, arr_s, m_arr_s, arr_m_arr_s FROM " + table.getName()))
+                    .matches(
+                            """
+                            VALUES (
+                                CAST(NULL AS row(x bigint)),
+                                CAST(NULL AS bigint),
+                                CAST(NULL AS array(row(x bigint))),
+                                CAST(NULL AS map(varchar, array(row(x bigint)))),
+                                CAST(NULL AS array(map(varchar, array(row(x bigint))))))
+                            """);
+        }
+    }
+
+    @Test
+    public void testParquetMapWithUnmappedStructValues()
+    {
+        String columns = "(m map(varchar, array(row(x bigint))), arr_m array(map(varchar, array(row(x bigint)))))";
+        try (TestTable hiveTable = newHiveTable(columns + " WITH (format = 'PARQUET')");
+                TestTable table = newTrinoTable("test_parquet_map_unmapped_struct", columns)) {
+            assertUpdate("INSERT INTO " + hiveTable.getName() + " VALUES (MAP(ARRAY['k'], ARRAY[ARRAY[ROW(1)]]), ARRAY[MAP(ARRAY['k1'], ARRAY[ARRAY[ROW(2)]]), MAP(ARRAY['k2'], ARRAY[ARRAY[ROW(3)]])])", 1);
+            Table icebergTable = loadTable(table.getName());
+            // The mapping covers the top-level columns, but not the struct fields
+            setNameMapping(icebergTable, "[{\"field-id\":1,\"names\":[\"m\"]},{\"field-id\":2,\"names\":[\"arr_m\"]}]");
+            appendHiveFile(icebergTable, hiveTable.getName(), Optional.empty());
+
+            assertThat(query("SELECT m, arr_m FROM " + table.getName()))
+                    .matches(
+                            """
+                            VALUES (
+                                MAP(ARRAY[VARCHAR 'k'], ARRAY[CAST(NULL AS array(row(x bigint)))]),
+                                ARRAY[
+                                    MAP(ARRAY[VARCHAR 'k1'], ARRAY[CAST(NULL AS array(row(x bigint)))]),
+                                    MAP(ARRAY[VARCHAR 'k2'], ARRAY[CAST(NULL AS array(row(x bigint)))])])
+                            """);
+        }
+    }
+
+    @Test
+    public void testParquetNameMappingTakesPrecedenceOverPosition()
+    {
+        try (TestTable hiveTable = newHiveTable("(first_value bigint, second_value bigint, s row(x bigint)) WITH (format = 'PARQUET')");
+                TestTable table = newTrinoTable("test_parquet_name_mapping", "(a bigint, b bigint, s row(x bigint))")) {
+            assertUpdate("INSERT INTO " + hiveTable.getName() + " VALUES (1, 10, ROW(100))", 1);
+            Table icebergTable = loadTable(table.getName());
+            appendHiveFile(icebergTable, hiveTable.getName(), Optional.empty());
+
+            setNameMapping(icebergTable, "[{\"field-id\":1,\"names\":[\"second_value\"]},{\"field-id\":2,\"names\":[\"first_value\"]},{\"field-id\":3,\"names\":[\"s\"]}]");
+            assertThat(query("SELECT a, b, s.x FROM " + table.getName())).matches("VALUES (BIGINT '10', BIGINT '1', CAST(NULL AS bigint))");
+
+            setNameMapping(icebergTable, "[{\"field-id\":1,\"names\":[\"unmatched\"]}]");
+            assertThat(query("SELECT a, b FROM " + table.getName())).matches("VALUES (CAST(NULL AS bigint), CAST(NULL AS bigint))");
+        }
+    }
+
+    @Test
+    public void testParquetFieldIdsTakePrecedenceOverNameMapping()
+    {
+        try (TestTable table = newTrinoTable("test_parquet_field_ids", "WITH (format = 'PARQUET') AS SELECT BIGINT '11' a, BIGINT '22' b")) {
+            Table icebergTable = loadTable(table.getName());
+            icebergTable.updateSchema().renameColumn("a", "renamed").moveFirst("b").commit();
+            // Field IDs of the new file no longer match column positions
+            assertUpdate("INSERT INTO " + table.getName() + " (renamed, b) VALUES (33, 44)", 1);
+            setNameMapping(icebergTable, "[{\"field-id\":1,\"names\":[\"b\"]},{\"field-id\":2,\"names\":[\"a\"]}]");
+
+            assertThat(query("SELECT b, renamed FROM " + table.getName())).matches("VALUES (BIGINT '22', BIGINT '11'), (BIGINT '44', BIGINT '33')");
+        }
+    }
+
+    @Test
     public void testOptimizingV2TableRemovesEqualityDeletesWhenWholeTableIsScanned()
             throws Exception
     {
@@ -2295,6 +2395,27 @@ public class TestIcebergV2
     private BaseTable loadTable(String tableName)
     {
         return IcebergTestUtils.loadTable(tableName, metastore, fileSystemFactory, "hive", "tpch");
+    }
+
+    private TestTable newHiveTable(String definition)
+    {
+        return new TestTable(getQueryRunner()::execute, "hive.tpch.test_hive_parquet", definition);
+    }
+
+    private static void setNameMapping(Table table, String mapping)
+    {
+        table.updateProperties().set(DEFAULT_NAME_MAPPING, mapping).commit();
+    }
+
+    private void appendHiveFile(Table table, String hiveTableName, Optional<String> partitionPath)
+    {
+        DataFiles.Builder dataFile = DataFiles.builder(table.spec())
+                .withPath((String) computeScalar("SELECT DISTINCT \"$path\" FROM " + hiveTableName))
+                .withFileSizeInBytes((long) computeScalar("SELECT DISTINCT \"$file_size\" FROM " + hiveTableName))
+                .withRecordCount((long) computeScalar("SELECT count(*) FROM " + hiveTableName))
+                .withFormat(PARQUET);
+        partitionPath.ifPresent(dataFile::withPartitionPath);
+        table.newAppend().appendFile(dataFile.build()).commit();
     }
 
     private List<String> columnsWithDictionary(String tableName, int content)

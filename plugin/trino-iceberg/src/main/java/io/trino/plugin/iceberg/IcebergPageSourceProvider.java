@@ -1237,9 +1237,17 @@ public class IcebergPageSourceProvider
             ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), parquetFileDecryptionProperties, parquetFooterCache, new ParquetFooterCacheKey(inputFile.location().toString(), fileSize));
             FileMetadata fileMetaData = parquetMetadata.getFileMetaData();
             MessageType fileSchema = fileMetaData.getSchema();
-            if (nameMapping.isPresent() && !ParquetSchemaUtil.hasIds(fileSchema)) {
-                // NameMapping conversion is necessary because MetadataReader converts all column names to lowercase and NameMapping is case sensitive
-                fileSchema = ParquetSchemaUtil.applyNameMapping(fileSchema, convertToLowercase(nameMapping.get()));
+            boolean fallbackIds = false;
+            if (!ParquetSchemaUtil.hasIds(fileSchema)) {
+                if (nameMapping.isPresent()) {
+                    // NameMapping conversion is necessary because MetadataReader converts all column names to lowercase and NameMapping is case sensitive
+                    fileSchema = ParquetSchemaUtil.applyNameMapping(fileSchema, convertToLowercase(nameMapping.get()));
+                }
+                else {
+                    // Same as the Iceberg Parquet reader: assign IDs to top-level fields by position
+                    fileSchema = ParquetSchemaUtil.addFallbackIds(fileSchema);
+                    fallbackIds = true;
+                }
             }
 
             // Mapping from Iceberg field ID to Parquet fields.
@@ -1319,7 +1327,8 @@ public class IcebergPageSourceProvider
                     appendRowNumberColumn = true;
                     transforms.transform(new GetRowPositionFromSource());
                 }
-                else if (!parquetIdToFieldName.containsKey(column.getBaseColumn().getId())) {
+                else if (!parquetIdToFieldName.containsKey(column.getBaseColumn().getId()) || (fallbackIds && containsRowType(column.getBaseColumn().getType()))) {
+                    // Fallback IDs are only assigned to top-level fields, so columns containing structs can't be resolved
                     if (column.isRowIdColumn() && fileFirstRowId.isPresent()) {
                         appendRowNumberColumn = true;
                         transforms.transform(new RowIdTransform(fileFirstRowId.orElseThrow(), -1));
@@ -1484,6 +1493,16 @@ public class IcebergPageSourceProvider
         {
             return Optional.of(fileKey.clone());
         }
+    }
+
+    private static boolean containsRowType(Type type)
+    {
+        return switch (type) {
+            case RowType _ -> true;
+            case ArrayType arrayType -> containsRowType(arrayType.getElementType());
+            case MapType mapType -> containsRowType(mapType.getKeyType()) || containsRowType(mapType.getValueType());
+            default -> false;
+        };
     }
 
     private static Map<Integer, org.apache.parquet.schema.Type> createParquetIdToFieldMapping(MessageType fileSchema)

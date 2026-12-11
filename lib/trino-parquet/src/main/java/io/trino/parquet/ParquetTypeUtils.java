@@ -31,6 +31,7 @@ import org.apache.parquet.io.PrimitiveColumnIO;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.Type.ID;
 
 import java.math.BigInteger;
 import java.util.Arrays;
@@ -181,7 +182,8 @@ public final class ParquetTypeUtils
     {
         for (int i = 0; i < groupColumnIO.getChildrenCount(); i++) {
             ColumnIO child = groupColumnIO.getChild(i);
-            if (child.getType().getId().intValue() == columnId) {
+            ID childId = child.getType().getId();
+            if (childId != null && childId.intValue() == columnId) {
                 return child;
             }
         }
