@@ -48,9 +48,13 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.lang.invoke.MethodHandle;
 import java.time.temporal.ChronoField;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.metadata.FunctionManager.createTestingFunctionManager;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
@@ -72,6 +76,8 @@ import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static io.trino.type.UnknownType.UNKNOWN;
 import static java.lang.Math.floor;
+import static java.util.Collections.nCopies;
+import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class TestSqlFunctions
@@ -125,6 +131,49 @@ class TestSqlFunctions
         });
 
         testSingleExpression(VARCHAR, utf8Slice("foo"), VARCHAR, "Hello, foo!", "'Hello, ' || p || '!'");
+    }
+
+    @Test
+    void testLargeArrayConstructorOverParameter()
+    {
+        assertFunction(largeArrayFunction("x BIGINT", "BIGINT", nCopies(65, "x")), handle ->
+                assertThat(bigints((Block) handle.invoke(7L))).isEqualTo(nCopies(65, 7L)));
+    }
+
+    @Test
+    void testLargeArrayConstructorOverSession()
+    {
+        assertFunction(largeArrayFunction("", "VARCHAR", nCopies(65, "current_timezone()")), handle -> {
+            Block result = (Block) handle.invoke();
+            assertThat(result.getPositionCount()).isEqualTo(65);
+            for (int i = 0; i < 65; i++) {
+                assertThat(VARCHAR.getSlice(result, i)).isEqualTo(utf8Slice(SESSION.getTimeZoneKey().getId()));
+            }
+        });
+    }
+
+    @Test
+    void testLargeArrayConstructorOverManyParameters()
+    {
+        // more distinct variables than fit in the parameter slots of one helper method
+        List<String> names = IntStream.range(0, 250).mapToObj(i -> "p" + i).collect(toImmutableList());
+        String parameters = names.stream().map(name -> name + " BIGINT").collect(joining(", "));
+        assertFunction(largeArrayFunction(parameters, "BIGINT", names), handle -> {
+            List<Object> arguments = LongStream.range(0, 250).boxed().collect(toImmutableList());
+            assertThat(bigints((Block) handle.invokeWithArguments(arguments))).isEqualTo(arguments);
+        });
+    }
+
+    private static String largeArrayFunction(String parameters, String elementType, List<String> elements)
+    {
+        return "FUNCTION big(%s) RETURNS ARRAY(%s) RETURN ARRAY[%s]".formatted(parameters, elementType, String.join(", ", elements));
+    }
+
+    private static List<Long> bigints(Block block)
+    {
+        return IntStream.range(0, block.getPositionCount())
+                .mapToObj(i -> BIGINT.getLong(block, i))
+                .collect(toImmutableList());
     }
 
     @Test
