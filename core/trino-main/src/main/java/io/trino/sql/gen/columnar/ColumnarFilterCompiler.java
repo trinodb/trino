@@ -84,7 +84,6 @@ import static io.trino.sql.gen.columnar.IsNullColumnarFilter.createIsNullColumna
 import static io.trino.util.CompilerUtils.defineHiddenClass;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
 import static io.trino.util.Reflection.constructorMethodHandle;
-import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
 
 public class ColumnarFilterCompiler
@@ -357,11 +356,6 @@ public class ColumnarFilterCompiler
         }
     }
 
-    static BytecodeExpression generateBlockMayHaveNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, Scope scope)
-    {
-        return generateBlockMayHaveNull(expressions, layout, nCopies(expressions.size(), false), scope);
-    }
-
     static BytecodeExpression generateBlockMayHaveNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, List<Boolean> isNullableArgument, Scope scope)
     {
         checkArgument(
@@ -382,11 +376,6 @@ public class ColumnarFilterCompiler
             }
         }
         return mayHaveNull;
-    }
-
-    static BytecodeExpression generateBlockPositionNotNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, Scope scope, Variable position)
-    {
-        return generateBlockPositionNotNull(expressions, layout, nCopies(expressions.size(), false), scope, position);
     }
 
     static BytecodeExpression generateBlockPositionNotNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, List<Boolean> isNullableArgument, Scope scope, Variable position)
