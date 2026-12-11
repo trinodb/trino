@@ -235,6 +235,9 @@ public final class TestingSqlServer
         return sql -> {
             try (Connection connection = container.createConnection("");
                     Statement statement = connection.createStatement()) {
+                // lockTimeout is not set during setup, and CREATE/ALTER DATABASE ignore it anyway
+                // https://learn.microsoft.com/en-us/sql/t-sql/statements/set-lock-timeout-transact-sql
+                statement.setQueryTimeout(120);
                 statement.execute(sql);
             }
             catch (Exception e) {
