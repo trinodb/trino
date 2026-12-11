@@ -1135,6 +1135,45 @@ public class TestParquetWriter
     }
 
     @Test
+    public void testBloomFilterKeptForLargeDictionary()
+            throws IOException
+    {
+        List<String> columnNames = ImmutableList.of("small_dict", "large_dict");
+        List<Type> types = ImmutableList.of(BIGINT, BIGINT);
+        // Both columns fit in dictionary encoding under the 1 MB default cap, but large_dict has more
+        // distinct entries than PredicateUtils.MAX_DICTIONARY_SIZE (8096) so the reader won't prune with its dictionary.
+        int rowCount = 20_000;
+        long[] smallDictValues = new long[rowCount];
+        long[] largeDictValues = new long[rowCount];
+        for (int i = 0; i < rowCount; i++) {
+            smallDictValues[i] = i % 2_000;
+            largeDictValues[i] = i % 10_000;
+        }
+        List<Page> inputPages = ImmutableList.of(new Page(
+                new LongArrayBlock(rowCount, Optional.empty(), smallDictValues),
+                new LongArrayBlock(rowCount, Optional.empty(), largeDictValues)));
+
+        List<BlockMetadata> rowGroups = writeParquetAndReadRowGroups(
+                ParquetWriterOptions.builder()
+                        .setBloomFilterColumns(ImmutableSet.copyOf(columnNames))
+                        .build(),
+                types,
+                columnNames,
+                inputPages);
+        assertThat(rowGroups).hasSize(1);
+
+        ColumnChunkMetadata smallDictChunk = rowGroups.getFirst().columns().get(0);
+        assertThat(smallDictChunk.getEncodingStats().hasDictionaryPages()).isTrue();
+        assertThat(smallDictChunk.getEncodingStats().hasNonDictionaryEncodedPages()).isFalse();
+        assertThat(hasBloomFilter(smallDictChunk)).isFalse();
+
+        ColumnChunkMetadata largeDictChunk = rowGroups.getFirst().columns().get(1);
+        assertThat(largeDictChunk.getEncodingStats().hasDictionaryPages()).isTrue();
+        assertThat(largeDictChunk.getEncodingStats().hasNonDictionaryEncodedPages()).isFalse();
+        assertThat(hasBloomFilter(largeDictChunk)).isTrue();
+    }
+
+    @Test
     void testRowGroupOffset()
             throws IOException
     {

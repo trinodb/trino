@@ -87,7 +87,7 @@ public final class PredicateUtils
     // the dictionary, the row-group, page indexes and bloomfilters have already been checked
     // and when the dictionary does not eliminate a row-group, the work done to
     // decode the dictionary and match it with predicates is wasted.
-    private static final int MAX_DICTIONARY_SIZE = 8096;
+    public static final int MAX_DICTIONARY_SIZE = 8096;
 
     private PredicateUtils() {}
 

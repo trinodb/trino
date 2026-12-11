@@ -60,6 +60,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.trino.parquet.ParquetMetadataConverter.convertEncodingStats;
 import static io.trino.parquet.ParquetMetadataConverter.getEncoding;
+import static io.trino.parquet.predicate.PredicateUtils.MAX_DICTIONARY_SIZE;
 import static io.trino.parquet.writer.ParquetCompressor.getCompressor;
 import static io.trino.parquet.writer.ParquetDataOutput.createDataOutput;
 import static io.trino.parquet.writer.repdef.DefLevelWriterProvider.getRootDefinitionLevelWriter;
@@ -210,11 +211,12 @@ public class PrimitiveColumnWriter
 
         EncodingStats stats = convertEncodingStats(columnMetaData.getEncoding_stats());
         boolean isOnlyDictionaryEncodingPages = stats.hasDictionaryPages() && !stats.hasNonDictionaryEncodedPages();
+        boolean dropBloomFilter = isOnlyDictionaryEncodingPages && dataStreams.dictionaryValueCount() <= MAX_DICTIONARY_SIZE;
 
         return ImmutableList.of(new BufferData(
                 dataStreams.data(),
                 dataStreams.dictionaryPageSize(),
-                isOnlyDictionaryEncodingPages ? Optional.empty() : bloomFilter.map(FoldingBloomFilter::fold),
+                dropBloomFilter ? Optional.empty() : bloomFilter.map(FoldingBloomFilter::fold),
                 columnMetaData,
                 Optional.ofNullable(columnIndexBuilder.build()).map(ParquetMetadataConverter::toParquetColumnIndex),
                 offsetIndexBuilder));
@@ -344,7 +346,9 @@ public class PrimitiveColumnWriter
         // write dict page if possible
         DictionaryPage dictionaryPage = primitiveValueWriter.toDictPageAndClose();
         OptionalInt dictionaryPageSize = OptionalInt.empty();
+        int dictionaryValueCount = 0;
         if (dictionaryPage != null) {
+            dictionaryValueCount = dictionaryPage.getDictionarySize();
             int uncompressedSize = dictionaryPage.getUncompressedSize();
             BytesInput dictionaryBytes = dictionaryPage.getBytes();
             ParquetDataOutput pageData;
@@ -383,7 +387,7 @@ public class PrimitiveColumnWriter
         getDataStreamsCalled = true;
 
         outputs.add(createDataOutput(compressedOutputStream));
-        return new DataStreams(outputs.build(), dictionaryPageSize);
+        return new DataStreams(outputs.build(), dictionaryPageSize, dictionaryValueCount);
     }
 
     private ParquetDataOutput compress(BytesInput bytesInput)
@@ -504,5 +508,5 @@ public class PrimitiveColumnWriter
         return header;
     }
 
-    private record DataStreams(List<ParquetDataOutput> data, OptionalInt dictionaryPageSize) {}
+    private record DataStreams(List<ParquetDataOutput> data, OptionalInt dictionaryPageSize, int dictionaryValueCount) {}
 }
