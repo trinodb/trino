@@ -17,6 +17,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.collect.ImmutableList;
+import com.google.common.primitives.Ints;
 import com.google.inject.Inject;
 import io.airlift.bytecode.BytecodeBlock;
 import io.airlift.bytecode.BytecodeNode;
@@ -103,6 +104,7 @@ import static io.trino.spi.function.InvocationConvention.InvocationReturnConvent
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.sql.gen.BytecodeUtils.fitsJitCompilableMethod;
 import static io.trino.sql.gen.BytecodeUtils.invoke;
+import static io.trino.sql.gen.BytecodeUtils.loadConstant;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
 import static io.trino.util.CompilerUtils.isClassDumpEnabled;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
@@ -260,8 +262,11 @@ public class JoinCompiler
             joinChannelFields.add(channelField);
         }
 
-        generateConstructor(classDefinition, joinChannels, sizeField, instanceSizeField, channelFields, joinChannelFields);
+        FieldDefinition outputChannelsField = classDefinition.declareField(a(PRIVATE, FINAL), "outputChannels", List[].class);
+
+        generateConstructor(classDefinition, callSiteBinder, joinChannels, outputChannels, sizeField, instanceSizeField, channelFields, joinChannelFields, outputChannelsField);
         generateGetChannelCountMethod(classDefinition, outputChannels.size());
+        generateOutputChannelBlocksMethod(classDefinition, outputChannelsField);
         generateGetSizeInBytesMethod(classDefinition, sizeField);
         generateAppendToMethod(classDefinition, outputChannels, channelFields);
         generateHashRowMethod(classDefinition, callSiteBinder, joinChannelTypes);
@@ -279,11 +284,14 @@ public class JoinCompiler
 
     private static void generateConstructor(
             ClassDefinition classDefinition,
+            CallSiteBinder callSiteBinder,
             List<Integer> joinChannels,
+            List<Integer> outputChannels,
             FieldDefinition sizeField,
             FieldDefinition instanceSizeField,
             List<FieldDefinition> channelFields,
-            List<FieldDefinition> joinChannelFields)
+            List<FieldDefinition> joinChannelFields,
+            FieldDefinition outputChannelsField)
     {
         Parameter channels = arg("channels", type(List.class, type(List.class, Block.class)));
         MethodDefinition constructorDefinition = classDefinition.declareConstructor(a(PUBLIC), channels);
@@ -303,6 +311,15 @@ public class JoinCompiler
                 .append(getStatic(instanceSizeField))
                 .longAdd()
                 .putField(sizeField);
+
+        constructor.append(thisVariable.setField(
+                outputChannelsField,
+                invokeStatic(
+                        JoinCompiler.class,
+                        "extractOutputChannels",
+                        List[].class,
+                        channels,
+                        loadConstant(callSiteBinder, Ints.toArray(outputChannels), int[].class))));
 
         constructor.comment("Set channel fields");
         for (int index = 0; index < channelFields.size(); index++) {
@@ -331,6 +348,25 @@ public class JoinCompiler
                 .getBody()
                 .push(outputChannelCount)
                 .retInt();
+    }
+
+    private static void generateOutputChannelBlocksMethod(ClassDefinition classDefinition, FieldDefinition outputChannelsField)
+    {
+        MethodDefinition method = classDefinition.declareMethod(a(PUBLIC), "outputChannelBlocks", type(List[].class));
+        method.getBody()
+                .append(method.getThis().getField(outputChannelsField))
+                .retObject();
+    }
+
+    @UsedByGeneratedCode
+    public static List<Block>[] extractOutputChannels(List<List<Block>> channels, int[] outputChannelIndices)
+    {
+        @SuppressWarnings("unchecked")
+        List<Block>[] result = (List<Block>[]) new List<?>[outputChannelIndices.length];
+        for (int i = 0; i < outputChannelIndices.length; i++) {
+            result[i] = channels.get(outputChannelIndices[i]);
+        }
+        return result;
     }
 
     private static void generateGetSizeInBytesMethod(ClassDefinition classDefinition, FieldDefinition sizeField)

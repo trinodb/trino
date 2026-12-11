@@ -90,6 +90,17 @@ public class SimplePagesHashStrategy
     }
 
     @Override
+    public List<Block>[] outputChannelBlocks()
+    {
+        @SuppressWarnings("unchecked")
+        List<Block>[] result = (List<Block>[]) new List<?>[outputChannels.length];
+        for (int i = 0; i < outputChannels.length; i++) {
+            result[i] = channels.get(outputChannels[i]);
+        }
+        return result;
+    }
+
+    @Override
     public long getSizeInBytes()
     {
         if (channelsRetainedSize < 0) {
