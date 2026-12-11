@@ -2196,6 +2196,55 @@ public class TestIcebergV2
         catalog.dropTable(SESSION, schemaTableName);
     }
 
+    @Test
+    void testFixedTypeWriteOtherLength()
+    {
+        testFixedTypeWriteOtherLength("PARQUET");
+        testFixedTypeWriteOtherLength("ORC");
+        testFixedTypeWriteOtherLength("AVRO");
+    }
+
+    private void testFixedTypeWriteOtherLength(String fileFormat)
+    {
+        String table = "test_fixed_type_write_other_length" + randomNameSuffix();
+        SchemaTableName schemaTableName = new SchemaTableName("tpch", table);
+
+        // Trino cannot create a fixed column
+        catalog.newCreateTableTransaction(
+                        SESSION,
+                        schemaTableName,
+                        new Schema(
+                                Types.NestedField.optional(1, "fixed_value", Types.FixedType.ofLength(4)),
+                                Types.NestedField.optional(2, "row_value", Types.StructType.of(
+                                        Types.NestedField.optional(3, "fixed_value", Types.FixedType.ofLength(4)))),
+                                Types.NestedField.optional(4, "array_value", Types.ListType.ofOptional(5, Types.FixedType.ofLength(4))),
+                                Types.NestedField.optional(6, "map_value", Types.MapType.ofOptional(7, 8, Types.FixedType.ofLength(4), Types.FixedType.ofLength(4)))),
+                        PartitionSpec.unpartitioned(),
+                        SortOrder.unsorted(),
+                        Optional.ofNullable(catalog.defaultTableLocation(SESSION, schemaTableName)),
+                        ImmutableMap.of(TableProperties.DEFAULT_FILE_FORMAT, fileFormat))
+                .commitTransaction();
+
+        String validRow = "X'00000001', CAST(ROW(X'00000001') AS ROW(fixed_value VARBINARY)), ARRAY[X'00000001', NULL], MAP(ARRAY[X'00000001'], ARRAY[X'00000001'])";
+        assertUpdate("INSERT INTO " + table + " VALUES (" + validRow + "), (NULL, NULL, NULL, NULL)", 2);
+
+        assertThatThrownBy(() -> getQueryRunner().execute("INSERT INTO " + table + " (fixed_value) VALUES X'01'"))
+                .hasMessageContaining("length");
+        assertThatThrownBy(() -> getQueryRunner().execute("INSERT INTO " + table + " (row_value) SELECT CAST(ROW(X'01') AS ROW(fixed_value VARBINARY))"))
+                .hasMessageContaining("length");
+        assertThatThrownBy(() -> getQueryRunner().execute("INSERT INTO " + table + " (array_value) VALUES ARRAY[X'00000001', X'01']"))
+                .hasMessageContaining("length");
+        assertThatThrownBy(() -> getQueryRunner().execute("INSERT INTO " + table + " (map_value) VALUES MAP(ARRAY[X'01'], ARRAY[X'00000001'])"))
+                .hasMessageContaining("length");
+        assertThatThrownBy(() -> getQueryRunner().execute("INSERT INTO " + table + " (map_value) VALUES MAP(ARRAY[X'00000001'], ARRAY[X'01'])"))
+                .hasMessageContaining("length");
+
+        assertThat(query("SELECT * FROM " + table))
+                .matches("VALUES (" + validRow + "), (NULL, NULL, NULL, NULL)");
+
+        catalog.dropTable(SESSION, schemaTableName);
+    }
+
     private void testHighlyNestedFieldPartitioningWithTimestampTransform(String partitioning, String partitionDirectoryRegex, Set<String> expectedPartitionDirectories)
     {
         String tableName = "test_highly_nested_field_partitioning_with_timestamp_transform_" + randomNameSuffix();
