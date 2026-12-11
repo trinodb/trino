@@ -304,10 +304,9 @@ public final class SortedRangeSet
         }
         indexes.sort((left, right) -> compareValues(comparisonOperator, block, left, block, right));
 
-        int[] dictionary = new int[block.getPositionCount() * 2];
-        dictionary[0] = indexes.get(0);
-        dictionary[1] = indexes.get(0);
-        int dictionaryIndex = 2;
+        int[] distinctPositions = new int[block.getPositionCount()];
+        distinctPositions[0] = indexes.get(0);
+        int distinctCount = 1;
 
         for (int i = 1; i < indexes.size(); i++) {
             int compare = compareValues(comparisonOperator, block, indexes.get(i - 1), block, indexes.get(i));
@@ -316,25 +315,21 @@ public final class SortedRangeSet
                 // equal, skip
                 continue;
             }
-            dictionary[dictionaryIndex] = indexes.get(i);
-            dictionaryIndex++;
-            dictionary[dictionaryIndex] = indexes.get(i);
-            dictionaryIndex++;
+            distinctPositions[distinctCount] = indexes.get(i);
+            distinctCount++;
         }
 
-        // point the dictionary at a copy of the distinct values
-        int distinctCount = dictionaryIndex / 2;
-        int[] distinctPositions = new int[distinctCount];
+        int dictionaryLength = distinctCount * 2;
+        int[] dictionary = new int[dictionaryLength];
         for (int i = 0; i < distinctCount; i++) {
-            distinctPositions[i] = dictionary[2 * i];
             dictionary[2 * i] = i;
             dictionary[2 * i + 1] = i;
         }
 
         return new SortedRangeSet(
                 type,
-                allInclusive(dictionaryIndex),
-                DictionaryBlock.create(dictionaryIndex, block.copyPositions(distinctPositions, 0, distinctCount), dictionary),
+                allInclusive(dictionaryLength),
+                DictionaryBlock.create(dictionaryLength, block.copyPositions(distinctPositions, 0, distinctCount), dictionary),
                 DISCRETE);
     }
 
