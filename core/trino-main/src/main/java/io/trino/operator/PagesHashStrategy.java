@@ -15,6 +15,10 @@ package io.trino.operator;
 
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.block.Block;
+import jakarta.annotation.Nullable;
+
+import java.util.List;
 
 public interface PagesHashStrategy
 {
@@ -22,6 +26,15 @@ public interface PagesHashStrategy
      * Gets the number of columns appended by this PagesHashStrategy.
      */
     int getChannelCount();
+
+    /**
+     * Returns the build blocks for each output channel, or {@code null} if batched output is not supported.
+     */
+    @Nullable
+    default List<Block>[] outputChannelBlocks()
+    {
+        return null;
+    }
 
     /**
      * Get the total of allocated size

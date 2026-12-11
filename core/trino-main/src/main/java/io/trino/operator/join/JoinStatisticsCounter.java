@@ -73,6 +73,13 @@ public class JoinStatisticsCounter
         logHistogramCounters[2 * bucket + 1] += numSourcePositions;
     }
 
+    public void recordProbesZeroAndOne(int probesWithoutMatch, int probesWithOneMatch)
+    {
+        logHistogramCounters[2 * 0] += probesWithoutMatch;
+        logHistogramCounters[2 * 1] += probesWithOneMatch;
+        logHistogramCounters[2 * 1 + 1] += probesWithOneMatch;
+    }
+
     public void recordRleProbe()
     {
         rleProbes++;
