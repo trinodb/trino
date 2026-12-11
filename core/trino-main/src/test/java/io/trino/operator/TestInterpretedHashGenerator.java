@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import io.trino.operator.scalar.CombineHashFunction;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
@@ -30,6 +31,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.stream.IntStream;
 
+import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRandomBlockForType;
 import static io.trino.block.BlockAssertions.createRandomDictionaryBlock;
 import static io.trino.operator.HashGenerator.INITIAL_HASH_VALUE;
@@ -56,6 +58,7 @@ import static io.trino.type.IpAddressType.IPADDRESS;
 import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TestInterpretedHashGenerator
 {
@@ -131,6 +134,45 @@ class TestInterpretedHashGenerator
             dictionaryBlocks[i] = dictionaryBlocks[i].getRegion(1, positionCount);
         }
         assertBatchedAndPageHashesEqual(types, hashOperators, dictionaryBlocks, allPositions, positionCount, hashGenerator);
+    }
+
+    @Test
+    void testBatchedDictionaryHashesWithPositionOffset()
+    {
+        InterpretedHashGenerator hashGenerator = createPagePrefixHashGenerator(ImmutableList.of(BIGINT, BIGINT), compiler);
+        Page page = new Page(createSlicedDictionary(), createSlicedDictionary());
+
+        int positionOffset = 3;
+        long[] hashes = new long[7];
+        hashGenerator.hash(page, positionOffset, hashes.length, hashes);
+        for (int i = 0; i < hashes.length; i++) {
+            assertThat(hashes[i]).isEqualTo(hashGenerator.hashPosition(positionOffset + i, page));
+        }
+    }
+
+    @Test
+    void testDictionaryHashesOutsideOfBlock()
+    {
+        InterpretedHashGenerator hashGenerator = createPagePrefixHashGenerator(ImmutableList.of(BIGINT, BIGINT), compiler);
+        Block dictionary = createSlicedDictionary();
+        Block longer = RunLengthEncodedBlock.create(BIGINT, 1L, 20);
+
+        // the ids array has more ids after the last position of the block
+        for (Block[] blocks : List.of(new Block[] {dictionary, longer}, new Block[] {longer, dictionary})) {
+            assertThatThrownBy(() -> hashGenerator.hashBlocksBatched(blocks, new long[7], 4, 7))
+                    .isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> hashGenerator.hashNonNulls(blocks, new int[] {7, 8, 9, 10}, new long[20]))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    /**
+     * 10 positions taken from the middle of 20 dictionary ids
+     */
+    private static Block createSlicedDictionary()
+    {
+        int[] ids = IntStream.range(0, 20).map(i -> (i / 3) % 2).toArray();
+        return DictionaryBlock.create(ids.length, createLongsBlock(11, 22), ids).getRegion(5, 10);
     }
 
     private void assertBatchedAndPageHashesEqual(

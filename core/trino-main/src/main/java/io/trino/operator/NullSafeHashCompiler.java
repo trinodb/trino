@@ -22,10 +22,12 @@ import io.airlift.classfile.BytecodeExpression;
 import io.airlift.classfile.ClassDefinition;
 import io.airlift.classfile.CodeBlock;
 import io.airlift.classfile.ForLoop;
+import io.airlift.classfile.IfStatement;
 import io.airlift.classfile.MethodDefinition;
 import io.airlift.classfile.Parameter;
 import io.airlift.classfile.Variable;
 import io.trino.operator.scalar.CombineHashFunction;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.Type;
@@ -33,19 +35,23 @@ import io.trino.spi.type.TypeOperators;
 
 import java.lang.invoke.MethodHandle;
 import java.util.Objects;
+import java.util.function.BinaryOperator;
 
 import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
 import static io.airlift.classfile.BytecodeExpressions.constantLong;
 import static io.airlift.classfile.BytecodeExpressions.inlineIf;
 import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
+import static io.airlift.classfile.CodeBlock.block;
 import static io.airlift.classfile.CodeBlock.blockBuilder;
 import static io.airlift.classfile.Parameter.arg;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.type.TypeUtils.NULL_HASH_CODE;
+import static io.trino.sql.gen.SqlTypeExpression.constantType;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
 import static io.trino.util.CompilerUtils.makeClassDesc;
 import static java.lang.reflect.AccessFlag.FINAL;
@@ -83,16 +89,16 @@ public final class NullSafeHashCompiler
 
         definition.defaultConstructor().access(PUBLIC);
 
-        MethodHandle hashMethod = typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL));
-        generateHashBlock(definition, hashMethod);
-        generateHashBlocksBatched("hashBatched", definition, hashMethod, false);
-        generateHashBlocksBatched("hashBatchedWithCombine", definition, hashMethod, true);
-        generateHashBlocksDictionary("hashBatchedDictionary", definition, hashMethod, false);
-        generateHashBlocksDictionary("hashBatchedDictionaryWithCombine", definition, hashMethod, true);
-        generateHashNonNullPositions("hashNonNullPositions", definition, hashMethod, false);
-        generateHashNonNullPositions("hashNonNullPositionsWithCombine", definition, hashMethod, true);
-        generateHashNonNullPositionsDictionary("hashNonNullPositionsDictionary", definition, hashMethod, false);
-        generateHashNonNullPositionsDictionary("hashNonNullPositionsDictionaryWithCombine", definition, hashMethod, true);
+        BinaryOperator<BytecodeExpression> hashNonNull = createHashNonNull(type, typeOperators);
+        generateHashBlock(definition, hashNonNull);
+        generateHashBlocksBatched("hashBatched", definition, hashNonNull, false);
+        generateHashBlocksBatched("hashBatchedWithCombine", definition, hashNonNull, true);
+        generateHashBlocksDictionary("hashBatchedDictionary", definition, hashNonNull, false);
+        generateHashBlocksDictionary("hashBatchedDictionaryWithCombine", definition, hashNonNull, true);
+        generateHashNonNullPositions("hashNonNullPositions", definition, hashNonNull, false);
+        generateHashNonNullPositions("hashNonNullPositionsWithCombine", definition, hashNonNull, true);
+        generateHashNonNullPositionsDictionary("hashNonNullPositionsDictionary", definition, hashNonNull, false);
+        generateHashNonNullPositionsDictionary("hashNonNullPositionsDictionaryWithCombine", definition, hashNonNull, true);
 
         try {
             return defineHiddenClass(definition.build(), NullSafeHash.class)
@@ -104,19 +110,16 @@ public final class NullSafeHashCompiler
         }
     }
 
-    private static void generateHashBlock(ClassDefinition definition, MethodHandle hashMethod)
+    private static void generateHashBlock(ClassDefinition definition, BinaryOperator<BytecodeExpression> hashNonNull)
     {
         Parameter block = arg("block", ValueBlock.class);
         Parameter position = arg("position", int.class);
         MethodDefinition method = definition.method("hash", long.class, block, position)
                 .access(PUBLIC);
-        method.body().ret(inlineIf(
-                block.invoke("isNull", boolean.class, position),
-                constantLong(NULL_HASH_CODE),
-                computeHashNonNull(block, position, hashMethod)));
+        method.body().ret(computeHash(block, position, hashNonNull, true));
     }
 
-    private static void generateHashBlocksBatched(String methodName, ClassDefinition definition, MethodHandle hashMethod, boolean combineHash)
+    private static void generateHashBlocksBatched(String methodName, ClassDefinition definition, BinaryOperator<BytecodeExpression> hashNonNull, boolean combineHash)
     {
         Parameter block = arg("block", ValueBlock.class);
         Parameter hashes = arg("hashes", long[].class);
@@ -136,27 +139,40 @@ public final class NullSafeHashCompiler
                 block.invoke("getPositionCount", int.class)));
         body.append(invokeStatic(Objects.class, "checkFromIndexSize", int.class, constantInt(0), length, hashes.length()));
 
-        Variable mayHaveNull = body.declare("mayHaveNull", block.invoke("mayHaveNull", boolean.class));
         Variable index = body.declare(int.class, "index");
 
+        body.append(IfStatement.builder()
+                .condition(block.invoke("mayHaveNull", boolean.class))
+                .then(hashBlocksBatchedLoop(block, position, hashes, index, length, hashNonNull, combineHash, true))
+                .otherwise(hashBlocksBatchedLoop(block, position, hashes, index, length, hashNonNull, combineHash, false))
+                .build());
+        body.ret();
+    }
+
+    private static CodeBlock hashBlocksBatchedLoop(
+            Parameter block,
+            Variable position,
+            Parameter hashes,
+            Variable index,
+            Parameter length,
+            BinaryOperator<BytecodeExpression> hashNonNull,
+            boolean combineHash,
+            boolean mayHaveNull)
+    {
         CodeBlock.Builder loopBody = blockBuilder();
-        Variable hash = loopBody.declare("hash", inlineIf(
-                mayHaveNull.and(block.invoke("isNull", boolean.class, position)),
-                constantLong(NULL_HASH_CODE),
-                computeHashNonNull(block, position, hashMethod)));
+        Variable hash = loopBody.declare("hash", computeHash(block, position, hashNonNull, mayHaveNull));
         loopBody.append(setHashExpression(hashes, index, hash, combineHash));
         loopBody.append(position.increment());
 
-        body.append(ForLoop.builder()
+        return block(ForLoop.builder()
                 .initialize(index.set(constantInt(0)))
                 .condition(index.lessThan(length))
                 .update(index.increment())
                 .body(loopBody.build())
                 .build());
-        body.ret();
     }
 
-    private static void generateHashBlocksDictionary(String methodName, ClassDefinition definition, MethodHandle hashMethod, boolean combineHash)
+    private static void generateHashBlocksDictionary(String methodName, ClassDefinition definition, BinaryOperator<BytecodeExpression> hashNonNull, boolean combineHash)
     {
         Parameter dictionaryBlock = arg("dictionaryBlock", DictionaryBlock.class);
         Parameter hashes = arg("hashes", long[].class);
@@ -177,29 +193,43 @@ public final class NullSafeHashCompiler
         body.append(invokeStatic(Objects.class, "checkFromIndexSize", int.class, constantInt(0), length, hashes.length()));
 
         Variable valueBlock = body.declare("valueBlock", dictionaryBlock.invoke("getUnderlyingValueBlock", ValueBlock.class));
-        Variable mayHaveNull = body.declare("mayHaveNull", valueBlock.invoke("mayHaveNull", boolean.class));
         Variable rawIds = body.declare("rawIds", dictionaryBlock.invoke("getRawIds", int[].class));
         Variable rawIdsOffset = body.declare("rawIdsOffset", dictionaryBlock.invoke("getRawIdsOffset", int.class).add(offset));
         Variable index = body.declare(int.class, "index");
 
+        body.append(IfStatement.builder()
+                .condition(valueBlock.invoke("mayHaveNull", boolean.class))
+                .then(hashBlocksDictionaryLoop(valueBlock, rawIds, rawIdsOffset, hashes, index, length, hashNonNull, combineHash, true))
+                .otherwise(hashBlocksDictionaryLoop(valueBlock, rawIds, rawIdsOffset, hashes, index, length, hashNonNull, combineHash, false))
+                .build());
+        body.ret();
+    }
+
+    private static CodeBlock hashBlocksDictionaryLoop(
+            Variable valueBlock,
+            Variable rawIds,
+            Variable rawIdsOffset,
+            Parameter hashes,
+            Variable index,
+            Parameter length,
+            BinaryOperator<BytecodeExpression> hashNonNull,
+            boolean combineHash,
+            boolean mayHaveNull)
+    {
         CodeBlock.Builder loopBody = blockBuilder();
         Variable position = loopBody.declare("position", rawIds.getElement(rawIdsOffset.add(index)));
-        Variable hash = loopBody.declare("hash", inlineIf(
-                mayHaveNull.and(valueBlock.invoke("isNull", boolean.class, position)),
-                constantLong(NULL_HASH_CODE),
-                computeHashNonNull(valueBlock, position, hashMethod)));
+        Variable hash = loopBody.declare("hash", computeHash(valueBlock, position, hashNonNull, mayHaveNull));
         loopBody.append(setHashExpression(hashes, index, hash, combineHash));
 
-        body.append(ForLoop.builder()
+        return block(ForLoop.builder()
                 .initialize(index.set(constantInt(0)))
                 .condition(index.lessThan(length))
                 .update(index.increment())
                 .body(loopBody.build())
                 .build());
-        body.ret();
     }
 
-    private static void generateHashNonNullPositions(String methodName, ClassDefinition definition, MethodHandle hashMethod, boolean combineHash)
+    private static void generateHashNonNullPositions(String methodName, ClassDefinition definition, BinaryOperator<BytecodeExpression> hashNonNull, boolean combineHash)
     {
         Parameter block = arg("block", ValueBlock.class);
         Parameter hashes = arg("hashes", long[].class);
@@ -215,7 +245,7 @@ public final class NullSafeHashCompiler
 
         CodeBlock.Builder loopBody = blockBuilder();
         Variable position = loopBody.declare("position", positions.getElement(index));
-        Variable hash = loopBody.declare("hash", computeHashNonNull(block, position, hashMethod));
+        Variable hash = loopBody.declare("hash", hashNonNull.apply(block, position));
         loopBody.append(setHashExpression(hashes, position, hash, combineHash));
 
         body.append(ForLoop.builder()
@@ -227,7 +257,7 @@ public final class NullSafeHashCompiler
         body.ret();
     }
 
-    private static void generateHashNonNullPositionsDictionary(String methodName, ClassDefinition definition, MethodHandle hashMethod, boolean combineHash)
+    private static void generateHashNonNullPositionsDictionary(String methodName, ClassDefinition definition, BinaryOperator<BytecodeExpression> hashNonNull, boolean combineHash)
     {
         Parameter dictionaryBlock = arg("dictionaryBlock", DictionaryBlock.class);
         Parameter hashes = arg("hashes", long[].class);
@@ -250,10 +280,9 @@ public final class NullSafeHashCompiler
 
         CodeBlock.Builder loopBody = blockBuilder();
         Variable position = loopBody.declare("position", positions.getElement(index));
-        Variable hash = loopBody.declare("hash", computeHashNonNull(
+        Variable hash = loopBody.declare("hash", hashNonNull.apply(
                 valueBlock,
-                dictionaryBlock.invoke("getUnderlyingValuePosition", int.class, position),
-                hashMethod));
+                dictionaryBlock.invoke("getUnderlyingValuePosition", int.class, position)));
         loopBody.append(setHashExpression(hashes, position, hash, combineHash));
 
         body.append(ForLoop.builder()
@@ -265,9 +294,28 @@ public final class NullSafeHashCompiler
         body.ret();
     }
 
-    private static BytecodeExpression computeHashNonNull(BytecodeExpression block, BytecodeExpression position, MethodHandle hashMethod)
+    /**
+     * Returns a function from a value block and a non-null position to the hash of the value.
+     */
+    private static BinaryOperator<BytecodeExpression> createHashNonNull(Type type, TypeOperators typeOperators)
     {
-        return boundMethodHandle(hashMethod).invoke(block, position);
+        if (type.getJavaType().isPrimitive()) {
+            MethodHandle hashMethod = typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, NEVER_NULL));
+            return (block, position) -> boundMethodHandle(hashMethod).invoke(constantType(type).getValue(block.cast(Block.class), position));
+        }
+        MethodHandle hashMethod = typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL));
+        return (block, position) -> boundMethodHandle(hashMethod).invoke(block, position);
+    }
+
+    private static BytecodeExpression computeHash(BytecodeExpression block, BytecodeExpression position, BinaryOperator<BytecodeExpression> hashNonNull, boolean mayHaveNull)
+    {
+        if (!mayHaveNull) {
+            return hashNonNull.apply(block, position);
+        }
+        return inlineIf(
+                block.invoke("isNull", boolean.class, position),
+                constantLong(NULL_HASH_CODE),
+                hashNonNull.apply(block, position));
     }
 
     private static BytecodeExpression setHashExpression(Parameter hashes, Variable index, Variable hash, boolean combineHash)
