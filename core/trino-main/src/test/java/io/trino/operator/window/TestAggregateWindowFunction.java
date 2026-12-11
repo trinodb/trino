@@ -13,17 +13,26 @@
  */
 package io.trino.operator.window;
 
+import com.google.common.collect.ImmutableList;
+import io.trino.operator.PagesIndex;
+import io.trino.spi.Page;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.function.WindowAccumulator;
+import io.trino.spi.function.WindowIndex;
 import io.trino.testing.MaterializedResult;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.MaterializedResult.resultBuilder;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestAggregateWindowFunction
         extends AbstractTestWindowFunction
@@ -679,5 +688,50 @@ public class TestAggregateWindowFunction
                         .row(2.0, "O", 10.0)
                         .row(34.0, "O", 43.0)
                         .build());
+    }
+
+    @Test
+    public void testUnchangedFrameAddsNoInput()
+    {
+        int positions = 3;
+        PagesIndex pagesIndex = new PagesIndex.TestingFactory(false).newPagesIndex(ImmutableList.of(BIGINT), positions);
+        pagesIndex.addPage(new Page(createLongSequenceBlock(0, positions)));
+        AtomicInteger addInputCalls = new AtomicInteger();
+        AggregateWindowFunction function = new AggregateWindowFunction(() -> new CountingWindowAccumulator(addInputCalls), false);
+        function.reset(new PagesWindowIndex(pagesIndex, 0, positions));
+
+        for (int row = 0; row < positions; row++) {
+            function.processRow(BIGINT.createBlockBuilder(null, 1), 0, positions - 1, 0, positions - 1, 0, -1, -1);
+        }
+
+        assertThat(addInputCalls.get()).isEqualTo(1);
+    }
+
+    private record CountingWindowAccumulator(AtomicInteger addInputCalls)
+            implements WindowAccumulator
+    {
+        @Override
+        public long getEstimatedSize()
+        {
+            return 0;
+        }
+
+        @Override
+        public WindowAccumulator copy()
+        {
+            return this;
+        }
+
+        @Override
+        public void addInput(WindowIndex index, int startPosition, int endPosition)
+        {
+            addInputCalls.incrementAndGet();
+        }
+
+        @Override
+        public void output(BlockBuilder blockBuilder)
+        {
+            BIGINT.writeLong(blockBuilder, addInputCalls.get());
+        }
     }
 }
