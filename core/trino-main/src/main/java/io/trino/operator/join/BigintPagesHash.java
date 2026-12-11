@@ -14,14 +14,16 @@
 package io.trino.operator.join;
 
 import com.google.common.collect.ImmutableList;
-import io.airlift.units.DataSize;
 import io.trino.operator.HashArraySizeSupplier;
 import io.trino.operator.PagesHashStrategy;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.block.Bitmap;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.LongArrayBlock;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import jakarta.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.List;
@@ -31,7 +33,6 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
-import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.operator.SyntheticAddress.decodePosition;
 import static io.trino.operator.SyntheticAddress.decodeSliceIndex;
 import static io.trino.operator.join.PagesHash.getHashPosition;
@@ -48,11 +49,12 @@ public final class BigintPagesHash
         implements PagesHash
 {
     private static final int INSTANCE_SIZE = instanceSize(BigintPagesHash.class);
-    private static final DataSize CACHE_SIZE = DataSize.of(128, KILOBYTE);
 
     private final LongArrayList addresses;
     private final List<Block> joinChannelBlocks;
     private final PagesHashStrategy pagesHashStrategy;
+    @Nullable
+    private final LookupSource.BatchedOutput batchedOutput;
 
     private final int mask;
     private final int[] keys;
@@ -69,6 +71,7 @@ public final class BigintPagesHash
     {
         this.addresses = requireNonNull(addresses, "addresses is null");
         this.pagesHashStrategy = requireNonNull(pagesHashStrategy, "pagesHashStrategy is null");
+        this.batchedOutput = JoinOutputGatherer.forAddresses(pagesHashStrategy.outputChannelBlocks(), addresses.elements());
         requireNonNull(pages, "pages is null");
         ImmutableList.Builder<Block> joinChannelBlocksBuilder = ImmutableList.builder();
         for (Page page : pages) {
@@ -84,38 +87,60 @@ public final class BigintPagesHash
         values = new long[addresses.size()];
         Arrays.fill(keys, -1);
 
-        // We will process addresses in batches, to improve spatial and temporal memory locality
-        int positionsInStep = Math.min(addresses.size() + 1, (int) CACHE_SIZE.toBytes() / Integer.SIZE);
-
-        for (int step = 0; step * positionsInStep <= addresses.size(); step++) {
-            int stepBeginPosition = step * positionsInStep;
-            int stepEndPosition = Math.min((step + 1) * positionsInStep, addresses.size());
-            int stepSize = stepEndPosition - stepBeginPosition;
-
-            indexPages(addresses, positionLinks, stepBeginPosition, stepSize);
-        }
+        indexAllPages(positionLinks);
 
         size = sizeOf(addresses.elements()) + pagesHashStrategy.getSizeInBytes() +
                 sizeOf(keys) + sizeOf(values);
     }
 
-    private void indexPages(LongArrayList addresses, PositionLinks.FactoryBuilder positionLinks, int stepBeginPosition, int stepSize)
+    private void indexAllPages(PositionLinks.FactoryBuilder positionLinks)
     {
-        // index pages
-        for (int batchIndex = 0; batchIndex < stepSize; batchIndex++) {
-            int addressIndex = batchIndex + stepBeginPosition;
-            if (isPositionNull(addressIndex)) {
-                continue;
+        int offset = 0;
+        for (int blockIndex = 0; blockIndex < joinChannelBlocks.size(); blockIndex++) {
+            Block block = joinChannelBlocks.get(blockIndex);
+            int positionCount = block.getPositionCount();
+            if (block instanceof LongArrayBlock longBlock) {
+                long[] rawValues = longBlock.getRawValues();
+                int rawOffset = longBlock.getRawValuesOffset();
+                long[] validity = longBlock.getRawValueIsValid();
+                if (validity == null) {
+                    for (int i = 0; i < positionCount; i++) {
+                        int addressIndex = offset + i;
+                        long value = rawValues[rawOffset + i];
+                        int pos = getHashPosition(value, mask);
+                        insertValue(positionLinks, addressIndex, value, pos);
+                    }
+                }
+                else {
+                    for (int i = 0; i < positionCount; i++) {
+                        if (Bitmap.isSet(validity, rawOffset, i)) {
+                            int addressIndex = offset + i;
+                            long value = rawValues[rawOffset + i];
+                            int pos = getHashPosition(value, mask);
+                            insertValue(positionLinks, addressIndex, value, pos);
+                        }
+                    }
+                }
             }
-
-            long address = addresses.getLong(addressIndex);
-            int blockIndex = decodeSliceIndex(address);
-            int blockPosition = decodePosition(address);
-            long value = BIGINT.getLong(joinChannelBlocks.get(blockIndex), blockPosition);
-
-            int pos = getHashPosition(value, mask);
-
-            insertValue(positionLinks, addressIndex, value, pos);
+            else if (!block.mayHaveNull()) {
+                for (int i = 0; i < positionCount; i++) {
+                    int addressIndex = offset + i;
+                    long value = BIGINT.getLong(block, i);
+                    int pos = getHashPosition(value, mask);
+                    insertValue(positionLinks, addressIndex, value, pos);
+                }
+            }
+            else {
+                for (int i = 0; i < positionCount; i++) {
+                    if (!block.isNull(i)) {
+                        int addressIndex = offset + i;
+                        long value = BIGINT.getLong(block, i);
+                        int pos = getHashPosition(value, mask);
+                        insertValue(positionLinks, addressIndex, value, pos);
+                    }
+                }
+            }
+            offset += positionCount;
         }
     }
 
@@ -149,7 +174,7 @@ public final class BigintPagesHash
     @Override
     public long getInMemorySizeInBytes()
     {
-        return INSTANCE_SIZE + size;
+        return INSTANCE_SIZE + size + (batchedOutput == null ? 0 : batchedOutput.getRetainedSizeInBytes());
     }
 
     @Override
@@ -175,6 +200,12 @@ public final class BigintPagesHash
     }
 
     @Override
+    public boolean requiresExternalHash()
+    {
+        return false;
+    }
+
+    @Override
     public int[] getAddressIndex(int[] positions, Page hashChannelsPage, long[] rawHashes)
     {
         checkArgument(hashChannelsPage.getChannelCount() == 1, "Multiple channel page passed to BigintPagesHash");
@@ -185,6 +216,24 @@ public final class BigintPagesHash
 
         extractAndHashValues(positions, hashChannelsPage, positionCount, incomingValues, hashPositions);
 
+        return lookupPositions(positionCount, incomingValues, hashPositions);
+    }
+
+    @Override
+    public int[] getAddressIndexRange(int positionCount, Page hashChannelsPage, long[] rawHashes)
+    {
+        checkArgument(hashChannelsPage.getChannelCount() == 1, "Multiple channel page passed to BigintPagesHash");
+
+        long[] incomingValues = new long[positionCount];
+        int[] hashPositions = new int[positionCount];
+
+        extractAndHashRange(hashChannelsPage, positionCount, incomingValues, hashPositions);
+
+        return lookupPositions(positionCount, incomingValues, hashPositions);
+    }
+
+    private int[] lookupPositions(int positionCount, long[] incomingValues, int[] hashPositions)
+    {
         int[] found = new int[positionCount];
         int foundCount = 0;
         int[] result = new int[positionCount];
@@ -255,9 +304,41 @@ public final class BigintPagesHash
 
     private void extractAndHashValues(int[] positions, Page hashChannelsPage, int positionCount, long[] incomingValues, int[] hashPositions)
     {
+        Block block = hashChannelsPage.getBlock(0);
+        if (block instanceof LongArrayBlock longBlock) {
+            long[] rawValues = longBlock.getRawValues();
+            int rawOffset = longBlock.getRawValuesOffset();
+            for (int i = 0; i < positionCount; i++) {
+                long value = rawValues[rawOffset + positions[i]];
+                incomingValues[i] = value;
+                hashPositions[i] = getHashPosition(value, mask);
+            }
+            return;
+        }
         for (int i = 0; i < positionCount; i++) {
-            incomingValues[i] = BIGINT.getLong(hashChannelsPage.getBlock(0), positions[i]);
-            hashPositions[i] = getHashPosition(incomingValues[i], mask);
+            long value = BIGINT.getLong(block, positions[i]);
+            incomingValues[i] = value;
+            hashPositions[i] = getHashPosition(value, mask);
+        }
+    }
+
+    private void extractAndHashRange(Page hashChannelsPage, int positionCount, long[] incomingValues, int[] hashPositions)
+    {
+        Block block = hashChannelsPage.getBlock(0);
+        if (block instanceof LongArrayBlock longBlock) {
+            long[] rawValues = longBlock.getRawValues();
+            int rawOffset = longBlock.getRawValuesOffset();
+            for (int i = 0; i < positionCount; i++) {
+                long value = rawValues[rawOffset + i];
+                incomingValues[i] = value;
+                hashPositions[i] = getHashPosition(value, mask);
+            }
+            return;
+        }
+        for (int i = 0; i < positionCount; i++) {
+            long value = BIGINT.getLong(block, i);
+            incomingValues[i] = value;
+            hashPositions[i] = getHashPosition(value, mask);
         }
     }
 
@@ -271,13 +352,11 @@ public final class BigintPagesHash
         pagesHashStrategy.appendTo(blockIndex, blockPosition, pageBuilder, outputChannelOffset);
     }
 
-    private boolean isPositionNull(int position)
+    @Override
+    @Nullable
+    public LookupSource.BatchedOutput batchedOutput()
     {
-        long pageAddress = addresses.getLong(position);
-        int blockIndex = decodeSliceIndex(pageAddress);
-        int blockPosition = decodePosition(pageAddress);
-
-        return joinChannelBlocks.get(blockIndex).isNull(blockPosition);
+        return batchedOutput;
     }
 
     public static long getEstimatedRetainedSizeInBytes(
