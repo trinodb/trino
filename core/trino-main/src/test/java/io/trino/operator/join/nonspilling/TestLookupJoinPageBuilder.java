@@ -15,6 +15,7 @@ package io.trino.operator.join.nonspilling;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.operator.NullSafeHashCompiler;
+import io.trino.operator.join.JoinOutputGatherer;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.nonspilling.JoinProbe.JoinProbeFactory;
 import io.trino.spi.Page;
@@ -23,14 +24,19 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import jakarta.annotation.Nullable;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.List;
 
 import static io.trino.operator.InterpretedHashGenerator.createPagePrefixHashGenerator;
+import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestLookupJoinPageBuilder
@@ -180,6 +186,154 @@ public class TestLookupJoinPageBuilder
             lookupJoinPageBuilder.appendRow(probe, lookupSource, 0);
         }
         assertThat(lookupJoinPageBuilder.isFull()).isTrue();
+    }
+
+    @Test
+    public void testBatchedSizingSmallBuildAndWideRleBuild()
+    {
+        // 1-row build with large reported hash-table memory overhead joined against 8,000 probe rows
+        // should still fit into a single output page (measuring actual built bytes, not average memory).
+        int probeCount = 8_000;
+        BlockBuilder probeBuilder = BIGINT.createFixedSizeBlockBuilder(probeCount);
+        for (int i = 0; i < probeCount; i++) {
+            BIGINT.writeLong(probeBuilder, 42);
+        }
+        Page probePage = new Page(probeBuilder.build());
+
+        BlockBuilder singleBuildBuilder = BIGINT.createFixedSizeBlockBuilder(1);
+        BIGINT.writeLong(singleBuildBuilder, 42);
+        Block singleBuildBlock = singleBuildBuilder.build();
+
+        List<Type> bigintTypes = ImmutableList.of(BIGINT);
+        JoinProbeFactory bigintProbeFactory = new JoinProbeFactory(ImmutableList.of(0), ImmutableList.of(0), false, createPagePrefixHashGenerator(bigintTypes, HASH_COMPILER));
+        LookupSource smallBuildSource = new BatchedTestLookupSource(List.of(singleBuildBlock), 1_000_000);
+        JoinProbe probe = bigintProbeFactory.createJoinProbe(probePage, smallBuildSource);
+        LookupJoinPageBuilder pageBuilder = new LookupJoinPageBuilder(bigintTypes);
+        pageBuilder.setLookupSource(smallBuildSource);
+
+        int nextPosition = pageBuilder.appendBatchedMatches(probe, probe.getJoinPositionCache(), 0, probeCount);
+        assertThat(nextPosition).isEqualTo(probeCount);
+        Page output = pageBuilder.build(probe);
+        assertThat(output.getPositionCount()).isEqualTo(probeCount);
+
+        // Wide RLE build column (16 KiB string repeated) must stop near DEFAULT_MAX_PAGE_SIZE_IN_BYTES
+        // rather than growing unchecked based on tiny compressed build size.
+        BlockBuilder wideValueBuilder = VARCHAR.createBlockBuilder(null, 1);
+        VARCHAR.writeString(wideValueBuilder, "x".repeat(16_384));
+        Block wideRleBlock = RunLengthEncodedBlock.create(wideValueBuilder.build(), probeCount);
+
+        LookupSource wideBuildSource = new BatchedTestLookupSource(List.of(wideRleBlock), 16_384);
+        JoinProbe wideProbe = bigintProbeFactory.createJoinProbe(probePage, wideBuildSource);
+        LookupJoinPageBuilder widePageBuilder = new LookupJoinPageBuilder(ImmutableList.of(VARCHAR));
+        widePageBuilder.setLookupSource(wideBuildSource);
+
+        int firstPageEnd = widePageBuilder.appendBatchedMatches(wideProbe, wideProbe.getJoinPositionCache(), 0, probeCount);
+        assertThat(firstPageEnd).isLessThan(probeCount);
+        Page firstWidePage = widePageBuilder.build(wideProbe);
+        assertThat(firstWidePage.getBlock(1).getSizeInBytes()).isLessThan(2L * DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+
+        widePageBuilder.reset();
+        int secondPageEnd = widePageBuilder.appendBatchedMatches(wideProbe, wideProbe.getJoinPositionCache(), firstPageEnd, probeCount);
+        assertThat(secondPageEnd).isGreaterThan(firstPageEnd);
+        Page secondWidePage = widePageBuilder.build(wideProbe);
+        assertThat(secondWidePage.getBlock(1).getSizeInBytes()).isLessThan(2L * DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+    }
+
+    private static final class BatchedTestLookupSource
+            implements LookupSource
+    {
+        private final JoinOutputGatherer gatherer;
+        private final long reportedMemoryBytes;
+
+        @SuppressWarnings("unchecked")
+        private BatchedTestLookupSource(List<Block> buildBlocks, long reportedMemoryBytes)
+        {
+            List<Block>[] channels = (List<Block>[]) new List<?>[buildBlocks.size()];
+            for (int i = 0; i < buildBlocks.size(); i++) {
+                channels[i] = List.of(buildBlocks.get(i));
+            }
+            this.gatherer = JoinOutputGatherer.create(channels);
+            this.reportedMemoryBytes = reportedMemoryBytes;
+        }
+
+        @Override
+        public boolean isEmpty()
+        {
+            return false;
+        }
+
+        @Override
+        public long getJoinPositionCount()
+        {
+            return 1;
+        }
+
+        @Override
+        public long joinPositionWithinPartition(long joinPosition)
+        {
+            return joinPosition;
+        }
+
+        @Override
+        public long getInMemorySizeInBytes()
+        {
+            return reportedMemoryBytes;
+        }
+
+        @Override
+        public boolean requiresExternalHash()
+        {
+            return false;
+        }
+
+        @Override
+        public void getJoinPositionRange(int positionCount, Page hashChannelsPage, Page allChannelsPage, @Nullable long[] rawHashes, long[] result)
+        {
+            Arrays.fill(result, 0, positionCount, 0L);
+        }
+
+        @Override
+        public long getJoinPosition(int position, Page hashChannelsPage, Page allChannelsPage, long rawHash)
+        {
+            return 0;
+        }
+
+        @Override
+        public long getJoinPosition(int position, Page hashChannelsPage, Page allChannelsPage)
+        {
+            return 0;
+        }
+
+        @Override
+        public long getNextJoinPosition(long currentJoinPosition, int probePosition, Page allProbeChannelsPage)
+        {
+            return -1;
+        }
+
+        @Override
+        public boolean isJoinPositionEligible(long currentJoinPosition, int probePosition, Page allProbeChannelsPage)
+        {
+            return true;
+        }
+
+        @Override
+        public void appendTo(long position, PageBuilder pageBuilder, int outputChannelOffset)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public BatchedOutput batchedOutput()
+        {
+            return (_, _, positionCount, _, scratchBlockIndices, scratchBlockPositions, pageBuilder) -> {
+                Arrays.fill(scratchBlockIndices, 0, positionCount, 0);
+                Arrays.fill(scratchBlockPositions, 0, positionCount, 0);
+                gatherer.appendTo(scratchBlockIndices, scratchBlockPositions, positionCount, false, pageBuilder);
+            };
+        }
+
+        @Override
+        public void close() {}
     }
 
     private static final class TestLookupSource

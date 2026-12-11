@@ -14,12 +14,15 @@
 package io.trino.operator.join.nonspilling;
 
 import io.trino.operator.join.LookupSource;
+import io.trino.operator.join.LookupSource.BatchedOutput;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import jakarta.annotation.Nullable;
 
 import java.util.List;
 
@@ -37,9 +40,21 @@ import static java.util.Objects.requireNonNull;
  */
 public class LookupJoinPageBuilder
 {
+    private static final int INITIAL_GATHER_CHUNK_SIZE = 64;
+    private static final int MAX_GATHER_CHUNK_SIZE = 1024;
+
     private final IntArrayList probeIndexBuilder = new IntArrayList();
+    private final LongArrayList pendingBuildPositions = new LongArrayList();
     private final PageBuilder buildPageBuilder;
     private final int buildOutputChannelCount;
+    @Nullable
+    private BatchedOutput batchedOutput;
+    private boolean tracksVisitedPositions;
+    private boolean pendingBuildHasNulls;
+    private int pendingFlushThreshold;
+    private long measuredBuildRowBytes = -1;
+    private int[] scratchBlockIndices = new int[0];
+    private int[] scratchBlockPositions = new int[0];
     private long estimatedProbeBlockBytes;
     private long estimatedProbeRowSize = -1;
     private int previousPosition = -1;
@@ -48,14 +63,88 @@ public class LookupJoinPageBuilder
 
     public LookupJoinPageBuilder(List<Type> buildTypes)
     {
-        this.buildPageBuilder = new PageBuilder(requireNonNull(buildTypes, "buildTypes is null"));
+        requireNonNull(buildTypes, "buildTypes is null");
+        this.buildPageBuilder = new PageBuilder(buildTypes);
         this.buildOutputChannelCount = buildTypes.size();
+    }
+
+    void setLookupSource(LookupSource lookupSource)
+    {
+        this.batchedOutput = lookupSource.batchedOutput();
+        this.tracksVisitedPositions = lookupSource.tracksVisitedPositions();
+    }
+
+    boolean isUsingBatchedBuild()
+    {
+        return batchedOutput != null;
+    }
+
+    int appendBatchedMatches(JoinProbe probe, long[] joinPositions, int startPosition, int endPosition)
+    {
+        boolean recordBuildPositions = buildOutputChannelCount > 0 || tracksVisitedPositions;
+        int position = startPosition;
+        long probeRowSize = -1;
+
+        while (position < endPosition && !isFull()) {
+            // Skip unmatched rows without caching probeRowSize when a probe page has no matches.
+            while (position < endPosition && joinPositions[position] < 0) {
+                position++;
+            }
+            if (position >= endPosition) {
+                break;
+            }
+            if (probeRowSize < 0) {
+                probeRowSize = getEstimatedProbeRowSize(probe);
+            }
+
+            int chunkLimit = computeNextChunkLimit(probeRowSize);
+            if (chunkLimit <= 0) {
+                break;
+            }
+
+            int currentSize = probeIndexBuilder.size();
+            int maxPossible = Math.min(chunkLimit, endPosition - position);
+            probeIndexBuilder.ensureCapacity(currentSize + maxPossible);
+            if (recordBuildPositions) {
+                pendingBuildPositions.ensureCapacity(pendingBuildPositions.size() + maxPossible);
+            }
+
+            int previous = previousPosition;
+            boolean sequential = isSequentialProbeIndices;
+            int added = 0;
+            for (; position < endPosition; position++) {
+                long joinPosition = joinPositions[position];
+                if (joinPosition >= 0) {
+                    sequential &= (position == previous + 1 || previous == -1);
+                    previous = position;
+                    probeIndexBuilder.add(position);
+                    if (recordBuildPositions) {
+                        pendingBuildPositions.add(joinPosition);
+                    }
+                    added++;
+                    if (added == chunkLimit) {
+                        position++;
+                        break;
+                    }
+                }
+            }
+
+            if (added > 0) {
+                previousPosition = previous;
+                isSequentialProbeIndices = sequential;
+                estimatedProbeBlockBytes += (long) added * (Integer.BYTES + probeRowSize);
+                if (recordBuildPositions && (position < endPosition || pendingBuildPositions.size() >= chunkLimit)) {
+                    flushPendingBuildPositions();
+                }
+            }
+        }
+        return position;
     }
 
     public boolean isFull()
     {
         return estimatedProbeBlockBytes + buildPageBuilder.getSizeInBytes() >= DEFAULT_MAX_PAGE_SIZE_IN_BYTES ||
-                buildPageBuilder.getPositionCount() >= MAX_BATCH_SIZE ||
+                probeIndexBuilder.size() >= MAX_BATCH_SIZE ||
                 buildPageBuilder.isFull();
     }
 
@@ -75,7 +164,10 @@ public class LookupJoinPageBuilder
     {
         // be aware that probeIndexBuilder will not clear its capacity
         probeIndexBuilder.clear();
+        pendingBuildPositions.clear();
         buildPageBuilder.reset();
+        pendingBuildHasNulls = false;
+        pendingFlushThreshold = 0;
         estimatedProbeBlockBytes = 0;
         estimatedProbeRowSize = -1;
         previousPosition = -1;
@@ -84,7 +176,7 @@ public class LookupJoinPageBuilder
     }
 
     /**
-     * append the index for the probe and copy the row for the build
+     * Append the index for the probe and copy (or buffer in batched mode) the row for the build.
      */
     public void appendRow(JoinProbe probe, LookupSource lookupSource, long joinPosition)
     {
@@ -92,12 +184,19 @@ public class LookupJoinPageBuilder
         appendProbeIndex(probe);
 
         // build side
+        if (batchedOutput != null) {
+            if (buildOutputChannelCount > 0 || tracksVisitedPositions) {
+                pendingBuildPositions.add(joinPosition);
+                maybeFlushPendingBuildPositions(probe);
+            }
+            return;
+        }
         buildPageBuilder.declarePosition();
         lookupSource.appendTo(joinPosition, buildPageBuilder, 0);
     }
 
     /**
-     * append the index for the probe and append nulls for the build
+     * Append the index for the probe and append (or buffer in batched mode) nulls for the build.
      */
     public void appendNullForBuild(JoinProbe probe)
     {
@@ -105,6 +204,14 @@ public class LookupJoinPageBuilder
         appendProbeIndex(probe);
 
         // build side
+        if (batchedOutput != null) {
+            if (buildOutputChannelCount > 0 || tracksVisitedPositions) {
+                pendingBuildPositions.add(-1L);
+                pendingBuildHasNulls = true;
+                maybeFlushPendingBuildPositions(probe);
+            }
+            return;
+        }
         buildPageBuilder.declarePosition();
         for (int i = 0; i < buildOutputChannelCount; i++) {
             buildPageBuilder.getBlockBuilder(i).appendNull();
@@ -122,8 +229,10 @@ public class LookupJoinPageBuilder
             return buildRepeatedPage(probe);
         }
 
+        flushPendingBuildPositions();
         int outputPositions = probeIndexBuilder.size();
-        verify(buildPageBuilder.getPositionCount() == outputPositions);
+        verify((batchedOutput != null && buildOutputChannelCount == 0 && !tracksVisitedPositions) ||
+                buildPageBuilder.getPositionCount() == outputPositions);
 
         int[] probeOutputChannels = probe.getOutputChannels();
         Block[] blocks = new Block[probeOutputChannels.length + buildOutputChannelCount];
@@ -164,7 +273,9 @@ public class LookupJoinPageBuilder
         // Build match can be repeated only if there is a single build row match
         // and probe join channels are run length encoded.
         verify(probe.areProbeJoinChannelsRunLengthEncoded());
-        verify(buildPageBuilder.getPositionCount() == 1);
+        flushPendingBuildPositions();
+        verify((batchedOutput != null && buildOutputChannelCount == 0 && !tracksVisitedPositions) ||
+                buildPageBuilder.getPositionCount() == 1);
         verify(probeIndexBuilder.size() == 1);
         verify(probeIndexBuilder.getInt(0) == 0);
 
@@ -190,8 +301,66 @@ public class LookupJoinPageBuilder
     {
         return toStringHelper(this)
                 .add("estimatedSize", estimatedProbeBlockBytes + buildPageBuilder.getSizeInBytes())
-                .add("positionCount", buildPageBuilder.getPositionCount())
+                .add("positionCount", probeIndexBuilder.size())
                 .toString();
+    }
+
+    private int computeNextChunkLimit(long probeRowSize)
+    {
+        int remainingByCount = MAX_BATCH_SIZE - probeIndexBuilder.size();
+        long remainingBytes = DEFAULT_MAX_PAGE_SIZE_IN_BYTES - (estimatedProbeBlockBytes + buildPageBuilder.getSizeInBytes());
+        if (remainingByCount <= 0 || remainingBytes <= 0 || buildPageBuilder.isFull()) {
+            return 0;
+        }
+        if (buildOutputChannelCount == 0) {
+            long rowBytes = Integer.BYTES + probeRowSize;
+            int maxByBytes = (int) Math.min(remainingByCount, Math.ceilDiv(remainingBytes, rowBytes));
+            return Math.min(maxByBytes, MAX_GATHER_CHUNK_SIZE);
+        }
+        if (measuredBuildRowBytes < 0) {
+            long rowBytes = Integer.BYTES + probeRowSize;
+            int maxByBytes = (int) Math.min(remainingByCount, Math.ceilDiv(remainingBytes, rowBytes));
+            return Math.min(maxByBytes, INITIAL_GATHER_CHUNK_SIZE);
+        }
+        long rowBytes = Integer.BYTES + probeRowSize + measuredBuildRowBytes;
+        int maxByBytes = (int) Math.min(remainingByCount, Math.ceilDiv(remainingBytes, rowBytes));
+        return Math.min(maxByBytes, MAX_GATHER_CHUNK_SIZE);
+    }
+
+    private void maybeFlushPendingBuildPositions(JoinProbe probe)
+    {
+        if (pendingFlushThreshold == 0) {
+            pendingFlushThreshold = Math.max(1, computeNextChunkLimit(getEstimatedProbeRowSize(probe)));
+        }
+        if (pendingBuildPositions.size() >= pendingFlushThreshold) {
+            flushPendingBuildPositions();
+        }
+    }
+
+    private void flushPendingBuildPositions()
+    {
+        int pendingCount = pendingBuildPositions.size();
+        if (pendingCount == 0) {
+            return;
+        }
+        if (scratchBlockIndices.length < pendingCount) {
+            scratchBlockIndices = new int[pendingCount];
+            scratchBlockPositions = new int[pendingCount];
+        }
+        long bytesBefore = buildPageBuilder.getSizeInBytes();
+        batchedOutput.appendTo(
+                pendingBuildPositions.elements(),
+                0,
+                pendingCount,
+                pendingBuildHasNulls,
+                scratchBlockIndices,
+                scratchBlockPositions,
+                buildPageBuilder);
+        long bytesAdded = buildPageBuilder.getSizeInBytes() - bytesBefore;
+        measuredBuildRowBytes = bytesAdded / pendingCount;
+        pendingBuildPositions.clear();
+        pendingBuildHasNulls = false;
+        pendingFlushThreshold = 0;
     }
 
     private void appendProbeIndex(JoinProbe probe)
@@ -217,7 +386,8 @@ public class LookupJoinPageBuilder
         //     which is very expensive.
         //
         // To workaround the memory accounting complexity yet having a relatively reasonable estimation, we use sizeInBytes / positionCount as the size for each row.
-        // It can be shown that the output page is bounded within range [buildPageBuilder.getSizeInBytes(), buildPageBuilder.getSizeInBytes + probe.getPage().getSizeInBytes()].
+        // In non-batched mode (and after each gathered chunk in batched mode), buildPageBuilder.getSizeInBytes() tracks the actual build bytes written so far,
+        // while the probe side is estimated up to probe.getPage().getSizeInBytes().
         //
         // This is under the assumption that the position of a probe is non-decreasing.
         // if position > previousPosition, we know it is a new row to append and we accumulate the estimated row size (sizeInBytes / positionCount);

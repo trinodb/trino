@@ -321,17 +321,19 @@ public class HashBuilderOperator
         }
 
         checkState(index != null, "index is null");
-        long outerPositionTrackerSizeInBytes = lookupSourceFactory.getOuterPositionTrackerSizeInBytes(index.getPositionCount());
+        int buildBlockCount = index.getTypes().isEmpty() ? 0 : index.getChannel(0).size();
+        long lookupSourceOverheadSizeInBytes = lookupSourceFactory.getOuterPositionTrackerSizeInBytes(index.getPositionCount()) +
+                lookupSourceFactory.getOutputGathererSizeInBytes(buildBlockCount);
         ListenableFuture<Void> reserved = localUserMemoryContext.setBytes(index.getEstimatedMemoryRequiredToCreateLookupSource(
                 hashArraySizeSupplier,
                 sortChannel,
-                hashChannels) + outerPositionTrackerSizeInBytes);
+                hashChannels) + lookupSourceOverheadSizeInBytes);
         if (!reserved.isDone() || !operatorContext.isWaitingForMemory().isDone()) {
             // Yield when not enough memory is available to proceed, finish is expected to be called again when some memory is freed
             return;
         }
         LookupSourceSupplier partition = buildLookupSource();
-        localUserMemoryContext.setBytes(partition.get().getInMemorySizeInBytes() + outerPositionTrackerSizeInBytes);
+        localUserMemoryContext.setBytes(partition.get().getInMemorySizeInBytes() + lookupSourceOverheadSizeInBytes);
         lookupSourceNotNeeded = Optional.of(lookupSourceFactory.lendPartitionLookupSource(partitionIndex, partition));
 
         index = null;
