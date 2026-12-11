@@ -877,6 +877,33 @@ public class TestTupleDomainParquetPredicate
     }
 
     @Test
+    public void testStatisticsWithoutNullCount()
+            throws ParquetCorruptionException
+    {
+        ColumnDescriptor column = new ColumnDescriptor(new String[] {"path"}, Types.optional(INT64).named("Test column"), 0, 1);
+        Statistics<?> withoutNullCount = Statistics.getBuilderForReading(column.getPrimitiveType())
+                .withMin(BytesUtils.longToBytes(0L))
+                .withMax(BytesUtils.longToBytes(100L))
+                .build();
+        assertThat(withoutNullCount.isNumNullsSet()).isFalse();
+
+        // An unknown null count means the column may contain nulls
+        assertThat(getDomain(column, BIGINT, 10, withoutNullCount, ID, UTC))
+                .isEqualTo(create(ValueSet.ofRanges(range(BIGINT, 0L, true, 100L, true)), true));
+
+        // IS NULL must not eliminate the row group
+        TupleDomainParquetPredicate isNull = new TupleDomainParquetPredicate(withColumnDomains(ImmutableMap.of(column, onlyNull(BIGINT))), List.of(column), UTC);
+        assertThat(isNull.getIndexLookupCandidates(ImmutableMap.of(column, 10L), ImmutableMap.of(column, withoutNullCount), ID))
+                .isEqualTo(Optional.of(ImmutableList.of(column)));
+        // whereas a null count of zero does
+        assertThat(isNull.getIndexLookupCandidates(ImmutableMap.of(column, 10L), ImmutableMap.of(column, longColumnStats(0L, 100L)), ID)).isEmpty();
+
+        // the min/max values are still used to eliminate the row group
+        TupleDomainParquetPredicate outOfRange = new TupleDomainParquetPredicate(withColumnDomains(ImmutableMap.of(column, singleValue(BIGINT, 200L))), List.of(column), UTC);
+        assertThat(outOfRange.getIndexLookupCandidates(ImmutableMap.of(column, 10L), ImmutableMap.of(column, withoutNullCount), ID)).isEmpty();
+    }
+
+    @Test
     public void testVarcharMatchesWithDictionaryDescriptor()
     {
         ColumnDescriptor column = new ColumnDescriptor(new String[] {"path"}, Types.optional(BINARY).named("Test column"), 0, 0);
