@@ -525,6 +525,12 @@ public final class StatisticsAwareJdbcClient
     }
 
     @Override
+    public Map<String, Map<String, Object>> getColumnProperties(ConnectorSession session, JdbcTableHandle tableHandle, List<JdbcColumnHandle> columns)
+    {
+        return delegate().getColumnProperties(session, tableHandle, columns);
+    }
+
+    @Override
     public Optional<TableScanRedirectApplicationResult> getTableScanRedirection(ConnectorSession session, JdbcTableHandle tableHandle)
     {
         return stats.getGetTableScanRedirection().wrap(() -> delegate().getTableScanRedirection(session, tableHandle));

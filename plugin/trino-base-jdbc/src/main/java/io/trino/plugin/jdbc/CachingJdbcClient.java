@@ -635,6 +635,12 @@ public class CachingJdbcClient
     }
 
     @Override
+    public Map<String, Map<String, Object>> getColumnProperties(ConnectorSession session, JdbcTableHandle tableHandle, List<JdbcColumnHandle> columns)
+    {
+        return delegate.getColumnProperties(session, tableHandle, columns);
+    }
+
+    @Override
     public Optional<TableScanRedirectApplicationResult> getTableScanRedirection(ConnectorSession session, JdbcTableHandle tableHandle)
     {
         return delegate.getTableScanRedirection(session, tableHandle);
