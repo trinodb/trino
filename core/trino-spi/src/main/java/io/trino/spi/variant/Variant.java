@@ -18,22 +18,21 @@ import io.airlift.slice.Slices;
 import io.trino.spi.variant.Header.BasicType;
 import io.trino.spi.variant.Header.PrimitiveType;
 import io.trino.spi.variant.Metadata.Builder.SortedMetadata;
+import io.trino.spi.variant.VariantDecoder.ArrayLayout;
+import io.trino.spi.variant.VariantDecoder.ObjectHeader;
 import io.trino.spi.variant.VariantDecoder.ObjectLayout;
 
 import java.math.BigDecimal;
-import java.math.BigInteger;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.IntUnaryOperator;
@@ -42,20 +41,11 @@ import java.util.stream.Stream;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
-import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_SECOND;
-import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
-import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_SECOND;
 import static io.trino.spi.variant.Header.BasicType.OBJECT;
 import static io.trino.spi.variant.Header.BasicType.PRIMITIVE;
-import static io.trino.spi.variant.Header.arrayFieldOffsetSize;
-import static io.trino.spi.variant.Header.arrayIsLarge;
 import static io.trino.spi.variant.Header.getBasicType;
 import static io.trino.spi.variant.Header.getPrimitiveType;
-import static io.trino.spi.variant.Header.objectFieldIdSize;
-import static io.trino.spi.variant.Header.objectFieldOffsetSize;
-import static io.trino.spi.variant.Header.objectIsLarge;
 import static io.trino.spi.variant.Header.primitiveHeader;
-import static io.trino.spi.variant.Header.shortStringLength;
 import static io.trino.spi.variant.Metadata.EMPTY_METADATA;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_BOOLEAN_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_BYTE_SIZE;
@@ -99,17 +89,10 @@ import static io.trino.spi.variant.VariantEncoder.encodedObjectSize;
 import static io.trino.spi.variant.VariantEncoder.encodedStringSize;
 import static io.trino.spi.variant.VariantUtils.checkArgument;
 import static io.trino.spi.variant.VariantUtils.checkState;
-import static io.trino.spi.variant.VariantUtils.findFieldIndex;
-import static io.trino.spi.variant.VariantUtils.readOffset;
 import static io.trino.spi.variant.VariantUtils.verify;
-import static java.lang.Math.floorDiv;
-import static java.lang.Math.floorMod;
-import static java.lang.Math.multiplyExact;
-import static java.lang.Math.toIntExact;
 import static java.util.Collections.unmodifiableList;
 import static java.util.Collections.unmodifiableMap;
 import static java.util.Objects.requireNonNull;
-import static java.util.Objects.requireNonNullElse;
 
 public record Variant(Slice data, Metadata metadata, BasicType basicType, PrimitiveType primitiveType)
 {
@@ -417,326 +400,161 @@ public record Variant(Slice data, Metadata metadata, BasicType basicType, Primit
 
     public boolean getBoolean()
     {
-        if (primitiveType == PrimitiveType.BOOLEAN_TRUE) {
-            return true;
-        }
-        if (primitiveType == PrimitiveType.BOOLEAN_FALSE) {
-            return false;
-        }
-        throw new IllegalStateException("Expected primitive BOOLEAN but got " + primitiveType);
+        return VariantDecoder.getBoolean(data, 0);
     }
 
     public byte getByte()
     {
-        verifyType(PrimitiveType.INT8);
-        return data.getByte(1);
+        return VariantDecoder.getByte(data, 0);
     }
 
     public short getShort()
     {
-        verifyType(PrimitiveType.INT16);
-        return data.getShort(1);
+        return VariantDecoder.getShort(data, 0);
     }
 
     public int getInt()
     {
-        verifyType(PrimitiveType.INT32);
-        return data.getInt(1);
+        return VariantDecoder.getInt(data, 0);
     }
 
     public long getLong()
     {
-        verifyType(PrimitiveType.INT64);
-        return data.getLong(1);
+        return VariantDecoder.getLong(data, 0);
     }
 
     public BigDecimal getDecimal()
     {
-        checkState(primitiveType == PrimitiveType.DECIMAL4 ||
-                        primitiveType == PrimitiveType.DECIMAL8 ||
-                        primitiveType == PrimitiveType.DECIMAL16,
-                () -> "Expected DECIMAL primitive but got %s".formatted(requireNonNullElse(primitiveType, basicType)));
-
-        int scale = data.getByte(1);
-        checkState(scale >= 0 && scale <= 38, () -> "Corrupt DECIMAL scale: %s".formatted(scale));
-
-        return switch (primitiveType) {
-            case DECIMAL4 -> {
-                int unscaled = data.getInt(2);
-                yield BigDecimal.valueOf(unscaled, scale);
-            }
-            case DECIMAL8 -> {
-                long unscaled = data.getLong(2);
-                yield BigDecimal.valueOf(unscaled, scale);
-            }
-            case DECIMAL16 -> {
-                // 16-byte little-endian two's complement → BigInteger (big-endian)
-                byte[] bigEndian = new byte[16];
-                for (int i = 0; i < 16; i++) {
-                    bigEndian[15 - i] = data.getByte(2 + i);
-                }
-                BigInteger unscaled = new BigInteger(bigEndian);
-                yield new BigDecimal(unscaled, scale);
-            }
-            default -> throw new VerifyException("Expected DECIMAL primitive but got " + requireNonNullElse(primitiveType, basicType));
-        };
+        return VariantDecoder.getDecimal(data, 0);
     }
 
     public float getFloat()
     {
-        verifyType(PrimitiveType.FLOAT);
-        return data.getFloat(1);
+        return VariantDecoder.getFloat(data, 0);
     }
 
     public double getDouble()
     {
-        verifyType(PrimitiveType.DOUBLE);
-        return data.getDouble(1);
+        return VariantDecoder.getDouble(data, 0);
     }
 
     public int getDate()
     {
-        verifyType(PrimitiveType.DATE);
-        return data.getInt(1);
+        return VariantDecoder.getDate(data, 0);
     }
 
     public LocalDate getLocalDate()
     {
-        return LocalDate.ofEpochDay(getDate());
+        return VariantDecoder.getLocalDate(data, 0);
     }
 
     public long getTimeMicros()
     {
-        checkState(primitiveType == PrimitiveType.TIME_NTZ_MICROS,
-                () -> "Expected primitive TIME in microseconds but got %s".formatted(primitiveType));
-        return data.getLong(1);
+        return VariantDecoder.getTimeMicros(data, 0);
     }
 
     public LocalTime getLocalTime()
     {
-        verifyType(PrimitiveType.TIME_NTZ_MICROS);
-        long microsOfDay = getTimeMicros();
-        long nanoOfDay = multiplyExact(microsOfDay, NANOSECONDS_PER_MICROSECOND);
-        return LocalTime.ofNanoOfDay(nanoOfDay);
+        return VariantDecoder.getLocalTime(data, 0);
     }
 
     public long getTimestampMicros()
     {
-        checkState(primitiveType == PrimitiveType.TIMESTAMP_UTC_MICROS || primitiveType == PrimitiveType.TIMESTAMP_NTZ_MICROS,
-                () -> "Expected primitive TIMESTAMP in microseconds but got %s".formatted(primitiveType));
-        return data.getLong(1);
+        return VariantDecoder.getTimestampMicros(data, 0);
     }
 
     public long getTimestampNanos()
     {
-        checkState(primitiveType == PrimitiveType.TIMESTAMP_UTC_NANOS || primitiveType == PrimitiveType.TIMESTAMP_NTZ_NANOS,
-                () -> "Expected primitive TIMESTAMP in nanoseconds but got %s".formatted(primitiveType));
-        return data.getLong(1);
+        return VariantDecoder.getTimestampNanos(data, 0);
     }
 
     public Instant getInstant()
     {
-        long seconds;
-        int nanoOfSecond;
-        if (primitiveType == PrimitiveType.TIMESTAMP_UTC_MICROS) {
-            long micros = getTimestampMicros();
-            seconds = floorDiv(micros, MICROSECONDS_PER_SECOND);
-            nanoOfSecond = floorMod(micros, MICROSECONDS_PER_SECOND) * NANOSECONDS_PER_MICROSECOND;
-        }
-        else if (primitiveType == PrimitiveType.TIMESTAMP_UTC_NANOS) {
-            long nanos = getTimestampNanos();
-            seconds = floorDiv(nanos, NANOSECONDS_PER_SECOND);
-            nanoOfSecond = toIntExact(floorMod(nanos, NANOSECONDS_PER_SECOND));
-        }
-        else {
-            throw new IllegalStateException("Expected primitive TIMESTAMP but got " + primitiveType);
-        }
-        return Instant.ofEpochSecond(seconds, nanoOfSecond);
+        return VariantDecoder.getInstant(data, 0);
     }
 
     public LocalDateTime getLocalDateTime()
     {
-        long seconds;
-        int nanoOfSecond;
-        if (primitiveType == PrimitiveType.TIMESTAMP_NTZ_MICROS) {
-            long micros = getTimestampMicros();
-            seconds = floorDiv(micros, MICROSECONDS_PER_SECOND);
-            nanoOfSecond = floorMod(micros, MICROSECONDS_PER_SECOND) * NANOSECONDS_PER_MICROSECOND;
-        }
-        else if (primitiveType == PrimitiveType.TIMESTAMP_NTZ_NANOS) {
-            long nanos = getTimestampNanos();
-            seconds = floorDiv(nanos, NANOSECONDS_PER_SECOND);
-            nanoOfSecond = toIntExact(floorMod(nanos, NANOSECONDS_PER_SECOND));
-        }
-        else {
-            throw new IllegalStateException("Expected primitive TIMESTAMP but got " + primitiveType);
-        }
-        return LocalDateTime.ofEpochSecond(seconds, nanoOfSecond, ZoneOffset.UTC);
+        return VariantDecoder.getLocalDateTime(data, 0);
     }
 
     public Slice getBinary()
     {
-        verifyType(PrimitiveType.BINARY);
-        int length = data.getInt(1);
-        return data.slice(5, length);
+        return VariantDecoder.getBinary(data, 0);
     }
 
     public Slice getString()
     {
-        if (basicType == BasicType.SHORT_STRING) {
-            int length = shortStringLength(data.getByte(0));
-            return data.slice(1, length);
-        }
-
-        verifyType(PrimitiveType.STRING);
-        int length = data.getInt(1);
-        return data.slice(5, length);
+        return VariantDecoder.getString(data, 0);
     }
 
     public String getStringUtf8()
     {
-        return getString().toStringUtf8();
+        return VariantDecoder.getStringUtf8(data, 0);
     }
 
     public Slice getUuidSlice()
     {
-        verifyType(PrimitiveType.UUID);
-        return data.slice(1, 16);
+        return VariantDecoder.getUuidSlice(data, 0);
     }
 
     public UUID getUuid()
     {
-        verifyType(PrimitiveType.UUID);
-        // UUID is 16-byte big-endian
-        long mostSigBits = Long.reverseBytes(data.getLong(1));
-        long leastSigBits = Long.reverseBytes(data.getLong(9));
-        return new UUID(mostSigBits, leastSigBits);
+        return VariantDecoder.getUuid(data, 0);
     }
 
     public int getArrayLength()
     {
-        verifyType(BasicType.ARRAY);
-        int count = arrayIsLarge(data.getByte(0)) ? data.getInt(1) : data.getByte(1) & 0xFF;
-        checkState(count >= 0, () -> "Corrupt array count: " + count);
-        return count;
+        return VariantDecoder.getArrayLength(data, 0);
     }
 
     public Variant getArrayElement(int index)
     {
-        verifyType(BasicType.ARRAY);
-        byte header = data.getByte(0);
-        boolean large = arrayIsLarge(header);
-        int offSize = arrayFieldOffsetSize(header);
-
-        int count = large ? data.getInt(1) : data.getByte(1) & 0xFF;
-        Objects.checkIndex(index, count);
-
-        int offsetsStart = 1 + (large ? 4 : 1);
-        int valuesStart = offsetsStart + (count + 1) * offSize;
-
-        int offsetPosition = offsetsStart + (index * offSize);
-        int start = valuesStart + readOffset(data, offsetPosition, offSize);
-        int end = valuesStart + readOffset(data, offsetPosition + offSize, offSize);
-        return from(metadata, data.slice(start, end - start));
+        return from(metadata, VariantDecoder.getArrayElementSlice(data, 0, index));
     }
 
     public Stream<Variant> arrayElements()
     {
-        verifyType(BasicType.ARRAY);
-
-        byte header = data.getByte(0);
-        boolean large = arrayIsLarge(header);
-        int offsetSize = arrayFieldOffsetSize(header);
-
-        int count = large ? data.getInt(1) : data.getByte(1) & 0xFF;
-
-        int offsetsStart = 1 + (large ? 4 : 1);
-        int valuesStart = offsetsStart + (count + 1) * offsetSize;
-
-        return IntStream.range(0, count)
+        ArrayLayout layout = VariantDecoder.decodeArray(data, 0);
+        return IntStream.range(0, layout.count())
                 .mapToObj(index -> {
-                    int offsetPosition = offsetsStart + (index * offsetSize);
-                    int start = valuesStart + readOffset(data, offsetPosition, offsetSize);
-                    int end = valuesStart + readOffset(data, offsetPosition + offsetSize, offsetSize);
+                    int start = layout.elementStart(index);
+                    int end = layout.elementEnd(index);
                     return from(metadata, data.slice(start, end - start));
                 });
     }
 
     public int getObjectFieldCount()
     {
-        verifyType(OBJECT);
-        int count = objectIsLarge(data.getByte(0)) ? data.getInt(1) : data.getByte(1) & 0xFF;
-        checkState(count >= 0, () -> "Corrupt object field count: " + count);
-        return count;
+        return VariantDecoder.getObjectFieldCount(data, 0);
     }
 
     public Optional<Variant> getObjectField(int fieldId)
     {
-        verifyType(OBJECT);
-        checkArgument(fieldId >= 0 && fieldId < metadata.dictionarySize(),
-                () -> "Invalid fieldId %d, valid range is [0, %d)".formatted(fieldId, metadata.dictionarySize()));
-
         // This intentionally avoids decoding the full ObjectLayout. Most production lookups come
         // from dereference and read a single field from a short-lived Variant instance, so paying
         // the full object traversal setup cost up front would be counterproductive here.
-        byte header = data.getByte(0);
-        boolean large = objectIsLarge(header);
-        int idSize = objectFieldIdSize(header);
-        int offsetSize = objectFieldOffsetSize(header);
-        int count = large ? data.getInt(1) : data.getByte(1) & 0xFF;
-        checkState(count >= 0, () -> "Corrupt object field count: " + count);
-        int idsStart = 1 + (large ? 4 : 1);
-        int offsetsStart = idsStart + count * idSize;
-        int valuesStart = offsetsStart + (count + 1) * offsetSize;
-
-        for (int i = 0; i < count; i++) {
-            int currentFieldId = readOffset(data, idsStart + i * idSize, idSize);
-            if (currentFieldId == fieldId) {
-                int startOffset = readOffset(data, offsetsStart + i * offsetSize, offsetSize);
-                int start = valuesStart + startOffset;
-                return Optional.of(from(metadata, data.slice(start, VariantDecoder.valueSize(data, start))));
-            }
+        int start = VariantDecoder.getObjectFieldOffset(metadata, data, 0, fieldId);
+        if (start < 0) {
+            return Optional.empty();
         }
-        return Optional.empty();
+        return Optional.of(from(metadata, data.slice(start, VariantDecoder.valueSize(data, start))));
     }
 
     public Optional<Variant> getObjectField(Slice fieldName)
     {
-        verifyType(OBJECT);
-
-        byte header = data.getByte(0);
-        boolean large = objectIsLarge(header);
-        int idSize = objectFieldIdSize(header);
-        int offsetSize = objectFieldOffsetSize(header);
-        int count = large ? data.getInt(1) : data.getByte(1) & 0xFF;
-        checkState(count >= 0, () -> "Corrupt object field count: " + count);
-        int idsStart = 1 + (large ? 4 : 1);
-        int offsetsStart = idsStart + count * idSize;
-        int valuesStart = offsetsStart + (count + 1) * offsetSize;
-        int fieldIndex = findFieldIndex(fieldName, metadata, data, count, idsStart, idSize);
-        if (fieldIndex < 0) {
+        int start = VariantDecoder.getObjectFieldOffset(metadata, data, 0, fieldName);
+        if (start < 0) {
             return Optional.empty();
         }
-
-        int startOffset = readOffset(data, offsetsStart + fieldIndex * offsetSize, offsetSize);
-        int start = valuesStart + startOffset;
         return Optional.of(from(metadata, data.slice(start, VariantDecoder.valueSize(data, start))));
     }
 
     public Stream<Slice> objectFieldNames()
     {
-        verifyType(OBJECT);
-
-        byte header = data.getByte(0);
-        boolean large = objectIsLarge(header);
-        int idSize = objectFieldIdSize(header);
-
-        int count = large ? data.getInt(1) : data.getByte(1) & 0xFF;
-
-        int idsStart = 1 + (large ? 4 : 1);
-
-        return IntStream.range(0, count)
-                .mapToObj(i -> metadata.get(readOffset(data, idsStart + i * idSize, idSize)));
+        ObjectHeader objectHeader = VariantDecoder.decodeObjectHeader(data, 0);
+        return IntStream.range(0, objectHeader.count())
+                .mapToObj(i -> metadata.get(objectHeader.fieldId(i)));
     }
 
     public Stream<Variant> objectValues()
@@ -1126,12 +944,7 @@ public record Variant(Slice data, Metadata metadata, BasicType basicType, Primit
 
     private void verifyType(BasicType expected)
     {
-        checkState(basicType == expected, () -> "Expected basic %s but got %s".formatted(expected, basicType));
-    }
-
-    private void verifyType(PrimitiveType expected)
-    {
-        checkState(primitiveType == expected, () -> "Expected primitive %s but got %s".formatted(expected, requireNonNullElse(primitiveType, basicType)));
+        checkState(basicType == expected, () -> "Expected %s but got %s".formatted(expected, basicType));
     }
 
     @Override

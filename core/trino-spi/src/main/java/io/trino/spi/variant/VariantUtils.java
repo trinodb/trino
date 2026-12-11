@@ -168,6 +168,19 @@ public final class VariantUtils
         return -1;
     }
 
+    static int findFieldIndex(int fieldId, Metadata metadata, Slice object, int fieldCount, int fieldIdsOffset, int fieldIdSize)
+    {
+        if (fieldCount > BINARY_SEARCH_THRESHOLD && metadata.isSorted()) {
+            return binarySearchFieldId(object, fieldCount, fieldIdsOffset, fieldIdSize, fieldId);
+        }
+        for (int fieldIndex = 0; fieldIndex < fieldCount; fieldIndex++) {
+            if (readOffset(object, fieldIdsOffset + fieldIndex * fieldIdSize, fieldIdSize) == fieldId) {
+                return fieldIndex;
+            }
+        }
+        return -1;
+    }
+
     // In conforming data object fields follow unsigned UTF-8 name order, so with a
     // dictionary sorted the same way an object's field IDs are strictly ascending.
     private static int binarySearchFieldId(Slice object, int fieldCount, int fieldIdsOffset, int fieldIdSize, int targetFieldId)
