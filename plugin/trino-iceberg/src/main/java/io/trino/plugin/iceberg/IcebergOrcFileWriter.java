@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.iceberg;
 
+import com.google.common.base.VerifyException;
 import io.airlift.log.Logger;
 import io.trino.orc.OrcDataSink;
 import io.trino.orc.OrcDataSource;
@@ -27,10 +28,17 @@ import io.trino.plugin.hive.RollbackAction;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.ColumnarMap;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
 import org.apache.iceberg.MetricsConfig;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.types.TypeUtil;
+import org.apache.iceberg.types.Types.FixedType;
+import org.apache.iceberg.types.Types.ListType;
+import org.apache.iceberg.types.Types.MapType;
+import org.apache.iceberg.types.Types.NestedField;
+import org.apache.iceberg.types.Types.StructType;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -49,6 +57,12 @@ import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_WRITER_CLOSE_ERRO
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_WRITER_DATA_ERROR;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_WRITE_VALIDATION_FAILED;
 import static io.trino.plugin.iceberg.util.OrcMetrics.computeMetrics;
+import static io.trino.spi.StandardErrorCode.CONSTRAINT_VIOLATION;
+import static io.trino.spi.block.ColumnarArray.toColumnarArray;
+import static io.trino.spi.block.ColumnarMap.toColumnarMap;
+import static io.trino.spi.block.RowBlock.getNullSuppressedRowFieldsFromBlock;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 public final class IcebergOrcFileWriter
@@ -140,6 +154,7 @@ public final class IcebergOrcFileWriter
             }
             else {
                 blocks[i] = dataPage.getBlock(inputColumnIndex);
+                checkFixedLength(icebergSchema.columns().get(i), blocks[i]);
             }
         }
 
@@ -149,6 +164,40 @@ public final class IcebergOrcFileWriter
         }
         catch (IOException | UncheckedIOException e) {
             throw new TrinoException(ICEBERG_WRITER_DATA_ERROR, e);
+        }
+    }
+
+    // ORC stores a fixed value as binary of any length, so the length is checked here, as the Parquet and Avro writers do
+    private static void checkFixedLength(NestedField field, Block block)
+    {
+        if (TypeUtil.find(field.type(), type -> type instanceof FixedType) == null) {
+            return;
+        }
+        switch (field.type()) {
+            case FixedType fixedType -> {
+                for (int position = 0; position < block.getPositionCount(); position++) {
+                    if (block.isNull(position)) {
+                        continue;
+                    }
+                    int length = VARBINARY.getSlice(block, position).length();
+                    if (length != fixedType.length()) {
+                        throw new TrinoException(CONSTRAINT_VIOLATION, format("Value of length %s not allowed for %s column: %s", length, fixedType, field.name()));
+                    }
+                }
+            }
+            case StructType structType -> {
+                List<Block> fieldBlocks = getNullSuppressedRowFieldsFromBlock(block);
+                for (int i = 0; i < fieldBlocks.size(); i++) {
+                    checkFixedLength(structType.fields().get(i), fieldBlocks.get(i));
+                }
+            }
+            case ListType listType -> checkFixedLength(listType.fields().getFirst(), toColumnarArray(block).getElementsBlock());
+            case MapType mapType -> {
+                ColumnarMap map = toColumnarMap(block);
+                checkFixedLength(mapType.fields().get(0), map.getKeysBlock());
+                checkFixedLength(mapType.fields().get(1), map.getValuesBlock());
+            }
+            default -> throw new VerifyException("Unexpected type: " + field.type());
         }
     }
 
