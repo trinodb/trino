@@ -421,13 +421,15 @@ public class TrinoGlueCatalog
                         ConnectorViewDefinition definition = ViewReaderUtil.PrestoViewReader.decodeViewData(table.viewOriginalText());
                         unfilteredResult.add(RelationColumnsMetadata.forView(name, definition.getColumns()));
                     }
-                    else if (isRedirected.test(name)) {
-                        unfilteredResult.add(RelationColumnsMetadata.forRedirectedTable(name));
-                    }
                     else if (!isIcebergTable(tableParameters)) {
-                        // This can be e.g. Hive, Delta table, a Hive view, etc. Skip for columns listing
+                        if (isListedTableRedirected(name, table, isRedirected)) {
+                            unfilteredResult.add(RelationColumnsMetadata.forRedirectedTable(name));
+                        }
+                        // Otherwise this can be e.g. Hive, Delta table, a Hive view, etc. Skip for columns listing
                     }
                     else {
+                        // Iceberg tables are never redirected, see redirectTable. Checking it anyway
+                        // would fetch the table from Glue again and read its metadata file.
                         Optional<List<ColumnMetadata>> columnMetadata = getCachedColumnMetadata(table);
                         if (columnMetadata.isPresent()) {
                             unfilteredResult.add(RelationColumnsMetadata.forTable(name, columnMetadata.get()));
@@ -456,6 +458,14 @@ public class TrinoGlueCatalog
                                 .filter(commentMetadata -> availableNames.contains(commentMetadata.name())),
                         filteredResult.build().stream())
                 .iterator());
+    }
+
+    private boolean isListedTableRedirected(SchemaTableName name, Table table, Predicate<SchemaTableName> isRedirected)
+    {
+        // The redirection check looks the table up again, so let it reuse the listed table instead of calling Glue for every table
+        // potentially racy with invalidation, but TrinoGlueCatalog is session-scoped
+        uncheckedCacheGet(glueTableCache, name, () -> table);
+        return isRedirected.test(name);
     }
 
     private void getColumnsFromIcebergMetadata(
@@ -512,14 +522,18 @@ public class TrinoGlueCatalog
                         Optional<String> comment = ViewReaderUtil.PrestoViewReader.decodeViewData(table.viewOriginalText()).getComment();
                         unfilteredResult.add(RelationCommentMetadata.forRelation(name, comment));
                     }
-                    else if (isRedirected.test(name)) {
-                        unfilteredResult.add(RelationCommentMetadata.forRedirectedTable(name));
-                    }
                     else if (!isIcebergTable(tableParameters)) {
-                        // This can be e.g. Hive, Delta table, a Hive view, etc. Would be returned by listTables, so do not skip it
-                        unfilteredResult.add(RelationCommentMetadata.forRelation(name, Optional.empty()));
+                        if (isListedTableRedirected(name, table, isRedirected)) {
+                            unfilteredResult.add(RelationCommentMetadata.forRedirectedTable(name));
+                        }
+                        else {
+                            // This can be e.g. Hive, Delta table, a Hive view, etc. Would be returned by listTables, so do not skip it
+                            unfilteredResult.add(RelationCommentMetadata.forRelation(name, Optional.empty()));
+                        }
                     }
                     else {
+                        // Iceberg tables are never redirected, see redirectTable. Checking it anyway
+                        // would fetch the table from Glue again and read its metadata file.
                         String metadataLocation = tableParameters.get(METADATA_LOCATION_PROP);
                         String metadataValidForMetadata = tableParameters.get(TRINO_TABLE_METADATA_INFO_VALID_FOR);
                         boolean tableCommentWasCached = tableParameters.getOrDefault(TRINO_TABLE_COMMENT_CACHE_PREVENTED, "false").equals("false");

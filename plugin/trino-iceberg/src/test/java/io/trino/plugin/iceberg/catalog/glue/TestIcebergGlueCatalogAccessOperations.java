@@ -39,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
@@ -68,6 +69,7 @@ import static io.trino.plugin.iceberg.util.FileOperationUtils.FileType.fromFileP
 import static io.trino.testing.MultisetAssertions.assertMultisetsEqual;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.util.Objects.requireNonNull;
+import static java.util.stream.Collectors.joining;
 import static java.util.stream.Collectors.toCollection;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
@@ -582,6 +584,61 @@ public class TestIcebergGlueCatalogAccessOperations
             }
         }
         finally {
+            assertUpdate("DROP SCHEMA " + schemaName);
+        }
+    }
+
+    @Test
+    public void testBulkMetadataListingWithTableRedirection()
+    {
+        String schemaName = "test_listing_redirection_schema" + randomNameSuffix();
+        assertUpdate("CREATE SCHEMA " + schemaName);
+        int tables = MAX_PREFIXES_COUNT + 2;
+        try {
+            Session session = Session.builder(getSession())
+                    .setSchema(schemaName)
+                    .build();
+            for (int i = 0; i < tables; i++) {
+                assertUpdate(session, "CREATE TABLE test_listing_redirection" + i + "(id varchar, age integer)");
+            }
+
+            // Iceberg tables are never redirected, so enabling redirection must not add a Glue call or a metadata file read per listed table
+            Session redirectionSession = Session.builder(session)
+                    .setCatalogSessionProperty(session.getCatalog().orElseThrow(), "hive_catalog_name", "hive")
+                    .build();
+            assertInvocations(
+                    redirectionSession,
+                    "SELECT * FROM information_schema.columns WHERE table_schema = CURRENT_SCHEMA AND table_name LIKE 'test_listing_redirection%'",
+                    ImmutableMultiset.<GlueMetastoreMethod>builder()
+                            .add(GET_TABLES)
+                            .build(),
+                    ImmutableMultiset.of());
+            assertInvocations(
+                    redirectionSession,
+                    "SELECT * FROM system.metadata.table_comments WHERE schema_name = CURRENT_SCHEMA AND table_name LIKE 'test_listing_redirection%'",
+                    ImmutableMultiset.<GlueMetastoreMethod>builder()
+                            .add(GET_TABLES)
+                            .build(),
+                    ImmutableMultiset.of());
+
+            // The invocation counts would hold even if the listing lost tables, so verify the listed contents too
+            String expectedColumns = IntStream.range(0, tables)
+                    .mapToObj(i -> "('test_listing_redirection%s', 'id'), ('test_listing_redirection%s', 'age')".formatted(i, i))
+                    .collect(joining(", ", "VALUES ", ""));
+            assertThat(query(redirectionSession, "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = CURRENT_SCHEMA AND table_name LIKE 'test_listing_redirection%'"))
+                    .skippingTypesCheck()
+                    .matches(expectedColumns);
+            String expectedComments = IntStream.range(0, tables)
+                    .mapToObj(i -> "('test_listing_redirection%s', CAST(NULL AS varchar))".formatted(i))
+                    .collect(joining(", ", "VALUES ", ""));
+            assertThat(query(redirectionSession, "SELECT table_name, comment FROM system.metadata.table_comments WHERE schema_name = CURRENT_SCHEMA AND table_name LIKE 'test_listing_redirection%'"))
+                    .skippingTypesCheck()
+                    .matches(expectedComments);
+        }
+        finally {
+            for (int i = 0; i < tables; i++) {
+                assertUpdate("DROP TABLE IF EXISTS " + schemaName + ".test_listing_redirection" + i);
+            }
             assertUpdate("DROP SCHEMA " + schemaName);
         }
     }
