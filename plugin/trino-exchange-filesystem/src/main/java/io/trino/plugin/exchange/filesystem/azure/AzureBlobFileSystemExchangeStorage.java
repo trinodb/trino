@@ -65,6 +65,7 @@ import io.trino.plugin.exchange.filesystem.FileSystemExchangeConfig;
 import io.trino.plugin.exchange.filesystem.FileSystemExchangeStorage;
 import io.trino.plugin.exchange.filesystem.MetricsBuilder;
 import io.trino.plugin.exchange.filesystem.MetricsBuilder.CounterMetricBuilder;
+import jakarta.annotation.Nullable;
 import jakarta.annotation.PreDestroy;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -491,19 +492,23 @@ public class AzureBlobFileSystemExchangeStorage
         private final Queue<ExchangeSourceFile> sourceFiles;
         private final int blockSize;
         private final int bufferSize;
-        CounterMetricBuilder sourceFilesProcessedMetric;
+        private final CounterMetricBuilder sourceFilesProcessedMetric;
 
         @GuardedBy("this")
         private ExchangeSourceFile currentFile;
         @GuardedBy("this")
         private long fileOffset;
         @GuardedBy("this")
-        private SliceInput sliceInput;
+        private long remainingBytes;
+        @GuardedBy("this")
+        private SliceInput activeSliceInput;
+        @GuardedBy("this")
+        private Prefetch nextPrefetch;
         @GuardedBy("this")
         private int sliceSize = -1;
         private volatile boolean closed;
         private volatile long bufferRetainedSize;
-        private volatile ListenableFuture<Void> inProgressReadFuture = immediateVoidFuture();
+        private volatile ListenableFuture<Void> blocked = immediateVoidFuture();
 
         public AzureExchangeStorageReader(
                 BlobServiceAsyncClient blobServiceAsyncClient,
@@ -517,47 +522,59 @@ public class AzureBlobFileSystemExchangeStorage
             requireNonNull(metricsBuilder, "metricsBuilder is null");
             sourceFilesProcessedMetric = metricsBuilder.getCounterMetric(SOURCE_FILES_PROCESSED);
             this.blockSize = blockSize;
-            // Make sure buffer can accommodate at least one complete Slice, and keep reads aligned to block boundaries
+            // Leave room for block alignment: even with an unused tail, a non-final buffer
+            // holds at least one maximum-sized page, so no page needs more than two buffers.
             this.bufferSize = maxPageStorageSize + blockSize;
 
-            // Safe publication of S3ExchangeStorageReader is required as it's a mutable class
-            fillBuffer();
+            remainingBytes = this.sourceFiles.stream().mapToLong(ExchangeSourceFile::getFileSize).sum();
+            prefetch();
+            releaseActiveBuffer();
         }
 
         @Override
         public synchronized Slice read()
                 throws IOException
         {
-            if (closed || !inProgressReadFuture.isDone()) {
+            if (closed) {
                 return null;
             }
-
-            try {
-                getFutureValue(inProgressReadFuture);
-            }
-            catch (UncheckedIOException e) {
-                throw e.getCause();
-            }
-            catch (RuntimeException e) {
-                throw new IOException(e);
+            if (activeSliceInput == null) {
+                if (!prefetchReady()) {
+                    return null;
+                }
+                promotePrefetch();
             }
 
             if (sliceSize < 0) {
-                sliceSize = sliceInput.readInt();
-            }
-            Slice data = sliceInput.readSlice(sliceSize);
-
-            if (sliceInput.available() > Integer.BYTES) {
-                sliceSize = sliceInput.readInt();
-                if (sliceInput.available() < sliceSize) {
-                    fillBuffer();
+                if (activeSliceInput.available() >= Integer.BYTES) {
+                    sliceSize = activeSliceInput.readInt();
+                }
+                else {
+                    Slice header = readStraddlingSlice(Integer.BYTES);
+                    if (header == null) {
+                        return null;
+                    }
+                    sliceSize = header.getInt(0);
+                }
+                if (sliceSize < 0 || sliceSize > bufferSize - blockSize - Integer.BYTES) {
+                    throw new IOException("Invalid exchange slice size: " + sliceSize);
                 }
             }
-            else {
-                sliceSize = -1;
-                fillBuffer();
-            }
 
+            Slice data;
+            if (activeSliceInput.available() >= sliceSize) {
+                data = activeSliceInput.readSlice(sliceSize);
+            }
+            else {
+                data = readStraddlingSlice(sliceSize);
+                if (data == null) {
+                    return null;
+                }
+            }
+            sliceSize = -1;
+            if (activeSliceInput.available() == 0) {
+                releaseActiveBuffer();
+            }
             return data;
         }
 
@@ -565,7 +582,7 @@ public class AzureBlobFileSystemExchangeStorage
         public ListenableFuture<Void> isBlocked()
         {
             // rely on FileSystemExchangeSource implementation to wrap with nonCancellationPropagating
-            return inProgressReadFuture;
+            return blocked;
         }
 
         @Override
@@ -587,74 +604,149 @@ public class AzureBlobFileSystemExchangeStorage
                 return;
             }
             closed = true;
-
             currentFile = null;
-            sliceInput = null;
+            sourceFiles.clear();
+            activeSliceInput = null;
             bufferRetainedSize = 0;
-            inProgressReadFuture.cancel(true);
-            inProgressReadFuture = immediateVoidFuture(); // such that we don't retain reference to the buffer
+            blocked = immediateVoidFuture();
+            if (nextPrefetch != null) {
+                Prefetch prefetch = nextPrefetch;
+                nextPrefetch = null;
+                // Cancel the individual requests even if the aggregate has already failed.
+                prefetch.downloads().forEach(download -> download.cancel(true));
+            }
         }
 
         @GuardedBy("this")
-        private void fillBuffer()
+        private boolean prefetchReady()
+                throws IOException
         {
-            if (currentFile == null || fileOffset == currentFile.getFileSize()) {
-                currentFile = sourceFiles.poll();
-                if (currentFile == null) {
-                    close();
-                    return;
-                }
-                fileOffset = 0;
+            if (nextPrefetch == null) {
+                throw new IOException("Unexpected end of exchange data");
+            }
+            ListenableFuture<Void> ready = nextPrefetch.ready();
+            if (!ready.isDone()) {
+                blocked = ready;
+                return false;
+            }
+            try {
+                getFutureValue(ready);
+                return true;
+            }
+            catch (UncheckedIOException e) {
+                throw e.getCause();
+            }
+            catch (RuntimeException e) {
+                throw new IOException(e);
+            }
+        }
+
+        @Nullable
+        @GuardedBy("this")
+        private Slice readStraddlingSlice(int length)
+                throws IOException
+        {
+            if (!prefetchReady()) {
+                return null;
+            }
+            int prefixLength = activeSliceInput.available();
+            int suffixLength = length - prefixLength;
+            if (nextPrefetch.input().available() < suffixLength) {
+                throw new IOException("Unexpected end of exchange data");
             }
 
-            byte[] buffer = new byte[bufferSize];
+            Slice result;
+            if (prefixLength == 0) {
+                result = nextPrefetch.input().readSlice(length);
+            }
+            else {
+                result = Slices.allocate(length);
+                activeSliceInput.readBytes(result, 0, prefixLength);
+                nextPrefetch.input().readBytes(result, prefixLength, suffixLength);
+            }
+            promotePrefetch();
+            return result;
+        }
+
+        @GuardedBy("this")
+        private void promotePrefetch()
+        {
+            // Release the old buffer before allocating the next one. Only the active buffer
+            // and one prefetch are retained by the reader, even when a slice spans both.
+            activeSliceInput = nextPrefetch.input();
+            nextPrefetch = null;
+            bufferRetainedSize = activeSliceInput.getRetainedSize();
+            blocked = immediateVoidFuture();
+            prefetch();
+        }
+
+        @GuardedBy("this")
+        private void releaseActiveBuffer()
+        {
+            activeSliceInput = null;
+            if (nextPrefetch == null) {
+                close();
+                return;
+            }
+            bufferRetainedSize = nextPrefetch.input().getRetainedSize();
+            blocked = nextPrefetch.ready();
+        }
+
+        @GuardedBy("this")
+        private void prefetch()
+        {
+            if (remainingBytes == 0) {
+                return;
+            }
+
+            byte[] buffer = new byte[(int) min(bufferSize, remainingBytes)];
             int bufferFill = 0;
-            if (sliceInput != null) {
-                int length = sliceInput.available();
-                sliceInput.readBytes(buffer, 0, length);
-                bufferFill += length;
-            }
-
-            ImmutableList.Builder<ListenableFuture<Void>> downloadFutures = ImmutableList.builder();
-            while (true) {
-                long fileSize = currentFile.getFileSize();
-                // Make sure Azure Blob Storage read request byte ranges align with block sizes for best performance
-                int readableBlocks = (buffer.length - bufferFill) / blockSize;
-                if (readableBlocks == 0) {
-                    if (buffer.length - bufferFill >= fileSize - fileOffset) {
-                        readableBlocks = 1;
-                    }
-                    else {
-                        break;
-                    }
-                }
-
-                URI fileUri = currentFile.getFileUri();
-                BlockBlobAsyncClient blockBlobAsyncClient = blobServiceAsyncClient
-                        .getBlobContainerAsyncClient(getContainerName(fileUri))
-                        .getBlobAsyncClient(getPath(fileUri))
-                        .getBlockBlobAsyncClient();
-                for (int i = 0; i < readableBlocks && fileOffset < fileSize; ++i) {
-                    int length = (int) min(blockSize, fileSize - fileOffset);
-
-                    downloadFutures.add(download(blockBlobAsyncClient, fileUri, fileOffset, length, buffer, bufferFill));
-                    bufferFill += length;
-                    fileOffset += length;
-                }
-
-                if (fileOffset == fileSize) {
-                    sourceFilesProcessedMetric.increment();
-                    currentFile = sourceFiles.poll();
+            List<ListenableFuture<Void>> downloads = new ArrayList<>();
+            try {
+                while (bufferFill < buffer.length) {
                     if (currentFile == null) {
+                        currentFile = sourceFiles.remove();
+                        fileOffset = 0;
+                    }
+                    long fileSize = currentFile.getFileSize();
+                    if (fileOffset == fileSize) {
+                        sourceFilesProcessedMetric.increment();
+                        currentFile = null;
+                        continue;
+                    }
+
+                    // Leave space unused rather than splitting a block into unaligned requests.
+                    if (min(blockSize, fileSize - fileOffset) > buffer.length - bufferFill) {
                         break;
                     }
-                    fileOffset = 0;
+                    URI fileUri = currentFile.getFileUri();
+                    BlockBlobAsyncClient client = blobServiceAsyncClient
+                            .getBlobContainerAsyncClient(getContainerName(fileUri))
+                            .getBlobAsyncClient(getPath(fileUri))
+                            .getBlockBlobAsyncClient();
+                    while (fileOffset < fileSize) {
+                        int length = (int) min(blockSize, fileSize - fileOffset);
+                        if (length > buffer.length - bufferFill) {
+                            break;
+                        }
+                        downloads.add(download(client, fileUri, fileOffset, length, buffer, bufferFill));
+                        bufferFill += length;
+                        fileOffset += length;
+                    }
+                    if (fileOffset == fileSize) {
+                        sourceFilesProcessedMetric.increment();
+                        currentFile = null;
+                    }
                 }
             }
-
-            inProgressReadFuture = asVoid(Futures.allAsList(downloadFutures.build()));
-            sliceInput = Slices.wrappedBuffer(buffer, 0, bufferFill).getInput();
-            bufferRetainedSize = sliceInput.getRetainedSize();
+            catch (RuntimeException e) {
+                downloads.forEach(download -> download.cancel(true));
+                throw e;
+            }
+            remainingBytes -= bufferFill;
+            SliceInput input = Slices.wrappedBuffer(buffer, 0, bufferFill).getInput();
+            nextPrefetch = new Prefetch(input, asVoid(Futures.allAsList(downloads)), downloads);
+            bufferRetainedSize += input.getRetainedSize();
         }
 
         private static ListenableFuture<Void> download(BlockBlobAsyncClient client, URI fileUri, long fileOffset, int length, byte[] buffer, int bufferOffset)
@@ -682,6 +774,8 @@ public class AzureBlobFileSystemExchangeStorage
                         throw new UncheckedIOException(toReadFailure(failure, fileUri));
                     }, directExecutor());
         }
+
+        private record Prefetch(SliceInput input, ListenableFuture<Void> ready, List<ListenableFuture<Void>> downloads) {}
     }
 
     @VisibleForTesting
