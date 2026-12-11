@@ -22,16 +22,12 @@ import com.azure.storage.blob.BlobServiceAsyncClient;
 import com.azure.storage.blob.BlobServiceClientBuilder;
 import com.azure.storage.blob.models.BlobStorageException;
 import com.google.common.collect.ImmutableList;
-import io.airlift.slice.DynamicSliceOutput;
-import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.plugin.exchange.filesystem.ExchangeSourceFile;
+import io.trino.plugin.exchange.filesystem.ExchangeStorageReader;
 import io.trino.plugin.exchange.filesystem.MetricsBuilder;
-import io.trino.plugin.exchange.filesystem.azure.AzureBlobFileSystemExchangeStorage.AzureExchangeStorageReader;
 import io.trino.spi.exchange.ExchangeId;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -43,12 +39,15 @@ import java.nio.file.NoSuchFileException;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 
 import static com.azure.core.http.HttpHeaderName.CONTENT_LENGTH;
 import static com.azure.core.http.HttpHeaderName.CONTENT_RANGE;
+import static io.trino.plugin.exchange.filesystem.azure.AzureBlobFileSystemExchangeStorage.createBufferedReader;
 import static io.trino.plugin.exchange.filesystem.azure.AzureBlobFileSystemExchangeStorage.toReadFailure;
 import static java.net.HttpURLConnection.HTTP_PARTIAL;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -63,10 +62,96 @@ public class TestAzureBlobExchangeReadFailure
     private static final int MAX_PAGE_SIZE = 12;
 
     @Test
+    public void testReadsChunkedRange()
+            throws Exception
+    {
+        Flux<ByteBuffer> body = Flux.just(ByteBuffer.allocate(1), ByteBuffer.allocateDirect(BLOCK_SIZE - 1));
+        try (ExchangeStorageReader reader = createReaderWithBody(body)) {
+            reader.isBlocked().get(10, SECONDS);
+            assertThat(reader.read()).isEqualTo(Slices.EMPTY_SLICE);
+            assertThat(reader.isFinished()).isTrue();
+        }
+    }
+
+    @Test
+    public void testRejectsIncompleteRangeResponse()
+    {
+        try (ExchangeStorageReader reader = createReaderWithBody(Flux.just(ByteBuffer.allocate(BLOCK_SIZE - 1)))) {
+            assertThat(reader.isBlocked())
+                    .failsWithin(Duration.ofSeconds(10))
+                    .withThrowableOfType(ExecutionException.class);
+            assertThatThrownBy(reader::read)
+                    .isExactlyInstanceOf(IOException.class)
+                    .hasRootCauseMessage("Incomplete range response");
+        }
+    }
+
+    @Test
+    public void testRejectsOversizedRangeBeforeBodyCompletes()
+    {
+        CountDownLatch bodyCancelled = new CountDownLatch(1);
+        Flux<ByteBuffer> body = Flux.just(ByteBuffer.allocate(2), ByteBuffer.allocate(3))
+                .concatWith(Flux.never())
+                .doOnCancel(bodyCancelled::countDown);
+        try (ExchangeStorageReader reader = createReaderWithBody(body)) {
+            assertThat(reader.isBlocked())
+                    .failsWithin(Duration.ofSeconds(10))
+                    .withThrowableOfType(ExecutionException.class);
+            assertThatThrownBy(reader::read)
+                    .isExactlyInstanceOf(IOException.class)
+                    .hasRootCauseMessage("Too many bytes in range response");
+            assertThat(bodyCancelled.getCount()).isZero();
+        }
+    }
+
+    @Test
+    public void testCloseCancelsStreamingResponseBody()
+            throws InterruptedException
+    {
+        CountDownLatch bodyStarted = new CountDownLatch(1);
+        CountDownLatch bodyCancelled = new CountDownLatch(1);
+        Flux<ByteBuffer> body = Flux.just(ByteBuffer.allocate(1))
+                .concatWith(Flux.never())
+                .doOnNext(_ -> bodyStarted.countDown())
+                .doOnCancel(bodyCancelled::countDown);
+        try (ExchangeStorageReader reader = createReaderWithBody(body)) {
+            assertThat(bodyStarted.await(10, SECONDS)).isTrue();
+            assertThat(reader.isBlocked()).isNotDone();
+        }
+        assertThat(bodyCancelled.await(10, SECONDS)).isTrue();
+    }
+
+    @Test
+    public void testCloseCancelsPendingResponse()
+            throws InterruptedException
+    {
+        CountDownLatch responseRequested = new CountDownLatch(1);
+        CountDownLatch responseCancelled = new CountDownLatch(1);
+        try (ExchangeStorageReader reader = createReader(_ -> Mono.<HttpResponse>never()
+                .doOnSubscribe(_ -> responseRequested.countDown())
+                .doOnCancel(responseCancelled::countDown))) {
+            assertThat(responseRequested.await(10, SECONDS)).isTrue();
+            assertThat(reader.isBlocked()).isNotDone();
+        }
+        assertThat(responseCancelled.await(10, SECONDS)).isTrue();
+    }
+
+    private static ExchangeStorageReader createReaderWithBody(Flux<ByteBuffer> body)
+    {
+        return createReader(request -> Mono.just(new RangeResponse(request, body)));
+    }
+
+    private static ExchangeStorageReader createReader(HttpClient httpClient)
+    {
+        List<ExchangeSourceFile> files = ImmutableList.of(new ExchangeSourceFile(FILE, BLOCK_SIZE, EXCHANGE_ID, 0, 0));
+        return createBufferedReader(blobServiceClient(httpClient), files, new MetricsBuilder(), BLOCK_SIZE, MAX_PAGE_SIZE);
+    }
+
+    @Test
     public void testReaderMissingLastFileOfBufferFill()
     {
         // Both files fit into a single buffer fill, which consumes all source files before the requests complete
-        try (AzureExchangeStorageReader reader = createReader(LAST_FILE, 404)) {
+        try (ExchangeStorageReader reader = createReader(LAST_FILE, 404)) {
             // Azure client completes requests asynchronously
             assertThat(reader.isBlocked())
                     .failsWithin(Duration.ofSeconds(10))
@@ -80,7 +165,7 @@ public class TestAzureBlobExchangeReadFailure
     @Test
     public void testReaderMissingEarlierFileOfBufferFill()
     {
-        try (AzureExchangeStorageReader reader = createReader(FIRST_FILE, 404)) {
+        try (ExchangeStorageReader reader = createReader(FIRST_FILE, 404)) {
             // Azure client completes requests asynchronously
             assertThat(reader.isBlocked())
                     .failsWithin(Duration.ofSeconds(10))
@@ -94,7 +179,7 @@ public class TestAzureBlobExchangeReadFailure
     @Test
     public void testReaderOtherFailureStaysGeneric()
     {
-        try (AzureExchangeStorageReader reader = createReader(LAST_FILE, 403)) {
+        try (ExchangeStorageReader reader = createReader(LAST_FILE, 403)) {
             // Azure client completes requests asynchronously
             assertThat(reader.isBlocked())
                     .failsWithin(Duration.ofSeconds(10))
@@ -131,46 +216,17 @@ public class TestAzureBlobExchangeReadFailure
                 .hasCause(failure);
     }
 
-    @ParameterizedTest
-    @ValueSource(ints = {3, 5})
-    public void testRejectsWrongRangeBodyLength(int bodyLength)
-    {
-        Slice data = serialize(Slices.EMPTY_SLICE, Slices.EMPTY_SLICE);
-        BlobServiceAsyncClient client = blobServiceClient(request -> {
-            Range range = Range.fromRequest(FILE, request);
-            int length = range.start() == 0 ? bodyLength : BLOCK_SIZE;
-            return Mono.just(new RangeResponse(request, range, data.length(), Slices.allocate(length)));
-        });
-        try (AzureExchangeStorageReader reader = new AzureExchangeStorageReader(client, ImmutableList.of(new ExchangeSourceFile(FILE, data.length(), EXCHANGE_ID, 0, 0)), new MetricsBuilder(), BLOCK_SIZE, MAX_PAGE_SIZE)) {
-            assertThat(reader.isBlocked())
-                    .failsWithin(Duration.ofSeconds(10))
-                    .withThrowableOfType(ExecutionException.class);
-            String message = bodyLength < BLOCK_SIZE ? "Incomplete Azure range response" : "Too many bytes in Azure range response";
-            assertThatThrownBy(reader::read).isExactlyInstanceOf(IOException.class).hasRootCauseMessage(message);
-        }
-    }
-
-    private static Slice serialize(Slice... pages)
-    {
-        DynamicSliceOutput output = new DynamicSliceOutput(64);
-        for (Slice page : pages) {
-            output.appendInt(page.length());
-            output.appendBytes(page);
-        }
-        return output.slice();
-    }
-
     private static BlobStorageException blobStorageException(int statusCode)
     {
         return new BlobStorageException("storage failure", new StatusOnlyResponse(null, statusCode), null);
     }
 
-    private static AzureExchangeStorageReader createReader(URI failingFile, int statusCode)
+    private static ExchangeStorageReader createReader(URI failingFile, int statusCode)
     {
         List<ExchangeSourceFile> sourceFiles = ImmutableList.of(
                 new ExchangeSourceFile(FIRST_FILE, 16, EXCHANGE_ID, 0, 0),
                 new ExchangeSourceFile(LAST_FILE, 16, EXCHANGE_ID, 1, 0));
-        return new AzureExchangeStorageReader(blobServiceClient(failingFile, statusCode), sourceFiles, new MetricsBuilder(), 1024, 1024);
+        return createBufferedReader(blobServiceClient(failingFile, statusCode), sourceFiles, new MetricsBuilder(), 1024, 1024);
     }
 
     /**
@@ -197,32 +253,16 @@ public class TestAzureBlobExchangeReadFailure
                 .buildAsyncClient();
     }
 
-    private record Range(URI file, int start, int end)
-    {
-        public static Range fromRequest(URI file, HttpRequest request)
-        {
-            String[] range = request.getHeaders().getValue(HttpHeaderName.fromString("x-ms-range")).substring("bytes=".length()).split("-");
-            return new Range(file, Integer.parseInt(range[0]), Integer.parseInt(range[1]));
-        }
-
-        public int length()
-        {
-            return end - start + 1;
-        }
-    }
-
     private static class RangeResponse
             extends StatusOnlyResponse
     {
-        private final Range range;
-        private final int fileSize;
-        private final Slice body;
+        private final Flux<ByteBuffer> body;
 
-        public RangeResponse(HttpRequest request, Range range, int fileSize, Slice body)
+        public RangeResponse(HttpRequest request, Flux<ByteBuffer> body)
         {
             super(request, HTTP_PARTIAL);
-            this.range = range;
-            this.fileSize = fileSize;
+            assertThat(request.getHeaders().getValue(HttpHeaderName.fromString("x-ms-range")))
+                    .isEqualTo("bytes=0-" + (BLOCK_SIZE - 1));
             this.body = body;
         }
 
@@ -230,14 +270,14 @@ public class TestAzureBlobExchangeReadFailure
         public HttpHeaders getHeaders()
         {
             return new HttpHeaders()
-                    .set(CONTENT_LENGTH, Integer.toString(range.length()))
-                    .set(CONTENT_RANGE, "bytes %s-%s/%s".formatted(range.start(), range.end(), fileSize));
+                    .set(CONTENT_LENGTH, Integer.toString(BLOCK_SIZE))
+                    .set(CONTENT_RANGE, "bytes 0-%s/%s".formatted(BLOCK_SIZE - 1, BLOCK_SIZE));
         }
 
         @Override
         public Flux<ByteBuffer> getBody()
         {
-            return Flux.just(body.toByteBuffer());
+            return body;
         }
     }
 
