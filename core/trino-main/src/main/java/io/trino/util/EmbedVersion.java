@@ -14,10 +14,11 @@
 package io.trino.util;
 
 import com.google.inject.Inject;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.VersionEmbedder;
 
@@ -27,18 +28,18 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.BytecodeUtils.toJavaIdentifierString;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
+import static io.airlift.classfile.DescriptorUtils.classDesc;
+import static io.airlift.classfile.DescriptorUtils.methodType;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.util.CompilerUtils.defineNamedClass;
 import static io.trino.util.CompilerUtils.isClassDumpEnabled;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static io.trino.util.CompilerUtils.makeClassDesc;
+import static io.trino.util.CompilerUtils.toJavaIdentifierString;
 import static io.trino.util.Reflection.constructorMethodHandle;
 import static java.lang.String.format;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 
 public class EmbedVersion
@@ -64,7 +65,7 @@ public class EmbedVersion
         // two version strings can normalize to the same generated class name (e.g. through
         // non-identifier characters), so key the shared map on the normalized base name
         // rather than the raw version to avoid a duplicate class definition failure. The key
-        // omits the suffix makeClassName appends when class dumping is on, which is unique
+        // omits the suffix makeClassDesc appends when class dumping is on, which is unique
         // per call and would otherwise make every instance miss and leak a class pair.
         String classKey = toJavaIdentifierString(format("Trino_%s___Runnable", version));
         VersionClasses classes = CLASSES.computeIfAbsent(classKey, _ -> createClasses(version));
@@ -81,38 +82,41 @@ public class EmbedVersion
 
     private static Class<?> createWrapperClass(String baseClassName, Class<?> interfaceType, String methodName, Class<?> returnType)
     {
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName(baseClassName),
-                type(Object.class),
-                type(interfaceType));
+        ClassDefinition classDefinition = ClassDefinition.define(makeClassDesc(baseClassName))
+                .access(PUBLIC, FINAL)
+                .addInterface(interfaceType);
 
-        FieldDefinition field = classDefinition.declareField(a(PRIVATE, FINAL), "delegate", interfaceType);
+        FieldDefinition field = classDefinition.field("delegate", interfaceType)
+                .access(PRIVATE, FINAL)
+                .build();
 
-        Parameter parameter = arg("delegate", type(interfaceType));
-        MethodDefinition constructor = classDefinition.declareConstructor(a(PUBLIC), parameter);
-        constructor.getBody()
+        Parameter parameter = arg("delegate", interfaceType);
+        MethodDefinition constructor = classDefinition.constructor(parameter)
+                .access(PUBLIC);
+        constructor.body()
                 .comment("super();")
-                .append(constructor.getThis())
-                .invokeConstructor(Object.class)
-                .append(constructor.getThis())
-                .append(parameter)
-                .putField(field)
+                .invokeSuperConstructor()
+                .append(constructor.thisVariable().setField(field, parameter))
                 .ret();
 
-        MethodDefinition method = classDefinition.declareMethod(a(PUBLIC), methodName, type(returnType));
+        MethodDefinition method = classDefinition.method(methodName, returnType)
+                .access(PUBLIC);
         if (isClassDumpEnabled()) {
-            method.getBody().comment("delegate.%s();", methodName);
+            method.body().comment("delegate.%s();".formatted(methodName));
         }
-        method.getBody()
-                .append(method.getThis())
+        BytecodeExpression delegateCall = method.thisVariable()
                 .getField(field)
-                .invokeInterface(interfaceType, methodName, returnType)
-                .ret(returnType);
+                .invokeInterface(classDesc(interfaceType), methodName, methodType(returnType));
+        if (returnType == void.class) {
+            method.body().append(delegateCall).ret();
+        }
+        else {
+            method.body().ret(delegateCall);
+        }
 
         // defined as a named class: the version bearing name must stay visible in stack
         // traces, which hidden class frames are not
-        return defineNamedClass(classDefinition, interfaceType);
+        return defineNamedClass(classDefinition.build(), interfaceType);
     }
 
     @Override

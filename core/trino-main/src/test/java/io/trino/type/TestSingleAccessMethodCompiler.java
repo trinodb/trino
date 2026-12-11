@@ -14,8 +14,9 @@
 package io.trino.type;
 
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ByteVector;
 
+import java.lang.classfile.ClassFile;
+import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodType;
 import java.util.function.LongFunction;
 import java.util.function.LongUnaryOperator;
@@ -57,9 +58,8 @@ public class TestSingleAccessMethodCompiler
         assertThat(suggestedName.length()).isEqualTo(overflowingNameLength);
 
         // Ensure that symbol table entries are still limited to 65535 bytes
-        assertThatThrownBy(() -> new ByteVector().putUTF8(suggestedName))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessage("UTF8 string too large");
+        assertThatThrownBy(() -> ClassFile.of().build(ClassDesc.of("io.trino.$gen." + suggestedName), _ -> {}))
+                .isInstanceOf(IllegalArgumentException.class);
 
         // Class generation should succeed by truncating the class name
         LongUnaryOperator addOne = compileSingleAccessMethod(

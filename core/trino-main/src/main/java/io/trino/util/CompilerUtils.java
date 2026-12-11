@@ -13,18 +13,34 @@
  */
 package io.trino.util;
 
+import com.google.common.base.CharMatcher;
 import com.google.common.collect.ImmutableList;
 import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.DynamicClassLoader;
-import io.airlift.bytecode.MethodDefinition;
 import io.airlift.bytecode.ParameterizedType;
+import io.airlift.classfile.BytecodeExpressions;
+import io.airlift.classfile.ClassCompiler;
+import io.airlift.classfile.ClassModel;
+import io.airlift.classfile.CompilationException;
+import io.airlift.classfile.CompilationPolicy;
+import io.airlift.classfile.CompilationTarget;
+import io.airlift.classfile.CompiledClass;
+import io.airlift.classfile.CompiledUnit;
+import io.airlift.classfile.HiddenClassDefiner;
+import io.airlift.classfile.RuntimeData;
+import io.airlift.classfile.StandardClassDefiner;
+import io.airlift.classfile.tool.ClassFileDiagnostics;
 import io.airlift.log.Logger;
 import io.trino.spi.TrinoException;
 import org.objectweb.asm.LimitExceededException;
 import org.objectweb.asm.MethodTooLargeException;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.lang.classfile.constantpool.ConstantPoolException;
+import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodHandles.Lookup;
+import java.lang.reflect.AccessFlag;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
@@ -33,22 +49,16 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static com.google.common.base.Throwables.getCausalChain;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.STATIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.BytecodeUtils.toJavaIdentifierString;
-import static io.airlift.bytecode.ClassGenerator.classGenerator;
 import static io.airlift.bytecode.HiddenClassGenerator.hiddenClassGenerator;
-import static io.airlift.bytecode.ParameterizedType.type;
 import static io.airlift.bytecode.ParameterizedType.typeFromJavaClassName;
-import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
 import static java.time.ZoneOffset.UTC;
+import static java.util.Objects.requireNonNull;
 
 public final class CompilerUtils
 {
     private static final Logger log = Logger.get(CompilerUtils.class);
 
+    private static final CharMatcher NON_JAVA_IDENTIFIER_PART = CharMatcher.forPredicate(Character::isJavaIdentifierPart).negate();
     private static final AtomicLong CLASS_ID = new AtomicLong();
     private static final DateTimeFormatter TIMESTAMP_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss");
     private static final String PACKAGE_PREFIX = "io.trino.$gen.";
@@ -66,7 +76,7 @@ public final class CompilerUtils
 
     // A hidden class must be defined by a lookup whose class is in the same run-time package,
     // and a source file cannot be placed in io.trino.$gen, so generate an anchor class there
-    private static final Lookup GENERATED_CLASS_LOOKUP = createGeneratedClassLookup(new DynamicClassLoader(CompilerUtils.class.getClassLoader()));
+    private static final Lookup GENERATED_CLASS_LOOKUP = createGeneratedClassLookup(CompilerUtils.class.getClassLoader(), Optional.empty());
 
     // Generated classes that implement plugin interfaces (e.g. aggregation state classes) must
     // be defined by a lookup whose loader sees both the plugin and the engine classes. Anchors
@@ -76,25 +86,24 @@ public final class CompilerUtils
         @Override
         protected Lookup computeValue(Class<?> type)
         {
-            return createGeneratedClassLookup(new DynamicClassLoader(type.getClassLoader(), CompilerUtils.class.getClassLoader()));
+            return createGeneratedClassLookup(CompilerUtils.class.getClassLoader(), Optional.of(type.getClassLoader()));
         }
     };
 
     private CompilerUtils() {}
 
-    private static Lookup createGeneratedClassLookup(DynamicClassLoader classLoader)
+    private static Lookup createGeneratedClassLookup(ClassLoader parentClassLoader, Optional<ClassLoader> overrideClassLoader)
     {
-        ClassDefinition anchor = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                typeFromJavaClassName(PACKAGE_PREFIX + "GeneratedClassLookupAnchor"),
-                type(Object.class));
-        MethodDefinition lookupMethod = anchor.declareMethod(a(PUBLIC, STATIC), "lookup", type(Lookup.class));
-        // MethodHandles.lookup() is caller sensitive: invoked from the anchor, it returns
-        // a full-privilege lookup of the anchor class
-        lookupMethod.getBody()
-                .append(invokeStatic(MethodHandles.class, "lookup", Lookup.class).ret());
+        io.airlift.classfile.ClassDefinition anchor = io.airlift.classfile.ClassDefinition.define(ClassDesc.of(PACKAGE_PREFIX + "GeneratedClassLookupAnchor"))
+                .access(AccessFlag.PUBLIC, AccessFlag.FINAL);
+        anchor.method("lookup", Lookup.class)
+                .access(AccessFlag.PUBLIC, AccessFlag.STATIC)
+                .body()
+                .ret(BytecodeExpressions.invokeStatic(MethodHandles.class, "lookup", Lookup.class));
 
-        Class<?> anchorClass = classGenerator(classLoader).defineClass(anchor, Object.class);
+        StandardClassDefiner.Builder definerBuilder = StandardClassDefiner.builder(parentClassLoader);
+        overrideClassLoader.ifPresent(definerBuilder::overrideLoader);
+        Class<?> anchorClass = definerBuilder.build().defineClass(anchor.build());
         try {
             return (Lookup) anchorClass.getMethod("lookup").invoke(null);
         }
@@ -103,7 +112,48 @@ public final class CompilerUtils
         }
     }
 
+    public static String toJavaIdentifierString(String name)
+    {
+        return NON_JAVA_IDENTIFIER_PART.replaceFrom(name, '_');
+    }
+
+    public static Class<?> accessibleType(Class<?> type)
+    {
+        if (type.isPrimitive()) {
+            return type;
+        }
+        try {
+            if (Class.forName(type.getName(), false, CompilerUtils.class.getClassLoader()) == type) {
+                return type;
+            }
+        }
+        catch (ClassNotFoundException | LinkageError _) {
+            // fall through to Object.class
+        }
+        return Object.class;
+    }
+
+    public static ClassDesc makeClassDesc(String baseName, Optional<String> suffix)
+    {
+        return ClassDesc.of(makeFullClassName(baseName, suffix));
+    }
+
+    public static ClassDesc makeClassDesc(String baseName)
+    {
+        return makeClassDesc(baseName, Optional.empty());
+    }
+
     public static ParameterizedType makeClassName(String baseName, Optional<String> suffix)
+    {
+        return typeFromJavaClassName(makeFullClassName(baseName, suffix));
+    }
+
+    public static ParameterizedType makeClassName(String baseName)
+    {
+        return makeClassName(baseName, Optional.empty());
+    }
+
+    private static String makeFullClassName(String baseName, Optional<String> suffix)
     {
         String classNameSuffix = "";
         if (DUMP_CLASSES_DIRECTORY.isPresent()) {
@@ -118,12 +168,7 @@ public final class CompilerUtils
             baseName = baseName.substring(0, MAX_CLASS_NAME_LENGTH - addedNameLength);
         }
 
-        return typeFromJavaClassName(PACKAGE_PREFIX + toJavaIdentifierString(baseName + classNameSuffix));
-    }
-
-    public static ParameterizedType makeClassName(String baseName)
-    {
-        return makeClassName(baseName, Optional.empty());
+        return PACKAGE_PREFIX + toJavaIdentifierString(baseName + classNameSuffix);
     }
 
     /**
@@ -133,6 +178,24 @@ public final class CompilerUtils
      * process-lifetime generated class loader and can never unload, and a name can only be
      * defined once, so callers must memoize.
      */
+    public static <T> Class<? extends T> defineNamedClass(ClassModel classModel, Class<T> superType)
+    {
+        requireNonNull(classModel, "classModel is null");
+        requireNonNull(superType, "superType is null");
+        log.debug("Defining named class: %s", classModel.type().displayName());
+
+        CompiledClass compiled = ClassCompiler.forTarget(CompilationTarget.forClassLoader(GENERATED_CLASS_LOOKUP.lookupClass().getClassLoader()))
+                .compileClass(classModel);
+        byte[] bytecode = compiled.classfile();
+        dumpClassfile(bytecode);
+        try {
+            return GENERATED_CLASS_LOOKUP.defineClass(bytecode).asSubclass(superType);
+        }
+        catch (IllegalAccessException e) {
+            throw new RuntimeException("Failed to define class " + classModel.type().displayName(), e);
+        }
+    }
+
     public static <T> Class<? extends T> defineNamedClass(ClassDefinition classDefinition, Class<T> superType)
     {
         log.debug("Defining named class: %s", classDefinition.getName());
@@ -151,6 +214,108 @@ public final class CompilerUtils
     public static boolean isClassDumpEnabled()
     {
         return DUMP_CLASSES_DIRECTORY.isPresent();
+    }
+
+    /**
+     * Compiles a logical class model into a {@link CompiledUnit} targeting the generated hidden
+     * class lookup without defining it. The unit can be defined repeatedly with
+     * {@link #defineHiddenClassUnit}, supplying distinct class data for each definition.
+     */
+    public static CompiledUnit compileHiddenClassUnit(ClassModel classModel)
+    {
+        return compileHiddenClassUnit(classModel, CompilationPolicy.defaults());
+    }
+
+    static CompiledUnit compileHiddenClassUnit(ClassModel classModel, CompilationPolicy policy)
+    {
+        requireNonNull(classModel, "classModel is null");
+        requireNonNull(policy, "policy is null");
+        return ClassCompiler.forTarget(CompilationTarget.forLookup(GENERATED_CLASS_LOOKUP))
+                .policy(policy)
+                .compileUnit(classModel);
+    }
+
+    public static <T> Class<? extends T> defineHiddenClassUnit(CompiledUnit unit, Class<T> superType, Object classData)
+    {
+        requireNonNull(unit, "unit is null");
+        requireNonNull(superType, "superType is null");
+        requireNonNull(classData, "classData is null");
+        return HiddenClassDefiner.builder(GENERATED_CLASS_LOOKUP)
+                .runtimeData(RuntimeData.ofClassData(classData))
+                .build()
+                .defineUnit(unit)
+                .primaryClass(superType);
+    }
+
+    public static <T> Class<? extends T> defineHiddenClass(ClassModel classModel, Class<T> superType)
+    {
+        return defineHiddenClass(classModel, superType, GENERATED_CLASS_LOOKUP, Optional.empty());
+    }
+
+    public static <T> Class<? extends T> defineHiddenClass(ClassModel classModel, Class<T> superType, Class<?> accessedClass)
+    {
+        return defineHiddenClass(classModel, superType, lookupForAccessedClass(accessedClass), Optional.empty());
+    }
+
+    public static <T> Class<? extends T> defineHiddenClass(ClassModel classModel, Class<T> superType, Object classData)
+    {
+        requireNonNull(classData, "classData is null");
+        return defineHiddenClass(classModel, superType, GENERATED_CLASS_LOOKUP, Optional.of(classData));
+    }
+
+    public static <T> Class<? extends T> defineHiddenClass(ClassModel classModel, Class<T> superType, Class<?> accessedClass, Object classData)
+    {
+        requireNonNull(classData, "classData is null");
+        return defineHiddenClass(classModel, superType, lookupForAccessedClass(accessedClass), Optional.of(classData));
+    }
+
+    private static Lookup lookupForAccessedClass(Class<?> accessedClass)
+    {
+        requireNonNull(accessedClass, "accessedClass is null");
+        ClassLoader accessedLoader = accessedClass.getClassLoader();
+        if (accessedLoader != null && accessedLoader != CompilerUtils.class.getClassLoader()) {
+            return ACCESSIBLE_CLASS_LOOKUPS.get(accessedClass);
+        }
+        return GENERATED_CLASS_LOOKUP;
+    }
+
+    private static <T> Class<? extends T> defineHiddenClass(ClassModel classModel, Class<T> superType, Lookup lookup, Optional<Object> classData)
+    {
+        requireNonNull(classModel, "classModel is null");
+        requireNonNull(superType, "superType is null");
+        log.debug("Defining hidden class: %s", classModel.type().displayName());
+
+        HiddenClassDefiner.Builder definerBuilder = HiddenClassDefiner.builder(lookup);
+        classData.ifPresent(data -> definerBuilder.runtimeData(RuntimeData.ofClassData(data)));
+        HiddenClassDefiner definer = definerBuilder.build();
+
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget())
+                .compileUnit(classModel);
+        dumpCompiledUnit(unit);
+        return definer.defineUnit(unit).primaryClass(superType);
+    }
+
+    private static void dumpCompiledUnit(CompiledUnit unit)
+    {
+        if (DUMP_CLASSES_DIRECTORY.isEmpty()) {
+            return;
+        }
+        for (ClassDesc type : unit.definitionOrder()) {
+            dumpClassfile(unit.classfile(type));
+        }
+    }
+
+    private static void dumpClassfile(byte[] bytecode)
+    {
+        if (DUMP_CLASSES_DIRECTORY.isEmpty()) {
+            return;
+        }
+        try {
+            ClassFileDiagnostics.dump(DUMP_CLASSES_DIRECTORY.orElseThrow(), bytecode);
+        }
+        catch (IOException e) {
+            throw new UncheckedIOException("Failed to dump generated class file", e);
+        }
     }
 
     /**
@@ -179,7 +344,7 @@ public final class CompilerUtils
     /**
      * Defines the class as a hidden class with the call site bindings attached as class data.
      * The generated bytecode reads bindings back through {@code MethodHandles.classData}, so
-     * no {@link DynamicClassLoader} is created and the class unloads independently once it
+     * no dedicated classloader is created and the class unloads independently once it
      * becomes unreachable. The class must not be referenced by name from other classes.
      */
     public static <T> Class<? extends T> defineHiddenClass(ClassDefinition classDefinition, Class<T> superType, List<Object> classData)
@@ -194,22 +359,41 @@ public final class CompilerUtils
      */
     public static <T> Class<? extends T> defineHiddenClass(ClassDefinition classDefinition, Class<T> superType, Class<?> accessedClass, List<Object> classData)
     {
-        Lookup lookup = GENERATED_CLASS_LOOKUP;
-        ClassLoader accessedLoader = accessedClass.getClassLoader();
-        if (accessedLoader != null && accessedLoader != CompilerUtils.class.getClassLoader()) {
-            lookup = ACCESSIBLE_CLASS_LOOKUPS.get(accessedClass);
-        }
-        return defineHiddenClass(classDefinition, superType, lookup, classData);
+        return defineHiddenClass(classDefinition, superType, lookupForAccessedClass(accessedClass), classData);
     }
 
     /**
      * Returns whether bytecode generation failed because the generated code exceeds a class
-     * file or ASM limit, e.g. because the expression being compiled is too large or complex.
+     * file or compiler limit, e.g. because the expression being compiled is too large or complex.
      */
     public static boolean isCompilerLimitExceeded(Throwable throwable)
     {
-        return getCausalChain(throwable).stream()
-                .anyMatch(cause -> cause instanceof MethodTooLargeException || cause instanceof LimitExceededException);
+        List<Throwable> causalChain = getCausalChain(throwable);
+        boolean inClassfileCompilation = false;
+        for (Throwable cause : causalChain) {
+            if (cause instanceof MethodTooLargeException || cause instanceof LimitExceededException) {
+                return true;
+            }
+            if (cause instanceof CompilationException) {
+                inClassfileCompilation = true;
+                String message = cause.getMessage();
+                if (message != null && message.contains("above the configured hard limit")) {
+                    return true;
+                }
+            }
+            else if (inClassfileCompilation) {
+                if (cause instanceof ConstantPoolException) {
+                    return true;
+                }
+                if (cause instanceof IllegalArgumentException) {
+                    String message = cause.getMessage();
+                    if (message != null && (message.contains("out of range") || message.contains("too large"))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static <T> Class<? extends T> defineHiddenClass(ClassDefinition classDefinition, Class<T> superType, Lookup lookup, List<Object> classData)

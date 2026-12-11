@@ -14,17 +14,21 @@
 package io.trino.sql.gen;
 
 import com.google.common.collect.ImmutableMap;
-import io.airlift.bytecode.DynamicClassLoader;
+import com.google.common.collect.Sets;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static java.lang.String.format;
 import static java.lang.invoke.MethodHandles.lookup;
 import static java.lang.invoke.MethodHandles.privateLookupIn;
+import static java.util.Objects.requireNonNull;
 
 public final class IsolatedClass
 {
@@ -48,11 +52,12 @@ public final class IsolatedClass
     };
 
     public static <T> Class<? extends T> isolateClass(
-            DynamicClassLoader dynamicClassLoader,
+            ClassLoader parentClassLoader,
             Class<T> publicBaseClass,
             Class<? extends T> implementationClass,
             Class<?>... additionalClasses)
     {
+        requireNonNull(parentClassLoader, "parentClassLoader is null");
         ImmutableMap.Builder<String, byte[]> builder = ImmutableMap.builder();
         builder.put(implementationClass.getName(), BYTECODE.get(implementationClass));
         for (Class<?> additionalClass : additionalClasses) {
@@ -60,7 +65,8 @@ public final class IsolatedClass
         }
 
         // load classes into a private class loader
-        Map<String, Class<?>> isolatedClasses = dynamicClassLoader.defineClasses(builder.buildOrThrow());
+        IsolatedClassLoader isolatedClassLoader = new IsolatedClassLoader(parentClassLoader);
+        Map<String, Class<?>> isolatedClasses = isolatedClassLoader.defineClasses(builder.buildOrThrow());
         Class<?> isolatedClass = isolatedClasses.get(implementationClass.getName());
 
         // verify the isolated class
@@ -96,6 +102,83 @@ public final class IsolatedClass
         }
         catch (IllegalAccessException e) {
             throw new RuntimeException(format("Could not isolate class %s", implementationClass.getName()), e);
+        }
+    }
+
+    private static final class IsolatedClassLoader
+            extends ClassLoader
+    {
+        private final ConcurrentMap<String, byte[]> pendingClasses = new ConcurrentHashMap<>();
+
+        private IsolatedClassLoader(ClassLoader parentClassLoader)
+        {
+            super(parentClassLoader);
+        }
+
+        private Map<String, Class<?>> defineClasses(Map<String, byte[]> classes)
+        {
+            Set<String> conflicts = Sets.intersection(pendingClasses.keySet(), classes.keySet());
+            checkArgument(conflicts.isEmpty(), "The classes %s have already been defined", conflicts);
+
+            pendingClasses.putAll(classes);
+            try {
+                ImmutableMap.Builder<String, Class<?>> definedClasses = ImmutableMap.builder();
+                for (String name : classes.keySet()) {
+                    try {
+                        definedClasses.put(name, loadClass(name));
+                    }
+                    catch (ClassNotFoundException e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+                return definedClasses.buildOrThrow();
+            }
+            finally {
+                pendingClasses.keySet().removeAll(classes.keySet());
+            }
+        }
+
+        @Override
+        protected Class<?> findClass(String name)
+                throws ClassNotFoundException
+        {
+            byte[] bytecode = pendingClasses.get(name);
+            if (bytecode == null) {
+                throw new ClassNotFoundException(name);
+            }
+            return defineClass(name, bytecode, 0, bytecode.length);
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve)
+                throws ClassNotFoundException
+        {
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> loaded = findLoadedClass(name);
+                if (loaded != null) {
+                    if (resolve) {
+                        resolveClass(loaded);
+                    }
+                    return loaded;
+                }
+
+                try {
+                    Class<?> defined = findClass(name);
+                    if (resolve) {
+                        resolveClass(defined);
+                    }
+                    return defined;
+                }
+                catch (ClassNotFoundException ignored) {
+                    // fall through to parent class loader
+                }
+
+                Class<?> parentClass = getParent().loadClass(name);
+                if (resolve) {
+                    resolveClass(parentClass);
+                }
+                return parentClass;
+            }
         }
     }
 }

@@ -18,10 +18,17 @@ import io.airlift.bytecode.Access;
 import io.airlift.bytecode.MethodDefinition;
 import io.airlift.bytecode.ParameterizedType;
 import io.airlift.bytecode.expression.BytecodeExpression;
+import io.airlift.classfile.BytecodeExpressions;
 import org.objectweb.asm.Handle;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 
+import java.lang.constant.ClassDesc;
+import java.lang.constant.ConstantDescs;
+import java.lang.constant.DirectMethodHandleDesc;
+import java.lang.constant.DynamicCallSiteDesc;
+import java.lang.constant.MethodHandleDesc;
+import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.LambdaMetafactory;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -36,6 +43,8 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.bytecode.ParameterizedType.type;
 import static io.airlift.bytecode.expression.BytecodeExpressions.invokeDynamic;
+import static io.airlift.classfile.DescriptorUtils.classDesc;
+import static io.airlift.classfile.DescriptorUtils.methodType;
 import static io.trino.sql.gen.LambdaCapture.LAMBDA_CAPTURE_METHOD;
 import static org.objectweb.asm.Type.getMethodType;
 import static org.objectweb.asm.Type.getType;
@@ -43,6 +52,18 @@ import static org.objectweb.asm.Type.getType;
 public final class LambdaMetafactoryGenerator
 {
     private static final Method METAFACTORY;
+    private static final DirectMethodHandleDesc METAFACTORY_HANDLE = MethodHandleDesc.ofMethod(
+            DirectMethodHandleDesc.Kind.STATIC,
+            classDesc(LambdaMetafactory.class),
+            "metafactory",
+            MethodTypeDesc.of(
+                    ConstantDescs.CD_CallSite,
+                    ConstantDescs.CD_MethodHandles_Lookup,
+                    ConstantDescs.CD_String,
+                    ConstantDescs.CD_MethodType,
+                    ConstantDescs.CD_MethodType,
+                    ConstantDescs.CD_MethodHandle,
+                    ConstantDescs.CD_MethodType));
 
     static {
         try {
@@ -115,6 +136,61 @@ public final class LambdaMetafactoryGenerator
                 "build",
                 type(interfaceType),
                 additionalArguments);
+    }
+
+    public static <T> io.airlift.classfile.BytecodeExpression generateMetafactory(
+            Class<T> interfaceType,
+            io.airlift.classfile.MethodDefinition targetMethod,
+            List<io.airlift.classfile.BytecodeExpression> additionalArguments)
+    {
+        Method interfaceMethod = getSingleAbstractMethod(interfaceType);
+
+        // verify target method has signature of additionalArguments + interfaceMethod
+        List<ClassDesc> expectedTypes = new ArrayList<>();
+        if (targetMethod.isStatic()) {
+            additionalArguments.forEach(argument -> expectedTypes.add(argument.type()));
+        }
+        else {
+            checkArgument(!additionalArguments.isEmpty() && additionalArguments.getFirst().type().equals(targetMethod.declaringType()),
+                    "Expected first additional argument to be 'this' for non-static method");
+            additionalArguments
+                    .subList(1, additionalArguments.size())
+                    .forEach(argument -> expectedTypes.add(argument.type()));
+        }
+        Arrays.stream(interfaceMethod.getParameterTypes()).forEach(type -> expectedTypes.add(classDesc(type)));
+        checkArgument(expectedTypes.equals(targetMethod.methodType().parameterList()),
+                "Expected target method to have parameter types %s, but has %s",
+                expectedTypes,
+                targetMethod.methodType().parameterList());
+
+        MethodTypeDesc interfaceMethodType = methodType(interfaceMethod);
+        DirectMethodHandleDesc.Kind handleKind = targetMethod.isStatic()
+                ? DirectMethodHandleDesc.Kind.STATIC
+                : DirectMethodHandleDesc.Kind.VIRTUAL;
+        DirectMethodHandleDesc implMethodHandle = MethodHandleDesc.ofMethod(
+                handleKind,
+                targetMethod.declaringType(),
+                targetMethod.name(),
+                targetMethod.methodType());
+        MethodTypeDesc invokedType = MethodTypeDesc.of(
+                classDesc(interfaceType),
+                additionalArguments.stream()
+                        .map(io.airlift.classfile.BytecodeExpression::type)
+                        .collect(toImmutableList()));
+
+        // airlift/classfile rewrites LambdaMetafactory sites on hidden classes automatically,
+        // handling both static and instance implementation methods with JIT-inlineable adapters
+        DynamicCallSiteDesc callSiteDesc = DynamicCallSiteDesc.of(
+                METAFACTORY_HANDLE,
+                interfaceMethod.getName(),
+                invokedType,
+                interfaceMethodType,
+                implMethodHandle,
+                interfaceMethodType);
+
+        return BytecodeExpressions.invokeDynamic(
+                callSiteDesc,
+                additionalArguments.toArray(io.airlift.classfile.BytecodeExpression[]::new));
     }
 
     private static Type toMethodType(Method interfaceMethod)

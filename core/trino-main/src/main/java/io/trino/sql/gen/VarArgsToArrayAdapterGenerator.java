@@ -14,34 +14,31 @@
 package io.trino.sql.gen;
 
 import com.google.common.collect.ImmutableList;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.expression.BytecodeExpression;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.util.Reflection;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Array;
-import java.util.List;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.STATIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.newArray;
-import static io.airlift.bytecode.expression.BytecodeExpressions.newInstance;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.BytecodeExpressions.newArray;
+import static io.airlift.classfile.BytecodeExpressions.newInstance;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
-import static io.trino.sql.gen.BytecodeUtils.loadConstant;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static io.trino.util.CompilerUtils.makeClassDesc;
 import static io.trino.util.Failures.checkCondition;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.lang.reflect.AccessFlag.STATIC;
 import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
 
@@ -110,45 +107,47 @@ public final class VarArgsToArrayAdapterGenerator
         checkArgument(methodType.returnType() == returnType, "returnType does not match");
         checkArgument(methodType.parameterList().equals(ImmutableList.of(Object.class, javaArrayType)), "parameter types do not match");
 
-        CallSiteBinder callSiteBinder = new CallSiteBinder();
-        ClassDefinition classDefinition = new ClassDefinition(a(PUBLIC, FINAL), makeClassName("VarArgsToListAdapter"), type(Object.class));
-        classDefinition.declareDefaultConstructor(a(PRIVATE));
+        ClassDefinition classDefinition = ClassDefinition.define(makeClassDesc("VarArgsToListAdapter"))
+                .access(PUBLIC, FINAL);
+        classDefinition.defaultConstructor().access(PRIVATE);
 
         // generate userState constructor
-        MethodDefinition stateFactoryDefinition = classDefinition.declareMethod(a(PUBLIC, STATIC), "createState", type(VarArgsToArrayAdapterState.class));
-
-        stateFactoryDefinition.getBody()
+        MethodDefinition stateFactoryDefinition = classDefinition.method("createState", VarArgsToArrayAdapterState.class)
+                .access(PUBLIC, STATIC);
+        stateFactoryDefinition.body()
                 .comment("create userState for current instance")
-                .append(
-                        newInstance(
-                                VarArgsToArrayAdapterState.class,
-                                loadConstant(callSiteBinder, userStateFactory, MethodHandle.class).invoke("invokeExact", Object.class),
-                                newArray(type(javaArrayType), argsLength).cast(Object.class)).ret());
+                .ret(newInstance(
+                        VarArgsToArrayAdapterState.class,
+                        boundMethodHandle(userStateFactory.asType(MethodType.methodType(Object.class))).invoke(),
+                        newArray(javaArrayType, argsLength).cast(Object.class)));
 
         // generate adapter method
-        ImmutableList.Builder<Parameter> parameterListBuilder = ImmutableList.builder();
-        parameterListBuilder.add(arg("userState", VarArgsToArrayAdapterState.class));
+        Parameter[] parameters = new Parameter[argsLength + 1];
+        parameters[0] = arg("userState", VarArgsToArrayAdapterState.class);
         for (int i = 0; i < argsLength; i++) {
-            parameterListBuilder.add(arg("input_" + i, javaType));
-        }
-        List<Parameter> parameterList = parameterListBuilder.build();
-
-        MethodDefinition methodDefinition = classDefinition.declareMethod(a(PUBLIC, STATIC), "varArgsToArray", type(returnType), parameterList);
-        BytecodeBlock body = methodDefinition.getBody();
-
-        BytecodeExpression userState = parameterList.get(0).getField("userState", Object.class);
-        BytecodeExpression args = parameterList.get(0).getField("args", Object.class).cast(javaArrayType);
-        for (int i = 0; i < argsLength; i++) {
-            body.append(args.setElement(i, parameterList.get(i + 1)));
+            parameters[i + 1] = arg("input_" + i, javaType);
         }
 
-        body.append(
-                loadConstant(callSiteBinder, function, MethodHandle.class)
-                        .invoke("invokeExact", returnType, userState, args)
-                        .ret());
+        MethodDefinition methodDefinition = classDefinition.method("varArgsToArray", returnType, parameters)
+                .access(PUBLIC, STATIC);
+        CodeBlock.Builder body = methodDefinition.body();
+
+        BytecodeExpression userState = parameters[0].getField("userState", Object.class);
+        BytecodeExpression args = parameters[0].getField("args", Object.class).cast(javaArrayType);
+        for (int i = 0; i < argsLength; i++) {
+            body.append(args.setElement(i, parameters[i + 1]));
+        }
+
+        BytecodeExpression invocation = boundMethodHandle(function).invoke(userState, args);
+        if (returnType == void.class) {
+            body.append(invocation).ret();
+        }
+        else {
+            body.ret(invocation);
+        }
 
         // define class
-        Class<?> generatedClass = defineHiddenClass(classDefinition, Object.class, callSiteBinder.getClassData());
+        Class<?> generatedClass = defineHiddenClass(classDefinition.build(), Object.class);
         return new MethodHandleAndConstructor(
                 Reflection.methodHandle(
                         generatedClass,

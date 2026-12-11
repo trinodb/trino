@@ -13,13 +13,12 @@
  */
 package io.trino.sql.gen;
 
-import com.google.common.collect.ImmutableList;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.expression.BytecodeExpression;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
 
 import java.lang.invoke.CallSite;
 import java.lang.invoke.ConstantCallSite;
@@ -32,16 +31,14 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantClassDataAt;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static io.trino.util.CompilerUtils.makeClassDesc;
 import static java.lang.invoke.MethodType.methodType;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 
 public final class LambdaCapture
 {
@@ -102,7 +99,7 @@ public final class LambdaCapture
     /**
      * Generates a hidden class implementing the functional interface. Captured values are
      * stored in fields, and the interface method invokes the adapted implementation handle,
-     * which is attached as class data and loaded as a dynamic constant, so the JIT can
+     * which is attached as runtime data and loaded as a dynamic constant, so the JIT can
      * inline through it just like a metafactory proxy.
      */
     private static CallSite generateLambdaProxy(
@@ -121,46 +118,53 @@ public final class LambdaCapture
                 .appendParameterTypes(samMethodType.parameterList());
         MethodHandle adaptedImplMethod = implMethod.asType(adaptedType);
 
-        ClassDefinition proxy = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName(lambdaInterface.getSimpleName() + "Lambda"),
-                type(Object.class),
-                type(lambdaInterface));
+        ClassDefinition proxy = ClassDefinition.define(makeClassDesc(lambdaInterface.getSimpleName() + "Lambda"))
+                .access(PUBLIC, FINAL)
+                .addInterface(lambdaInterface);
 
         List<FieldDefinition> captureFields = new ArrayList<>();
-        List<Parameter> constructorParameters = new ArrayList<>();
+        Parameter[] constructorParameters = new Parameter[captureTypes.size()];
         for (int i = 0; i < captureTypes.size(); i++) {
-            captureFields.add(proxy.declareField(a(PRIVATE, FINAL), "capture_" + i, captureTypes.get(i)));
-            constructorParameters.add(arg("capture_" + i, captureTypes.get(i)));
+            captureFields.add(proxy.field("capture_" + i, captureTypes.get(i))
+                    .access(PRIVATE, FINAL)
+                    .build());
+            constructorParameters[i] = arg("capture_" + i, captureTypes.get(i));
         }
 
-        MethodDefinition constructor = proxy.declareConstructor(a(PUBLIC), constructorParameters);
-        BytecodeBlock constructorBody = constructor.getBody()
-                .append(constructor.getThis())
-                .invokeConstructor(Object.class);
+        MethodDefinition constructor = proxy.constructor(constructorParameters)
+                .access(PUBLIC);
+        CodeBlock.Builder constructorBody = constructor.body()
+                .invokeSuperConstructor();
         for (int i = 0; i < captureTypes.size(); i++) {
-            constructorBody.append(constructor.getThis().setField(captureFields.get(i), constructorParameters.get(i)));
+            constructorBody.append(constructor.thisVariable().setField(captureFields.get(i), constructorParameters[i]));
         }
         constructorBody.ret();
 
-        List<Parameter> methodParameters = new ArrayList<>();
+        Parameter[] methodParameters = new Parameter[samMethodType.parameterCount()];
         for (int i = 0; i < samMethodType.parameterCount(); i++) {
-            methodParameters.add(arg("argument_" + i, samMethodType.parameterType(i)));
+            methodParameters[i] = arg("argument_" + i, samMethodType.parameterType(i));
         }
-        MethodDefinition method = proxy.declareMethod(a(PUBLIC), name, type(samMethodType.returnType()), methodParameters);
+        MethodDefinition method = proxy.method(name, samMethodType.returnType(), methodParameters)
+                .access(PUBLIC);
 
-        ImmutableList.Builder<BytecodeExpression> invocationArguments = ImmutableList.builder();
+        BytecodeExpression[] invocationArguments = new BytecodeExpression[captureFields.size() + methodParameters.length];
+        int argIndex = 0;
         for (FieldDefinition captureField : captureFields) {
-            invocationArguments.add(method.getThis().getField(captureField));
+            invocationArguments[argIndex++] = method.thisVariable().getField(captureField);
         }
-        invocationArguments.addAll(methodParameters);
+        for (Parameter methodParameter : methodParameters) {
+            invocationArguments[argIndex++] = methodParameter;
+        }
 
-        method.getBody()
-                .append(constantClassDataAt(0, MethodHandle.class)
-                        .invoke("invokeExact", samMethodType.returnType(), invocationArguments.build())
-                        .ret());
+        BytecodeExpression invocation = boundMethodHandle(adaptedImplMethod).invoke(invocationArguments);
+        if (samMethodType.returnType() == void.class) {
+            method.body().append(invocation).ret();
+        }
+        else {
+            method.body().ret(invocation);
+        }
 
-        Class<?> proxyClass = defineHiddenClass(proxy, lambdaInterface, ImmutableList.of(adaptedImplMethod));
+        Class<?> proxyClass = defineHiddenClass(proxy.build(), lambdaInterface);
         MethodHandle constructorHandle = callerLookup.findConstructor(proxyClass, methodType(void.class, captureTypes));
         return new ConstantCallSite(constructorHandle.asType(type));
     }

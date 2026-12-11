@@ -13,31 +13,26 @@
  */
 package io.trino.util;
 
-import com.google.common.collect.ImmutableList;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.expression.BytecodeExpression;
-import io.trino.sql.gen.CallSiteBinder;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.SYNTHETIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.trino.sql.gen.BytecodeUtils.invoke;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static io.trino.util.CompilerUtils.makeClassDesc;
 import static java.lang.invoke.MethodType.methodType;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.lang.reflect.AccessFlag.SYNTHETIC;
 
 public final class SingleAccessMethodCompiler
 {
@@ -46,39 +41,36 @@ public final class SingleAccessMethodCompiler
     // Note: this currently only handles interfaces, and has no mechanism to declare generic types.
     public static <T> T compileSingleAccessMethod(String suggestedClassName, Class<T> interfaceType, MethodHandle methodHandle)
     {
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL, SYNTHETIC),
-                makeClassName(suggestedClassName),
-                type(Object.class),
-                type(interfaceType));
+        ClassDefinition classDefinition = ClassDefinition.define(makeClassDesc(suggestedClassName))
+                .access(PUBLIC, FINAL, SYNTHETIC)
+                .addInterface(interfaceType);
 
-        classDefinition.declareDefaultConstructor(a(PUBLIC));
+        classDefinition.defaultConstructor().access(PUBLIC);
 
         Method method = getSingleAbstractMethod(interfaceType);
         Class<?>[] parameterTypes = method.getParameterTypes();
         MethodHandle adaptedMethodHandle = methodHandle.asType(methodType(method.getReturnType(), parameterTypes));
 
-        List<Parameter> parameters = new ArrayList<>();
+        Parameter[] parameters = new Parameter[parameterTypes.length];
         for (int i = 0; i < parameterTypes.length; i++) {
-            parameters.add(arg("arg" + i, parameterTypes[i]));
+            parameters[i] = arg("arg" + i, parameterTypes[i]);
         }
 
-        MethodDefinition methodDefinition = classDefinition.declareMethod(
-                a(PUBLIC),
-                method.getName(),
-                type(method.getReturnType()),
-                parameters);
+        MethodDefinition methodDefinition = classDefinition.method(
+                        method.getName(),
+                        method.getReturnType(),
+                        parameters)
+                .access(PUBLIC);
 
-        CallSiteBinder callSiteBinder = new CallSiteBinder();
-        BytecodeExpression invocation = invoke(
-                callSiteBinder.bind(adaptedMethodHandle),
-                method.getName(),
-                ImmutableList.<BytecodeExpression>copyOf(parameters));
-        if (method.getReturnType() != void.class) {
-            invocation = invocation.ret();
+        BytecodeExpression invocation = boundMethodHandle(adaptedMethodHandle).invoke(parameters);
+        if (method.getReturnType() == void.class) {
+            methodDefinition.body().append(invocation).ret();
         }
-        methodDefinition.getBody().append(invocation);
-        Class<? extends T> newClass = defineHiddenClass(classDefinition, interfaceType, interfaceType, callSiteBinder.getClassData());
+        else {
+            methodDefinition.body().ret(invocation);
+        }
+
+        Class<? extends T> newClass = defineHiddenClass(classDefinition.build(), interfaceType, interfaceType);
         try {
             return newClass
                     .getDeclaredConstructor()
@@ -99,7 +91,7 @@ public final class SingleAccessMethodCompiler
         if (interfaceMethods.size() != 1) {
             throw new IllegalArgumentException(interfaceType.getSimpleName() + "  does not have a single abstract method");
         }
-        return interfaceMethods.get(0);
+        return interfaceMethods.getFirst();
     }
 
     private static boolean notJavaObjectMethod(Method method)
