@@ -23,6 +23,7 @@ import io.trino.spi.type.SqlTime;
 import io.trino.spi.type.SqlTimestamp;
 import io.trino.spi.type.SqlTimestampWithTimeZone;
 import io.trino.spi.type.SqlVarbinary;
+import io.trino.spi.variant.Header.PrimitiveType;
 import io.trino.spi.variant.Metadata;
 import io.trino.spi.variant.ObjectFieldIdValue;
 import io.trino.spi.variant.Variant;
@@ -55,6 +56,10 @@ import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.variant.Header.PrimitiveType.TIMESTAMP_NTZ_MICROS;
+import static io.trino.spi.variant.Header.PrimitiveType.TIMESTAMP_NTZ_NANOS;
+import static io.trino.spi.variant.Header.PrimitiveType.TIMESTAMP_UTC_MICROS;
+import static io.trino.spi.variant.Header.PrimitiveType.TIMESTAMP_UTC_NANOS;
 import static io.trino.spi.variant.VariantEncoder.encodeObject;
 import static io.trino.spi.variant.VariantEncoder.encodedObjectSize;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
@@ -670,6 +675,196 @@ class TestVariantOperators
         assertCastFromVariantThrows(Variant.ofTimestampMicrosNtz(Long.MAX_VALUE), "TIMESTAMP(5)")
                 .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
                 .hasMessage("Timestamp out of range");
+    }
+
+    @Test
+    void testCastWithTimestampNanosBoundariesAndFallback()
+    {
+        // In-range values
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2024-10-24 12:34:56.123456789'",
+                TIMESTAMP_NTZ_NANOS,
+                LocalDateTime.parse("2024-10-24T12:34:56.123456789"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1969-12-31 23:59:59.999999999'",
+                TIMESTAMP_NTZ_NANOS,
+                LocalDateTime.parse("1969-12-31T23:59:59.999999999"));
+
+        // Exact Long.MIN_VALUE and Long.MAX_VALUE nanos boundaries
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1677-09-21 00:12:43.145224192'",
+                TIMESTAMP_NTZ_NANOS,
+                LocalDateTime.parse("1677-09-21T00:12:43.145224192"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2262-04-11 23:47:16.854775807'",
+                TIMESTAMP_NTZ_NANOS,
+                LocalDateTime.parse("2262-04-11T23:47:16.854775807"));
+
+        // Picosecond rounding (TIMESTAMP(12)), including carry and boundary crossings
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2024-10-24 12:34:56.123456789499'",
+                TIMESTAMP_NTZ_NANOS,
+                LocalDateTime.parse("2024-10-24T12:34:56.123456789"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2024-10-24 12:34:56.123456789500'",
+                TIMESTAMP_NTZ_NANOS,
+                LocalDateTime.parse("2024-10-24T12:34:56.123456790"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2024-10-24 12:34:56.123999999500'",
+                TIMESTAMP_NTZ_NANOS,
+                LocalDateTime.parse("2024-10-24T12:34:56.124"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1677-09-21 00:12:43.145224191500'",
+                TIMESTAMP_NTZ_NANOS,
+                LocalDateTime.parse("1677-09-21T00:12:43.145224192"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2262-04-11 23:47:16.854775807500'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.parse("2262-04-11T23:47:16.854776"));
+
+        // 1 ns beyond Long.MIN_VALUE / Long.MAX_VALUE nanos
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1677-09-21 00:12:43.145224191'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.parse("1677-09-21T00:12:43.145224"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2262-04-11 23:47:16.854775808'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.parse("2262-04-11T23:47:16.854776"));
+
+        // Far-past and far-future sentinels (half-down, half-up, rollover, whole second)
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1600-01-01 00:00:00.123456789'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.parse("1600-01-01T00:00:00.123457"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.123456499'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.parse("9999-12-31T23:59:59.123456"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.123456500'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.parse("9999-12-31T23:59:59.123457"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.999999999'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.of(10_000, 1, 1, 0, 0));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.000000000'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.parse("9999-12-31T23:59:59"));
+
+        // Fallback values render with 6 fractional digits as VARCHAR
+        assertThat(assertions.expression("CAST(CAST(a AS VARIANT) AS VARCHAR)")
+                .binding("a", "TIMESTAMP '9999-12-31 23:59:59.123456789'"))
+                .isEqualTo("9999-12-31 23:59:59.123457");
+
+        // Top of signed 64-bit microsecond range
+        assertTimestampCastToVariant(
+                "TIMESTAMP '294247-01-10 04:00:54.775807499'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.of(294_247, 1, 10, 4, 0, 54, 775_807_000));
+        for (String literal : List.of(
+                "TIMESTAMP '294247-01-10 04:00:54.775807500'",
+                "TIMESTAMP '294247-01-10 04:00:54.775807999500'")) {
+            assertTrinoExceptionThrownBy(() -> assertions.expression("CAST(a AS VARIANT)")
+                    .binding("a", literal)
+                    .evaluate())
+                    .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                    .hasMessage("Timestamp out of range");
+            assertTrinoExceptionThrownBy(() -> assertions.expression("CAST(a AS VARIANT)")
+                    .binding("a", "ARRAY[%s]".formatted(literal))
+                    .evaluate())
+                    .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                    .hasMessage("Timestamp out of range");
+        }
+    }
+
+    @Test
+    void testCastWithTimestampWithTimeZoneNanosBoundariesAndFallback()
+    {
+        // In-range values
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2024-10-24 12:34:56.123456789 UTC'",
+                TIMESTAMP_UTC_NANOS,
+                Instant.parse("2024-10-24T12:34:56.123456789Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1969-12-31 23:59:59.999999999 UTC'",
+                TIMESTAMP_UTC_NANOS,
+                Instant.parse("1969-12-31T23:59:59.999999999Z"));
+
+        // Exact Long.MIN_VALUE and Long.MAX_VALUE nanos boundaries
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1677-09-21 00:12:43.145224192 UTC'",
+                TIMESTAMP_UTC_NANOS,
+                Instant.parse("1677-09-21T00:12:43.145224192Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2262-04-11 23:47:16.854775807 UTC'",
+                TIMESTAMP_UTC_NANOS,
+                Instant.parse("2262-04-11T23:47:16.854775807Z"));
+
+        // Picosecond rounding (TIMESTAMP(12) WITH TIME ZONE), including carry and boundary crossings
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2024-10-24 12:34:56.123456789499 UTC'",
+                TIMESTAMP_UTC_NANOS,
+                Instant.parse("2024-10-24T12:34:56.123456789Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2024-10-24 12:34:56.123456789500 UTC'",
+                TIMESTAMP_UTC_NANOS,
+                Instant.parse("2024-10-24T12:34:56.123456790Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2024-10-24 12:34:56.123999999500 UTC'",
+                TIMESTAMP_UTC_NANOS,
+                Instant.parse("2024-10-24T12:34:56.124Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1677-09-21 00:12:43.145224191500 UTC'",
+                TIMESTAMP_UTC_NANOS,
+                Instant.parse("1677-09-21T00:12:43.145224192Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2262-04-11 23:47:16.854775807500 UTC'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("2262-04-11T23:47:16.854776Z"));
+
+        // 1 ns beyond Long.MIN_VALUE / Long.MAX_VALUE nanos
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1677-09-21 00:12:43.145224191 UTC'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("1677-09-21T00:12:43.145224Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2262-04-11 23:47:16.854775808 UTC'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("2262-04-11T23:47:16.854776Z"));
+
+        // Far-past and far-future sentinels (half-down, half-up, rollover, whole second, offset)
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1600-01-01 00:00:00.123456789 UTC'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("1600-01-01T00:00:00.123457Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.123456499 UTC'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("9999-12-31T23:59:59.123456Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.123456500 UTC'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("9999-12-31T23:59:59.123457Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.999999999 UTC'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("+10000-01-01T00:00:00Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.000000000 UTC'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("9999-12-31T23:59:59Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.123456789 +02:00'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("9999-12-31T21:59:59.123457Z"));
+
+        // Fallback values render with 6 fractional digits as VARCHAR
+        assertThat(assertions.expression("CAST(CAST(a AS VARIANT) AS VARCHAR)")
+                .binding("a", "TIMESTAMP '9999-12-31 23:59:59.123456789 UTC'"))
+                .isEqualTo("9999-12-31 23:59:59.123457 UTC");
     }
 
     @Test
@@ -1606,6 +1801,23 @@ class TestVariantOperators
                             MAP(ARRAY[CAST(1 AS VARIANT), CAST(2 AS VARIANT)], ARRAY[BIGINT '2', BIGINT '1']),
                             MAP(ARRAY[CAST('three' AS VARIANT)], ARRAY[BIGINT '2'])
                         """);
+    }
+
+    private void assertTimestampCastToVariant(String sqlLiteral, PrimitiveType expectedType, Object expectedValue)
+    {
+        assertCastToVariant(sqlLiteral, expectedValue);
+
+        assertThat(assertions.expression("CAST(a AS VARIANT)")
+                .binding("a", sqlLiteral))
+                .asInstanceOf(type(Variant.class))
+                .extracting(Variant::primitiveType)
+                .isEqualTo(expectedType);
+
+        assertThat(assertions.expression("CAST(a AS VARIANT)")
+                .binding("a", "ARRAY[%s]".formatted(sqlLiteral)))
+                .asInstanceOf(type(Variant.class))
+                .extracting(variant -> variant.getArrayElement(0).primitiveType())
+                .isEqualTo(expectedType);
     }
 
     private void assertCastToVariant(String sqlLiteral, Object expected)

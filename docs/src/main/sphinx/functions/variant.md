@@ -108,6 +108,12 @@ The following SQL types can be cast to `VARIANT`:
 * `JSON`
 * `VARIANT`
 
+`TIMESTAMP(p)` and `TIMESTAMP(p) WITH TIME ZONE` values with precision greater
+than `6` are stored with nanosecond precision when they fall within the signed
+64-bit nanosecond range (roughly years 1677 to 2262). Values outside that range
+are stored with microsecond precision (rounded half-up), so casting them to
+`VARCHAR` or `JSON` renders 6 fractional digits instead of 9.
+
 ### Container types
 
 * `ARRAY`

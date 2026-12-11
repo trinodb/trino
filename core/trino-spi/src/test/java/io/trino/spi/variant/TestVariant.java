@@ -515,6 +515,15 @@ class TestVariant
 
         assertThat(Variant.ofTimestampMicrosNtz(1625079045123456L)).isNotEqualTo(Variant.ofTimestampMicrosNtz(1625079045123457L));
         assertThat(Variant.ofTimestampMicrosNtz(1625079045123456L).longHashCode()).isNotEqualTo(Variant.ofTimestampMicrosNtz(1625079045123457L).longHashCode());
+
+        assertThatThrownBy(() -> Variant.ofTimestampMicrosUtc(Instant.MAX))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatThrownBy(() -> Variant.ofTimestampMicrosUtc(Instant.MIN))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatThrownBy(() -> Variant.ofTimestampMicrosNtz(LocalDateTime.MAX))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatThrownBy(() -> Variant.ofTimestampMicrosNtz(LocalDateTime.MIN))
+                .isInstanceOf(ArithmeticException.class);
     }
 
     @Test
@@ -564,6 +573,14 @@ class TestVariant
         assertThatThrownBy(() -> Variant.ofTimestampNanosUtc(Instant.MAX))
                 .isInstanceOf(ArithmeticException.class);
         assertThatThrownBy(() -> Variant.ofTimestampNanosUtc(Instant.MIN))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatThrownBy(() -> Variant.ofTimestampNanosUtc(Instant.parse("9999-12-31T23:59:59Z")))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatThrownBy(() -> Variant.ofTimestampNanosNtz(LocalDateTime.MAX))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatThrownBy(() -> Variant.ofTimestampNanosNtz(LocalDateTime.MIN))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatThrownBy(() -> Variant.ofTimestampNanosNtz(LocalDateTime.parse("9999-12-31T23:59:59")))
                 .isInstanceOf(ArithmeticException.class);
     }
 
@@ -1255,6 +1272,81 @@ class TestVariant
         Slice binary = wrappedBuffer(new byte[] {0x01, 0x02, 0x03});
         assertThat(Variant.fromObject(binary).toObject()).isEqualTo(binary);
         assertThat(Variant.fromObject(binary.getBytes()).toObject()).isEqualTo(binary);
+    }
+
+    @Test
+    void testFromObjectTimestampNanosOverflow()
+    {
+        // Exact Long.MIN_VALUE and Long.MAX_VALUE nanos boundaries
+        Instant minInstant = Instant.parse("1677-09-21T00:12:43.145224192Z");
+        Variant minInstantVariant = Variant.fromObject(minInstant);
+        assertThat(minInstantVariant.primitiveType()).isEqualTo(Header.PrimitiveType.TIMESTAMP_UTC_NANOS);
+        assertThat(minInstantVariant.getTimestampNanos()).isEqualTo(Long.MIN_VALUE);
+        assertThat(minInstantVariant.toObject()).isEqualTo(minInstant);
+
+        Instant maxInstant = Instant.parse("2262-04-11T23:47:16.854775807Z");
+        Variant maxInstantVariant = Variant.fromObject(maxInstant);
+        assertThat(maxInstantVariant.primitiveType()).isEqualTo(Header.PrimitiveType.TIMESTAMP_UTC_NANOS);
+        assertThat(maxInstantVariant.getTimestampNanos()).isEqualTo(Long.MAX_VALUE);
+        assertThat(maxInstantVariant.toObject()).isEqualTo(maxInstant);
+
+        LocalDateTime minDateTime = LocalDateTime.parse("1677-09-21T00:12:43.145224192");
+        Variant minDateTimeVariant = Variant.fromObject(minDateTime);
+        assertThat(minDateTimeVariant.primitiveType()).isEqualTo(Header.PrimitiveType.TIMESTAMP_NTZ_NANOS);
+        assertThat(minDateTimeVariant.getTimestampNanos()).isEqualTo(Long.MIN_VALUE);
+        assertThat(minDateTimeVariant.toObject()).isEqualTo(minDateTime);
+
+        LocalDateTime maxDateTime = LocalDateTime.parse("2262-04-11T23:47:16.854775807");
+        Variant maxDateTimeVariant = Variant.fromObject(maxDateTime);
+        assertThat(maxDateTimeVariant.primitiveType()).isEqualTo(Header.PrimitiveType.TIMESTAMP_NTZ_NANOS);
+        assertThat(maxDateTimeVariant.getTimestampNanos()).isEqualTo(Long.MAX_VALUE);
+        assertThat(maxDateTimeVariant.toObject()).isEqualTo(maxDateTime);
+
+        // 1 ns beyond Long.MIN_VALUE / Long.MAX_VALUE nanos
+        Variant belowMinInstant = Variant.fromObject(Instant.parse("1677-09-21T00:12:43.145224191Z"));
+        assertThat(belowMinInstant.primitiveType()).isEqualTo(Header.PrimitiveType.TIMESTAMP_UTC_MICROS);
+        assertThat(belowMinInstant.toObject()).isEqualTo(Instant.parse("1677-09-21T00:12:43.145224Z"));
+
+        Variant aboveMaxInstant = Variant.fromObject(Instant.parse("2262-04-11T23:47:16.854775808Z"));
+        assertThat(aboveMaxInstant.primitiveType()).isEqualTo(Header.PrimitiveType.TIMESTAMP_UTC_MICROS);
+        assertThat(aboveMaxInstant.toObject()).isEqualTo(Instant.parse("2262-04-11T23:47:16.854776Z"));
+
+        Variant belowMinDateTime = Variant.fromObject(LocalDateTime.parse("1677-09-21T00:12:43.145224191"));
+        assertThat(belowMinDateTime.primitiveType()).isEqualTo(Header.PrimitiveType.TIMESTAMP_NTZ_MICROS);
+        assertThat(belowMinDateTime.toObject()).isEqualTo(LocalDateTime.parse("1677-09-21T00:12:43.145224"));
+
+        Variant aboveMaxDateTime = Variant.fromObject(LocalDateTime.parse("2262-04-11T23:47:16.854775808"));
+        assertThat(aboveMaxDateTime.primitiveType()).isEqualTo(Header.PrimitiveType.TIMESTAMP_NTZ_MICROS);
+        assertThat(aboveMaxDateTime.toObject()).isEqualTo(LocalDateTime.parse("2262-04-11T23:47:16.854776"));
+
+        // Far-future sentinels (including toObject -> fromObject round-trip and rollover)
+        Variant year9999Ntz = Variant.ofTimestampMicrosNtz(LocalDateTime.parse("9999-12-31T23:59:59"));
+        assertThat(Variant.fromObject(year9999Ntz.toObject())).isEqualTo(year9999Ntz);
+
+        Variant year9999Utc = Variant.ofTimestampMicrosUtc(Instant.parse("9999-12-31T23:59:59Z"));
+        assertThat(Variant.fromObject(year9999Utc.toObject())).isEqualTo(year9999Utc);
+
+        Variant roundedNtz = Variant.fromObject(LocalDateTime.parse("9999-12-31T23:59:59.123456789"));
+        assertThat(roundedNtz.primitiveType()).isEqualTo(Header.PrimitiveType.TIMESTAMP_NTZ_MICROS);
+        assertThat(roundedNtz.toObject()).isEqualTo(LocalDateTime.parse("9999-12-31T23:59:59.123457"));
+
+        Variant rolloverNtz = Variant.fromObject(LocalDateTime.parse("9999-12-31T23:59:59.999999999"));
+        assertThat(rolloverNtz.primitiveType()).isEqualTo(Header.PrimitiveType.TIMESTAMP_NTZ_MICROS);
+        assertThat(rolloverNtz.toObject()).isEqualTo(LocalDateTime.of(10_000, 1, 1, 0, 0));
+
+        Variant rolloverUtc = Variant.fromObject(Instant.parse("9999-12-31T23:59:59.999999999Z"));
+        assertThat(rolloverUtc.primitiveType()).isEqualTo(Header.PrimitiveType.TIMESTAMP_UTC_MICROS);
+        assertThat(rolloverUtc.toObject()).isEqualTo(Instant.parse("+10000-01-01T00:00:00Z"));
+
+        // Beyond signed 64-bit microseconds
+        assertThatThrownBy(() -> Variant.fromObject(Instant.MAX))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatThrownBy(() -> Variant.fromObject(Instant.MIN))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatThrownBy(() -> Variant.fromObject(LocalDateTime.MAX))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatThrownBy(() -> Variant.fromObject(LocalDateTime.MIN))
+                .isInstanceOf(ArithmeticException.class);
     }
 
     @Test

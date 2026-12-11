@@ -14,6 +14,7 @@
 package io.trino.util.variant;
 
 import io.airlift.slice.Slice;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.type.BigintType;
@@ -40,12 +41,19 @@ import io.trino.type.UnknownType;
 
 import java.util.Optional;
 
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
+import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
+import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
+import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
+import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
+import static io.trino.spi.type.Timestamps.roundDiv;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.UuidType.UUID;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_BOOLEAN_SIZE;
@@ -78,6 +86,9 @@ import static io.trino.spi.variant.VariantEncoder.encodeString;
 import static io.trino.spi.variant.VariantEncoder.encodeUuid;
 import static io.trino.spi.variant.VariantEncoder.encodedBinarySize;
 import static io.trino.spi.variant.VariantEncoder.encodedStringSize;
+import static java.lang.Math.addExact;
+import static java.lang.Math.floorDiv;
+import static java.lang.Math.floorMod;
 import static java.lang.Math.multiplyExact;
 
 /// Encodes a primitive value directly from a block into a variant Slice.
@@ -85,6 +96,8 @@ import static java.lang.Math.multiplyExact;
 /// PlannedValue objects that would be required to retain the Block and position.
 /// Because of this efficiency advantage, this class should be used in preference
 /// to VariantWriter wherever possible.
+/// The static long timestamp encoders are also shared with the scalar casts in
+/// VariantOperators.
 abstract class PrimitiveVariantEncoder
 {
     static Optional<PrimitiveVariantEncoder> create(Type type)
@@ -362,10 +375,7 @@ abstract class PrimitiveVariantEncoder
         public int writeNonNull(Block block, int position, Slice out, int offset)
         {
             LongTimestamp timestamp = (LongTimestamp) type.getObject(block, position);
-            long nanosFromMicros = multiplyExact(timestamp.getEpochMicros(), 1_000L);
-            long extraNanos = timestamp.getPicosOfMicro() / 1_000; // 1000 ps = 1 ns
-            long nanos = Math.addExact(nanosFromMicros, extraNanos);
-            return VariantEncoder.encodeTimestampNanosNtz(nanos, out, offset);
+            return encodeLongTimestamp(timestamp, out, offset);
         }
     }
 
@@ -402,18 +412,7 @@ abstract class PrimitiveVariantEncoder
         public int writeNonNull(Block block, int position, Slice out, int offset)
         {
             LongTimestampWithTimeZone timestamp = (LongTimestampWithTimeZone) type.getObject(block, position);
-
-            if (type.getPrecision() <= 6) {
-                long millisFromMillis = multiplyExact(timestamp.getEpochMillis(), 1000L);
-                int extraMillis = timestamp.getPicosOfMilli() / 1_000_000;
-                long epochMicros = Math.addExact(millisFromMillis, extraMillis);
-                return VariantEncoder.encodeTimestampMicrosUtc(epochMicros, out, offset);
-            }
-
-            long nanosFromMillis = multiplyExact(timestamp.getEpochMillis(), 1_000_000L);
-            int extraNanos = timestamp.getPicosOfMilli() / 1_000;
-            long nanos = Math.addExact(nanosFromMillis, extraNanos);
-            return VariantEncoder.encodeTimestampNanosUtc(nanos, out, offset);
+            return encodeLongTimestampWithTimeZone(type.getPrecision(), timestamp, out, offset);
         }
     }
 
@@ -468,6 +467,84 @@ abstract class PrimitiveVariantEncoder
         {
             return encodeBinary(getSlice(block, position), out, offset);
         }
+    }
+
+    static int encodeLongTimestamp(LongTimestamp timestamp, Slice out, int offset)
+    {
+        long epochMicros = timestamp.getEpochMicros();
+        int nanosOfMicro = roundDiv(timestamp.getPicosOfMicro(), PICOSECONDS_PER_NANOSECOND);
+        if (nanosOfMicro == NANOSECONDS_PER_MICROSECOND) {
+            if (epochMicros == Long.MAX_VALUE) {
+                return VariantEncoder.encodeTimestampMicrosNtz(roundToEpochMicros(timestamp), out, offset);
+            }
+            epochMicros++;
+            nanosOfMicro = 0;
+        }
+        if (!fitsInEpochNanos(epochMicros, nanosOfMicro, NANOSECONDS_PER_MICROSECOND)) {
+            // Signed 64-bit epoch nanoseconds only span 1677-09-21 to 2262-04-11; fall back to
+            // microsecond precision rounded half-up (matching CAST to TIMESTAMP(6)) for values outside that range.
+            return VariantEncoder.encodeTimestampMicrosNtz(roundToEpochMicros(timestamp), out, offset);
+        }
+
+        // The product can wrap at the Long.MIN_VALUE boundary, but the two's complement sum is exact because fitsInEpochNanos passed.
+        long nanos = epochMicros * NANOSECONDS_PER_MICROSECOND + nanosOfMicro;
+        return VariantEncoder.encodeTimestampNanosNtz(nanos, out, offset);
+    }
+
+    static int encodeLongTimestampWithTimeZone(int precision, LongTimestampWithTimeZone timestamp, Slice out, int offset)
+    {
+        if (precision <= 6) {
+            return VariantEncoder.encodeTimestampMicrosUtc(roundToEpochMicros(timestamp), out, offset);
+        }
+
+        long epochMillis = timestamp.getEpochMillis();
+        int nanosOfMilli = roundDiv(timestamp.getPicosOfMilli(), PICOSECONDS_PER_NANOSECOND);
+        if (nanosOfMilli == NANOSECONDS_PER_MILLISECOND) {
+            epochMillis++;
+            nanosOfMilli = 0;
+        }
+        if (!fitsInEpochNanos(epochMillis, nanosOfMilli, NANOSECONDS_PER_MILLISECOND)) {
+            // Signed 64-bit epoch nanoseconds only span 1677-09-21 to 2262-04-11; fall back to
+            // microsecond precision rounded half-up (matching CAST to TIMESTAMP(6) WITH TIME ZONE) for values outside that range.
+            return VariantEncoder.encodeTimestampMicrosUtc(roundToEpochMicros(timestamp), out, offset);
+        }
+
+        // The product can wrap at the Long.MIN_VALUE boundary, but the two's complement sum is exact because fitsInEpochNanos passed.
+        long nanos = epochMillis * NANOSECONDS_PER_MILLISECOND + nanosOfMilli;
+        return VariantEncoder.encodeTimestampNanosUtc(nanos, out, offset);
+    }
+
+    private static boolean fitsInEpochNanos(long epochUnits, int nanosOfUnit, int nanosPerUnit)
+    {
+        long minEpochUnits = floorDiv(Long.MIN_VALUE, nanosPerUnit);
+        long maxEpochUnits = floorDiv(Long.MAX_VALUE, nanosPerUnit);
+        if (epochUnits < minEpochUnits || epochUnits > maxEpochUnits) {
+            return false;
+        }
+        if (epochUnits == minEpochUnits) {
+            return nanosOfUnit >= floorMod(Long.MIN_VALUE, nanosPerUnit);
+        }
+        if (epochUnits == maxEpochUnits) {
+            return nanosOfUnit <= floorMod(Long.MAX_VALUE, nanosPerUnit);
+        }
+        return true;
+    }
+
+    private static long roundToEpochMicros(LongTimestamp timestamp)
+    {
+        try {
+            return addExact(timestamp.getEpochMicros(), roundDiv(timestamp.getPicosOfMicro(), PICOSECONDS_PER_MICROSECOND));
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp out of range", e);
+        }
+    }
+
+    private static long roundToEpochMicros(LongTimestampWithTimeZone timestamp)
+    {
+        long microsFromMillis = multiplyExact(timestamp.getEpochMillis(), MICROSECONDS_PER_MILLISECOND);
+        int extraMicros = roundDiv(timestamp.getPicosOfMilli(), PICOSECONDS_PER_MICROSECOND);
+        return addExact(microsFromMillis, extraMicros);
     }
 
     private static Slice getSlice(Block block, int position)
