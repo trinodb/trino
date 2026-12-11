@@ -207,6 +207,16 @@ to get killed with `REMOTE_TASK_ERROR` and the message
 `Max requests queued per destination exceeded for HttpDestination ...`
 :::
 
+## `query.max-state-machine-callback-threads`
+
+- **Type:** {ref}`prop-type-integer`
+- **Default value:** `1`
+- **Minimum value:** `1`
+
+Limits how many threads can process query and stage state change callbacks
+concurrently for a single query. By default, a query's callbacks run one at a
+time.
+
 ## `query.max-history`
 
 - **Type:** {ref}`prop-type-integer`
