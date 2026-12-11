@@ -83,15 +83,17 @@ public class LocalDynamicFilterConsumer
             return;
         }
 
-        long domainRetainedSizeInBytes = getRetainedSizeInBytes(domain);
-        summaryDomainsRetainedSizeInBytes.addAndGet(domainRetainedSizeInBytes);
-        summaryDomains.add(domain);
-        // Operators collecting dynamic filters tend to finish all at the same time
-        // when filters are collected right before the HashBuilderOperator.
-        // To avoid multiple task executor threads being blocked on waiting
-        // for each other when collecting the filters run the heavy union operation
-        // outside the lock.
-        unionSummaryDomainsIfNecessary(false);
+        if (!domain.isNone()) {
+            long domainRetainedSizeInBytes = getRetainedSizeInBytes(domain);
+            summaryDomainsRetainedSizeInBytes.addAndGet(domainRetainedSizeInBytes);
+            summaryDomains.add(domain);
+            // Operators collecting dynamic filters tend to finish all at the same time
+            // when filters are collected right before the HashBuilderOperator.
+            // To avoid multiple task executor threads being blocked on waiting
+            // for each other when collecting the filters run the heavy union operation
+            // outside the lock.
+            unionSummaryDomainsIfNecessary(false);
+        }
 
         TupleDomain<DynamicFilterId> result;
         synchronized (this) {
@@ -110,16 +112,18 @@ public class LocalDynamicFilterConsumer
             }
 
             boolean sizeLimitExceeded = false;
-            TupleDomain<DynamicFilterId> summary = summaryDomains.poll();
-            // summary can be null as another concurrent summary compaction may be running
-            if (summary != null) {
-                long summarySize = getRetainedSizeInBytes(summary);
-                if (summarySize > domainSizeLimitInBytes) {
-                    summaryDomainsRetainedSizeInBytes.addAndGet(-summarySize);
-                    sizeLimitExceeded = true;
-                }
-                else {
-                    summaryDomains.add(summary);
+            if (!domain.isNone() || allPartitionsCollected) {
+                TupleDomain<DynamicFilterId> summary = summaryDomains.poll();
+                // summary can be null as another concurrent summary compaction may be running
+                if (summary != null) {
+                    long summarySize = getRetainedSizeInBytes(summary);
+                    if (summarySize > domainSizeLimitInBytes) {
+                        summaryDomainsRetainedSizeInBytes.addAndGet(-summarySize);
+                        sizeLimitExceeded = true;
+                    }
+                    else {
+                        summaryDomains.add(summary);
+                    }
                 }
             }
 
@@ -130,6 +134,9 @@ public class LocalDynamicFilterConsumer
             if (sizeLimitExceeded || domain.isAll()) {
                 clearSummaryDomains();
                 result = TupleDomain.all();
+            }
+            else if (summaryDomains.isEmpty()) {
+                result = TupleDomain.none();
             }
             else {
                 verify(expectedPartitionCount != null && collectedPartitionCount == expectedPartitionCount);
@@ -174,7 +181,7 @@ public class LocalDynamicFilterConsumer
             if (collectedPartitionCount < expectedPartitionCount) {
                 return;
             }
-            if (partitionCount == 0) {
+            if (partitionCount == 0 || summaryDomains.isEmpty()) {
                 result = TupleDomain.none();
             }
             else {
@@ -213,7 +220,7 @@ public class LocalDynamicFilterConsumer
             return;
         }
 
-        TupleDomain<DynamicFilterId> union = columnWiseUnion(domains);
+        TupleDomain<DynamicFilterId> union = domains.size() == 1 ? domains.getFirst() : columnWiseUnion(domains);
         long unionSize = getRetainedSizeInBytes(union);
         // Avoid large unions with domains that exceed size limit
         if ((summaryDomainsRetainedSizeInBytes.get() - domainsRetainedSizeInBytes + unionSize) > domainSizeLimitInBytes) {

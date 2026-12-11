@@ -21,6 +21,7 @@ import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.TaskContext;
+import io.trino.operator.join.LookupSource;
 import io.trino.spi.Page;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
@@ -38,6 +39,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.slice.SizeOf.sizeOfBooleanArray;
@@ -171,6 +173,91 @@ public class TestHashBuilderOperator
         }
         finally {
             operatorContext.destroy();
+        }
+    }
+
+    @Test
+    public void testEmptyPartitionDoesNotAllocatePagesIndex()
+    {
+        TaskContext taskContext = TestingTaskContext.builder(executor, scheduledExecutor, TEST_SESSION)
+                .setMemoryPoolSize(DataSize.of(1, MEGABYTE))
+                .build();
+        DriverContext driverContext = taskContext
+                .addPipelineContext(0, false, false, false)
+                .addDriverContext();
+        OperatorContext operatorContext = driverContext
+                .addOperatorContext(0, new PlanNodeId("0"), HashBuilderOperator.class.getName());
+        List<Type> types = ImmutableList.of(BIGINT, BIGINT);
+        PartitionedLookupSourceFactory lookupSourceFactory = new PartitionedLookupSourceFactory(
+                types,
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(BIGINT),
+                2,
+                true,
+                new NullSafeHashCompiler(new TypeOperators()));
+        AtomicInteger pagesIndexCreations = new AtomicInteger();
+        PagesIndex.TestingFactory delegateFactory = new PagesIndex.TestingFactory(false);
+        PagesIndex.Factory trackingFactory = (indexTypes, expectedPositions) -> {
+            pagesIndexCreations.incrementAndGet();
+            return delegateFactory.newPagesIndex(indexTypes, expectedPositions);
+        };
+
+        OperatorContext operatorContext2 = driverContext
+                .addOperatorContext(1, new PlanNodeId("1"), HashBuilderOperator.class.getName());
+        try (HashBuilderOperator emptyPartition = new HashBuilderOperator(
+                operatorContext,
+                lookupSourceFactory,
+                0,
+                ImmutableList.of(0),
+                ImmutableList.of(1),
+                Optional.empty(),
+                OptionalInt.empty(),
+                ImmutableList.of(),
+                10_000,
+                trackingFactory,
+                defaultHashArraySizeSupplier(),
+                4096);
+                HashBuilderOperator nonEmptyPartition = new HashBuilderOperator(
+                        operatorContext2,
+                        lookupSourceFactory,
+                        1,
+                        ImmutableList.of(0),
+                        ImmutableList.of(1),
+                        Optional.empty(),
+                        OptionalInt.empty(),
+                        ImmutableList.of(),
+                        10_000,
+                        trackingFactory,
+                        defaultHashArraySizeSupplier(),
+                        4096)) {
+            assertThat(pagesIndexCreations.get()).isEqualTo(0);
+
+            emptyPartition.finish();
+            assertThat(emptyPartition.getState()).isEqualTo(LOOKUP_SOURCE_BUILT);
+            assertThat(pagesIndexCreations.get()).isEqualTo(0);
+            assertThat(operatorContext.getOperatorMemoryContext().getUserMemory()).isEqualTo(0);
+
+            nonEmptyPartition.addInput(somePage(types, 5));
+            assertThat(pagesIndexCreations.get()).isEqualTo(1);
+            nonEmptyPartition.finish();
+            assertThat(nonEmptyPartition.getState()).isEqualTo(LOOKUP_SOURCE_BUILT);
+
+            ListenableFuture<LookupSource> lookupSourceFuture = lookupSourceFactory.createLookupSource();
+            assertThat(lookupSourceFuture).isDone();
+            try (LookupSource lookupSource = lookupSourceFuture.resultNow()) {
+                assertThat(lookupSource.isEmpty()).isFalse();
+                assertThat(lookupSource.getJoinPositionCount()).isEqualTo(5);
+            }
+
+            lookupSourceFactory.destroy();
+            emptyPartition.finish();
+            nonEmptyPartition.finish();
+            assertThat(emptyPartition.isFinished()).isTrue();
+            assertThat(nonEmptyPartition.isFinished()).isTrue();
+        }
+        finally {
+            operatorContext.destroy();
+            operatorContext2.destroy();
         }
     }
 

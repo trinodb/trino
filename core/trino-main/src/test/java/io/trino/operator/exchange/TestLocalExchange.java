@@ -1658,6 +1658,72 @@ public class TestLocalExchange
         }
     }
 
+    @Test
+    public void testLocalPartitionGeneratorScratchBufferReuse()
+    {
+        LocalPartitionGenerator partitionGenerator = new LocalPartitionGenerator(createChannelsHashGenerator(TYPES, new int[] {0}, HASH_COMPILER), 8);
+        Page page = createPage(7);
+        int positionCount = page.getPositionCount();
+        int[] expectedPartitions = new int[positionCount];
+        partitionGenerator.getPartitions(page, 0, positionCount, expectedPartitions);
+
+        long[] rawHashes = new long[positionCount];
+        int[] actualPartitions = new int[positionCount];
+        partitionGenerator.getPartitions(page, 0, positionCount, rawHashes, actualPartitions);
+        assertThat(actualPartitions).containsExactly(expectedPartitions);
+
+        // Reuse the larger scratch buffer for a smaller slice
+        int[] slicePartitions = new int[10];
+        partitionGenerator.getPartitions(page, 5, 10, rawHashes, slicePartitions);
+        for (int i = 0; i < 10; i++) {
+            assertThat(slicePartitions[i]).isEqualTo(expectedPartitions[5 + i]);
+        }
+    }
+
+    @Test
+    public void testDuplicateSourceCloseDoesNotPrematurelyFinishSinks()
+    {
+        LocalExchange localExchange = new LocalExchange(
+                functionProvider,
+                SESSION,
+                4,
+                FIXED_HASH_DISTRIBUTION,
+                BUCKET_COUNT,
+                ImmutableList.of(0),
+                TYPES,
+                LOCAL_EXCHANGE_MAX_BUFFERED_BYTES,
+                newSimpleAggregatedMemoryContext(),
+                HASH_COMPILER,
+                WRITER_SCALING_MIN_DATA_PROCESSED,
+                TOTAL_MEMORY_USED);
+
+        run(localExchange, exchange -> {
+            LocalExchangeSinkFactory sinkFactory = exchange.createSinkFactory();
+            sinkFactory.noMoreSinkFactories();
+            LocalExchangeSink sink = sinkFactory.createSink();
+            sinkFactory.close();
+
+            LocalExchangeSource source0 = exchange.getNextSource();
+            LocalExchangeSource source1 = exchange.getNextSource();
+            LocalExchangeSource source2 = exchange.getNextSource();
+            LocalExchangeSource source3 = exchange.getNextSource();
+
+            // Close source0 multiple times; must only count once toward openSourcesCount
+            source0.close();
+            source0.close();
+            source0.finish();
+            source0.close();
+            assertSinkCanWrite(sink);
+
+            source1.close();
+            source2.close();
+            assertSinkCanWrite(sink);
+
+            source3.close();
+            assertSinkFinished(sink);
+        });
+    }
+
     private static void assertSourceFinished(LocalExchangeSource source)
     {
         assertThat(source.isFinished()).isTrue();

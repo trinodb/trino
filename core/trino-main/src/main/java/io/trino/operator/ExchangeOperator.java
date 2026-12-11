@@ -40,6 +40,7 @@ import it.unimi.dsi.fastutil.ints.IntSet;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -63,11 +64,11 @@ public class ExchangeOperator
         private final RetryPolicy retryPolicy;
         private final ExchangeManagerRegistry exchangeManagerRegistry;
         private final List<Type> types;
-        private ExchangeDataSource exchangeDataSource;
+        private volatile ExchangeDataSource exchangeDataSource;
         private boolean closed;
 
         private final NoMoreSplitsTracker noMoreSplitsTracker = new NoMoreSplitsTracker();
-        private int nextOperatorInstanceId;
+        private final AtomicInteger nextOperatorInstanceId = new AtomicInteger();
 
         public ExchangeOperatorFactory(
                 int operatorId,
@@ -99,24 +100,30 @@ public class ExchangeOperator
             checkState(!closed, "Factory is already closed");
             TaskContext taskContext = driverContext.getPipelineContext().getTaskContext();
             OperatorContext operatorContext = driverContext.addOperatorContext(operatorId, sourceId, ExchangeOperator.class.getSimpleName());
+            ExchangeDataSource exchangeDataSource = this.exchangeDataSource;
             if (exchangeDataSource == null) {
-                // The decision of what exchange to use (streaming vs external) is currently made at the scheduling phase. It is more convenient to deliver it as part of a RemoteSplit.
-                // Postponing this decision until scheduling allows to dynamically change the exchange type as part of an adaptive query re-planning.
-                // LazyExchangeDataSource allows to choose an exchange source implementation based on the information received from a split.
-                TaskId taskId = taskContext.getTaskId();
-                exchangeDataSource = new LazyExchangeDataSource(
-                        taskId.queryId(),
-                        new ExchangeId(format("direct-exchange-%s-%s", taskId.stageId().id(), sourceId)),
-                        taskContext.getSession().getQuerySpan(),
-                        directExchangeClientSupplier,
-                        operatorContext.localUserMemoryContext(),
-                        taskContext::sourceTaskFailed,
-                        retryPolicy,
-                        exchangeManagerRegistry,
-                        () -> taskContext.remoteSourceAbandoned(sourceId));
+                synchronized (this) {
+                    exchangeDataSource = this.exchangeDataSource;
+                    if (exchangeDataSource == null) {
+                        // The decision of what exchange to use (streaming vs external) is currently made at the scheduling phase. It is more convenient to deliver it as part of a RemoteSplit.
+                        // Postponing this decision until scheduling allows to dynamically change the exchange type as part of an adaptive query re-planning.
+                        // LazyExchangeDataSource allows to choose an exchange source implementation based on the information received from a split.
+                        TaskId taskId = taskContext.getTaskId();
+                        exchangeDataSource = new LazyExchangeDataSource(
+                                taskId.queryId(),
+                                new ExchangeId(format("direct-exchange-%s-%s", taskId.stageId().id(), sourceId)),
+                                taskContext.getSession().getQuerySpan(),
+                                directExchangeClientSupplier,
+                                operatorContext.localUserMemoryContext(),
+                                taskContext::sourceTaskFailed,
+                                retryPolicy,
+                                exchangeManagerRegistry,
+                                () -> taskContext.remoteSourceAbandoned(sourceId));
+                        this.exchangeDataSource = exchangeDataSource;
+                    }
+                }
             }
-            int operatorInstanceId = nextOperatorInstanceId;
-            nextOperatorInstanceId++;
+            int operatorInstanceId = nextOperatorInstanceId.getAndIncrement();
             ExchangeOperator exchangeOperator = new ExchangeOperator(
                     operatorContext,
                     sourceId,

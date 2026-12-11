@@ -51,12 +51,17 @@ public class LocalPartitionGenerator
     @Override
     public void getPartitions(Page page, int positionOffset, int length, int[] partitions)
     {
+        getPartitions(page, positionOffset, length, new long[length], partitions);
+    }
+
+    public void getPartitions(Page page, int positionOffset, int length, long[] rawHashes, int[] partitions)
+    {
         checkArgument(positionOffset >= 0, "Invalid positionOffset: %s", positionOffset);
         checkArgument(length >= 0, "Invalid length: %s", length);
         checkArgument(positionOffset + length <= page.getPositionCount(), "End position exceeds page position count: %s > %s", positionOffset + length, page.getPositionCount());
+        checkArgument(length <= rawHashes.length, "Length exceeds rawHashes length: %s > %s", length, rawHashes.length);
         checkArgument(length <= partitions.length, "Length exceeds partitions length: %s > %s", length, partitions.length);
 
-        long[] rawHashes = new long[length];
         hashGenerator.hash(page, positionOffset, length, rawHashes);
         for (int i = 0; i < length; i++) {
             partitions[i] = processRawHash(rawHashes[i]) & hashMask;

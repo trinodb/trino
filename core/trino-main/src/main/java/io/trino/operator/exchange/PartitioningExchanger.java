@@ -36,6 +36,7 @@ class PartitioningExchanger
     private final PartitionFunction partitionFunction;
     private final IntArrayList[] partitionAssignments;
     private int[] partitions = new int[0];
+    private long[] rawHashes = new long[0];
 
     public PartitioningExchanger(
             List<Consumer<Page>> partitions,
@@ -58,12 +59,21 @@ class PartitioningExchanger
     public void accept(Page page)
     {
         Page partitionPage = partitionedPagePreparer.apply(page);
+        int positionCount = partitionPage.getPositionCount();
         // assign each row to a partition. The assignments lists are all expected to cleared by the previous iterations
-        if (partitions.length < partitionPage.getPositionCount()) {
-            partitions = new int[partitionPage.getPositionCount()];
+        if (partitions.length < positionCount) {
+            partitions = new int[positionCount];
         }
-        partitionFunction.getPartitions(partitionPage, 0, partitionPage.getPositionCount(), partitions);
-        for (int position = 0; position < partitionPage.getPositionCount(); position++) {
+        if (partitionFunction instanceof LocalPartitionGenerator localPartitionGenerator) {
+            if (rawHashes.length < positionCount) {
+                rawHashes = new long[positionCount];
+            }
+            localPartitionGenerator.getPartitions(partitionPage, 0, positionCount, rawHashes, partitions);
+        }
+        else {
+            partitionFunction.getPartitions(partitionPage, 0, positionCount, partitions);
+        }
+        for (int position = 0; position < positionCount; position++) {
             partitionAssignments[partitions[position]].add(position);
         }
 
