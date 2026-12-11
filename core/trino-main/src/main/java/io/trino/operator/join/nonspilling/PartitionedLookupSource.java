@@ -17,12 +17,15 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.exchange.LocalPartitionGenerator;
+import io.trino.operator.join.JoinOutputGatherer;
+import io.trino.operator.join.JoinOutputGatherer.FlattenedGatherer;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.OuterPositionIterator;
 import io.trino.operator.join.TrackingLookupSourceSupplier;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.block.Block;
 import io.trino.spi.type.Type;
 import jakarta.annotation.Nullable;
 
@@ -33,9 +36,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.operator.InterpretedHashGenerator.createPagePrefixHashGenerator;
+import static io.trino.operator.SyntheticAddress.decodePosition;
+import static io.trino.operator.SyntheticAddress.decodeSliceIndex;
 import static java.lang.Integer.numberOfTrailingZeros;
 import static java.lang.Math.toIntExact;
 
@@ -47,10 +55,15 @@ import static java.lang.Math.toIntExact;
 public class PartitionedLookupSource
         implements LookupSource
 {
+    private static final long[] EMPTY_ADDRESSES = new long[0];
+
     public static TrackingLookupSourceSupplier createPartitionedLookupSourceSupplier(List<Supplier<LookupSource>> partitions, List<Type> hashChannelTypes, boolean outer, NullSafeHashCompiler hashCompiler)
     {
+        checkArgument(partitions.size() > 1, "PartitionedLookupSource requires multiple partitions");
+
         if (outer) {
             OuterPositionTracker.Factory outerPositionTrackerFactory = new OuterPositionTracker.Factory(partitions);
+            SharedPartitionedState sharedState = createSharedState(outerPositionTrackerFactory.getLookupSources());
 
             return new TrackingLookupSourceSupplier()
             {
@@ -63,7 +76,8 @@ public class PartitionedLookupSource
                                     .collect(toImmutableList()),
                             hashChannelTypes,
                             Optional.of(outerPositionTrackerFactory.create()),
-                            hashCompiler);
+                            hashCompiler,
+                            sharedState);
                 }
 
                 @Override
@@ -73,6 +87,16 @@ public class PartitionedLookupSource
                 }
             };
         }
+
+        SharedPartitionedState sharedState;
+        try (UncheckedCloser closer = UncheckedCloser.create()) {
+            LookupSource[] sampleSources = partitions.stream()
+                    .map(Supplier::get)
+                    .map(closer::register)
+                    .toArray(LookupSource[]::new);
+            sharedState = createSharedState(sampleSources);
+        }
+
         return TrackingLookupSourceSupplier.nonTracking(
                 () -> new PartitionedLookupSource(
                         partitions.stream()
@@ -80,7 +104,79 @@ public class PartitionedLookupSource
                                 .collect(toImmutableList()),
                         hashChannelTypes,
                         Optional.empty(),
-                        hashCompiler));
+                        hashCompiler,
+                        sharedState));
+    }
+
+    private static SharedPartitionedState createSharedState(LookupSource[] sampleSources)
+    {
+        boolean hasFilter = false;
+        boolean hasPositionLinks = false;
+        int partitionCount = sampleSources.length;
+        @SuppressWarnings("unchecked")
+        List<Block>[][] partitionChannels = new List[partitionCount][];
+        BatchedOutput[] partitionOutputs = new BatchedOutput[partitionCount];
+        boolean allEmpty = true;
+        for (int partition = 0; partition < partitionCount; partition++) {
+            LookupSource source = sampleSources[partition];
+            hasFilter |= source.hasFilter();
+            hasPositionLinks |= source.hasPositionLinks();
+            if (source.isEmpty()) {
+                // no join position refers to this partition, so it must not disable batched output for the others
+                partitionChannels[partition] = emptyPartitionChannels();
+                continue;
+            }
+            allEmpty = false;
+            BatchedOutput batchedOutput = source.batchedOutput();
+            partitionOutputs[partition] = batchedOutput;
+            partitionChannels[partition] = batchedOutput == null ? null : batchedOutput.outputChannelBlocks();
+        }
+
+        // the number of output channels is known only from a partition with build rows
+        FlattenedGatherer flattenedGatherer = allEmpty ? null : JoinOutputGatherer.createFlattened(partitionChannels);
+        if (flattenedGatherer == null) {
+            return new SharedPartitionedState(hasFilter, hasPositionLinks, null, null, null, 0);
+        }
+
+        long[][] candidateAddresses = new long[partitionCount][];
+        boolean allDirectAddresses = true;
+        for (int partition = 0; partition < partitionCount; partition++) {
+            long[] addresses = partitionOutputs[partition] == null ? EMPTY_ADDRESSES : partitionOutputs[partition].blockAddresses();
+            if (addresses == null) {
+                allDirectAddresses = false;
+                break;
+            }
+            candidateAddresses[partition] = addresses;
+        }
+        long[][] partitionBlockAddresses = allDirectAddresses ? candidateAddresses : null;
+        long retainedSizeInBytes = SharedPartitionedState.INSTANCE_SIZE
+                + flattenedGatherer.gatherer().getRetainedSizeInBytes()
+                + sizeOf(flattenedGatherer.partitionBlockOffsets())
+                + (partitionBlockAddresses == null ? 0 : sizeOf(partitionBlockAddresses));
+        return new SharedPartitionedState(
+                hasFilter,
+                hasPositionLinks,
+                flattenedGatherer.gatherer(),
+                flattenedGatherer.partitionBlockOffsets(),
+                partitionBlockAddresses,
+                retainedSizeInBytes);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Block>[] emptyPartitionChannels()
+    {
+        return (List<Block>[]) new List<?>[0];
+    }
+
+    private record SharedPartitionedState(
+            boolean hasFilter,
+            boolean hasPositionLinks,
+            @Nullable JoinOutputGatherer flattenedGatherer,
+            @Nullable int[] partitionBlockOffsets,
+            @Nullable long[][] partitionBlockAddresses,
+            long retainedSizeInBytes)
+    {
+        private static final int INSTANCE_SIZE = instanceSize(SharedPartitionedState.class);
     }
 
     private final LookupSource[] lookupSources;
@@ -89,10 +185,18 @@ public class PartitionedLookupSource
     private final int shiftSize;
     @Nullable
     private final OuterPositionTracker outerPositionTracker;
+    private final SharedPartitionedState sharedState;
+    @Nullable
+    private final BatchedOutput batchedOutput;
 
     private boolean closed;
 
-    private PartitionedLookupSource(List<? extends LookupSource> lookupSources, List<Type> hashChannelTypes, Optional<OuterPositionTracker> outerPositionTracker, NullSafeHashCompiler hashCompiler)
+    private PartitionedLookupSource(
+            List<? extends LookupSource> lookupSources,
+            List<Type> hashChannelTypes,
+            Optional<OuterPositionTracker> outerPositionTracker,
+            NullSafeHashCompiler hashCompiler,
+            SharedPartitionedState sharedState)
     {
         this.lookupSources = lookupSources.toArray(new LookupSource[lookupSources.size()]);
 
@@ -103,6 +207,8 @@ public class PartitionedLookupSource
         this.partitionMask = lookupSources.size() - 1;
         this.shiftSize = numberOfTrailingZeros(lookupSources.size()) + 1;
         this.outerPositionTracker = outerPositionTracker.orElse(null);
+        this.sharedState = sharedState;
+        this.batchedOutput = sharedState.flattenedGatherer() == null ? null : new PartitionedBatchedOutput();
     }
 
     @Override
@@ -122,7 +228,7 @@ public class PartitionedLookupSource
     @Override
     public long getInMemorySizeInBytes()
     {
-        return Arrays.stream(lookupSources).mapToLong(LookupSource::getInMemorySizeInBytes).sum();
+        return Arrays.stream(lookupSources).mapToLong(LookupSource::getInMemorySizeInBytes).sum() + sharedState.retainedSizeInBytes();
     }
 
     @Override
@@ -153,9 +259,9 @@ public class PartitionedLookupSource
         int[] partitionPositionsCount = new int[partitionCount];
 
         // Get the partitions for every position and calculate the size of every partition
-        for (int i = 0; i < positionCount; i++) {
-            int partition = partitionGenerator.getPartition(rawHashes[positions[i]]);
-            partitions[i] = partition;
+        for (int index = 0; index < positionCount; index++) {
+            int partition = partitionGenerator.getPartition(rawHashes[positions[index]]);
+            partitions[index] = partition;
             partitionPositionsCount[partition]++;
         }
 
@@ -166,9 +272,9 @@ public class PartitionedLookupSource
 
         // Split input positions into partitions
         int[] positionsPerPartitionCount = new int[partitionCount];
-        for (int i = 0; i < positionCount; i++) {
-            int partition = partitions[i];
-            positionsPerPartition[partition][positionsPerPartitionCount[partition]] = positions[i];
+        for (int index = 0; index < positionCount; index++) {
+            int partition = partitions[index];
+            positionsPerPartition[partition][positionsPerPartitionCount[partition]] = positions[index];
             positionsPerPartitionCount[partition]++;
         }
 
@@ -177,9 +283,122 @@ public class PartitionedLookupSource
             lookupSources[partition].getJoinPosition(positionsPerPartition[partition], hashChannelsPage, allChannelsPage, rawHashes, result);
         }
 
-        for (int i = 0; i < positionCount; i++) {
-            int partition = partitions[i];
-            result[positions[i]] = encodePartitionedJoinPosition(partition, (int) result[positions[i]]);
+        for (int index = 0; index < positionCount; index++) {
+            int partition = partitions[index];
+            result[positions[index]] = encodePartitionedJoinPosition(partition, (int) result[positions[index]]);
+        }
+    }
+
+    @Override
+    public void getJoinPositionRange(int positionCount, Page hashChannelsPage, Page allChannelsPage, long[] rawHashes, long[] result)
+    {
+        int partitionCount = partitionGenerator.partitionCount();
+        int[] partitions = new int[positionCount];
+        int[] partitionPositionsCount = new int[partitionCount];
+        for (int index = 0; index < positionCount; index++) {
+            int partition = partitionGenerator.getPartition(rawHashes[index]);
+            partitions[index] = partition;
+            partitionPositionsCount[partition]++;
+        }
+
+        int[][] positionsPerPartition = new int[partitionCount][];
+        for (int partition = 0; partition < partitionCount; partition++) {
+            positionsPerPartition[partition] = new int[partitionPositionsCount[partition]];
+        }
+
+        int[] positionsPerPartitionCount = new int[partitionCount];
+        for (int index = 0; index < positionCount; index++) {
+            int partition = partitions[index];
+            positionsPerPartition[partition][positionsPerPartitionCount[partition]++] = index;
+        }
+
+        for (int partition = 0; partition < partitionCount; partition++) {
+            if (positionsPerPartitionCount[partition] > 0) {
+                lookupSources[partition].getJoinPosition(positionsPerPartition[partition], hashChannelsPage, allChannelsPage, rawHashes, result);
+            }
+        }
+
+        for (int index = 0; index < positionCount; index++) {
+            result[index] = encodePartitionedJoinPosition(partitions[index], (int) result[index]);
+        }
+    }
+
+    @Override
+    public boolean hasFilter()
+    {
+        return sharedState.hasFilter();
+    }
+
+    @Override
+    public boolean hasPositionLinks()
+    {
+        return sharedState.hasPositionLinks();
+    }
+
+    @Override
+    public boolean tracksVisitedPositions()
+    {
+        return outerPositionTracker != null;
+    }
+
+    @Override
+    @Nullable
+    public BatchedOutput batchedOutput()
+    {
+        return batchedOutput;
+    }
+
+    private final class PartitionedBatchedOutput
+            implements BatchedOutput
+    {
+        @Override
+        public int appendTo(
+                long[] joinPositions,
+                int offset,
+                int positionCount,
+                boolean hasNulls,
+                int[] scratchBlockIndices,
+                int[] scratchBlockPositions,
+                PageBuilder pageBuilder,
+                long probeRowSizeInBytes,
+                long maxSizeInBytes)
+        {
+            JoinOutputGatherer gatherer = sharedState.flattenedGatherer();
+            if (gatherer.getChannelCount() == 0) {
+                pageBuilder.declarePositions(positionCount);
+                if (outerPositionTracker != null) {
+                    outerPositionTracker.positionsVisited(joinPositions, offset, positionCount, hasNulls, partitionMask, shiftSize);
+                }
+                return positionCount;
+            }
+
+            int[] partitionBlockOffsets = sharedState.partitionBlockOffsets();
+            long[][] partitionBlockAddresses = sharedState.partitionBlockAddresses();
+            for (int index = 0; index < positionCount; index++) {
+                long joinPosition = joinPositions[offset + index];
+                if (hasNulls && joinPosition < 0) {
+                    scratchBlockIndices[index] = -1;
+                    scratchBlockPositions[index] = 0;
+                }
+                else {
+                    int partition = decodePartition(joinPosition);
+                    int innerPosition = decodeJoinPosition(joinPosition);
+                    long address;
+                    if (partitionBlockAddresses != null) {
+                        address = partitionBlockAddresses[partition][innerPosition];
+                    }
+                    else {
+                        address = lookupSources[partition].batchedOutput().decodeBlockAddress(innerPosition);
+                    }
+                    scratchBlockIndices[index] = partitionBlockOffsets[partition] + decodeSliceIndex(address);
+                    scratchBlockPositions[index] = decodePosition(address);
+                }
+            }
+            int appended = gatherer.appendTo(scratchBlockIndices, scratchBlockPositions, positionCount, hasNulls, pageBuilder, probeRowSizeInBytes, maxSizeInBytes);
+            if (outerPositionTracker != null) {
+                outerPositionTracker.positionsVisited(joinPositions, offset, appended, hasNulls, partitionMask, shiftSize);
+            }
+            return appended;
         }
     }
 
@@ -328,6 +547,11 @@ public class PartitionedLookupSource
                         .toArray(boolean[][]::new);
             }
 
+            public LookupSource[] getLookupSources()
+            {
+                return lookupSources;
+            }
+
             public OuterPositionTracker create()
             {
                 return new OuterPositionTracker(visitedPositions, finished, referenceCount);
@@ -354,17 +578,52 @@ public class PartitionedLookupSource
             this.referenceCount = referenceCount;
         }
 
-        /**
-         * No synchronization here, because it would be very expensive. Check comment above.
-         */
-        public void positionVisited(int partition, int position)
+        private void markWritten()
         {
             if (!written) {
                 written = true;
                 verify(!finished.get());
                 referenceCount.incrementAndGet();
             }
+        }
+
+        /**
+         * No synchronization here, because it would be very expensive. Check comment above.
+         */
+        public void positionVisited(int partition, int position)
+        {
+            markWritten();
             visitedPositions[partition][position] = true;
+        }
+
+        public void positionsVisited(long[] joinPositions, int offset, int positionCount, boolean hasNulls, int partitionMask, int shiftSize)
+        {
+            if (!hasNulls) {
+                if (positionCount > 0) {
+                    markWritten();
+                }
+                for (int index = 0; index < positionCount; index++) {
+                    long joinPosition = joinPositions[offset + index];
+                    int partition = (int) (joinPosition & partitionMask);
+                    int innerPosition = toIntExact(joinPosition >>> shiftSize);
+                    visitedPositions[partition][innerPosition] = true;
+                }
+            }
+            else {
+                boolean anyVisited = false;
+                for (int index = 0; index < positionCount; index++) {
+                    long joinPosition = joinPositions[offset + index];
+                    if (joinPosition >= 0) {
+                        if (!anyVisited) {
+                            markWritten();
+                            anyVisited = true;
+                        }
+                        int partition = (int) (joinPosition & partitionMask);
+                        int innerPosition = toIntExact(joinPosition >>> shiftSize);
+                        visitedPositions[partition][innerPosition] = true;
+                    }
+                }
+            }
         }
 
         public void commit()

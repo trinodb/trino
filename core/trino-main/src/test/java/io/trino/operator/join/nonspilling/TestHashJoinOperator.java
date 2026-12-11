@@ -31,7 +31,9 @@ import io.trino.operator.OperatorFactory;
 import io.trino.operator.TaskContext;
 import io.trino.operator.join.InternalJoinFilterFunction;
 import io.trino.operator.join.JoinBridgeManager;
+import io.trino.operator.join.JoinOperatorFactory;
 import io.trino.operator.join.JoinOperatorInfo;
+import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.nonspilling.JoinTestUtils.BuildSideSetup;
 import io.trino.operator.join.nonspilling.JoinTestUtils.TestInternalJoinFilterFunction;
 import io.trino.spi.Page;
@@ -58,6 +60,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
@@ -65,6 +68,7 @@ import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.JoinOperatorType.fullOuterJoin;
 import static io.trino.operator.JoinOperatorType.innerJoin;
+import static io.trino.operator.JoinOperatorType.lookupOuterJoin;
 import static io.trino.operator.JoinOperatorType.probeOuterJoin;
 import static io.trino.operator.OperatorAssertion.assertOperatorEquals;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
@@ -371,6 +375,30 @@ public class TestHashJoinOperator
         assertRunLengthEncodedProbeJoin(innerJoin(false, false), buildPages, probePages, expected.build(), 0);
     }
 
+    @Test
+    public void testRunLengthEncodedProbeFollowedByPlainProbe()
+    {
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(VARCHAR, BIGINT))
+                .row("20", 1L);
+
+        // the first row of the plain page fills the output page, so the page is joined in two steps
+        RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(VARCHAR, VARCHAR))
+                .addBlocksPage(
+                        RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice("20"), 2),
+                        createStringsBlock("a", "b"))
+                .addBlocksPage(
+                        createStringsBlock("20", "20"),
+                        createStringsBlock(wideValue('c'), "d"));
+
+        MaterializedResult expected = MaterializedResult.resultBuilder(concat(probePages.getTypes(), buildPages.getTypes()))
+                .row("20", "a", "20", 1L)
+                .row("20", "b", "20", 1L)
+                .row("20", wideValue('c'), "20", 1L)
+                .row("20", "d", "20", 1L)
+                .build();
+        assertRunLengthEncodedProbeJoin(innerJoin(false, false), buildPages, probePages, expected, 1);
+    }
+
     private List<Page> assertRunLengthEncodedProbeJoin(
             JoinOperatorType joinType,
             RowPagesBuilder buildPages,
@@ -406,7 +434,7 @@ public class TestHashJoinOperator
 
         assertEqualsIgnoreOrder(compactRows(toMaterializedResult(expected.getTypes(), pages)), compactRows(expected));
         assertThat(getJoinOperatorInfo(driverContext).getRleProbes()).isEqualTo(expectedRleProbes);
-        assertThat(getJoinOperatorInfo(driverContext).getTotalProbes()).isEqualTo(1);
+        assertThat(getJoinOperatorInfo(driverContext).getTotalProbes()).isEqualTo(probePages.build().size());
         return pages;
     }
 
@@ -1347,6 +1375,88 @@ public class TestHashJoinOperator
     }
 
     @Test
+    public void testBatchedOutputWithEmptyPartitions()
+    {
+        TaskContext taskContext = createTaskContext();
+
+        // a single key leaves all but one of the partitions without build rows
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(BIGINT, VARCHAR))
+                .row(7L, "build");
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, true, taskContext, buildPages, Ints.asList(0), Optional.empty());
+        JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = buildSideSetup.getLookupSourceFactoryManager();
+        RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(BIGINT))
+                .addSequencePage(20, 0);
+        OperatorFactory joinOperatorFactory = innerJoinOperatorFactory(lookupSourceFactory, probePages, Ints.asList(0), false);
+
+        instantiateBuildDrivers(buildSideSetup, taskContext);
+        buildLookupSource(executor, buildSideSetup);
+
+        try (LookupSource lookupSource = getFutureValue(lookupSourceFactory.getJoinBridge().createLookupSource())) {
+            assertThat(lookupSource.hasFilter()).isFalse();
+            assertThat(lookupSource.hasPositionLinks()).isFalse();
+            assertThat(lookupSource.batchedOutput()).isNotNull();
+        }
+
+        MaterializedResult expected = MaterializedResult.resultBuilder(concat(probePages.getTypes(), buildPages.getTypes()))
+                .row(7L, 7L, "build")
+                .build();
+        assertOperatorEquals(joinOperatorFactory, taskContext.addPipelineContext(0, true, true, false).addDriverContext(), probePages.build(), expected, true);
+    }
+
+    @Test
+    public void testLookupOuterJoinWithMultipleProbeDrivers()
+            throws Exception
+    {
+        testLookupOuterJoinWithMultipleProbeDrivers(false);
+        // fewer keys than partitions leaves at least one partition without build rows
+        testLookupOuterJoinWithMultipleProbeDrivers(true);
+    }
+
+    private void testLookupOuterJoinWithMultipleProbeDrivers(boolean parallelBuild)
+            throws Exception
+    {
+        TaskContext taskContext = createTaskContext();
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(BIGINT, VARCHAR))
+                .row(7L, "a")
+                .row(8L, "b")
+                .row(9L, "c");
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, buildPages, Ints.asList(0), Optional.empty(), true, true);
+        List<Type> probeTypes = ImmutableList.of(BIGINT);
+        OperatorFactory joinOperatorFactory = join(
+                lookupOuterJoin(false),
+                true,
+                0,
+                new PlanNodeId("test"),
+                buildSideSetup.getLookupSourceFactoryManager(),
+                false,
+                probeTypes,
+                Ints.asList(0),
+                Optional.empty(),
+                HASH_COMPILER);
+        OperatorFactory outerOperatorFactory = ((JoinOperatorFactory) joinOperatorFactory).createOuterOperatorFactory().orElseThrow();
+
+        instantiateBuildDrivers(buildSideSetup, taskContext);
+        buildLookupSource(executor, buildSideSetup);
+
+        ImmutableList.Builder<Page> pages = ImmutableList.builder();
+        try (Operator firstProbe = joinOperatorFactory.createOperator(taskContext.addPipelineContext(0, true, true, false).addDriverContext());
+                Operator secondProbe = joinOperatorFactory.createOperator(taskContext.addPipelineContext(2, true, true, false).addDriverContext())) {
+            joinOperatorFactory.noMoreOperators();
+            pages.addAll(toPages(firstProbe, rowPagesBuilder(probeTypes).row(7L).row(1L).build().iterator()));
+            pages.addAll(toPages(secondProbe, rowPagesBuilder(probeTypes).row(2L).row(8L).build().iterator()));
+        }
+        // build rows matched by either of the probe drivers are not output again
+        pages.addAll(toPages(outerOperatorFactory, taskContext.addPipelineContext(3, true, true, false).addDriverContext(), ImmutableList.of()));
+
+        MaterializedResult expected = MaterializedResult.resultBuilder(concat(probeTypes, buildPages.getTypes()))
+                .row(7L, 7L, "a")
+                .row(8L, 8L, "b")
+                .row(null, 9L, "c")
+                .build();
+        assertEqualsIgnoreOrder(toMaterializedResult(expected.getTypes(), pages.build()), expected);
+    }
+
+    @Test
     public void testInnerJoinWithEmptyLookupSource()
             throws Exception
     {
@@ -1418,7 +1528,7 @@ public class TestHashJoinOperator
         List<Type> probeTypes = ImmutableList.of(BIGINT);
         RowPagesBuilder probePages = rowPagesBuilder(probeTypes);
         OperatorFactory joinOperatorFactory = join(
-                JoinOperatorType.lookupOuterJoin(false),
+                lookupOuterJoin(false),
                 true,
                 0,
                 new PlanNodeId("test"),
