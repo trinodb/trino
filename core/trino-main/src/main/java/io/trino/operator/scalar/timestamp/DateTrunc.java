@@ -15,6 +15,7 @@ package io.trino.operator.scalar.timestamp;
 
 import io.airlift.slice.Slice;
 import io.trino.operator.scalar.preimage.DateTruncPreimage;
+import io.trino.spi.TrinoException;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.FunctionPreimage;
 import io.trino.spi.function.LiteralParameters;
@@ -24,6 +25,7 @@ import io.trino.spi.type.LongTimestamp;
 import org.joda.time.chrono.ISOChronology;
 
 import static io.trino.operator.scalar.DateTimeFunctions.getTimestampField;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.type.DateTimes.scaleEpochMicrosToMillis;
 import static io.trino.type.DateTimes.scaleEpochMillisToMicros;
 
@@ -44,7 +46,12 @@ public final class DateTrunc
 
         long result = getTimestampField(ISOChronology.getInstanceUTC(), unit).roundFloor(timestamp);
 
-        return scaleEpochMillisToMicros(result);
+        try {
+            return scaleEpochMillisToMicros(result);
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp out of range", e);
+        }
     }
 
     @LiteralParameters({"x", "p"})
@@ -57,7 +64,12 @@ public final class DateTrunc
 
         long result = getTimestampField(ISOChronology.getInstanceUTC(), unit).roundFloor(epochMillis);
 
-        // smallest unit of truncation is "millisecond", so the fraction is always 0
-        return new LongTimestamp(scaleEpochMillisToMicros(result), 0);
+        try {
+            // smallest unit of truncation is "millisecond", so the fraction is always 0
+            return new LongTimestamp(scaleEpochMillisToMicros(result), 0);
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp out of range", e);
+        }
     }
 }
