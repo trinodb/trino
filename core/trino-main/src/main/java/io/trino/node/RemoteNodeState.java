@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static com.google.common.base.Throwables.getCausalChain;
 import static com.google.common.net.MediaType.JSON_UTF_8;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.addSuccessCallback;
@@ -190,7 +191,7 @@ public class RemoteNodeState
                 Throwable.class,
                 t -> {
                     // Any failure results in the node being marked a GONE or INACTIVE to prevent work from being scheduled on it
-                    nodeState.set(t instanceof ConnectException ? GONE : INACTIVE);
+                    nodeState.set(isConnectionRefused(t) ? GONE : INACTIVE);
                     logWarning("Error fetching node state from %s: %s", infoUri, t.getMessage());
                     return false;
                 },
@@ -203,6 +204,12 @@ public class RemoteNodeState
         });
 
         return catching;
+    }
+
+    private static boolean isConnectionRefused(Throwable throwable)
+    {
+        // the response handler wraps the ConnectException in an UncheckedIOException
+        return getCausalChain(throwable).stream().anyMatch(ConnectException.class::isInstance);
     }
 
     private long millisSince(long startNanos)

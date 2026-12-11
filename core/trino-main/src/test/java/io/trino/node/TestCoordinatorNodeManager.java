@@ -27,6 +27,7 @@ import io.trino.spi.NodeVersion;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.net.ConnectException;
 import java.net.URI;
 import java.util.Map;
 import java.util.Optional;
@@ -34,6 +35,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 
 import static com.google.common.net.MediaType.JSON_UTF_8;
@@ -215,6 +217,39 @@ class TestCoordinatorNodeManager
         }
     }
 
+    @Test
+    void testMarksNodesRefusingConnectionsAsGone()
+    {
+        InternalNode goneNode = new InternalNode("gone", "gone-instance", URI.create("https://192.0.6.1"), currentNode.getNodeVersion(), false);
+        AtomicBoolean refusingConnections = new AtomicBoolean();
+        TestingHttpClient httpClient = new TestingHttpClient(_ -> {
+            if (refusingConnections.get()) {
+                throw new ConnectException("Connection refused");
+            }
+            return serverInfoResponse(toServerInfo(goneNode, ACTIVE, EXPECTED_ENVIRONMENT));
+        });
+        TestingTicker testingTicker = new TestingTicker();
+        CoordinatorNodeManager manager = new CoordinatorNodeManager(
+                () -> ImmutableSet.of(goneNode.getInternalUri()),
+                copy(currentNode),
+                () -> ACTIVE,
+                EXPECTED_ENVIRONMENT,
+                httpClient,
+                testingTicker);
+        try {
+            manager.refreshNodes(true);
+            assertThat(manager.isGone(goneNode.getHostAndPort())).isFalse();
+
+            refusingConnections.set(true);
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.isGone(goneNode.getHostAndPort())).isTrue();
+        }
+        finally {
+            manager.stop();
+        }
+    }
+
     private final class TestingNodeInventory
             implements NodeInventory
     {
@@ -248,6 +283,14 @@ class TestCoordinatorNodeManager
         {
             return nodes;
         }
+    }
+
+    private static TestingResponse serverInfoResponse(ServerInfo serverInfo)
+    {
+        return new TestingResponse(
+                OK,
+                ImmutableListMultimap.of(CONTENT_TYPE, JSON_UTF_8.toString()),
+                SERVER_INFO_JSON_CODEC.toJsonBytes(serverInfo));
     }
 
     private static InternalNode copy(InternalNode node)
