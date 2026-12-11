@@ -22,6 +22,7 @@ import io.trino.spi.block.Block;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import jakarta.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.List;
@@ -46,6 +47,8 @@ public final class DefaultPagesHash
     private static final int INSTANCE_SIZE = instanceSize(DefaultPagesHash.class);
     private final int positionCount;
     private final PagesHashStrategy pagesHashStrategy;
+    @Nullable
+    private final LookupSource.BatchedOutput batchedOutput;
     // Resolves a row number to its (block index, position) for output.
     private final BlockPositionIndex blockPositionIndex;
 
@@ -73,6 +76,7 @@ public final class DefaultPagesHash
         this.pagesHashStrategy = requireNonNull(pagesHashStrategy, "pagesHashStrategy is null");
         requireNonNull(positionCounts, "positionCounts is null");
         blockPositionIndex = new BlockPositionIndex(positionCounts);
+        this.batchedOutput = JoinOutputGatherer.forBlockPositionIndex(pagesHashStrategy.outputChannelBlocks(), blockPositionIndex);
 
         // reserve memory for the arrays
         int hashSize = hashArraySizeSupplier.getHashArraySize(positionCount);
@@ -174,7 +178,7 @@ public final class DefaultPagesHash
     @Override
     public long getInMemorySizeInBytes()
     {
-        return INSTANCE_SIZE + size;
+        return INSTANCE_SIZE + size + (batchedOutput == null ? 0 : batchedOutput.getRetainedSizeInBytes());
     }
 
     @Override
@@ -295,6 +299,13 @@ public final class DefaultPagesHash
         int rowNumber = toIntExact(position);
         int blockIndex = blockPositionIndex.decodeBlockIndex(rowNumber);
         pagesHashStrategy.appendTo(blockIndex, blockPositionIndex.decodePosition(rowNumber, blockIndex), pageBuilder, outputChannelOffset);
+    }
+
+    @Override
+    @Nullable
+    public LookupSource.BatchedOutput batchedOutput()
+    {
+        return batchedOutput;
     }
 
     private boolean positionEqualsCurrentRowIgnoreNulls(int leftPosition, byte rawHash, int rightPosition, Page rightPage)
