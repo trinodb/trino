@@ -271,7 +271,7 @@ public class TestSqlParserErrorHandling
                 OR (f()
                 GROUP BY id
                 """,
-                "line 24:1: mismatched input 'GROUP'. Expecting: '%', ')', '*', '+', ',', '-', '.', '/', 'AND', 'AT', 'FILTER', 'IGNORE', 'OR', 'OVER', 'RESPECT', '[', '||', <predicate>");
+                "line 24:1: mismatched input 'GROUP'. Expecting: ')', ','");
     }
 
     @ParameterizedTest
