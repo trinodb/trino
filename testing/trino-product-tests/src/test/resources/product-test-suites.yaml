@@ -13,6 +13,7 @@ installed-by-default: [jmx, memory, tpcds, tpch, blob-cache-memory]
 smoke-only:
   - ai-functions
   - bigquery
+  - couchbase
   - datasketches
   - druid
   - duckdb
