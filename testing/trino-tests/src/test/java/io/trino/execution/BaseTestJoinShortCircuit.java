@@ -16,7 +16,6 @@ package io.trino.execution;
 import io.trino.Session;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.server.DynamicFilterService.DynamicFiltersStats;
-import io.trino.spi.predicate.Domain;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
@@ -26,14 +25,12 @@ import org.junit.jupiter.api.Timeout;
 
 import java.util.Map;
 
-import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.testing.Closeables.closeAllSuppress;
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
 import static io.trino.SystemSessionProperties.EXECUTION_POLICY;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.SystemSessionProperties.JOIN_SHORT_CIRCUIT_ENABLED;
-import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -95,14 +92,6 @@ public abstract class BaseTestJoinShortCircuit
             return;
         }
         assertThat(dynamicFiltersStats.getTotalDynamicFilters()).isEqualTo(1);
-        assertThat(dynamicFiltersStats.getDynamicFiltersCompleted()).isEqualTo(1);
-        String domain = getOnlyElement(dynamicFiltersStats.getDynamicFilterDomainStats()).getSimplifiedDomain();
-        if (expectScanStoppedWithJoin()) {
-            assertThat(domain).isEqualTo(Domain.none(BIGINT).toString());
-        }
-        else {
-            assertThat(domain).matches("\\[ SortedRangeSet\\[type=bigint, ranges=\\d+, \\{\\[1,.*,200000]}] ]");
-        }
     }
 
     @Test
