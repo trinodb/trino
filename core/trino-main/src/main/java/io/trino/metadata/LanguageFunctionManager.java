@@ -27,6 +27,7 @@ import io.trino.connector.system.GlobalSystemConnector;
 import io.trino.execution.TaskId;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.operator.scalar.SpecializedSqlScalarFunction;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.security.AccessControl;
 import io.trino.security.ViewAccessControl;
 import io.trino.spi.QueryId;
@@ -74,8 +75,12 @@ import io.trino.sql.tree.ReturnsClause;
 import io.trino.type.IntervalDayTimeType;
 import io.trino.type.IntervalYearMonthType;
 
+import java.lang.invoke.MethodHandle;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -85,6 +90,7 @@ import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
@@ -166,7 +172,10 @@ public class LanguageFunctionManager
 
     public void unregisterQuery(Session session)
     {
-        queryFunctions.remove(session.getQueryId());
+        QueryFunctions functions = queryFunctions.remove(session.getQueryId());
+        if (functions != null) {
+            functions.close();
+        }
     }
 
     @VisibleForTesting
@@ -183,6 +192,54 @@ public class LanguageFunctionManager
 
     @Override
     public void unregisterTask(TaskId taskId) {}
+
+    @Override
+    public Object borrowInstance(String queryId, FunctionId functionId, MethodHandle instanceFactory)
+            throws Throwable
+    {
+        Object instance = findQueryFunctions(queryId)
+                .map(functions -> functions.borrowInstance(functionId))
+                .orElse(null);
+        if (instance != null) {
+            return instance;
+        }
+        return instanceFactory.invoke();
+    }
+
+    @Override
+    public void returnInstance(String queryId, FunctionId functionId, Object instance)
+    {
+        boolean kept = findQueryFunctions(queryId)
+                .map(functions -> functions.returnInstance(functionId, instance))
+                .orElse(false);
+        if (!kept) {
+            closeInstance(instance);
+        }
+    }
+
+    private Optional<QueryFunctions> findQueryFunctions(String queryId)
+    {
+        try {
+            return Optional.ofNullable(queryFunctions.get(QueryId.valueOf(queryId)));
+        }
+        catch (IllegalArgumentException e) {
+            // not a query of this server
+            return Optional.empty();
+        }
+    }
+
+    private static void closeInstance(Object instance)
+    {
+        if (instance instanceof AutoCloseable closeable) {
+            try {
+                closeable.close();
+            }
+            catch (Exception e) {
+                throwIfUnchecked(e);
+                throw new RuntimeException(e);
+            }
+        }
+    }
 
     private QueryFunctions getQueryFunctions(Session session)
     {
@@ -376,10 +433,58 @@ public class LanguageFunctionManager
         private final Map<FunctionKey, FunctionListing> functionListing = new ConcurrentHashMap<>();
         private final Map<FunctionId, LanguageFunctionImplementation> implementationsById = new ConcurrentHashMap<>();
         private final Map<FunctionId, LanguageFunctionData> usedFunctions = new ConcurrentHashMap<>();
+        // Idle instances of engine functions that were used by interpreted calls. Guarded by itself.
+        private final Map<FunctionId, Deque<Object>> idleInstances = new HashMap<>();
+        private boolean closed;
 
         public QueryFunctions(Session session)
         {
             this.session = session;
+        }
+
+        public Object borrowInstance(FunctionId functionId)
+        {
+            synchronized (idleInstances) {
+                Deque<Object> instances = idleInstances.get(functionId);
+                if (instances == null) {
+                    return null;
+                }
+                return instances.pollFirst();
+            }
+        }
+
+        /**
+         * Returns false when the instance was not kept, and the caller must close it.
+         */
+        public boolean returnInstance(FunctionId functionId, Object instance)
+        {
+            LanguageFunctionData data = usedFunctions.get(functionId);
+            if (data == null || data.definition().isEmpty()) {
+                // only engine functions are expensive to instantiate
+                return false;
+            }
+            synchronized (idleInstances) {
+                if (closed) {
+                    return false;
+                }
+                idleInstances.computeIfAbsent(functionId, _ -> new ArrayDeque<>()).addFirst(instance);
+                return true;
+            }
+        }
+
+        public void close()
+        {
+            List<Object> instances;
+            synchronized (idleInstances) {
+                closed = true;
+                instances = idleInstances.values().stream()
+                        .flatMap(Collection::stream)
+                        .collect(toImmutableList());
+                idleInstances.clear();
+            }
+            try (var closer = UncheckedCloser.create()) {
+                instances.forEach(instance -> closer.register(() -> closeInstance(instance)));
+            }
         }
 
         public void verifyForCreate(FunctionSpecification function, FunctionManager functionManager, AccessControl accessControl)

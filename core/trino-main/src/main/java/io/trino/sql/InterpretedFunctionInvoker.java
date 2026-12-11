@@ -66,13 +66,15 @@ public class InterpretedFunctionInvoker
         List<Object> actualArguments = new ArrayList<>();
 
         // handle function on instance method, to allow use of fields
+        Object instance = null;
         if (implementation.getInstanceFactory().isPresent()) {
             try {
-                actualArguments.add(implementation.getInstanceFactory().get().invoke());
+                instance = functionManager.borrowInstance(function, implementation.getInstanceFactory().get(), session);
             }
             catch (Throwable throwable) {
                 throw propagate(throwable);
             }
+            actualArguments.add(instance);
         }
 
         // add session
@@ -86,6 +88,7 @@ public class InterpretedFunctionInvoker
 
             // if argument is null and function does not handle nulls, result is null
             if (argument == null && !function.functionNullability().isArgumentNullable(i)) {
+                returnInstance(function, instance, session);
                 return null;
             }
 
@@ -97,11 +100,22 @@ public class InterpretedFunctionInvoker
             actualArguments.add(argument);
         }
 
+        Object result;
         try {
-            return method.invokeWithArguments(actualArguments);
+            result = method.invokeWithArguments(actualArguments);
         }
         catch (Throwable throwable) {
+            // the instance is not returned, because its state after a failure is unknown
             throw propagate(throwable);
+        }
+        returnInstance(function, instance, session);
+        return result;
+    }
+
+    private void returnInstance(ResolvedFunction function, Object instance, ConnectorSession session)
+    {
+        if (instance != null) {
+            functionManager.returnInstance(function, instance, session);
         }
     }
 
