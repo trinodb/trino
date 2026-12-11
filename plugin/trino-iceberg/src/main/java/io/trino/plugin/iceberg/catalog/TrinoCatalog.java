@@ -41,7 +41,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -100,13 +99,13 @@ public interface TrinoCatalog
             ConnectorSession session,
             Optional<String> namespace,
             UnaryOperator<Set<SchemaTableName>> relationFilter,
-            Predicate<SchemaTableName> isRedirected);
+            Optional<String> hiveCatalogName);
 
     Optional<Iterator<RelationCommentMetadata>> streamRelationComments(
             ConnectorSession session,
             Optional<String> namespace,
             UnaryOperator<Set<SchemaTableName>> relationFilter,
-            Predicate<SchemaTableName> isRedirected);
+            Optional<String> hiveCatalogName);
 
     default Transaction newTransaction(Table icebergTable)
     {

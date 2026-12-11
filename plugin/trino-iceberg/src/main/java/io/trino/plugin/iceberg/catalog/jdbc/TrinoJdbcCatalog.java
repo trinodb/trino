@@ -77,7 +77,6 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
@@ -279,7 +278,7 @@ public class TrinoJdbcCatalog
             ConnectorSession session,
             Optional<String> namespace,
             UnaryOperator<Set<SchemaTableName>> relationFilter,
-            Predicate<SchemaTableName> isRedirected)
+            Optional<String> hiveCatalogName)
     {
         return Optional.empty();
     }
@@ -289,7 +288,7 @@ public class TrinoJdbcCatalog
             ConnectorSession session,
             Optional<String> namespace,
             UnaryOperator<Set<SchemaTableName>> relationFilter,
-            Predicate<SchemaTableName> isRedirected)
+            Optional<String> hiveCatalogName)
     {
         return Optional.empty();
     }

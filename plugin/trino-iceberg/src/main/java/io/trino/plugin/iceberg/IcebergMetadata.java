@@ -1378,7 +1378,7 @@ public class IcebergMetadata
     @Override
     public Iterator<RelationColumnsMetadata> streamRelationColumns(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
     {
-        return catalog.streamRelationColumns(session, schemaName, relationFilter, tableName -> redirectTable(session, tableName).isPresent())
+        return catalog.streamRelationColumns(session, schemaName, relationFilter, getHiveCatalogName(session))
                 .orElseGet(() -> {
                     // Catalog does not support streamRelationColumns
                     return ConnectorMetadata.super.streamRelationColumns(session, schemaName, relationFilter);
@@ -1388,7 +1388,7 @@ public class IcebergMetadata
     @Override
     public Iterator<RelationCommentMetadata> streamRelationComments(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
     {
-        return catalog.streamRelationComments(session, schemaName, relationFilter, tableName -> redirectTable(session, tableName).isPresent())
+        return catalog.streamRelationComments(session, schemaName, relationFilter, getHiveCatalogName(session))
                 .orElseGet(() -> {
                     // Catalog does not support streamRelationComments
                     return ConnectorMetadata.super.streamRelationComments(session, schemaName, relationFilter);
