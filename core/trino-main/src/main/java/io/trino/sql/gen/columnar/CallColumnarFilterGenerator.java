@@ -62,10 +62,13 @@ import static io.airlift.bytecode.Access.a;
 import static io.airlift.bytecode.Parameter.arg;
 import static io.airlift.bytecode.ParameterizedType.type;
 import static io.airlift.bytecode.expression.BytecodeExpressions.constantBoolean;
+import static io.airlift.bytecode.expression.BytecodeExpressions.defaultValue;
+import static io.airlift.bytecode.expression.BytecodeExpressions.inlineIf;
 import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
 import static io.trino.metadata.OperatorNameUtil.isOperatorName;
 import static io.trino.metadata.OperatorNameUtil.unmangleOperator;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NULL_FLAG;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.DEFAULT_ON_NULL;
@@ -176,6 +179,9 @@ public class CallColumnarFilterGenerator
             if (argument instanceof Constant || (rawArgument && !argumentNullable.get(i))) {
                 conventions.add(NEVER_NULL);
             }
+            else if (rawArgument) {
+                conventions.add(NULL_FLAG);
+            }
             else if (argumentNullable.get(i)) {
                 conventions.add(VALUE_BLOCK_POSITION);
             }
@@ -200,7 +206,8 @@ public class CallColumnarFilterGenerator
             return new FunctionCall(rawConvention, functionManager.getScalarFunctionImplementation(function, rawConvention));
         }
         catch (RuntimeException _) {
-            // The function may accept only a value block and position. A real resolution failure repeats in the lookup below.
+            // The raw form fails when the function accepts only a value block and position, or when it exceeds the 255 parameter slot limit.
+            // A real resolution failure repeats in the lookup below.
         }
         InvocationConvention valueBlockConvention = invocationConvention(argumentNullable, false);
         return new FunctionCall(valueBlockConvention, functionManager.getScalarFunctionImplementation(function, valueBlockConvention));
@@ -258,6 +265,16 @@ public class CallColumnarFilterGenerator
         for (int i = 0; i < arguments.size(); i++) {
             switch (convention.getArgumentConvention(i)) {
                 case NEVER_NULL -> block.append(argumentValue(i, scope, row));
+                case NULL_FLAG -> {
+                    int field = fieldOf((Reference) arguments.get(i), layout);
+                    // The value is read only for a non-null position
+                    Variable isNull = scope.getOrCreateTempVariable(boolean.class);
+                    BytecodeExpression value = row.rawValue(field);
+                    block.append(isNull.set(row.rawValueIsNull(field)));
+                    block.append(inlineIf(isNull, defaultValue(value.getType()), value));
+                    block.append(isNull);
+                    scope.releaseTempVariableForReuse(isNull);
+                }
                 case VALUE_BLOCK_POSITION, VALUE_BLOCK_POSITION_NOT_NULL -> {
                     int field = fieldOf((Reference) arguments.get(i), layout);
                     block.append(row.valueBlock(field));

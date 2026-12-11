@@ -70,6 +70,7 @@ import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
 import static io.airlift.bytecode.expression.BytecodeExpressions.isNotNull;
 import static io.airlift.bytecode.expression.BytecodeExpressions.isNull;
 import static io.airlift.bytecode.expression.BytecodeExpressions.lessThan;
+import static io.airlift.bytecode.expression.BytecodeExpressions.not;
 import static io.airlift.bytecode.expression.BytecodeExpressions.or;
 import static io.trino.spi.type.TypeUtils.isDirectLongComparisonValidType;
 import static io.trino.sql.gen.BytecodeUtils.fitsJitCompilableMethod;
@@ -222,6 +223,14 @@ final class ColumnarFilterLoopGenerator
         {
             RawBlockKind kind = channels.get(field).rawBlockKind().orElseThrow();
             return kind.readValue(scope.getVariable("values_" + field), scope.getVariable("valuesOffset_" + field), valuePosition(field));
+        }
+
+        BytecodeExpression rawValueIsNull(int field)
+        {
+            Variable validity = scope.getVariable("validity_" + field);
+            return and(
+                    isNotNull(validity),
+                    not(invokeStatic(Bitmap.class, "isSet", boolean.class, validity, channels.get(field).validityOffset(scope), valuePosition(field))));
         }
 
         BytecodeExpression valueBlock(int field)
@@ -384,9 +393,7 @@ final class ColumnarFilterLoopGenerator
         if (rawBlockKind.isPresent()) {
             scope.declareVariable("values_" + field, body, valueBlock.invoke("getRawValues", rawBlockKind.get().arrayClass));
             scope.declareVariable("valuesOffset_" + field, body, valueBlock.invoke("getRawValuesOffset", int.class));
-            if (channel.nullChecked()) {
-                scope.declareVariable("validity_" + field, body, valueBlock.invoke("getRawValueIsValid", long[].class));
-            }
+            scope.declareVariable("validity_" + field, body, valueBlock.invoke("getRawValueIsValid", long[].class));
         }
         else if (channel.nullChecked()) {
             Variable bitmap = scope.declareVariable(
