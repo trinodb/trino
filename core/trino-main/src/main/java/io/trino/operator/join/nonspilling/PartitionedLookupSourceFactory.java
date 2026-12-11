@@ -37,6 +37,7 @@ import static com.google.common.util.concurrent.Futures.nonCancellationPropagati
 import static com.google.common.util.concurrent.Futures.transform;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.slice.SizeOf.sizeOfBooleanArray;
+import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.operator.join.OuterLookupSource.createOuterLookupSourceSupplier;
 import static io.trino.operator.join.nonspilling.PartitionedLookupSource.createPartitionedLookupSourceSupplier;
 import static java.util.Objects.requireNonNull;
@@ -106,6 +107,16 @@ public final class PartitionedLookupSourceFactory
             return 0;
         }
         return sizeOfBooleanArray(positionCount);
+    }
+
+    // Account for the shared flattened output gatherer (multi-partition) or lazy per-hash gatherer
+    // (single-partition), at most two reference arrays (Block[] and ValueBlock[]) per output channel.
+    public long getOutputGathererSizeInBytes(int blockCount)
+    {
+        if (outputTypes.isEmpty() || blockCount == 0) {
+            return 0;
+        }
+        return 2L * outputTypes.size() * sizeOfObjectArray(blockCount);
     }
 
     public synchronized ListenableFuture<LookupSource> createLookupSource()

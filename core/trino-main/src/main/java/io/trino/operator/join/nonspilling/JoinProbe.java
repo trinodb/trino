@@ -114,6 +114,17 @@ public class JoinProbe
         return page;
     }
 
+    long[] getJoinPositionCache()
+    {
+        return joinPositionCache;
+    }
+
+    void advanceTo(int newPosition)
+    {
+        verify(newPosition >= position && newPosition <= page.getPositionCount(), "invalid position");
+        position = newPosition;
+    }
+
     private static long[] fillCache(
             LookupSource lookupSource,
             Page page,
@@ -158,21 +169,25 @@ public class JoinProbe
 
         long[] joinPositionCache = new long[positionCount];
         Optional<int[]> nonNullPositions = NullablePositions.getNonNullPositions(nullableBlocks, nullableBlocksCount, positionCount);
-        long[] hashes = new long[positionCount];
+        boolean requiresHash = lookupSource.requiresExternalHash();
         if (nonNullPositions.isPresent()) {
             int[] positions = nonNullPositions.get();
             Arrays.fill(joinPositionCache, -1);
-            hashGenerator.hashNonNulls(probePage, positions, hashes);
+            long[] hashes = null;
+            if (requiresHash) {
+                hashes = new long[positionCount];
+                hashGenerator.hashNonNulls(probePage, positions, hashes);
+            }
             lookupSource.getJoinPosition(positions, probePage, page, hashes, joinPositionCache);
             return joinPositionCache;
         }
 
-        hashGenerator.hash(probePage, 0, positionCount, hashes);
-        int[] allPositions = new int[positionCount];
-        for (int i = 0; i < positionCount; i++) {
-            allPositions[i] = i;
+        long[] hashes = null;
+        if (requiresHash) {
+            hashes = new long[positionCount];
+            hashGenerator.hash(probePage, 0, positionCount, hashes);
         }
-        lookupSource.getJoinPosition(allPositions, probePage, page, hashes, joinPositionCache);
+        lookupSource.getJoinPositionRange(positionCount, probePage, page, hashes, joinPositionCache);
 
         return joinPositionCache;
     }
