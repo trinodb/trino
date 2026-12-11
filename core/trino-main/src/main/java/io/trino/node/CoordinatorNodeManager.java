@@ -142,7 +142,8 @@ public final class CoordinatorNodeManager
     public boolean refreshNodes(boolean forceAndWait)
     {
         // Add new nodes
-        for (URI uri : nodeInventory.getNodes()) {
+        Set<URI> listedNodes = nodeInventory.getNodes();
+        for (URI uri : listedNodes) {
             if (uri.equals(currentNode.getInternalUri())) {
                 // Skip the current node
                 continue;
@@ -160,11 +161,13 @@ public final class CoordinatorNodeManager
             remoteNodeState.setSeen();
         }
 
-        // Remove nodes that are no longer present
+        // Remove nodes that are no longer present. A node is kept until it has not been listed for a while,
+        // to ride out gaps in the inventory. A drained or invalid node is removed as soon as the inventory stops
+        // listing it, so a node restarted in its place is not probed as the old node for that whole time.
         for (var entry : nodeStates.entrySet()) {
             RemoteNodeState remoteNodeState = entry.getValue();
-            if (remoteNodeState.isMissing()) {
-                if (remoteNodeState.hasBeenActive() && remoteNodeState.getState() != NodeState.SHUTTING_DOWN) {
+            if (remoteNodeState.isMissing() || (!listedNodes.contains(entry.getKey()) && canRemoveOnceUnlisted(remoteNodeState.getState()))) {
+                if (remoteNodeState.hasBeenActive() && !hasStoppedOnPurpose(remoteNodeState)) {
                     log.info("Previously active node is missing: %s", entry.getKey());
                 }
                 nodeStates.remove(entry.getKey());
@@ -321,5 +324,22 @@ public final class CoordinatorNodeManager
     public synchronized void removeNodeChangeListener(Consumer<AllNodes> listener)
     {
         listeners.remove(requireNonNull(listener, "listener is null"));
+    }
+
+    private static boolean canRemoveOnceUnlisted(NodeState state)
+    {
+        return switch (state) {
+            case DRAINED, INVALID -> true;
+            // INACTIVE is also the state of a node that timed out while it may still run tasks,
+            // and a GONE node must stay known to report its tasks as lost
+            case ACTIVE, INACTIVE, DRAINING, SHUTTING_DOWN, GONE -> false;
+        };
+    }
+
+    private static boolean hasStoppedOnPurpose(RemoteNodeState remoteNodeState)
+    {
+        return remoteNodeState.getLastReportedState()
+                .map(state -> state == NodeState.SHUTTING_DOWN || state == NodeState.DRAINED)
+                .orElse(false);
     }
 }

@@ -72,6 +72,7 @@ public class RemoteNodeState
     private final AtomicReference<InternalNode> internalNode = new AtomicReference<>();
     private final AtomicReference<NodeState> nodeState = new AtomicReference<>(INACTIVE);
     private final AtomicBoolean hasBeenActive = new AtomicBoolean(false);
+    private final AtomicReference<Optional<NodeState>> lastReportedState = new AtomicReference<>(Optional.empty());
     private final AtomicReference<ListenableFuture<Boolean>> future = new AtomicReference<>();
     private final AtomicLong lastSeenNanos;
     private final AtomicLong lastUpdateNanos;
@@ -104,6 +105,15 @@ public class RemoteNodeState
     public boolean hasBeenActive()
     {
         return hasBeenActive.get();
+    }
+
+    /**
+     * Returns the state the node reported in its last response. Unlike {@link #getState()}, it is not
+     * overwritten when the node stops responding, so it tells whether the node was shut down on purpose.
+     */
+    public Optional<NodeState> getLastReportedState()
+    {
+        return lastReportedState.get();
     }
 
     public void setSeen()
@@ -142,6 +152,7 @@ public class RemoteNodeState
                         }
                         else {
                             ServerInfo serverInfo = result.getValue();
+                            lastReportedState.set(Optional.of(serverInfo.state()));
 
                             // Set state to INVALID if the node is not in the expected environment or version
                             // This prevents the node from being visible outside the node manager
