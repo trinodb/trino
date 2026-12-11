@@ -49,14 +49,12 @@ import com.google.common.util.concurrent.FluentFuture;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
-import com.google.errorprone.annotations.ThreadSafe;
-import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.inject.Inject;
 import io.airlift.slice.SizeOf;
 import io.airlift.slice.Slice;
-import io.airlift.slice.SliceInput;
-import io.airlift.slice.Slices;
 import io.trino.annotation.NotThreadSafe;
+import io.trino.plugin.exchange.filesystem.BufferSubscriber;
+import io.trino.plugin.exchange.filesystem.BufferedExchangeStorageReader;
 import io.trino.plugin.exchange.filesystem.ExchangeSourceFile;
 import io.trino.plugin.exchange.filesystem.ExchangeStorageReader;
 import io.trino.plugin.exchange.filesystem.ExchangeStorageWriter;
@@ -64,7 +62,6 @@ import io.trino.plugin.exchange.filesystem.FileStatus;
 import io.trino.plugin.exchange.filesystem.FileSystemExchangeConfig;
 import io.trino.plugin.exchange.filesystem.FileSystemExchangeStorage;
 import io.trino.plugin.exchange.filesystem.MetricsBuilder;
-import io.trino.plugin.exchange.filesystem.MetricsBuilder.CounterMetricBuilder;
 import jakarta.annotation.PreDestroy;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -74,16 +71,14 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.URISyntaxException;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.NoSuchFileException;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
-import java.util.Queue;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -93,17 +88,12 @@ import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
-import static io.airlift.concurrent.MoreFutures.asVoid;
-import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.concurrent.MoreFutures.toListenableFuture;
 import static io.airlift.slice.SizeOf.estimatedSizeOf;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.trino.plugin.exchange.filesystem.FileSystemExchangeFutures.translateFailures;
 import static io.trino.plugin.exchange.filesystem.FileSystemExchangeManager.PATH_SEPARATOR;
-import static io.trino.plugin.exchange.filesystem.MetricsBuilder.SOURCE_FILES_PROCESSED;
-import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
-import static java.lang.System.arraycopy;
 import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
 import static java.time.Duration.ofMillis;
 import static java.util.Objects.requireNonNull;
@@ -225,7 +215,7 @@ public class AzureBlobFileSystemExchangeStorage
     public ExchangeStorageReader createExchangeStorageReader(List<ExchangeSourceFile> sourceFiles, int maxPageStorageSize, MetricsBuilder metricsBuilder)
     {
         sourceFiles.forEach(sourceFile -> verifyUri(sourceFile.getFileUri()));
-        return new AzureExchangeStorageReader(blobServiceAsyncClient, sourceFiles, metricsBuilder, blockSize, maxPageStorageSize);
+        return createBufferedReader(blobServiceAsyncClient, sourceFiles, metricsBuilder, blockSize, maxPageStorageSize);
     }
 
     @Override
@@ -479,209 +469,34 @@ public class AzureBlobFileSystemExchangeStorage
         return uri.toString().endsWith(PATH_SEPARATOR);
     }
 
-    @ThreadSafe
     @VisibleForTesting
-    static class AzureExchangeStorageReader
-            implements ExchangeStorageReader
+    static ExchangeStorageReader createBufferedReader(
+            BlobServiceAsyncClient blobServiceAsyncClient,
+            List<ExchangeSourceFile> sourceFiles,
+            MetricsBuilder metricsBuilder,
+            int blockSize,
+            int maxPageStorageSize)
     {
-        private static final int INSTANCE_SIZE = instanceSize(AzureExchangeStorageReader.class);
+        return new BufferedExchangeStorageReader(fileUri -> {
+            BlockBlobAsyncClient client = blobServiceAsyncClient
+                    .getBlobContainerAsyncClient(getContainerName(fileUri))
+                    .getBlobAsyncClient(getPath(fileUri))
+                    .getBlockBlobAsyncClient();
+            return (fileOffset, length, buffer, bufferOffset) -> download(client, fileUri, fileOffset, length, buffer, bufferOffset);
+        }, sourceFiles, metricsBuilder, blockSize, maxPageStorageSize);
+    }
 
-        private final BlobServiceAsyncClient blobServiceAsyncClient;
-        @GuardedBy("this")
-        private final Queue<ExchangeSourceFile> sourceFiles;
-        private final int blockSize;
-        private final int bufferSize;
-        CounterMetricBuilder sourceFilesProcessedMetric;
-
-        @GuardedBy("this")
-        private ExchangeSourceFile currentFile;
-        @GuardedBy("this")
-        private long fileOffset;
-        @GuardedBy("this")
-        private SliceInput sliceInput;
-        @GuardedBy("this")
-        private int sliceSize = -1;
-        private volatile boolean closed;
-        private volatile long bufferRetainedSize;
-        private volatile ListenableFuture<Void> inProgressReadFuture = immediateVoidFuture();
-
-        public AzureExchangeStorageReader(
-                BlobServiceAsyncClient blobServiceAsyncClient,
-                List<ExchangeSourceFile> sourceFiles,
-                MetricsBuilder metricsBuilder,
-                int blockSize,
-                int maxPageStorageSize)
-        {
-            this.blobServiceAsyncClient = requireNonNull(blobServiceAsyncClient, "blobServiceAsyncClient is null");
-            this.sourceFiles = new ArrayDeque<>(requireNonNull(sourceFiles, "sourceFiles is null"));
-            requireNonNull(metricsBuilder, "metricsBuilder is null");
-            sourceFilesProcessedMetric = metricsBuilder.getCounterMetric(SOURCE_FILES_PROCESSED);
-            this.blockSize = blockSize;
-            // Make sure buffer can accommodate at least one complete Slice, and keep reads aligned to block boundaries
-            this.bufferSize = maxPageStorageSize + blockSize;
-
-            // Safe publication of S3ExchangeStorageReader is required as it's a mutable class
-            fillBuffer();
-        }
-
-        @Override
-        public synchronized Slice read()
-                throws IOException
-        {
-            if (closed || !inProgressReadFuture.isDone()) {
-                return null;
-            }
-
-            try {
-                getFutureValue(inProgressReadFuture);
-            }
-            catch (UncheckedIOException e) {
-                throw e.getCause();
-            }
-            catch (RuntimeException e) {
-                throw new IOException(e);
-            }
-
-            if (sliceSize < 0) {
-                sliceSize = sliceInput.readInt();
-            }
-            Slice data = sliceInput.readSlice(sliceSize);
-
-            if (sliceInput.available() > Integer.BYTES) {
-                sliceSize = sliceInput.readInt();
-                if (sliceInput.available() < sliceSize) {
-                    fillBuffer();
-                }
-            }
-            else {
-                sliceSize = -1;
-                fillBuffer();
-            }
-
-            return data;
-        }
-
-        @Override
-        public ListenableFuture<Void> isBlocked()
-        {
-            // rely on FileSystemExchangeSource implementation to wrap with nonCancellationPropagating
-            return inProgressReadFuture;
-        }
-
-        @Override
-        public long getRetainedSize()
-        {
-            return INSTANCE_SIZE + bufferRetainedSize;
-        }
-
-        @Override
-        public boolean isFinished()
-        {
-            return closed;
-        }
-
-        @Override
-        public synchronized void close()
-        {
-            if (closed) {
-                return;
-            }
-            closed = true;
-
-            currentFile = null;
-            sliceInput = null;
-            bufferRetainedSize = 0;
-            inProgressReadFuture.cancel(true);
-            inProgressReadFuture = immediateVoidFuture(); // such that we don't retain reference to the buffer
-        }
-
-        @GuardedBy("this")
-        private void fillBuffer()
-        {
-            if (currentFile == null || fileOffset == currentFile.getFileSize()) {
-                currentFile = sourceFiles.poll();
-                if (currentFile == null) {
-                    close();
-                    return;
-                }
-                fileOffset = 0;
-            }
-
-            byte[] buffer = new byte[bufferSize];
-            int bufferFill = 0;
-            if (sliceInput != null) {
-                int length = sliceInput.available();
-                sliceInput.readBytes(buffer, 0, length);
-                bufferFill += length;
-            }
-
-            ImmutableList.Builder<ListenableFuture<Void>> downloadFutures = ImmutableList.builder();
-            while (true) {
-                long fileSize = currentFile.getFileSize();
-                // Make sure Azure Blob Storage read request byte ranges align with block sizes for best performance
-                int readableBlocks = (buffer.length - bufferFill) / blockSize;
-                if (readableBlocks == 0) {
-                    if (buffer.length - bufferFill >= fileSize - fileOffset) {
-                        readableBlocks = 1;
-                    }
-                    else {
-                        break;
-                    }
-                }
-
-                URI fileUri = currentFile.getFileUri();
-                BlockBlobAsyncClient blockBlobAsyncClient = blobServiceAsyncClient
-                        .getBlobContainerAsyncClient(getContainerName(fileUri))
-                        .getBlobAsyncClient(getPath(fileUri))
-                        .getBlockBlobAsyncClient();
-                for (int i = 0; i < readableBlocks && fileOffset < fileSize; ++i) {
-                    int length = (int) min(blockSize, fileSize - fileOffset);
-
-                    downloadFutures.add(download(blockBlobAsyncClient, fileUri, fileOffset, length, buffer, bufferFill));
-                    bufferFill += length;
-                    fileOffset += length;
-                }
-
-                if (fileOffset == fileSize) {
-                    sourceFilesProcessedMetric.increment();
-                    currentFile = sourceFiles.poll();
-                    if (currentFile == null) {
-                        break;
-                    }
-                    fileOffset = 0;
-                }
-            }
-
-            inProgressReadFuture = asVoid(Futures.allAsList(downloadFutures.build()));
-            sliceInput = Slices.wrappedBuffer(buffer, 0, bufferFill).getInput();
-            bufferRetainedSize = sliceInput.getRetainedSize();
-        }
-
-        private static ListenableFuture<Void> download(BlockBlobAsyncClient client, URI fileUri, long fileOffset, int length, byte[] buffer, int bufferOffset)
-        {
-            return FluentFuture.from(toListenableFuture(client.downloadStreamWithResponse(new BlobRange(fileOffset, (long) length), null, null, false).toFuture()))
-                    .transformAsync(response -> toListenableFuture(response.getValue().collectList().toFuture()), directExecutor())
-                    .<Void>transform(byteBuffers -> {
-                        int offset = bufferOffset;
-                        int end = bufferOffset + length;
-                        for (ByteBuffer byteBuffer : byteBuffers) {
-                            int readableBytes = byteBuffer.remaining();
-                            checkState(readableBytes <= end - offset, "Too many bytes in Azure range response");
-                            if (byteBuffer.hasArray()) {
-                                arraycopy(byteBuffer.array(), byteBuffer.arrayOffset() + byteBuffer.position(), buffer, offset, readableBytes);
-                            }
-                            else {
-                                byteBuffer.asReadOnlyBuffer().get(buffer, offset, readableBytes);
-                            }
-                            offset += readableBytes;
-                        }
-                        checkState(offset == end, "Incomplete Azure range response");
-                        return null;
-                    }, directExecutor())
-                    .catching(RuntimeException.class, failure -> {
-                        throw new UncheckedIOException(toReadFailure(failure, fileUri));
-                    }, directExecutor());
-        }
+    private static ListenableFuture<Void> download(BlockBlobAsyncClient client, URI fileUri, long fileOffset, int length, byte[] buffer, int bufferOffset)
+    {
+        return FluentFuture.from(toListenableFuture(client.downloadStreamWithResponse(new BlobRange(fileOffset, (long) length), null, null, false).toFuture()))
+                .transformAsync(response -> {
+                    CompletableFuture<Void> written = new CompletableFuture<>();
+                    response.getValue().subscribe(new BufferSubscriber(buffer, bufferOffset, length, written));
+                    return toListenableFuture(written);
+                }, directExecutor())
+                .catching(RuntimeException.class, failure -> {
+                    throw new UncheckedIOException(toReadFailure(failure, fileUri));
+                }, directExecutor());
     }
 
     @VisibleForTesting

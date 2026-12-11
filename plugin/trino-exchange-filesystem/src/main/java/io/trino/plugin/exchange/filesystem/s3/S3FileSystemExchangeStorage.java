@@ -34,23 +34,19 @@ import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
-import com.google.errorprone.annotations.ThreadSafe;
-import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
-import io.airlift.slice.SliceInput;
-import io.airlift.slice.Slices;
 import io.airlift.units.Duration;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.cache.NonEvictableLoadingCache;
+import io.trino.plugin.exchange.filesystem.BufferedExchangeStorageReader;
 import io.trino.plugin.exchange.filesystem.ExchangeSourceFile;
 import io.trino.plugin.exchange.filesystem.ExchangeStorageReader;
 import io.trino.plugin.exchange.filesystem.ExchangeStorageWriter;
 import io.trino.plugin.exchange.filesystem.FileStatus;
 import io.trino.plugin.exchange.filesystem.FileSystemExchangeStorage;
 import io.trino.plugin.exchange.filesystem.MetricsBuilder;
-import io.trino.plugin.exchange.filesystem.MetricsBuilder.CounterMetricBuilder;
 import io.trino.plugin.exchange.filesystem.MetricsBuilder.DistributionMetricBuilder;
 import io.trino.plugin.exchange.filesystem.s3.ExchangeS3Config.S3SseType;
 import jakarta.annotation.PreDestroy;
@@ -104,12 +100,10 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.NoSuchFileException;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
-import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -132,10 +126,8 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.plugin.exchange.filesystem.FileSystemExchangeFutures.translateFailures;
 import static io.trino.plugin.exchange.filesystem.FileSystemExchangeManager.PATH_SEPARATOR;
-import static io.trino.plugin.exchange.filesystem.MetricsBuilder.SOURCE_FILES_PROCESSED;
 import static io.trino.plugin.exchange.filesystem.s3.ExchangeS3Config.S3SseType.KMS;
 import static io.trino.plugin.exchange.filesystem.s3.S3FileSystemExchangeStorage.CompatibilityMode.GCP;
-import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
 import static java.util.Objects.requireNonNull;
@@ -264,7 +256,7 @@ public class S3FileSystemExchangeStorage
     @Override
     public ExchangeStorageReader createExchangeStorageReader(List<ExchangeSourceFile> sourceFiles, int maxPageStorageSize, MetricsBuilder metricsBuilder)
     {
-        return new S3ExchangeStorageReader(stats, s3Clients, multiUploadPartSize, sourceFiles, metricsBuilder, maxPageStorageSize);
+        return createBufferedReader(stats, s3Clients, multiUploadPartSize, sourceFiles, metricsBuilder, maxPageStorageSize);
     }
 
     @Override
@@ -533,199 +525,34 @@ public class S3FileSystemExchangeStorage
         }
     }
 
-    @ThreadSafe
     @VisibleForTesting
-    static class S3ExchangeStorageReader
-            implements ExchangeStorageReader
+    static ExchangeStorageReader createBufferedReader(
+            S3FileSystemExchangeStorageStats stats,
+            Function<String, S3AsyncClient> s3AsyncClientProvider,
+            int partSize,
+            List<ExchangeSourceFile> sourceFiles,
+            MetricsBuilder metricsBuilder,
+            int maxPageStorageSize)
     {
-        private static final int INSTANCE_SIZE = instanceSize(S3ExchangeStorageReader.class);
-
-        private final S3FileSystemExchangeStorageStats stats;
-        private final Function<String, S3AsyncClient> s3AsyncClientProvider;
-        CounterMetricBuilder sourceFilesProcessedMetric;
-        DistributionMetricBuilder s3GetObjectRequestsSuccessMetric;
-        DistributionMetricBuilder s3GetObjectRequestsFailedMetric;
-        private final int partSize;
-        private final int bufferSize;
-
-        @GuardedBy("this")
-        private final Queue<ExchangeSourceFile> sourceFiles;
-        @GuardedBy("this")
-        private ExchangeSourceFile currentFile;
-        @GuardedBy("this")
-        private long fileOffset;
-        @GuardedBy("this")
-        private SliceInput sliceInput;
-        @GuardedBy("this")
-        private int sliceSize = -1;
-        private volatile boolean closed;
-        private volatile long bufferRetainedSize;
-        private volatile ListenableFuture<Void> inProgressReadFuture = immediateVoidFuture();
-
-        public S3ExchangeStorageReader(
-                S3FileSystemExchangeStorageStats stats,
-                Function<String, S3AsyncClient> s3AsyncClientProvider,
-                int partSize,
-                List<ExchangeSourceFile> sourceFiles,
-                MetricsBuilder metricsBuilder,
-                int maxPageStorageSize)
-        {
-            this.stats = requireNonNull(stats, "stats is null");
-            this.s3AsyncClientProvider = requireNonNull(s3AsyncClientProvider, "s3AsyncClientProvider is null");
-            this.partSize = partSize;
-            this.sourceFiles = new ArrayDeque<>(requireNonNull(sourceFiles, "sourceFiles is null"));
-            requireNonNull(metricsBuilder, "metricsBuilder is null");
-            sourceFilesProcessedMetric = metricsBuilder.getCounterMetric(SOURCE_FILES_PROCESSED);
-            s3GetObjectRequestsSuccessMetric = metricsBuilder.getDistributionMetric("FileSystemExchangeSource.s3GetObjectRequestsSuccess");
-            s3GetObjectRequestsFailedMetric = metricsBuilder.getDistributionMetric("FileSystemExchangeSource.s3GetObjectRequestsFailed");
-            // Make sure buffer can accommodate at least one complete Slice, and keep reads aligned to part boundaries
-            this.bufferSize = maxPageStorageSize + partSize;
-
-            // Safe publication of S3ExchangeStorageReader is required as it's a mutable class
-            fillBuffer();
-        }
-
-        @Override
-        public synchronized Slice read()
-                throws IOException
-        {
-            if (closed || !inProgressReadFuture.isDone()) {
-                return null;
-            }
-
-            try {
-                getFutureValue(inProgressReadFuture);
-            }
-            catch (UncheckedIOException e) {
-                throw e.getCause();
-            }
-            catch (RuntimeException e) {
-                throw new IOException(e);
-            }
-
-            if (sliceSize < 0) {
-                sliceSize = sliceInput.readInt();
-            }
-            Slice data = sliceInput.readSlice(sliceSize);
-
-            if (sliceInput.available() > Integer.BYTES) {
-                sliceSize = sliceInput.readInt();
-                if (sliceInput.available() < sliceSize) {
-                    fillBuffer();
-                }
-            }
-            else {
-                sliceSize = -1;
-                fillBuffer();
-            }
-
-            return data;
-        }
-
-        @Override
-        public ListenableFuture<Void> isBlocked()
-        {
-            // rely on FileSystemExchangeSource implementation to wrap with nonCancellationPropagating
-            return inProgressReadFuture;
-        }
-
-        @Override
-        public long getRetainedSize()
-        {
-            return INSTANCE_SIZE + bufferRetainedSize;
-        }
-
-        @Override
-        public boolean isFinished()
-        {
-            return closed;
-        }
-
-        @Override
-        public synchronized void close()
-        {
-            if (closed) {
-                return;
-            }
-            closed = true;
-
-            currentFile = null;
-            sliceInput = null;
-            bufferRetainedSize = 0;
-            inProgressReadFuture.cancel(true);
-            inProgressReadFuture = immediateVoidFuture(); // such that we don't retain reference to the buffer
-        }
-
-        @GuardedBy("this")
-        private void fillBuffer()
-        {
-            if (currentFile == null || fileOffset == currentFile.getFileSize()) {
-                currentFile = sourceFiles.poll();
-                if (currentFile == null) {
-                    close();
-                    return;
-                }
-                fileOffset = 0;
-            }
-
-            byte[] buffer = new byte[bufferSize];
-            int bufferFill = 0;
-            if (sliceInput != null) {
-                int length = sliceInput.available();
-                sliceInput.readBytes(buffer, 0, length);
-                bufferFill += length;
-            }
-
-            ImmutableList.Builder<ListenableFuture<GetObjectResponse>> getObjectFutures = ImmutableList.builder();
-            while (true) {
-                long fileSize = currentFile.getFileSize();
-                // Make sure S3 read request byte ranges align with part sizes for best performance
-                int readableParts = (buffer.length - bufferFill) / partSize;
-                if (readableParts == 0) {
-                    if (buffer.length - bufferFill >= fileSize - fileOffset) {
-                        readableParts = 1;
-                    }
-                    else {
-                        break;
-                    }
-                }
-
-                URI fileUri = currentFile.getFileUri();
-                String key = keyFromUri(fileUri);
-                String bucketName = getBucketName(fileUri);
-                for (int i = 0; i < readableParts && fileOffset < fileSize; ++i) {
-                    int length = (int) min(partSize, fileSize - fileOffset);
-
-                    GetObjectRequest.Builder getObjectRequestBuilder = GetObjectRequest.builder()
-                            .key(key)
-                            .bucket(bucketName)
-                            .range("bytes=" + fileOffset + "-" + (fileOffset + length - 1));
-
-                    ListenableFuture<GetObjectResponse> getObjectFuture = toListenableFuture(s3AsyncClientProvider.apply(bucketName).getObject(
-                            getObjectRequestBuilder.build(),
-                            BufferWriteAsyncResponseTransformer.toBufferWrite(buffer, bufferFill)));
-                    stats.getGetObject().record(getObjectFuture);
-                    stats.getGetObjectDataSizeInBytes().add(length);
-                    recordDistributionMetric(getObjectFuture, s3GetObjectRequestsSuccessMetric, s3GetObjectRequestsFailedMetric);
-                    getObjectFutures.add(mapReadFailure(getObjectFuture, fileUri));
-                    bufferFill += length;
-                    fileOffset += length;
-                }
-
-                if (fileOffset == fileSize) {
-                    sourceFilesProcessedMetric.increment();
-                    currentFile = sourceFiles.poll();
-                    if (currentFile == null) {
-                        break;
-                    }
-                    fileOffset = 0;
-                }
-            }
-
-            inProgressReadFuture = asVoid(Futures.allAsList(getObjectFutures.build()));
-            sliceInput = Slices.wrappedBuffer(buffer, 0, bufferFill).getInput();
-            bufferRetainedSize = sliceInput.getRetainedSize();
-        }
+        DistributionMetricBuilder successMetric = metricsBuilder.getDistributionMetric("FileSystemExchangeSource.s3GetObjectRequestsSuccess");
+        DistributionMetricBuilder failureMetric = metricsBuilder.getDistributionMetric("FileSystemExchangeSource.s3GetObjectRequestsFailed");
+        return new BufferedExchangeStorageReader(fileUri -> {
+            String key = keyFromUri(fileUri);
+            String bucketName = getBucketName(fileUri);
+            S3AsyncClient client = s3AsyncClientProvider.apply(bucketName);
+            return (fileOffset, length, buffer, bufferOffset) -> {
+                GetObjectRequest request = GetObjectRequest.builder()
+                        .key(key)
+                        .bucket(bucketName)
+                        .range("bytes=" + fileOffset + "-" + (fileOffset + length - 1))
+                        .build();
+                ListenableFuture<GetObjectResponse> future = toListenableFuture(client.getObject(request, BufferWriteAsyncResponseTransformer.toBufferWrite(buffer, bufferOffset, length)));
+                stats.getGetObject().record(future);
+                stats.getGetObjectDataSizeInBytes().add(length);
+                recordDistributionMetric(future, successMetric, failureMetric);
+                return asVoid(mapReadFailure(future, fileUri));
+            };
+        }, sourceFiles, metricsBuilder, partSize, maxPageStorageSize);
     }
 
     private static <T> void recordDistributionMetric(ListenableFuture<T> future, DistributionMetricBuilder successMetric, DistributionMetricBuilder failureMetric)
