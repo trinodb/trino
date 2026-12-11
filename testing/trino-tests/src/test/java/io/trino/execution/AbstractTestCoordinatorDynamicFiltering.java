@@ -102,6 +102,7 @@ public abstract class AbstractTestCoordinatorDynamicFiltering
     private static final TestingMetadata.TestingColumnHandle SUPP_KEY_HANDLE = new TestingMetadata.TestingColumnHandle("suppkey", 2, BIGINT);
     private static final TestingMetadata.TestingColumnHandle ADDRESS_KEY_HANDLE = new TestingMetadata.TestingColumnHandle("address", 2, createVarcharType(40));
     private static final TestingMetadata.TestingColumnHandle CHAR_NAME_HANDLE = new TestingMetadata.TestingColumnHandle("name", 1, createCharType(25));
+    private static final TestingMetadata.TestingColumnHandle VARCHAR_NAME_HANDLE = new TestingMetadata.TestingColumnHandle("name", 1, createVarcharType(25));
     private static final TestingMetadata.TestingColumnHandle SS_SOLD_SK_HANDLE = new TestingMetadata.TestingColumnHandle("ss_sold_date_sk", 0, INTEGER);
 
     private volatile Set<ColumnHandle> expectedDynamicFilterColumnsCovered;
@@ -298,11 +299,26 @@ public abstract class AbstractTestCoordinatorDynamicFiltering
         String query = "SELECT * FROM customer_char c JOIN memory.default.customer_varchar s ON c.name = s.name AND s.custkey <= 10";
 
         assertQueryDynamicFilters(query, Set.of(CHAR_NAME_HANDLE), expected);
+    }
+
+    @Test
+    @Timeout(30)
+    public void testJoinWithLegacyCharVarcharCoercion()
+    {
+        computeActual("CREATE TABLE customer_varchar AS SELECT custkey, name FROM tpch.tiny.customer");
+        computeActual("CREATE TABLE memory.default.customer_char AS SELECT custkey, CAST(name AS char(25)) name FROM tpch.tiny.customer");
 
         Session legacyCoercion = Session.builder(getSession())
                 .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
                 .build();
-        assertQueryDynamicFilters(legacyCoercion, query, Set.of(CHAR_NAME_HANDLE), expected);
+        String query = "SELECT * FROM customer_varchar c JOIN memory.default.customer_char s ON c.name = s.name AND s.custkey <= 10";
+
+        // Each name becomes a prefix range, and adjacent ranges merge
+        TupleDomain<ColumnHandle> expected = TupleDomain.withColumnDomains(ImmutableMap.of(
+                VARCHAR_NAME_HANDLE, Domain.create(ValueSet.ofRanges(
+                        range(createVarcharType(25), utf8Slice("Customer#000000001"), true, utf8Slice("Customer#00000000:"), false),
+                        range(createVarcharType(25), utf8Slice("Customer#000000010"), true, utf8Slice("Customer#000000011"), false)), false)));
+        assertQueryDynamicFilters(legacyCoercion, query, Set.of(VARCHAR_NAME_HANDLE), expected);
     }
 
     @Test

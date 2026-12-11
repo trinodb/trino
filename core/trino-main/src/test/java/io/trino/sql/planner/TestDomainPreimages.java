@@ -633,6 +633,14 @@ public class TestDomainPreimages
         // A value longer than the source cannot be produced
         assertThat(castPreimage(Domain.singleValue(createCharType(5), utf8Slice("abcde")), createVarcharType(3)))
                 .isEqualTo(Domain.none(createVarcharType(3)));
+        // Each value contributes its prefix range, and values longer than the source are dropped
+        assertThat(castPreimage(multipleValues(createCharType(5), ImmutableList.of(utf8Slice("ab"), utf8Slice("abc"), utf8Slice("x"), utf8Slice("abcde"))), createVarcharType(3)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(
+                        range(createVarcharType(3), utf8Slice("ab"), true, utf8Slice("ac"), false),
+                        range(createVarcharType(3), utf8Slice("x"), true, utf8Slice("y"), false)), false));
+        // A value without an ASCII character has no prefix range
+        assertThat(castPreimage(multipleValues(createCharType(5), ImmutableList.of(utf8Slice("ab"), utf8Slice("é"))), createVarcharType(3)))
+                .isEqualTo(Domain.all(createVarcharType(3)));
     }
 
     @Test
