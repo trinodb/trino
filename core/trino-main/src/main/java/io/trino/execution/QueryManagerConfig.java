@@ -92,7 +92,8 @@ public class QueryManagerConfig
 
     private int queryManagerExecutorPoolSize = 5;
     private int queryExecutorPoolSize = 1000;
-    private int maxStateMachineCallbackThreads = 5;
+    private boolean queryExecutorVirtualThreadsEnabled = true;
+    private int maxStateMachineCallbackThreads = 1;
     private int maxSplitManagerCallbackThreads = 100;
 
     private Duration remoteTaskMaxErrorDuration = new Duration(1, MINUTES);
@@ -435,6 +436,19 @@ public class QueryManagerConfig
     public QueryManagerConfig setQueryExecutorPoolSize(String queryExecutorPoolSize)
     {
         this.queryExecutorPoolSize = ThreadCountParser.DEFAULT.parse(queryExecutorPoolSize);
+        return this;
+    }
+
+    public boolean isQueryExecutorVirtualThreadsEnabled()
+    {
+        return queryExecutorVirtualThreadsEnabled;
+    }
+
+    @Config("query.executor-virtual-threads-enabled")
+    @ConfigDescription("Run query scheduling on virtual threads")
+    public QueryManagerConfig setQueryExecutorVirtualThreadsEnabled(boolean queryExecutorVirtualThreadsEnabled)
+    {
+        this.queryExecutorVirtualThreadsEnabled = queryExecutorVirtualThreadsEnabled;
         return this;
     }
 
