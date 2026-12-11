@@ -14,9 +14,11 @@
 package io.trino.operator.project;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Ticker;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.array.ReferenceCountMap;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.operator.DriverYieldSignal;
 import io.trino.operator.WorkProcessor;
 import io.trino.operator.WorkProcessor.ProcessState;
 import io.trino.spi.Page;
@@ -27,6 +29,7 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
 import io.trino.sql.gen.columnar.FilterEvaluator;
 import io.trino.sql.gen.columnar.SelectAllEvaluator;
+import jakarta.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -47,9 +50,11 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.operator.WorkProcessor.ProcessState.finished;
 import static io.trino.operator.WorkProcessor.ProcessState.ofResult;
+import static io.trino.operator.WorkProcessor.ProcessState.yielded;
 import static io.trino.operator.project.SelectedPositions.positionsRange;
 import static io.trino.spi.block.DictionaryId.randomDictionaryId;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 @NotThreadSafe
 public class PageProcessor
@@ -57,6 +62,8 @@ public class PageProcessor
     public static final int MAX_BATCH_SIZE = 8 * 1024;
     static final int MAX_PAGE_SIZE_IN_BYTES = 16 * 1024 * 1024;
     static final int MIN_PAGE_SIZE_IN_BYTES = 4 * 1024 * 1024;
+    static final long MAX_BATCH_DURATION_NANOS = MILLISECONDS.toNanos(500);
+    static final long MIN_BATCH_DURATION_NANOS = MILLISECONDS.toNanos(100);
 
     private final DictionarySourceIdFunction dictionarySourceIdFunction = new DictionarySourceIdFunction();
     private final Optional<FilterEvaluator> filterEvaluator;
@@ -64,11 +71,19 @@ public class PageProcessor
     private final List<PageProjection> projections;
     // identity projections return a subset of the input page and cannot expand output size
     private final boolean identityProjections;
+    @Nullable
+    private final Ticker ticker;
 
     private FilterEvaluator dynamicFilterEvaluator;
     private int projectBatchSize;
 
     public PageProcessor(Optional<FilterEvaluator> filterEvaluator, Optional<Supplier<FilterEvaluator>> dynamicFilterSupplier, List<? extends PageProjection> projections, OptionalInt initialBatchSize)
+    {
+        this(filterEvaluator, dynamicFilterSupplier, projections, initialBatchSize, Ticker.systemTicker());
+    }
+
+    @VisibleForTesting
+    public PageProcessor(Optional<FilterEvaluator> filterEvaluator, Optional<Supplier<FilterEvaluator>> dynamicFilterSupplier, List<? extends PageProjection> projections, OptionalInt initialBatchSize, Ticker ticker)
     {
         this.filterEvaluator = requireNonNull(filterEvaluator, "filterEvaluator is null");
         this.dynamicFilterSupplier = requireNonNull(dynamicFilterSupplier, "dynamicFilterSupplier is null");
@@ -88,12 +103,14 @@ public class PageProcessor
         else {
             this.projectBatchSize = initialBatchSize.orElse(1);
         }
+        requireNonNull(ticker, "ticker is null");
+        this.ticker = ticker == Ticker.systemTicker() ? null : ticker;
     }
 
     @VisibleForTesting
     public PageProcessor(Optional<FilterEvaluator> filterEvaluator, List<? extends PageProjection> projections)
     {
-        this(filterEvaluator, Optional.empty(), projections, OptionalInt.of(1));
+        this(filterEvaluator, Optional.empty(), projections, OptionalInt.of(1), Ticker.systemTicker());
     }
 
     @VisibleForTesting
@@ -107,6 +124,16 @@ public class PageProcessor
             ConnectorSession session,
             LocalMemoryContext memoryContext,
             PageProcessorMetrics metrics,
+            SourcePage page)
+    {
+        return createWorkProcessor(session, memoryContext, metrics, null, page);
+    }
+
+    public WorkProcessor<Page> createWorkProcessor(
+            ConnectorSession session,
+            LocalMemoryContext memoryContext,
+            PageProcessorMetrics metrics,
+            @Nullable DriverYieldSignal yieldSignal,
             SourcePage page)
     {
         // limit the scope of the dictionary ids to just one page
@@ -160,7 +187,7 @@ public class PageProcessor
             }
         }
 
-        return WorkProcessor.create(new ProjectSelectedPositions(session, memoryContext, metrics, page, selectedPositions));
+        return WorkProcessor.create(new ProjectSelectedPositions(session, memoryContext, metrics, yieldSignal, page, selectedPositions));
     }
 
     private static boolean isAllPositions(SelectedPositions selectedPositions, int positionCount)
@@ -176,15 +203,20 @@ public class PageProcessor
         private final ConnectorSession session;
         private final LocalMemoryContext memoryContext;
         private final PageProcessorMetrics metrics;
+        @Nullable
+        private final DriverYieldSignal yieldSignal;
 
         private SourcePage page;
         private final Block[] previouslyComputedResults;
         private SelectedPositions selectedPositions;
+        private boolean firstBatch = true;
+        private boolean lastProcessYielded;
 
         private ProjectSelectedPositions(
                 ConnectorSession session,
                 LocalMemoryContext memoryContext,
                 PageProcessorMetrics metrics,
+                @Nullable DriverYieldSignal yieldSignal,
                 SourcePage page,
                 SelectedPositions selectedPositions)
         {
@@ -192,6 +224,7 @@ public class PageProcessor
 
             this.session = session;
             this.metrics = metrics;
+            this.yieldSignal = yieldSignal;
             this.page = page;
             this.memoryContext = memoryContext;
             this.selectedPositions = selectedPositions;
@@ -206,6 +239,14 @@ public class PageProcessor
                     return finished();
                 }
 
+                if (!firstBatch) {
+                    if (yieldSignal != null && !lastProcessYielded && yieldSignal.isSet()) {
+                        lastProcessYielded = true;
+                        return yielded();
+                    }
+                    lastProcessYielded = false;
+                }
+
                 int batchSize = Math.min(selectedPositions.size(), projectBatchSize);
                 ProcessBatchResult result = processBatch(batchSize);
 
@@ -216,11 +257,12 @@ public class PageProcessor
                     continue;
                 }
 
+                firstBatch = false;
                 verify(result.isSuccess());
                 Page resultPage = result.getPage();
                 if (!identityProjections) {
                     // output size is bounded by the input page, so no need to measure it or adapt the batch size
-                    updateBatchSize(resultPage.getPositionCount(), resultPage.getSizeInBytes());
+                    updateBatchSize(resultPage.getPositionCount(), resultPage.getSizeInBytes(), result.batchDurationNanos());
                 }
 
                 // remove batch from selectedPositions and previouslyComputedResults
@@ -248,15 +290,15 @@ public class PageProcessor
             }
         }
 
-        private void updateBatchSize(int positionCount, long pageSize)
+        private void updateBatchSize(int positionCount, long pageSize, long batchDurationNanos)
         {
-            // if we produced a large page, halve the batch size for the next call
-            if (positionCount > 1 && pageSize > MAX_PAGE_SIZE_IN_BYTES) {
+            // if we produced a large page or the batch took too long, halve the batch size for the next call
+            if (positionCount > 1 && (pageSize > MAX_PAGE_SIZE_IN_BYTES || batchDurationNanos > MAX_BATCH_DURATION_NANOS)) {
                 projectBatchSize = projectBatchSize / 2;
             }
 
-            // if we produced a small page, double the batch size for the next call
-            if (pageSize < MIN_PAGE_SIZE_IN_BYTES && projectBatchSize < MAX_BATCH_SIZE) {
+            // if we produced a small page quickly, double the batch size for the next call
+            if (pageSize < MIN_PAGE_SIZE_IN_BYTES && batchDurationNanos < MIN_BATCH_DURATION_NANOS && projectBatchSize < MAX_BATCH_SIZE) {
                 projectBatchSize = projectBatchSize * 2;
             }
         }
@@ -307,6 +349,7 @@ public class PageProcessor
             Block[] blocks = new Block[projections.size()];
 
             long pageSize = 0;
+            long batchDurationNanos = 0;
             SelectedPositions positionsBatch = selectedPositions.subRange(0, batchSize);
             for (int i = 0; i < projections.size(); i++) {
                 if (!identityProjections && positionsBatch.size() > 1 && pageSize > MAX_PAGE_SIZE_IN_BYTES) {
@@ -320,9 +363,11 @@ public class PageProcessor
                 }
                 else {
                     SourcePage inputChannelsSourcePage = projection.getInputChannels().getInputChannels(page);
-                    long projectionStartNanos = System.nanoTime();
+                    long projectionStartNanos = readTicker();
                     Block result = projection.project(session, inputChannelsSourcePage, positionsBatch);
-                    metrics.recordProjectionTime(System.nanoTime() - projectionStartNanos);
+                    long projectionDurationNanos = readTicker() - projectionStartNanos;
+                    metrics.recordProjectionTime(projectionDurationNanos);
+                    batchDurationNanos += projectionDurationNanos;
 
                     previouslyComputedResults[i] = result;
                     blocks[i] = previouslyComputedResults[i];
@@ -332,8 +377,16 @@ public class PageProcessor
                     pageSize += blocks[i].getSizeInBytes();
                 }
             }
-            return ProcessBatchResult.processBatchSuccess(new Page(positionsBatch.size(), blocks));
+            return ProcessBatchResult.processBatchSuccess(new Page(positionsBatch.size(), blocks), batchDurationNanos);
         }
+    }
+
+    private long readTicker()
+    {
+        if (ticker == null) {
+            return System.nanoTime();
+        }
+        return ticker.read();
     }
 
     @VisibleForTesting
@@ -360,7 +413,7 @@ public class PageProcessor
         }
     }
 
-    private record ProcessBatchResult(ProcessBatchState state, Page page)
+    private record ProcessBatchResult(ProcessBatchState state, Page page, long batchDurationNanos)
     {
         public boolean isPageTooLarge()
         {
@@ -378,14 +431,21 @@ public class PageProcessor
             return verifyNotNull(page);
         }
 
-        public static ProcessBatchResult processBatchTooLarge()
+        @Override
+        public long batchDurationNanos()
         {
-            return new ProcessBatchResult(ProcessBatchState.PAGE_TOO_LARGE, null);
+            verify(state == ProcessBatchState.SUCCESS);
+            return batchDurationNanos;
         }
 
-        public static ProcessBatchResult processBatchSuccess(Page page)
+        public static ProcessBatchResult processBatchTooLarge()
         {
-            return new ProcessBatchResult(ProcessBatchState.SUCCESS, requireNonNull(page));
+            return new ProcessBatchResult(ProcessBatchState.PAGE_TOO_LARGE, null, 0);
+        }
+
+        public static ProcessBatchResult processBatchSuccess(Page page, long batchDurationNanos)
+        {
+            return new ProcessBatchResult(ProcessBatchState.SUCCESS, requireNonNull(page), batchDurationNanos);
         }
 
         private enum ProcessBatchState

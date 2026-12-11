@@ -274,6 +274,7 @@ public class ScanFilterAndProjectOperator
                                 connectorSession,
                                 outputMemoryContext,
                                 pageProcessorMetrics,
+                                yieldSignal,
                                 page);
                         // Note this is monitoring the original source page not the result page
                         return workProcessor.withProcessStateMonitor(new ProcessedBytesMonitor(page, bytes -> processedBytes += bytes));
