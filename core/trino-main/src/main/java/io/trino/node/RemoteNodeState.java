@@ -46,9 +46,11 @@ import static io.airlift.http.client.HttpUriBuilder.uriBuilderFrom;
 import static io.airlift.http.client.Request.Builder.prepareGet;
 import static io.airlift.json.JsonCodec.jsonCodec;
 import static io.trino.node.NodeState.ACTIVE;
+import static io.trino.node.NodeState.DRAINED;
 import static io.trino.node.NodeState.GONE;
 import static io.trino.node.NodeState.INACTIVE;
 import static io.trino.node.NodeState.INVALID;
+import static io.trino.node.NodeState.SHUTTING_DOWN;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElseGet;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -72,6 +74,7 @@ public class RemoteNodeState
     private final AtomicReference<InternalNode> internalNode = new AtomicReference<>();
     private final AtomicReference<NodeState> nodeState = new AtomicReference<>(INACTIVE);
     private final AtomicBoolean hasBeenActive = new AtomicBoolean(false);
+    private final AtomicBoolean lastReportedDrainedOrShuttingDown = new AtomicBoolean(false);
     private final AtomicReference<ListenableFuture<Boolean>> future = new AtomicReference<>();
     private final AtomicLong lastSeenNanos;
     private final AtomicLong lastUpdateNanos;
@@ -104,6 +107,16 @@ public class RemoteNodeState
     public boolean hasBeenActive()
     {
         return hasBeenActive.get();
+    }
+
+    /**
+     * Returns whether the last response from the expected environment and version reported the node
+     * as drained or shutting down. Unlike {@link #getState()}, it is not overwritten when the node stops
+     * responding or a process of another version answers in its place.
+     */
+    public boolean lastReportedDrainedOrShuttingDown()
+    {
+        return lastReportedDrainedOrShuttingDown.get();
     }
 
     public void setSeen()
@@ -155,6 +168,7 @@ public class RemoteNodeState
                             }
                             else {
                                 nodeState = serverInfo.state();
+                                lastReportedDrainedOrShuttingDown.set(nodeState == DRAINED || nodeState == SHUTTING_DOWN);
                             }
 
                             // Only a node of a different version may not report the instance id. Such node is INVALID and is never used.
