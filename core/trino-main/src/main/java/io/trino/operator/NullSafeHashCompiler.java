@@ -27,10 +27,12 @@ import io.airlift.bytecode.control.ForLoop;
 import io.airlift.bytecode.control.IfStatement;
 import io.airlift.bytecode.expression.BytecodeExpression;
 import io.trino.operator.scalar.CombineHashFunction;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import io.trino.sql.gen.Binding;
 import io.trino.sql.gen.CallSiteBinder;
 import org.assertj.core.util.VisibleForTesting;
 
@@ -43,17 +45,18 @@ import static io.airlift.bytecode.Access.a;
 import static io.airlift.bytecode.Parameter.arg;
 import static io.airlift.bytecode.ParameterizedType.type;
 import static io.airlift.bytecode.expression.BytecodeExpressions.add;
-import static io.airlift.bytecode.expression.BytecodeExpressions.and;
 import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
 import static io.airlift.bytecode.expression.BytecodeExpressions.constantLong;
 import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
 import static io.airlift.bytecode.expression.BytecodeExpressions.lessThan;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.type.TypeUtils.NULL_HASH_CODE;
 import static io.trino.sql.gen.BytecodeUtils.invoke;
+import static io.trino.sql.gen.SqlTypeBytecodeExpression.constantType;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
 import static io.trino.util.CompilerUtils.makeClassName;
 
@@ -92,16 +95,20 @@ public final class NullSafeHashCompiler
                 .invokeConstructor(Object.class)
                 .ret();
 
-        MethodHandle hashMethod = typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL));
-        generateHashBlock(definition, callSiteBinder, hashMethod);
-        generateHashBlocksBatched("hashBatched", definition, callSiteBinder, hashMethod, false);
-        generateHashBlocksBatched("hashBatchedWithCombine", definition, callSiteBinder, hashMethod, true);
-        generateHashBlocksDictionary("hashBatchedDictionary", definition, callSiteBinder, hashMethod, false);
-        generateHashBlocksDictionary("hashBatchedDictionaryWithCombine", definition, callSiteBinder, hashMethod, true);
-        generateHashNonNullPositions("hashNonNullPositions", definition, callSiteBinder, hashMethod, false);
-        generateHashNonNullPositions("hashNonNullPositionsWithCombine", definition, callSiteBinder, hashMethod, true);
-        generateHashNonNullPositionsDictionary("hashNonNullPositionsDictionary", definition, callSiteBinder, hashMethod, false);
-        generateHashNonNullPositionsDictionary("hashNonNullPositionsDictionaryWithCombine", definition, callSiteBinder, hashMethod, true);
+        boolean primitiveType = type.getJavaType().isPrimitive();
+        MethodHandle hashMethod = typeOperators.getHashCodeOperator(
+                type,
+                simpleConvention(FAIL_ON_NULL, primitiveType ? NEVER_NULL : VALUE_BLOCK_POSITION_NOT_NULL));
+        Binding hashBinding = callSiteBinder.bind(hashMethod);
+        generateHashBlock(definition, callSiteBinder, type, primitiveType, hashBinding);
+        generateHashBlocksBatched("hashBatched", definition, callSiteBinder, type, primitiveType, hashBinding, false);
+        generateHashBlocksBatched("hashBatchedWithCombine", definition, callSiteBinder, type, primitiveType, hashBinding, true);
+        generateHashBlocksDictionary("hashBatchedDictionary", definition, callSiteBinder, type, primitiveType, hashBinding, false);
+        generateHashBlocksDictionary("hashBatchedDictionaryWithCombine", definition, callSiteBinder, type, primitiveType, hashBinding, true);
+        generateHashNonNullPositions("hashNonNullPositions", definition, callSiteBinder, type, primitiveType, hashBinding, false);
+        generateHashNonNullPositions("hashNonNullPositionsWithCombine", definition, callSiteBinder, type, primitiveType, hashBinding, true);
+        generateHashNonNullPositionsDictionary("hashNonNullPositionsDictionary", definition, callSiteBinder, type, primitiveType, hashBinding, false);
+        generateHashNonNullPositionsDictionary("hashNonNullPositionsDictionaryWithCombine", definition, callSiteBinder, type, primitiveType, hashBinding, true);
 
         try {
             return defineHiddenClass(definition, NullSafeHash.class, callSiteBinder.getClassData())
@@ -113,7 +120,7 @@ public final class NullSafeHashCompiler
         }
     }
 
-    private static void generateHashBlock(ClassDefinition definition, CallSiteBinder callSiteBinder, MethodHandle hashMethod)
+    private static void generateHashBlock(ClassDefinition definition, CallSiteBinder callSiteBinder, Type type, boolean primitiveType, Binding hashBinding)
     {
         Parameter block = arg("block", type(ValueBlock.class));
         Parameter position = arg("position", type(int.class));
@@ -130,11 +137,11 @@ public final class NullSafeHashCompiler
         body.append(new IfStatement()
                 .condition(block.invoke("isNull", boolean.class, position))
                 .ifTrue(hash.set(constantLong(NULL_HASH_CODE)))
-                .ifFalse(hash.set(computeHashNonNull(callSiteBinder, block, position, hashMethod))));
+                .ifFalse(hash.set(computeHashNonNull(callSiteBinder, type, primitiveType, hashBinding, block, position))));
         body.append(hash.ret());
     }
 
-    private static void generateHashBlocksBatched(String methodName, ClassDefinition definition, CallSiteBinder callSiteBinder, MethodHandle hashMethod, boolean combineHash)
+    private static void generateHashBlocksBatched(String methodName, ClassDefinition definition, CallSiteBinder callSiteBinder, Type type, boolean primitiveType, Binding hashBinding, boolean combineHash)
     {
         Parameter block = arg("block", type(ValueBlock.class));
         Parameter hashes = arg("hashes", type(long[].class));
@@ -155,30 +162,37 @@ public final class NullSafeHashCompiler
 
         Variable index = scope.declareVariable(int.class, "index");
         Variable position = scope.declareVariable(int.class, "position");
-        Variable mayHaveNull = scope.declareVariable(boolean.class, "mayHaveNull");
         Variable hash = scope.declareVariable(long.class, "hash");
 
         body.append(position.set(invokeStatic(Objects.class, "checkFromToIndex", int.class, offset, add(offset, length), block.invoke("getPositionCount", int.class))));
         body.append(invokeStatic(Objects.class, "checkFromIndexSize", int.class, constantInt(0), length, hashes.length()).pop());
 
-        BytecodeBlock computeHashLoop = new BytecodeBlock()
-                .append(mayHaveNull.set(block.invoke("mayHaveNull", boolean.class)))
-                .append(new ForLoop("for (int index = 0; index < length; index++)")
+        body.append(new IfStatement("if (block.mayHaveNull())")
+                .condition(block.invoke("mayHaveNull", boolean.class))
+                .ifTrue(new ForLoop("for (int index = 0; index < length; index++)")
                         .initialize(index.set(constantInt(0)))
                         .condition(lessThan(index, length))
                         .update(index.increment())
                         .body(new BytecodeBlock()
-                                .append(new IfStatement("if (mayHaveNull && block.isNull(position))")
-                                        .condition(and(mayHaveNull, block.invoke("isNull", boolean.class, position)))
+                                .append(new IfStatement("if (block.isNull(position))")
+                                        .condition(block.invoke("isNull", boolean.class, position))
                                         .ifTrue(hash.set(constantLong(NULL_HASH_CODE)))
-                                        .ifFalse(hash.set(computeHashNonNull(callSiteBinder, block, position, hashMethod))))
+                                        .ifFalse(hash.set(computeHashNonNull(callSiteBinder, type, primitiveType, hashBinding, block, position))))
                                 .append(setHashExpression(hashes, index, hash, combineHash))
-                                .append(position.increment())));
+                                .append(position.increment())))
+                .ifFalse(new ForLoop("for (int index = 0; index < length; index++)")
+                        .initialize(index.set(constantInt(0)))
+                        .condition(lessThan(index, length))
+                        .update(index.increment())
+                        .body(new BytecodeBlock()
+                                .append(hash.set(computeHashNonNull(callSiteBinder, type, primitiveType, hashBinding, block, position)))
+                                .append(setHashExpression(hashes, index, hash, combineHash))
+                                .append(position.increment()))));
 
-        body.append(computeHashLoop).ret();
+        body.ret();
     }
 
-    private static void generateHashBlocksDictionary(String methodName, ClassDefinition definition, CallSiteBinder callSiteBinder, MethodHandle hashMethod, boolean combineHash)
+    private static void generateHashBlocksDictionary(String methodName, ClassDefinition definition, CallSiteBinder callSiteBinder, Type type, boolean primitiveType, Binding hashBinding, boolean combineHash)
     {
         Parameter dictionaryBlock = arg("dictionaryBlock", type(DictionaryBlock.class));
         Parameter hashes = arg("hashes", type(long[].class));
@@ -200,32 +214,38 @@ public final class NullSafeHashCompiler
         body.append(invokeStatic(Objects.class, "checkFromToIndex", int.class, offset, add(offset, length), dictionaryBlock.invoke("getPositionCount", int.class)));
         body.append(invokeStatic(Objects.class, "checkFromIndexSize", int.class, constantInt(0), length, hashes.length()).pop());
 
-        Variable mayHaveNull = scope.declareVariable(boolean.class, "mayHaveNull");
         Variable hash = scope.declareVariable(long.class, "hash");
         Variable valueBlock = scope.declareVariable("valueBlock", body, dictionaryBlock.invoke("getUnderlyingValueBlock", ValueBlock.class));
         Variable index = scope.declareVariable(int.class, "index");
         Variable rawIds = scope.declareVariable("rawIds", body, dictionaryBlock.invoke("getRawIds", int[].class));
-        Variable rawIdsOffset = scope.declareVariable("rawIdsOffset", body, dictionaryBlock.invoke("getRawIdsOffset", int.class));
+        Variable rawIdsOffset = scope.declareVariable("rawIdsOffset", body, add(dictionaryBlock.invoke("getRawIdsOffset", int.class), offset));
 
-        BytecodeBlock computeHashLoop = new BytecodeBlock()
-                .append(mayHaveNull.set(valueBlock.invoke("mayHaveNull", boolean.class)))
-                .append(new ForLoop("for (int index = 0; index < length; index++)")
+        body.append(new IfStatement("if (valueBlock.mayHaveNull())")
+                .condition(valueBlock.invoke("mayHaveNull", boolean.class))
+                .ifTrue(new ForLoop("for (int index = 0; index < length; index++)")
                         .initialize(index.set(constantInt(0)))
                         .condition(lessThan(index, length))
                         .update(index.increment())
                         .body(new BytecodeBlock()
-                                // position = rawIds[rawIdsOffset + offset + index]
-                                .append(position.set(rawIds.getElement(add(rawIdsOffset, add(offset, index)))))
-                                .append(new IfStatement("if (mayHaveNull && block.isNull(position))")
-                                        .condition(and(mayHaveNull, valueBlock.invoke("isNull", boolean.class, position)))
+                                .append(position.set(rawIds.getElement(add(rawIdsOffset, index))))
+                                .append(new IfStatement("if (valueBlock.isNull(position))")
+                                        .condition(valueBlock.invoke("isNull", boolean.class, position))
                                         .ifTrue(hash.set(constantLong(NULL_HASH_CODE)))
-                                        .ifFalse(hash.set(computeHashNonNull(callSiteBinder, valueBlock, position, hashMethod))))
-                                .append(setHashExpression(hashes, index, hash, combineHash))));
+                                        .ifFalse(hash.set(computeHashNonNull(callSiteBinder, type, primitiveType, hashBinding, valueBlock, position))))
+                                .append(setHashExpression(hashes, index, hash, combineHash))))
+                .ifFalse(new ForLoop("for (int index = 0; index < length; index++)")
+                        .initialize(index.set(constantInt(0)))
+                        .condition(lessThan(index, length))
+                        .update(index.increment())
+                        .body(new BytecodeBlock()
+                                .append(position.set(rawIds.getElement(add(rawIdsOffset, index))))
+                                .append(hash.set(computeHashNonNull(callSiteBinder, type, primitiveType, hashBinding, valueBlock, position)))
+                                .append(setHashExpression(hashes, index, hash, combineHash)))));
 
-        body.append(computeHashLoop).ret();
+        body.ret();
     }
 
-    private static void generateHashNonNullPositions(String methodName, ClassDefinition definition, CallSiteBinder callSiteBinder, MethodHandle hashMethod, boolean combineHash)
+    private static void generateHashNonNullPositions(String methodName, ClassDefinition definition, CallSiteBinder callSiteBinder, Type type, boolean primitiveType, Binding hashBinding, boolean combineHash)
     {
         Parameter block = arg("block", type(ValueBlock.class));
         Parameter hashes = arg("hashes", type(long[].class));
@@ -255,13 +275,13 @@ public final class NullSafeHashCompiler
                         .update(index.increment())
                         .body(new BytecodeBlock()
                                 .append(position.set(positions.getElement(index)))
-                                .append(hash.set(computeHashNonNull(callSiteBinder, block, position, hashMethod)))
+                                .append(hash.set(computeHashNonNull(callSiteBinder, type, primitiveType, hashBinding, block, position)))
                                 .append(setHashExpression(hashes, position, hash, combineHash))));
 
         body.append(computeHashLoop).ret();
     }
 
-    private static void generateHashNonNullPositionsDictionary(String methodName, ClassDefinition definition, CallSiteBinder callSiteBinder, MethodHandle hashMethod, boolean combineHash)
+    private static void generateHashNonNullPositionsDictionary(String methodName, ClassDefinition definition, CallSiteBinder callSiteBinder, Type type, boolean primitiveType, Binding hashBinding, boolean combineHash)
     {
         Parameter dictionaryBlock = arg("dictionaryBlock", type(DictionaryBlock.class));
         Parameter hashes = arg("hashes", type(long[].class));
@@ -288,6 +308,8 @@ public final class NullSafeHashCompiler
         Variable position = scope.declareVariable(int.class, "position");
         Variable hash = scope.declareVariable(long.class, "hash");
         Variable valueBlock = scope.declareVariable("valueBlock", body, dictionaryBlock.invoke("getUnderlyingValueBlock", ValueBlock.class));
+        Variable rawIds = scope.declareVariable("rawIds", body, dictionaryBlock.invoke("getRawIds", int[].class));
+        Variable rawIdsOffset = scope.declareVariable("rawIdsOffset", body, dictionaryBlock.invoke("getRawIdsOffset", int.class));
         Variable index = scope.declareVariable(int.class, "index");
 
         BytecodeBlock computeHashLoop = new BytecodeBlock()
@@ -297,16 +319,18 @@ public final class NullSafeHashCompiler
                         .update(index.increment())
                         .body(new BytecodeBlock()
                                 .append(position.set(positions.getElement(index)))
-                                // long hash = valueBlock.hash<invokedynamic>(valueBlock, dictionaryBlock.getUnderlyingValuePosition(position))
-                                .append(hash.set(computeHashNonNull(callSiteBinder, valueBlock, dictionaryBlock.invoke("getUnderlyingValuePosition", int.class, position), hashMethod)))
+                                .append(hash.set(computeHashNonNull(callSiteBinder, type, primitiveType, hashBinding, valueBlock, rawIds.getElement(add(rawIdsOffset, position)))))
                                 .append(setHashExpression(hashes, position, hash, combineHash))));
 
         body.append(computeHashLoop).ret();
     }
 
-    private static BytecodeExpression computeHashNonNull(CallSiteBinder callSiteBinder, Variable block, BytecodeExpression position, MethodHandle hashMethod)
+    private static BytecodeExpression computeHashNonNull(CallSiteBinder callSiteBinder, Type type, boolean primitiveType, Binding hashBinding, Variable block, BytecodeExpression position)
     {
-        return invoke(callSiteBinder.bind(hashMethod), "hash", block, position);
+        if (primitiveType) {
+            return invoke(hashBinding, "hash", constantType(callSiteBinder, type).getValue(block.cast(Block.class), position));
+        }
+        return invoke(hashBinding, "hash", block, position);
     }
 
     private static BytecodeExpression setHashExpression(Parameter hashes, Variable index, Variable hash, boolean combineHash)
