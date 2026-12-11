@@ -23,6 +23,7 @@ import com.google.errorprone.annotations.FormatMethod;
 import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
 import io.trino.memory.context.AggregatedMemoryContext;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.parquet.ChunkKey;
 import io.trino.parquet.Column;
 import io.trino.parquet.DiskRange;
@@ -104,6 +105,7 @@ import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
 import static io.trino.parquet.ParquetValidationUtils.validateParquet;
 import static io.trino.parquet.ParquetWriteValidation.StatisticsValidation.createStatisticsValidationBuilder;
 import static io.trino.parquet.ParquetWriteValidation.WriteChecksumBuilder.createWriteChecksumBuilder;
+import static io.trino.parquet.reader.ColumnReaderFactory.isFlatColumn;
 import static io.trino.parquet.reader.ListColumnReader.calculateCollectionOffsets;
 import static io.trino.parquet.reader.PageReader.createPageReader;
 import static io.trino.spi.block.Bitmap.isSet;
@@ -179,6 +181,7 @@ public class ParquetReader
     private final Map<ChunkKey, FilteredOffsetIndex> filteredOffsetIndexes = new HashMap<>();
     private final Map<ChunkKey, ChunkedInputStream> offsetIndexReaders;
     private final Map<ChunkKey, Supplier<OffsetIndex>> offsetIndexLoaders;
+    private final LocalMemoryContext offsetIndexMemoryContext;
     private final Optional<ParquetWriteValidation> writeValidation;
     private final Optional<WriteChecksumBuilder> writeChecksumBuilder;
     private final Optional<StatisticsValidation> rowGroupStatisticsValidation;
@@ -277,6 +280,7 @@ public class ParquetReader
         ListMultimap<ChunkKey, DiskRange> ranges = ArrayListMultimap.create();
         ListMultimap<ChunkKey, DiskRange> offsetIndexRanges = ArrayListMultimap.create();
         ImmutableMap.Builder<ChunkKey, Supplier<OffsetIndex>> offsetIndexLoaders = ImmutableMap.builder();
+        long retainedOffsetIndexBytes = 0;
         Map<String, LongCount> codecMetrics = new HashMap<>();
         for (int rowGroup = 0; rowGroup < rowGroups.size(); rowGroup++) {
             PrunedBlockMetadata blockMetadata = rowGroups.get(rowGroup).prunedBlockMetadata();
@@ -310,18 +314,33 @@ public class ParquetReader
                     columnIndexRowsFiltered = 0;
                 }
                 IndexReference offsetIndexReference = chunkMetadata.getOffsetIndexReference();
-                if (options.isUseColumnIndex() && blockRowRanges[rowGroup] == null && field.getDescriptor().getMaxRepetitionLevel() > 0 && offsetIndexReference != null && decryptionContext.isEmpty()) {
-                    // The offset index avoids decoding the skipped pages of nested columns
-                    ChunkKey chunkKey = new ChunkKey(columnId, rowGroup);
-                    OffsetIndex columnIndexStoreOffsetIndex = rowGroups.get(rowGroup).columnIndexStore()
-                            .map(store -> store.getOffsetIndex(columnPath))
-                            .orElse(null);
-                    if (columnIndexStoreOffsetIndex != null) {
-                        // Already read for pruning pages by the column index
-                        offsetIndexLoaders.put(chunkKey, () -> usableOffsetIndex(columnIndexStoreOffsetIndex, chunkMetadata, rowGroupRowCount));
-                    }
-                    else {
-                        offsetIndexRanges.put(chunkKey, new DiskRange(offsetIndexReference.getOffset(), offsetIndexReference.getLength()));
+                if (options.isUseColumnIndex() && blockRowRanges[rowGroup] == null && offsetIndexReference != null && decryptionContext.isEmpty()) {
+                    // The offset index avoids decoding the skipped pages of nested columns, and avoids reading them
+                    // for column chunks larger than the buffer, which are read in parts. Other column chunks are read whole,
+                    // and the offset index is not worth an additional read for them.
+                    boolean largerThanBuffer = totalLength > options.getMaxBufferSize().toBytes();
+                    if (!isFlatColumn(field) || largerThanBuffer) {
+                        ChunkKey chunkKey = new ChunkKey(columnId, rowGroup);
+                        OffsetIndex columnIndexStoreOffsetIndex = rowGroups.get(rowGroup).columnIndexStore()
+                                .map(store -> store.getOffsetIndex(columnPath))
+                                .orElse(null);
+                        Optional<Slice> bufferedOffsetIndex = Optional.empty();
+                        if (columnIndexStoreOffsetIndex == null) {
+                            bufferedOffsetIndex = dataSource.findBufferedSlice(offsetIndexReference.getOffset(), offsetIndexReference.getLength());
+                        }
+                        if (columnIndexStoreOffsetIndex != null) {
+                            // Already read for pruning pages by the column index
+                            offsetIndexLoaders.put(chunkKey, () -> usableOffsetIndex(columnIndexStoreOffsetIndex, chunkMetadata, rowGroupRowCount));
+                        }
+                        else if (bufferedOffsetIndex.isPresent()) {
+                            // The tail is released after planning, so the reader keeps its own copy
+                            Slice offsetIndexBytes = bufferedOffsetIndex.get().copy();
+                            retainedOffsetIndexBytes += offsetIndexBytes.getRetainedSize();
+                            offsetIndexLoaders.put(chunkKey, () -> loadOffsetIndex(offsetIndexBytes, chunkMetadata, rowGroupRowCount));
+                        }
+                        else if (largerThanBuffer) {
+                            offsetIndexRanges.put(chunkKey, new DiskRange(offsetIndexReference.getOffset(), offsetIndexReference.getLength()));
+                        }
                     }
                 }
                 // Update the metrics which records the codecs used along with data size
@@ -336,6 +355,10 @@ public class ParquetReader
         // The offset indexes of a file are stored next to each other, so nearby ones may share a read, which is made when the first of them is needed
         this.offsetIndexReaders = dataSource.planRead(offsetIndexRanges, memoryContext);
         this.offsetIndexLoaders = offsetIndexLoaders.buildOrThrow();
+        // The retained offset indexes are small, and are held until the reader is closed
+        this.offsetIndexMemoryContext = memoryContext.newLocalMemoryContext(ParquetReader.class.getSimpleName());
+        offsetIndexMemoryContext.setBytes(retainedOffsetIndexBytes);
+        dataSource.releaseBufferedSlices();
     }
 
     @Override
@@ -354,6 +377,7 @@ public class ParquetReader
         for (ChunkedInputStream chunkedInputStream : offsetIndexReaders.values()) {
             chunkedInputStream.close();
         }
+        offsetIndexMemoryContext.close();
         currentRowGroupMemoryContext.close();
         dataSource.close();
 

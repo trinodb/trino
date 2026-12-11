@@ -16,7 +16,9 @@ package io.trino.parquet.reader;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
+import io.airlift.units.DataSize;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.writer.ParquetWriterOptions;
@@ -64,6 +66,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiPredicate;
 
 import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetTestUtils.createParquetReader;
 import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
@@ -102,6 +105,85 @@ class TestParquetReaderOffsetIndexSeek
         ReadResult result = read(dataSource(file), types, columnNames, nestedColumns, TestParquetReaderOffsetIndexSeek::isEndOfRowGroup);
         assertThat(result.readPositions()).isGreaterThan(0);
         assertThat(result.dataPageReadCount()).isLessThan(totalPages);
+    }
+
+    @Test
+    void testSkippedPagesAreNotRead()
+            throws IOException
+    {
+        Page expected = createExpectedPage();
+        Slice file = writeTrinoFile(expected);
+        int requestsWithIndexesInTail = assertSkippedPagesAreNotRead(file, expected, DataSize.of(48, KILOBYTE));
+        // the offset indexes are not in the footer tail, so they are read separately
+        int requestsWithIndexesRead = assertSkippedPagesAreNotRead(file, expected, DataSize.ofBytes(8));
+        assertThat(requestsWithIndexesRead).isGreaterThan(requestsWithIndexesInTail);
+    }
+
+    /**
+     * @return the number of requests for the data of a read of the end of each row group
+     */
+    private static int assertSkippedPagesAreNotRead(Slice file, Page expected, DataSize footerReadSize)
+            throws IOException
+    {
+        // The buffer is smaller than the column chunks, so they are read in parts and the parts covered by skipped pages are not read.
+        // The id column is read lazily too, so pages of a flat column are skipped as well.
+        ParquetReaderOptions options = ParquetReaderOptions.builder()
+                .withMaxReadBlockRowCount(50)
+                .withMaxBufferSize(DataSize.of(4, KILOBYTE))
+                .withFooterReadSize(footerReadSize)
+                .build();
+        Page reordered = expected.getColumns(1, 2, 3, 4, 0);
+        List<Type> types = ImmutableList.of(ARRAY_TYPE, NESTED_ARRAY_TYPE, MAP_TYPE, ROW_TYPE, BIGINT);
+        List<String> columnNames = ImmutableList.of("values", "nested", "map", "row", "id");
+        ReadResult all = read(dataSource(file, options), options, types, columnNames, reordered, (_, _) -> true);
+        ReadResult endOfRowGroups = read(dataSource(file, options), options, types, columnNames, reordered, TestParquetReaderOffsetIndexSeek::isEndOfRowGroup);
+        assertThat(endOfRowGroups.readPositions()).isGreaterThan(0);
+        // dictionary pages are always read
+        assertThat(endOfRowGroups.readBytes()).isLessThan(all.readBytes() * 3 / 4);
+
+        // The nested columns would hide the savings of the flat column, so the bytes read for the id column alone are compared
+        Page withId = expected.getColumns(1, 0);
+        Page withoutId = expected.getColumns(1);
+        List<Type> withIdTypes = ImmutableList.of(ARRAY_TYPE, BIGINT);
+        List<String> withIdNames = ImmutableList.of("values", "id");
+        List<Type> withoutIdTypes = ImmutableList.of(ARRAY_TYPE);
+        List<String> withoutIdNames = ImmutableList.of("values");
+        long idAll = read(dataSource(file, options), options, withIdTypes, withIdNames, withId, (_, _) -> true).readBytes()
+                - read(dataSource(file, options), options, withoutIdTypes, withoutIdNames, withoutId, (_, _) -> true).readBytes();
+        long idEndOfRowGroups = read(dataSource(file, options), options, withIdTypes, withIdNames, withId, TestParquetReaderOffsetIndexSeek::isEndOfRowGroup).readBytes()
+                - read(dataSource(file, options), options, withoutIdTypes, withoutIdNames, withoutId, TestParquetReaderOffsetIndexSeek::isEndOfRowGroup).readBytes();
+        assertThat(idEndOfRowGroups).isLessThan(idAll * 3 / 4);
+
+        readRandomColumnSelections(file, options, types, columnNames, reordered, 11);
+        return endOfRowGroups.dataRequests();
+    }
+
+    @Test
+    void testOffsetIndexNotReadForSmallColumnChunks()
+            throws IOException
+    {
+        // The offset indexes are not in the tail of the file read with the footer, and the column chunks are smaller than the buffer,
+        // so the offset indexes are not read and the pages are decoded to skip them
+        ParquetReaderOptions options = ParquetReaderOptions.builder()
+                .withMaxReadBlockRowCount(50)
+                .withFooterReadSize(DataSize.ofBytes(8))
+                .build();
+        Page expected = createExpectedPage();
+        Slice file = writeTrinoFile(expected);
+        Page nestedColumns = expected.getColumns(1, 2, 3, 4);
+        List<Type> types = TYPES.subList(1, TYPES.size());
+        List<String> columnNames = COLUMN_NAMES.subList(1, COLUMN_NAMES.size());
+        ParquetMetadata metadata = MetadataReader.readFooter(new TestingParquetDataSource(file, options), Optional.empty());
+        assertThat(metadata.getBlocks())
+                .flatMap(BlockMetadata::columns)
+                .allSatisfy(column -> assertThat(column.getOffsetIndexReference()).isNotNull());
+
+        int totalPages = read(dataSource(file, options), options, types, columnNames, nestedColumns, (_, _) -> true).dataPageReadCount();
+        ReadResult result = read(dataSource(file, options), options, types, columnNames, nestedColumns, TestParquetReaderOffsetIndexSeek::isEndOfRowGroup);
+        assertThat(result.readPositions()).isGreaterThan(0);
+        assertThat(result.dataPageReadCount()).isEqualTo(totalPages);
+        // the data is read with a single request, as the file is smaller than the buffer
+        assertThat(result.dataRequests()).isEqualTo(1);
     }
 
     @Test
@@ -242,12 +324,17 @@ class TestParquetReaderOffsetIndexSeek
         writer.endBlock();
         writer.end(ImmutableMap.of());
 
+        // The column chunk is larger than the buffer, so the offset index is read to skip pages
+        ParquetReaderOptions options = ParquetReaderOptions.builder()
+                .withMaxReadBlockRowCount(50)
+                .withMaxBufferSize(DataSize.of(4, KILOBYTE))
+                .build();
         Slice slice = wrappedBuffer(Files.readAllBytes(file));
         List<Type> types = ImmutableList.of(ARRAY_TYPE);
         List<String> columnNames = ImmutableList.of("values");
-        int totalPages = read(dataSource(slice), types, columnNames, expected, (_, _) -> true).dataPageReadCount();
-        assertThat(read(dataSource(slice), types, columnNames, expected, TestParquetReaderOffsetIndexSeek::isEndOfRowGroup).dataPageReadCount()).isLessThan(totalPages);
-        readRandomColumnSelections(slice, ParquetReaderOptions.builder().withMaxReadBlockRowCount(50).build(), types, columnNames, expected, 5);
+        int totalPages = read(dataSource(slice, options), options, types, columnNames, expected, (_, _) -> true).dataPageReadCount();
+        assertThat(read(dataSource(slice, options), options, types, columnNames, expected, TestParquetReaderOffsetIndexSeek::isEndOfRowGroup).dataPageReadCount()).isLessThan(totalPages);
+        readRandomColumnSelections(slice, options, types, columnNames, expected, 5);
     }
 
     @Test

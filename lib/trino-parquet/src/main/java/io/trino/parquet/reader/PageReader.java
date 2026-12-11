@@ -129,6 +129,7 @@ public final class PageReader
                 metadata,
                 columnChunk,
                 offsetIndex,
+                memoizedOffsetIndexLoader,
                 columnDecryptionContext,
                 maxPageSizeInBytes);
 
@@ -222,7 +223,7 @@ public final class PageReader
         if (offsetIndex == null) {
             return OptionalLong.empty();
         }
-        int pageIndex = getNextPage().getPageIndex();
+        int pageIndex = getNextDataPageIndex();
         int pageCount = offsetIndex.getPageCount();
         if (pageIndex >= pageCount) {
             throw new ParquetDecodingException("Offset index of column %s in %s has %s pages, but the next data page is %s".formatted(columnPath.toDotString(), dataSourceId, pageCount, pageIndex));
@@ -231,6 +232,22 @@ public final class PageReader
         long nextFirstRowIndex = pageIndex + 1 < pageCount ? offsetIndex.getFirstRowIndex(pageIndex + 1) : rowGroupRowCount;
         long rowCount = nextFirstRowIndex - firstRowIndex;
         return rowCount > 0 ? OptionalLong.of(rowCount) : OptionalLong.empty();
+    }
+
+    /**
+     * Returns the number of values in the next data page of a column which has exactly one value per row, if its offset index allows to skip it.
+     * The value count from the offset index is verified when the header of the page was already read.
+     */
+    public OptionalLong getNextPageValueCountOfFlatColumn()
+    {
+        OptionalLong rowCount = getNextPageRowCount();
+        if (rowCount.isPresent() && (!bufferedPages.isEmpty() || !(compressedPages instanceof ParquetColumnChunkIterator))) {
+            int valueCount = getNextPage().getValueCount();
+            if (valueCount != rowCount.orElseThrow()) {
+                throw new ParquetDecodingException("Offset index of column %s in %s has %s rows in the next data page, but the page has %s values".formatted(columnPath.toDotString(), dataSourceId, rowCount.orElseThrow(), valueCount));
+            }
+        }
+        return rowCount;
     }
 
     public boolean hasNoNulls()
@@ -353,8 +370,27 @@ public final class PageReader
     public void skipNextPage()
     {
         verifyDictionaryPageRead();
+        if (bufferedPages.isEmpty() && compressedPages instanceof ParquetColumnChunkIterator columnChunkIterator) {
+            releaseCurrentPage();
+            // The page is skipped without reading its bytes, if the offset index is usable
+            if (columnChunkIterator.skipDataPage()) {
+                return;
+            }
+        }
         nextCompressedPage();
         releaseCurrentPage();
+    }
+
+    /**
+     * Returns the index of the next data page, without reading it from the column chunk if possible
+     */
+    private int getNextDataPageIndex()
+    {
+        if (bufferedPages.isEmpty() && compressedPages instanceof ParquetColumnChunkIterator columnChunkIterator) {
+            verifyDictionaryPageRead();
+            return columnChunkIterator.getNextDataPageIndex();
+        }
+        return getNextPage().getPageIndex();
     }
 
     public List<DataPage> getNextDataPages(int valueCount, int maxPageCount, long maxBufferedBytes)

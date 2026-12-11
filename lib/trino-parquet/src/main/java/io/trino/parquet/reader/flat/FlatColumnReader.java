@@ -33,6 +33,7 @@ import io.trino.parquet.reader.flat.FlatDefinitionLevelDecoder.DefinitionLevelDe
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
+import org.apache.parquet.io.ParquetDecodingException;
 
 import java.util.Arrays;
 import java.util.Optional;
@@ -158,6 +159,9 @@ public class FlatColumnReader<BufferType>
         long skippedPageBytes = 0;
         boolean firstPage = true;
         for (DataPage page : pageReader.getNextDataPages(valuesToConsume - pageStart + deferredPageValueCount, MAX_PAGE_LOOKAHEAD, maxBufferedBytes)) {
+            if (firstPage && deferredPageValueCount > 0) {
+                checkDeferredValueCount(page);
+            }
             int pageValueCount = page.getValueCount() - (firstPage ? deferredPageValueCount : 0);
             firstPage = false;
             int pageEnd = pageStart + pageValueCount;
@@ -482,6 +486,7 @@ public class FlatColumnReader<BufferType>
         DataPage page = readPage();
         rowRanges.resetForNewPage(page.getFirstRowIndex());
         if (deferredPageValueCount > 0) {
+            checkDeferredValueCount(page);
             int skipCount = deferredPageValueCount;
             deferredPageValueCount = 0;
             int nonNullCount = isNonNull() ? skipCount : definitionLevelDecoder.skip(skipCount);
@@ -491,14 +496,30 @@ public class FlatColumnReader<BufferType>
         return true;
     }
 
+    // The values to skip in a page were counted from the offset index, so the page must have at least that many
+    private void checkDeferredValueCount(DataPage page)
+    {
+        if (deferredPageValueCount > page.getValueCount()) {
+            throw new ParquetDecodingException("Offset index of column %s has %s values to skip in a page of %s values".formatted(field.getDescriptor(), deferredPageValueCount, page.getValueCount()));
+        }
+    }
+
     // When a large enough number of rows are skipped due to `seek` operation,
     // it is possible to skip decompressing and decoding parquet pages entirely.
     private int seekToNextPage(int remainingInBatch)
     {
         while (remainingInBatch > 0 && pageReader.hasNext()) {
-            DataPage page = pageReader.getNextPage();
             if (rowRanges == ALL_ROW_RANGES_ITERATOR) {
-                int remainingPageValues = page.getValueCount() - deferredPageValueCount;
+                // A flat column has a value per row, so the row count from the offset index allows to skip the page without reading it
+                OptionalLong pageRowCount = pageReader.getNextPageValueCountOfFlatColumn();
+                int pageValueCount;
+                if (pageRowCount.isPresent()) {
+                    pageValueCount = toIntExact(pageRowCount.orElseThrow());
+                }
+                else {
+                    pageValueCount = pageReader.getNextPage().getValueCount();
+                }
+                int remainingPageValues = pageValueCount - deferredPageValueCount;
                 if (remainingInBatch < remainingPageValues) {
                     deferredPageValueCount += remainingInBatch;
                     return 0;
@@ -509,6 +530,7 @@ public class FlatColumnReader<BufferType>
                 pageReader.skipNextPage();
                 continue;
             }
+            DataPage page = pageReader.getNextPage();
             rowRanges.resetForNewPage(page.getFirstRowIndex());
             if (remainingInBatch < page.getValueCount() || !rowRanges.isPageFullyConsumed(page.getValueCount())) {
                 readPage();

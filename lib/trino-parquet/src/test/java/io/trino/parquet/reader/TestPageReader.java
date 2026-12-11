@@ -652,6 +652,21 @@ public class TestPageReader
                 .hasMessageContaining("has 1 pages, but the next data page is 1");
     }
 
+    @Test
+    void testNextPageValueCountOfFlatColumn()
+    {
+        OffsetIndexBuilder offsetIndex = OffsetIndexBuilder.getBuilder();
+        offsetIndex.add(4, 100, 0);
+        offsetIndex.add(104, 100, 10);
+        assertThat(createPageReader(2, 10, offsetIndex::build, 20).getNextPageValueCountOfFlatColumn()).hasValue(10);
+
+        // the pages have fewer values than the offset index claims
+        PageReader pageReader = createPageReader(2, 8, offsetIndex::build, 20);
+        assertThatThrownBy(pageReader::getNextPageValueCountOfFlatColumn)
+                .isInstanceOf(ParquetDecodingException.class)
+                .hasMessageContaining("has 10 rows in the next data page, but the page has 8 values");
+    }
+
     private static PageReader createPageReader(int pageCount, int valuesPerPage, @Nullable Supplier<OffsetIndex> offsetIndexLoader, long rowGroupRowCount)
     {
         ImmutableList.Builder<Page> pages = ImmutableList.builder();
