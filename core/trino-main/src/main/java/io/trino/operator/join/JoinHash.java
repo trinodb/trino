@@ -90,10 +90,43 @@ public final class JoinHash
     }
 
     @Override
+    public boolean requiresExternalHash()
+    {
+        return pagesHash.requiresExternalHash();
+    }
+
+    @Override
     public void getJoinPosition(int[] positions, Page hashChannelsPage, Page allChannelsPage, long[] rawHashes, long[] result)
     {
         int[] addressIndexex = pagesHash.getAddressIndex(positions, hashChannelsPage, rawHashes);
         startJoinPosition(addressIndexex, positions, allChannelsPage, result);
+    }
+
+    @Override
+    public void getJoinPositionRange(int positionCount, Page hashChannelsPage, Page allChannelsPage, long[] rawHashes, long[] result)
+    {
+        int[] addressIndexes = pagesHash.getAddressIndexRange(positionCount, hashChannelsPage, rawHashes);
+        startJoinPositionRange(addressIndexes, positionCount, allChannelsPage, result);
+    }
+
+    private void startJoinPositionRange(int[] currentJoinPositions, int positionCount, Page allProbeChannelsPage, long[] result)
+    {
+        if (positionLinks == null) {
+            for (int i = 0; i < positionCount; i++) {
+                result[i] = currentJoinPositions[i];
+            }
+            return;
+        }
+
+        for (int index = 0; index < positionCount; index++) {
+            int joinPosition = currentJoinPositions[index];
+            if (joinPosition == -1) {
+                result[index] = -1;
+            }
+            else {
+                result[index] = positionLinks.start(joinPosition, index, allProbeChannelsPage);
+            }
+        }
     }
 
     private long startJoinPosition(int currentJoinPosition, int probePosition, Page allProbeChannelsPage)
@@ -153,6 +186,25 @@ public final class JoinHash
     public void appendTo(long position, PageBuilder pageBuilder, int outputChannelOffset)
     {
         pagesHash.appendTo(position, pageBuilder, outputChannelOffset);
+    }
+
+    @Override
+    public boolean hasFilter()
+    {
+        return filterFunction != null;
+    }
+
+    @Override
+    public boolean hasPositionLinks()
+    {
+        return positionLinks != null;
+    }
+
+    @Override
+    @Nullable
+    public BatchedOutput batchedOutput()
+    {
+        return pagesHash.batchedOutput();
     }
 
     @Override
