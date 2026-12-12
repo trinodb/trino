@@ -29,15 +29,20 @@ import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.Variable;
 import org.junit.jupiter.api.Test;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.sql.Types;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static java.lang.reflect.Proxy.newProxyInstance;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestMariaDbClient
@@ -56,15 +61,108 @@ public class TestMariaDbClient
                     .setJdbcTypeHandle(new JdbcTypeHandle(Types.DOUBLE, Optional.of("double"), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty()))
                     .build();
 
-    private static final JdbcClient JDBC_CLIENT = new MariaDbClient(
-            new BaseJdbcConfig(),
-            new JdbcStatisticsConfig(),
-            _ -> {
-                throw new UnsupportedOperationException();
-            },
-            new DefaultQueryBuilder(RemoteQueryModifier.NONE),
-            new DefaultIdentifierMapping(),
-            RemoteQueryModifier.NONE);
+    private static final JdbcClient JDBC_CLIENT = createClient(new MariaDbConfig());
+
+    private static MariaDbClient createClient(MariaDbConfig mariaDbConfig)
+    {
+        return new MariaDbClient(
+                new BaseJdbcConfig(),
+                mariaDbConfig,
+                new JdbcStatisticsConfig(),
+                _ -> {
+                    throw new UnsupportedOperationException();
+                },
+                new DefaultQueryBuilder(RemoteQueryModifier.NONE),
+                new DefaultIdentifierMapping(),
+                RemoteQueryModifier.NONE);
+    }
+
+    @Test
+    public void testPreparedStatementSetsFetchSizeHeuristic()
+            throws SQLException
+    {
+        assertThat(fetchSizeSetByClient(createClient(new MariaDbConfig()), Optional.of(4)))
+                .contains(25_000);
+    }
+
+    @Test
+    public void testPreparedStatementSetsConfiguredFetchSize()
+            throws SQLException
+    {
+        assertThat(fetchSizeSetByClient(createClient(new MariaDbConfig().setFetchSize(2000)), Optional.of(4)))
+                .contains(2000);
+    }
+
+    @Test
+    public void testPreparedStatementSkipsFetchSizeWithoutColumnCount()
+            throws SQLException
+    {
+        assertThat(fetchSizeSetByClient(createClient(new MariaDbConfig()), Optional.empty())).isEmpty();
+    }
+
+    private static Optional<Integer> fetchSizeSetByClient(MariaDbClient client, Optional<Integer> columnCount)
+            throws SQLException
+    {
+        AtomicInteger capturedFetchSize = new AtomicInteger(-1);
+        PreparedStatement capturingStatement = (PreparedStatement) newProxyInstance(
+                PreparedStatement.class.getClassLoader(),
+                new Class<?>[] {PreparedStatement.class},
+                (_, method, args) -> {
+                    if (method.getName().equals("setFetchSize")) {
+                        capturedFetchSize.set((int) args[0]);
+                        return null;
+                    }
+                    if (method.getName().equals("hashCode")) {
+                        return System.identityHashCode(capturedFetchSize);
+                    }
+                    if (method.getName().equals("equals")) {
+                        return false;
+                    }
+                    if (method.getName().equals("toString")) {
+                        return "TestPreparedStatement";
+                    }
+                    return defaultValue(method.getReturnType());
+                });
+
+        Connection connection = (Connection) newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] {Connection.class},
+                (_, method, _) -> {
+                    if (method.getName().equals("prepareStatement")) {
+                        return capturingStatement;
+                    }
+                    if (method.getName().equals("hashCode")) {
+                        return System.identityHashCode(capturedFetchSize);
+                    }
+                    if (method.getName().equals("equals")) {
+                        return false;
+                    }
+                    if (method.getName().equals("toString")) {
+                        return "TestConnection";
+                    }
+                    return defaultValue(method.getReturnType());
+                });
+
+        client.getPreparedStatement(connection, "SELECT 1", columnCount);
+        if (capturedFetchSize.get() < 0) {
+            return Optional.empty();
+        }
+        return Optional.of(capturedFetchSize.get());
+    }
+
+    private static Object defaultValue(Class<?> returnType)
+    {
+        if (!returnType.isPrimitive()) {
+            return null;
+        }
+        if (returnType == boolean.class) {
+            return false;
+        }
+        if (returnType == void.class) {
+            return null;
+        }
+        return 0;
+    }
 
     @Test
     public void testImplementCount()
