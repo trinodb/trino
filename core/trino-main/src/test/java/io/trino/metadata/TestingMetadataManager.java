@@ -48,6 +48,22 @@ public final class TestingMetadataManager
         return new Builder();
     }
 
+    private static class DefaultGlobalFunctionCatalogHolder
+    {
+        private static final GlobalFunctionCatalog INSTANCE = createInstance();
+
+        private static GlobalFunctionCatalog createInstance()
+        {
+            GlobalFunctionCatalog globalFunctionCatalog = new GlobalFunctionCatalog(
+                    () -> { throw new UnsupportedOperationException(); },
+                    () -> { throw new UnsupportedOperationException(); },
+                    () -> { throw new UnsupportedOperationException(); });
+            TypeOperators typeOperators = new TypeOperators();
+            globalFunctionCatalog.addFunctions(SystemFunctionBundle.create(new FeaturesConfig(), typeOperators, new BlockTypeOperators(typeOperators), UNKNOWN));
+            return globalFunctionCatalog;
+        }
+    }
+
     public static class Builder
     {
         private TransactionManager transactionManager;
@@ -90,12 +106,7 @@ public final class TestingMetadataManager
 
             GlobalFunctionCatalog globalFunctionCatalog = this.globalFunctionCatalog;
             if (globalFunctionCatalog == null) {
-                globalFunctionCatalog = new GlobalFunctionCatalog(
-                        () -> { throw new UnsupportedOperationException(); },
-                        () -> { throw new UnsupportedOperationException(); },
-                        () -> { throw new UnsupportedOperationException(); });
-                TypeOperators typeOperators = new TypeOperators();
-                globalFunctionCatalog.addFunctions(SystemFunctionBundle.create(new FeaturesConfig(), typeOperators, new BlockTypeOperators(typeOperators), UNKNOWN));
+                globalFunctionCatalog = DefaultGlobalFunctionCatalogHolder.INSTANCE;
             }
 
             if (languageFunctionManager == null) {

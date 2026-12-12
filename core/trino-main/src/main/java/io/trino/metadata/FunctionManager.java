@@ -380,14 +380,24 @@ public class FunctionManager
         }
     }
 
+    private static class TestingFunctionManagerHolder
+    {
+        private static final FunctionManager INSTANCE = createInstance();
+
+        private static FunctionManager createInstance()
+        {
+            TypeOperators typeOperators = new TypeOperators();
+            GlobalFunctionCatalog functionCatalog = new GlobalFunctionCatalog(
+                    () -> { throw new UnsupportedOperationException(); },
+                    () -> { throw new UnsupportedOperationException(); },
+                    () -> { throw new UnsupportedOperationException(); });
+            functionCatalog.addFunctions(SystemFunctionBundle.create(new FeaturesConfig(), typeOperators, new BlockTypeOperators(typeOperators), UNKNOWN));
+            return new FunctionManager(CatalogServiceProvider.fail(), functionCatalog, LanguageFunctionProvider.DISABLED);
+        }
+    }
+
     public static FunctionManager createTestingFunctionManager()
     {
-        TypeOperators typeOperators = new TypeOperators();
-        GlobalFunctionCatalog functionCatalog = new GlobalFunctionCatalog(
-                () -> { throw new UnsupportedOperationException(); },
-                () -> { throw new UnsupportedOperationException(); },
-                () -> { throw new UnsupportedOperationException(); });
-        functionCatalog.addFunctions(SystemFunctionBundle.create(new FeaturesConfig(), typeOperators, new BlockTypeOperators(typeOperators), UNKNOWN));
-        return new FunctionManager(CatalogServiceProvider.fail(), functionCatalog, LanguageFunctionProvider.DISABLED);
+        return TestingFunctionManagerHolder.INSTANCE;
     }
 }

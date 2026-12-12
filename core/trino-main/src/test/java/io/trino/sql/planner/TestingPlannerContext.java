@@ -68,6 +68,16 @@ public final class TestingPlannerContext
 {
     public static final PlannerContext PLANNER_CONTEXT = plannerContextBuilder().build();
 
+    private static class DefaultSystemFunctionsHolder
+    {
+        private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
+        private static final FunctionBundle SYSTEM_FUNCTIONS = SystemFunctionBundle.create(
+                new FeaturesConfig(),
+                TYPE_OPERATORS,
+                new BlockTypeOperators(TYPE_OPERATORS),
+                UNKNOWN);
+    }
+
     private TestingPlannerContext() {}
 
     public static Builder plannerContextBuilder()
@@ -122,7 +132,7 @@ public final class TestingPlannerContext
         public PlannerContext build()
         {
             FeaturesConfig featuresConfig = new FeaturesConfig();
-            TypeOperators typeOperators = new TypeOperators();
+            TypeOperators typeOperators = DefaultSystemFunctionsHolder.TYPE_OPERATORS;
 
             TypeRegistry typeRegistry = new TypeRegistry(typeOperators, featuresConfig);
             TypeManager typeManager = new InternalTypeManager(typeRegistry);
@@ -133,7 +143,7 @@ public final class TestingPlannerContext
                     () -> { throw new UnsupportedOperationException(); },
                     () -> { throw new UnsupportedOperationException(); },
                     () -> { throw new UnsupportedOperationException(); });
-            globalFunctionCatalog.addFunctions(SystemFunctionBundle.create(featuresConfig, typeOperators, new BlockTypeOperators(typeOperators), UNKNOWN));
+            globalFunctionCatalog.addFunctions(DefaultSystemFunctionsHolder.SYSTEM_FUNCTIONS);
             functionBundles.forEach(globalFunctionCatalog::addFunctions);
 
             BlockEncodingSerde blockEncodingSerde = new InternalBlockEncodingSerde(TESTING_BLOCK_ENCODING_MANAGER, typeManager);
