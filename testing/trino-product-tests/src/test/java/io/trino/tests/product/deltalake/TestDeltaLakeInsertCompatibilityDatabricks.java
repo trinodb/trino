@@ -57,9 +57,9 @@ class TestDeltaLakeInsertCompatibilityDatabricks
                         .hasMessageContaining("Unsupported codec: LZ4");
             }
             else {
-                env.executeTrinoSql("SET SESSION delta.compression_codec = '" + compressionCodec + "'");
-
-                env.executeTrinoSql("INSERT INTO " + trinoTableName + " TABLE tpch.tiny.nation");
+                env.executeTrinoSqlStatements(
+                        "SET SESSION delta.compression_codec = '" + compressionCodec + "'",
+                        "INSERT INTO " + trinoTableName + " TABLE tpch.tiny.nation");
                 List<Row> expected = env.executeTrinoSql("TABLE tpch.tiny.nation").getRows();
                 assertThat(env.executeTrinoSql("SELECT * FROM " + trinoTableName))
                         .containsOnly(expected);
