@@ -619,33 +619,45 @@ public class TestUnwrapCastInComparison
 
     private void validateBetween(Session session, String fromType, Object fromValue, String toType, Object minValue, Object maxValue)
     {
+        validateBetweenBatch(session, fromType, fromValue, toType, List.of(asList(minValue, maxValue)));
+    }
+
+    private void validateBetweenBatch(Session session, String fromType, Object fromValue, String toType, List<List<Object>> bounds)
+    {
+        String projections = bounds.stream()
+                .map(bound -> format(
+                        "(CAST(v AS %s) BETWEEN CAST(%s AS %s) AND CAST(%s AS %s)) " +
+                                "IS NOT DISTINCT FROM " +
+                                "(CAST(%s AS %s) BETWEEN CAST(%s AS %s) AND CAST(%s AS %s))",
+                        toType,
+                        bound.get(0),
+                        toType,
+                        bound.get(1),
+                        toType,
+                        fromValue,
+                        toType,
+                        bound.get(0),
+                        toType,
+                        bound.get(1),
+                        toType))
+                .collect(joining(", "));
+
         String query = format(
-                "SELECT (CAST(v AS %s) BETWEEN CAST(%s AS %s) AND CAST(%s AS %s)) " +
-                        "IS NOT DISTINCT FROM " +
-                        "(CAST(%s AS %s) BETWEEN CAST(%s AS %s) AND CAST(%s AS %s)) " +
-                        "FROM (VALUES CAST(%s AS %s)) t(v)",
-                toType,
-                minValue,
-                toType,
-                maxValue,
-                toType,
-                fromValue,
-                toType,
-                minValue,
-                toType,
-                maxValue,
-                toType,
+                "SELECT %s FROM (VALUES CAST(%s AS %s)) t(v)",
+                projections,
                 fromValue,
                 fromType);
 
-        boolean result = (boolean) assertions.execute(session, query)
+        List<Object> fields = assertions.execute(session, query)
                 .getMaterializedRows()
                 .get(0)
-                .getField(0);
+                .getFields();
 
-        assertThat(result)
-                .as("Query evaluated to false: " + query)
-                .isTrue();
+        for (int i = 0; i < fields.size(); i++) {
+            assertThat((boolean) fields.get(i))
+                    .as("BETWEEN %s evaluated to false for %s (%s) -> %s in query: %s", bounds.get(i), fromValue, fromType, toType, query)
+                    .isTrue();
+        }
     }
 
     /// Exercises the pool on its own and with a null appended, so that lists both with and without a null
@@ -657,58 +669,72 @@ public class TestUnwrapCastInComparison
         List<Object> withNull = new ArrayList<>(toValues);
         withNull.add(null);
 
-        validateIn(fromType, fromValue, toType, toValues);
-        validateIn(fromType, fromValue, toType, withNull);
+        List<List<?>> inLists = new ArrayList<>();
+        inLists.add(toValues);
+        inLists.add(withNull);
         for (Object first : withNull) {
             for (Object second : withNull) {
-                validateIn(fromType, fromValue, toType, asList(first, second));
+                inLists.add(asList(first, second));
             }
         }
+        validateInBatch(assertions.getDefaultSession(), fromType, fromValue, toType, inLists);
     }
 
     private void validateIn(String fromType, Object fromValue, String toType, List<?> toValues)
     {
-        validateIn(assertions.getDefaultSession(), fromType, fromValue, toType, toValues);
+        validateInBatch(assertions.getDefaultSession(), fromType, fromValue, toType, List.of(toValues));
     }
 
-    private void validateIn(Session session, String fromType, Object fromValue, String toType, List<?> toValues)
+    private void validateInBatch(Session session, String fromType, Object fromValue, String toType, List<List<?>> toValueLists)
     {
         // A list whose items cover a continuous range is collapsed into a BETWEEN before the cast in an IN is
         // unwrapped, so the pools above are kept sparse.
-        String list = toValues.stream()
-                .map(toValue -> format("CAST(%s AS %s)", toValue, toType))
+        String projections = toValueLists.stream()
+                .map(toValues -> {
+                    String list = toValues.stream()
+                            .map(toValue -> format("CAST(%s AS %s)", toValue, toType))
+                            .collect(joining(", "));
+                    return format(
+                            "(CAST(v AS %s) IN (%s)) IS NOT DISTINCT FROM (CAST(%s AS %s) IN (%s))",
+                            toType,
+                            list,
+                            fromValue,
+                            toType,
+                            list);
+                })
                 .collect(joining(", "));
 
         String query = format(
-                "SELECT (CAST(v AS %s) IN (%s)) " +
-                        "IS NOT DISTINCT FROM " +
-                        "(CAST(%s AS %s) IN (%s)) " +
-                        "FROM (VALUES CAST(ROW(%s) AS ROW(%s))) t(v)",
-                toType,
-                list,
-                fromValue,
-                toType,
-                list,
+                "SELECT %s FROM (VALUES CAST(ROW(%s) AS ROW(%s))) t(v)",
+                projections,
                 fromValue,
                 fromType);
 
-        boolean result = (boolean) assertions.execute(session, query)
+        List<Object> fields = assertions.execute(session, query)
                 .getMaterializedRows()
                 .get(0)
-                .getField(0);
+                .getFields();
 
-        assertThat(result)
-                .as("Query evaluated to false: " + query)
-                .isTrue();
+        for (int i = 0; i < fields.size(); i++) {
+            assertThat((boolean) fields.get(i))
+                    .as("IN list %s evaluated to false for %s (%s) -> %s in query: %s", toValueLists.get(i), fromValue, fromType, toType, query)
+                    .isTrue();
+        }
     }
 
     private void validateBetweenBounds(String fromType, Object fromValue, String toType)
     {
         // distinct, reversed, and single-null endpoints exercise independent endpoint rewriting and BETWEEN three-valued logic
-        validateBetween(fromType, fromValue, toType, 0, 1);
-        validateBetween(fromType, fromValue, toType, 1, 0);
-        validateBetween(fromType, fromValue, toType, null, 1);
-        validateBetween(fromType, fromValue, toType, 0, null);
+        validateBetweenBatch(
+                assertions.getDefaultSession(),
+                fromType,
+                fromValue,
+                toType,
+                List.of(
+                        asList(0, 1),
+                        asList(1, 0),
+                        asList(null, 1),
+                        asList(0, null)));
     }
 
     @Test
