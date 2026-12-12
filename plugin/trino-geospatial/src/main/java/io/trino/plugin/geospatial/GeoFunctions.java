@@ -2125,7 +2125,7 @@ public final class GeoFunctions
             return null;
         }
 
-        return spatialPartitions((KdbTree) kdbTree, new Rectangle(envelope.getMinX(), envelope.getMinY(), envelope.getMaxX(), envelope.getMaxY()));
+        return spatialPartitions((KdbTree) kdbTree, envelope);
     }
 
     @ScalarFunction("from_geojson_geometry")
@@ -2170,31 +2170,33 @@ public final class GeoFunctions
             return EMPTY_ARRAY_OF_INTS;
         }
 
-        Envelope expandedEnvelope = expandByDistance(envelope, distance);
-        return spatialPartitions((KdbTree) kdbTree, new Rectangle(expandedEnvelope.getMinX(), expandedEnvelope.getMinY(), expandedEnvelope.getMaxX(), expandedEnvelope.getMaxY()));
+        return spatialPartitions((KdbTree) kdbTree, expandByDistance(envelope, distance));
     }
 
-    private static Block spatialPartitions(KdbTree kdbTree, Rectangle envelope)
+    private static Block spatialPartitions(KdbTree kdbTree, Envelope envelope)
     {
-        Map<Integer, Rectangle> partitions = kdbTree.findIntersectingLeaves(envelope);
-        if (partitions.isEmpty()) {
-            return EMPTY_ARRAY_OF_INTS;
-        }
+        // The outermost partitions take geometries outside the tree extent
+        Rectangle extent = kdbTree.getRoot().getExtent();
+        Rectangle clampedEnvelope = new Rectangle(
+                extent.clampX(envelope.getMinX()),
+                extent.clampY(envelope.getMinY()),
+                extent.clampX(envelope.getMaxX()),
+                extent.clampY(envelope.getMaxY()));
+
+        Map<Integer, Rectangle> partitions = kdbTree.findIntersectingLeaves(clampedEnvelope);
 
         // For input rectangles that represent a single point, return at most one partition
-        // by excluding right and upper sides of partition rectangles. The logic that builds
-        // KDB tree needs to make sure to add some padding to the right and upper sides of the
-        // overall extent of the tree to avoid missing right-most and top-most points.
-        boolean point = (envelope.getWidth() == 0 && envelope.getHeight() == 0);
+        // by excluding right and upper sides of partition rectangles.
+        boolean point = (envelope.getMinX() == envelope.getMaxX() && envelope.getMinY() == envelope.getMaxY());
         if (point) {
             for (Entry<Integer, Rectangle> partition : partitions.entrySet()) {
-                if (envelope.getXMin() < partition.getValue().getXMax() && envelope.getYMin() < partition.getValue().getYMax()) {
+                if (clampedEnvelope.getXMin() < partition.getValue().getXMax() && clampedEnvelope.getYMin() < partition.getValue().getYMax()) {
                     BlockBuilder blockBuilder = IntegerType.INTEGER.createFixedSizeBlockBuilder(1);
                     IntegerType.INTEGER.writeInt(blockBuilder, partition.getKey());
                     return blockBuilder.build();
                 }
             }
-            throw new VerifyException(format("Cannot find half-open partition extent for a point: (%s, %s)", envelope.getXMin(), envelope.getYMin()));
+            throw new VerifyException(format("Cannot find half-open partition extent for a point: (%s, %s)", clampedEnvelope.getXMin(), clampedEnvelope.getYMin()));
         }
 
         BlockBuilder blockBuilder = IntegerType.INTEGER.createFixedSizeBlockBuilder(partitions.size());

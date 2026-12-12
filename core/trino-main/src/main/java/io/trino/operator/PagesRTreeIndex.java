@@ -92,6 +92,8 @@ public class PagesRTreeIndex
     private final boolean locatesBuildPointInProbe;
     private final JoinFilterFunction filterFunction;
     private final Map<Integer, Rectangle> partitions;
+    @Nullable
+    private final Rectangle partitionsExtent;
     private final IntArrayList matchingPositions = new IntArrayList();
     private final LocalMemoryContext pointLocatorMemoryContext;
 
@@ -204,6 +206,7 @@ public class PagesRTreeIndex
         this.locatesBuildPointInProbe = spatialPredicate == BUILD_WITHIN_PROBE || spatialPredicate == INTERSECTS;
         this.filterFunction = filterFunctionFactory.map(factory -> factory.create(session.toConnectorSession(), addresses, channelsToPages(channels))).orElse(null);
         this.partitions = requireNonNull(partitions, "partitions is null");
+        this.partitionsExtent = partitions.values().stream().reduce(Rectangle::merge).orElse(null);
         this.pointLocatorMemoryContext = requireNonNull(pointLocatorMemoryContext, "pointLocatorMemoryContext is null");
 
         checkArgument(!(constantRadius.isPresent() && radiusChannel.isPresent()), "Radius channel and constant radius are mutually exclusive");
@@ -428,8 +431,9 @@ public class PagesRTreeIndex
 
         Rectangle extent = partitions.get(partition);
 
-        double x = intersection.getMinX();
-        double y = intersection.getMinY();
+        // The outermost partitions take reference points outside the tree extent
+        double x = partitionsExtent.clampX(intersection.getMinX());
+        double y = partitionsExtent.clampY(intersection.getMinY());
         return x >= extent.getXMin() && x < extent.getXMax() && y >= extent.getYMin() && y < extent.getYMax();
     }
 

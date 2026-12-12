@@ -133,6 +133,49 @@ public class KdbTree
     public KdbTree(@JsonProperty("root") Node root)
     {
         this.root = requireNonNull(root, "root is null");
+        checkNode(root);
+    }
+
+    // Every point of the root extent belongs to exactly one leaf
+    private static void checkNode(Node node)
+    {
+        Rectangle extent = node.getExtent();
+        checkArgument(
+                extent.getXMin() < extent.getXMax() && extent.getYMin() < extent.getYMax(),
+                "Node extent must have positive width and height: %s",
+                extent);
+        if (node.getLeafId().isPresent()) {
+            return;
+        }
+        Node left = node.getLeft().orElseThrow();
+        Node right = node.getRight().orElseThrow();
+        checkArgument(
+                isSplit(extent, left.getExtent(), right.getExtent()) || isSplit(extent, right.getExtent(), left.getExtent()),
+                "Child extents %s and %s must split the node extent %s",
+                left.getExtent(),
+                right.getExtent(),
+                extent);
+        checkNode(left);
+        checkNode(right);
+    }
+
+    private static boolean isSplit(Rectangle extent, Rectangle lower, Rectangle upper)
+    {
+        boolean splitByX = lower.getXMin() == extent.getXMin()
+                && lower.getXMax() == upper.getXMin()
+                && upper.getXMax() == extent.getXMax()
+                && lower.getYMin() == extent.getYMin()
+                && lower.getYMax() == extent.getYMax()
+                && upper.getYMin() == extent.getYMin()
+                && upper.getYMax() == extent.getYMax();
+        boolean splitByY = lower.getYMin() == extent.getYMin()
+                && lower.getYMax() == upper.getYMin()
+                && upper.getYMax() == extent.getYMax()
+                && lower.getXMin() == extent.getXMin()
+                && lower.getXMax() == extent.getXMax()
+                && upper.getXMin() == extent.getXMin()
+                && upper.getXMax() == extent.getXMax();
+        return splitByX || splitByY;
     }
 
     @JsonProperty

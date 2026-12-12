@@ -384,6 +384,16 @@ public class TestSpatialJoins
                         "('along', 'point'), ('along', 'across'), ('along', 'along')",
                 TestSpatialJoins::assertPartitionedSpatialJoin);
 
+        // point with an infinite ordinate on the boundary between the partitions
+        assertQuery(
+                session,
+                "SELECT a.name, b.name FROM (VALUES ('POINT (10 Infinity)', 'above'), ('POINT (10 -Infinity)', 'below'), ('POINT (5 0)', 'left'), ('POINT (15 0)', 'right'), ('POINT (10 0)', 'middle')) AS a (wkt, name), " +
+                        "(VALUES ('POINT (8 0)', 'build_left'), ('POINT (12 0)', 'build_right')) AS b (wkt, name) " +
+                        "WHERE ST_Distance(ST_GeometryFromText(a.wkt), ST_GeometryFromText(b.wkt)) <= infinity()",
+                "VALUES ('above', 'build_left'), ('above', 'build_right'), ('below', 'build_left'), ('below', 'build_right'), ('left', 'build_left'), ('left', 'build_right'), " +
+                        "('right', 'build_left'), ('right', 'build_right'), ('middle', 'build_left'), ('middle', 'build_right')",
+                TestSpatialJoins::assertPartitionedSpatialJoin);
+
         assertUpdate("DROP TABLE boundary_partitioning");
     }
 
@@ -403,6 +413,45 @@ public class TestSpatialJoins
                 .setSystemProperty(SPATIAL_PARTITIONING_TABLE_NAME, "distance_partitioning")
                 .build();
         testDistanceQuery(session);
+    }
+
+    @Test
+    public void testDistributedSpatialJoinOutsideKdbTreeExtent()
+    {
+        assertUpdate("CREATE TABLE outside_extent_partitioning AS SELECT spatial_partitioning(ST_Point(x, y)) AS v " +
+                "FROM (VALUES (0, 0), (1, 0), (3, 0), (10, 0)) AS t (x, y)", 1);
+
+        Session session = Session.builder(getSession())
+                .setSystemProperty(SPATIAL_PARTITIONING_TABLE_NAME, "outside_extent_partitioning")
+                .build();
+
+        assertQuery(
+                Session.builder(session)
+                        .setSystemProperty(JOIN_DISTRIBUTION_TYPE, AUTOMATIC.name())
+                        .build(),
+                "SELECT a.name, b.name " +
+                        "FROM (VALUES (0, 1, 1.5e0, '0_1'), (3, 1, 0.5e0, '3_1'), (20, -5, 1.5e0, '20_-5')) AS a (x, y, r, name), " +
+                        "(VALUES (0, 0, '0_0'), (1, 0, '1_0'), (3, 0, '3_0'), (20, -6, '20_-6')) AS b (x, y, name) " +
+                        "WHERE ST_Distance(ST_Point(a.x, a.y), ST_Point(b.x, b.y)) <= a.r",
+                "VALUES ('0_1', '0_0'), ('0_1', '1_0'), ('20_-5', '20_-6')",
+                TestSpatialJoins::assertPartitionedSpatialJoin);
+
+        assertQuery(
+                session,
+                "SELECT a.name, b.name " +
+                        "FROM (VALUES " +
+                        "('POLYGON ((0 1, 2 1, 2 3, 0 3, 0 1))', 'a_above'), " +
+                        "('POLYGON ((-1 -1, 1 -1, 1 1, -1 1, -1 -1))', 'a_origin'), " +
+                        "('POLYGON ((20 -5, 22 -5, 22 -3, 20 -3, 20 -5))', 'a_right')) AS a (wkt, name), " +
+                        "(VALUES " +
+                        "('POLYGON ((1 2, 3 2, 3 4, 1 4, 1 2))', 'b_above'), " +
+                        "('POLYGON ((0.5 -2, 5 -2, 5 2, 0.5 2, 0.5 -2))', 'b_wide'), " +
+                        "('POLYGON ((21 -4, 23 -4, 23 -2, 21 -2, 21 -4))', 'b_right')) AS b (wkt, name) " +
+                        "WHERE ST_Intersects(ST_GeometryFromText(a.wkt), ST_GeometryFromText(b.wkt))",
+                "VALUES ('a_above', 'b_above'), ('a_above', 'b_wide'), ('a_origin', 'b_wide'), ('a_right', 'b_right')",
+                TestSpatialJoins::assertPartitionedSpatialJoin);
+
+        assertUpdate("DROP TABLE outside_extent_partitioning");
     }
 
     private void testDistanceQuery(Session session)

@@ -267,6 +267,18 @@ public class TestSpatialJoinPlanning
                         "WHERE ST_Contains(ST_GeometryFromText(wkt), ST_Point(lng, lat))",
                 "Invalid JSON string for KDB tree: .*");
 
+        // tree with a gap between the partitions
+        getPlanTester().executeStatement("CREATE TABLE gap_kdb_tree AS SELECT '{\"root\":{\"extent\":{\"xmin\":0.0,\"ymin\":0.0,\"xmax\":9.0,\"ymax\":4.0}," +
+                "\"left\":{\"extent\":{\"xmin\":0.0,\"ymin\":0.0,\"xmax\":4.0,\"ymax\":4.0},\"leafId\":0}," +
+                "\"right\":{\"extent\":{\"xmin\":5.0,\"ymin\":0.0,\"xmax\":9.0,\"ymax\":4.0},\"leafId\":1}}}' AS v");
+
+        assertInvalidSpatialPartitioning(
+                withSpatialPartitioning("gap_kdb_tree"),
+                "SELECT b.name, a.name " +
+                        "FROM points a, polygons b " +
+                        "WHERE ST_Contains(ST_GeometryFromText(wkt), ST_Point(lng, lat))",
+                "Invalid JSON string for KDB tree: .*");
+
         // more than one row
         getPlanTester().executeStatement(format("CREATE TABLE too_many_rows AS SELECT * FROM (VALUES '%s', '%s') AS t(v)", KDB_TREE_JSON, KDB_TREE_JSON));
 
