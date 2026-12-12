@@ -18,8 +18,6 @@ import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
 import io.trino.connector.CatalogHandle;
 import io.trino.connector.CatalogServiceProvider;
-import io.trino.connector.MockConnectorFactory;
-import io.trino.connector.MockConnectorPlugin;
 import io.trino.connector.TestingColumnHandle;
 import io.trino.exchange.ExchangeMetricsCollector;
 import io.trino.execution.warnings.WarningCollector;
@@ -57,8 +55,6 @@ import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.planner.TestingConnectorTransactionHandle;
 import io.trino.sql.tree.QualifiedName;
-import io.trino.testing.QueryRunner;
-import io.trino.testing.StandaloneQueryRunner;
 import io.trino.testing.TestingMetadata.TestingTableHandle;
 import io.trino.transaction.TransactionManager;
 import io.trino.type.CharVarcharCoercion;
@@ -103,6 +99,7 @@ import static io.trino.sql.planner.TestingPlannerContext.plannerContextBuilder;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static io.trino.transaction.InMemoryTransactionManager.createTestTransactionManager;
 import static java.util.Objects.requireNonNull;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
 
@@ -121,7 +118,6 @@ public abstract class BaseDataDefinitionTaskTest
     protected static final String MATERIALIZED_VIEW_PROPERTY_2_DEFAULT_VALUE = "defaultProperty2Value";
     protected static final Map<String, Object> MATERIALIZED_VIEW_PROPERTIES = ImmutableMap.of(MATERIALIZED_VIEW_PROPERTY_2_NAME, MATERIALIZED_VIEW_PROPERTY_2_DEFAULT_VALUE);
 
-    private QueryRunner queryRunner;
     protected Session testSession;
     protected MockMetadata metadata;
     protected PlannerContext plannerContext;
@@ -136,10 +132,7 @@ public abstract class BaseDataDefinitionTaskTest
         testSession = testSessionBuilder()
                 .setCatalog(TEST_CATALOG_NAME)
                 .build();
-        queryRunner = new StandaloneQueryRunner(testSession);
-        transactionManager = queryRunner.getTransactionManager();
-        queryRunner.installPlugin(new MockConnectorPlugin(MockConnectorFactory.create("initial")));
-        queryRunner.createCatalog(TEST_CATALOG_NAME, "initial", ImmutableMap.of());
+        transactionManager = createTestTransactionManager();
 
         metadata = new MockMetadata(TEST_CATALOG_NAME);
         plannerContext = plannerContextBuilder().withMetadata(metadata).build();
@@ -157,10 +150,6 @@ public abstract class BaseDataDefinitionTaskTest
     @AfterEach
     public void tearDown()
     {
-        if (queryRunner != null) {
-            queryRunner.close();
-            queryRunner = null;
-        }
         testSession = null;
         metadata = null;
         plannerContext = null;

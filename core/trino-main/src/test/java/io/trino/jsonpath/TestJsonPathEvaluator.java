@@ -166,6 +166,9 @@ public class TestJsonPathEvaluator
             .buildOrThrow();
 
     private static final List<String> PARAMETERS_ORDER = ImmutableList.copyOf(PARAMETERS.keySet());
+    private static final Session SESSION = testSessionBuilder().build();
+    private static final JsonPathEvaluator.Invoker INVOKER = new JsonPathEvaluator.Invoker(SESSION.toConnectorSession(), createTestingFunctionManager());
+    private static final CachingResolver RESOLVER = new CachingResolver(createTestingMetadataManager(), getCharVarcharCoercion(SESSION));
 
     @Test
     public void testLiterals()
@@ -1911,23 +1914,21 @@ public class TestJsonPathEvaluator
 
     private static PathEvaluationVisitor createPathVisitor(JsonNode input, boolean lax)
     {
-        Session session = testSessionBuilder().build();
         return new PathEvaluationVisitor(
                 lax,
                 JsonItems.fromJsonNode(input),
                 buildParameters(),
-                new JsonPathEvaluator.Invoker(session.toConnectorSession(), createTestingFunctionManager()),
-                new CachingResolver(createTestingMetadataManager(), getCharVarcharCoercion(session)));
+                INVOKER,
+                RESOLVER);
     }
 
     private static PathPredicateEvaluationVisitor createPredicateVisitor(JsonNode input, boolean lax)
     {
-        Session session = testSessionBuilder().build();
         return new PathPredicateEvaluationVisitor(
                 lax,
                 createPathVisitor(input, lax),
-                new JsonPathEvaluator.Invoker(session.toConnectorSession(), createTestingFunctionManager()),
-                new CachingResolver(createTestingMetadataManager(), getCharVarcharCoercion(session)));
+                INVOKER,
+                RESOLVER);
     }
 
     /// Converts the test's PARAMETERS map (values are JsonNode/TypedValue/sentinel)
