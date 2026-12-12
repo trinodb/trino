@@ -21,8 +21,11 @@ import org.junit.jupiter.api.Test;
 import java.util.Map;
 import java.util.Set;
 
+import static io.trino.geospatial.KdbTree.Node.newInternal;
+import static io.trino.geospatial.KdbTree.Node.newLeaf;
 import static io.trino.geospatial.KdbTree.buildKdbTree;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestKdbTree
 {
@@ -279,5 +282,44 @@ public class TestKdbTree
         assertThat(leafNodes.keySet()).isEqualTo(ImmutableSet.of(0, 1));
         assertThat(leafNodes).containsEntry(0, new Rectangle(0, 0, 4.5, 4 + height));
         assertThat(leafNodes).containsEntry(1, new Rectangle(4.5, 0, 9 + width, 4 + height));
+    }
+
+    @Test
+    public void testInvalidExtents()
+    {
+        assertThatThrownBy(() -> new KdbTree(newLeaf(new Rectangle(1, 0, 1, 4), 0)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Node extent must have positive width and height");
+        assertThatThrownBy(() -> new KdbTree(newLeaf(new Rectangle(0, 4, 9, 4), 0)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Node extent must have positive width and height");
+        assertThatThrownBy(() -> new KdbTree(newLeaf(new Rectangle(Double.POSITIVE_INFINITY, 0, Double.POSITIVE_INFINITY, 4), 0)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Node extent must have positive width and height");
+
+        Rectangle extent = new Rectangle(0, 0, 9, 4);
+        // gap between the children
+        assertInvalidSplit(extent, new Rectangle(0, 0, 4, 4), new Rectangle(5, 0, 9, 4));
+        // overlapping children
+        assertInvalidSplit(extent, new Rectangle(0, 0, 5, 4), new Rectangle(4, 0, 9, 4));
+        // children smaller than the node
+        assertInvalidSplit(extent, new Rectangle(0, 0, 4.5, 3), new Rectangle(4.5, 0, 9, 3));
+        // children larger than the node
+        assertInvalidSplit(extent, new Rectangle(-1, 0, 4.5, 4), new Rectangle(4.5, 0, 9, 4));
+
+        // unbounded extent with the upper child first
+        Rectangle unbounded = new Rectangle(Double.NEGATIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY);
+        KdbTree tree = new KdbTree(newInternal(
+                unbounded,
+                newLeaf(new Rectangle(Double.NEGATIVE_INFINITY, 0, Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY), 1),
+                newLeaf(new Rectangle(Double.NEGATIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 0), 0)));
+        assertThat(tree.getLeaves()).hasSize(2);
+    }
+
+    private static void assertInvalidSplit(Rectangle extent, Rectangle left, Rectangle right)
+    {
+        assertThatThrownBy(() -> new KdbTree(newInternal(extent, newLeaf(left, 0), newLeaf(right, 1))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("must split the node extent");
     }
 }

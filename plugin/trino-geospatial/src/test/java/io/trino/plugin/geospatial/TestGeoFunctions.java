@@ -88,18 +88,31 @@ public class TestGeoFunctions
         assertSpatialPartitions(kdbTreeJson, "POINT (1 2.5)", ImmutableList.of(1));
         // point at the corner of three partitions
         assertSpatialPartitions(kdbTreeJson, "POINT (4.5 2.5)", ImmutableList.of(4));
-        // points outside
-        assertSpatialPartitions(kdbTreeJson, "POINT (2 6)", ImmutableList.of());
-        assertSpatialPartitions(kdbTreeJson, "POINT (3 -1)", ImmutableList.of());
-        assertSpatialPartitions(kdbTreeJson, "POINT (10 3)", ImmutableList.of());
+        // points on the right and upper sides of the tree extent
+        assertSpatialPartitions(kdbTreeJson, "POINT (9 2)", ImmutableList.of(5));
+        assertSpatialPartitions(kdbTreeJson, "POINT (2 4)", ImmutableList.of(1));
+        assertSpatialPartitions(kdbTreeJson, "POINT (9 4)", ImmutableList.of(5));
+        // points outside the tree extent
+        assertSpatialPartitions(kdbTreeJson, "POINT (2 6)", ImmutableList.of(1));
+        assertSpatialPartitions(kdbTreeJson, "POINT (3 -1)", ImmutableList.of(2));
+        assertSpatialPartitions(kdbTreeJson, "POINT (10 3)", ImmutableList.of(5));
+        assertSpatialPartitions(kdbTreeJson, "POINT (-5 -5)", ImmutableList.of(0));
+        assertSpatialPartitions(kdbTreeJson, "POINT (20 20)", ImmutableList.of(5));
+        // points with an infinite ordinate on the border between two partitions
+        assertSpatialPartitions(kdbTreeJson, "POINT (-Infinity 2.5)", ImmutableList.of(1));
+        assertSpatialPartitions(kdbTreeJson, "POINT (4.5 Infinity)", ImmutableList.of(4));
 
         // geometry within a partition
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (5 0.1, 6 2)", ImmutableList.of(3));
         // geometries spanning multiple partitions
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (5 0.1, 5.5 3, 6 2)", ImmutableList.of(3, 4));
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (3 2, 8 3)", ImmutableList.of(2, 3, 4, 5));
-        // geometry outside
-        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", ImmutableList.of());
+        // geometries outside the tree extent
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", ImmutableList.of(1, 2));
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (10 5, 11 6)", ImmutableList.of(5));
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (10 1, 11 3)", ImmutableList.of(5));
+        // geometry partly outside the tree extent
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (7 3, 12 6)", ImmutableList.of(4, 5));
 
         // with distance
         assertSpatialPartitions(kdbTreeJson, "POINT EMPTY", 1.2, null);
@@ -107,10 +120,13 @@ public class TestGeoFunctions
         assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", 2.3, ImmutableList.of(0, 1, 2));
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (5 0.1, 6 2)", 0.2, ImmutableList.of(3));
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (5 0.1, 6 2)", 1.2, ImmutableList.of(2, 3, 4));
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", 1.2, ImmutableList.of(1, 2));
+        assertSpatialPartitions(kdbTreeJson, "POINT (12 2)", 1.2, ImmutableList.of(5));
+        assertSpatialPartitions(kdbTreeJson, "POINT (Infinity 1)", 1.2, ImmutableList.of(5));
+        assertSpatialPartitions(kdbTreeJson, "POINT (-Infinity 1)", 1.2, ImmutableList.of(0));
         // zero distance on the border between partitions
         assertSpatialPartitions(kdbTreeJson, "POINT (1 2.5)", 0, ImmutableList.of(0, 1));
         assertSpatialPartitions(kdbTreeJson, "POINT (4.5 2.5)", 0, ImmutableList.of(2, 3, 4));
-        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", 1.2, ImmutableList.of());
 
         // distance that matches no geometry
         assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", "nan()", ImmutableList.of());
@@ -119,6 +135,7 @@ public class TestGeoFunctions
         // distance that matches every geometry
         assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", "infinity()", ImmutableList.of(0, 1, 2, 3, 4, 5));
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", "infinity()", ImmutableList.of(0, 1, 2, 3, 4, 5));
+        assertSpatialPartitions(kdbTreeJson, "POINT (Infinity 1)", "infinity()", ImmutableList.of(0, 1, 2, 3, 4, 5));
     }
 
     @Test

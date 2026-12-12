@@ -934,6 +934,30 @@ public class TestSpatialJoinOperator
                 .build());
     }
 
+    @Test
+    public void testDistributedSpatialJoinOutsideKdbTreeExtent()
+    {
+        TaskContext taskContext = createTaskContext();
+        DriverContext driverContext = taskContext.addPipelineContext(0, true, true, true).addDriverContext();
+
+        // Rows outside the extent of the partitions belong to the closest partitions
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR, INTEGER))
+                .row(stGeometryFromText(Slices.utf8Slice("POLYGON ((10 10, 20 10, 20 20, 10 20, 10 10))")), "upper_right", 0)
+                .row(stGeometryFromText(Slices.utf8Slice("POLYGON ((-6 0, -3 0, -3 3, -6 3, -6 0))")), "left", 1)
+                .row(stGeometryFromText(Slices.utf8Slice("POLYGON ((-6 0, -3 0, -3 3, -6 3, -6 0))")), "left", 2);
+        RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR, INTEGER))
+                .row(stGeometryFromText(Slices.utf8Slice("POLYGON ((18 18, 19 18, 19 19, 18 19, 18 18))")), "beyond_upper_right", 0)
+                .row(stGeometryFromText(Slices.utf8Slice("POLYGON ((-5 0.5, -4 0.5, -4 2, -5 2, -5 0.5))")), "beyond_left", 1)
+                .row(stGeometryFromText(Slices.utf8Slice("POLYGON ((-5 0.5, -4 0.5, -4 2, -5 2, -5 0.5))")), "beyond_left", 2);
+
+        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, INTERSECTS, OptionalInt.empty(), OptionalInt.of(2), Optional.of(KDB_TREE_JSON), Optional.empty(), buildPages);
+        OperatorFactory joinOperatorFactory = new SpatialJoinOperatorFactory(2, new PlanNodeId("test"), INNER, probePages.getTypes(), Ints.asList(1), 0, OptionalInt.of(2), pagesSpatialIndexFactory);
+        assertOperatorEquals(joinOperatorFactory, driverContext, probePages.build(), resultBuilder(ImmutableList.of(VARCHAR, VARCHAR))
+                .row("beyond_upper_right", "upper_right")
+                .row("beyond_left", "left")
+                .build());
+    }
+
     private void assertConcurrentSpatialJoin(
             SpatialPredicate predicate,
             RowPagesBuilder buildPages,
