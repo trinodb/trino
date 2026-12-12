@@ -1262,11 +1262,16 @@ public class TestMongoConnectorTest
     public void testListTablesFromSchemaWithBigAmountOfTables()
     {
         MongoDatabase database = client.getDatabase("huge_schema");
-        for (int i = 0; i < 10_000; i++) {
-            database.createCollection("table_" + i);
-        }
+        try {
+            for (int i = 0; i < 10_000; i++) {
+                database.createCollection("table_" + i);
+            }
 
-        assertThat(getQueryRunner().execute("SHOW TABLES FROM mongodb.huge_schema").getRowCount()).isEqualTo(10_000);
+            assertThat(getQueryRunner().execute("SHOW TABLES FROM mongodb.huge_schema").getRowCount()).isEqualTo(10_000);
+        }
+        finally {
+            database.drop();
+        }
     }
 
     @Test
