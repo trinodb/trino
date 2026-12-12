@@ -220,6 +220,11 @@ public final class ComparisonPreimages
         return values.complement().tryExpandRanges(0).filter(Collection::isEmpty).isPresent();
     }
 
+    public static boolean isCompoundBoolean(Expression expression)
+    {
+        return expression instanceof Logical || isNot(expression);
+    }
+
     private static boolean isNot(Expression expression)
     {
         return expression instanceof Call call && call.function().name().equals(builtinFunctionName(NOT_FUNCTION_NAME)) && call.arguments().size() == 1;

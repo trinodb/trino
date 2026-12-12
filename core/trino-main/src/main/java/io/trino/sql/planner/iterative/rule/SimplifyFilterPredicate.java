@@ -22,16 +22,22 @@ import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IrExpressions;
+import io.trino.sql.ir.Lambda;
+import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Match;
 import io.trino.sql.ir.MatchClause;
+import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.WhenClause;
+import io.trino.sql.planner.Symbol;
+import io.trino.sql.planner.SymbolsExtractor;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.plan.FilterNode;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
@@ -43,6 +49,7 @@ import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
+import static io.trino.sql.planner.ExpressionSymbolInliner.inlineSymbols;
 import static io.trino.sql.planner.plan.Patterns.filter;
 
 /**
@@ -78,14 +85,7 @@ public class SimplifyFilterPredicate
 
         boolean simplified = false;
         for (Expression conjunct : conjuncts) {
-            IrExpressions.NullIf nullIf = IrExpressions.matchNullIf(conjunct);
-            Optional<Expression> simplifiedConjunct = nullIf != null ?
-                    Optional.of((Expression) Logical.and(nullIf.first(), isFalseOrNullPredicate(context.getSession(), nullIf.second()))) :
-                    switch (conjunct) {
-                        case Case expression -> simplify(context.getSession(), expression);
-                        case Match expression -> simplify(expression);
-                        case null, default -> Optional.empty();
-                    };
+            Optional<Expression> simplifiedConjunct = simplifyFilterConjunct(metadata, context.getSession(), conjunct);
 
             if (simplifiedConjunct.isPresent()) {
                 simplified = true;
@@ -109,13 +109,74 @@ public class SimplifyFilterPredicate
                 predicate));
     }
 
-    private Optional<Expression> simplify(Session session, Expression condition, Expression trueValue, Expression falseValue)
+    /// Simplifies a single top-level filter conjunct (`Case`, `Match`, `NullIf`, or `Let`),
+    /// preserving `TRUE` equivalence while allowing `FALSE` and `NULL` to interchange.
+    /// Returns an empty optional when the conjunct cannot be simplified.
+    public static Optional<Expression> simplifyFilterConjunct(Metadata metadata, Session session, Expression conjunct)
+    {
+        IrExpressions.NullIf nullIf = IrExpressions.matchNullIf(conjunct);
+        if (nullIf != null) {
+            return Optional.of(Logical.and(nullIf.first(), isFalseOrNullPredicate(metadata, session, nullIf.second())));
+        }
+        return switch (conjunct) {
+            case Case expression -> simplify(metadata, session, expression);
+            case Match expression -> simplify(expression);
+            case Let expression -> simplify(metadata, session, expression);
+            case null, default -> Optional.empty();
+        };
+    }
+
+    private static Optional<Expression> simplify(Metadata metadata, Session session, Let letExpression)
+    {
+        return simplifyFilterConjunct(metadata, session, letExpression.body())
+                .map(body -> {
+                    if (countInlineableReferences(body, letExpression.name(), SymbolsExtractor.extractUnique(letExpression.value())) == 1) {
+                        return inlineSymbols(symbol -> symbol.equals(letExpression.name()) ? letExpression.value() : symbol.toSymbolReference(), body);
+                    }
+                    return new Let(letExpression.name(), letExpression.value(), body);
+                });
+    }
+
+    private static int countInlineableReferences(Expression expression, Symbol target, Set<Symbol> valueSymbols)
+    {
+        if (expression instanceof Reference reference) {
+            return Symbol.from(reference).equals(target) ? 1 : 0;
+        }
+        if (expression instanceof Lambda lambda) {
+            if (lambda.arguments().contains(target)) {
+                return 0;
+            }
+            // Do not inline an outer Let value into a lambda body where it could run multiple times.
+            return SymbolsExtractor.extractAll(lambda.body()).contains(target) ? 2 : 0;
+        }
+        if (expression instanceof Let let) {
+            int count = countInlineableReferences(let.value(), target, valueSymbols);
+            if (let.name().equals(target)) {
+                return count;
+            }
+            if (valueSymbols.contains(let.name())) {
+                // Avoid capturing an inner binding of a symbol referenced by the inlined value.
+                return SymbolsExtractor.extractAll(let.body()).contains(target) ? 2 : count;
+            }
+            return count + countInlineableReferences(let.body(), target, valueSymbols);
+        }
+        int count = 0;
+        for (Expression child : expression.children()) {
+            count += countInlineableReferences(child, target, valueSymbols);
+            if (count > 1) {
+                return count;
+            }
+        }
+        return count;
+    }
+
+    private static Optional<Expression> simplify(Metadata metadata, Session session, Expression condition, Expression trueValue, Expression falseValue)
     {
         if (trueValue.equals(TRUE) && isNotTrue(falseValue)) {
             return Optional.of(condition);
         }
         if (isNotTrue(trueValue) && falseValue.equals(TRUE)) {
-            return Optional.of(isFalseOrNullPredicate(session, condition));
+            return Optional.of(isFalseOrNullPredicate(metadata, session, condition));
         }
         if (falseValue.equals(trueValue) && isDeterministic(trueValue)) {
             return Optional.of(trueValue);
@@ -132,11 +193,12 @@ public class SimplifyFilterPredicate
         return Optional.empty();
     }
 
-    private Optional<Expression> simplify(Session session, Case caseExpression)
+    private static Optional<Expression> simplify(Metadata metadata, Session session, Case caseExpression)
     {
         if (caseExpression.whenClauses().size() == 1) {
             // if-like expression
             return simplify(
+                    metadata,
                     session,
                     caseExpression.whenClauses().getFirst().operand(),
                     caseExpression.whenClauses().getFirst().result(),
@@ -171,7 +233,7 @@ public class SimplifyFilterPredicate
                 Expression operand = whenClause.operand();
                 Expression result = whenClause.result();
                 if (isNotTrue(result)) {
-                    builder.add(isFalseOrNullPredicate(session, operand));
+                    builder.add(isFalseOrNullPredicate(metadata, session, operand));
                 }
                 else {
                     builder.add(operand);
@@ -182,7 +244,7 @@ public class SimplifyFilterPredicate
         // all results not true, and default true
         if (notTrueResultsCount == results.size() && caseExpression.defaultValue().equals(TRUE)) {
             ImmutableList.Builder<Expression> builder = ImmutableList.builder();
-            operands.forEach(operand -> builder.add(isFalseOrNullPredicate(session, operand)));
+            operands.forEach(operand -> builder.add(isFalseOrNullPredicate(metadata, session, operand)));
             return Optional.of(combineConjuncts(builder.build()));
         }
         // skip clauses with not true conditions
@@ -228,7 +290,7 @@ public class SimplifyFilterPredicate
                 (expression instanceof Constant literal && literal.value() == null);
     }
 
-    private Expression isFalseOrNullPredicate(Session session, Expression expression)
+    private static Expression isFalseOrNullPredicate(Metadata metadata, Session session, Expression expression)
     {
         return not(metadata, getCharVarcharCoercion(session), comparison(metadata, getCharVarcharCoercion(session), IDENTICAL, expression, TRUE));
     }

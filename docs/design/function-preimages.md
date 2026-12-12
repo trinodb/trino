@@ -201,6 +201,17 @@ predicate inference, and connector pushdown need no knowledge of projection
 metadata. Nested eligible calls are projected one layer at a time, and each layer
 must independently produce an exact preimage.
 
+Compound Boolean predicates (`AND`, `OR`, and `NOT`) are attempted top-down before
+descending into their children. Rewriting the enclosing compound expression lets
+truth domains compose over a single function call instead of leaving an unrewritten
+outer negation or duplicating `CASE` guards around each child comparison. If the
+compound attempt declines, the rule descends into children and avoids re-running
+the failed compound attempt when children are unchanged. In filtering contexts
+(`FilterNode` via `SimplifyFilterPredicate` and pushed-down predicates in
+`PredicatePushDown`), `UNKNOWN` is equivalent to `FALSE`, so any `CASE` or
+`Let`-bound `CASE` produced for three-valued semantics simplifies to a direct
+range predicate over the input.
+
 Metadata lookup uses resolved function identity, never a display or canonical name.
 An unrelated function named `year`, including one provided by a connector, does not
 acquire built-in semantics, and overloads of one name can make different eligibility
