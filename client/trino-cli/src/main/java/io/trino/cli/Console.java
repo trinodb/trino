@@ -309,7 +309,7 @@ public class Console
                         for (History.Entry entry : reader.getHistory()) {
                             System.out.println(new AttributedStringBuilder()
                                     .style(theme.historyIndex())
-                                    .append(format("%5d", entry.index() + 1))
+                                    .append(format(ENGLISH, "%5d", entry.index() + 1))
                                     .style(DEFAULT)
                                     .append("  ")
                                     .append(entry.line())
