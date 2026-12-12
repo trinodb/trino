@@ -681,6 +681,20 @@ CALL example.system.register_table(
   metadata_file_name => '00003-409702ba-4735-4645-8f14-09537cc0b2c8.metadata.json');
 ```
 
+The `table_location` argument can be omitted when `metadata_location` is
+provided. The table location is then taken from the `location` field in the
+metadata file. When `table_location` is provided, it must match that field.
+Omitting `metadata_file_name` may affect performance, as it requires listing
+the metadata directory to find the latest metadata file:
+
+```sql
+CALL example.system.register_table(
+  schema_name => 'testdb',
+  table_name => 'orders',
+  metadata_location => 'hdfs://hadoop-master:9000/user/hive/warehouse/orders/custom_metadata',
+  metadata_file_name => '00003-409702ba-4735-4645-8f14-09537cc0b2c8.metadata.json');
+```
+
 To prevent unauthorized users from accessing data, this procedure is disabled by
 default. The procedure is enabled only when
 `iceberg.register-table-procedure.enabled` is set to `true`.

@@ -24,6 +24,7 @@ import io.trino.plugin.iceberg.IcebergConfig;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.catalog.TrinoCatalogFactory;
 import io.trino.plugin.iceberg.fileio.ForwardingFileIoFactory;
+import io.trino.spi.ErrorCodeSupplier;
 import io.trino.spi.TrinoException;
 import io.trino.spi.classloader.ThreadContextClassLoader;
 import io.trino.spi.connector.ConnectorAccessControl;
@@ -105,7 +106,7 @@ public class RegisterTableProcedure
                 ImmutableList.of(
                         new Procedure.Argument(SCHEMA_NAME, VARCHAR),
                         new Procedure.Argument(TABLE_NAME, VARCHAR),
-                        new Procedure.Argument(TABLE_LOCATION, VARCHAR),
+                        new Procedure.Argument(TABLE_LOCATION, VARCHAR, false, null),
                         new Procedure.Argument(METADATA_FILE_NAME, VARCHAR, false, null),
                         new Procedure.Argument(METADATA_LOCATION, VARCHAR, false, null)),
                 REGISTER_TABLE.bindTo(this));
@@ -126,7 +127,7 @@ public class RegisterTableProcedure
                     clientSession,
                     schemaName,
                     tableName,
-                    tableLocation,
+                    Optional.ofNullable(tableLocation),
                     Optional.ofNullable(metadataLocation),
                     Optional.ofNullable(metadataFileName));
         }
@@ -137,7 +138,7 @@ public class RegisterTableProcedure
             ConnectorSession clientSession,
             String schemaName,
             String tableName,
-            String tableLocation,
+            Optional<String> tableLocation,
             Optional<String> metadataLocation,
             Optional<String> metadataFileName)
     {
@@ -146,7 +147,9 @@ public class RegisterTableProcedure
         }
         checkProcedureArgument(schemaName != null && !schemaName.isEmpty(), "schema_name cannot be null or empty");
         checkProcedureArgument(tableName != null && !tableName.isEmpty(), "table_name cannot be null or empty");
-        checkProcedureArgument(tableLocation != null && !tableLocation.isEmpty(), "table_location cannot be null or empty");
+        checkProcedureArgument(tableLocation.isPresent() || metadataLocation.isPresent(), "metadata_location must be provided when table_location is not");
+        tableLocation.ifPresent(location -> validateLocationArgument("table_location", location));
+        metadataLocation.ifPresent(location -> validateLocationArgument("metadata_location", location));
         metadataFileName.ifPresent(RegisterTableProcedure::validateMetadataFileName);
 
         SchemaTableName schemaTableName = new SchemaTableName(schemaName, tableName);
@@ -157,7 +160,8 @@ public class RegisterTableProcedure
         }
 
         TrinoFileSystem fileSystem = fileSystemFactory.create(clientSession);
-        String metadataFilePath = getMetadataLocation(fileSystem, metadataLocation.orElse(format("%s/%s", stripTrailingSlash(tableLocation), METADATA_FOLDER_NAME)), metadataFileName);
+        String metadataDirectory = metadataLocation.orElseGet(() -> format("%s/%s", stripTrailingSlash(tableLocation.orElseThrow()), METADATA_FOLDER_NAME));
+        String metadataFilePath = getMetadataLocation(fileSystem, metadataDirectory, metadataFileName);
         validateMetadataLocation(fileSystem, Location.of(metadataFilePath));
         TableMetadata tableMetadata;
         try {
@@ -168,15 +172,40 @@ public class RegisterTableProcedure
             throw new TrinoException(ICEBERG_INVALID_METADATA, "Invalid metadata file: " + metadataFilePath, e);
         }
 
-        if (!locationEquivalent(tableLocation, tableMetadata.location())) {
-            throw new TrinoException(
+        if (tableLocation.isPresent()) {
+            if (!locationEquivalent(tableLocation.get(), tableMetadata.location())) {
+                throw new TrinoException(
+                        ICEBERG_INVALID_METADATA,
+                        """
+                        Table metadata file [%s] declares table location as [%s] which differs from location provided [%s]. \
+                        Iceberg table can only be registered with the same location it was created with.""".formatted(metadataFilePath, tableMetadata.location(), tableLocation.get()));
+            }
+        }
+        else {
+            // The table location is taken from the metadata file, so it must be a valid location
+            validateLocation(
+                    tableMetadata.location(),
                     ICEBERG_INVALID_METADATA,
-                    """
-                    Table metadata file [%s] declares table location as [%s] which differs from location provided [%s]. \
-                    Iceberg table can only be registered with the same location it was created with.""".formatted(metadataFilePath, tableMetadata.location(), tableLocation));
+                    "Table metadata file [%s] does not declare a valid table location: [%s]".formatted(metadataFilePath, tableMetadata.location()));
         }
 
         catalog.registerTable(clientSession, schemaTableName, tableMetadata);
+    }
+
+    private static void validateLocationArgument(String argumentName, String location)
+    {
+        checkProcedureArgument(!location.isEmpty(), "%s cannot be empty when provided as an argument", argumentName);
+        validateLocation(location, INVALID_PROCEDURE_ARGUMENT, "Invalid %s: [%s]".formatted(argumentName, location));
+    }
+
+    private static void validateLocation(String location, ErrorCodeSupplier errorCode, String message)
+    {
+        try {
+            Location.of(location);
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(errorCode, message, e);
+        }
     }
 
     private static void validateMetadataFileName(String fileName)
