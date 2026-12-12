@@ -1012,8 +1012,9 @@ public class TestUnwrapCastInComparison
                         comparison(GREATER_THAN_OR_EQUAL, new Reference(createTimestampType(3), "a"), new Constant(createTimestampType(3), DateTimes.parseTimestamp(3, "1981-07-23 00:00:00.000"))),
                         comparison(LESS_THAN, new Reference(createTimestampType(3), "a"), new Constant(createTimestampType(3), DateTimes.parseTimestamp(3, "1981-07-24 00:00:00.000"))))))));
 
-        // narrowing cast is not unwrapped
-        testUnwrap("integer", "CAST(a AS smallint) IN (SMALLINT '1', SMALLINT '3')", new In(new Cast(new Reference(INTEGER, "a"), SMALLINT), ImmutableList.of(new Constant(SMALLINT, 1L), new Constant(SMALLINT, 3L))));
+        // narrowing order-preserving integral cast unwraps on succeeding inputs; rounding narrowing cast is not unwrapped
+        testUnwrap("integer", "CAST(a AS smallint) IN (SMALLINT '1', SMALLINT '3')", new In(new Reference(INTEGER, "a"), ImmutableList.of(new Constant(INTEGER, 1L), new Constant(INTEGER, 3L))));
+        testUnwrap("decimal(10, 2)", "CAST(a AS decimal(5, 0)) IN (DECIMAL '1', DECIMAL '3')", new In(new Cast(new Reference(createDecimalType(10, 2), "a"), createDecimalType(5, 0)), ImmutableList.of(new Constant(createDecimalType(5, 0), 1L), new Constant(createDecimalType(5, 0), 3L))));
     }
 
     @Test

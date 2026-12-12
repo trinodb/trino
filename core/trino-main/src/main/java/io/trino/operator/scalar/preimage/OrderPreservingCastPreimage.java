@@ -40,7 +40,7 @@ public final class OrderPreservingCastPreimage
         if (!CastPreimages.eligible(context, source, target)) {
             return Optional.empty();
         }
-        Optional<Type.Range> sourceRange = source.getRange();
+        Optional<Type.Range> sourceRange = CastPreimages.succeedingBounds(source, target).or(source::getRange);
         Optional<Function<Object, Object>> forward = context.functions().coercion(source, target);
         Optional<Function<Object, Object>> reverse = context.functions().coercion(target, source);
         if (forward.isEmpty() || reverse.isEmpty()) {
