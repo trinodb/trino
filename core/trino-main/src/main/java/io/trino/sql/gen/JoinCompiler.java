@@ -22,7 +22,6 @@ import io.airlift.bytecode.BytecodeBlock;
 import io.airlift.bytecode.BytecodeNode;
 import io.airlift.bytecode.ClassDefinition;
 import io.airlift.bytecode.CompilationException;
-import io.airlift.bytecode.DynamicClassLoader;
 import io.airlift.bytecode.FieldDefinition;
 import io.airlift.bytecode.MethodDefinition;
 import io.airlift.bytecode.OpCode;
@@ -214,7 +213,7 @@ public class JoinCompiler
         }
 
         Class<? extends LookupSourceSupplier> joinHashSupplierClass = IsolatedClass.isolateClass(
-                new DynamicClassLoader(getClass().getClassLoader()),
+                getClass().getClassLoader(),
                 LookupSourceSupplier.class,
                 JoinHashSupplier.class,
                 JoinHash.class,

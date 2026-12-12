@@ -624,6 +624,12 @@
 
             <dependency>
                 <groupId>io.airlift</groupId>
+                <artifactId>classfile</artifactId>
+                <version>1.2</version>
+            </dependency>
+
+            <dependency>
+                <groupId>io.airlift</groupId>
                 <artifactId>http-client</artifactId>
                 <version>${dep.airlift.version}</version>
                 <exclusions>

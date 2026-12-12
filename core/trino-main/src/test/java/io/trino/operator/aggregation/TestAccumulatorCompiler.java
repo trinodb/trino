@@ -14,7 +14,6 @@
 package io.trino.operator.aggregation;
 
 import com.google.common.collect.ImmutableList;
-import io.airlift.bytecode.DynamicClassLoader;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.operator.aggregation.state.StateCompiler;
@@ -82,15 +81,14 @@ public class TestAccumulatorCompiler
         assertThat(parameterType.getJavaType()).isEqualTo(LongTimestamp.class);
 
         ClassLoader pluginClassLoader = PluginManager.createClassLoader("test", ImmutableList.of());
-        DynamicClassLoader classLoader = new DynamicClassLoader(pluginClassLoader);
         Class<? extends AccumulatorState> stateInterface = IsolatedClass.isolateClass(
-                classLoader,
+                pluginClassLoader,
                 AccumulatorState.class,
                 LongTimestampAggregationState.class,
                 LongTimestampAggregation.class);
         assertThat(stateInterface.getCanonicalName()).isEqualTo(LongTimestampAggregationState.class.getCanonicalName());
         assertThat(stateInterface).isNotSameAs(LongTimestampAggregationState.class);
-        Class<?> aggregation = classLoader.loadClass(LongTimestampAggregation.class.getCanonicalName());
+        Class<?> aggregation = stateInterface.getClassLoader().loadClass(LongTimestampAggregation.class.getCanonicalName());
         assertThat(aggregation.getCanonicalName()).isEqualTo(LongTimestampAggregation.class.getCanonicalName());
         assertThat(aggregation).isNotSameAs(LongTimestampAggregation.class);
 
