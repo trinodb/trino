@@ -19,8 +19,13 @@ import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
+import io.trino.spi.type.TrinoNumber;
+import io.trino.spi.type.TrinoNumber.BigDecimalValue;
+import io.trino.spi.type.TrinoNumber.Infinity;
+import io.trino.spi.type.TrinoNumber.NotANumber;
 import io.trino.spi.type.Type;
 
+import java.math.BigDecimal;
 import java.util.OptionalDouble;
 
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -32,6 +37,7 @@ import static io.trino.spi.type.DecimalConversions.shortDecimalToDouble;
 import static io.trino.spi.type.Decimals.longTenToNth;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.NumberType.NUMBER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
@@ -65,6 +71,13 @@ public final class StatsUtil
                 return OptionalDouble.of(shortDecimalToDouble((long) value, longTenToNth(decimalType.getScale())));
             }
             return OptionalDouble.of(longDecimalToDouble((Int128) value, decimalType.getScale()));
+        }
+        if (type == NUMBER) {
+            return OptionalDouble.of(switch (((TrinoNumber) value).toBigDecimal()) {
+                case NotANumber() -> Double.NaN;
+                case Infinity(boolean negative) -> negative ? Double.NEGATIVE_INFINITY : Double.POSITIVE_INFINITY;
+                case BigDecimalValue(BigDecimal bigDecimal) -> bigDecimal.doubleValue();
+            });
         }
         if (type == DATE) {
             return OptionalDouble.of((long) value);
