@@ -24,14 +24,19 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.Sets.union;
@@ -104,16 +109,20 @@ public abstract class BaseS3AndGlueTest
                 .result().isEmpty();
     }
 
-    @Test
-    public void testBasicOperationsWithProvidedTableLocation()
+    protected static Stream<Arguments> locationPatternsAndPartitioned()
     {
-        for (LocationPattern locationPattern : LocationPattern.values()) {
-            testBasicOperationsWithProvidedTableLocation(false, locationPattern);
-            testBasicOperationsWithProvidedTableLocation(true, locationPattern);
-        }
+        return Arrays.stream(LocationPattern.values())
+                .flatMap(pattern -> Stream.of(Arguments.of(pattern, false), Arguments.of(pattern, true)));
     }
 
-    protected void testBasicOperationsWithProvidedTableLocation(boolean partitioned, LocationPattern locationPattern)
+    @ParameterizedTest
+    @MethodSource("locationPatternsAndPartitioned")
+    public void testBasicOperationsWithProvidedTableLocation(LocationPattern locationPattern, boolean partitioned)
+    {
+        verifyBasicOperationsWithProvidedTableLocation(locationPattern, partitioned);
+    }
+
+    protected void verifyBasicOperationsWithProvidedTableLocation(LocationPattern locationPattern, boolean partitioned)
     {
         String tableName = "test_basic_operations_" + randomNameSuffix();
         String location = locationPattern.locationForTable(bucketName, schemaName, tableName);
@@ -143,16 +152,14 @@ public abstract class BaseS3AndGlueTest
         validateFilesAfterDrop(actualTableLocation);
     }
 
-    @Test
-    public void testBasicOperationsWithProvidedSchemaLocation()
+    @ParameterizedTest
+    @MethodSource("locationPatternsAndPartitioned")
+    public void testBasicOperationsWithProvidedSchemaLocation(LocationPattern locationPattern, boolean partitioned)
     {
-        for (LocationPattern locationPattern : LocationPattern.values()) {
-            testBasicOperationsWithProvidedSchemaLocation(false, locationPattern);
-            testBasicOperationsWithProvidedSchemaLocation(true, locationPattern);
-        }
+        verifyBasicOperationsWithProvidedSchemaLocation(locationPattern, partitioned);
     }
 
-    protected void testBasicOperationsWithProvidedSchemaLocation(boolean partitioned, LocationPattern locationPattern)
+    protected void verifyBasicOperationsWithProvidedSchemaLocation(LocationPattern locationPattern, boolean partitioned)
     {
         String schemaName = "test_basic_operations_schema_" + randomNameSuffix();
         String schemaLocation = locationPattern.locationForSchema(bucketName, schemaName);
@@ -190,16 +197,14 @@ public abstract class BaseS3AndGlueTest
         assertThat(getTableFiles(actualTableLocation)).isEmpty();
     }
 
-    @Test
-    public void testMergeWithProvidedTableLocation()
+    @ParameterizedTest
+    @MethodSource("locationPatternsAndPartitioned")
+    public void testMergeWithProvidedTableLocation(LocationPattern locationPattern, boolean partitioned)
     {
-        for (LocationPattern locationPattern : LocationPattern.values()) {
-            testMergeWithProvidedTableLocation(false, locationPattern);
-            testMergeWithProvidedTableLocation(true, locationPattern);
-        }
+        verifyMergeWithProvidedTableLocation(locationPattern, partitioned);
     }
 
-    protected void testMergeWithProvidedTableLocation(boolean partitioned, LocationPattern locationPattern)
+    protected void verifyMergeWithProvidedTableLocation(LocationPattern locationPattern, boolean partitioned)
     {
         String tableName = "test_merge_" + randomNameSuffix();
         String location = locationPattern.locationForTable(bucketName, schemaName, tableName);
@@ -232,16 +237,14 @@ public abstract class BaseS3AndGlueTest
         validateFilesAfterDrop(actualTableLocation);
     }
 
-    @Test
-    public void testOptimizeWithProvidedTableLocation()
+    @ParameterizedTest
+    @MethodSource("locationPatternsAndPartitioned")
+    public void testOptimizeWithProvidedTableLocation(LocationPattern locationPattern, boolean partitioned)
     {
-        for (LocationPattern locationPattern : LocationPattern.values()) {
-            testOptimizeWithProvidedTableLocation(false, locationPattern);
-            testOptimizeWithProvidedTableLocation(true, locationPattern);
-        }
+        verifyOptimizeWithProvidedTableLocation(locationPattern, partitioned);
     }
 
-    protected void testOptimizeWithProvidedTableLocation(boolean partitioned, LocationPattern locationPattern)
+    protected void verifyOptimizeWithProvidedTableLocation(LocationPattern locationPattern, boolean partitioned)
     {
         String tableName = "test_optimize_" + randomNameSuffix();
         String location = locationPattern.locationForTable(bucketName, schemaName, tableName);
