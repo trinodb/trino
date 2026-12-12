@@ -76,7 +76,7 @@ public class DruidCreateAndInsertDataSetup
         String dataFilePath = format("%s/%s.tsv", druidServer.getHostWorkingDirectory(), testTable.getName());
         writeTsvFile(dataFilePath, inputs);
 
-        this.druidServer.ingestData(testTable.getName(), Optional.empty(), builder.build(), dataFilePath);
+        this.druidServer.ingestData(testTable.getName(), Optional.empty(), builder.build());
     }
 
     private TimestampSpec getTimestampSpec(List<ColumnSetup> inputs)

@@ -141,8 +141,7 @@ public final class DruidQueryRunner
                 fileName,
                 Resources.toString(
                         getResource(getIngestionSpecFileName(sourceDatasource)),
-                        Charset.defaultCharset()),
-                tsvFileLocation);
+                        Charset.defaultCharset()));
     }
 
     public static void copyAndIngestTpchData(MaterializedResult rows, TestingDruidServer testingDruidServer, String druidDatasource)
@@ -155,8 +154,7 @@ public final class DruidQueryRunner
                 Optional.empty(),
                 Resources.toString(
                         getResource(getIngestionSpecFileName(druidDatasource)),
-                        Charset.defaultCharset()),
-                tsvFileLocation);
+                        Charset.defaultCharset()));
     }
 
     private static String getIngestionSpecFileName(String datasource)
