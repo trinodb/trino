@@ -14,6 +14,7 @@
 package io.trino.testing;
 
 import com.google.common.base.Joiner;
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.graph.Traverser;
@@ -151,14 +152,24 @@ public abstract class BaseFailureRecoveryTest
 
     protected void testSelect(String query, Optional<Session> session, Consumer<QueryId> queryAssertion)
     {
+        Supplier<ExecutionResult> expectedForSession = Suppliers.memoize(() ->
+                assertThatQuery(query)
+                        .withSession(session)
+                        .executeExpected());
+        Supplier<ExecutionResult> expectedForDefaultSession = session.isEmpty()
+                ? expectedForSession
+                : Suppliers.memoize(() -> assertThatQuery(query).executeExpected());
+
         assertThatQuery(query)
                 .withSession(session)
+                .withExpectedResult(expectedForSession)
                 .experiencing(TASK_MANAGEMENT_REQUEST_FAILURE)
                 .at(leafStage())
                 .failsWithoutRetries(failure -> failure.hasMessageFindingMatch("Error 500 Internal Server Error|Error closing remote buffer, expected 204 got 500"))
                 .finishesSuccessfully(queryAssertion);
 
         assertThatQuery(query)
+                .withExpectedResult(expectedForDefaultSession)
                 .experiencing(TASK_MANAGEMENT_REQUEST_TIMEOUT)
                 .at(distributedStage())
                 .failsWithoutRetries(failure -> failure.hasMessageContaining("Encountered too many errors talking to a worker node"))
@@ -166,6 +177,7 @@ public abstract class BaseFailureRecoveryTest
 
         assertThatQuery(query)
                 .withSession(session)
+                .withExpectedResult(expectedForSession)
                 .experiencing(TASK_FAILURE, Optional.of(ErrorType.INTERNAL_ERROR))
                 .at(leafStage())
                 .failsWithoutRetries(failure -> failure.hasMessageContaining(FAILURE_INJECTION_MESSAGE))
@@ -173,6 +185,7 @@ public abstract class BaseFailureRecoveryTest
 
         assertThatQuery(query)
                 .withSession(session)
+                .withExpectedResult(expectedForSession)
                 .experiencing(TASK_FAILURE, Optional.of(ErrorType.EXTERNAL))
                 .at(distributedStage())
                 .failsWithoutRetries(failure -> failure.hasMessageContaining(FAILURE_INJECTION_MESSAGE))
@@ -181,12 +194,14 @@ public abstract class BaseFailureRecoveryTest
         if (getRetryPolicy() == RetryPolicy.QUERY) {
             assertThatQuery(query)
                     .withSession(session)
+                    .withExpectedResult(expectedForSession)
                     .experiencing(TASK_GET_RESULTS_REQUEST_FAILURE)
                     .at(boundaryDistributedStage())
                     .failsWithoutRetries(failure -> failure.hasMessageFindingMatch("Error 500 Internal Server Error|Error closing remote buffer, expected 204 got 500"))
                     .finishesSuccessfully(queryAssertion);
 
             assertThatQuery(query)
+                    .withExpectedResult(expectedForDefaultSession)
                     .experiencing(TASK_GET_RESULTS_REQUEST_TIMEOUT)
                     // using boundary stage so we observe task failures
                     .at(boundaryDistributedStage())
@@ -379,12 +394,18 @@ public abstract class BaseFailureRecoveryTest
             return;
         }
 
+        Supplier<ExecutionResult> expectedForSession = memoizeExpected(query, session, setupQuery, cleanupQuery, primaryKey);
+        Supplier<ExecutionResult> expectedForDefaultSession = session.isEmpty()
+                ? expectedForSession
+                : memoizeExpected(query, Optional.empty(), setupQuery, cleanupQuery, primaryKey);
+
         if (retryPolicy == RetryPolicy.TASK) {
             assertThatQuery(query)
                     .withSession(session)
                     .withSetupQuery(setupQuery)
                     .withCleanupQuery(cleanupQuery)
                     .withPrimaryKey(primaryKey)
+                    .withExpectedResult(expectedForSession)
                     .experiencing(TASK_FAILURE, Optional.of(ErrorType.INTERNAL_ERROR))
                     .at(boundaryCoordinatorStage())
                     .finishesSuccessfully()
@@ -396,6 +417,7 @@ public abstract class BaseFailureRecoveryTest
                     .withSetupQuery(setupQuery)
                     .withCleanupQuery(cleanupQuery)
                     .withPrimaryKey(primaryKey)
+                    .withExpectedResult(expectedForSession)
                     .experiencing(TASK_FAILURE, Optional.of(ErrorType.INTERNAL_ERROR))
                     .at(boundaryCoordinatorStage())
                     .failsAlways(failure -> failure.hasMessageContaining(FAILURE_INJECTION_MESSAGE))
@@ -408,6 +430,7 @@ public abstract class BaseFailureRecoveryTest
                     .withSetupQuery(setupQuery)
                     .withCleanupQuery(cleanupQuery)
                     .withPrimaryKey(primaryKey)
+                    .withExpectedResult(expectedForSession)
                     .experiencing(TASK_FAILURE, Optional.of(ErrorType.INTERNAL_ERROR))
                     .at(rootStage())
                     .finishesSuccessfully()
@@ -419,6 +442,7 @@ public abstract class BaseFailureRecoveryTest
                     .withSetupQuery(setupQuery)
                     .withCleanupQuery(cleanupQuery)
                     .withPrimaryKey(primaryKey)
+                    .withExpectedResult(expectedForSession)
                     .experiencing(TASK_FAILURE, Optional.of(ErrorType.INTERNAL_ERROR))
                     .at(rootStage())
                     .failsAlways(failure -> failure.hasMessageContaining(FAILURE_INJECTION_MESSAGE))
@@ -430,6 +454,7 @@ public abstract class BaseFailureRecoveryTest
                 .withSetupQuery(setupQuery)
                 .withCleanupQuery(cleanupQuery)
                 .withPrimaryKey(primaryKey)
+                .withExpectedResult(expectedForSession)
                 .experiencing(TASK_FAILURE, Optional.of(ErrorType.INTERNAL_ERROR))
                 .at(boundaryDistributedStage())
                 .failsWithoutRetries(failure -> failure.hasMessageContaining(FAILURE_INJECTION_MESSAGE))
@@ -440,6 +465,7 @@ public abstract class BaseFailureRecoveryTest
                 .withSetupQuery(setupQuery)
                 .withCleanupQuery(cleanupQuery)
                 .withPrimaryKey(primaryKey)
+                .withExpectedResult(expectedForDefaultSession)
                 .experiencing(TASK_MANAGEMENT_REQUEST_TIMEOUT)
                 .at(boundaryDistributedStage())
                 .failsWithoutRetries(failure -> failure.hasMessageContaining("Encountered too many errors talking to a worker node"))
@@ -452,6 +478,7 @@ public abstract class BaseFailureRecoveryTest
                     .withSetupQuery(setupQuery)
                     .withCleanupQuery(cleanupQuery)
                     .withPrimaryKey(primaryKey)
+                    .withExpectedResult(expectedForSession)
                     .experiencing(TASK_GET_RESULTS_REQUEST_FAILURE)
                     .at(boundaryDistributedStage())
                     .failsWithoutRetries(failure -> failure.hasMessageFindingMatch("Error 500 Internal Server Error|Error closing remote buffer, expected 204 got 500"))
@@ -462,12 +489,32 @@ public abstract class BaseFailureRecoveryTest
                     .withSetupQuery(setupQuery)
                     .withCleanupQuery(cleanupQuery)
                     .withPrimaryKey(primaryKey)
+                    .withExpectedResult(expectedForDefaultSession)
                     .experiencing(TASK_GET_RESULTS_REQUEST_TIMEOUT)
                     .at(boundaryDistributedStage())
                     .failsWithoutRetries(failure -> failure.hasMessageFindingMatch("Encountered too many errors talking to a worker node|Error closing remote buffer"))
                     .finishesSuccessfully()
                     .cleansUpTemporaryTables();
         }
+    }
+
+    private Supplier<ExecutionResult> memoizeExpected(
+            String query,
+            Optional<Session> session,
+            Optional<String> setupQuery,
+            Optional<String> cleanupQuery,
+            Optional<String> primaryKey)
+    {
+        return Suppliers.memoize(() -> {
+            FailureRecoveryAssert recoveryAssert = assertThatQuery(query)
+                    .withSession(session)
+                    .withSetupQuery(setupQuery)
+                    .withCleanupQuery(cleanupQuery)
+                    .withPrimaryKey(primaryKey);
+            ExecutionResult result = recoveryAssert.executeExpected();
+            recoveryAssert.cleansUpTemporaryTables();
+            return result;
+        });
     }
 
     protected FailureRecoveryAssert assertThatQuery(String query)
@@ -541,6 +588,7 @@ public abstract class BaseFailureRecoveryTest
         private Optional<String> cleanup = Optional.empty();
         private Set<String> queryIds = new HashSet<>();
         private Optional<String> primaryKey = Optional.empty();
+        private Supplier<ExecutionResult> expectedResultSupplier;
 
         public FailureRecoveryAssert(String query)
         {
@@ -596,9 +644,19 @@ public abstract class BaseFailureRecoveryTest
             return this;
         }
 
+        private FailureRecoveryAssert withExpectedResult(Supplier<ExecutionResult> expectedResultSupplier)
+        {
+            this.expectedResultSupplier = requireNonNull(expectedResultSupplier, "expectedResultSupplier is null");
+            return this;
+        }
+
         private ExecutionResult executeExpected()
         {
-            return execute(noRetries(session), query, Optional.empty());
+            if (expectedResultSupplier != null) {
+                return expectedResultSupplier.get();
+            }
+            expectedResultSupplier = Suppliers.memoize(() -> execute(noRetries(session), query, Optional.empty()));
+            return expectedResultSupplier.get();
         }
 
         private ExecutionResult executeActual(OptionalInt failureStageId)
