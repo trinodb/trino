@@ -181,6 +181,37 @@ fails at startup.
       (IRSA)](https://docs.aws.amazon.com/eks/latest/userguide/iam-roles-for-service-accounts.html).
 :::
 
+(fs-s3-lake-formation)=
+### AWS Lake Formation credentials
+
+Trino can request temporary, scoped S3 credentials from [AWS Lake
+Formation](https://docs.aws.amazon.com/lake-formation/latest/dg/what-is-lake-formation.html)
+for every S3 request, using the [AWS Lake Formation access grants
+plugin](https://github.com/aws/aws-lakeformation-accessgrants-plugin-java-v2).
+Lake Formation returns credentials when the caller has a table permission that
+covers the requested S3 location: `SELECT` for reads, `SUPER` for reads and
+writes. The S3 location must be registered with Lake Formation.
+
+Lake Formation is called as the identity from the AWS default credentials
+chain, which must be allowed to call `lakeformation:GetDataAccess`. The
+feature therefore requires `s3.auth-type=DEFAULT` without static access keys,
+an IAM role, or security mapping credentials.
+
+:::{list-table}
+:widths: 40, 60
+:header-rows: 1
+
+* - Property
+  - Description
+* - `s3.lake-formation-access-grants.enabled`
+  - Request S3 credentials from Lake Formation for every S3 request. Defaults to
+    `false`.
+* - `s3.lake-formation-access-grants.enable-fallback`
+  - When Lake Formation denies a request, fall back to S3 Access Grants and then
+    to the default credentials chain. When `false`, the S3 request fails if Lake
+    Formation does not return credentials. Defaults to `true`.
+:::
+
 ## Security mapping
 
 Trino supports flexible security mapping for S3, allowing for separate
