@@ -21,6 +21,8 @@ import io.airlift.log.Logger;
 import io.trino.testing.containers.TrinoProductTestContainer;
 import io.trino.testing.containers.environment.ProductTestEnvironment;
 import io.trino.testing.containers.environment.QueryResult;
+import io.trino.testing.containers.environment.ReusableJdbcConnection;
+import io.trino.tests.product.deltalake.util.DatabricksVersion;
 import org.intellij.lang.annotations.Language;
 import org.testcontainers.containers.Network;
 import org.testcontainers.trino.TrinoContainer;
@@ -41,6 +43,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 import static io.trino.testing.SystemEnvironmentUtils.requireEnv;
@@ -83,6 +86,9 @@ public class DeltaLakeDatabricksEnvironment
             throw new RuntimeException("Failed to load Databricks JDBC driver", e);
         }
     }
+
+    private final ReusableJdbcConnection databricksConnection = new ReusableJdbcConnection(this::createDatabricksConnection);
+    private volatile Optional<DatabricksVersion> cachedRuntimeVersion;
 
     private Network network;
     private TrinoContainer trino;
@@ -188,9 +194,37 @@ public class DeltaLakeDatabricksEnvironment
         }
     }
 
+    public Optional<DatabricksVersion> getOrComputeRuntimeVersion(Supplier<Optional<DatabricksVersion>> loader)
+    {
+        Optional<DatabricksVersion> version = cachedRuntimeVersion;
+        if (version != null) {
+            return version;
+        }
+        synchronized (this) {
+            if (cachedRuntimeVersion == null) {
+                cachedRuntimeVersion = loader.get();
+            }
+            return cachedRuntimeVersion;
+        }
+    }
+
     public QueryResult executeDatabricksSql(@Language("SQL") String sql)
     {
-        return executeSql(this::createDatabricksConnection, sql, "Databricks");
+        try {
+            Connection connection = databricksConnection.get();
+            try (Statement statement = connection.createStatement()) {
+                return executeStatement(statement, sql);
+            }
+        }
+        catch (SQLException e) {
+            try {
+                databricksConnection.closeCurrentThread();
+            }
+            catch (SQLException closeException) {
+                e.addSuppressed(closeException);
+            }
+            throw new RuntimeException("Failed to execute Databricks query: " + sql + " (" + e.getMessage() + ")", e);
+        }
     }
 
     public List<QueryResult> executeDatabricksSqlStatements(String... sqlStatements)
@@ -278,8 +312,16 @@ public class DeltaLakeDatabricksEnvironment
     }
 
     @Override
+    protected void afterEachTest()
+            throws SQLException
+    {
+        databricksConnection.closeCurrentThread();
+    }
+
+    @Override
     protected void doClose()
     {
+        databricksConnection.closeAll();
         if (trino != null) {
             trino.close();
             trino = null;
@@ -294,22 +336,28 @@ public class DeltaLakeDatabricksEnvironment
     {
         try (Connection connection = connectionFactory.create();
                 Statement statement = connection.createStatement()) {
-            boolean hasResultSet = statement.execute(sql);
-            if (hasResultSet) {
-                try (ResultSet resultSet = statement.getResultSet()) {
-                    return QueryResult.forResultSet(resultSet);
-                }
-            }
-
-            int updateCount = statement.getUpdateCount();
-            if (updateCount < 0) {
-                updateCount = 0;
-            }
-            return QueryResult.forRows(List.of(List.of(updateCount)));
+            return executeStatement(statement, sql);
         }
         catch (SQLException e) {
             throw new RuntimeException("Failed to execute " + engine + " query: " + sql + " (" + e.getMessage() + ")", e);
         }
+    }
+
+    private static QueryResult executeStatement(Statement statement, String sql)
+            throws SQLException
+    {
+        boolean hasResultSet = statement.execute(sql);
+        if (hasResultSet) {
+            try (ResultSet resultSet = statement.getResultSet()) {
+                return QueryResult.forResultSet(resultSet);
+            }
+        }
+
+        int updateCount = statement.getUpdateCount();
+        if (updateCount < 0) {
+            updateCount = 0;
+        }
+        return QueryResult.forRows(List.of(List.of(updateCount)));
     }
 
     protected static String appendJdbcOption(String jdbcUrl, String option)

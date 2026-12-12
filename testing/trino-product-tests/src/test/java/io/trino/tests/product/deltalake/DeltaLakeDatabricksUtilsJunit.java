@@ -75,14 +75,16 @@ public final class DeltaLakeDatabricksUtilsJunit
 
     public static Optional<DatabricksVersion> getDatabricksRuntimeVersion(DeltaLakeDatabricksEnvironment env)
     {
-        String version = (String) Failsafe.with(DATABRICKS_COMMUNICATION_FAILURE_RETRY_POLICY)
-                .get(() -> env.executeDatabricksSql("SELECT java_method('java.lang.System', 'getenv', 'DATABRICKS_RUNTIME_VERSION')"))
-                .getOnlyValue();
+        return env.getOrComputeRuntimeVersion(() -> {
+            String version = (String) Failsafe.with(DATABRICKS_COMMUNICATION_FAILURE_RETRY_POLICY)
+                    .get(() -> env.executeDatabricksSql("SELECT java_method('java.lang.System', 'getenv', 'DATABRICKS_RUNTIME_VERSION')"))
+                    .getOnlyValue();
 
-        if ("null".equals(version)) {
-            return Optional.empty();
-        }
-        return Optional.of(DatabricksVersion.parse(version));
+            if ("null".equals(version)) {
+                return Optional.empty();
+            }
+            return Optional.of(DatabricksVersion.parse(version));
+        });
     }
 
     public static List<String> getColumnNamesOnDatabricks(DeltaLakeDatabricksEnvironment env, String schemaName, String tableName)

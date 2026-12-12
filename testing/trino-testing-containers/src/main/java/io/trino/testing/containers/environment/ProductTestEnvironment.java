@@ -79,7 +79,7 @@ public abstract class ProductTestEnvironment
     // Tracks whether this environment is being managed by an EnvironmentManager
     private volatile boolean managed;
     private volatile boolean closeAllowed;
-    private Connection trinoSessionConnection;
+    private final ReusableJdbcConnection trinoSessionConnection = new ReusableJdbcConnection(this::createTrinoConnection);
 
     /**
      * Starts the environment. This method should be idempotent - calling it
@@ -283,26 +283,13 @@ public abstract class ProductTestEnvironment
     private Connection getTrinoSessionConnection()
             throws SQLException
     {
-        if (trinoSessionConnection == null || trinoSessionConnection.isClosed()) {
-            trinoSessionConnection = createTrinoConnection();
-        }
-        return trinoSessionConnection;
-    }
-
-    private void closeTrinoSessionConnection()
-            throws SQLException
-    {
-        if (trinoSessionConnection == null) {
-            return;
-        }
-        trinoSessionConnection.close();
-        trinoSessionConnection = null;
+        return trinoSessionConnection.get();
     }
 
     final void cleanupFrameworkState()
             throws SQLException
     {
-        closeTrinoSessionConnection();
+        trinoSessionConnection.closeCurrentThread();
     }
 
     /**
@@ -392,6 +379,7 @@ public abstract class ProductTestEnvironment
             // This can happen when JUnit tries to close AutoCloseables in stores.
             return;
         }
+        trinoSessionConnection.closeAll();
         doClose();
     }
 
