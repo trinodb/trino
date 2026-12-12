@@ -71,7 +71,7 @@ class OperationTimer
 
         long operationWallNanos = nanosBetween(intervalWallStart, intervalWallEnd);
         long operationCpuNanos = trackOperationCpuTime ? nanosBetween(intervalCpuStart, intervalCpuEnd) : 0;
-        operationTiming.record(operationWallNanos, operationCpuNanos);
+        operationTiming.record(intervalWallEnd, operationWallNanos, operationCpuNanos);
 
         intervalWallStart = intervalWallEnd;
         intervalCpuStart = intervalCpuEnd;
@@ -140,6 +140,16 @@ class OperationTimer
             this.cpuNanos.addAndGet(cpuNanos);
             if (timeSeriesRecorder != null) {
                 timeSeriesRecorder.record(wallNanos, cpuNanos);
+            }
+        }
+
+        void record(long nowNanos, long wallNanos, long cpuNanos)
+        {
+            this.calls.incrementAndGet();
+            this.wallNanos.addAndGet(wallNanos);
+            this.cpuNanos.addAndGet(cpuNanos);
+            if (timeSeriesRecorder != null) {
+                timeSeriesRecorder.recordWithSystemNanos(nowNanos, wallNanos, cpuNanos);
             }
         }
 

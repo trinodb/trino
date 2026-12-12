@@ -36,7 +36,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getFirst;
 import static com.google.common.collect.Iterables.getLast;
 import static io.airlift.units.DataSize.succinctBytes;
@@ -309,9 +308,50 @@ public class DriverContext
 
     public List<OperatorStats> getOperatorStats()
     {
-        return operatorContexts.stream()
-                .map(OperatorContext::getOperatorStats)
-                .collect(toImmutableList());
+        ImmutableList.Builder<OperatorStats> builder = ImmutableList.builderWithExpectedSize(operatorContexts.size());
+        for (OperatorContext operatorContext : operatorContexts) {
+            builder.add(operatorContext.getOperatorStats());
+        }
+        return builder.build();
+    }
+
+    List<OperatorContext> getOperatorContextsRaw()
+    {
+        return operatorContexts;
+    }
+
+    long getTotalScheduledTimeNanos()
+    {
+        return overallTiming.getWallNanos();
+    }
+
+    long getTotalCpuTimeNanos()
+    {
+        return overallTiming.getCpuNanos();
+    }
+
+    long getTotalBlockedTimeNanos()
+    {
+        long totalBlockedTime = blockedWallNanos.get();
+        BlockedMonitor blockedMonitor = this.blockedMonitor.get();
+        if (blockedMonitor != null) {
+            totalBlockedTime += blockedMonitor.getBlockedTime();
+        }
+        return totalBlockedTime;
+    }
+
+    long getQueuedTimeNanos()
+    {
+        // startNanos is always valid once executionStartTime is not null
+        Instant executionStartTime = this.executionStartTime.get();
+        return nanosBetween(createNanos, executionStartTime == null ? System.nanoTime() : startNanos.get());
+    }
+
+    long getElapsedTimeNanos()
+    {
+        // endNanos is always valid once executionEndTime is not null
+        Instant executionEndTime = this.executionEndTime.get();
+        return nanosBetween(createNanos, executionEndTime == null ? System.nanoTime() : endNanos.get());
     }
 
     public DriverStats getDriverStats()

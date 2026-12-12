@@ -21,21 +21,34 @@ import com.google.common.collect.ListMultimap;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import io.airlift.stats.Distribution;
+import io.airlift.stats.TDigest;
+import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.Session;
 import io.trino.execution.TaskId;
 import io.trino.memory.QueryContextVisitor;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.MemoryTrackingContext;
+import io.trino.operator.OperationTimer.OperationTiming;
+import io.trino.operator.ResourceUsageTimeSeriesRecorder.ResourceUsageTimeSeriesSnapshot;
+import io.trino.plugin.base.metrics.TDigestHistogram;
+import io.trino.spi.Mergeable;
+import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
+import io.trino.sql.planner.plan.PlanNodeId;
+import jakarta.annotation.Nullable;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -44,7 +57,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Verify.verify;
 import static io.airlift.units.DataSize.succinctBytes;
+import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.stream.Collectors.toList;
@@ -62,7 +77,7 @@ public class PipelineContext
     private final boolean outputPipeline;
     private final boolean partitioned;
 
-    private final List<DriverContext> drivers = new CopyOnWriteArrayList<>();
+    private final Set<DriverContext> drivers = ConcurrentHashMap.newKeySet();
 
     private final AtomicInteger totalSplits = new AtomicInteger();
     private final AtomicLong totalSplitsWeight = new AtomicLong();
@@ -104,7 +119,7 @@ public class PipelineContext
     private final AtomicLong inlinedPositions = new AtomicLong();
     private final AtomicLong inlinedSize = new AtomicLong();
 
-    private final ConcurrentMap<Integer, OperatorStats> operatorSummaries = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Integer, OperatorStatsSummary> operatorSummaries = new ConcurrentHashMap<>();
     // pre-merged metrics which are shared among instances of given operator within pipeline
     private final ConcurrentMap<Integer, Metrics> pipelineOperatorMetrics = new ConcurrentHashMap<>();
 
@@ -197,48 +212,64 @@ public class PipelineContext
         // always update last execution end time
         lastExecutionEndTime.set(Instant.now());
 
-        DriverStats driverStats = driverContext.getDriverStats();
-
         completedDrivers.getAndIncrement();
         if (partitioned) {
-            completedSplitsWeight.addAndGet(driverContext.getSplitWeight());
+            addIfNonZero(completedSplitsWeight, driverContext.getSplitWeight());
         }
 
-        spilledDataSize.getAndAdd(driverStats.getSpilledDataSize().toBytes());
+        queuedTime.add(driverContext.getQueuedTimeNanos());
+        elapsedTime.add(driverContext.getElapsedTimeNanos());
 
-        queuedTime.add(driverStats.getQueuedTime().roundTo(NANOSECONDS));
-        elapsedTime.add(driverStats.getElapsedTime().roundTo(NANOSECONDS));
+        addIfNonZero(totalScheduledTime, driverContext.getTotalScheduledTimeNanos());
+        addIfNonZero(totalCpuTime, driverContext.getTotalCpuTimeNanos());
+        addIfNonZero(totalBlockedTime, driverContext.getTotalBlockedTimeNanos());
 
-        totalScheduledTime.getAndAdd(driverStats.getTotalScheduledTime().roundTo(NANOSECONDS));
-        totalCpuTime.getAndAdd(driverStats.getTotalCpuTime().roundTo(NANOSECONDS));
+        List<OperatorContext> operators = driverContext.getOperatorContextsRaw();
+        if (!operators.isEmpty()) {
+            OperatorContext inputOperator = operators.getFirst();
+            addIfNonZero(physicalInputDataSize, inputOperator.getPhysicalInputDataSize());
+            addIfNonZero(physicalInputPositions, inputOperator.getPhysicalInputPositions());
+            addIfNonZero(physicalInputReadTime, inputOperator.getPhysicalInputReadTimeNanos());
 
-        totalBlockedTime.getAndAdd(driverStats.getTotalBlockedTime().roundTo(NANOSECONDS));
+            addIfNonZero(internalNetworkInputDataSize, inputOperator.getInternalNetworkInputDataSize());
+            addIfNonZero(internalNetworkInputPositions, inputOperator.getInternalNetworkPositions());
 
-        // merge the operator stats into the operator summary
-        List<OperatorStats> operators = driverStats.getOperatorStats();
-        for (OperatorStats operator : operators) {
-            Metrics pipelineLevelMetrics = pipelineOperatorMetrics.getOrDefault(operator.getOperatorId(), Metrics.EMPTY);
-            operatorSummaries.merge(operator.getOperatorId(), operator, (first, second) -> first.addFillingPipelineMetrics(second, pipelineLevelMetrics));
+            addIfNonZero(processedInputDataSize, inputOperator.getInputDataSize());
+            addIfNonZero(processedInputPositions, inputOperator.getInputPositions());
+            addIfNonZero(inputBlockedTime, inputOperator.getBlockedWallNanos());
+
+            OperatorContext outputOperator = operators.getLast();
+            addIfNonZero(outputDataSize, outputOperator.getOutputDataSize());
+            addIfNonZero(outputPositions, outputOperator.getOutputPositions());
+            addIfNonZero(outputBlockedTime, outputOperator.getBlockedWallNanos());
+
+            int stageId = taskContext.getTaskId().stageId().id();
+            long spilledBytes = 0;
+            long writtenBytes = 0;
+            for (OperatorContext operator : operators) {
+                spilledBytes += operator.getSpilledBytes();
+                writtenBytes += operator.getPhysicalWrittenDataSize();
+                operatorSummaries.computeIfAbsent(
+                                operator.getOperatorId(),
+                                _ -> new OperatorStatsSummary(
+                                        stageId,
+                                        pipelineId,
+                                        operator.getOperatorId(),
+                                        operator.getPlanNodeId(),
+                                        operator.getSourceId(),
+                                        operator.getOperatorType()))
+                        .add(operator);
+            }
+            addIfNonZero(spilledDataSize, spilledBytes);
+            addIfNonZero(physicalWrittenDataSize, writtenBytes);
         }
+    }
 
-        physicalInputDataSize.getAndAdd(driverStats.getPhysicalInputDataSize().toBytes());
-        physicalInputPositions.getAndAdd(driverStats.getPhysicalInputPositions());
-        physicalInputReadTime.getAndAdd(driverStats.getPhysicalInputReadTime().roundTo(NANOSECONDS));
-
-        internalNetworkInputDataSize.getAndAdd(driverStats.getInternalNetworkInputDataSize().toBytes());
-        internalNetworkInputPositions.getAndAdd(driverStats.getInternalNetworkInputPositions());
-
-        processedInputDataSize.getAndAdd(driverStats.getProcessedInputDataSize().toBytes());
-        processedInputPositions.getAndAdd(driverStats.getProcessedInputPositions());
-
-        inputBlockedTime.getAndAdd(driverStats.getInputBlockedTime().roundTo(NANOSECONDS));
-
-        outputDataSize.getAndAdd(driverStats.getOutputDataSize().toBytes());
-        outputPositions.getAndAdd(driverStats.getOutputPositions());
-
-        outputBlockedTime.getAndAdd(driverStats.getOutputBlockedTime().roundTo(NANOSECONDS));
-
-        physicalWrittenDataSize.getAndAdd(driverStats.getPhysicalWrittenDataSize().toBytes());
+    private static void addIfNonZero(AtomicLong counter, long value)
+    {
+        if (value != 0) {
+            counter.getAndAdd(value);
+        }
     }
 
     public void start()
@@ -415,7 +446,15 @@ public class PipelineContext
         boolean hasUnfinishedDrivers = false;
         boolean unfinishedDriversFullyBlocked = true;
 
-        TreeMap<Integer, OperatorStats> operatorSummaries = new TreeMap<>(this.operatorSummaries);
+        TreeMap<Integer, OperatorStats> operatorSummaries = new TreeMap<>();
+        for (Map.Entry<Integer, OperatorStatsSummary> entry : this.operatorSummaries.entrySet()) {
+            int operatorId = entry.getKey();
+            Metrics pipelineLevelMetrics = pipelineOperatorMetrics.getOrDefault(operatorId, Metrics.EMPTY);
+            OperatorStats summary = entry.getValue().build(pipelineLevelMetrics);
+            if (summary != null) {
+                operatorSummaries.put(operatorId, summary);
+            }
+        }
         // Expect the same number of operators as existing summaries, with one operator per driver context in the resulting multimap
         ListMultimap<Integer, OperatorStats> runningOperators = ArrayListMultimap.create(operatorSummaries.size(), driverContexts.size());
         ImmutableList.Builder<DriverStats> drivers = ImmutableList.builderWithExpectedSize(driverContexts.size());
@@ -670,6 +709,343 @@ public class PipelineContext
                 runningPartitionedSplitsWeight = 0;
             }
             return new PipelineStatus(queuedDrivers, runningDrivers, blockedDrivers, queuedPartitionedSplits, queuedPartitionedSplitsWeight, runningPartitionedSplits, runningPartitionedSplitsWeight);
+        }
+    }
+
+    private static final class OperatorStatsSummary
+    {
+        private static final double NANOS_PER_SECOND = 1_000_000_000.0;
+        private static final int METRICS_COMPACTION_THRESHOLD = 64;
+
+        private final int stageId;
+        private final int pipelineId;
+        private final int operatorId;
+        private final PlanNodeId planNodeId;
+        private final Optional<PlanNodeId> sourceId;
+        private final String operatorType;
+
+        private long totalDrivers;
+
+        private long addInputCalls;
+        private long addInputWallNanos;
+        private long addInputCpuNanos;
+        private long physicalInputDataSize;
+        private long physicalInputPositions;
+        private long physicalInputReadTimeNanos;
+        private long internalNetworkInputDataSize;
+        private long internalNetworkInputPositions;
+        private long inputDataSize;
+        private long inputPositions;
+        private double sumSquaredInputPositions;
+
+        private long getOutputCalls;
+        private long getOutputWallNanos;
+        private long getOutputCpuNanos;
+        private long outputDataSize;
+        private long outputPositions;
+
+        private long dynamicFilterSplitsProcessed;
+
+        private final TDigest inputRowsDistribution = new TDigest();
+        private final TDigest cpuTimeDistribution = new TDigest();
+        private final TDigest scheduledTimeDistribution = new TDigest();
+        @Nullable
+        private List<ResourceUsageTimeSeriesSnapshot> pendingTimeSeries;
+        @Nullable
+        private MetricMapAccumulator customMetrics;
+        @Nullable
+        private MetricMapAccumulator connectorMetrics;
+
+        private long physicalWrittenDataSize;
+        private long blockedWallNanos;
+
+        private long finishCalls;
+        private long finishWallNanos;
+        private long finishCpuNanos;
+
+        private long userMemoryReservation;
+        private long revocableMemoryReservation;
+        private long peakUserMemoryReservation;
+        private long peakRevocableMemoryReservation;
+
+        private long spilledDataSize;
+
+        private Optional<BlockedReason> blockedReason = Optional.empty();
+
+        @Nullable
+        private OperatorInfo info;
+        @Nullable
+        private List<OperatorInfo> pendingInfos;
+
+        private OperatorStatsSummary(
+                int stageId,
+                int pipelineId,
+                int operatorId,
+                PlanNodeId planNodeId,
+                Optional<PlanNodeId> sourceId,
+                String operatorType)
+        {
+            this.stageId = stageId;
+            this.pipelineId = pipelineId;
+            this.operatorId = operatorId;
+            this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
+            this.sourceId = requireNonNull(sourceId, "sourceId is null");
+            this.operatorType = requireNonNull(operatorType, "operatorType is null");
+        }
+
+        public void add(OperatorContext operator)
+        {
+            checkArgument(operator.getOperatorId() == operatorId, "Expected operatorId to be %s but was %s", operatorId, operator.getOperatorId());
+            checkArgument(operator.getOperatorType().equals(operatorType), "Expected operatorType to be %s but was %s", operatorType, operator.getOperatorType());
+
+            OperatorInfo operatorInfo = operator.getOperatorInfo();
+            ResourceUsageTimeSeriesSnapshot timeSeriesSnapshot = operator.getCpuTimeSeriesRecorder().snapshot();
+
+            OperationTiming addInputTiming = operator.getAddInputTiming();
+            OperationTiming getOutputTiming = operator.getGetOutputTiming();
+            OperationTiming finishTiming = operator.getFinishTiming();
+            long addInputWall = addInputTiming.getWallNanos();
+            long addInputCpu = addInputTiming.getCpuNanos();
+            long getOutputWall = getOutputTiming.getWallNanos();
+            long getOutputCpu = getOutputTiming.getCpuNanos();
+            long finishWall = finishTiming.getWallNanos();
+            long finishCpu = finishTiming.getCpuNanos();
+            long inputPositionsCount = operator.getInputPositions();
+
+            synchronized (this) {
+                this.addInputCalls += addInputTiming.getCalls();
+                this.addInputWallNanos += addInputWall;
+                this.addInputCpuNanos += addInputCpu;
+                this.physicalInputDataSize += operator.getPhysicalInputDataSize();
+                this.physicalInputPositions += operator.getPhysicalInputPositions();
+                this.physicalInputReadTimeNanos += operator.getPhysicalInputReadTimeNanos();
+                this.internalNetworkInputDataSize += operator.getInternalNetworkInputDataSize();
+                this.internalNetworkInputPositions += operator.getInternalNetworkPositions();
+                this.inputDataSize += operator.getInputDataSize();
+                this.inputPositions += inputPositionsCount;
+                this.sumSquaredInputPositions += (double) inputPositionsCount * inputPositionsCount;
+
+                this.getOutputCalls += getOutputTiming.getCalls();
+                this.getOutputWallNanos += getOutputWall;
+                this.getOutputCpuNanos += getOutputCpu;
+                this.outputDataSize += operator.getOutputDataSize();
+                this.outputPositions += operator.getOutputPositions();
+
+                this.dynamicFilterSplitsProcessed += operator.getDynamicFilterSplitsProcessed();
+
+                this.inputRowsDistribution.add(inputPositionsCount);
+                this.cpuTimeDistribution.add((addInputCpu + getOutputCpu + finishCpu) / NANOS_PER_SECOND);
+                this.scheduledTimeDistribution.add((addInputWall + getOutputWall + finishWall) / NANOS_PER_SECOND);
+
+                if (!timeSeriesSnapshot.isEmpty()) {
+                    if (this.pendingTimeSeries == null) {
+                        this.pendingTimeSeries = new ArrayList<>();
+                    }
+                    this.pendingTimeSeries.add(timeSeriesSnapshot);
+                    if (this.pendingTimeSeries.size() >= METRICS_COMPACTION_THRESHOLD) {
+                        compactPendingTimeSeries();
+                    }
+                }
+
+                Metrics operatorMetrics = operator.getLatestMetrics();
+                if (!operatorMetrics.getMetrics().isEmpty()) {
+                    if (this.customMetrics == null) {
+                        this.customMetrics = new MetricMapAccumulator();
+                    }
+                    this.customMetrics.add(operatorMetrics);
+                }
+                Metrics operatorConnectorMetrics = operator.getLatestConnectorMetrics();
+                if (!operatorConnectorMetrics.getMetrics().isEmpty()) {
+                    if (this.connectorMetrics == null) {
+                        this.connectorMetrics = new MetricMapAccumulator();
+                    }
+                    this.connectorMetrics.add(operatorConnectorMetrics);
+                }
+
+                this.physicalWrittenDataSize += operator.getPhysicalWrittenDataSize();
+                this.blockedWallNanos += operator.getBlockedWallNanos();
+
+                this.finishCalls += finishTiming.getCalls();
+                this.finishWallNanos += finishWall;
+                this.finishCpuNanos += finishCpu;
+
+                this.userMemoryReservation += operator.getUserMemoryReservation();
+                this.revocableMemoryReservation += operator.getReservedRevocableBytes();
+                this.peakUserMemoryReservation = max(this.peakUserMemoryReservation, operator.getPeakUserMemoryReservation());
+                this.peakRevocableMemoryReservation = max(this.peakRevocableMemoryReservation, operator.getPeakRevocableMemoryReservation());
+
+                this.spilledDataSize += operator.getSpilledBytes();
+
+                Optional<BlockedReason> operatorBlockedReason = operator.getBlockedReason();
+                if (operatorBlockedReason.isPresent()) {
+                    this.blockedReason = operatorBlockedReason;
+                }
+
+                if (this.totalDrivers == 0) {
+                    this.info = operatorInfo;
+                }
+                else if (this.info != null) {
+                    if (this.info instanceof Mergeable<?>) {
+                        if (operatorInfo != null) {
+                            verify(this.info.getClass() == operatorInfo.getClass(), "Cannot merge operator infos: %s and %s", this.info, operatorInfo);
+                            if (this.pendingInfos == null) {
+                                this.pendingInfos = new ArrayList<>();
+                            }
+                            this.pendingInfos.add(operatorInfo);
+                            if (this.pendingInfos.size() >= METRICS_COMPACTION_THRESHOLD) {
+                                compactPendingInfos();
+                            }
+                        }
+                    }
+                    else {
+                        this.info = null;
+                    }
+                }
+
+                this.totalDrivers++;
+            }
+        }
+
+        @Nullable
+        public synchronized OperatorStats build(Metrics pipelineLevelMetrics)
+        {
+            if (totalDrivers == 0) {
+                return null;
+            }
+
+            compactPendingInfos();
+            ResourceUsageTimeSeriesSnapshot timeSeriesSnapshot = compactPendingTimeSeries();
+
+            Metrics builtMetrics = OperatorContext.mergeWithStandardMetrics(
+                    customMetrics == null ? Metrics.EMPTY : customMetrics.build(),
+                    new TDigestHistogram(TDigest.copyOf(inputRowsDistribution)),
+                    new TDigestHistogram(TDigest.copyOf(cpuTimeDistribution)),
+                    new TDigestHistogram(TDigest.copyOf(scheduledTimeDistribution)),
+                    timeSeriesSnapshot);
+            Metrics builtConnectorMetrics = connectorMetrics == null ? Metrics.EMPTY : connectorMetrics.build();
+
+            return new OperatorStats(
+                    stageId,
+                    pipelineId,
+                    operatorId,
+                    planNodeId,
+                    sourceId,
+                    operatorType,
+
+                    totalDrivers,
+
+                    addInputCalls,
+                    new Duration(addInputWallNanos, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                    new Duration(addInputCpuNanos, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                    DataSize.ofBytes(physicalInputDataSize),
+                    physicalInputPositions,
+                    new Duration(physicalInputReadTimeNanos, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                    DataSize.ofBytes(internalNetworkInputDataSize),
+                    internalNetworkInputPositions,
+                    DataSize.ofBytes(inputDataSize),
+                    inputPositions,
+                    sumSquaredInputPositions,
+
+                    getOutputCalls,
+                    new Duration(getOutputWallNanos, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                    new Duration(getOutputCpuNanos, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                    DataSize.ofBytes(outputDataSize),
+                    outputPositions,
+
+                    dynamicFilterSplitsProcessed,
+                    builtMetrics,
+                    builtConnectorMetrics,
+                    pipelineLevelMetrics,
+
+                    DataSize.ofBytes(physicalWrittenDataSize),
+
+                    new Duration(blockedWallNanos, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+
+                    finishCalls,
+                    new Duration(finishWallNanos, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                    new Duration(finishCpuNanos, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+
+                    DataSize.ofBytes(userMemoryReservation),
+                    DataSize.ofBytes(revocableMemoryReservation),
+                    DataSize.ofBytes(peakUserMemoryReservation),
+                    DataSize.ofBytes(peakRevocableMemoryReservation),
+
+                    DataSize.ofBytes(spilledDataSize),
+
+                    blockedReason,
+                    info);
+        }
+
+        @SuppressWarnings("unchecked")
+        private void compactPendingInfos()
+        {
+            if (pendingInfos == null || pendingInfos.isEmpty()) {
+                return;
+            }
+            Mergeable<OperatorInfo> base = (Mergeable<OperatorInfo>) info;
+            info = (OperatorInfo) base.mergeWith(pendingInfos);
+            pendingInfos.clear();
+        }
+
+        private ResourceUsageTimeSeriesSnapshot compactPendingTimeSeries()
+        {
+            if (pendingTimeSeries == null || pendingTimeSeries.isEmpty()) {
+                return ResourceUsageTimeSeriesSnapshot.EMPTY;
+            }
+            if (pendingTimeSeries.size() == 1) {
+                return pendingTimeSeries.getFirst();
+            }
+            ResourceUsageTimeSeriesSnapshot merged = ResourceUsageTimeSeriesRecorder.merge(pendingTimeSeries);
+            pendingTimeSeries.clear();
+            pendingTimeSeries.add(merged);
+            return merged;
+        }
+    }
+
+    private static final class MetricMapAccumulator
+    {
+        private static final int COMPACTION_THRESHOLD = 64;
+
+        private final Map<String, List<Metric<?>>> groupedMetrics = new HashMap<>();
+
+        public void add(Metrics metrics)
+        {
+            for (Map.Entry<String, Metric<?>> entry : metrics.getMetrics().entrySet()) {
+                List<Metric<?>> values = groupedMetrics.computeIfAbsent(entry.getKey(), _ -> new ArrayList<>());
+                values.add(entry.getValue());
+                if (values.size() >= COMPACTION_THRESHOLD) {
+                    Metric<?> merged = mergeMetricList(values);
+                    values.clear();
+                    values.add(merged);
+                }
+            }
+        }
+
+        public Metrics build()
+        {
+            if (groupedMetrics.isEmpty()) {
+                return Metrics.EMPTY;
+            }
+            Map<String, Metric<?>> merged = new HashMap<>(groupedMetrics.size());
+            for (Map.Entry<String, List<Metric<?>>> entry : groupedMetrics.entrySet()) {
+                List<Metric<?>> values = entry.getValue();
+                if (values.size() == 1) {
+                    merged.put(entry.getKey(), values.getFirst());
+                }
+                else {
+                    Metric<?> combined = mergeMetricList(values);
+                    values.clear();
+                    values.add(combined);
+                    merged.put(entry.getKey(), combined);
+                }
+            }
+            return new Metrics(merged);
+        }
+
+        @SuppressWarnings({"rawtypes", "unchecked"})
+        private static Metric<?> mergeMetricList(List<Metric<?>> values)
+        {
+            return (Metric<?>) ((Metric) values.getFirst()).mergeWith(values.subList(1, values.size()));
         }
     }
 }
