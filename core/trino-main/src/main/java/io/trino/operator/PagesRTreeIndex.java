@@ -70,6 +70,7 @@ import static io.trino.operator.SyntheticAddress.decodeSliceIndex;
 import static io.trino.operator.join.JoinUtils.channelsToPages;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static java.lang.Math.clamp;
 import static java.util.Objects.requireNonNull;
 
 public class PagesRTreeIndex
@@ -233,6 +234,9 @@ public class PagesRTreeIndex
         if (!setProbe(probeGeometryBlock.getSlice(probePosition))) {
             return EMPTY_ADDRESSES;
         }
+        if (spatialPredicate.isDistance()) {
+            clampProbeEnvelope();
+        }
 
         matchingPositions.clear();
         queryRTree(rtreeRoot, probePartition);
@@ -279,6 +283,19 @@ public class PagesRTreeIndex
         probeIsLocatablePolygon = locatesBuildPointInProbe && geometry instanceof Polygonal;
         probeIsRectangle = probeIsLocatablePolygon && isProperRectangle(geometry);
         return true;
+    }
+
+    // Search envelopes stop at the largest finite value, so an infinite probe ordinate is clamped to meet them
+    private void clampProbeEnvelope()
+    {
+        if (Double.isFinite(probeEnvelope.getMinX()) && Double.isFinite(probeEnvelope.getMaxX()) && Double.isFinite(probeEnvelope.getMinY()) && Double.isFinite(probeEnvelope.getMaxY())) {
+            return;
+        }
+        probeEnvelope = new Envelope(
+                clamp(probeEnvelope.getMinX(), -Double.MAX_VALUE, Double.MAX_VALUE),
+                clamp(probeEnvelope.getMaxX(), -Double.MAX_VALUE, Double.MAX_VALUE),
+                clamp(probeEnvelope.getMinY(), -Double.MAX_VALUE, Double.MAX_VALUE),
+                clamp(probeEnvelope.getMaxY(), -Double.MAX_VALUE, Double.MAX_VALUE));
     }
 
     private Geometry probeGeometry()

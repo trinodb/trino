@@ -108,6 +108,14 @@ public class TestGeoFunctions
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (5 0.1, 6 2)", 0.2, ImmutableList.of(3));
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (5 0.1, 6 2)", 1.2, ImmutableList.of(2, 3, 4));
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", 1.2, ImmutableList.of());
+
+        // distance that matches no geometry
+        assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", "nan()", ImmutableList.of());
+        assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", -1.2, ImmutableList.of());
+        assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", "-infinity()", ImmutableList.of());
+        // distance that matches every geometry
+        assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", "infinity()", ImmutableList.of(0, 1, 2, 3, 4, 5));
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", "infinity()", ImmutableList.of(0, 1, 2, 3, 4, 5));
     }
 
     @Test
@@ -144,7 +152,12 @@ public class TestGeoFunctions
 
     private void assertSpatialPartitions(String kdbTreeJson, String wkt, double distance, List<Integer> expectedPartitions)
     {
-        assertThat(assertions.function("spatial_partitions", "cast('%s' as KdbTree)".formatted(kdbTreeJson), "ST_GeometryFromText('%s')".formatted(wkt), Double.toString(distance)))
+        assertSpatialPartitions(kdbTreeJson, wkt, Double.toString(distance), expectedPartitions);
+    }
+
+    private void assertSpatialPartitions(String kdbTreeJson, String wkt, String distance, List<Integer> expectedPartitions)
+    {
+        assertThat(assertions.function("spatial_partitions", "cast('%s' as KdbTree)".formatted(kdbTreeJson), "ST_GeometryFromText('%s')".formatted(wkt), distance))
                 .hasType(new ArrayType(INTEGER))
                 .isEqualTo(expectedPartitions);
     }

@@ -36,14 +36,17 @@ import java.util.OptionalDouble;
 import java.util.OptionalInt;
 import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createDoublesBlock;
 import static io.trino.block.BlockAssertions.createIntsBlock;
 import static io.trino.geospatial.serde.JtsGeometrySerde.serialize;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.operator.PagesSpatialIndex.EMPTY_INDEX;
 import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.BUILD_CONTAINS_PROBE;
 import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.BUILD_WITHIN_PROBE;
 import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.DISTANCE_LESS_THAN;
+import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.DISTANCE_LESS_THAN_OR_EQUAL;
 import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.INTERSECTS;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
@@ -163,6 +166,37 @@ final class TestPagesSpatialIndexSupplier
 
         assertThat(index.findJoinPositions(0, page(point(3, 0)), 0, OptionalInt.empty())).containsExactlyInAnyOrder(1, 2);
         assertThat(index.findJoinPositions(0, page(point(0, 4.5)), 0, OptionalInt.empty())).containsExactlyInAnyOrder(1, 2);
+    }
+
+    @Test
+    void testNanNegativeAndInfiniteRadius()
+    {
+        int positionCount = 1000;
+        List<Double> radiusCycle = ImmutableList.of(Double.NaN, -1.0, Double.POSITIVE_INFINITY, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
+        // Unsorted coordinates make the R-tree build merge sorted runs
+        Geometry[] points = IntStream.range(0, positionCount)
+                .mapToObj(position -> point((position * 7) % positionCount, position % 17))
+                .toArray(Geometry[]::new);
+        List<Double> radii = IntStream.range(0, positionCount)
+                .mapToObj(position -> radiusCycle.get(position % radiusCycle.size()))
+                .collect(toImmutableList());
+        PagesSpatialIndex index = createSupplier(
+                ImmutableList.of(VARBINARY, DOUBLE),
+                OptionalInt.of(1),
+                OptionalDouble.empty(),
+                OptionalInt.empty(),
+                DISTANCE_LESS_THAN_OR_EQUAL,
+                ImmutableMap.of(),
+                newMemoryContext(),
+                new Page(geometryBlock(points), createDoublesBlock(radii))).get();
+
+        int[] infiniteRadiusPositions = IntStream.range(0, positionCount)
+                .filter(position -> radii.get(position) == Double.POSITIVE_INFINITY)
+                .toArray();
+        assertThat(index.findJoinPositions(0, page(point(-100, -100)), 0, OptionalInt.empty())).containsExactlyInAnyOrder(infiniteRadiusPositions);
+        assertThat(index.findJoinPositions(0, page(point(Double.POSITIVE_INFINITY, 0)), 0, OptionalInt.empty())).containsExactlyInAnyOrder(infiniteRadiusPositions);
+
+        assertThat(createSupplier(DISTANCE_LESS_THAN_OR_EQUAL, OptionalDouble.of(Double.NaN), newMemoryContext(), point(0, 0)).get()).isSameAs(EMPTY_INDEX);
     }
 
     @Test
