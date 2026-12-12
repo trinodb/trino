@@ -583,6 +583,10 @@ public class TestTupleDomainParquetPredicate
 
         assertThat(getDomain(columnDescriptor, createUnboundedVarcharType(), 10, stringColumnStats("apple", "taco"), ID, UTC)).isEqualTo(create(ValueSet.ofRanges(range(createUnboundedVarcharType(), utf8Slice("apple"), true, utf8Slice("taco"), true)), false));
 
+        VarcharType boundedType = createVarcharType(1);
+        assertThat(getDomain(columnDescriptor, boundedType, 10, stringColumnStats("中国", "中文"), ID, UTC))
+                .isEqualTo(singleValue(boundedType, utf8Slice("中")));
+
         assertThat(getDomain(columnDescriptor, createUnboundedVarcharType(), 10, stringColumnStats("中国", "美利坚"), ID, UTC)).isEqualTo(create(ValueSet.ofRanges(range(createUnboundedVarcharType(), utf8Slice("中国"), true, utf8Slice("美利坚"), true)), false));
 
         // fail on corrupted statistics
