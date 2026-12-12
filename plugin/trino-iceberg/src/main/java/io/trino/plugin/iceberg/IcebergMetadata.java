@@ -363,6 +363,7 @@ import static io.trino.plugin.iceberg.IcebergTableProperties.getTableLocation;
 import static io.trino.plugin.iceberg.IcebergTableProperties.validateCompression;
 import static io.trino.plugin.iceberg.IcebergUtil.buildPath;
 import static io.trino.plugin.iceberg.IcebergUtil.canEnforceColumnConstraintInSpecs;
+import static io.trino.plugin.iceberg.IcebergUtil.checkColumnNameNotReserved;
 import static io.trino.plugin.iceberg.IcebergUtil.checkFormatForProperty;
 import static io.trino.plugin.iceberg.IcebergUtil.commit;
 import static io.trino.plugin.iceberg.IcebergUtil.createColumnHandle;
@@ -1578,7 +1579,10 @@ public class IcebergMetadata
         }
 
         int formatVersion = getFormatVersion(tableMetadata.getProperties());
-        tableMetadata.getColumns().forEach(column -> checkDefaultValueCompatibility(formatVersion, column));
+        for (ColumnMetadata column : tableMetadata.getColumns()) {
+            checkColumnNameNotReserved(formatVersion, column.getName());
+            checkDefaultValueCompatibility(formatVersion, column);
+        }
 
         String tableLocation = null;
         Transaction transaction = null;
@@ -2826,8 +2830,10 @@ public class IcebergMetadata
         }
 
         if (properties.containsKey(FORMAT_VERSION_PROPERTY)) {
-            // UpdateProperties#commit will trigger any necessary metadata updates required for the new spec version
             int formatVersion = getProperty(properties, FORMAT_VERSION_PROPERTY);
+            // A table must not be upgraded to format version 3 with a column that collides with row lineage
+            icebergTable.schema().columns().forEach(column -> checkColumnNameNotReserved(formatVersion, column.name()));
+            // UpdateProperties#commit will trigger any necessary metadata updates required for the new spec version
             updateProperties.set(FORMAT_VERSION, Integer.toString(formatVersion));
         }
 
@@ -3011,7 +3017,9 @@ public class IcebergMetadata
             throw new TrinoException(NOT_SUPPORTED, "This connector does not support adding not null columns");
         }
         Table icebergTable = catalog.loadTable(session, ((IcebergTableHandle) tableHandle).getSchemaTableName());
-        checkDefaultValueCompatibility(formatVersion(icebergTable), column);
+        int tableFormatVersion = formatVersion(icebergTable);
+        checkColumnNameNotReserved(tableFormatVersion, column.getName());
+        checkDefaultValueCompatibility(tableFormatVersion, column);
         // Start explicitly with highestFieldId + 2 to account for existing columns and the new one being
         // added - instead of relying on addColumn in iceberg library to assign Ids
         AtomicInteger nextFieldId = new AtomicInteger(icebergTable.schema().highestFieldId() + 2);
@@ -3178,6 +3186,7 @@ public class IcebergMetadata
     {
         IcebergColumnHandle columnHandle = (IcebergColumnHandle) source;
         Table icebergTable = catalog.loadTable(session, ((IcebergTableHandle) tableHandle).getSchemaTableName());
+        checkColumnNameNotReserved(formatVersion(icebergTable), target);
         try {
             icebergTable.updateSchema()
                     .renameColumn(columnHandle.getName(), target)

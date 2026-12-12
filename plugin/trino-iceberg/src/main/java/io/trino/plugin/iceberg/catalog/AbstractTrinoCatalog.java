@@ -90,10 +90,12 @@ import static io.trino.plugin.iceberg.IcebergMaterializedViewProperties.getStora
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isUseFileSizeFromMetadata;
 import static io.trino.plugin.iceberg.IcebergTableName.isMaterializedViewStorage;
 import static io.trino.plugin.iceberg.IcebergTableName.tableNameWithType;
+import static io.trino.plugin.iceberg.IcebergTableProperties.getFormatVersion;
 import static io.trino.plugin.iceberg.IcebergTableProperties.getPartitioning;
 import static io.trino.plugin.iceberg.IcebergTableProperties.getSortOrder;
 import static io.trino.plugin.iceberg.IcebergTableProperties.getTableLocation;
 import static io.trino.plugin.iceberg.IcebergUtil.METADATA_FOLDER_NAME;
+import static io.trino.plugin.iceberg.IcebergUtil.checkColumnNameNotReserved;
 import static io.trino.plugin.iceberg.IcebergUtil.commit;
 import static io.trino.plugin.iceberg.IcebergUtil.createTableProperties;
 import static io.trino.plugin.iceberg.IcebergUtil.getIcebergTableProperties;
@@ -392,6 +394,8 @@ public abstract class AbstractTrinoCatalog
 
     protected List<ColumnMetadata> columnsForMaterializedView(ConnectorMaterializedViewDefinition definition, Map<String, Object> materializedViewProperties)
     {
+        int formatVersion = getFormatVersion(materializedViewProperties);
+        definition.getColumns().forEach(column -> checkColumnNameNotReserved(formatVersion, column.getName()));
         Schema schemaWithTimestampTzPreserved = schemaFromMetadata(definition.getColumns().stream()
                 .map(column -> {
                     Type type = typeManager.fromPersistedSqlType(column.getType().getId());

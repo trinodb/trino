@@ -1217,6 +1217,10 @@ connector using a {doc}`WITH </sql/create-table-as>` clause.
     `add_files` and `add_files_from_table` procedures are not supported on
     version `3` tables, and writing to encrypted tables is not supported.
     Version `3` is required for tables containing `VARIANT` columns.
+    Version `3` tables cannot have columns named `_row_id`,
+    `_last_updated_sequence_number`, `$row_id`, or
+    `$last_updated_sequence_number`, so a table with such a column cannot be
+    upgraded to version `3`.
 * - `max_commit_retry`
   - Number of times to retry a commit before failing. Defaults to the value of 
     the `iceberg.max-commit-retry` catalog configuration property, which 
