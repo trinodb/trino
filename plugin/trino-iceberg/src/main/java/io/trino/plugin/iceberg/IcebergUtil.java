@@ -90,6 +90,9 @@ import org.apache.iceberg.types.Type.PrimitiveType;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types.NestedField;
 import org.apache.iceberg.types.Types.StructType;
+import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.schema.LogicalTypeAnnotation.VariantLogicalTypeAnnotation;
+import org.apache.parquet.schema.MessageType;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -99,6 +102,7 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -183,7 +187,6 @@ import static io.trino.plugin.iceberg.TrinoMetricsReporter.TRINO_METRICS_REPORTE
 import static io.trino.plugin.iceberg.TypeConverter.toIcebergType;
 import static io.trino.plugin.iceberg.TypeConverter.toIcebergTypeForNewColumn;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
-import static io.trino.plugin.iceberg.util.IcebergParquetSchemaConverter.convert;
 import static io.trino.plugin.iceberg.util.SystemTableUtil.getAllPartitionFields;
 import static io.trino.plugin.iceberg.util.SystemTableUtil.getPartitionColumnType;
 import static io.trino.plugin.iceberg.util.Timestamps.timestampFromNanos;
@@ -473,22 +476,39 @@ public final class IcebergUtil
                 .collect(toImmutableSet());
     }
 
-    public static Set<String> getParquetDictionaryDisabledColumns(Schema schema, Map<String, String> properties)
+    public static Set<String> getParquetDictionaryDisabledColumns(Map<String, String> properties)
     {
-        Set<String> columnNames = properties.entrySet().stream()
+        return properties.entrySet().stream()
                 .filter(entry -> entry.getKey().startsWith(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX) && !parseBoolean(entry.getValue()))
                 .map(entry -> entry.getKey().substring(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX.length()))
                 .collect(toImmutableSet());
+    }
+
+    public static Set<String> resolveParquetDictionaryDisabledColumns(Schema schema, MessageType messageType, Set<String> columnNames)
+    {
         if (columnNames.isEmpty()) {
             return ImmutableSet.of();
         }
-        // The property names Iceberg columns, so match each Parquet column by its field id, as Iceberg does
-        return convert(schema, "table").getColumns().stream()
-                // Variant metadata and value columns have no field id
-                .filter(column -> column.getPrimitiveType().getId() != null)
-                .filter(column -> columnNames.contains(schema.findColumnName(column.getPrimitiveType().getId().intValue())))
+        // The property names Iceberg columns, so match primitive columns by field id as Iceberg does;
+        // VARIANT leaves have no field id and resolve through their parent group's id.
+        return messageType.getColumns().stream()
+                .filter(column -> isParquetDictionaryDisabled(schema, messageType, column, columnNames))
                 .map(column -> String.join(".", column.getPath()))
                 .collect(toImmutableSet());
+    }
+
+    private static boolean isParquetDictionaryDisabled(Schema schema, MessageType messageType, ColumnDescriptor column, Set<String> columnNames)
+    {
+        if (column.getPrimitiveType().getId() != null) {
+            return columnNames.contains(schema.findColumnName(column.getPrimitiveType().getId().intValue()));
+        }
+
+        String[] path = column.getPath();
+        org.apache.parquet.schema.Type parentType = messageType.getType(Arrays.copyOf(path, path.length - 1));
+        if (!(parentType.getLogicalTypeAnnotation() instanceof VariantLogicalTypeAnnotation)) {
+            return false;
+        }
+        return columnNames.contains(schema.findColumnName(parentType.getId().intValue()));
     }
 
     public static Optional<String> getOrcBloomFilterFpp(Map<String, String> properties)

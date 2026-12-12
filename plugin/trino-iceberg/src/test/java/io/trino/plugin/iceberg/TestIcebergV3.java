@@ -77,6 +77,7 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 import static io.trino.plugin.iceberg.IcebergQueryRunner.ICEBERG_CATALOG;
@@ -92,6 +93,7 @@ import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.util.Locale.ENGLISH;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
 import static org.apache.iceberg.TableProperties.FORMAT_VERSION;
+import static org.apache.iceberg.TableProperties.PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX;
 import static org.apache.iceberg.TableProperties.SPLIT_SIZE;
 import static org.apache.iceberg.encryption.EncryptedFiles.encryptedOutput;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.geometryType;
@@ -1799,6 +1801,48 @@ public class TestIcebergV3
         }
         finally {
             assertUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
+    }
+
+    @Test
+    void testParquetDictionaryDisabledVariantColumn()
+            throws IOException
+    {
+        try (TestTable table = newTrinoTable(
+                "test_parquet_dict_disabled_variant_",
+                "(dictionary variant, plain variant) WITH (format = 'PARQUET', format_version = 3)")) {
+            loadTable(table.getName()).updateProperties()
+                    .set(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "plain", "false")
+                    .commit();
+
+            assertUpdate(
+                    """
+                    INSERT INTO %s
+                    SELECT v, v
+                    FROM (
+                        SELECT CAST(CAST(ROW(x %% 5, 'k') AS ROW(id integer, label varchar)) AS VARIANT) AS v
+                        FROM UNNEST(sequence(1, 1000)) AS t(x)
+                    )
+                    """.formatted(table.getName()),
+                    1000);
+
+            List<String> columnsWithDictionary = getOnlyParquetDataFileMetadata(table.getName()).getBlocks().stream()
+                    .flatMap(block -> block.columns().stream())
+                    .filter(column -> column.getEncodingStats().hasDictionaryPages())
+                    .map(column -> column.getPath().toDotString())
+                    .collect(toImmutableList());
+            assertThat(columnsWithDictionary).containsExactlyInAnyOrder("dictionary.metadata", "dictionary.value");
+
+            assertThat(query("SELECT plain, count(*) FROM " + table.getName() + " GROUP BY plain"))
+                    .matches(
+                            """
+                            VALUES
+                                (CAST(CAST(ROW(0, 'k') AS ROW(id integer, label varchar)) AS VARIANT), BIGINT '200'),
+                                (CAST(CAST(ROW(1, 'k') AS ROW(id integer, label varchar)) AS VARIANT), BIGINT '200'),
+                                (CAST(CAST(ROW(2, 'k') AS ROW(id integer, label varchar)) AS VARIANT), BIGINT '200'),
+                                (CAST(CAST(ROW(3, 'k') AS ROW(id integer, label varchar)) AS VARIANT), BIGINT '200'),
+                                (CAST(CAST(ROW(4, 'k') AS ROW(id integer, label varchar)) AS VARIANT), BIGINT '200')
+                            """);
         }
     }
 
