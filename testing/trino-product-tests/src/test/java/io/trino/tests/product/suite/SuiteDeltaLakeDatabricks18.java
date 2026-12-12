@@ -34,6 +34,7 @@ public final class SuiteDeltaLakeDatabricks18
                 .includeTag(TestGroup.ConfiguredFeatures.class)
                 .includeTag(TestGroup.DeltaLakeDatabricks.class)
                 .excludeTag(TestGroup.DeltaLakeExclude18.class)
+                .parallelism(4)
                 .run());
 
         SuiteRunner.printSummary(results);

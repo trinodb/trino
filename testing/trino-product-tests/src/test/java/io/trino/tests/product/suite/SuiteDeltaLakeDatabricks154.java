@@ -33,6 +33,7 @@ public final class SuiteDeltaLakeDatabricks154
         results.add(SuiteRunner.forEnvironment(DeltaLakeDatabricks154Environment.class)
                 .includeTag(TestGroup.ConfiguredFeatures.class)
                 .includeTag(TestGroup.DeltaLakeDatabricks.class)
+                .parallelism(4)
                 .run());
 
         SuiteRunner.printSummary(results);

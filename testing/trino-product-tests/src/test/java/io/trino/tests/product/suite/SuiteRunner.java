@@ -35,6 +35,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
 import java.lang.annotation.Annotation;
+import java.time.Duration;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -167,7 +168,8 @@ public final class SuiteRunner
             String runName,
             List<String> includeTags,
             List<String> excludeTags,
-            List<MethodSource> excludedTests)
+            List<MethodSource> excludedTests,
+            int parallelism)
             throws Exception
     {
         checkState(initializedSuite != null, "SuiteRunner.initialize must be called first");
@@ -199,10 +201,14 @@ public final class SuiteRunner
         System.out.println("Starting test run: " + runName);
         System.out.println("Expected environment: " + environmentClass.getSimpleName());
         System.out.println("Tag filter: " + tagExpression);
+        if (parallelism > 1) {
+            System.out.println("Parallelism: " + parallelism);
+        }
         excludedTests.forEach(test -> System.out.println("Excluded test: " + test.getClassName() + "." + test.getMethodName()));
         System.out.println("========================================\n");
 
         EnvironmentManager manager = EnvironmentManager.shared();
+        long startNanos = System.nanoTime();
 
         try {
             manager.acquire(environmentClass);
@@ -214,6 +220,14 @@ public final class SuiteRunner
                 requestBuilder.filters(MethodFilter.excludeMethodNamePatterns(excludedTests.stream()
                         .map(test -> Pattern.quote(test.getClassName() + "#" + test.getMethodName()))
                         .toList()));
+            }
+            if (parallelism > 1) {
+                requestBuilder.configurationParameter("junit.jupiter.execution.parallel.enabled", "true");
+                requestBuilder.configurationParameter("junit.jupiter.execution.parallel.mode.default", "concurrent");
+                requestBuilder.configurationParameter("junit.jupiter.execution.parallel.mode.classes.default", "concurrent");
+                requestBuilder.configurationParameter("junit.jupiter.execution.parallel.config.strategy", "fixed");
+                requestBuilder.configurationParameter("junit.jupiter.execution.parallel.config.fixed.parallelism", Integer.toString(parallelism));
+                requestBuilder.configurationParameter("junit.jupiter.execution.parallel.config.fixed.max-pool-size", Integer.toString(parallelism));
             }
             LauncherDiscoveryRequest request = requestBuilder.build();
 
@@ -227,6 +241,7 @@ public final class SuiteRunner
             launcher.execute(request);
 
             TestExecutionSummary summary = listener.getSummary();
+            Duration elapsed = Duration.ofNanos(System.nanoTime() - startNanos);
 
             System.out.println("\n----------------------------------------");
             System.out.println("Test run completed: " + runName);
@@ -235,6 +250,7 @@ public final class SuiteRunner
             System.out.println("Tests failed: " + summary.getTestsFailedCount());
             System.out.println("Tests skipped: " + summary.getTestsSkippedCount());
             System.out.println("Containers failed: " + summary.getContainersFailedCount());
+            System.out.println("Elapsed: " + elapsed.toSeconds() + "s");
             System.out.println("----------------------------------------\n");
 
             return new TestRunResult(runName, environmentClass.getSimpleName(), summary);
@@ -371,10 +387,18 @@ public final class SuiteRunner
         private final List<Class<? extends Annotation>> includeTags = new ArrayList<>();
         private final List<Class<? extends Annotation>> excludeTags = new ArrayList<>();
         private final List<MethodSource> excludedTests = new ArrayList<>();
+        private int parallelism = 1;
 
         private TestRun(Class<? extends ProductTestEnvironment> environmentClass)
         {
             this.environmentClass = requireNonNull(environmentClass, "environmentClass is null");
+        }
+
+        public TestRun parallelism(int parallelism)
+        {
+            checkArgument(parallelism >= 1, "parallelism must be at least 1: %s", parallelism);
+            this.parallelism = parallelism;
+            return this;
         }
 
         public TestRun includeTag(Class<? extends Annotation> tag)
@@ -418,7 +442,7 @@ public final class SuiteRunner
                     ? "all"
                     : tagOf(includeTags.getFirst());
 
-            return SuiteRunner.run(environmentClass, runName, includeTagNames, excludeTagNames, excludedTests);
+            return SuiteRunner.run(environmentClass, runName, includeTagNames, excludeTagNames, excludedTests, parallelism);
         }
     }
 
