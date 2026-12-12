@@ -15,13 +15,17 @@ package io.trino.sql.gen;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.jmh.Benchmarks;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.WorkProcessor;
 import io.trino.operator.project.PageProcessor;
+import io.trino.operator.project.PageProcessorMetrics;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.connector.DynamicFilter;
@@ -54,15 +58,19 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
-import static io.trino.testing.TestingConnectorSession.SESSION;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.openjdk.jmh.annotations.Mode.AverageTime;
 
 @State(Scope.Thread)
@@ -73,6 +81,9 @@ import static org.openjdk.jmh.annotations.Mode.AverageTime;
 @BenchmarkMode(AverageTime)
 public class BenchmarkInCodeGenerator
 {
+    private static final int PAGE_COUNT = 20;
+    private static final int POSITIONS_PER_PAGE = 8192;
+
     @State(Scope.Thread)
     public static class BenchmarkData
     {
@@ -88,7 +99,7 @@ public class BenchmarkInCodeGenerator
         @Param({"true", "false"})
         public boolean columnarEvaluationEnabled;
 
-        private Page inputPage;
+        private List<Page> inputPages;
         private PageProcessor processor;
 
         @Setup
@@ -134,28 +145,11 @@ public class BenchmarkInCodeGenerator
             Reference colRef = new Reference(trinoType, colName);
             Expression project = colRef;
 
-            PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(trinoType));
-            for (int i = 0; i < 10_000; i++) {
-                pageBuilder.declarePosition();
-
-                if (random.nextDouble() <= hitRate) {
-                    // pick one of the values from in list as value written to page
-                    switch (type) {
-                        case StandardTypes.BIGINT -> BIGINT.writeLong(pageBuilder.getBlockBuilder(0), (long) inList.get(random.nextInt(inList.size())));
-                        case StandardTypes.DOUBLE -> DOUBLE.writeDouble(pageBuilder.getBlockBuilder(0), (double) inList.get(random.nextInt(inList.size())));
-                        case StandardTypes.VARCHAR -> VARCHAR.writeSlice(pageBuilder.getBlockBuilder(0), (Slice) inList.get(random.nextInt(inList.size())));
-                    }
-                }
-                else {
-                    // use random value; universum is wide so we can safely assume it will not be on of values in inList
-                    switch (type) {
-                        case StandardTypes.BIGINT -> BIGINT.writeLong(pageBuilder.getBlockBuilder(0), random.nextInt());
-                        case StandardTypes.DOUBLE -> DOUBLE.writeDouble(pageBuilder.getBlockBuilder(0), random.nextDouble());
-                        case StandardTypes.VARCHAR -> VARCHAR.writeSlice(pageBuilder.getBlockBuilder(0), Slices.utf8Slice(Long.toString(random.nextLong())));
-                    }
-                }
-            }
-            inputPage = pageBuilder.build();
+            // distinct pages keep the branch predictor from learning the hit pattern
+            Set<Object> inListValues = ImmutableSet.copyOf(inList);
+            inputPages = IntStream.range(0, PAGE_COUNT)
+                    .mapToObj(_ -> createPage(trinoType, inList, inListValues, random))
+                    .collect(toImmutableList());
 
             Expression filter = new In(colRef, valueList);
             Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(trinoType, colName), 0);
@@ -180,26 +174,84 @@ public class BenchmarkInCodeGenerator
                             OptionalInt.empty())
                     .apply(DynamicFilter.EMPTY);
         }
+
+        private Page createPage(Type trinoType, List<Object> inList, Set<Object> inListValues, Random random)
+        {
+            PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(trinoType));
+            for (int i = 0; i < POSITIONS_PER_PAGE; i++) {
+                pageBuilder.declarePosition();
+                Object value;
+                if (random.nextDouble() < hitRate) {
+                    value = inList.get(random.nextInt(inList.size()));
+                }
+                else {
+                    value = missValue(inListValues, random);
+                }
+                writeNativeValue(trinoType, pageBuilder.getBlockBuilder(0), value);
+            }
+            return pageBuilder.build();
+        }
+
+        // misses are values absent from the in list, and BIGINT misses stay within int range
+        private Object missValue(Set<Object> inListValues, Random random)
+        {
+            return switch (type) {
+                case StandardTypes.BIGINT -> bigintMissValue(inListValues, random);
+                case StandardTypes.DOUBLE -> 1.0 + random.nextDouble();
+                case StandardTypes.VARCHAR -> Slices.utf8Slice("miss" + random.nextLong());
+                default -> throw new IllegalStateException("Unexpected type: " + type);
+            };
+        }
+
+        private static long bigintMissValue(Set<Object> inListValues, Random random)
+        {
+            while (true) {
+                long value = random.nextInt();
+                if (!inListValues.contains(value)) {
+                    return value;
+                }
+            }
+        }
     }
 
     @Benchmark
-    public List<Optional<Page>> benchmark(BenchmarkData data)
+    public long benchmark(BenchmarkData data)
     {
-        return ImmutableList.copyOf(
-                data.processor.process(
-                        SESSION,
-                        newSimpleAggregatedMemoryContext().newLocalMemoryContext(PageProcessor.class.getSimpleName()),
-                        SourcePage.create(data.inputPage)));
+        LocalMemoryContext context = newSimpleAggregatedMemoryContext().newLocalMemoryContext(PageProcessor.class.getSimpleName());
+        long outputRows = 0;
+        for (Page inputPage : data.inputPages) {
+            WorkProcessor<Page> workProcessor = data.processor.createWorkProcessor(
+                    null,
+                    context,
+                    new PageProcessorMetrics(),
+                    SourcePage.create(inputPage));
+            while (workProcessor.process() && !workProcessor.isFinished()) {
+                outputRows += workProcessor.getResult().getPositionCount();
+            }
+        }
+        return outputRows;
     }
 
     @Test
     public void testBenchmarkInCodeGenerator()
     {
         for (boolean columnarEvaluationEnabled : ImmutableList.of(true, false)) {
-            BenchmarkData benchmarkData = new BenchmarkData();
-            benchmarkData.columnarEvaluationEnabled = columnarEvaluationEnabled;
-            benchmarkData.setup();
-            benchmark(benchmarkData);
+            for (String type : ImmutableList.of(StandardTypes.BIGINT, StandardTypes.DOUBLE, StandardTypes.VARCHAR)) {
+                for (int inListCount : ImmutableList.of(1, 25)) {
+                    for (double hitRate : ImmutableList.of(0.0, 1.0)) {
+                        BenchmarkData benchmarkData = new BenchmarkData();
+                        benchmarkData.columnarEvaluationEnabled = columnarEvaluationEnabled;
+                        benchmarkData.type = type;
+                        benchmarkData.hitRate = hitRate;
+                        benchmarkData.inListCount = inListCount;
+                        benchmarkData.setup();
+                        long expectedRows = (long) (hitRate * PAGE_COUNT * POSITIONS_PER_PAGE);
+                        assertThat(benchmark(benchmarkData))
+                                .as("type %s, in list size %s, hit rate %s, columnar %s", type, inListCount, hitRate, columnarEvaluationEnabled)
+                                .isEqualTo(expectedRows);
+                    }
+                }
+            }
         }
     }
 
