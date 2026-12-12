@@ -187,6 +187,15 @@ public final class CompilerUtils
         return defineHiddenClass(classDefinition, superType, GENERATED_CLASS_LOOKUP, classData);
     }
 
+    public static Lookup lookupFor(Class<?> accessedClass)
+    {
+        ClassLoader accessedLoader = accessedClass.getClassLoader();
+        if (accessedLoader != null && accessedLoader != CompilerUtils.class.getClassLoader()) {
+            return ACCESSIBLE_CLASS_LOOKUPS.get(accessedClass);
+        }
+        return GENERATED_CLASS_LOOKUP;
+    }
+
     /**
      * Variant for generated classes that reference classes only visible from another classloader,
      * e.g. aggregation state classes implementing a plugin-defined state interface:
@@ -194,12 +203,7 @@ public final class CompilerUtils
      */
     public static <T> Class<? extends T> defineHiddenClass(ClassDefinition classDefinition, Class<T> superType, Class<?> accessedClass, List<Object> classData)
     {
-        Lookup lookup = GENERATED_CLASS_LOOKUP;
-        ClassLoader accessedLoader = accessedClass.getClassLoader();
-        if (accessedLoader != null && accessedLoader != CompilerUtils.class.getClassLoader()) {
-            lookup = ACCESSIBLE_CLASS_LOOKUPS.get(accessedClass);
-        }
-        return defineHiddenClass(classDefinition, superType, lookup, classData);
+        return defineHiddenClass(classDefinition, superType, lookupFor(accessedClass), classData);
     }
 
     /**
