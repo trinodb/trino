@@ -107,6 +107,9 @@ public class TestGeoFunctions
         assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", 2.3, ImmutableList.of(0, 1, 2));
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (5 0.1, 6 2)", 0.2, ImmutableList.of(3));
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (5 0.1, 6 2)", 1.2, ImmutableList.of(2, 3, 4));
+        // zero distance on the border between partitions
+        assertSpatialPartitions(kdbTreeJson, "POINT (1 2.5)", 0, ImmutableList.of(0, 1));
+        assertSpatialPartitions(kdbTreeJson, "POINT (4.5 2.5)", 0, ImmutableList.of(2, 3, 4));
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", 1.2, ImmutableList.of());
 
         // distance that matches no geometry

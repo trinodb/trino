@@ -729,10 +729,11 @@ geometry is empty.
 :noindex: true
 
 Returns the IDs of spatial partitions whose extents intersect the
-two-dimensional envelope of the input geometry expanded by `distance`. Returns
-`NULL` if the input geometry is empty. Returns an empty array if `distance` is
-negative or `NaN`. Returns the IDs of all partitions if `distance` is positive
-infinity.
+two-dimensional envelope of the input geometry expanded by `distance`. The
+expansion includes a small margin for rounding, which can add a neighboring
+partition even if `distance` is `0`. Returns `NULL` if the input geometry is
+empty. Returns an empty array if `distance` is negative or `NaN`. Returns the
+IDs of all partitions if `distance` is positive infinity.
 :::
 
 ## Bing tiles

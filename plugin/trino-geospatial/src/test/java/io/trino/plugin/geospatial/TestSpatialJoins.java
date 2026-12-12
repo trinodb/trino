@@ -14,6 +14,9 @@
 package io.trino.plugin.geospatial;
 
 import io.trino.Session;
+import io.trino.geospatial.KdbTree;
+import io.trino.geospatial.KdbTreeUtils;
+import io.trino.geospatial.Rectangle;
 import io.trino.plugin.hive.HiveTableHandle;
 import io.trino.plugin.hive.TestingHivePlugin;
 import io.trino.sql.planner.Plan;
@@ -30,6 +33,8 @@ import java.util.List;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.SPATIAL_PARTITIONING_TABLE_NAME;
+import static io.trino.geospatial.KdbTree.Node.newInternal;
+import static io.trino.geospatial.KdbTree.Node.newLeaf;
 import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.AUTOMATIC;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.testing.TestingSession.testSessionBuilder;
@@ -147,6 +152,14 @@ public class TestSpatialJoins
                 .map(node -> ((HiveTableHandle) ((TableScanNode) node).getTable().connectorHandle()).getTableName())
                 .collect(toImmutableList());
         assertThat(buildTables).containsExactly(tableName);
+    }
+
+    private static void assertPartitionedSpatialJoin(Plan plan)
+    {
+        SpatialJoinNode join = (SpatialJoinNode) searchFrom(plan.getRoot())
+                .where(SpatialJoinNode.class::isInstance)
+                .findOnlyElement();
+        assertThat(join.getKdbTree()).isPresent();
     }
 
     private void testSpatialJoinContains(Session session)
@@ -349,6 +362,32 @@ public class TestSpatialJoins
     }
 
     @Test
+    public void testDistributedDistanceQueryOnPartitionBoundary()
+    {
+        Rectangle left = new Rectangle(0, -10, 10, 10);
+        Rectangle right = new Rectangle(10, -10, 20, 10);
+        KdbTree kdbTree = new KdbTree(newInternal(left.merge(right), newLeaf(left, 0), newLeaf(right, 1)));
+        assertUpdate("CREATE TABLE boundary_partitioning AS SELECT CAST('%s' AS varchar) AS v".formatted(KdbTreeUtils.toJson(kdbTree).toStringUtf8()), 1);
+
+        Session session = Session.builder(getSession())
+                .setSystemProperty(SPATIAL_PARTITIONING_TABLE_NAME, "boundary_partitioning")
+                .build();
+
+        // geometries touching the boundary between the partitions
+        String geometries = "VALUES ('POINT (10 0)', 'point'), ('LINESTRING (9 0, 11 0)', 'across'), ('LINESTRING (10 -1, 10 1)', 'along')";
+        assertQuery(
+                session,
+                "SELECT a.name, b.name FROM (" + geometries + ") AS a (wkt, name), (" + geometries + ") AS b (wkt, name) " +
+                        "WHERE ST_Distance(ST_GeometryFromText(a.wkt), ST_GeometryFromText(b.wkt)) <= 0e0",
+                "VALUES ('point', 'point'), ('point', 'across'), ('point', 'along'), " +
+                        "('across', 'point'), ('across', 'across'), ('across', 'along'), " +
+                        "('along', 'point'), ('along', 'across'), ('along', 'along')",
+                TestSpatialJoins::assertPartitionedSpatialJoin);
+
+        assertUpdate("DROP TABLE boundary_partitioning");
+    }
+
+    @Test
     public void testBroadcastDistanceQuery()
     {
         testDistanceQuery(getSession());
@@ -420,6 +459,22 @@ public class TestSpatialJoins
                 "SELECT a.name, b.name FROM (VALUES (0, 0, '0_0'), (1, 0, '1_0')) as a (x, y, name), (VALUES (0, 0, '0_0'), (1, 0, '1_0')) as b (x, y, name) " +
                         "WHERE ST_Distance(ST_Point(a.x, a.y), ST_Point(b.x, b.y)) <= infinity()",
                 "VALUES ('0_0', '0_0'), ('0_0', '1_0'), ('1_0', '0_0'), ('1_0', '1_0')");
+
+        // distance between points equal to the radius after rounding
+        assertQuery(
+                session,
+                "SELECT a.name, b.name FROM (VALUES (0.3e0, '0.3'), (1.3e0, '1.3')) as a (x, name), " +
+                        "(VALUES (0.3e0, '0.3'), (1.3e0, '1.3')) as b (x, name) " +
+                        "WHERE ST_Distance(ST_Point(a.x, 0), ST_Point(b.x, 0)) <= 1e0",
+                "VALUES ('0.3', '0.3'), ('0.3', '1.3'), ('1.3', '0.3'), ('1.3', '1.3')");
+
+        // distance between a polygon and a point equal to the radius after rounding
+        assertQuery(
+                session,
+                "SELECT a.name, b.name FROM (VALUES ('POLYGON ((1.3 0, 2.3 0, 2.3 1, 1.3 1, 1.3 0))', 'polygon'), ('POINT (0.3 0)', 'point')) as a (wkt, name), " +
+                        "(VALUES ('POLYGON ((1.3 0, 2.3 0, 2.3 1, 1.3 1, 1.3 0))', 'polygon'), ('POINT (0.3 0)', 'point')) as b (wkt, name) " +
+                        "WHERE ST_Distance(ST_GeometryFromText(a.wkt), ST_GeometryFromText(b.wkt)) <= 1e0",
+                "VALUES ('polygon', 'polygon'), ('polygon', 'point'), ('point', 'polygon'), ('point', 'point')");
     }
 
     @Test
