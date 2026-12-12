@@ -32,6 +32,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 import static io.trino.testing.containers.environment.QueryRetry.executeWithRetry;
 import static io.trino.tests.product.iceberg.IcebergCatalogPropertiesBuilder.icebergCatalog;
@@ -90,27 +91,26 @@ public class SparkIcebergEnvironment
 
         network = Network.newNetwork();
 
-        // Start Hadoop first (provides HDFS and HMS)
+        // Start Hadoop (HDFS and HMS) and Floci in parallel
         hadoop = new HadoopContainer()
                 .withNetwork(network)
                 .withNetworkAliases(HadoopContainer.HOST_NAME);
-        hadoop.start();
-
         floci = new Floci()
                 .withNetwork(network)
                 .withNetworkAliases(FLOCI_HOST_NAME);
-        floci.start();
+        CompletableFuture.allOf(
+                        CompletableFuture.runAsync(hadoop::start),
+                        CompletableFuture.runAsync(floci::start))
+                .join();
 
-        // Start Spark (depends on Hadoop for HMS)
+        // Start Spark and Trino in parallel (both depend on Hadoop and Floci)
         spark = new SparkIcebergContainer()
                 .withNetwork(network)
                 .withNetworkAliases(SparkIcebergContainer.HOST_NAME)
                 .withIcebergSparkRuntime(findIcebergSparkRuntimeJar(), findIcebergAwsBundleJar(), ICEBERG_VERSION)
                 .withAwsKmsEncryption(FLOCI_ENDPOINT);
         spark.dependsOn(hadoop, floci);
-        spark.start();
 
-        // Start Trino with Iceberg and Hive connectors
         trino = TrinoProductTestContainer.builder()
                 .withNetwork(network)
                 .withHdfsConfiguration(hadoop.getHdfsClientSiteXml())
@@ -130,7 +130,10 @@ public class SparkIcebergEnvironment
                         "fs.hadoop.enabled", "true",
                         "hive.config.resources", "/etc/trino/hdfs-site.xml"))
                 .build();
-        TrinoProductTestContainer.startAndWait(trino);
+        CompletableFuture.allOf(
+                        CompletableFuture.runAsync(spark::start),
+                        CompletableFuture.runAsync(() -> TrinoProductTestContainer.startAndWait(trino)))
+                .join();
     }
 
     // Spark JDBC methods
