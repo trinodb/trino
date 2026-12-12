@@ -49,6 +49,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Queue;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -88,7 +89,7 @@ public class HashBuilderOperator
         private final SingleStreamSpillerFactory singleStreamSpillerFactory;
         private final HashArraySizeSupplier hashArraySizeSupplier;
 
-        private int partitionIndex;
+        private final AtomicInteger nextPartitionIndex = new AtomicInteger();
 
         private boolean closed;
 
@@ -134,8 +135,8 @@ public class HashBuilderOperator
             OperatorContext operatorContext = driverContext.addOperatorContext(operatorId, planNodeId, HashBuilderOperator.class.getSimpleName());
 
             PartitionedLookupSourceFactory lookupSourceFactory = this.lookupSourceFactoryManager.getJoinBridge();
+            int partitionIndex = nextPartitionIndex.getAndIncrement();
             verify(partitionIndex < lookupSourceFactory.partitions());
-            partitionIndex++;
             if (lookupSourceFactoryManager.isBuildNotNeededAfterProbe()) {
                 // wake up the driver when the probe side finishes before the build does
                 operatorContext.setMayHaveFinishedFuture(lookupSourceFactory.isDestroyed());
@@ -143,7 +144,7 @@ public class HashBuilderOperator
             return new HashBuilderOperator(
                     operatorContext,
                     lookupSourceFactory,
-                    partitionIndex - 1,
+                    partitionIndex,
                     outputChannels,
                     hashChannels,
                     filterFunctionFactory,

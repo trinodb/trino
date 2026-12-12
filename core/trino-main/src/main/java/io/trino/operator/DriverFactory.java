@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -36,8 +37,9 @@ public class DriverFactory
     private final Optional<PlanNodeId> sourceId;
     private final OptionalInt driverInstances;
 
-    // must synchronize between createDriver() and noMoreDrivers(), but isNoMoreDrivers() is safe without synchronizing
-    @GuardedBy("this")
+    // read lock allows concurrent createDriver() calls while write lock serializes noMoreDrivers()
+    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+    @GuardedBy("lock")
     private volatile boolean noMoreDrivers;
     private volatile List<OperatorFactory> operatorFactories;
 
@@ -98,15 +100,20 @@ public class DriverFactory
     public Driver createDriver(DriverContext driverContext)
     {
         requireNonNull(driverContext, "driverContext is null");
-        List<Operator> operators = new ArrayList<>(operatorFactories.size());
+        List<Operator> operators = List.of();
         try {
-            synchronized (this) {
+            lock.readLock().lock();
+            try {
                 // must check noMoreDrivers after acquiring the lock
                 checkState(!noMoreDrivers, "noMoreDrivers is already set");
+                operators = new ArrayList<>(operatorFactories.size());
                 for (OperatorFactory operatorFactory : operatorFactories) {
                     Operator operator = operatorFactory.createOperator(driverContext);
                     operators.add(operator);
                 }
+            }
+            finally {
+                lock.readLock().unlock();
             }
             // Driver creation can continue without holding the lock
             return Driver.createDriver(driverContext, operators);
@@ -137,16 +144,22 @@ public class DriverFactory
         }
     }
 
-    public synchronized void noMoreDrivers()
+    public void noMoreDrivers()
     {
-        if (noMoreDrivers) {
-            return;
+        lock.writeLock().lock();
+        try {
+            if (noMoreDrivers) {
+                return;
+            }
+            for (OperatorFactory operatorFactory : operatorFactories) {
+                operatorFactory.noMoreOperators();
+            }
+            operatorFactories = null;
+            noMoreDrivers = true;
         }
-        for (OperatorFactory operatorFactory : operatorFactories) {
-            operatorFactory.noMoreOperators();
+        finally {
+            lock.writeLock().unlock();
         }
-        operatorFactories = null;
-        noMoreDrivers = true;
     }
 
     // no need to synchronize when just checking the boolean flag

@@ -72,6 +72,7 @@ public class LocalExchange
     private final Supplier<LocalExchanger> exchangerSupplier;
 
     private final List<LocalExchangeSource> sources;
+    private final AtomicInteger openSourcesCount;
 
     private final LocalExchangeMemoryReservation memoryReservation;
 
@@ -105,6 +106,7 @@ public class LocalExchange
             Supplier<Long> totalMemoryUsed)
     {
         int bufferCount = computeBufferCount(partitioning, defaultConcurrency, partitionChannels);
+        openSourcesCount = new AtomicInteger(bufferCount);
         memoryReservation = new LocalExchangeMemoryReservation(memoryContext.newLocalMemoryContext(LocalExchange.class.getSimpleName()));
 
         if (partitioning.equals(SINGLE_DISTRIBUTION) || partitioning.equals(FIXED_ARBITRARY_DISTRIBUTION)) {
@@ -294,7 +296,7 @@ public class LocalExchange
     {
         checkNotHoldsLock(this);
 
-        if (!sources.stream().allMatch(LocalExchangeSource::isFinished)) {
+        if (openSourcesCount.decrementAndGet() != 0) {
             return;
         }
 
