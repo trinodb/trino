@@ -24,6 +24,7 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.startupcheck.IsRunningStartupCheckStrategy;
 import org.testcontainers.containers.wait.strategy.Wait;
+import org.testcontainers.lifecycle.Startables;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
@@ -46,7 +47,6 @@ import static java.lang.String.format;
 import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.testcontainers.utility.MountableFile.forClasspathResource;
-import static org.testcontainers.utility.MountableFile.forHostPath;
 
 public class TestingDruidServer
         implements Closeable
@@ -74,12 +74,14 @@ public class TestingDruidServer
 
     public TestingDruidServer(String dockerImageName)
     {
+        Closer startupCloser = Closer.create();
         try {
             // Cannot use Files.createTempDirectory() because on Mac by default it uses
             // /var/folders/ which is not visible to Docker for Mac
             hostWorkingDirectory = Files.createDirectory(
                             Path.of("/tmp/docker-tests-files-" + randomUUID().toString()))
                     .toAbsolutePath().toString();
+            startupCloser.register(() -> MoreFiles.deleteRecursively(Path.of(hostWorkingDirectory), ALLOW_INSECURE));
             File f = new File(hostWorkingDirectory);
             // Enable read/write/exec access for the services running in containers
             f.setWritable(true, false);
@@ -87,11 +89,13 @@ public class TestingDruidServer
             f.setExecutable(true, false);
             this.httpClient = new OkHttpClient();
             network = Network.newNetwork();
+            startupCloser.register(network::close);
             this.zookeeper = new GenericContainer<>("zookeeper")
                     .withNetwork(network)
                     .withNetworkAliases("zookeeper")
                     .withStartupCheckStrategy(new IsRunningStartupCheckStrategy())
                     .waitingFor(Wait.forListeningPort());
+            startupCloser.register(zookeeper::stop);
             zookeeper.start();
 
             this.coordinator = new GenericContainer<>(dockerImageName)
@@ -112,6 +116,7 @@ public class TestingDruidServer
                             forClasspathResource("druid-coordinator-jvm.config"),
                             "/opt/druid/conf/druid/cluster/master/coordinator-overlord/jvm.config")
                     .waitingFor(Wait.forHttp("/status/selfDiscovered"));
+            startupCloser.register(coordinator::stop);
             coordinator.start();
 
             this.broker = new GenericContainer<>(dockerImageName)
@@ -132,7 +137,7 @@ public class TestingDruidServer
                             forClasspathResource("broker-jvm.config"),
                             "/opt/druid/conf/druid/cluster/query/broker/jvm.config")
                     .waitingFor(Wait.forHttp("/status/selfDiscovered"));
-            broker.start();
+            startupCloser.register(broker::stop);
 
             this.historical = new GenericContainer<>(dockerImageName)
                     .withExposedPorts(DRUID_HISTORICAL_PORT)
@@ -152,7 +157,7 @@ public class TestingDruidServer
                             forClasspathResource("historical-jvm.config"),
                             "/opt/druid/conf/druid/cluster/data/historical/jvm.config")
                     .waitingFor(Wait.forHttp("/status/selfDiscovered"));
-            historical.start();
+            startupCloser.register(historical::stop);
 
             this.middleManager = new GenericContainer<>(dockerImageName)
                     .withExposedPorts(DRUID_MIDDLE_MANAGER_PORT)
@@ -172,9 +177,17 @@ public class TestingDruidServer
                             forClasspathResource("middleManager-jvm.config"),
                             "/opt/druid/conf/druid/cluster/data/middleManager/jvm.config")
                     .waitingFor(Wait.forHttp("/status/selfDiscovered"));
-            middleManager.start();
+            startupCloser.register(middleManager::stop);
+
+            Startables.deepStart(broker, historical, middleManager).join();
         }
         catch (Exception e) {
+            try {
+                startupCloser.close();
+            }
+            catch (IOException closeException) {
+                e.addSuppressed(closeException);
+            }
             throw new RuntimeException(e);
         }
     }
@@ -243,10 +256,6 @@ public class TestingDruidServer
     void ingestData(String datasource, Optional<String> fileName, String indexTask, String dataFilePath)
             throws IOException, InterruptedException
     {
-        middleManager.withCopyFileToContainer(
-                forHostPath(dataFilePath),
-                getMiddleManagerContainerPathForDataFile(dataFilePath));
-
         indexTask = getReplacedIndexTask(datasource, fileName, indexTask);
         Request.Builder requestBuilder = new Request.Builder();
         requestBuilder.addHeader("content-type", "application/json;charset=utf-8")
@@ -280,7 +289,7 @@ public class TestingDruidServer
     {
         Map<String, Double> datasourceAvailabilityDetails;
         boolean datasourceNotLoaded = true;
-        int attempts = 10;
+        int attempts = 300;
         while (datasourceNotLoaded && attempts > 0) {
             Request.Builder requestBuilder = new Request.Builder();
             requestBuilder.url("http://localhost:" + getCoordinatorOverlordPort() + "/druid/coordinator/v1/loadstatus")
@@ -293,15 +302,10 @@ public class TestingDruidServer
                 if (datasourceNotLoaded) {
                     attempts--;
                     // Wait for some time since it can take a while for coordinator to load the ingested segments
-                    Thread.sleep(15000);
+                    Thread.sleep(500);
                 }
             }
         }
         return !datasourceNotLoaded;
-    }
-
-    private static String getMiddleManagerContainerPathForDataFile(String dataFilePath)
-    {
-        return "/opt/druid/var/" + dataFilePath;
     }
 }
