@@ -3205,11 +3205,52 @@ public class TestGeoFunctions
                 .hasType(VARCHAR)
                 .isEqualTo("POINT Z (1 2 3)");
 
+        // two-dimensional geometries read from binary have coordinates without a Z slot
+        assertForce3D("POINT (1 2)", "POINT Z (1 2 7)");
+        assertForce3D("LINESTRING (0 0, 1 1)", "LINESTRING Z (0 0 7, 1 1 7)");
+        assertForce3D(
+                "POLYGON ((0 0, 0 4, 4 4, 4 0, 0 0), (1 1, 2 1, 2 2, 1 1))",
+                "POLYGON Z ((0 0 7, 0 4 7, 4 4 7, 4 0 7, 0 0 7), (1 1 7, 2 1 7, 2 2 7, 1 1 7))");
+        assertForce3D("MULTIPOINT ((1 2), (3 4))", "MULTIPOINT Z ((1 2 7), (3 4 7))");
+        assertForce3D("MULTILINESTRING ((0 0, 1 1), (2 2, 3 3))", "MULTILINESTRING Z ((0 0 7, 1 1 7), (2 2 7, 3 3 7))");
+        assertForce3D(
+                "MULTIPOLYGON (((0 0, 0 1, 1 1, 0 0)), ((2 2, 2 3, 3 3, 2 2)))",
+                "MULTIPOLYGON Z (((0 0 7, 0 1 7, 1 1 7, 0 0 7)), ((2 2 7, 2 3 7, 3 3 7, 2 2 7)))");
+        assertForce3D(
+                "GEOMETRYCOLLECTION (POINT (1 2), GEOMETRYCOLLECTION (LINESTRING (0 0, 1 1)))",
+                "GEOMETRYCOLLECTION Z (POINT Z (1 2 7), GEOMETRYCOLLECTION Z (LINESTRING Z (0 0 7, 1 1 7)))");
+
+        assertForce3D(
+                "GEOMETRYCOLLECTION (POINT Z (1 2 3), POINT (4 5))",
+                "GEOMETRYCOLLECTION Z (POINT Z (1 2 3), POINT Z (4 5 7))");
+        // empty geometries and members must survive the rebuild
+        assertForce3D("GEOMETRYCOLLECTION (POINT EMPTY, POINT (1 2))", "GEOMETRYCOLLECTION Z (POINT ZEMPTY, POINT Z (1 2 7))");
+        assertForce3D("POINT EMPTY", "POINT EMPTY");
+        assertForce3D("POLYGON EMPTY", "POLYGON EMPTY");
+        assertForce3D("GEOMETRYCOLLECTION EMPTY", "GEOMETRYCOLLECTION EMPTY");
+        // the case reported in https://github.com/trinodb/trino/issues/32331
+        assertThat(assertions.function("ST_AsEWKT", "ST_Force3D(ST_Collect(ARRAY[ST_SetSRID(ST_Point(1, 2), 4326), ST_SetSRID(ST_Point(3, 4), 4326)]), 7.0)"))
+                .hasType(VARCHAR)
+                .isEqualTo("SRID=4326;MULTIPOINT Z ((1 2 7), (3 4 7))");
+
         assertTrinoExceptionThrownBy(assertions.function("ST_Force3D", "ST_Point(1, 2)", "nan()")::evaluate)
                 .hasMessage("z is NaN");
 
         assertTrinoExceptionThrownBy(assertions.function("ST_Force3D", "ST_Point(1, 2)", "infinity()")::evaluate)
                 .hasMessage("z is infinite");
+
+        // geometries with measures cannot be serialized, so they are built inside the expression
+        for (String wkt : new String[] {"'POINT M (1 2 3)'", "'POINT ZM (1 2 3 4)'"}) {
+            assertTrinoExceptionThrownBy(assertions.expression("ST_Force3D(ST_GeometryFromText(wkt))").binding("wkt", wkt)::evaluate)
+                    .hasMessage("Geospatial values with measure coordinates are not supported");
+        }
+    }
+
+    private void assertForce3D(String wkt, String expected)
+    {
+        assertThat(assertions.function("ST_AsEWKT", "ST_Force3D(ST_GeomFromBinary(ST_AsBinary(ST_GeometryFromText('%s'))), 7.0)".formatted(wkt)))
+                .hasType(VARCHAR)
+                .isEqualTo(expected);
     }
 
     @Test
