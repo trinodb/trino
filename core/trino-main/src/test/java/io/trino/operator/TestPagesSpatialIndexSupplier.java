@@ -169,6 +169,14 @@ final class TestPagesSpatialIndexSupplier
     }
 
     @Test
+    void testDistanceEqualToRadiusAfterRounding()
+    {
+        PagesSpatialIndex index = createSupplier(DISTANCE_LESS_THAN_OR_EQUAL, OptionalDouble.of(1), newMemoryContext(), point(1.3, 0)).get();
+
+        assertThat(index.findJoinPositions(0, page(point(0.3, 0)), 0, OptionalInt.empty())).containsExactly(0);
+    }
+
+    @Test
     void testNanNegativeAndInfiniteRadius()
     {
         int positionCount = 1000;

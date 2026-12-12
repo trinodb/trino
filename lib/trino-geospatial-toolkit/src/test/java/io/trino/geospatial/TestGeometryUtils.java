@@ -217,7 +217,15 @@ final class TestGeometryUtils
     {
         Envelope envelope = new Envelope(1.3, 1.3, -2, 5);
 
+        // 1.3 - 1 rounds to a value above 0.3
+        Envelope expanded = expandByDistance(envelope, 1);
+        assertThat(expanded.getMinX()).isStrictlyBetween(0.3 - 1e-11, 0.3);
+        assertThat(expanded.getMaxX()).isStrictlyBetween(2.3, 2.3 + 1e-11);
+        assertThat(expanded.getMinY()).isStrictlyBetween(-3 - 1e-11, -3.0);
+        assertThat(expanded.getMaxY()).isStrictlyBetween(6.0, 6 + 1e-11);
+
         assertThat(expandByDistance(envelope, 0).contains(envelope)).isTrue();
+        assertThat(new Envelope(1.3 - 1e-11, 1.3 + 1e-11, -2 - 1e-11, 5 + 1e-11).contains(expandByDistance(envelope, 0))).isTrue();
 
         assertThat(expandByDistance(new Envelope(-1e308, 1e308, -1e308, 1e308), 1e308))
                 .isEqualTo(new Envelope(-Double.MAX_VALUE, Double.MAX_VALUE, -Double.MAX_VALUE, Double.MAX_VALUE));
