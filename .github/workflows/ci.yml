@@ -941,7 +941,8 @@ jobs:
       - name: Maven Install
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dtrino.web-ui.skip=true -P product-test-distribution -pl '!:trino-docs'
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dtrino.web-ui.skip=true -P product-test-distribution \
+            -pl '!:trino-docs,!:trino-server-dev,!:trino-tests,!:trino-faulttolerant-tests,!:trino-verifier,!:trino-benchmark-queries,!:trino-benchto-benchmarks,!:trino-test-jdbc-compatibility-old-driver,!:trino-test-jdbc-compatibility-old-server,!:trino-proxy'
       - name: Determine changed Maven modules
         if: >-
           (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
@@ -959,15 +960,18 @@ jobs:
         run: |
           cd core/docker
           ./build.sh -a amd64 -t product-tests-trino -x
-          version=$(../../mvnw -f ../../pom.xml --quiet help:evaluate -Dexpression=project.version -DforceStdout --raw-streams)
-          docker save "product-tests-trino:${version}-amd64" | gzip > ../../product-tests-trino-image.tar.gz
+          tarball=(../../core/trino-server/target/trino-server-*.tar.gz)
+          version=${tarball[0]##*/trino-server-}
+          version=${version%.tar.gz}
+          docker save "product-tests-trino:${version}-amd64" | zstd -T0 -3 > ../../product-tests-trino-image.tar.zst
       - name: Product tests artifact
         uses: actions/upload-artifact@v7
         with:
           name: product tests image and CLI
+          compression-level: 0
           path: |
             client/trino-cli/target/*-executable.jar
-            product-tests-trino-image.tar.gz
+            product-tests-trino-image.tar.zst
           retention-days: 1
       - name: Product test distribution
         uses: actions/upload-artifact@v7
@@ -1068,7 +1072,7 @@ jobs:
           path: testing/trino-product-tests/target
       - name: Load Trino Docker image for product tests
         run: |
-          image=$(gzip -dc product-tests-trino-image.tar.gz | docker load | sed -n 's/^Loaded image: //p')
+          image=$(zstd -dc product-tests-trino-image.tar.zst | docker load | sed -n 's/^Loaded image: //p')
           docker tag "${image}" trino:for-product-tests
       - name: Product Tests (JUnit suites)
         id: tests
