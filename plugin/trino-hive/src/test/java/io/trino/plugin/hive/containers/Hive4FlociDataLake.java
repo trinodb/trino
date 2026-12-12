@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import java.net.URI;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 import static io.trino.plugin.hive.containers.Hive4HiveServer.HIVE_SERVER_PORT;
 import static io.trino.plugin.hive.containers.Hive4Metastore.HIVE4_IMAGE;
@@ -31,6 +32,7 @@ public class Hive4FlociDataLake
 {
     private final Hive4HiveServer hiveServer;
     private final Hive4Metastore hiveMetastore;
+    private boolean hiveServerStarted;
 
     public Hive4FlociDataLake(String bucketName)
     {
@@ -65,16 +67,26 @@ public class Hive4FlociDataLake
     @Override
     public void start()
     {
-        super.start();
-        hiveMetastore.start();
-        hiveServer.start();
+        CompletableFuture.allOf(
+                        CompletableFuture.runAsync(super::start),
+                        CompletableFuture.runAsync(hiveMetastore::start))
+                .join();
         state = STARTED;
     }
 
     @Override
     public String runOnHive(String sql)
     {
+        ensureHiveServerStarted();
         return hiveServer.runOnHive(sql);
+    }
+
+    private synchronized void ensureHiveServerStarted()
+    {
+        if (!hiveServerStarted) {
+            hiveServer.start();
+            hiveServerStarted = true;
+        }
     }
 
     @Override
