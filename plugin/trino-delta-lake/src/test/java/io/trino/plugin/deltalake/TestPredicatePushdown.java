@@ -14,11 +14,12 @@
 package io.trino.plugin.deltalake;
 
 import com.google.common.collect.ContiguousSet;
+import com.google.common.io.Resources;
 import io.trino.Session;
 import io.trino.operator.OperatorStats;
-import io.trino.plugin.hive.containers.Hive3FlociDataLake;
 import io.trino.spi.QueryId;
 import io.trino.testing.AbstractTestQueryFramework;
+import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.MaterializedRow;
 import io.trino.testing.QueryRunner;
@@ -26,11 +27,15 @@ import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.URISyntaxException;
 import java.nio.file.Path;
 import java.util.OptionalLong;
 import java.util.Set;
 
 import static com.google.common.collect.MoreCollectors.onlyElement;
+import static io.trino.plugin.deltalake.TestingDeltaLakeUtils.copyDirectoryContents;
 import static io.trino.testing.QueryAssertions.assertEqualsIgnoreOrder;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.lang.String.format;
@@ -41,28 +46,25 @@ public class TestPredicatePushdown
 {
     private static final Path RESOURCE_PATH = Path.of("databricks73/pushdown/");
 
-    private final String bucketName = "delta-test-pushdown-" + randomNameSuffix();
     /**
      * This single-file Parquet table has known row groups. See the test
      * resource {@code pushdown/custkey_15rowgroups/README.md} for details.
      */
     private final TableResource testTable = new TableResource("custkey_15rowgroups");
 
-    private Hive3FlociDataLake hiveFlociDataLake;
+    private Path dataDirectory;
 
     @Override
     protected QueryRunner createQueryRunner()
             throws Exception
     {
-        hiveFlociDataLake = closeAfterClass(new Hive3FlociDataLake(bucketName));
-        hiveFlociDataLake.start();
-
-        return DeltaLakeQueryRunner.builder()
-                .addMetastoreProperties(hiveFlociDataLake.getHiveHadoop())
-                .addS3Properties(hiveFlociDataLake.floci(), bucketName)
+        DistributedQueryRunner queryRunner = DeltaLakeQueryRunner.builder()
                 .addDeltaProperty("delta.enable-non-concurrent-writes", "true")
                 .addDeltaProperty("delta.register-table-procedure.enabled", "true")
+                .addDeltaProperty("hive.metastore.disable-location-checks", "true")
                 .build();
+        dataDirectory = queryRunner.getCoordinator().getBaseDataDir().resolve("delta_lake_data");
+        return queryRunner;
     }
 
     @Test
@@ -251,10 +253,19 @@ public class TestPredicatePushdown
         String register(String namePrefix)
         {
             String name = format("%s_%s", namePrefix, randomNameSuffix());
-            hiveFlociDataLake.floci().copyResources(RESOURCE_PATH.resolve(resourcePath).toString(), bucketName, name);
+            Path tableDirectory = dataDirectory.resolve(name);
+            try {
+                copyDirectoryContents(Path.of(Resources.getResource(RESOURCE_PATH.resolve(resourcePath).toString()).toURI()), tableDirectory);
+            }
+            catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            catch (URISyntaxException e) {
+                throw new RuntimeException(e);
+            }
             getQueryRunner().execute(format(
-                    "CALL system.register_table(CURRENT_SCHEMA, '%2$s', 's3://%1$s/%2$s')",
-                    bucketName,
+                    "CALL system.register_table(CURRENT_SCHEMA, '%s', 'local:///%s')",
+                    name,
                     name));
             return name;
         }
