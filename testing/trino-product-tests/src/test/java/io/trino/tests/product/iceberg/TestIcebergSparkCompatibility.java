@@ -412,7 +412,7 @@ class TestIcebergSparkCompatibility
                         Arguments.of(storageFormat, CREATE_TABLE_WITH_NO_DATA_AND_INSERT)));
     }
 
-    // HMS-only test that covers all format versions (v1, v2, v3)
+    // HMS-only test that covers format versions v1 and v3 (v2 is covered by testSparkReadingTrinoData)
     // Non-HMS catalogs (Nessie, REST, JDBC) don't fully support v1 and v3 yet
     @ParameterizedTest
     @MethodSource("testSparkReadingTrinoDataWithVersionsDataProvider")
@@ -532,7 +532,7 @@ class TestIcebergSparkCompatibility
     {
         return Stream.of(storageFormats().toArray(Object[][]::new))
                 .map(array -> getOnlyElement(asList(array)))
-                .flatMap(storageFormat -> Stream.of(1, 2, 3)
+                .flatMap(storageFormat -> Stream.of(1, 3)
                         .flatMap(specVersion -> Stream.of(
                                 Arguments.of(storageFormat, CREATE_TABLE_AND_INSERT, specVersion),
                                 Arguments.of(storageFormat, CREATE_TABLE_AS_SELECT, specVersion),

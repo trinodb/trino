@@ -21,15 +21,12 @@ import io.trino.testing.containers.environment.Row;
 import io.trino.tests.product.TestGroup;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.Arguments;
-import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
 import java.sql.Date;
 import java.util.List;
 import java.util.function.Consumer;
-import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.testing.TestingNames.randomNameSuffix;
@@ -341,72 +338,97 @@ class TestDeltaLakeCheckpointsCompatibility
         }
     }
 
-    @ParameterizedTest
-    @MethodSource("testTrinoCheckpointWriteStatsAsJsonDataProvider")
-    void testTrinoWriteStatsAsJsonEnabled(String type, String inputValue, Double dataSize, Double distinctValues, Double nullsFraction, Object statsValue, DeltaLakeOssEnvironment env)
+    @Test
+    void testTrinoWriteStatsAsJsonEnabled(DeltaLakeOssEnvironment env)
     {
         String tableName = "test_dl_checkpoints_write_stats_as_json_enabled_trino_" + randomNameSuffix();
-        testWriteStatsAsJsonEnabled(env, sql -> env.executeTrinoUpdate(sql), tableName, "delta.default." + tableName, type, inputValue, dataSize, distinctValues, nullsFraction, statsValue);
-    }
-
-    private void testWriteStatsAsJsonEnabled(DeltaLakeOssEnvironment env, Consumer<String> sqlExecutor, String tableName, String qualifiedTableName, String type, String inputValue, Double dataSize, Double distinctValues, Double nullsFraction, Object statsValue)
-    {
         String createTableSql = format(
-                "CREATE TABLE default.%s" +
-                        "(col %s) " +
-                        "USING DELTA " +
-                        "LOCATION 's3://%s/databricks-compatibility-test-%1$s' " +
-                        "TBLPROPERTIES (" +
-                        " delta.checkpointInterval = 2, " +
-                        " delta.checkpoint.writeStatsAsJson = false, " +
-                        " delta.checkpoint.writeStatsAsStruct = true)",
+                """
+                CREATE TABLE default.%s (
+                    col_boolean boolean,
+                    col_integer integer,
+                    col_tinyint tinyint,
+                    col_smallint smallint,
+                    col_bigint bigint,
+                    col_real real,
+                    col_double double,
+                    col_decimal_short decimal(3,2),
+                    col_decimal_long decimal(30,1),
+                    col_string string,
+                    col_binary binary,
+                    col_date date,
+                    col_timestamp timestamp,
+                    col_array array<int>,
+                    col_map map<string,int>,
+                    col_struct struct<x bigint>
+                )
+                USING DELTA
+                LOCATION 's3://%s/databricks-compatibility-test-%1$s'
+                TBLPROPERTIES (
+                    delta.checkpointInterval = 2,
+                    delta.checkpoint.writeStatsAsJson = false,
+                    delta.checkpoint.writeStatsAsStruct = true
+                )""",
                 tableName,
-                type,
                 env.getBucketName());
 
         env.executeSparkUpdate(createTableSql);
 
         try {
-            sqlExecutor.accept("INSERT INTO " + qualifiedTableName + " SELECT " + inputValue);
-            sqlExecutor.accept("INSERT INTO " + qualifiedTableName + " SELECT " + inputValue);
+            String insertSql =
+                    """
+                    INSERT INTO delta.default.%s SELECT
+                        true,
+                        1,
+                        2,
+                        3,
+                        1000,
+                        0.1,
+                        1.0,
+                        3.14,
+                        12345,
+                        'test',
+                        X'65683F',
+                        date '2021-02-03',
+                        timestamp '2001-08-22 11:04:05.321 UTC',
+                        ARRAY[1],
+                        MAP(ARRAY['key1', 'key2'], ARRAY[1, 2]),
+                        CAST(ROW(1) AS ROW(x BIGINT))""".formatted(tableName);
+
+            env.executeTrinoUpdate(insertSql);
+            env.executeTrinoUpdate(insertSql);
 
             // SET TBLPROPERTIES increments checkpoint
-            env.executeSparkUpdate("" +
+            env.executeSparkUpdate(
                     "ALTER TABLE default." + tableName + " SET TBLPROPERTIES (" +
-                    "'delta.checkpoint.writeStatsAsJson' = true, " +
-                    "'delta.checkpoint.writeStatsAsStruct' = false)");
+                            "'delta.checkpoint.writeStatsAsJson' = true, " +
+                            "'delta.checkpoint.writeStatsAsStruct' = false)");
 
-            sqlExecutor.accept("INSERT INTO " + qualifiedTableName + " SELECT " + inputValue);
+            env.executeTrinoUpdate(insertSql);
 
             assertThat(env.executeTrino("SHOW STATS FOR delta.default." + tableName))
                     .containsOnly(ImmutableList.of(
-                            row("col", dataSize, distinctValues, nullsFraction, null, statsValue, statsValue),
+                            row("col_boolean", null, 1.0, 0.0, null, null, null),
+                            row("col_integer", null, 1.0, 0.0, null, "1", "1"),
+                            row("col_tinyint", null, 1.0, 0.0, null, "2", "2"),
+                            row("col_smallint", null, 1.0, 0.0, null, "3", "3"),
+                            row("col_bigint", null, 1.0, 0.0, null, "1000", "1000"),
+                            row("col_real", null, 1.0, 0.0, null, "0.1", "0.1"),
+                            row("col_double", null, 1.0, 0.0, null, "1.0", "1.0"),
+                            row("col_decimal_short", null, 1.0, 0.0, null, "3.14", "3.14"),
+                            row("col_decimal_long", null, 1.0, 0.0, null, "12345.0", "12345.0"),
+                            row("col_string", 12.0, 1.0, 0.0, null, null, null),
+                            row("col_binary", 9.0, 1.0, 0.0, null, null, null),
+                            row("col_date", null, 1.0, 0.0, null, "2021-02-03", "2021-02-03"),
+                            row("col_timestamp", null, 1.0, 0.0, null, "2001-08-22 11:04:05.321 UTC", "2001-08-22 11:04:05.321 UTC"),
+                            row("col_array", null, null, null, null, null, null),
+                            row("col_map", null, null, null, null, null, null),
+                            row("col_struct", null, null, null, null, null, null),
                             row(null, null, null, null, 3.0, null, null)));
         }
         finally {
             env.executeSparkUpdate("DROP TABLE IF EXISTS default." + tableName);
         }
-    }
-
-    static Stream<Arguments> testTrinoCheckpointWriteStatsAsJsonDataProvider()
-    {
-        return Stream.of(
-                Arguments.of("boolean", "true", null, 1.0, 0.0, null),
-                Arguments.of("integer", "1", null, 1.0, 0.0, "1"),
-                Arguments.of("tinyint", "2", null, 1.0, 0.0, "2"),
-                Arguments.of("smallint", "3", null, 1.0, 0.0, "3"),
-                Arguments.of("bigint", "1000", null, 1.0, 0.0, "1000"),
-                Arguments.of("real", "0.1", null, 1.0, 0.0, "0.1"),
-                Arguments.of("double", "1.0", null, 1.0, 0.0, "1.0"),
-                Arguments.of("decimal(3,2)", "3.14", null, 1.0, 0.0, "3.14"),
-                Arguments.of("decimal(30,1)", "12345", null, 1.0, 0.0, "12345.0"),
-                Arguments.of("string", "'test'", 12.0, 1.0, 0.0, null),
-                Arguments.of("binary", "X'65683F'", 9.0, 1.0, 0.0, null),
-                Arguments.of("date", "date '2021-02-03'", null, 1.0, 0.0, "2021-02-03"),
-                Arguments.of("timestamp", "timestamp '2001-08-22 11:04:05.321 UTC'", null, 1.0, 0.0, "2001-08-22 11:04:05.321 UTC"),
-                Arguments.of("array<int>", "ARRAY[1]", null, null, null, null),
-                Arguments.of("map<string,int>", "MAP(ARRAY['key1', 'key2'], ARRAY[1, 2])", null, null, null, null),
-                Arguments.of("struct<x bigint>", "CAST(ROW(1) AS ROW(x BIGINT))", null, null, null, null));
     }
 
     @Test

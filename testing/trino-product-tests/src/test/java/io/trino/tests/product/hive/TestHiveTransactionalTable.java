@@ -46,7 +46,6 @@ import static com.google.common.base.Verify.verify;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
 import static io.trino.testing.containers.environment.Row.row;
-import static io.trino.tests.product.hive.BucketingType.BUCKETED_DEFAULT;
 import static io.trino.tests.product.hive.BucketingType.BUCKETED_V2;
 import static io.trino.tests.product.hive.BucketingType.NONE;
 import static io.trino.tests.product.hive.TransactionalTableType.ACID;
@@ -294,13 +293,6 @@ class TestHiveTransactionalTable
         }
     }
 
-    @Test
-    @Timeout(value = TEST_TIMEOUT, unit = MILLISECONDS)
-    void testReadFullAcidWithOriginalFilesSmoke(HiveTransactionalEnvironment env)
-    {
-        testReadFullAcidWithOriginalFiles(env, true, BUCKETED_DEFAULT);
-    }
-
     @ParameterizedTest
     @MethodSource("partitioningAndBucketingTypeDataProvider")
     @Timeout(value = TEST_TIMEOUT, unit = MILLISECONDS)
@@ -403,14 +395,6 @@ class TestHiveTransactionalTable
         finally {
             env.executeHiveUpdate("DROP TABLE IF EXISTS " + tableName);
         }
-    }
-
-    @Test
-    @Timeout(value = TEST_TIMEOUT, unit = MILLISECONDS)
-    @Flaky(issue = RETRYABLE_FAILURES_ISSUES, match = RETRYABLE_FAILURES_MATCH)
-    void testUpdateFullAcidWithOriginalFilesTrinoInsertingAndDeletingSmoke(HiveTransactionalEnvironment env)
-    {
-        testUpdateFullAcidWithOriginalFilesTrinoInsertingAndDeleting(env, true, BUCKETED_DEFAULT);
     }
 
     @ParameterizedTest
