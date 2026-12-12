@@ -16,10 +16,15 @@ package io.trino.metadata;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ArrayListMultimap;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
+import com.google.common.reflect.TypeToken;
+import io.airlift.json.JsonCodec;
+import io.airlift.json.JsonCodecFactory;
 import io.airlift.json.JsonMapperProvider;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import tools.jackson.databind.BeanDescription;
 import tools.jackson.databind.SerializationConfig;
 import tools.jackson.databind.json.JsonMapper;
@@ -27,6 +32,7 @@ import tools.jackson.databind.module.SimpleModule;
 import tools.jackson.databind.ser.BeanPropertyWriter;
 import tools.jackson.databind.ser.ValueSerializerModifier;
 
+import java.lang.reflect.Type;
 import java.util.List;
 
 import static java.util.Objects.requireNonNull;
@@ -34,8 +40,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestAbstractTypedJacksonModule
 {
-    @Test
-    public void testSerializerModifiersApplyToSubtypes()
+    @ParameterizedTest
+    @EnumSource(Serialization.class)
+    public void testSerializerModifiersApplyToSubtypes(Serialization serialization)
     {
         ListMultimap<Class<?>, String> modifiers = ArrayListMultimap.create();
         JsonMapper mapper = new JsonMapperProvider()
@@ -43,41 +50,73 @@ public class TestAbstractTypedJacksonModule
                 .get();
 
         TestHandle handle = new TestHandle("table");
-        String json = mapper.writeValueAsString(handle);
+        String json = serialization.toJson(mapper, Handle.class, handle);
 
         assertThat(modifiers.get(TestHandle.class)).containsExactly("recording");
         assertThat(json).contains("\"@type\":\"test\"");
         assertThat(mapper.readValue(json, Handle.class)).isEqualTo(handle);
     }
 
-    @Test
-    public void testTypeIdOnlyWrittenForSubtypes()
+    @ParameterizedTest
+    @EnumSource(Serialization.class)
+    public void testTypeIdOnlyWrittenForSubtypes(Serialization serialization)
     {
         JsonMapper mapper = new JsonMapperProvider()
                 .withModules(ImmutableSet.of(new TestHandleModule()))
                 .get();
 
-        assertThat(mapper.writeValueAsString(new TestHandle("table"))).isEqualTo("{\"@type\":\"test\",\"name\":\"table\"}");
-        assertThat(mapper.writeValueAsString(new TestBean("bean"))).isEqualTo("{\"name\":\"bean\"}");
+        assertThat(serialization.toJson(mapper, Handle.class, new TestHandle("table"))).isEqualTo("{\"@type\":\"test\",\"name\":\"table\"}");
+        assertThat(serialization.toJson(mapper, TestHandle.class, new TestHandle("table"))).isEqualTo("{\"@type\":\"test\",\"name\":\"table\"}");
+        assertThat(serialization.toJson(mapper, TestBean.class, new TestBean("bean"))).isEqualTo("{\"name\":\"bean\"}");
     }
 
-    @Test
-    public void testSerializerModifiersKeepMapperOrder()
+    @ParameterizedTest
+    @EnumSource(Serialization.class)
+    public void testTypeIdWrittenForListElements(Serialization serialization)
+    {
+        JsonMapper mapper = new JsonMapperProvider()
+                .withModules(ImmutableSet.of(new TestHandleModule()))
+                .get();
+        Type listOfHandles = new TypeToken<List<Handle>>() {}.getType();
+
+        assertThat(serialization.toJson(mapper, listOfHandles, ImmutableList.of(new TestHandle("table"))))
+                .isEqualTo("[{\"@type\":\"test\",\"name\":\"table\"}]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(Serialization.class)
+    public void testTypeIdWrittenForIntermediateTypes(Serialization serialization)
+    {
+        JsonMapper mapper = new JsonMapperProvider()
+                .withModules(ImmutableSet.of(new TestHandleModule()))
+                .get();
+        TestSubHandle handle = new TestSubHandle("table", "table value");
+        String json = "{\"@type\":\"sub\",\"name\":\"table\",\"value\":\"table value\"}";
+
+        assertThat(serialization.toJson(mapper, SubHandle.class, handle)).isEqualTo(json);
+        assertThat(serialization.toJson(mapper, AbstractHandle.class, handle)).isEqualTo(json);
+        assertThat(serialization.toJson(mapper, new TypeToken<List<SubHandle>>() {}.getType(), ImmutableList.of(handle))).isEqualTo("[" + json + "]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(Serialization.class)
+    public void testSerializerModifiersKeepMapperOrder(Serialization serialization)
     {
         ListMultimap<Class<?>, String> modifiers = ArrayListMultimap.create();
         JsonMapper mapper = new JsonMapperProvider()
                 .withModules(ImmutableSet.of(recordingModule("first", modifiers), recordingModule("second", modifiers), new TestHandleModule()))
                 .get();
 
-        mapper.writeValueAsString(new TestBean("bean"));
-        mapper.writeValueAsString(new TestHandle("table"));
+        serialization.toJson(mapper, TestBean.class, new TestBean("bean"));
+        serialization.toJson(mapper, Handle.class, new TestHandle("table"));
 
         assertThat(modifiers.get(TestBean.class)).containsExactlyInAnyOrder("first", "second");
         assertThat(modifiers.get(TestHandle.class)).isEqualTo(modifiers.get(TestBean.class));
     }
 
-    @Test
-    public void testSerializerModifiersPerMapper()
+    @ParameterizedTest
+    @EnumSource(Serialization.class)
+    public void testSerializerModifiersPerMapper(Serialization serialization)
     {
         ListMultimap<Class<?>, String> modifiers = ArrayListMultimap.create();
         TestHandleModule handleModule = new TestHandleModule();
@@ -88,8 +127,8 @@ public class TestAbstractTypedJacksonModule
                 .withModules(ImmutableSet.of(recordingModule("right", modifiers), handleModule))
                 .get();
 
-        left.writeValueAsString(new TestHandle("table"));
-        right.writeValueAsString(new TestHandle("table"));
+        serialization.toJson(left, Handle.class, new TestHandle("table"));
+        serialization.toJson(right, Handle.class, new TestHandle("table"));
 
         assertThat(modifiers.get(TestHandle.class)).containsExactly("left", "right");
     }
@@ -107,11 +146,34 @@ public class TestAbstractTypedJacksonModule
         });
     }
 
+    enum Serialization
+    {
+        // Serializes the value as its runtime class
+        JSON_MAPPER {
+            @Override
+            String toJson(JsonMapper mapper, Type declaredType, Object value)
+            {
+                return mapper.writeValueAsString(value);
+            }
+        },
+        // Serializes the value as the declared type, which also applies to the elements of a declared container type
+        JSON_CODEC {
+            @Override
+            String toJson(JsonMapper mapper, Type declaredType, Object value)
+            {
+                JsonCodec<Object> codec = new JsonCodecFactory(mapper).jsonCodec(declaredType);
+                return codec.toJson(value);
+            }
+        };
+
+        abstract String toJson(JsonMapper mapper, Type declaredType, Object value);
+    }
+
     public record TestBean(String name) {}
 
-    public interface Handle {}
+    public sealed interface Handle {}
 
-    public static class TestHandle
+    public static final class TestHandle
             implements Handle
     {
         private final String name;
@@ -141,12 +203,60 @@ public class TestAbstractTypedJacksonModule
         }
     }
 
+    public sealed interface SubHandle
+            extends Handle {}
+
+    public abstract static sealed class AbstractHandle
+            implements Handle
+    {
+        private final String name;
+
+        protected AbstractHandle(String name)
+        {
+            this.name = requireNonNull(name, "name is null");
+        }
+
+        @JsonProperty
+        public String getName()
+        {
+            return name;
+        }
+    }
+
+    public static final class TestSubHandle
+            extends AbstractHandle
+            implements SubHandle
+    {
+        private final String value;
+
+        public TestSubHandle(String name, String value)
+        {
+            super(name);
+            this.value = requireNonNull(value, "value is null");
+        }
+
+        @JsonProperty
+        public String getValue()
+        {
+            return value;
+        }
+    }
+
     private static class TestHandleModule
             extends AbstractTypedJacksonModule<Handle>
     {
         public TestHandleModule()
         {
-            super(Handle.class, _ -> "test", _ -> TestHandle.class);
+            super(Handle.class,
+                    handle -> switch (handle) {
+                        case TestHandle _ -> "test";
+                        case SubHandle _ -> "sub";
+                    },
+                    type -> switch (type) {
+                        case "test" -> TestHandle.class;
+                        case "sub" -> SubHandle.class;
+                        default -> throw new IllegalStateException("Unknown handle type: " + type);
+                    });
         }
     }
 }

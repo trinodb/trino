@@ -38,6 +38,7 @@ import tools.jackson.databind.ser.ValueSerializerModifier;
 import tools.jackson.databind.type.TypeFactory;
 import tools.jackson.databind.util.NameTransformer;
 
+import java.lang.reflect.Modifier;
 import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -52,12 +53,12 @@ public abstract class AbstractTypedJacksonModule<T>
 
     protected AbstractTypedJacksonModule(
             Class<T> baseClass,
-            Function<Object, String> nameResolver,
+            Function<? super T, String> nameResolver,
             Function<String, Class<?>> classResolver)
     {
         super(baseClass.getSimpleName() + "Module", Version.unknownVersion());
 
-        TypeIdResolver typeResolver = new InternalTypeResolver(nameResolver, classResolver);
+        TypeIdResolver typeResolver = new InternalTypeResolver(nameResolver.compose(baseClass::cast), classResolver);
 
         // Wrap the mapper-built bean serializers so the mapper's modifiers (e.g. Blackbird) still apply
         setSerializerModifier(new TypeIdSerializerModifier(baseClass, new AsPropertyTypeSerializer(typeResolver, null, TYPE_PROPERTY, null)));
@@ -105,10 +106,36 @@ public abstract class AbstractTypedJacksonModule<T>
         @Override
         public ValueSerializer<?> modifySerializer(SerializationConfig config, BeanDescription.Supplier beanDescription, ValueSerializer<?> serializer)
         {
-            if (baseClass.isAssignableFrom(beanDescription.getBeanClass())) {
-                return new TypeIdSerializer(serializer, typeSerializer);
+            Class<?> beanClass = beanDescription.getBeanClass();
+            if (!baseClass.isAssignableFrom(beanClass)) {
+                return serializer;
             }
-            return serializer;
+            // A statically typed value (e.g. the elements of a JsonCodec<List<ColumnHandle>>) gets the serializer
+            // of its declared type, which, if abstract, misses properties from concrete subclasses;
+            // for those we need to resolve the runtime class at write time
+            if (Modifier.isAbstract(beanClass.getModifiers())) {
+                return RuntimeTypeSerializer.INSTANCE;
+            }
+            return new TypeIdSerializer(serializer, typeSerializer);
+        }
+    }
+
+    private static class RuntimeTypeSerializer
+            extends ValueSerializer<Object>
+    {
+        private static final RuntimeTypeSerializer INSTANCE = new RuntimeTypeSerializer();
+
+        @Override
+        public void serialize(Object value, JsonGenerator generator, SerializationContext context)
+        {
+            // The serializer of the concrete class is a TypeIdSerializer, which writes the type property
+            context.writeValue(generator, value);
+        }
+
+        @Override
+        public void serializeWithType(Object value, JsonGenerator generator, SerializationContext context, TypeSerializer ignored)
+        {
+            serialize(value, generator, context);
         }
     }
 
