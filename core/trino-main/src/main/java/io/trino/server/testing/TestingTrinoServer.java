@@ -150,6 +150,7 @@ import static com.google.inject.multibindings.Multibinder.newSetBinder;
 import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 import static com.google.inject.util.Modules.EMPTY_MODULE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static java.lang.Boolean.parseBoolean;
 import static java.lang.Integer.parseInt;
 import static java.nio.file.Files.createTempDirectory;
 import static java.nio.file.Files.isDirectory;
@@ -278,8 +279,52 @@ public class TestingTrinoServer
         properties = new HashMap<>(properties);
         int httpPort = parseInt(requireNonNullElse(properties.remove("http-server.http.port"), "0"));
 
+        Map<String, String> defaultProperties = new HashMap<>();
+        // Use small HTTP server and internal HTTP client thread pools in tests
+        if (parseBoolean(properties.getOrDefault("http-server.http.enabled", "true"))) {
+            defaultProperties.put("http-server.http.acceptor-threads", "1");
+            defaultProperties.put("http-server.http.selector-threads", "1");
+        }
+        if (parseBoolean(properties.getOrDefault("http-server.https.enabled", "false"))) {
+            defaultProperties.put("http-server.https.acceptor-threads", "1");
+            defaultProperties.put("http-server.https.selector-threads", "1");
+        }
+        addHttpClientDefaults(defaultProperties, properties, "exchange");
+        if (properties.getOrDefault("discovery.type", "announce").equalsIgnoreCase("announce")) {
+            addHttpClientDefaults(defaultProperties, properties, "announcer");
+        }
+
+        // Use small task and exchange thread pools in tests
+        defaultProperties.put("task.http-response-threads", "8");
+        defaultProperties.put("task.http-timeout-threads", "1");
+        defaultProperties.put("task.task-notification-threads", "2");
+        defaultProperties.put("task.task-yield-threads", "1");
+        defaultProperties.put("task.driver-timeout-threads", "1");
+        defaultProperties.put("exchange.page-buffer-client.max-callback-threads", "4");
+
+        if (coordinator) {
+            addHttpClientDefaults(defaultProperties, properties, "node-manager");
+            addHttpClientDefaults(defaultProperties, properties, "worker-info");
+            addHttpClientDefaults(defaultProperties, properties, "memory-manager");
+            addHttpClientDefaults(defaultProperties, properties, "scheduler");
+            if (catalogMangerKind == CatalogMangerKind.DYNAMIC) {
+                addHttpClientDefaults(defaultProperties, properties, "catalog-prune");
+                defaultProperties.put("catalog.store", "memory");
+            }
+
+            // Use small coordinator thread pools in tests
+            defaultProperties.put("query.manager-executor-pool-size", "2");
+            defaultProperties.put("query.executor-pool-size", "64");
+            defaultProperties.put("query.max-state-machine-callback-threads", "2");
+            defaultProperties.put("query.max-split-manager-callback-threads", "4");
+            defaultProperties.put("query.remote-task.max-callback-threads", "8");
+            defaultProperties.put("query.dispatcher-query-pool-size", "16");
+        }
+        // Caller properties override defaults
+        defaultProperties.putAll(properties);
+
         ImmutableMap.Builder<String, String> serverProperties = ImmutableMap.<String, String>builder()
-                .putAll(properties)
+                .putAll(defaultProperties)
                 .put("coordinator", String.valueOf(coordinator))
                 .put("catalog.management", catalogMangerKind.name())
                 .put("task.concurrency", "4")
@@ -295,13 +340,6 @@ public class TestingTrinoServer
                         .toString());
 
         if (coordinator) {
-            if (catalogMangerKind == CatalogMangerKind.DYNAMIC) {
-                Optional<String> catalogStore = Optional.ofNullable(properties.get("catalog.store"));
-                if (catalogStore.isEmpty()) {
-                    serverProperties.put("catalog.store", "memory");
-                }
-            }
-
             // Reduce memory footprint in tests
             serverProperties.put("query.min-expire-age", "5s");
         }
@@ -740,6 +778,15 @@ public class TestingTrinoServer
                 attemptId,
                 injectionType,
                 errorType);
+    }
+
+    private static void addHttpClientDefaults(Map<String, String> defaultProperties, Map<String, String> callerProperties, String clientName)
+    {
+        defaultProperties.put(clientName + ".http-client.min-threads", "1");
+        if (!callerProperties.containsKey(clientName + ".http-client.min-threads")) {
+            defaultProperties.put(clientName + ".http-client.max-threads", "16");
+        }
+        defaultProperties.put(clientName + ".http-client.selector-count", "1");
     }
 
     private static Path tempDirectory()
