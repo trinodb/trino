@@ -125,9 +125,9 @@ jobs:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         include:
-          - { java-distribution: corretto, java-version: 25.0.5.1.2, cache: 'true', cleanup-node: true }
-          - { java-distribution: corretto, java-version: 27, cache: 'restore', cleanup-node: true }
-          - { java-distribution: temurin, java-version: 28-ea, cache: 'restore', cleanup-node: true }
+          - { java-distribution: corretto, java-version: 25.0.5.1.2, cache: 'true', cleanup-node: true, full-checks: true }
+          - { java-distribution: corretto, java-version: 27, cache: 'restore', cleanup-node: true, full-checks: false }
+          - { java-distribution: temurin, java-version: 28-ea, cache: 'restore', cleanup-node: true, full-checks: false }
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7.0.1
@@ -139,6 +139,7 @@ jobs:
                 github.event.client_payload.pull_request.head.sha == github.event.client_payload.slash_command.args.named.sha &&
                 format('refs/pull/{0}/head', github.event.client_payload.pull_request.number) || '' }}
       - name: Check text files end with a newline
+        if: ${{ matrix.full-checks }}
         run: |
           git grep -z -I -l '' |
             grep --null-data -v '\.java$' `# checked by mvn airstyle:check` |
@@ -155,10 +156,18 @@ jobs:
           java-distribution: ${{ matrix.java-distribution }}
           java-version: ${{ matrix.java-version }}
           cleanup-node: true
+          bun-cache: ${{ matrix.full-checks }}
       - name: Maven Checks
+        env:
+          FULL_CHECKS: ${{ matrix.full-checks }}
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean verify -B --strict-checksums -V -T 1C -DskipTests -P ci
+          if [ "${FULL_CHECKS}" = "true" ]; then
+            $MAVEN clean verify -B --strict-checksums -V -T 1C -DskipTests -P ci
+          else
+            # Style, dependency, Web UI, and Sphinx docs checks are JDK-independent and already run on the primary JDK.
+            $MAVEN clean verify -B --strict-checksums -V -T 1C -DskipTests -P ci -Dair.check.skip-all=true -Dtrino.web-ui.skip=true -pl '!:trino-docs'
+          fi
       - name: Remove Trino from local Maven repo to avoid caching it
         # Avoid caching artifacts built in this job, cache should only include dependencies
         if: steps.cache.outputs.cache-hit != 'true' && matrix.cache == 'true'
