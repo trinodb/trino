@@ -148,6 +148,8 @@ final class TaskControl
                     wakeup.await();
                 }
                 catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
                 }
             }
 
@@ -179,6 +181,8 @@ final class TaskControl
                     wakeup.await();
                 }
                 catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
                 }
             }
         }

@@ -93,6 +93,7 @@ public class FinalizerService
                 finalizer.cleanup();
             }
             catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 return;
             }
             catch (Throwable e) {
