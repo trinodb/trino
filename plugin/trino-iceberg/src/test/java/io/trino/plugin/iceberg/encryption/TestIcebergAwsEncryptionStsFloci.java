@@ -37,14 +37,14 @@ final class TestIcebergAwsEncryptionStsFloci
     @Override
     protected void onFlociStarted()
     {
-        hiveFlociDataLake.floci().createRole(ROLE_NAME);
+        floci.createRole(ROLE_NAME);
     }
 
     @Override
     protected String kmsKey()
     {
         try (KmsClient client = KmsClient.builder()
-                .endpointOverride(hiveFlociDataLake.floci().endpoint())
+                .endpointOverride(floci.endpoint())
                 .region(Region.of(FLOCI_REGION))
                 .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create(FLOCI_ACCESS_KEY, FLOCI_SECRET_KEY)))
                 .build()) {
@@ -57,7 +57,7 @@ final class TestIcebergAwsEncryptionStsFloci
     {
         KeyManagementClient keyManagementClient = new AwsKeyManagementClient();
         keyManagementClient.initialize(ImmutableMap.<String, String>builder()
-                .put("kms.endpoint", hiveFlociDataLake.floci().endpoint().toString())
+                .put("kms.endpoint", floci.endpoint().toString())
                 .put("client.region", FLOCI_REGION)
                 .put("client.credentials-provider", StaticAwsCredentialsProvider.class.getName())
                 .put("client.credentials-provider.access-key-id", FLOCI_ACCESS_KEY)
@@ -69,7 +69,7 @@ final class TestIcebergAwsEncryptionStsFloci
     @Override
     protected Map<String, String> kmsProperties()
     {
-        String stsEndpoint = hiveFlociDataLake.floci().endpoint().toString();
+        String stsEndpoint = floci.endpoint().toString();
         return ImmutableMap.<String, String>builder()
                 .put("iceberg.encryption.kms-type", "AWS")
                 .put("aws.kms.region", FLOCI_REGION)
