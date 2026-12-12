@@ -228,21 +228,29 @@ no-argument constructor. Programmatic declarations use
 The registry associates this metadata with the function identity, including its
 aliases; unrelated functions with the same name do not acquire the projection.
 
-The contract requires a deterministic scalar function of fixed arity, a
-non-nullable return, and null-propagating arguments. The resolved signature must
-preserve the result of every successful original evaluation. A rewrite may
-eliminate an original failure, but must never introduce one. Projection does not
-require a `neverFails` declaration. Known failures of planning-time boundary
-conversions cause the provider to decline the rewrite. All arguments other than the projected argument must be
-non-null constants. For such a call the function result is null if and only if the
-projected argument is null. Unsupported signatures and parameters retain the
-original expression.
+The contract requires a deterministic scalar function of fixed arity with
+non-nullable arguments; the return value may be nullable. The resolved signature
+must preserve the result (including null results) of every successful original
+evaluation. A rewrite may eliminate an original failure, but must never introduce
+one. Projection does not require a `neverFails` declaration. Known failures of
+planning-time boundary conversions cause the provider to decline the rewrite. All
+arguments other than the projected argument must be non-null constants. With all
+parameters fixed, null membership follows two rules:
+
+- A null input always produces a null result, so null belongs to an exact preimage
+  if and only if `resultDomain.isNullAllowed()` is true, and must be included in a
+  conservative preimage when `resultDomain.isNullAllowed()` is true.
+- For a nullable return, non-null inputs that evaluate to null belong to an exact
+  preimage if and only if `resultDomain.isNullAllowed()` is true, and must be
+  included in a conservative preimage when `resultDomain.isNullAllowed()` is true.
+
+Unsupported signatures and parameters retain the original expression.
 
 Registration does not specify an argument position. After constant folding, the
 consumer nominates the call's sole nonconstant SQL argument. It declines calls with
 multiple nonconstant arguments or null parameters; all-constant calls use ordinary
-constant folding. The candidate can be an arbitrary expression and retains the
-usual single-evaluation guarantees.
+constant folding. The candidate can be an arbitrary expression and retains the usual
+single-evaluation guarantees.
 
 Every provider entry point must validate `context.inputArgument()` before
 reading constant parameters or computing results. For example, the date-truncation
@@ -254,10 +262,15 @@ index belongs to the per-call context; no argument annotation is required.
 The provider receives a `DomainPreimage.Context` describing the function call and a
 `Domain` describing the requested result values. The context supplies the
 session, concrete SQL argument and result types, fixed argument values, the
-`inputArgument` index, and the required exactness. Its function helpers evaluate
-the same function on constants, supply casts and result ordering, and check implicit
-coercions. Only the selected input has no constant value. Providers are registered
-against function metadata, so they do not need a separate function identifier. The provider returns an optional `PreimageResult`:
+`inputArgument` index, and the required exactness. Its function helpers evaluate the
+same function on constants, supply casts and cast preimage delegation
+(`coercionPreimage`), provide result ordering, and check implicit coercions. Only the
+selected input has no constant value. Providers are registered against function
+metadata, so they do not need a separate function identifier. A provider may also
+implement `succeedingInputs(context)` to report the exact `ValueSet` of non-null
+inputs on which the function succeeds, which enables `TRY_CAST` to intersect a cast's
+preimage with its succeeding inputs and include failing inputs when null is allowed.
+The provider returns an optional `PreimageResult`:
 
 - `EXACT` means precisely the inputs whose function result belongs to the result
   domain, among inputs on which the original function succeeds.

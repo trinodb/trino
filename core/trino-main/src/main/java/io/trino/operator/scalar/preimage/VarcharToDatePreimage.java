@@ -90,6 +90,21 @@ public final class VarcharToDatePreimage
         return Optional.of(new PreimageResult(Domain.create(strings, resultDomain.isNullAllowed()), CONSERVATIVE));
     }
 
+    @Override
+    public Optional<ValueSet> succeedingInputs(Context context)
+    {
+        if (context.inputArgument() != 0 || context.signature().getArgumentTypes().size() != 1) {
+            return Optional.empty();
+        }
+        if (context.signature().getArgumentTypes().getFirst() instanceof VarcharType source &&
+                context.signature().getReturnType().equals(DATE) &&
+                !source.isUnbounded() &&
+                source.getBoundedLength() == 0) {
+            return Optional.of(ValueSet.none(source));
+        }
+        return Optional.empty();
+    }
+
     /// Strings whose first character is not a digit from `1` to `9`
     private static List<Range> unsignedPrefixes(VarcharType source)
     {

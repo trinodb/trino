@@ -15,7 +15,9 @@ package io.trino.operator.scalar;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.metadata.SqlScalarFunction;
+import io.trino.operator.scalar.preimage.TryCastPreimage;
 import io.trino.spi.function.BoundSignature;
+import io.trino.spi.function.DomainProjection;
 import io.trino.spi.function.FunctionDependencies;
 import io.trino.spi.function.FunctionDependencyDeclaration;
 import io.trino.spi.function.FunctionMetadata;
@@ -54,6 +56,7 @@ public class TryCastFunction
                 .hidden()
                 .neverFails()
                 .description("")
+                .domainProjection(new DomainProjection(new TryCastPreimage()))
                 .build());
     }
 

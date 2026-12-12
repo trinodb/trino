@@ -25,8 +25,8 @@ how the engine consumes that contract.
 The design covers scalar comparisons and null checks (`IS NULL`, `IS NOT NULL`) in
 expression-bearing plan nodes. It supports ordinary equality and ordering comparisons,
 `IDENTICAL`, `BETWEEN`, bounded `IN` lists, and their negations when a function supplies
-the required metadata. It covers explicit casts and implicit coercions because both
-resolve to registered cast functions.
+the required metadata. It covers explicit casts, `TRY_CAST`, and implicit coercions
+because they resolve to registered functions.
 
 The design does not attempt algebraic inversion of arbitrary expressions. It does
 not infer monotonicity from Java code, sample function results, or function names.
@@ -112,7 +112,7 @@ function fails; the comparison rewrite declines such a pair.
 Registration does not specify an argument position. After constant folding, the
 consumer nominates the call's sole nonconstant SQL argument, which may be any
 expression; the others must be non-null constants. Calls with multiple nonconstant
-arguments decline.
+arguments or null parameters decline.
 
 Every provider entry point admits or declines the nominated candidate before reading
 parameters. For example, the date-truncation provider supports argument 1 of
@@ -139,8 +139,11 @@ For the bound call and accepted parameters, the provider must establish:
 1. Rewriting a comparison through its truth domains requires argument and result
    types whose comparison truth sets can be represented as a `Domain`. Exact constant
    mapping covers native comparisons that return unknown for non-null values.
-2. With all parameters fixed, the function returns null if and only if the projected
-   argument is null.
+2. All arguments are non-nullable, so a null input always produces a null result.
+   For a function with a nullable return, non-null inputs that evaluate to null
+   belong to an exact preimage if and only if `resultDomain.isNullAllowed()` is
+   true, and must be included in a conservative preimage when
+   `resultDomain.isNullAllowed()` is true.
 3. For every input on which the original expression succeeds, the replacement
    succeeds with the same result. A rewrite may eliminate a failure of the original
    expression; it must never introduce a failure into a successful query.
@@ -153,6 +156,38 @@ Known value-conversion failures while calculating boundaries make the provider
 decline, leaving the original expression for runtime evaluation. Providers do not
 reinterpret arbitrary exceptions as unsupported input; cancellation, resource
 exhaustion, and internal errors propagate.
+
+### `TRY_CAST` preimages
+
+A `CAST` provider is free to include or exclude inputs on which the cast fails, so
+its exact preimage cannot be reused directly for a fallible `TRY_CAST`: inputs on
+which `CAST` fails evaluate to `NULL` under `TRY_CAST` rather than throwing.
+
+`TryCastPreimage` handles `TRY_CAST` generically through `CoercionPreimage`:
+
+- **Infallible casts:** When `CoercionPreimage.neverFails()` is true, `TRY_CAST` has
+  identical semantics to `CAST` and delegates `preimage`, `comparisonConstant`, and
+  `isComparisonIdentity` directly. `FunctionPreimages` computes `neverFails()` next
+  to coercion resolution: a cast never fails if the types are equal, the resolved
+  coercion is declared `neverFails`, or it is a structural cast whose nested element
+  (`ARRAY`), field (`ROW`), or value (`MAP`) casts never fail—with `MAP` additionally
+  requiring identical key types, because casting different keys to a new type can
+  introduce duplicate-key collisions.
+- **Fallible casts with known succeeding inputs:** A cast provider may optionally
+  report `DomainPreimage.succeedingInputs`, the exact `ValueSet` of non-null inputs
+  on which the cast succeeds (for example, narrowing integral casts, fallible
+  integral-to-decimal casts, non-rounding decimal-to-decimal casts, and
+  `varchar(0) -> date` whose succeeding set is empty). For any such cast,
+  `TryCastPreimage` intersects the underlying cast preimage with `succeedingInputs`,
+  and unions `succeedingInputs.complement()` whenever `resultDomain.isNullAllowed()`
+  is true. This yields exact preimages for comparisons as well as `IS NULL` and
+  `IS NOT NULL`.
+- **Other fallible casts (conservative non-null path):** When `succeedingInputs` is
+  not representable (such as `varchar -> date`), `TryCastPreimage` declines exact
+  rewrites and null-allowing constraints. For non-null result domains, failing inputs
+  produce `NULL` and cannot match, so delegating conservatively to the underlying
+  cast preimage remains a valid superset (and an empty conservative result proves
+  `Domain.none` exact).
 
 ## SQL null and evaluation semantics
 
@@ -203,14 +238,16 @@ must independently produce an exact preimage.
 
 Compound Boolean predicates (`AND`, `OR`, and `NOT`) are attempted top-down before
 descending into their children. Rewriting the enclosing compound expression lets
-truth domains compose over a single function call instead of leaving an unrewritten
-outer negation or duplicating `CASE` guards around each child comparison. If the
-compound attempt declines, the rule descends into children and avoids re-running
-the failed compound attempt when children are unchanged. In filtering contexts
-(`FilterNode` via `SimplifyFilterPredicate` and pushed-down predicates in
+truth domains compose over a single function call (for example,
+`NOT (TRY_CAST(x AS tinyint) = 5)` or
+`TRY_CAST(x AS tinyint) > 1 AND TRY_CAST(x AS tinyint) < 5`) instead of leaving an
+unrewritten outer negation or duplicating `CASE` guards around each child comparison.
+If the compound attempt declines, the rule descends into children and avoids
+re-running the failed compound attempt when children are unchanged. In filtering
+contexts (`FilterNode` via `SimplifyFilterPredicate` and pushed-down predicates in
 `PredicatePushDown`), `UNKNOWN` is equivalent to `FALSE`, so any `CASE` or
-`Let`-bound `CASE` produced for three-valued semantics simplifies to a direct
-range predicate over the input.
+`Let`-bound `CASE` produced for three-valued nullable-return semantics simplifies to
+a direct range predicate over the input.
 
 Metadata lookup uses resolved function identity, never a display or canonical name.
 An unrelated function named `year`, including one provided by a connector, does not
@@ -227,13 +264,13 @@ resolved once per shape and reused.
 `FunctionMetadata` rejects a malformed declaration at registration:
 
 - a projection may be attached only to a deterministic scalar function or cast;
-- the signature must have a nonempty, fixed-arity argument list;
-- the function must have a non-nullable return and null-propagating arguments;
+- the signature must have a nonempty, fixed-arity argument list with non-nullable
+  arguments (the return value may be nullable);
 - a function can declare at most one projection.
 
 Type agreement is validated on each call: the result constraint must use the bound
 result type, and a provider result must use the projected argument's type and honor
-the null contract.
+null propagation for null inputs.
 
 Providers are trusted semantic implementations, like cast and comparison operators:
 an incorrect provider can produce wrong query results. A catalog cannot replace the

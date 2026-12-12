@@ -274,6 +274,25 @@ final class CastPreimages
         return Optional.empty();
     }
 
+    static Optional<ValueSet> succeedingValueSet(Type source, Type target)
+    {
+        return succeedingBounds(source, target).map(bounds -> {
+            Type.Range fullBounds = source.getRange().orElseThrow();
+            boolean lowUnbounded = bounds.getMin().equals(fullBounds.getMin());
+            boolean highUnbounded = bounds.getMax().equals(fullBounds.getMax());
+            if (lowUnbounded && highUnbounded) {
+                return ValueSet.all(source);
+            }
+            if (lowUnbounded) {
+                return ValueSet.ofRanges(Range.lessThanOrEqual(source, bounds.getMax()));
+            }
+            if (highUnbounded) {
+                return ValueSet.ofRanges(Range.greaterThanOrEqual(source, bounds.getMin()));
+            }
+            return ValueSet.ofRanges(Range.range(source, bounds.getMin(), true, bounds.getMax(), true));
+        });
+    }
+
     private static Type.Range decimalSucceedingBounds(Type source, int sourceScale, DecimalType targetDecimal)
     {
         int succeedingDigits = targetDecimal.getPrecision() - targetDecimal.getScale() + sourceScale;
