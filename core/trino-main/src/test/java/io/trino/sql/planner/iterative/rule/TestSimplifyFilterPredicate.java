@@ -26,6 +26,7 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IrExpressions;
 import io.trino.sql.ir.Lambda;
+import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Match;
 import io.trino.sql.ir.MatchClause;
@@ -126,6 +127,50 @@ public class TestSimplifyFilterPredicate
                         filter(
                                 FALSE,
                                 values("a")));
+
+        // Let wrapping a three-valued CASE inlines the binding when the simplified body references it once
+        Symbol bound = new Symbol(INTEGER, "operand");
+        Expression boundValue = new Call(ADD_INTEGER, ImmutableList.of(new Reference(INTEGER, "a"), new Constant(INTEGER, 1L)));
+        Expression letCase = new Let(
+                bound,
+                boundValue,
+                new Case(
+                        ImmutableList.of(
+                                new WhenClause(comparison(IDENTICAL, bound.toSymbolReference(), new Constant(INTEGER, 5L)), TRUE),
+                                new WhenClause(comparison(LESS_THAN, bound.toSymbolReference(), new Constant(INTEGER, 100L)), FALSE)),
+                        NULL_BOOLEAN));
+        assertThat(SimplifyFilterPredicate.simplifyFilterConjunct(FUNCTIONS.getMetadata(), TEST_SESSION, letCase))
+                .contains(comparison(IDENTICAL, boundValue, new Constant(INTEGER, 5L)));
+
+        // Let wrapping a three-valued CASE preserves the binding when the simplified body references it more than once
+        Expression multiUseCondition = Logical.and(
+                comparison(GREATER_THAN, bound.toSymbolReference(), new Constant(INTEGER, 1L)),
+                comparison(LESS_THAN, bound.toSymbolReference(), new Constant(INTEGER, 5L)));
+        Expression multiUseLetCase = new Let(
+                bound,
+                boundValue,
+                new Case(
+                        ImmutableList.of(
+                                new WhenClause(multiUseCondition, TRUE),
+                                new WhenClause(comparison(LESS_THAN, bound.toSymbolReference(), new Constant(INTEGER, 100L)), FALSE)),
+                        NULL_BOOLEAN));
+        assertThat(SimplifyFilterPredicate.simplifyFilterConjunct(FUNCTIONS.getMetadata(), TEST_SESSION, multiUseLetCase))
+                .contains(new Let(bound, boundValue, multiUseCondition));
+
+        // Nested Let simplifies through both bindings and keeps an unused outer binding
+        Symbol outer = new Symbol(INTEGER, "outer_operand");
+        Expression outerValue = new Call(ADD_INTEGER, ImmutableList.of(new Reference(INTEGER, "a"), new Constant(INTEGER, 2L)));
+        Expression nestedLet = new Let(outer, outerValue, letCase);
+        assertThat(SimplifyFilterPredicate.simplifyFilterConjunct(FUNCTIONS.getMetadata(), TEST_SESSION, nestedLet))
+                .contains(new Let(outer, outerValue, comparison(IDENTICAL, boundValue, new Constant(INTEGER, 5L))));
+
+        // Let with non-simplifiable body returns empty
+        Expression unsimplifiableLet = new Let(
+                bound,
+                boundValue,
+                comparison(EQUAL, bound.toSymbolReference(), new Constant(INTEGER, 5L)));
+        assertThat(SimplifyFilterPredicate.simplifyFilterConjunct(FUNCTIONS.getMetadata(), TEST_SESSION, unsimplifiableLet))
+                .isEmpty();
 
         // both results equal
         tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))

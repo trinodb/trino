@@ -22,11 +22,13 @@ import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.SortedRangeSet;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.Int128;
 import io.trino.spi.type.TimeWithTimeZoneType;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -38,14 +40,20 @@ import java.util.function.Supplier;
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.PreimageResult.Exactness.EXACT;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.TypeUtils.typeHasNaN;
 
 /// Shared range accumulation, cast admission, and round-trip boundary conversion.
 final class CastPreimages
 {
+    static final List<Type> INTEGRAL_TYPES = List.of(TINYINT, SMALLINT, INTEGER, BIGINT);
+
     private CastPreimages() {}
 
     static Optional<PreimageResult> compute(Supplier<Optional<PreimageResult>> computation)
@@ -174,6 +182,9 @@ final class CastPreimages
 
     static boolean eligible(Context context, Type source, Type target)
     {
+        if (INTEGRAL_TYPES.contains(source) && (INTEGRAL_TYPES.contains(target) || target instanceof DecimalType)) {
+            return true;
+        }
         if (source instanceof DecimalType sourceDecimal && target instanceof DecimalType targetDecimal) {
             // Increasing scale preserves every successful source value even if reduced
             // integer precision makes the cast fail for other values.
@@ -241,5 +252,72 @@ final class CastPreimages
         return RangeProjection.of(lower
                 ? (include ? Range.greaterThanOrEqual(source, input) : Range.greaterThan(source, input))
                 : (include ? Range.lessThanOrEqual(source, input) : Range.lessThan(source, input)));
+    }
+
+    /// Returns the exact inclusive `[min, max]` range of non-null `source` values on which
+    /// a non-rounding integral or decimal cast to `target` succeeds, or empty if unknown.
+    static Optional<Type.Range> succeedingBounds(Type source, Type target)
+    {
+        int sourceRank = INTEGRAL_TYPES.indexOf(source);
+        if (sourceRank >= 0) {
+            int targetRank = INTEGRAL_TYPES.indexOf(target);
+            if (targetRank >= 0) {
+                return sourceRank <= targetRank ? source.getRange() : target.getRange();
+            }
+            if (target instanceof DecimalType targetDecimal) {
+                return Optional.of(decimalSucceedingBounds(source, 0, targetDecimal));
+            }
+        }
+        if (source instanceof DecimalType sourceDecimal && target instanceof DecimalType targetDecimal && targetDecimal.getScale() >= sourceDecimal.getScale()) {
+            return Optional.of(decimalSucceedingBounds(source, sourceDecimal.getScale(), targetDecimal));
+        }
+        return Optional.empty();
+    }
+
+    static Optional<ValueSet> succeedingValueSet(Type source, Type target)
+    {
+        return succeedingBounds(source, target).map(bounds -> {
+            Type.Range fullBounds = source.getRange().orElseThrow();
+            boolean lowUnbounded = bounds.getMin().equals(fullBounds.getMin());
+            boolean highUnbounded = bounds.getMax().equals(fullBounds.getMax());
+            if (lowUnbounded && highUnbounded) {
+                return ValueSet.all(source);
+            }
+            if (lowUnbounded) {
+                return ValueSet.ofRanges(Range.lessThanOrEqual(source, bounds.getMax()));
+            }
+            if (highUnbounded) {
+                return ValueSet.ofRanges(Range.greaterThanOrEqual(source, bounds.getMin()));
+            }
+            return ValueSet.ofRanges(Range.range(source, bounds.getMin(), true, bounds.getMax(), true));
+        });
+    }
+
+    private static Type.Range decimalSucceedingBounds(Type source, int sourceScale, DecimalType targetDecimal)
+    {
+        int succeedingDigits = targetDecimal.getPrecision() - targetDecimal.getScale() + sourceScale;
+        BigInteger maxUnscaled = BigInteger.TEN.pow(succeedingDigits).subtract(BigInteger.ONE);
+        Type.Range sourceBounds = source.getRange().orElseThrow();
+        BigInteger sourceMin = toUnscaled(source, sourceBounds.getMin());
+        BigInteger sourceMax = toUnscaled(source, sourceBounds.getMax());
+        BigInteger minSucceeding = sourceMin.max(maxUnscaled.negate());
+        BigInteger maxSucceeding = sourceMax.min(maxUnscaled);
+        return new Type.Range(fromUnscaled(source, minSucceeding), fromUnscaled(source, maxSucceeding));
+    }
+
+    private static BigInteger toUnscaled(Type type, Object value)
+    {
+        if (type instanceof DecimalType decimal && !decimal.isShort()) {
+            return ((Int128) value).toBigInteger();
+        }
+        return BigInteger.valueOf((long) value);
+    }
+
+    private static Object fromUnscaled(Type type, BigInteger value)
+    {
+        if (type instanceof DecimalType decimal && !decimal.isShort()) {
+            return Int128.valueOf(value);
+        }
+        return value.longValueExact();
     }
 }

@@ -107,6 +107,7 @@ import static io.trino.sql.planner.EqualityInference.isInferenceCandidate;
 import static io.trino.sql.planner.ExpressionSymbolInliner.inlineSymbols;
 import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
 import static io.trino.sql.planner.iterative.rule.CanonicalizeExpressionRewriter.canonicalizeExpression;
+import static io.trino.sql.planner.iterative.rule.SimplifyFilterPredicate.simplifyFilterConjunct;
 import static io.trino.sql.planner.iterative.rule.UnwrapCastInComparison.unwrapCasts;
 import static io.trino.sql.planner.iterative.rule.UnwrapFunctionInComparison.unwrap;
 import static io.trino.sql.planner.plan.JoinType.FULL;
@@ -328,9 +329,7 @@ public class PredicatePushDown
             List<Expression> inlinedDeterministicConjuncts = inlineConjuncts.get(true).stream()
                     .map(entry -> inlineSymbols(node.getAssignments().assignments(), entry))
                     .map(conjunct -> canonicalizeExpression(conjunct, plannerContext, getCharVarcharCoercion(session))) // normalize expressions to a form that comparison preimages understand
-                    .map(conjunct -> isFunctionPreimagesEnabled(session)
-                            ? unwrap(plannerContext, comparisonPreimages, functionPreimages, session, symbolAllocator, conjunct)
-                            : unwrapCasts(session, plannerContext, symbolAllocator, conjunct))
+                    .map(this::unwrapAndSimplify)
                     .collect(Collectors.toList());
 
             PlanNode rewrittenNode = context.defaultRewrite(node, combineConjuncts(inlinedDeterministicConjuncts));
@@ -345,6 +344,15 @@ public class PredicatePushDown
             }
 
             return rewrittenNode;
+        }
+
+        private Expression unwrapAndSimplify(Expression conjunct)
+        {
+            if (!isFunctionPreimagesEnabled(session)) {
+                return unwrapCasts(session, plannerContext, symbolAllocator, conjunct);
+            }
+            Expression unwrapped = unwrap(plannerContext, comparisonPreimages, functionPreimages, session, symbolAllocator, conjunct);
+            return simplifyFilterConjunct(plannerContext.getMetadata(), session, unwrapped).orElse(unwrapped);
         }
 
         @Override

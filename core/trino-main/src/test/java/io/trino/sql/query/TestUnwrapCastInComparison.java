@@ -745,6 +745,89 @@ public class TestUnwrapCastInComparison
         }
     }
 
+    private static final String BIGINT_TRY_CAST_VALUES =
+            "(VALUES (BIGINT '-200'), (BIGINT '-128'), (BIGINT '5'), (BIGINT '127'), (BIGINT '200'), (CAST(NULL AS BIGINT))) t(v)";
+
+    @Test
+    public void testTryCastIntegral()
+    {
+        // Projection preserves 3-valued NULL for out-of-range inputs as well as NULL inputs
+        assertThat(assertions.query(
+                """
+                SELECT
+                    v,
+                    TRY_CAST(v AS TINYINT) = TINYINT '5',
+                    NOT (TRY_CAST(v AS TINYINT) = TINYINT '5'),
+                    TRY_CAST(v AS TINYINT) IS NULL,
+                    TRY_CAST(v AS TINYINT) IS NOT NULL,
+                    TRY_CAST(v AS TINYINT) IS NOT DISTINCT FROM TINYINT '5'
+                FROM """ + BIGINT_TRY_CAST_VALUES))
+                .matches(
+                        """
+                        VALUES
+                            (BIGINT '-200', CAST(NULL AS BOOLEAN), CAST(NULL AS BOOLEAN), TRUE, FALSE, FALSE),
+                            (BIGINT '-128', FALSE, TRUE, FALSE, TRUE, FALSE),
+                            (BIGINT '5', TRUE, FALSE, FALSE, TRUE, TRUE),
+                            (BIGINT '127', FALSE, TRUE, FALSE, TRUE, FALSE),
+                            (BIGINT '200', CAST(NULL AS BOOLEAN), CAST(NULL AS BOOLEAN), TRUE, FALSE, FALSE),
+                            (CAST(NULL AS BIGINT), CAST(NULL AS BOOLEAN), CAST(NULL AS BOOLEAN), TRUE, FALSE, FALSE)
+                        """);
+
+        // Filter predicates over narrowing integral TRY_CAST (including Let + Case, IN, BETWEEN)
+        assertThat(assertions.query("SELECT v FROM " + BIGINT_TRY_CAST_VALUES + " WHERE TRY_CAST(v AS TINYINT) = TINYINT '5'"))
+                .matches("VALUES (BIGINT '5')");
+
+        assertThat(assertions.query("SELECT v FROM " + BIGINT_TRY_CAST_VALUES + " WHERE NOT (TRY_CAST(v AS TINYINT) = TINYINT '5')"))
+                .matches("VALUES (BIGINT '-128'), (BIGINT '127')");
+
+        assertThat(assertions.query("SELECT v FROM " + BIGINT_TRY_CAST_VALUES + " WHERE TRY_CAST(v AS TINYINT) IS NULL"))
+                .matches("VALUES (BIGINT '-200'), (BIGINT '200'), (CAST(NULL AS BIGINT))");
+
+        assertThat(assertions.query("SELECT v FROM " + BIGINT_TRY_CAST_VALUES + " WHERE TRY_CAST(v AS TINYINT) IS NOT NULL"))
+                .matches("VALUES (BIGINT '-128'), (BIGINT '5'), (BIGINT '127')");
+
+        assertThat(assertions.query("SELECT v FROM " + BIGINT_TRY_CAST_VALUES + " WHERE TRY_CAST(v + 1 AS TINYINT) = TINYINT '6'"))
+                .matches("VALUES (BIGINT '5')");
+
+        assertThat(assertions.query("SELECT v FROM " + BIGINT_TRY_CAST_VALUES + " WHERE TRY_CAST(v AS TINYINT) IN (TINYINT '-128', TINYINT '5')"))
+                .matches("VALUES (BIGINT '-128'), (BIGINT '5')");
+
+        assertThat(assertions.query("SELECT v FROM " + BIGINT_TRY_CAST_VALUES + " WHERE TRY_CAST(v AS TINYINT) BETWEEN TINYINT '-128' AND TINYINT '10'"))
+                .matches("VALUES (BIGINT '-128'), (BIGINT '5')");
+    }
+
+    @Test
+    public void testTryCastDecimalAndVarchar()
+    {
+        // Decimal narrowing TRY_CAST
+        assertThat(assertions.query(
+                """
+                SELECT
+                    v,
+                    TRY_CAST(v AS DECIMAL(5, 2)) = DECIMAL '12.30',
+                    TRY_CAST(v AS DECIMAL(5, 2)) IS NULL
+                FROM (VALUES (DECIMAL '-1000.0'), (DECIMAL '-999.9'), (DECIMAL '12.3'), (DECIMAL '999.9'), (DECIMAL '1000.0'), (CAST(NULL AS DECIMAL(6, 1)))) t(v)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (DECIMAL '-1000.0', CAST(NULL AS BOOLEAN), TRUE),
+                            (DECIMAL '-999.9', FALSE, FALSE),
+                            (DECIMAL '12.3', TRUE, FALSE),
+                            (DECIMAL '999.9', FALSE, FALSE),
+                            (DECIMAL '1000.0', CAST(NULL AS BOOLEAN), TRUE),
+                            (CAST(NULL AS DECIMAL(6, 1)), CAST(NULL AS BOOLEAN), TRUE)
+                        """);
+
+        // Conservative VARCHAR -> DATE TRY_CAST
+        assertThat(assertions.query(
+                "SELECT v FROM (VALUES ('2025-03-15'), ('2025-3-15'), ('2024-03-15'), ('not-a-date'), (NULL)) t(v) WHERE TRY_CAST(v AS DATE) = DATE '2025-03-15'"))
+                .matches("VALUES ('2025-03-15'), ('2025-3-15')");
+        assertThat(assertions.query(
+                "SELECT v FROM (VALUES ('2025-03-15'), ('not-a-date'), (NULL)) t(v) WHERE TRY_CAST(v AS DATE) IS NULL"))
+                .matches("VALUES ('not-a-date'), (NULL)");
+    }
+
     private void validateWithDateFunction(String operator, String fromType, Object fromValue, Object toValue)
     {
         validateWithDateFunction(assertions.getDefaultSession(), operator, fromType, fromValue, toValue);

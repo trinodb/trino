@@ -31,9 +31,11 @@ import io.trino.spi.function.PreimageFunctionDependencies;
 import io.trino.spi.function.PreimageResult;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.Signature;
+import io.trino.spi.function.SqlNullable;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.FloatingPointValueSet;
+import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
@@ -55,6 +57,7 @@ import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
+import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.optimizer.IrExpressionEvaluator;
@@ -76,6 +79,8 @@ import java.util.stream.Stream;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
+import static io.trino.operator.scalar.TryCastFunction.TRY_CAST_FUNCTION_NAME;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.block.MapHashTables.HashBuildMode.STRICT_NOT_DISTINCT_FROM;
 import static io.trino.spi.function.PreimageResult.Exactness.CONSERVATIVE;
@@ -163,6 +168,18 @@ public class TestComparisonPreimages
         assertThat(result.tupleDomain()).isEqualTo(TupleDomain.withColumnDomains(Map.of(
                 Symbol.from(DATE_INPUT), Domain.create(ValueSet.ofRanges(Range.range(DATE, date("2025-01-01"), true, date("2026-01-01"), false)), false))));
         assertThat(result.remainingExpression()).isEqualTo(TRUE);
+    }
+
+    @Test
+    void testIsNullOverPreimageFunctions()
+    {
+        assertEquivalent(new IsNull(year(DATE_INPUT)), DATES);
+        assertEquivalent(negate(new IsNull(year(DATE_INPUT))), DATES);
+        assertEquivalent(new IsNull(new Cast(SMALLINT_INPUT, BIGINT)), List.of(-1L, 0L, 1L));
+        assertEquivalent(negate(new IsNull(new Cast(SMALLINT_INPUT, BIGINT))), List.of(-1L, 0L, 1L));
+
+        assertExactExtraction(new IsNull(year(DATE_INPUT)), DATE_INPUT, Domain.onlyNull(DATE));
+        assertExactExtraction(negate(new IsNull(year(DATE_INPUT))), DATE_INPUT, Domain.notNull(DATE));
     }
 
     @Test
@@ -429,6 +446,12 @@ public class TestComparisonPreimages
             }
 
             @Override
+            public Optional<CoercionPreimage> coercionPreimage(Type source, Type target)
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
             public Comparator<Object> resultComparator()
             {
                 throw new UnsupportedOperationException();
@@ -446,9 +469,286 @@ public class TestComparisonPreimages
         assertThatThrownBy(() -> new DomainProjection((_, _) -> Optional.of(new PreimageResult(Domain.none(DATE), EXACT)))
                 .preimage(context, Domain.none(BIGINT))).hasMessageContaining("preimage type");
         assertThatThrownBy(() -> new DomainProjection((_, _) -> Optional.of(new PreimageResult(Domain.all(BIGINT), EXACT)))
-                .preimage(context, Domain.notNull(BIGINT))).hasMessageContaining("null-reflecting");
+                .preimage(context, Domain.notNull(BIGINT))).hasMessageContaining("non-nullable input");
         assertThatThrownBy(() -> new DomainProjection((_, _) -> Optional.of(new PreimageResult(Domain.none(BIGINT), CONSERVATIVE)))
                 .preimage(context, Domain.onlyNull(BIGINT))).hasMessageContaining("excludes a matching null");
+        assertThatThrownBy(() -> new DomainProjection(new DomainPreimage()
+        {
+            @Override
+            public Optional<PreimageResult> preimage(Context requestContext, Domain resultDomain)
+            {
+                return Optional.empty();
+            }
+
+            @Override
+            public Optional<ValueSet> succeedingInputs(Context requestContext)
+            {
+                return Optional.of(ValueSet.all(DATE));
+            }
+        }).succeedingInputs(context)).hasMessageContaining("succeeding inputs type");
+
+        Call parameterCall = call("preimage_parameter", BIGINT_INPUT, new Constant(BIGINT, 42L));
+        assertThatThrownBy(() -> new Context(
+                SESSION.toConnectorSession(),
+                parameterCall.function().signature(),
+                0,
+                List.of(Optional.empty(), Optional.of(NullableValue.asNull(BIGINT))),
+                EXACT,
+                context.functions())).hasMessageContaining("non-null constants");
+    }
+
+    @Test
+    void testNullableReturnFunction()
+    {
+        List<Long> inputs = List.of(-5L, -1L, 0L, 1L, 2L, 5L);
+        Call function = call("preimage_positive_or_null", BIGINT_INPUT);
+        for (ComparisonOperator operator : ComparisonOperator.values()) {
+            for (Long constant : new Long[] {-1L, 0L, 1L, 2L, 5L, null}) {
+                Expression predicate = compare(operator, function, new Constant(BIGINT, constant));
+                assertEquivalent(predicate, inputs);
+                assertEquivalent(negate(predicate), inputs);
+            }
+        }
+        assertEquivalent(new IsNull(function), inputs);
+        assertEquivalent(negate(new IsNull(function)), inputs);
+        assertEquivalent(new In(function, List.of(new Constant(BIGINT, 1L), new Constant(BIGINT, 5L))), inputs);
+        assertEquivalent(new In(function, List.of(new Constant(BIGINT, 1L), new Constant(BIGINT, null))), inputs);
+        assertEquivalent(negate(new In(function, List.of(new Constant(BIGINT, 1L), new Constant(BIGINT, 5L)))), inputs);
+
+        assertExactExtraction(new IsNull(function), BIGINT_INPUT, Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(BIGINT, 0L)), true));
+        assertExactExtraction(negate(new IsNull(function)), BIGINT_INPUT, Domain.create(ValueSet.ofRanges(Range.greaterThan(BIGINT, 0L)), false));
+    }
+
+    @Test
+    void testNullableReturnInvocation()
+    {
+        var positiveBound = functionPreimages.bind(SESSION, call("preimage_positive_or_null", BIGINT_INPUT).function(), 0, List.of(Optional.empty()), EXACT).orElseThrow();
+        assertThat(positiveBound.context().functions().invoke(List.of(5L))).isEqualTo(5L);
+        assertThat(positiveBound.context().functions().invoke(List.of(-1L))).isNull();
+    }
+
+    @Test
+    void testTryCastIntegralNarrowing()
+    {
+        List<Type> types = List.of(TINYINT, SMALLINT, INTEGER, BIGINT);
+        for (int sourceIndex = 1; sourceIndex < types.size(); sourceIndex++) {
+            Type sourceType = types.get(sourceIndex);
+            Type.Range sourceBounds = sourceType.getRange().orElseThrow();
+            long sourceMin = (long) sourceBounds.getMin();
+            long sourceMax = (long) sourceBounds.getMax();
+            for (int targetIndex = 0; targetIndex < sourceIndex; targetIndex++) {
+                Type targetType = types.get(targetIndex);
+                Type.Range targetBounds = targetType.getRange().orElseThrow();
+                long targetMin = (long) targetBounds.getMin();
+                long targetMax = (long) targetBounds.getMax();
+                List<Long> inputs = List.of(sourceMin, targetMin - 1, targetMin, targetMin + 1, -1L, 0L, 1L, 5L, targetMax - 1, targetMax, targetMax + 1, sourceMax);
+                Reference input = new Reference(sourceType, "value");
+                Call tryCast = tryCast(input, targetType);
+                for (ComparisonOperator operator : ComparisonOperator.values()) {
+                    for (Long value : new Long[] {targetMin, targetMin + 1, 0L, 5L, targetMax - 1, targetMax, null}) {
+                        Expression predicate = compare(operator, tryCast, new Constant(targetType, value));
+                        assertEquivalent(predicate, inputs);
+                        assertEquivalent(negate(predicate), inputs);
+                    }
+                }
+                assertEquivalent(new IsNull(tryCast), inputs);
+                assertEquivalent(negate(new IsNull(tryCast)), inputs);
+                assertEquivalent(new In(tryCast, List.of(new Constant(targetType, targetMin), new Constant(targetType, 5L))), inputs);
+                assertEquivalent(new In(tryCast, List.of(new Constant(targetType, 5L), new Constant(targetType, null))), inputs);
+                assertEquivalent(negate(new In(tryCast, List.of(new Constant(targetType, 5L), new Constant(targetType, 10L)))), inputs);
+                assertEquivalent(between(FUNCTIONS.getMetadata(), getCharVarcharCoercion(SESSION), emptySymbolAllocator(), tryCast, new Constant(targetType, -5L), new Constant(targetType, 5L)), inputs);
+            }
+        }
+
+        Call tryCastTinyint = tryCast(BIGINT_INPUT, TINYINT);
+        assertExactExtraction(compare(EQUAL, tryCastTinyint, new Constant(TINYINT, 5L)), BIGINT_INPUT, Domain.singleValue(BIGINT, 5L));
+        assertExactExtraction(
+                negate(compare(EQUAL, tryCastTinyint, new Constant(TINYINT, 5L))),
+                BIGINT_INPUT,
+                Domain.create(ValueSet.ofRanges(Range.range(BIGINT, -128L, true, 5L, false), Range.range(BIGINT, 5L, false, 127L, true)), false));
+        assertExactExtraction(
+                new IsNull(tryCastTinyint),
+                BIGINT_INPUT,
+                Domain.create(ValueSet.ofRanges(Range.lessThan(BIGINT, -128L), Range.greaterThan(BIGINT, 127L)), true));
+        assertExactExtraction(
+                negate(new IsNull(tryCastTinyint)),
+                BIGINT_INPUT,
+                Domain.create(ValueSet.ofRanges(Range.range(BIGINT, -128L, true, 127L, true)), false));
+    }
+
+    @Test
+    void testTryCastIntegralAndDecimalToDecimal()
+    {
+        // BIGINT -> DECIMAL(5, 2): succeeding inputs are [-999, 999]
+        DecimalType decimal52 = DecimalType.createDecimalType(5, 2);
+        Call bigintToDecimal = tryCast(BIGINT_INPUT, decimal52);
+        List<Long> bigintInputs = List.of(Long.MIN_VALUE, -1000L, -999L, -13L, -12L, -1L, 0L, 1L, 12L, 13L, 999L, 1000L, Long.MAX_VALUE);
+        for (ComparisonOperator operator : ComparisonOperator.values()) {
+            for (Long value : new Long[] {-99999L, -99900L, -1250L, -1200L, 0L, 1200L, 1250L, 99900L, 99999L, null}) {
+                Expression predicate = compare(operator, bigintToDecimal, new Constant(decimal52, value));
+                assertEquivalent(predicate, bigintInputs);
+                assertEquivalent(negate(predicate), bigintInputs);
+            }
+        }
+        assertEquivalent(new IsNull(bigintToDecimal), bigintInputs);
+        assertEquivalent(negate(new IsNull(bigintToDecimal)), bigintInputs);
+
+        // INTEGER -> DECIMAL(2, 2): only 0 succeeds
+        DecimalType decimal22 = DecimalType.createDecimalType(2, 2);
+        Reference integerInput = new Reference(INTEGER, "value");
+        Call integerToDecimal22 = tryCast(integerInput, decimal22);
+        List<Long> intInputs = List.of((long) Integer.MIN_VALUE, -1L, 0L, 1L, (long) Integer.MAX_VALUE);
+        for (ComparisonOperator operator : ComparisonOperator.values()) {
+            for (Long value : new Long[] {-50L, 0L, 50L, null}) {
+                assertEquivalent(compare(operator, integerToDecimal22, new Constant(decimal22, value)), intInputs);
+            }
+        }
+        assertEquivalent(new IsNull(integerToDecimal22), intInputs);
+        assertEquivalent(negate(new IsNull(integerToDecimal22)), intInputs);
+
+        // DECIMAL(6, 1) -> DECIMAL(5, 2): succeeding inputs are [-999.9, 999.9], including rounding-boundary constants 999.99 and -999.95
+        DecimalType decimal61 = DecimalType.createDecimalType(6, 1);
+        Reference decimal61Input = new Reference(decimal61, "value");
+        Call decimal61To52 = tryCast(decimal61Input, decimal52);
+        List<Long> dec61Inputs = List.of(-999999L, -10000L, -9999L, -9998L, -124L, -123L, 0L, 123L, 124L, 9998L, 9999L, 10000L, 999999L);
+        for (ComparisonOperator operator : ComparisonOperator.values()) {
+            for (Long value : new Long[] {-99999L, -99995L, -99990L, -1235L, -1230L, 0L, 1230L, 1235L, 99990L, 99995L, 99999L, null}) {
+                Expression predicate = compare(operator, decimal61To52, new Constant(decimal52, value));
+                assertEquivalent(predicate, dec61Inputs);
+                assertEquivalent(negate(predicate), dec61Inputs);
+            }
+        }
+        assertEquivalent(new IsNull(decimal61To52), dec61Inputs);
+        assertEquivalent(negate(new IsNull(decimal61To52)), dec61Inputs);
+
+        // Long decimal narrowing: DECIMAL(22, 2) -> DECIMAL(20, 2)
+        DecimalType decimal222 = DecimalType.createDecimalType(22, 2);
+        DecimalType decimal202 = DecimalType.createDecimalType(20, 2);
+        Reference decimal222Input = new Reference(decimal222, "value");
+        Call longDecimalNarrow = tryCast(decimal222Input, decimal202);
+        List<Int128> longDecInputs = List.of(
+                Int128.valueOf("-100000000000000000000"),
+                Int128.valueOf("-99999999999999999999"),
+                Int128.valueOf(-100L),
+                Int128.ZERO,
+                Int128.valueOf(100L),
+                Int128.valueOf("99999999999999999999"),
+                Int128.valueOf("100000000000000000000"));
+        for (ComparisonOperator operator : ComparisonOperator.values()) {
+            for (Int128 constant : new Int128[] {Int128.valueOf("-99999999999999999999"), Int128.ZERO, Int128.valueOf(100L), Int128.valueOf("99999999999999999999"), null}) {
+                Expression predicate = compare(operator, longDecimalNarrow, new Constant(decimal202, constant));
+                assertEquivalent(predicate, longDecInputs);
+                assertEquivalent(negate(predicate), longDecInputs);
+            }
+        }
+        assertEquivalent(new IsNull(longDecimalNarrow), longDecInputs);
+        assertEquivalent(negate(new IsNull(longDecimalNarrow)), longDecInputs);
+
+        // Scale-reducing DECIMAL(6, 2) -> DECIMAL(5, 1) rounds and declines EXACT for all comparison operators and IS NULL
+        DecimalType decimal62 = DecimalType.createDecimalType(6, 2);
+        DecimalType decimal51 = DecimalType.createDecimalType(5, 1);
+        Call roundingCast = tryCast(new Reference(decimal62, "value"), decimal51);
+        for (ComparisonOperator operator : ComparisonOperator.values()) {
+            assertThat(preimages.rewrite(SESSION, functionPreimages, compare(operator, roundingCast, new Constant(decimal51, 10L)), emptySymbolAllocator())).isEmpty();
+        }
+        assertThat(preimages.rewrite(SESSION, functionPreimages, new IsNull(roundingCast), emptySymbolAllocator())).isEmpty();
+    }
+
+    @Test
+    void testTryCastStructural()
+    {
+        // Infallible ARRAY(INTEGER) -> ARRAY(BIGINT) delegates comparisonConstant
+        ArrayType intArray = new ArrayType(INTEGER);
+        ArrayType bigintArray = new ArrayType(BIGINT);
+        Reference arrayInput = new Reference(intArray, "value");
+        assertEquivalent(
+                compare(EQUAL, tryCast(arrayInput, bigintArray), new Constant(bigintArray, array(BIGINT, 1L, null))),
+                List.of(array(INTEGER, 1L, null), array(INTEGER, 1L, 2L), array(INTEGER, 2L, null)));
+
+        // Fallible ARRAY(BIGINT) -> ARRAY(TINYINT) declines comparisonConstant
+        ArrayType tinyintArray = new ArrayType(TINYINT);
+        Reference bigintArrayInput = new Reference(bigintArray, "value");
+        assertThat(preimages.rewrite(SESSION, functionPreimages, compare(EQUAL, tryCast(bigintArrayInput, tinyintArray), new Constant(tinyintArray, array(TINYINT, 1L))), emptySymbolAllocator())).isEmpty();
+
+        // Infallible ROW(INTEGER, SMALLINT) -> ROW(BIGINT, INTEGER) delegates comparisonConstant; fallible ROW declines
+        RowType narrowRow = RowType.anonymous(List.of(INTEGER, SMALLINT));
+        RowType wideRow = RowType.anonymous(List.of(BIGINT, INTEGER));
+        Reference narrowRowInput = new Reference(narrowRow, "value");
+        assertEquivalent(
+                compare(EQUAL, tryCast(narrowRowInput, wideRow), new Constant(wideRow, row(wideRow, 1L, 2L))),
+                List.of(row(narrowRow, 1L, 2L), row(narrowRow, 1L, null), row(narrowRow, 2L, 2L)));
+        Reference wideRowInput = new Reference(wideRow, "value");
+        assertThat(preimages.rewrite(SESSION, functionPreimages, compare(EQUAL, tryCast(wideRowInput, narrowRow), new Constant(narrowRow, row(narrowRow, 1L, 2L))), emptySymbolAllocator())).isEmpty();
+
+        // MAP with identical key type and infallible value cast delegates comparisonConstant; differing key types decline
+        var typeOperators = FUNCTIONS.getPlannerContext().getTypeManager().getTypeOperators();
+        MapType intToIntMap = new MapType(INTEGER, INTEGER, typeOperators);
+        MapType intToBigintMap = new MapType(INTEGER, BIGINT, typeOperators);
+        MapType bigintToBigintMap = new MapType(BIGINT, BIGINT, typeOperators);
+        Reference mapInput = new Reference(intToIntMap, "value");
+        SqlMap intToBigintValue = new SqlMap(intToBigintMap, STRICT_NOT_DISTINCT_FROM, array(INTEGER, 1L), array(BIGINT, 2L));
+        SqlMap intToIntMatch = new SqlMap(intToIntMap, STRICT_NOT_DISTINCT_FROM, array(INTEGER, 1L), array(INTEGER, 2L));
+        SqlMap intToIntOther = new SqlMap(intToIntMap, STRICT_NOT_DISTINCT_FROM, array(INTEGER, 1L), array(INTEGER, 3L));
+        assertEquivalent(
+                compare(EQUAL, tryCast(mapInput, intToBigintMap), new Constant(intToBigintMap, intToBigintValue)),
+                List.of(intToIntMatch, intToIntOther));
+        SqlMap bigintToBigintValue = new SqlMap(bigintToBigintMap, STRICT_NOT_DISTINCT_FROM, array(BIGINT, 1L), array(BIGINT, 2L));
+        assertThat(preimages.rewrite(SESSION, functionPreimages, compare(EQUAL, tryCast(mapInput, bigintToBigintMap), new Constant(bigintToBigintMap, bigintToBigintValue)), emptySymbolAllocator())).isEmpty();
+    }
+
+    @Test
+    void testTryCastInfallibleAndConservative()
+    {
+        // Infallible widening TRY_CAST delegates directly
+        assertEquivalent(compare(EQUAL, tryCast(SMALLINT_INPUT, BIGINT), new Constant(BIGINT, 7L)), List.of(-1L, 0L, 7L, 100L));
+
+        // Fallible VARCHAR -> DATE: EXACT rewrite declines, CONSERVATIVE extraction succeeds with residual
+        Reference varcharInput = new Reference(VarcharType.VARCHAR, "value");
+        Call tryCastDate = tryCast(varcharInput, DATE);
+        Expression equalDate = compare(EQUAL, tryCastDate, new Constant(DATE, date("2025-03-15")));
+        assertThat(preimages.rewrite(SESSION, functionPreimages, equalDate, emptySymbolAllocator())).isEmpty();
+        var extracted = getExtractionResult(FUNCTIONS.getPlannerContext(), SESSION, equalDate);
+        assertThat(extracted.tupleDomain().isAll()).isFalse();
+        assertThat(extracted.tupleDomain().getDomains().orElseThrow().get(Symbol.from(varcharInput)).includesNullableValue(utf8Slice("2025-03-15"))).isTrue();
+        assertThat(extracted.tupleDomain().getDomains().orElseThrow().get(Symbol.from(varcharInput)).includesNullableValue(utf8Slice("2024-03-15"))).isFalse();
+        assertThat(extracted.remainingExpression()).isEqualTo(equalDate);
+
+        // Nested year(TRY_CAST(varchar AS date)) = 2025 extracts a conservative varchar range
+        Expression yearOfTryCast = compare(EQUAL, year(tryCastDate), new Constant(BIGINT, 2025L));
+        var yearExtracted = getExtractionResult(FUNCTIONS.getPlannerContext(), SESSION, yearOfTryCast);
+        assertThat(yearExtracted.tupleDomain().isAll()).isFalse();
+        assertThat(yearExtracted.tupleDomain().getDomains().orElseThrow().get(Symbol.from(varcharInput)).includesNullableValue(utf8Slice("2025-06-01"))).isTrue();
+        assertThat(yearExtracted.tupleDomain().getDomains().orElseThrow().get(Symbol.from(varcharInput)).includesNullableValue(utf8Slice("2024-06-01"))).isFalse();
+        assertThat(yearExtracted.remainingExpression()).isEqualTo(yearOfTryCast);
+
+        // TRY_CAST(varchar AS date) IS NULL must not extract onlyNull because invalid strings also produce NULL
+        Expression isNullDate = new IsNull(tryCastDate);
+        assertThat(preimages.rewrite(SESSION, functionPreimages, isNullDate, emptySymbolAllocator())).isEmpty();
+        var isNullExtracted = getExtractionResult(FUNCTIONS.getPlannerContext(), SESSION, isNullDate);
+        assertThat(isNullExtracted.tupleDomain().isAll()).isTrue();
+        assertThat(isNullExtracted.remainingExpression()).isEqualTo(isNullDate);
+
+        // varchar(0) -> DATE: '' always fails, so succeedingInputs is empty: = date is unsatisfiable (EXACT none), and IS NULL is always true
+        Reference varchar0Input = new Reference(VarcharType.createVarcharType(0), "value");
+        Call tryCastVarchar0 = tryCast(varchar0Input, DATE);
+        var varchar0Equal = getExtractionResult(FUNCTIONS.getPlannerContext(), SESSION, compare(EQUAL, tryCastVarchar0, new Constant(DATE, date("2025-03-15"))));
+        assertThat(varchar0Equal.tupleDomain().isNone()).isTrue();
+        assertThat(varchar0Equal.remainingExpression()).isEqualTo(TRUE);
+        var varchar0IsNull = getExtractionResult(FUNCTIONS.getPlannerContext(), SESSION, new IsNull(tryCastVarchar0));
+        assertThat(varchar0IsNull.tupleDomain().isAll()).isTrue();
+        assertThat(varchar0IsNull.remainingExpression()).isEqualTo(TRUE);
+        assertEquivalent(new IsNull(tryCastVarchar0), List.of(utf8Slice("")));
+        assertEquivalent(negate(new IsNull(tryCastVarchar0)), List.of(utf8Slice("")));
+
+        // Cast succeedingInputs reports the exact non-null domain where the cast succeeds
+        assertThat(functionPreimages.bindCast(SESSION, BIGINT, TINYINT, EXACT).orElseThrow().succeedingInputs())
+                .contains(ValueSet.ofRanges(Range.range(BIGINT, -128L, true, 127L, true)));
+        assertThat(functionPreimages.bindCast(SESSION, BIGINT, DecimalType.createDecimalType(5, 2), EXACT).orElseThrow().succeedingInputs())
+                .contains(ValueSet.ofRanges(Range.range(BIGINT, -999L, true, 999L, true)));
+        assertThat(functionPreimages.bindCast(SESSION, VarcharType.createVarcharType(0), DATE, EXACT).orElseThrow().succeedingInputs())
+                .contains(ValueSet.none(VarcharType.createVarcharType(0)));
+        assertThat(functionPreimages.bindCast(SESSION, VarcharType.VARCHAR, DATE, EXACT).orElseThrow().succeedingInputs())
+                .isEmpty();
     }
 
     @Test
@@ -456,12 +756,13 @@ public class TestComparisonPreimages
     {
         DomainProjection projection = new DomainProjection(new IdentityPreimage());
         assertThatThrownBy(() -> builder().nondeterministic().domainProjection(projection).build()).hasMessageContaining("deterministic scalar");
-        assertThatThrownBy(() -> builder().nullable().domainProjection(projection).build()).hasMessageContaining("non-nullable return");
-        assertThatThrownBy(() -> builder().argumentNullability(true).domainProjection(projection).build()).hasMessageContaining("null-propagating");
         assertThatThrownBy(() -> FunctionMetadata.scalarBuilder("test_preimage").signature(Signature.builder().returnType(BIGINT).build()).description("").domainProjection(projection).build())
                 .hasMessageContaining("nonempty fixed-arity signature");
+        assertThatThrownBy(() -> builder().argumentNullability(true).domainProjection(projection).build())
+                .hasMessageContaining("non-nullable arguments");
         assertThatThrownBy(() -> builder().domainProjection(projection).domainProjection(projection)).hasMessageContaining("already declared");
         assertThat(builder().domainProjection(projection).build().getDomainProjection()).contains(projection);
+        assertThat(builder().nullable().domainProjection(projection).build().getDomainProjection()).contains(projection);
     }
 
     private static FunctionMetadata.Builder builder()
@@ -996,6 +1297,20 @@ public class TestComparisonPreimages
         return not(FUNCTIONS.getMetadata(), getCharVarcharCoercion(SESSION), expression);
     }
 
+    private static void assertExactExtraction(Expression expression, Reference column, Domain expectedDomain)
+    {
+        var extracted = getExtractionResult(FUNCTIONS.getPlannerContext(), SESSION, expression);
+        assertThat(extracted.tupleDomain()).isEqualTo(TupleDomain.withColumnDomains(Map.of(Symbol.from(column), expectedDomain)));
+        assertThat(extracted.remainingExpression()).isEqualTo(TRUE);
+    }
+
+    private static Call tryCast(Expression input, Type targetType)
+    {
+        return new Call(
+                FUNCTIONS.getMetadata().getCoercion(getCharVarcharCoercion(SESSION), builtinFunctionName(TRY_CAST_FUNCTION_NAME), input.type(), targetType),
+                List.of(input));
+    }
+
     private static Call year(Expression input)
     {
         return call("year", input);
@@ -1106,6 +1421,15 @@ public class TestComparisonPreimages
             return array(INTEGER, 1L);
         }
 
+        @ScalarFunction(value = "preimage_positive_or_null", neverFails = true)
+        @FunctionPreimage(PositiveOrNullPreimage.class)
+        @SqlNullable
+        @SqlType("bigint")
+        public static Long positiveOrNull(@SqlType("bigint") long value)
+        {
+            return value > 0 ? value : null;
+        }
+
         @ScalarFunction("preimage_fail_date")
         @SqlType("date")
         public static long failingDate(@SqlType("date") long value)
@@ -1186,6 +1510,24 @@ public class TestComparisonPreimages
                 return Optional.empty();
             }
             return Optional.of(new PreimageResult(resultDomain, EXACT));
+        }
+    }
+
+    public static final class PositiveOrNullPreimage
+            implements DomainPreimage
+    {
+        @Override
+        public Optional<PreimageResult> preimage(Context context, Domain resultDomain)
+        {
+            if (context.inputArgument() != 0 || !resultDomain.getType().equals(BIGINT)) {
+                return Optional.empty();
+            }
+            ValueSet positive = ValueSet.ofRanges(Range.greaterThan(BIGINT, 0L));
+            ValueSet values = resultDomain.getValues().intersect(positive);
+            if (resultDomain.isNullAllowed()) {
+                values = values.union(ValueSet.ofRanges(Range.lessThanOrEqual(BIGINT, 0L)));
+            }
+            return Optional.of(new PreimageResult(Domain.create(values, resultDomain.isNullAllowed()), EXACT));
         }
     }
 

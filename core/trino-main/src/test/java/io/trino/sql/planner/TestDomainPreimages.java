@@ -608,7 +608,10 @@ public class TestDomainPreimages
     @Test
     public void testUnsupportedCast()
     {
-        assertThat(castPreimage(Domain.singleValue(INTEGER, 10L), BIGINT)).isEqualTo(Domain.all(BIGINT));
+        assertThat(castPreimage(Domain.singleValue(createDecimalType(5, 0), 10L), createDecimalType(10, 2)))
+                .isEqualTo(Domain.all(createDecimalType(10, 2)));
+        assertThat(castPreimage(Domain.singleValue(INTEGER, 10L), BIGINT))
+                .isEqualTo(Domain.singleValue(BIGINT, 10L));
     }
 
     @Test

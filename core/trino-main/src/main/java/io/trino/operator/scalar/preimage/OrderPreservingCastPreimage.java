@@ -19,6 +19,7 @@ import io.trino.spi.function.DomainPreimage.Context;
 import io.trino.spi.function.PreimageResult;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.Type;
 
 import java.util.Comparator;
@@ -40,7 +41,7 @@ public final class OrderPreservingCastPreimage
         if (!CastPreimages.eligible(context, source, target)) {
             return Optional.empty();
         }
-        Optional<Type.Range> sourceRange = source.getRange();
+        Optional<Type.Range> sourceRange = CastPreimages.succeedingBounds(source, target).or(source::getRange);
         Optional<Function<Object, Object>> forward = context.functions().coercion(source, target);
         Optional<Function<Object, Object>> reverse = context.functions().coercion(target, source);
         if (forward.isEmpty() || reverse.isEmpty()) {
@@ -72,5 +73,14 @@ public final class OrderPreservingCastPreimage
                                 : RangeProjection.none());
                     }
                 }));
+    }
+
+    @Override
+    public Optional<ValueSet> succeedingInputs(Context context)
+    {
+        if (context.inputArgument() != 0 || context.signature().getArgumentTypes().size() != 1) {
+            return Optional.empty();
+        }
+        return CastPreimages.succeedingValueSet(context.signature().getArgumentTypes().getFirst(), context.signature().getReturnType());
     }
 }

@@ -25,7 +25,11 @@ import io.trino.spi.function.PreimageResult.Exactness;
 import io.trino.spi.function.ScalarFunctionImplementation;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.NullableValue;
+import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.FunctionType;
+import io.trino.spi.type.MapType;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 import io.trino.type.CharVarcharCoercion;
@@ -33,19 +37,23 @@ import io.trino.type.TypeCoercion;
 
 import java.lang.invoke.MethodHandle;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.function.PreimageResult.Exactness.CONSERVATIVE;
+import static io.trino.spi.function.PreimageResult.Exactness.EXACT;
 import static java.lang.invoke.MethodType.methodType;
 import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
@@ -91,6 +99,7 @@ public final class FunctionPreimages
         return projection(session, function).map(projection -> {
             ConnectorSession connectorSession = session.toConnectorSession(function.catalogHandle());
             CharVarcharCoercion charVarcharCoercion = getCharVarcharCoercion(session);
+            Map<CoercionKey, Optional<PreimageFunctionDependencies.CoercionPreimage>> boundCoercions = new ConcurrentHashMap<>();
             return new BoundPreimage(projection, new Context(connectorSession, function.signature(), argument, constants, exactness, new PreimageFunctionDependencies()
             {
                 @Override
@@ -107,6 +116,15 @@ public final class FunctionPreimages
                         ConnectorSession coercionSession = session.toConnectorSession(coercion.catalogHandle());
                         return value -> invoker.invoke(coercionSession, List.of(value));
                     });
+                }
+
+                @Override
+                public Optional<CoercionPreimage> coercionPreimage(Type source, Type target)
+                {
+                    return boundCoercions.computeIfAbsent(
+                            new CoercionKey(charVarcharCoercion, source, target),
+                            key -> FunctionPreimages.this.coercion(key.charVarcharCoercion(), key.source(), key.target())
+                                    .map(coercion -> new BoundCoercionPreimage(session, key.charVarcharCoercion(), coercion)));
                 }
 
                 @Override
@@ -162,6 +180,31 @@ public final class FunctionPreimages
         });
     }
 
+    private boolean castNeverFails(CharVarcharCoercion charVarcharCoercion, Type source, Type target)
+    {
+        if (source.equals(target)) {
+            return true;
+        }
+        if (coercion(charVarcharCoercion, source, target).map(ResolvedFunction::neverFails).orElse(false)) {
+            return true;
+        }
+        if (source instanceof ArrayType sourceArray && target instanceof ArrayType targetArray) {
+            return castNeverFails(charVarcharCoercion, sourceArray.getElementType(), targetArray.getElementType());
+        }
+        if (source instanceof RowType sourceRow && target instanceof RowType targetRow) {
+            int fieldCount = sourceRow.getFieldTypes().size();
+            return fieldCount == targetRow.getFieldTypes().size()
+                    && IntStream.range(0, fieldCount)
+                    .allMatch(index -> castNeverFails(charVarcharCoercion, sourceRow.getFieldTypes().get(index), targetRow.getFieldTypes().get(index)));
+        }
+        if (source instanceof MapType sourceMap && target instanceof MapType targetMap) {
+            // Different key types can collide after casting and fail map construction.
+            return sourceMap.getKeyType().equals(targetMap.getKeyType())
+                    && castNeverFails(charVarcharCoercion, sourceMap.getValueType(), targetMap.getValueType());
+        }
+        return false;
+    }
+
     private Invoker invoker(ResolvedFunction function)
     {
         return invokers.computeIfAbsent(function, this::createInvoker);
@@ -169,11 +212,15 @@ public final class FunctionPreimages
 
     private Invoker createInvoker(ResolvedFunction function)
     {
-        // Preimage functions never accept nulls and never return null for non-null arguments.
+        // Preimage functions have non-nullable arguments, though their return may be nullable.
         int arity = function.signature().getArgumentTypes().size();
         ScalarFunctionImplementation implementation = functionManager.getScalarFunctionImplementation(
                 function,
-                new InvocationConvention(nCopies(arity, NEVER_NULL), FAIL_ON_NULL, true, true));
+                new InvocationConvention(
+                        nCopies(arity, NEVER_NULL),
+                        function.functionNullability().isReturnNullable() ? NULLABLE_RETURN : FAIL_ON_NULL,
+                        true,
+                        true));
         MethodHandle method = implementation.getMethodHandle();
         if (implementation.getInstanceFactory().isPresent()) {
             try {
@@ -224,6 +271,60 @@ public final class FunctionPreimages
         Object invoke(ConnectorSession session, List<Object> arguments);
     }
 
+    private final class BoundCoercionPreimage
+            implements PreimageFunctionDependencies.CoercionPreimage
+    {
+        private final Session session;
+        private final ResolvedFunction coercion;
+        private final boolean neverFails;
+        private final Map<Exactness, Optional<BoundPreimage>> bound = new EnumMap<>(Exactness.class);
+
+        private BoundCoercionPreimage(Session session, CharVarcharCoercion charVarcharCoercion, ResolvedFunction coercion)
+        {
+            this.session = session;
+            this.coercion = coercion;
+            this.neverFails = castNeverFails(charVarcharCoercion, coercion.signature().getArgumentTypes().getFirst(), coercion.signature().getReturnType());
+        }
+
+        @Override
+        public boolean neverFails()
+        {
+            return neverFails;
+        }
+
+        @Override
+        public Optional<ValueSet> succeedingInputs()
+        {
+            if (neverFails) {
+                return Optional.of(ValueSet.all(coercion.signature().getArgumentTypes().getFirst()));
+            }
+            return bound(EXACT).flatMap(BoundPreimage::succeedingInputs);
+        }
+
+        @Override
+        public Optional<PreimageResult> preimage(Domain resultDomain, Exactness requiredExactness)
+        {
+            return bound(requiredExactness).flatMap(preimage -> preimage.project(resultDomain));
+        }
+
+        @Override
+        public Optional<NullableValue> comparisonConstant(NullableValue constant)
+        {
+            return bound(EXACT).flatMap(preimage -> preimage.comparisonConstant(constant));
+        }
+
+        @Override
+        public boolean isComparisonIdentity()
+        {
+            return bound(EXACT).map(BoundPreimage::isComparisonIdentity).orElse(false);
+        }
+
+        private synchronized Optional<BoundPreimage> bound(Exactness exactness)
+        {
+            return bound.computeIfAbsent(exactness, key -> bind(session, coercion, 0, List.of(Optional.empty()), key));
+        }
+    }
+
     private record CoercionKey(CharVarcharCoercion charVarcharCoercion, Type source, Type target) {}
 
     /// A provider and the call information supplied to each of its requests.
@@ -232,6 +333,11 @@ public final class FunctionPreimages
         public Optional<PreimageResult> project(Domain domain)
         {
             return projection.preimage(context, domain);
+        }
+
+        public Optional<ValueSet> succeedingInputs()
+        {
+            return projection.succeedingInputs(context);
         }
 
         public Optional<NullableValue> comparisonConstant(NullableValue constant)
