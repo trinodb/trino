@@ -21,6 +21,8 @@ import io.trino.spi.security.Identity;
 import io.trino.spi.security.SelectedRole;
 import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.HashSet;
 import java.util.Map;
@@ -157,13 +159,11 @@ public abstract class BaseHiveS3AndGlueTest
         }
     }
 
-    @Test
-    public void testBasicOperationsWithProvidedTableLocationNonCTAS()
+    @ParameterizedTest
+    @MethodSource("locationPatternsAndPartitioned")
+    public void testBasicOperationsWithProvidedTableLocationNonCTAS(LocationPattern locationPattern, boolean partitioned)
     {
-        for (LocationPattern locationPattern : LocationPattern.values()) {
-            testBasicOperationsWithProvidedTableLocationNonCTAS(false, locationPattern);
-            testBasicOperationsWithProvidedTableLocationNonCTAS(true, locationPattern);
-        }
+        testBasicOperationsWithProvidedTableLocationNonCTAS(partitioned, locationPattern);
     }
 
     private void testBasicOperationsWithProvidedTableLocationNonCTAS(boolean partitioned, LocationPattern locationPattern)
@@ -241,13 +241,11 @@ public abstract class BaseHiveS3AndGlueTest
         super.testOptimizeWithProvidedTableLocation(partitioned, locationPattern);
     }
 
-    @Test
-    public void testAnalyzeWithProvidedTableLocation()
+    @ParameterizedTest
+    @MethodSource("locationPatternsAndPartitioned")
+    public void testAnalyzeWithProvidedTableLocation(LocationPattern locationPattern, boolean partitioned)
     {
-        for (LocationPattern locationPattern : LocationPattern.values()) {
-            testAnalyzeWithProvidedTableLocation(false, locationPattern);
-            testAnalyzeWithProvidedTableLocation(true, locationPattern);
-        }
+        testAnalyzeWithProvidedTableLocation(partitioned, locationPattern);
     }
 
     private void testAnalyzeWithProvidedTableLocation(boolean partitioned, LocationPattern locationPattern)
