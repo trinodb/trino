@@ -29,6 +29,9 @@ import org.junit.jupiter.api.parallel.Execution;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -233,6 +236,66 @@ public class TestJdbcPageSource
             assertThat(connectionAborted.getCount()).isZero();
         }
         finally {
+            queryExecutor.shutdownNow();
+        }
+    }
+
+    @Test
+    void testCloseDoesNotWaitForBlockedCancel()
+            throws Exception
+    {
+        CountDownLatch cancelStarted = new CountDownLatch(1);
+        CountDownLatch cancelEnded = new CountDownLatch(1);
+        // A server that accepts TCP connections but never responds
+        ServerSocket silentServer = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        JdbcClient blockingClient = new ForwardingJdbcClient()
+        {
+            @Override
+            protected JdbcClient delegate()
+            {
+                return jdbcClient;
+            }
+
+            @Override
+            public Connection getConnection(ConnectorSession session, JdbcSplit split, JdbcTableHandle tableHandle)
+                    throws SQLException
+            {
+                Connection connection = super.getConnection(session, split, tableHandle);
+                return proxy(Connection.class, (method, args) -> {
+                    Object result = method.invoke(connection, args);
+                    if (method.getName().equals("prepareStatement")) {
+                        PreparedStatement statement = (PreparedStatement) result;
+                        return proxy(PreparedStatement.class, (statementMethod, statementArgs) -> {
+                            // simulate a driver whose cancel waits for a response from an unresponsive server
+                            if (statementMethod.getName().equals("cancel")) {
+                                try (Socket socket = new Socket(silentServer.getInetAddress(), silentServer.getLocalPort())) {
+                                    cancelStarted.countDown();
+                                    socket.getInputStream().read();
+                                }
+                                finally {
+                                    cancelEnded.countDown();
+                                }
+                                return null;
+                            }
+                            return statementMethod.invoke(statement, statementArgs);
+                        });
+                    }
+                    return result;
+                });
+            }
+        };
+
+        ExecutorService queryExecutor = Executors.newCachedThreadPool();
+        try {
+            JdbcPageSource pageSource = new JdbcPageSource(blockingClient, queryExecutor, SESSION, split, table, ImmutableList.of(columnHandles.get("text")), MemoryContext.NO_LIMIT);
+            // close runs on engine threads, such as the task notification threads, which must not be blocked by a cancel that never returns
+            assertThat(CompletableFuture.runAsync(pageSource::close, queryExecutor)).succeedsWithin(30, SECONDS);
+            assertThat(cancelStarted.getCount()).isZero();
+            // the abandoned cancel ends instead of holding a thread blocked in the socket read
+            assertThat(cancelEnded.await(10, SECONDS)).isTrue();
+        }
+        finally {
+            silentServer.close();
             queryExecutor.shutdownNow();
         }
     }
