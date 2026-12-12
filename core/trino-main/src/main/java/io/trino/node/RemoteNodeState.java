@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static com.google.common.base.Throwables.getCausalChain;
 import static com.google.common.net.MediaType.JSON_UTF_8;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.addSuccessCallback;
@@ -71,6 +72,7 @@ public class RemoteNodeState
     private final AtomicReference<InternalNode> internalNode = new AtomicReference<>();
     private final AtomicReference<NodeState> nodeState = new AtomicReference<>(INACTIVE);
     private final AtomicBoolean hasBeenActive = new AtomicBoolean(false);
+    private final AtomicReference<Optional<NodeState>> lastReportedState = new AtomicReference<>(Optional.empty());
     private final AtomicReference<ListenableFuture<Boolean>> future = new AtomicReference<>();
     private final AtomicLong lastSeenNanos;
     private final AtomicLong lastUpdateNanos;
@@ -103,6 +105,15 @@ public class RemoteNodeState
     public boolean hasBeenActive()
     {
         return hasBeenActive.get();
+    }
+
+    /**
+     * Returns the state the node reported in its last response. Unlike {@link #getState()}, it is not
+     * overwritten when the node stops responding, so it tells whether the node was shut down on purpose.
+     */
+    public Optional<NodeState> getLastReportedState()
+    {
+        return lastReportedState.get();
     }
 
     public void setSeen()
@@ -141,6 +152,7 @@ public class RemoteNodeState
                         }
                         else {
                             ServerInfo serverInfo = result.getValue();
+                            lastReportedState.set(Optional.of(serverInfo.state()));
 
                             // Set state to INVALID if the node is not in the expected environment or version
                             // This prevents the node from being visible outside the node manager
@@ -190,7 +202,7 @@ public class RemoteNodeState
                 Throwable.class,
                 t -> {
                     // Any failure results in the node being marked a GONE or INACTIVE to prevent work from being scheduled on it
-                    nodeState.set(t instanceof ConnectException ? GONE : INACTIVE);
+                    nodeState.set(isConnectionRefused(t) ? GONE : INACTIVE);
                     logWarning("Error fetching node state from %s: %s", infoUri, t.getMessage());
                     return false;
                 },
@@ -203,6 +215,12 @@ public class RemoteNodeState
         });
 
         return catching;
+    }
+
+    private static boolean isConnectionRefused(Throwable throwable)
+    {
+        // the response handler wraps the ConnectException in an UncheckedIOException
+        return getCausalChain(throwable).stream().anyMatch(ConnectException.class::isInstance);
     }
 
     private long millisSince(long startNanos)
