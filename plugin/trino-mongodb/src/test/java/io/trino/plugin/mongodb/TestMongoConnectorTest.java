@@ -1959,6 +1959,30 @@ public class TestMongoConnectorTest
     }
 
     @Test
+    void testListColumnsSkipsDeniedCollections()
+    {
+        String schema = "test_denied_columns_" + randomNameSuffix();
+        MongoDatabase database = client.getDatabase(schema);
+        executeExclusively(() -> {
+            try {
+                database.getCollection("visible_table").insertOne(new Document("x", 1));
+                database.getCollection("hidden_table").insertOne(new Document("x", 1));
+                getQueryRunner().getAccessControl().denyTables(schemaTableName -> !schemaTableName.getTableName().equals("hidden_table"));
+
+                assertQuery(
+                        "SELECT table_name, column_name FROM information_schema.columns WHERE table_catalog = 'mongodb' AND table_schema = '" + schema + "'",
+                        "VALUES ('visible_table', 'x')");
+                assertThat(database.getCollection("_schema").find(new Document("table", "visible_table")).first()).isNotNull();
+                assertThat(database.getCollection("_schema").find(new Document("table", "hidden_table")).first()).isNull();
+            }
+            finally {
+                getQueryRunner().getAccessControl().reset();
+                database.drop();
+            }
+        });
+    }
+
+    @Test
     @Override
     public void testProjectionPushdownReadsLessData()
     {
