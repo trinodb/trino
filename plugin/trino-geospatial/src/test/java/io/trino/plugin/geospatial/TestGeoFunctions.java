@@ -3216,6 +3216,14 @@ public class TestGeoFunctions
     }
 
     @Test
+    public void testAsTextEmptyMemberWithDimensionTag()
+    {
+        assertThat(assertions.function("ST_AsText", "ST_GeometryFromText('GEOMETRYCOLLECTION Z (POINT Z EMPTY, POINT Z (1 2 3))')"))
+                .hasType(VARCHAR)
+                .isEqualTo("GEOMETRYCOLLECTION Z (POINT Z EMPTY, POINT Z (1 2 3))");
+    }
+
+    @Test
     public void testGeometryDimensionalEditors()
     {
         assertThat(assertions.function("ST_AsEWKT", "ST_Force2D(ST_SetSRID(ST_GeometryFromText('POINT Z (1 2 3)'), 4326))"))
