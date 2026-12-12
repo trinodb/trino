@@ -31,6 +31,7 @@ import java.util.OptionalInt;
 import static com.google.common.base.Verify.verifyNotNull;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOfObjectArray;
+import static io.trino.geospatial.GeometryUtils.expandByDistance;
 import static io.trino.geospatial.GeometryUtils.normalizeSignedZeros;
 import static io.trino.geospatial.serde.JtsGeometrySerde.deserialize;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -52,6 +53,7 @@ public class SpatialRTreeBuilder
     private final OptionalInt radiusChannel;
     private final OptionalDouble constantRadius;
     private final OptionalInt partitionChannel;
+    private final boolean distanceJoin;
 
     private final STRtree rtree = new STRtree();
     private SpatialIndexSridState sridState = SpatialIndexSridState.EMPTY;
@@ -63,6 +65,7 @@ public class SpatialRTreeBuilder
         this.radiusChannel = requireNonNull(radiusChannel, "radiusChannel is null");
         this.constantRadius = requireNonNull(constantRadius, "constantRadius is null");
         this.partitionChannel = requireNonNull(partitionChannel, "partitionChannel is null");
+        this.distanceJoin = radiusChannel.isPresent() || constantRadius.isPresent();
     }
 
     /**
@@ -100,7 +103,8 @@ public class SpatialRTreeBuilder
                 radius = DOUBLE.getDouble(radiusBlock, pagePosition);
             }
 
-            if (radius < 0) {
+            // A NaN or negative radius matches no probe
+            if (Double.isNaN(radius) || radius < 0) {
                 continue;
             }
 
@@ -112,7 +116,10 @@ public class SpatialRTreeBuilder
             }
 
             Envelope geometryEnvelope = geometry.getEnvelopeInternal();
-            Envelope searchEnvelope = getSearchEnvelope(geometryEnvelope, radius);
+            Envelope searchEnvelope = geometryEnvelope;
+            if (distanceJoin) {
+                searchEnvelope = expandByDistance(geometryEnvelope, radius);
+            }
             GeometryWithPosition item = new GeometryWithPosition(geometry, geometryEnvelope, partition, startPosition + pagePosition);
             rtree.insert(searchEnvelope, item);
             itemsSizeInBytes += computeItemSizeInBytes(searchEnvelope, item);
@@ -134,18 +141,6 @@ public class SpatialRTreeBuilder
         // Computes and caches the bounds of every node on the build thread, so concurrent probes only read them
         root.getBounds();
         return new SpatialRTree(root, sridState, itemsSizeInBytes + computeNodesSizeInBytes(root));
-    }
-
-    private static Envelope getSearchEnvelope(Envelope envelope, double radius)
-    {
-        if (radius == 0.0) {
-            return envelope;
-        }
-        return new Envelope(
-                envelope.getMinX() - radius,
-                envelope.getMaxX() + radius,
-                envelope.getMinY() - radius,
-                envelope.getMaxY() + radius);
     }
 
     private static long computeItemSizeInBytes(Envelope searchEnvelope, GeometryWithPosition item)

@@ -97,6 +97,7 @@ import static io.trino.geospatial.GeometryType.MULTI_POINT;
 import static io.trino.geospatial.GeometryType.MULTI_POLYGON;
 import static io.trino.geospatial.GeometryType.POINT;
 import static io.trino.geospatial.GeometryType.POLYGON;
+import static io.trino.geospatial.GeometryUtils.expandByDistance;
 import static io.trino.geospatial.GeometryUtils.invalidInputGeometryException;
 import static io.trino.geospatial.GeometryUtils.jsonFromJtsGeometry;
 import static io.trino.geospatial.GeometryUtils.jtsGeometryFromJson;
@@ -2159,25 +2160,18 @@ public final class GeoFunctions
     @SqlType("array(integer)")
     public static Block spatialPartitions(@SqlType(StandardTypes.KDB_TREE) Object kdbTree, @SqlType(StandardTypes.GEOMETRY) Geometry geometry, @SqlType(DOUBLE) double distance)
     {
-        if (isNaN(distance)) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "distance is NaN");
-        }
-
-        if (isInfinite(distance)) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "distance is infinite");
-        }
-
-        if (distance < 0) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "distance is negative");
-        }
-
         Envelope envelope = geometry.getEnvelopeInternal();
         if (envelope.isNull()) {
             return null;
         }
 
-        Rectangle expandedEnvelope2D = new Rectangle(envelope.getMinX() - distance, envelope.getMinY() - distance, envelope.getMaxX() + distance, envelope.getMaxY() + distance);
-        return spatialPartitions((KdbTree) kdbTree, expandedEnvelope2D);
+        // No point is within a NaN or negative distance
+        if (isNaN(distance) || distance < 0) {
+            return EMPTY_ARRAY_OF_INTS;
+        }
+
+        Envelope expandedEnvelope = expandByDistance(envelope, distance);
+        return spatialPartitions((KdbTree) kdbTree, new Rectangle(expandedEnvelope.getMinX(), expandedEnvelope.getMinY(), expandedEnvelope.getMaxX(), expandedEnvelope.getMaxY()));
     }
 
     private static Block spatialPartitions(KdbTree kdbTree, Rectangle envelope)

@@ -401,6 +401,25 @@ public class TestSpatialJoins
                         "(VALUES (0, 0, '0_0', CAST(NULL AS DOUBLE)), (1, 0, '1_0', 0.5e0), (3, 0, '3_0', 0e0)) as b (x, y, name, r) " +
                         "WHERE ST_Distance(ST_Point(a.x, a.y), ST_Point(b.x, b.y)) <= b.r",
                 "VALUES ('1_0', '1_0'), ('3_0', '3_0')");
+
+        // NaN, negative and infinite radius
+        assertQuery(
+                session,
+                "SELECT a.name, b.name FROM (VALUES (0, 0, '0_0'), (1, 0, '1_0'), (3, 0, '3_0')) as a (x, y, name), " +
+                        "(VALUES (0, 0, '0_0', nan()), (1, 0, '1_0', -1e0), (3, 0, '3_0', infinity())) as b (x, y, name, r) " +
+                        "WHERE ST_Distance(ST_Point(a.x, a.y), ST_Point(b.x, b.y)) <= b.r",
+                "VALUES ('0_0', '3_0'), ('1_0', '3_0'), ('3_0', '3_0')");
+
+        // constant negative and infinite radius
+        assertQueryReturnsEmptyResult(
+                session,
+                "SELECT a.name, b.name FROM (VALUES (0, 0, '0_0'), (1, 0, '1_0')) as a (x, y, name), (VALUES (0, 0, '0_0'), (1, 0, '1_0')) as b (x, y, name) " +
+                        "WHERE ST_Distance(ST_Point(a.x, a.y), ST_Point(b.x, b.y)) <= -1e0");
+        assertQuery(
+                session,
+                "SELECT a.name, b.name FROM (VALUES (0, 0, '0_0'), (1, 0, '1_0')) as a (x, y, name), (VALUES (0, 0, '0_0'), (1, 0, '1_0')) as b (x, y, name) " +
+                        "WHERE ST_Distance(ST_Point(a.x, a.y), ST_Point(b.x, b.y)) <= infinity()",
+                "VALUES ('0_0', '0_0'), ('0_0', '1_0'), ('1_0', '0_0'), ('1_0', '1_0')");
     }
 
     @Test

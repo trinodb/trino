@@ -730,7 +730,9 @@ geometry is empty.
 
 Returns the IDs of spatial partitions whose extents intersect the
 two-dimensional envelope of the input geometry expanded by `distance`. Returns
-`NULL` if the input geometry is empty.
+`NULL` if the input geometry is empty. Returns an empty array if `distance` is
+negative or `NaN`. Returns the IDs of all partitions if `distance` is positive
+infinity.
 :::
 
 ## Bing tiles

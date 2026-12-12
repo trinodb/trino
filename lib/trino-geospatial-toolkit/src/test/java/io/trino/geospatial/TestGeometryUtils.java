@@ -15,6 +15,7 @@ package io.trino.geospatial;
 
 import io.trino.spi.TrinoException;
 import org.junit.jupiter.api.Test;
+import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.GeometryFactory;
 import org.locationtech.jts.geom.LinearRing;
@@ -27,6 +28,7 @@ import java.util.List;
 
 import static io.trino.geospatial.GeometryUtils.contains;
 import static io.trino.geospatial.GeometryUtils.estimateMemorySize;
+import static io.trino.geospatial.GeometryUtils.expandByDistance;
 import static io.trino.geospatial.GeometryUtils.invalidInputGeometryException;
 import static io.trino.geospatial.GeometryUtils.jsonFromJtsGeometry;
 import static io.trino.geospatial.GeometryUtils.normalizeSignedZeros;
@@ -208,6 +210,34 @@ final class TestGeometryUtils
             }
             return super.getFactory();
         }
+    }
+
+    @Test
+    void testExpandByDistance()
+    {
+        Envelope envelope = new Envelope(1.3, 1.3, -2, 5);
+
+        assertThat(expandByDistance(envelope, 0).contains(envelope)).isTrue();
+
+        assertThat(expandByDistance(new Envelope(-1e308, 1e308, -1e308, 1e308), 1e308))
+                .isEqualTo(new Envelope(-Double.MAX_VALUE, Double.MAX_VALUE, -Double.MAX_VALUE, Double.MAX_VALUE));
+        assertThat(expandByDistance(new Envelope(1e308, 1e308, -2, 5), Double.POSITIVE_INFINITY))
+                .isEqualTo(new Envelope(-Double.MAX_VALUE, Double.MAX_VALUE, -Double.MAX_VALUE, Double.MAX_VALUE));
+
+        // infinite ordinates clamp to the finite range and leave the other axis unwidened
+        Envelope infiniteX = expandByDistance(new Envelope(Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, 1, 1), 1.2);
+        assertThat(infiniteX.getMinX()).isEqualTo(Double.MAX_VALUE);
+        assertThat(infiniteX.getMaxX()).isEqualTo(Double.MAX_VALUE);
+        assertThat(infiniteX.getMinY()).isBetween(-0.21, -0.19);
+        assertThat(infiniteX.getMaxY()).isBetween(2.19, 2.21);
+        Envelope infiniteY = expandByDistance(new Envelope(-5, 5, Double.NEGATIVE_INFINITY, 1), 1.2);
+        assertThat(infiniteY.getMinX()).isBetween(-6.21, -6.19);
+        assertThat(infiniteY.getMaxX()).isBetween(6.19, 6.21);
+        assertThat(infiniteY.getMinY()).isEqualTo(-Double.MAX_VALUE);
+        assertThat(infiniteY.getMaxY()).isBetween(2.19, 2.21);
+
+        assertThatThrownBy(() -> expandByDistance(envelope, -1)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> expandByDistance(envelope, Double.NaN)).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

@@ -43,9 +43,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static java.lang.Math.clamp;
 import static java.util.stream.Collectors.joining;
 
 public final class GeometryUtils
@@ -151,6 +153,23 @@ public final class GeometryUtils
             return false;
         }
         return geometry.contains(tileGeometry);
+    }
+
+    /**
+     * Returns the envelope expanded by {@code distance} on every side.
+     */
+    public static Envelope expandByDistance(Envelope envelope, double distance)
+    {
+        checkArgument(distance >= 0, "distance is negative or NaN");
+        if (Double.isInfinite(distance)) {
+            return new Envelope(-Double.MAX_VALUE, Double.MAX_VALUE, -Double.MAX_VALUE, Double.MAX_VALUE);
+        }
+        // Finite bounds keep the envelope centre defined
+        return new Envelope(
+                clamp(envelope.getMinX() - distance, -Double.MAX_VALUE, Double.MAX_VALUE),
+                clamp(envelope.getMaxX() + distance, -Double.MAX_VALUE, Double.MAX_VALUE),
+                clamp(envelope.getMinY() - distance, -Double.MAX_VALUE, Double.MAX_VALUE),
+                clamp(envelope.getMaxY() + distance, -Double.MAX_VALUE, Double.MAX_VALUE));
     }
 
     public static boolean isPointOrRectangle(Geometry geometry, Envelope envelope)
