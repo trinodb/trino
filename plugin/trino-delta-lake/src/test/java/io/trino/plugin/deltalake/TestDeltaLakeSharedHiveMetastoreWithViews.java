@@ -18,7 +18,6 @@ import io.trino.plugin.hive.TestingHivePlugin;
 import io.trino.plugin.hive.containers.Hive3FlociDataLake;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
@@ -34,16 +33,15 @@ import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 public class TestDeltaLakeSharedHiveMetastoreWithViews
         extends AbstractTestQueryFramework
 {
-    private final String bucketName = "delta-lake-shared-hive-with-views-" + randomNameSuffix();
-    private Hive3FlociDataLake hiveFlociDataLake;
     private String schema;
 
     @Override
     protected QueryRunner createQueryRunner()
             throws Exception
     {
-        this.hiveFlociDataLake = closeAfterClass(new Hive3FlociDataLake(bucketName));
-        this.hiveFlociDataLake.start();
+        String bucketName = "delta-lake-shared-hive-with-views-" + randomNameSuffix();
+        Hive3FlociDataLake hiveFlociDataLake = closeAfterClass(new Hive3FlociDataLake(bucketName));
+        hiveFlociDataLake.start();
 
         QueryRunner queryRunner = DeltaLakeQueryRunner.builder()
                 .addMetastoreProperties(hiveFlociDataLake.getHiveHadoop())
@@ -75,15 +73,6 @@ public class TestDeltaLakeSharedHiveMetastoreWithViews
             closeAllSuppress(e, queryRunner);
             throw e;
         }
-    }
-
-    @AfterAll
-    public void cleanup()
-    {
-        assertQuerySucceeds("DROP TABLE IF EXISTS hive." + schema + ".hive_table");
-        hiveFlociDataLake.runOnHive("DROP VIEW IF EXISTS " + schema + ".hive_view");
-        assertQuerySucceeds("DROP TABLE IF EXISTS delta." + schema + ".delta_table");
-        assertQuerySucceeds("DROP SCHEMA IF EXISTS hive." + schema);
     }
 
     @Test
