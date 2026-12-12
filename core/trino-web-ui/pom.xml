@@ -16,8 +16,6 @@
     <properties>
         <frontend.package.goal>package</frontend.package.goal>
         <frontend.check.goal>verify</frontend.check.goal>
-        <!-- allow -DskipTests to also skip the frontend checks (lint, prettier, bun check, flow, licenses) -->
-        <skipTests>false</skipTests>
     </properties>
 
     <dependencies>
@@ -112,7 +110,6 @@
                         <configuration>
                             <arguments>run ${frontend.check.goal}</arguments>
                             <workingDirectory>src/main/resources/webapp-legacy/src</workingDirectory>
-                            <skip>${skipTests}</skip>
                         </configuration>
                     </execution>
                     <execution>
@@ -124,7 +121,6 @@
                         <configuration>
                             <arguments>run ${frontend.check.goal}</arguments>
                             <workingDirectory>src/main/resources/webapp</workingDirectory>
-                            <skip>${skipTests}</skip>
                         </configuration>
                     </execution>
                     <execution>
