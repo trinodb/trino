@@ -778,34 +778,34 @@ final class TestIcebergLocalConcurrentWrites
         String sourceTableName = "test_concurrent_merges_source_table_" + randomNameSuffix();
 
         // Helper table to simulate longer query time during MERGE
-        assertUpdate("CREATE TABLE " + sourceTableName + "  (a, part, string_rep)  AS SELECT *, format('a%spart%s', a, part) FROM " +
-                "(select * from UNNEST(SEQUENCE(1, 2000)) AS t(a)) CROSS JOIN (select * from UNNEST(SEQUENCE(1, 2000)) AS t(part))", 4000000);
-        assertUpdate("INSERT INTO " + sourceTableName + " VALUES (42, NULL, 'a42partNULL')", 1);
-
-        assertUpdate("CREATE TABLE " + tableName + " (a, part)  WITH (partitioning = ARRAY['part']) AS VALUES (1, 10), (11, 20), (21, 30), (31, 40), (41, NULL)", 5);
-        // Add more files in the partition 30
-        assertUpdate("INSERT INTO " + tableName + " VALUES (22, 30)", 1);
+        String blackholeTable = "blackhole_merge_" + randomNameSuffix();
         try {
+            assertUpdate("CREATE TABLE blackhole.default.%s (a INT) WITH (split_count = 1, pages_per_split = 1, rows_per_page = 1, page_processing_delay = '500ms')".formatted(blackholeTable));
+            assertUpdate("CREATE TABLE " + sourceTableName + " (a, part, string_rep) AS VALUES (12, 20, 'a12part20'), (42, NULL, 'a42partNULL')", 2);
+
+            assertUpdate("CREATE TABLE " + tableName + " (a, part)  WITH (partitioning = ARRAY['part']) AS VALUES (1, 10), (11, 20), (21, 30), (31, 40), (41, NULL)", 5);
+            // Add more files in the partition 30
+            assertUpdate("INSERT INTO " + tableName + " VALUES (22, 30)", 1);
             // merge data concurrently by using non-overlapping partition predicate
             executor.invokeAll(ImmutableList.<Callable<Void>>builder()
                             .add(() -> {
                                 barrier.await(10, SECONDS);
                                 getQueryRunner().execute(
                                         """
-                                        MERGE INTO %s t USING (select a, part from %s where string_rep LIKE '%%a12part20') AS s
+                                        MERGE INTO %s t USING (SELECT a, part FROM %s WHERE string_rep LIKE '%%a12part20' AND (SELECT count(*) FROM blackhole.default.%s) >= 0) AS s
                                         ON (FALSE)
                                         WHEN NOT MATCHED THEN INSERT (a, part) VALUES(s.a, s.part)
-                                        """.formatted(tableName, sourceTableName));
+                                        """.formatted(tableName, sourceTableName, blackholeTable));
                                 return null;
                             })
                             .add(() -> {
                                 barrier.await(10, SECONDS);
                                 getQueryRunner().execute(
                                         """
-                                        MERGE INTO %s t USING (select a, part from %s where string_rep LIKE '%%a42partNULL') AS s
+                                        MERGE INTO %s t USING (SELECT a, part FROM %s WHERE string_rep LIKE '%%a42partNULL' AND (SELECT count(*) FROM blackhole.default.%s) >= 0) AS s
                                         ON (FALSE)
                                         WHEN NOT MATCHED THEN INSERT (a, part) VALUES(s.a, s.part)
-                                        """.formatted(tableName, sourceTableName));
+                                        """.formatted(tableName, sourceTableName, blackholeTable));
                                 return null;
                             })
                             .add(() -> {
@@ -834,7 +834,9 @@ final class TestIcebergLocalConcurrentWrites
             assertThat(query("SELECT * FROM " + tableName)).matches("VALUES (1, 10), (11, 20), (12, 20), (32, 40), (41, NULL), (42, NULL)");
         }
         finally {
-            assertUpdate("DROP TABLE " + tableName);
+            assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            assertUpdate("DROP TABLE IF EXISTS " + sourceTableName);
+            assertUpdate("DROP TABLE IF EXISTS blackhole.default." + blackholeTable);
             executor.shutdownNow();
             assertThat(executor.awaitTermination(10, SECONDS)).isTrue();
         }
