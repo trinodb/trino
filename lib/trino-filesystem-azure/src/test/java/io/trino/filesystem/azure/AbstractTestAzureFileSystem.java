@@ -96,6 +96,18 @@ public abstract class AbstractTestAzureFileSystem
                 .build()), accountKind, false);
     }
 
+    // DefaultAzureCredential cannot be pointed at a custom authority host, so a client secret credential
+    // stands in for the credential chain. This still exercises the AzureAuthDefault code paths in the file system.
+    protected void initializeWithDefaultAuth(String account, String tenantId, String clientId, String clientSecret, AccountKind accountKind)
+            throws IOException
+    {
+        initialize(account, new AzureAuthDefault(oauthCredentialBuilder()
+                .tenantId(tenantId)
+                .clientId(clientId)
+                .clientSecret(clientSecret)
+                .build()), accountKind, false);
+    }
+
     protected ClientSecretCredentialBuilder oauthCredentialBuilder()
     {
         return new ClientSecretCredentialBuilder();
