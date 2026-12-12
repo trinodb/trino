@@ -26,6 +26,7 @@ import io.trino.spi.block.Block;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.values.ValuesWriter;
 import org.apache.parquet.column.values.dictionary.DictionaryValuesWriter;
+import org.apache.parquet.internal.column.columnindex.OffsetIndexBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -293,6 +294,70 @@ public class TestNestedColumnReader
         Block actual = readBlock(reader, 10, 10);
 
         format.assertBlock(values, actual);
+    }
+
+    @ParameterizedTest
+    @MethodSource("io.trino.parquet.reader.TestingColumnReader#readersWithPageVersions")
+    public <T> void testSkipPagesContinuingRows(DataPageVersion version, ColumnReaderFormat<T> format)
+            throws IOException
+    {
+        PrimitiveField field = createField(format, false, 1, 2);
+        ColumnReader reader = createColumnReader(field);
+        // The second page continues the last row of the first page, as in files that split rows between pages
+        ValuesWriter writer = format.getValuesWriter(version);
+        format.write(writer, new Integer[] {1, 2});
+        DataPage page1 = createDataPage(version, writer, field, new int[] {0, 0}, allDefined(2), 0);
+        T[] values2 = format.resetAndWrite(writer, new Integer[] {3, 4});
+        DataPage page2 = createDataPage(version, writer, field, new int[] {1, 0}, allDefined(2), 1);
+        T[] values3 = format.resetAndWrite(writer, new Integer[] {5});
+        DataPage page3 = createDataPage(version, writer, field, new int[] {0}, allDefined(1), 2);
+        // The first row index is the number of rows started before the page
+        OffsetIndexBuilder offsetIndex = OffsetIndexBuilder.getBuilder();
+        offsetIndex.add(0, 10, 0);
+        offsetIndex.add(10, 10, 2);
+        offsetIndex.add(20, 10, 3);
+        reader.setPageReader(getPageReaderMock(List.of(page1, page2, page3), null, offsetIndex::build, 4), Optional.empty());
+
+        // The first page is skipped, and the second page finishes the skipped row
+        reader.prepareNextRead(2);
+        Block row2 = readBlock(reader, 1, 1);
+        format.assertBlock(values2, row2, 1, 0, 1);
+        Block row3 = readBlock(reader, 1, 1);
+        format.assertBlock(values3, row3, 0, 0, 1);
+        assertThat(reader.getDataPageReadCount()).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @MethodSource("io.trino.parquet.reader.TestingColumnReader#readersWithPageVersions")
+    public <T> void testSkipRowSpanningThreePages(DataPageVersion version, ColumnReaderFormat<T> format)
+            throws IOException
+    {
+        PrimitiveField field = createField(format, false, 1, 2);
+        ColumnReader reader = createColumnReader(field);
+        // The second row spans all of the second page, which starts no row and cannot be skipped by its row count
+        ValuesWriter writer = format.getValuesWriter(version);
+        format.write(writer, new Integer[] {1, 2});
+        DataPage page1 = createDataPage(version, writer, field, new int[] {0, 0}, allDefined(2), 0);
+        format.resetAndWrite(writer, new Integer[] {3, 4});
+        DataPage page2 = createDataPage(version, writer, field, new int[] {1, 1}, allDefined(2), 1);
+        T[] values3 = format.resetAndWrite(writer, new Integer[] {5, 6});
+        DataPage page3 = createDataPage(version, writer, field, new int[] {1, 0}, allDefined(2), 2);
+        T[] values4 = format.resetAndWrite(writer, new Integer[] {7});
+        DataPage page4 = createDataPage(version, writer, field, new int[] {0}, allDefined(1), 3);
+        OffsetIndexBuilder offsetIndex = OffsetIndexBuilder.getBuilder();
+        offsetIndex.add(0, 10, 0);
+        offsetIndex.add(10, 10, 2);
+        offsetIndex.add(20, 10, 2);
+        offsetIndex.add(30, 10, 3);
+        reader.setPageReader(getPageReaderMock(List.of(page1, page2, page3, page4), null, offsetIndex::build, 4), Optional.empty());
+
+        reader.prepareNextRead(2);
+        Block row2 = readBlock(reader, 1, 1);
+        format.assertBlock(values3, row2, 1, 0, 1);
+        Block row3 = readBlock(reader, 1, 1);
+        format.assertBlock(values4, row3, 0, 0, 1);
+        // Only the first page is skipped
+        assertThat(reader.getDataPageReadCount()).isEqualTo(3);
     }
 
     private static int[] allDefined(int count)

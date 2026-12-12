@@ -24,6 +24,7 @@ import io.airlift.units.DataSize;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.parquet.reader.ChunkedInputStream;
+import jakarta.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -31,6 +32,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Optional;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
@@ -50,6 +52,10 @@ public abstract class AbstractParquetDataSource
     private final ParquetReaderOptions options;
     private long readTimeNanos;
     private long readBytes;
+    // The first read of the tail of the file that fits in the configured footer read size. It is usually larger than the footer,
+    // so it holds the indexes stored before it too. It is not accounted in query memory, so the reader releases it after planning its reads
+    @Nullable
+    private Slice tail;
 
     protected AbstractParquetDataSource(ParquetDataSourceId id, long estimatedSize, ParquetReaderOptions options)
     {
@@ -103,7 +109,29 @@ public abstract class AbstractParquetDataSource
         readTimeNanos += System.nanoTime() - start;
         readBytes += tailSlice.length();
 
+        if (tail == null && tailSlice.length() <= options.getFooterReadSize().toBytes()) {
+            tail = tailSlice;
+        }
         return tailSlice;
+    }
+
+    @Override
+    public void releaseBufferedSlices()
+    {
+        tail = null;
+    }
+
+    @Override
+    public Optional<Slice> findBufferedSlice(long position, int length)
+    {
+        if (tail == null) {
+            return Optional.empty();
+        }
+        long tailPosition = estimatedSize - tail.length();
+        if (position < tailPosition || position + length > estimatedSize) {
+            return Optional.empty();
+        }
+        return Optional.of(tail.slice(toIntExact(position - tailPosition), length));
     }
 
     @Override

@@ -83,8 +83,12 @@ import org.apache.parquet.format.PageLocation;
 import org.apache.parquet.format.PageType;
 import org.apache.parquet.format.RowGroup;
 import org.apache.parquet.format.Util;
+import org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
+import org.apache.parquet.io.LocalInputFile;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
@@ -92,6 +96,7 @@ import org.apache.parquet.schema.Types;
 import org.assertj.core.data.Percentage;
 import org.joda.time.DateTimeZone;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -102,6 +107,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.math.BigInteger;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -289,6 +296,48 @@ public class TestParquetWriter
             assertThat(offsets.getPageCount()).isEqualTo(3);
             assertThat(offsets.getFirstRowIndex(1)).isEqualTo(100);
             assertThat(offsets.getFirstRowIndex(2)).isEqualTo(200);
+        }
+    }
+
+    @Test
+    public void testOffsetIndexIsReadableByParquetJava(@TempDir Path directory)
+            throws IOException
+    {
+        Page input = new Page(
+                new LongArrayBlock(100, Optional.empty(), LongStream.range(0, 100).toArray()),
+                ArrayBlock.fromElementBlock(
+                        100,
+                        Optional.empty(),
+                        IntStream.rangeClosed(0, 100).map(row -> row * 2).toArray(),
+                        new LongArrayBlock(200, Optional.empty(), new long[200])));
+        Path file = directory.resolve("trino.parquet");
+        Files.write(file, writeParquetFile(
+                ParquetWriterOptions.builder()
+                        .setMaxPageValueCount(100)
+                        .setBatchSize(10)
+                        .setMaxRowGroupRowCount(300)
+                        .build(),
+                ImmutableList.of(BIGINT, new ArrayType(BIGINT)),
+                ImmutableList.of("id", "values"),
+                Collections.nCopies(7, input)).getBytes());
+
+        try (ParquetFileReader reader = ParquetFileReader.open(new LocalInputFile(file))) {
+            assertThat(reader.getRecordCount()).isEqualTo(700);
+            assertThat(reader.getRowGroups().size()).isGreaterThan(1);
+            for (BlockMetaData block : reader.getRowGroups()) {
+                for (ColumnChunkMetaData column : block.getColumns()) {
+                    OffsetIndex offsetIndex = reader.readOffsetIndex(column);
+                    assertThat(offsetIndex).isNotNull();
+                    assertThat(offsetIndex.getPageCount()).isGreaterThanOrEqualTo(toIntExact((block.getRowCount() + 99) / 100));
+                    assertThat(offsetIndex.getOffset(0)).isEqualTo(column.getFirstDataPageOffset());
+                    assertThat(offsetIndex.getFirstRowIndex(0)).isEqualTo(0);
+                    for (int page = 1; page < offsetIndex.getPageCount(); page++) {
+                        assertThat(offsetIndex.getFirstRowIndex(page)).isGreaterThan(offsetIndex.getFirstRowIndex(page - 1));
+                        // the size of a page includes its header
+                        assertThat(offsetIndex.getOffset(page)).isEqualTo(offsetIndex.getOffset(page - 1) + offsetIndex.getCompressedPageSize(page - 1));
+                    }
+                }
+            }
         }
     }
 

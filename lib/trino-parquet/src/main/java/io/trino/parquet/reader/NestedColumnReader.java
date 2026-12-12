@@ -35,12 +35,14 @@ import io.trino.spi.block.RunLengthEncodedBlock;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.OptionalLong;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.parquet.ParquetEncoding.RLE;
 import static io.trino.parquet.ParquetReaderUtils.castToByte;
+import static io.trino.parquet.reader.flat.RowRangesIterator.ALL_ROW_RANGES_ITERATOR;
 import static io.trino.spi.block.Bitmap.allocateWords;
 import static io.trino.spi.block.Bitmap.isSet;
 import static io.trino.spi.block.Bitmap.set;
@@ -131,6 +133,12 @@ public class NestedColumnReader<BufferType>
     public boolean hasPageReader()
     {
         return pageReader != null;
+    }
+
+    @Override
+    public int getDataPageReadCount()
+    {
+        return pageReader == null ? 0 : pageReader.getDataPageReadCount();
     }
 
     @Override
@@ -287,6 +295,7 @@ public class NestedColumnReader<BufferType>
         int remainingInBatch = readOffset;
         while (remainingInBatch > 0) {
             if (remainingPageValueCount == 0) {
+                remainingInBatch = skipWholePages(remainingInBatch);
                 if (!readNextPage()) {
                     break;
                 }
@@ -312,6 +321,45 @@ public class NestedColumnReader<BufferType>
             int seek = rowRanges.seekForward(valueCount.rows + (pageLastRowUnfinished ? 1 : 0));
             remainingInBatch -= seek - (pageLastRowUnfinished ? 1 : 0);
         }
+    }
+
+    /**
+     * Skips the pages that are entirely covered by the rows to skip without decompressing them,
+     * using the number of rows that start in each page from the offset index. This holds also for pages
+     * that continue the last row of the previous page.
+     * The last row of a skipped page stays pending, as the next page may continue it. The regular seek finishes it
+     * when it starts the next page. A page is skipped only if at least one more row has to be skipped afterwards.
+     *
+     * @return The number of rows that are still to be skipped
+     */
+    private int skipWholePages(int remainingInBatch)
+    {
+        if (rowRanges != ALL_ROW_RANGES_ITERATOR) {
+            return remainingInBatch;
+        }
+        boolean skippedPages = false;
+        while (remainingInBatch > 0) {
+            OptionalLong pageRowCount = pageReader.getNextPageRowCount();
+            if (pageRowCount.isEmpty()) {
+                break;
+            }
+            // The unfinished row of the previous page is finished by the first row that starts in this page,
+            // so the rows finished by this page are the rows started in it. Without a pending row the first page
+            // finishes one row less. The last row of this page stays pending until the next page starts.
+            long finishedRows = pageLastRowUnfinished ? pageRowCount.orElseThrow() : pageRowCount.orElseThrow() - 1;
+            if (finishedRows >= remainingInBatch) {
+                break;
+            }
+            pageReader.skipNextPage();
+            skippedPages = true;
+            remainingInBatch -= toIntExact(finishedRows);
+            pageLastRowUnfinished = true;
+            pageLastRowSkipped = true;
+        }
+        if (skippedPages) {
+            updateMemoryUsage();
+        }
+        return remainingInBatch;
     }
 
     private int readDefinitionLevels(IntegersBuffer outputDefinitionLevels, int[] definitionLevels)
@@ -538,10 +586,15 @@ public class NestedColumnReader<BufferType>
         remainingPageValueCount = pageValueCount;
         rowRanges.resetForNewPage(page.getFirstRowIndex());
 
+        updateMemoryUsage();
+        return true;
+    }
+
+    private void updateMemoryUsage()
+    {
         long dictionarySizeInBytes = dictionaryDecoder == null ? 0 : dictionaryDecoder.getRetainedSizeInBytes();
         long repetitionBufferSizeInBytes = sizeOf(repetitionBuffer);
         memoryContext.setBytes(dictionarySizeInBytes + repetitionBufferSizeInBytes + pageReader.getRetainedPageBytes());
-        return true;
     }
 
     @VisibleForTesting

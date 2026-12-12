@@ -39,6 +39,7 @@ import java.io.UncheckedIOException;
 import java.util.Iterator;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -54,6 +55,9 @@ public final class ParquetColumnChunkIterator
     private final ColumnChunkMetadata metadata;
     private final ChunkedInputStream input;
     private final OffsetIndex offsetIndex;
+    // The offset index of the whole column chunk, used to find the pages to skip. Null disables skipping
+    @Nullable
+    private final Supplier<OffsetIndex> columnChunkOffsetIndexLoader;
     private final Optional<ColumnDecryptionContext> decryptionContext;
     private final long maxPageReadSizeInBytes;
 
@@ -62,6 +66,12 @@ public final class ParquetColumnChunkIterator
 
     private byte[] dataPageHeaderAad;
     private boolean dictionaryWasRead;
+    // Set once a page was skipped based on this offset index, the number of values in the remaining pages is no longer known then
+    @Nullable
+    private OffsetIndex skippedPagesOffsetIndex;
+    // Position of the next page after pages were skipped, the input is moved there only when the page is read,
+    // so that consecutive pages are skipped with a single move, and the chunks they cover are not read
+    private long nextPageOffset = -1;
 
     public ParquetColumnChunkIterator(
             ParquetDataSourceId dataSourceId,
@@ -70,6 +80,7 @@ public final class ParquetColumnChunkIterator
             ColumnChunkMetadata metadata,
             ChunkedInputStream input,
             @Nullable OffsetIndex offsetIndex,
+            @Nullable Supplier<OffsetIndex> columnChunkOffsetIndexLoader,
             Optional<ColumnDecryptionContext> decryptionContext,
             long maxPageReadSizeInBytes)
     {
@@ -79,6 +90,7 @@ public final class ParquetColumnChunkIterator
         this.metadata = requireNonNull(metadata, "metadata is null");
         this.input = requireNonNull(input, "input is null");
         this.offsetIndex = offsetIndex;
+        this.columnChunkOffsetIndexLoader = columnChunkOffsetIndexLoader;
         this.decryptionContext = requireNonNull(decryptionContext, "decryptionContext is null");
         checkArgument(maxPageReadSizeInBytes > 0, "maxPageReadSizeInBytes must be positive");
         this.maxPageReadSizeInBytes = maxPageReadSizeInBytes;
@@ -96,6 +108,10 @@ public final class ParquetColumnChunkIterator
         checkState(hasNext(), "No more data left to read in column (%s), metadata (%s), valueCount %s, dataPageCount %s", descriptor, metadata, valueCount, dataPageCount);
 
         try {
+            if (nextPageOffset >= 0) {
+                input.skipTo(nextPageOffset);
+                nextPageOffset = -1;
+            }
             byte[] pageHeaderAAD = null;
             if (decryptionContext.isPresent()) {
                 if (!dictionaryWasRead && metadata.hasDictionaryPage()) {
@@ -146,6 +162,38 @@ public final class ParquetColumnChunkIterator
         }
     }
 
+    public int getNextDataPageIndex()
+    {
+        return dataPageCount;
+    }
+
+    /**
+     * Skips the next data page without reading it, using the location of the page after it from the offset index.
+     * The chunks of the column chunk which are covered by the skipped pages are not read.
+     *
+     * @return false if the page was not skipped as there is no usable offset index
+     */
+    public boolean skipDataPage()
+    {
+        if (columnChunkOffsetIndexLoader == null) {
+            return false;
+        }
+        OffsetIndex columnChunkOffsetIndex = columnChunkOffsetIndexLoader.get();
+        if (columnChunkOffsetIndex == null) {
+            return false;
+        }
+        checkState(decryptionContext.isEmpty(), "Pages of encrypted column (%s) cannot be skipped", descriptor);
+        checkState(dictionaryWasRead || !metadata.hasDictionaryPage(), "Dictionary page of column (%s) has to be read before data pages", descriptor);
+        checkState(hasNext(), "No more data left to skip in column (%s)", descriptor);
+        int nextPageIndex = dataPageCount + 1;
+        if (nextPageIndex < columnChunkOffsetIndex.getPageCount()) {
+            nextPageOffset = columnChunkOffsetIndex.getOffset(nextPageIndex);
+        }
+        dataPageCount = nextPageIndex;
+        skippedPagesOffsetIndex = columnChunkOffsetIndex;
+        return true;
+    }
+
     private byte[] getPageHeaderAAD()
     {
         checkState(decryptionContext.isPresent());
@@ -183,6 +231,9 @@ public final class ParquetColumnChunkIterator
 
     private boolean hasMorePages(long valuesCountReadSoFar, int dataPageCountReadSoFar)
     {
+        if (skippedPagesOffsetIndex != null) {
+            return dataPageCountReadSoFar < skippedPagesOffsetIndex.getPageCount();
+        }
         if (offsetIndex == null) {
             return valuesCountReadSoFar < metadata.getValueCount();
         }
