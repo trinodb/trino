@@ -22,6 +22,7 @@ import io.trino.spi.type.Type;
 import java.util.Iterator;
 import java.util.List;
 
+import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static java.util.Objects.requireNonNull;
 
 public class PagesIndexPageSorter
@@ -40,7 +41,7 @@ public class PagesIndexPageSorter
     {
         PagesIndex pagesIndex = pagesIndexFactory.newPagesIndex(types, expectedPositions);
         pages.forEach(pagesIndex::addPage);
-        pagesIndex.sort(sortChannels, sortOrders);
+        pagesIndex.sort(sortChannels, sortOrders, newSimpleAggregatedMemoryContext().newLocalMemoryContext(PagesIndexPageSorter.class.getSimpleName()));
 
         return pagesIndex.getSortedPages();
     }

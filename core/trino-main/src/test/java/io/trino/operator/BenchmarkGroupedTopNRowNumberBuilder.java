@@ -75,7 +75,7 @@ public class BenchmarkGroupedTopNRowNumberBuilder
         @Param("100")
         private int addPageCalls = 1;
 
-        private PageWithPositionComparator comparator;
+        private PageOrdering ordering;
         private Page page;
 
         @Setup
@@ -87,13 +87,13 @@ public class BenchmarkGroupedTopNRowNumberBuilder
                     .map(types::get)
                     .collect(toImmutableList());
             List<SortOrder> sortOrders = ImmutableList.of(DESC_NULLS_LAST, ASC_NULLS_FIRST);
-            comparator = orderingCompiler.compilePageWithPositionComparator(sortTypes, sortColumns, sortOrders);
+            ordering = orderingCompiler.compilePageOrdering(sortTypes, sortColumns, sortOrders);
             page = createInputPage(positions, types);
         }
 
         public GroupedTopNRowNumberBuilder newTopNRowNumberBuilder()
         {
-            return new GroupedTopNRowNumberBuilder(types, comparator, topN, false, new int[0], new CyclingGroupByHash(groupCount));
+            return new GroupedTopNRowNumberBuilder(types, ordering, topN, false, new int[0], new CyclingGroupByHash(groupCount));
         }
 
         public Page getPage()

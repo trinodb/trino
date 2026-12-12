@@ -74,6 +74,10 @@ public final class TypeOperatorDeclaration
     private final Collection<OperatorMethodHandle> comparisonUnorderedFirstOperators;
     private final Collection<OperatorMethodHandle> lessThanOperators;
     private final Collection<OperatorMethodHandle> lessThanOrEqualOperators;
+    private final Collection<OperatorMethodHandle> sortKeyPrefixUnorderedLastOperators;
+    private final Collection<OperatorMethodHandle> sortKeyPrefixUnorderedFirstOperators;
+    private final boolean sortKeyPrefixExact;
+    private final int sortKeyPrefixBits;
 
     private TypeOperatorDeclaration(
             Collection<OperatorMethodHandle> readValueOperators,
@@ -85,7 +89,11 @@ public final class TypeOperatorDeclaration
             Collection<OperatorMethodHandle> comparisonUnorderedLastOperators,
             Collection<OperatorMethodHandle> comparisonUnorderedFirstOperators,
             Collection<OperatorMethodHandle> lessThanOperators,
-            Collection<OperatorMethodHandle> lessThanOrEqualOperators)
+            Collection<OperatorMethodHandle> lessThanOrEqualOperators,
+            Collection<OperatorMethodHandle> sortKeyPrefixUnorderedLastOperators,
+            Collection<OperatorMethodHandle> sortKeyPrefixUnorderedFirstOperators,
+            boolean sortKeyPrefixExact,
+            int sortKeyPrefixBits)
     {
         this.readValueOperators = List.copyOf(requireNonNull(readValueOperators, "readValueOperators is null"));
         this.equalOperators = List.copyOf(requireNonNull(equalOperators, "equalOperators is null"));
@@ -97,6 +105,10 @@ public final class TypeOperatorDeclaration
         this.comparisonUnorderedFirstOperators = List.copyOf(requireNonNull(comparisonUnorderedFirstOperators, "comparisonUnorderedFirstOperators is null"));
         this.lessThanOperators = List.copyOf(requireNonNull(lessThanOperators, "lessThanOperators is null"));
         this.lessThanOrEqualOperators = List.copyOf(requireNonNull(lessThanOrEqualOperators, "lessThanOrEqualOperators is null"));
+        this.sortKeyPrefixUnorderedLastOperators = List.copyOf(requireNonNull(sortKeyPrefixUnorderedLastOperators, "sortKeyPrefixUnorderedLastOperators is null"));
+        this.sortKeyPrefixUnorderedFirstOperators = List.copyOf(requireNonNull(sortKeyPrefixUnorderedFirstOperators, "sortKeyPrefixUnorderedFirstOperators is null"));
+        this.sortKeyPrefixExact = sortKeyPrefixExact;
+        this.sortKeyPrefixBits = sortKeyPrefixBits;
     }
 
     public boolean isComparable()
@@ -159,6 +171,36 @@ public final class TypeOperatorDeclaration
         return lessThanOrEqualOperators;
     }
 
+    public Collection<OperatorMethodHandle> getSortKeyPrefixUnorderedLastOperators()
+    {
+        return sortKeyPrefixUnorderedLastOperators;
+    }
+
+    public Collection<OperatorMethodHandle> getSortKeyPrefixUnorderedFirstOperators()
+    {
+        return sortKeyPrefixUnorderedFirstOperators;
+    }
+
+    /**
+     * Whether equal sort key prefixes imply that the values are equal under the corresponding
+     * comparison operator. When false, the sort key prefix is only a prefix and equal keys must be
+     * resolved with a full comparison.
+     */
+    public boolean isSortKeyPrefixExact()
+    {
+        return sortKeyPrefixExact;
+    }
+
+    /**
+     * Number of high bits of the sort key prefix that carry information; the remaining low bits
+     * are always zero. Narrow types declare fewer bits so that multiple sort channels can be
+     * packed into a single 64-bit prefix.
+     */
+    public int getSortKeyPrefixBits()
+    {
+        return sortKeyPrefixBits;
+    }
+
     public static Builder builder(Class<?> typeJavaType)
     {
         return new Builder(typeJavaType);
@@ -185,6 +227,10 @@ public final class TypeOperatorDeclaration
         private final Collection<OperatorMethodHandle> comparisonUnorderedFirstOperators = new ArrayList<>();
         private final Collection<OperatorMethodHandle> lessThanOperators = new ArrayList<>();
         private final Collection<OperatorMethodHandle> lessThanOrEqualOperators = new ArrayList<>();
+        private final Collection<OperatorMethodHandle> sortKeyPrefixUnorderedLastOperators = new ArrayList<>();
+        private final Collection<OperatorMethodHandle> sortKeyPrefixUnorderedFirstOperators = new ArrayList<>();
+        private boolean sortKeyPrefixExact;
+        private int sortKeyPrefixBits = 64;
 
         private Builder(Class<?> typeJavaType)
         {
@@ -204,6 +250,10 @@ public final class TypeOperatorDeclaration
             operatorDeclaration.getComparisonUnorderedFirstOperators().forEach(this::addComparisonUnorderedFirstOperator);
             operatorDeclaration.getLessThanOperators().forEach(this::addLessThanOperator);
             operatorDeclaration.getLessThanOrEqualOperators().forEach(this::addLessThanOrEqualOperator);
+            operatorDeclaration.getSortKeyPrefixUnorderedLastOperators().forEach(this::addSortKeyPrefixUnorderedLastOperator);
+            operatorDeclaration.getSortKeyPrefixUnorderedFirstOperators().forEach(this::addSortKeyPrefixUnorderedFirstOperator);
+            sortKeyPrefixExact |= operatorDeclaration.isSortKeyPrefixExact();
+            sortKeyPrefixBits = Math.min(sortKeyPrefixBits, operatorDeclaration.getSortKeyPrefixBits());
             return this;
         }
 
@@ -367,6 +417,56 @@ public final class TypeOperatorDeclaration
             return this;
         }
 
+        /**
+         * Adds a {@link OperatorType#SORT_KEY_PREFIX_UNORDERED_LAST} operator for this type.
+         * <p>
+         * A type declaring only one comparison flavor may declare only one sort key prefix flavor,
+         * which is reused for both unordered placements. A type declaring both comparison flavors
+         * must declare both sort key prefix flavors.
+         */
+        public Builder addSortKeyPrefixUnorderedLastOperator(OperatorMethodHandle sortKeyPrefixOperator)
+        {
+            verifyMethodHandleSignature(1, long.class, sortKeyPrefixOperator);
+            this.sortKeyPrefixUnorderedLastOperators.add(sortKeyPrefixOperator);
+            return this;
+        }
+
+        /**
+         * Adds a {@link OperatorType#SORT_KEY_PREFIX_UNORDERED_FIRST} operator for this type.
+         * <p>
+         * A type declaring only one comparison flavor may declare only one sort key prefix flavor,
+         * which is reused for both unordered placements. A type declaring both comparison flavors
+         * must declare both sort key prefix flavors.
+         */
+        public Builder addSortKeyPrefixUnorderedFirstOperator(OperatorMethodHandle sortKeyPrefixOperator)
+        {
+            verifyMethodHandleSignature(1, long.class, sortKeyPrefixOperator);
+            this.sortKeyPrefixUnorderedFirstOperators.add(sortKeyPrefixOperator);
+            return this;
+        }
+
+        /**
+         * Declares whether equal sort key prefixes imply equal values under the type's comparison
+         * operator. Requires at least one sort key prefix operator to be declared.
+         */
+        public Builder sortKeyPrefixExact(boolean sortKeyPrefixExact)
+        {
+            this.sortKeyPrefixExact = sortKeyPrefixExact;
+            return this;
+        }
+
+        /**
+         * Declares how many leading (most-significant) bits of the 64-bit sort key prefix carry
+         * information; remaining low bits must be zero. A value other than the default (64)
+         * requires at least one sort key prefix operator to be declared.
+         */
+        public Builder sortKeyPrefixBits(int sortKeyPrefixBits)
+        {
+            checkArgument(sortKeyPrefixBits >= 1 && sortKeyPrefixBits <= 64, "sortKeyPrefixBits must be between 1 and 64, but is %s", sortKeyPrefixBits);
+            this.sortKeyPrefixBits = sortKeyPrefixBits;
+            return this;
+        }
+
         public Builder addOperators(Class<?> operatorsClass, Lookup lookup)
         {
             boolean addedOperator = false;
@@ -418,6 +518,12 @@ public final class TypeOperatorDeclaration
                             methodHandle));
                     case LESS_THAN_OR_EQUAL -> addLessThanOrEqualOperator(new OperatorMethodHandle(
                             parseInvocationConvention(operatorType, typeJavaType, method, boolean.class),
+                            methodHandle));
+                    case SORT_KEY_PREFIX_UNORDERED_LAST -> addSortKeyPrefixUnorderedLastOperator(new OperatorMethodHandle(
+                            parseInvocationConvention(operatorType, typeJavaType, method, long.class),
+                            methodHandle));
+                    case SORT_KEY_PREFIX_UNORDERED_FIRST -> addSortKeyPrefixUnorderedFirstOperator(new OperatorMethodHandle(
+                            parseInvocationConvention(operatorType, typeJavaType, method, long.class),
                             methodHandle));
                     default -> throw new IllegalArgumentException(operatorType + " operator is not supported: " + method);
                 }
@@ -671,6 +777,21 @@ public final class TypeOperatorDeclaration
                 if (!lessThanOrEqualOperators.isEmpty()) {
                     throw new IllegalStateException("Less-than-or-equals operators can not be supplied when comparison operators are not supplied");
                 }
+                if (!sortKeyPrefixUnorderedLastOperators.isEmpty() || !sortKeyPrefixUnorderedFirstOperators.isEmpty()) {
+                    throw new IllegalStateException("Sort key prefix operators cannot be supplied when comparison operators are not supplied");
+                }
+            }
+            if (sortKeyPrefixUnorderedLastOperators.isEmpty() && sortKeyPrefixUnorderedFirstOperators.isEmpty()) {
+                if (sortKeyPrefixExact) {
+                    throw new IllegalStateException("Sort key prefixes cannot be declared exact when sort key prefix operators are not supplied");
+                }
+                if (sortKeyPrefixBits != 64) {
+                    throw new IllegalStateException("A non-default bit count requires prefix operators");
+                }
+            }
+            else if (!comparisonUnorderedLastOperators.isEmpty() && !comparisonUnorderedFirstOperators.isEmpty()
+                    && (sortKeyPrefixUnorderedLastOperators.isEmpty() || sortKeyPrefixUnorderedFirstOperators.isEmpty())) {
+                throw new IllegalStateException("Both sort key prefix flavors must be supplied when both comparison flavors are supplied");
             }
 
             return new TypeOperatorDeclaration(
@@ -683,7 +804,11 @@ public final class TypeOperatorDeclaration
                     comparisonUnorderedLastOperators,
                     comparisonUnorderedFirstOperators,
                     lessThanOperators,
-                    lessThanOrEqualOperators);
+                    lessThanOrEqualOperators,
+                    sortKeyPrefixUnorderedLastOperators,
+                    sortKeyPrefixUnorderedFirstOperators,
+                    sortKeyPrefixExact,
+                    sortKeyPrefixBits);
         }
     }
 }

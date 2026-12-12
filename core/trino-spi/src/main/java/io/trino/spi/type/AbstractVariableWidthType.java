@@ -38,8 +38,10 @@ import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.spi.function.OperatorType.COMPARISON_UNORDERED_LAST;
 import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.function.OperatorType.READ_VALUE;
+import static io.trino.spi.function.OperatorType.SORT_KEY_PREFIX_UNORDERED_LAST;
 import static io.trino.spi.function.OperatorType.XX_HASH_64;
 import static io.trino.spi.type.TypeOperatorDeclaration.extractOperatorDeclaration;
+import static java.lang.Long.reverseBytes;
 import static java.lang.Math.min;
 import static java.lang.invoke.MethodHandles.lookup;
 
@@ -441,5 +443,33 @@ public abstract class AbstractVariableWidthType
 
             return left.compareTo(0, left.length(), rightRawSlice, rightRawSliceOffset, rightLength);
         }
+
+        @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_LAST)
+        private static long sortKeyPrefixOperator(Slice value)
+        {
+            return sortKeyPrefix(value, 0, value.length(), 0L);
+        }
+
+        @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_LAST)
+        private static long sortKeyPrefixOperator(@BlockPosition VariableWidthBlock block, @BlockIndex int position)
+        {
+            return sortKeyPrefix(block.getRawSlice(), block.getRawSliceOffset(position), block.getSliceLength(position), 0L);
+        }
+    }
+
+    static long sortKeyPrefix(Slice slice, int offset, int length, long padWord)
+    {
+        if (length >= Long.BYTES) {
+            return reverseBytes(slice.getLong(offset));
+        }
+        long key = 0;
+        for (int i = 0; i < length; i++) {
+            key = (key << 8) | (slice.getByte(offset + i) & 0xFF);
+        }
+        int remainingBits = Byte.SIZE * (Long.BYTES - length);
+        if (remainingBits == Long.SIZE) {
+            return padWord;
+        }
+        return (key << remainingBits) | (padWord >>> (Long.SIZE - remainingBits));
     }
 }

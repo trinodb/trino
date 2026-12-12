@@ -75,7 +75,7 @@ public class BenchmarkGroupedTopNRankBuilder
         private int addPageCalls = 100;
 
         private List<Type> types;
-        private PageWithPositionComparator comparator;
+        private PageOrdering ordering;
         private PageWithPositionEqualsAndHash equalsAndHash;
         private Page page;
 
@@ -91,7 +91,7 @@ public class BenchmarkGroupedTopNRankBuilder
                     .map(types::get)
                     .collect(toImmutableList());
 
-            comparator = orderingCompiler.compilePageWithPositionComparator(
+            ordering = orderingCompiler.compilePageOrdering(
                     sortTypes,
                     sortChannels,
                     ImmutableList.of(DESC_NULLS_LAST, ASC_NULLS_FIRST));
@@ -105,7 +105,7 @@ public class BenchmarkGroupedTopNRankBuilder
 
         public GroupedTopNBuilder newTopNBuilder()
         {
-            return new GroupedTopNRankBuilder(types, comparator, equalsAndHash, topN, true, new int[0], new CyclingGroupByHash(groupCount));
+            return new GroupedTopNRankBuilder(types, ordering, equalsAndHash, topN, true, new int[0], new CyclingGroupByHash(groupCount));
         }
 
         public Page getPage()
