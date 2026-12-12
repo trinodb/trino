@@ -129,7 +129,7 @@ public class NodeStateManager
     DRAINING --> DRAINED
     DRAINING --> SHUTTING_DOWN : gracefulShutdown
     DRAINED --> ACTIVE: reactivate
-    DRAINED --> SHUTTING_DOWN : terminate
+    DRAINED --> SHUTTING_DOWN : terminate, or wait for active tasks
     SHUTTING_DOWN --> [*]
     @enduml
 
@@ -157,7 +157,12 @@ public class NodeStateManager
                 }
                 VersionedState shuttingDown = currState.toShuttingDown();
                 if (currState.state() == DRAINED && nodeState.compareAndSetVersion(currState, shuttingDown)) {
-                    requestTerminate();
+                    if (getActiveTasks().isEmpty()) {
+                        requestTerminate();
+                    }
+                    else {
+                        requestShutdownAfterActiveTasks(shuttingDown);
+                    }
                     return;
                 }
                 nodeState.setVersion(shuttingDown);
@@ -195,6 +200,13 @@ public class NodeStateManager
         log.info("Immediate Shutdown requested");
 
         shutdownHandler.schedule(this::terminate, 0, MILLISECONDS);
+    }
+
+    private void requestShutdownAfterActiveTasks(VersionedState expectedState)
+    {
+        log.info("Shutdown requested, waiting for active tasks to finish on the drained node");
+
+        shutdownHandler.schedule(() -> shutdown(expectedState), 0, MILLISECONDS);
     }
 
     private void requestGracefulShutdown()
