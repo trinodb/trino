@@ -811,17 +811,37 @@ class StatementAnalyzer
             Query query = parseView(view.getOriginalSql(), name, refreshMaterializedView);
             Scope queryScope = process(query, scope);
 
+            Collection<Field> queryFields = queryScope.getRelationType().getVisibleFields();
+            if (view.getColumns().size() != queryFields.size()) {
+                throw semanticException(
+                        VIEW_IS_STALE,
+                        refreshMaterializedView,
+                        "View '%s' is stale or in invalid state: stored view column count (%s) does not match column count derived from the view query analysis (%s)",
+                        name,
+                        view.getColumns().size(),
+                        queryFields.size());
+            }
+
             // verify the insert destination columns match the query
             TableHandle targetTableHandle = metadata.getTableHandle(session, targetTable)
                     .orElseThrow(() -> semanticException(TABLE_NOT_FOUND, refreshMaterializedView, "Table '%s' does not exist", targetTable));
-
-            analysis.setSkipMaterializedViewRefresh(metadata.getMaterializedViewFreshness(session, name, false).getFreshness() == FRESH);
 
             TableMetadata tableMetadata = metadata.getTableMetadata(session, targetTableHandle);
             List<String> insertColumns = tableMetadata.columns().stream()
                     .filter(column -> !column.isHidden())
                     .map(ColumnMetadata::getName)
                     .collect(toImmutableList());
+
+            if (insertColumns.size() != queryFields.size()) {
+                throw semanticException(
+                        INVALID_VIEW,
+                        refreshMaterializedView,
+                        "storage table column count (%s) does not match column count derived from the materialized view query analysis (%s)",
+                        insertColumns.size(),
+                        queryFields.size());
+            }
+
+            analysis.setSkipMaterializedViewRefresh(metadata.getMaterializedViewFreshness(session, name, false).getFreshness() == FRESH);
 
             Map<String, ColumnHandle> columnHandles = metadata.getColumnHandles(session, targetTableHandle);
 
@@ -847,7 +867,7 @@ class StatementAnalyzer
                     Optional.empty(),
                     Optional.of(Streams.zip(
                                     columns,
-                                    queryScope.getRelationType().getVisibleFields().stream(),
+                                    queryFields.stream(),
                                     (column, field) -> new OutputColumn(column, analysis.getSourceColumns(field)))
                             .collect(toImmutableList())));
 

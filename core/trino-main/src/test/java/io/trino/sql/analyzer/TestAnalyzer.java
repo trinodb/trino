@@ -6471,12 +6471,40 @@ public class TestAnalyzer
         assertFails("SELECT * FROM fresh_materialized_view_mismatched_column_count" + suffix)
                 .hasErrorCode(INVALID_VIEW)
                 .hasMessage("line 1:15: storage table column count (2) does not match column count derived from the materialized view query analysis (1)");
+        assertFails("REFRESH MATERIALIZED VIEW fresh_materialized_view_mismatched_column_count" + suffix)
+                .hasErrorCode(INVALID_VIEW)
+                .hasMessage("line 1:1: storage table column count (2) does not match column count derived from the materialized view query analysis (1)");
         assertFails("SELECT * FROM fresh_materialized_view_mismatched_column_name" + suffix)
                 .hasErrorCode(INVALID_VIEW)
                 .hasMessage("line 1:15: column [b] of type bigint projected from storage table at position 1 has a different name from column [c] of type bigint stored in materialized view definition");
         assertFails("SELECT * FROM fresh_materialized_view_mismatched_column_type" + suffix)
                 .hasErrorCode(INVALID_VIEW)
                 .hasMessage("line 1:15: cannot cast column [b] of type bigint projected from storage table at position 1 into column [b] of type row(tinyint) stored in view definition");
+    }
+
+    @Test
+    public void testRefreshMaterializedViewMismatchedQueryColumnCount()
+    {
+        testRefreshMaterializedViewMismatchedQueryColumnCount(INLINE);
+        testRefreshMaterializedViewMismatchedQueryColumnCount(WhenStaleBehavior.FAIL);
+    }
+
+    private void testRefreshMaterializedViewMismatchedQueryColumnCount(WhenStaleBehavior whenStaleBehavior)
+    {
+        String suffix = resolveMaterializedViewNameSuffix(whenStaleBehavior);
+
+        assertFails("REFRESH MATERIALIZED VIEW fresh_materialized_view_query_extra_column" + suffix)
+                .hasErrorCode(VIEW_IS_STALE)
+                .hasMessage("line 1:1: View 'tpch.s1.fresh_materialized_view_query_extra_column" + suffix + "' is stale or in invalid state: stored view column count (1) does not match column count derived from the view query analysis (2)");
+        assertFails("REFRESH MATERIALIZED VIEW stale_materialized_view_query_extra_column" + suffix)
+                .hasErrorCode(VIEW_IS_STALE)
+                .hasMessage("line 1:1: View 'tpch.s1.stale_materialized_view_query_extra_column" + suffix + "' is stale or in invalid state: stored view column count (1) does not match column count derived from the view query analysis (2)");
+        assertFails("REFRESH MATERIALIZED VIEW fresh_materialized_view_query_missing_column" + suffix)
+                .hasErrorCode(VIEW_IS_STALE)
+                .hasMessage("line 1:1: View 'tpch.s1.fresh_materialized_view_query_missing_column" + suffix + "' is stale or in invalid state: stored view column count (2) does not match column count derived from the view query analysis (1)");
+        assertFails("REFRESH MATERIALIZED VIEW stale_materialized_view_query_missing_column" + suffix)
+                .hasErrorCode(VIEW_IS_STALE)
+                .hasMessage("line 1:1: View 'tpch.s1.stale_materialized_view_query_missing_column" + suffix + "' is stale or in invalid state: stored view column count (2) does not match column count derived from the view query analysis (1)");
     }
 
     @Test
@@ -9074,6 +9102,70 @@ public class TestAnalyzer
                 false,
                 false));
         testingConnectorMetadata.markMaterializedViewIsFresh(freshMaterializedMismatchedColumnType.asSchemaTableName());
+
+        MaterializedViewDefinition materializedViewQueryExtraColumn = new MaterializedViewDefinition(
+                "SELECT * FROM t2",
+                Optional.of(TPCH_CATALOG),
+                Optional.of("s1"),
+                ImmutableList.of(new ViewColumn("a", BIGINT.getTypeId(), Optional.empty())),
+                Optional.of(STALE_MV_STALENESS.minusHours(1)),
+                whenStaleBehavior,
+                Optional.empty(),
+                Identity.ofUser("some user"),
+                ImmutableList.of(),
+                // t5 has 1 visible column a and hidden column b
+                Optional.of(new CatalogSchemaTableName(TPCH_CATALOG, "s1", "t5")));
+
+        QualifiedObjectName freshMaterializedViewQueryExtraColumn = new QualifiedObjectName(TPCH_CATALOG, "s1", "fresh_materialized_view_query_extra_column" + suffix);
+        inSetupTransaction(session -> metadata.createMaterializedView(
+                session,
+                freshMaterializedViewQueryExtraColumn,
+                materializedViewQueryExtraColumn,
+                ImmutableMap.of(),
+                false,
+                false));
+        testingConnectorMetadata.markMaterializedViewIsFresh(freshMaterializedViewQueryExtraColumn.asSchemaTableName());
+
+        QualifiedObjectName staleMaterializedViewQueryExtraColumn = new QualifiedObjectName(TPCH_CATALOG, "s1", "stale_materialized_view_query_extra_column" + suffix);
+        inSetupTransaction(session -> metadata.createMaterializedView(
+                session,
+                staleMaterializedViewQueryExtraColumn,
+                materializedViewQueryExtraColumn,
+                ImmutableMap.of(),
+                false,
+                false));
+
+        MaterializedViewDefinition materializedViewQueryMissingColumn = new MaterializedViewDefinition(
+                "SELECT * FROM t5",
+                Optional.of(TPCH_CATALOG),
+                Optional.of("s1"),
+                ImmutableList.of(new ViewColumn("a", BIGINT.getTypeId(), Optional.empty()), new ViewColumn("b", BIGINT.getTypeId(), Optional.empty())),
+                Optional.of(STALE_MV_STALENESS.minusHours(1)),
+                whenStaleBehavior,
+                Optional.empty(),
+                Identity.ofUser("some user"),
+                ImmutableList.of(),
+                // t3 has 2 visible columns a, b and hidden column x
+                Optional.of(new CatalogSchemaTableName(TPCH_CATALOG, "s1", "t3")));
+
+        QualifiedObjectName freshMaterializedViewQueryMissingColumn = new QualifiedObjectName(TPCH_CATALOG, "s1", "fresh_materialized_view_query_missing_column" + suffix);
+        inSetupTransaction(session -> metadata.createMaterializedView(
+                session,
+                freshMaterializedViewQueryMissingColumn,
+                materializedViewQueryMissingColumn,
+                ImmutableMap.of(),
+                false,
+                false));
+        testingConnectorMetadata.markMaterializedViewIsFresh(freshMaterializedViewQueryMissingColumn.asSchemaTableName());
+
+        QualifiedObjectName staleMaterializedViewQueryMissingColumn = new QualifiedObjectName(TPCH_CATALOG, "s1", "stale_materialized_view_query_missing_column" + suffix);
+        inSetupTransaction(session -> metadata.createMaterializedView(
+                session,
+                staleMaterializedViewQueryMissingColumn,
+                materializedViewQueryMissingColumn,
+                ImmutableMap.of(),
+                false,
+                false));
     }
 
     private static String resolveMaterializedViewNameSuffix(WhenStaleBehavior whenStaleBehavior)
