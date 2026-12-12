@@ -18,6 +18,7 @@ import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IrExpressions;
 import io.trino.sql.ir.IrExpressions.Comparison;
+import io.trino.sql.planner.DeterminismEvaluator;
 
 import java.util.List;
 
@@ -41,7 +42,7 @@ public final class SpatialJoinUtils
      * - ST_Within(...)
      * - ST_Intersects(...)
      * <p>
-     * Doesn't check or guarantee anything about function arguments.
+     * Skips non-deterministic conjuncts. Doesn't check or guarantee anything else about function arguments.
      */
     public static List<Call> extractSupportedSpatialFunctions(Expression filterExpression)
     {
@@ -49,6 +50,7 @@ public final class SpatialJoinUtils
                 .filter(Call.class::isInstance)
                 .map(Call.class::cast)
                 .filter(SpatialJoinUtils::isSupportedSpatialFunction)
+                .filter(DeterminismEvaluator::isDeterministic)
                 .collect(toImmutableList());
     }
 
@@ -74,8 +76,8 @@ public final class SpatialJoinUtils
      * {@link IrExpressions#comparison}); the {@code >} / {@code >=} forms flip their operands onto
      * {@code <} / {@code <=}.
      * <p>
-     * Doesn't check or guarantee anything about ST_Distance functions arguments
-     * or the other side of the comparison.
+     * Skips non-deterministic conjuncts. Doesn't otherwise check the arguments of
+     * {@code ST_Distance} or the radius.
      */
     public static List<Call> extractSupportedSpatialComparisons(Expression filterExpression)
     {
@@ -83,6 +85,7 @@ public final class SpatialJoinUtils
                 .filter(Call.class::isInstance)
                 .map(Call.class::cast)
                 .filter(SpatialJoinUtils::isSupportedSpatialComparison)
+                .filter(DeterminismEvaluator::isDeterministic)
                 .collect(toImmutableList());
     }
 

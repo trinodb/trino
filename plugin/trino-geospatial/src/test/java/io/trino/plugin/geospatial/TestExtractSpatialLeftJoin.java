@@ -143,6 +143,34 @@ public class TestExtractSpatialLeftJoin
                                     new Constant(DOUBLE, 5.0)));
                 })
                 .doesNotFire();
+
+        // non-deterministic radius
+        assertRuleApplication()
+                .on(p -> {
+                    Symbol a = p.symbol("a", GEOMETRY);
+                    Symbol b = p.symbol("b", GEOMETRY);
+                    return p.join(LEFT,
+                            p.values(a),
+                            p.values(b),
+                            comparison(
+                                    ComparisonOperator.LESS_THAN,
+                                    distanceCall(a.toSymbolReference(), b.toSymbolReference()),
+                                    randomCall()));
+                })
+                .doesNotFire();
+
+        // non-deterministic geometry
+        assertRuleApplication()
+                .on(p -> {
+                    Symbol a = p.symbol("a", GEOMETRY);
+                    Symbol y = p.symbol("y", DOUBLE);
+                    return p.join(
+                            LEFT,
+                            p.values(a),
+                            p.values(y),
+                            containsCall(a.toSymbolReference(), toPointCall(randomCall(), y.toSymbolReference())));
+                })
+                .doesNotFire();
     }
 
     @Test
