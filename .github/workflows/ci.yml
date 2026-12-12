@@ -336,16 +336,17 @@ jobs:
         with:
           cache: restore
           cleanup-node: true # fix "No space left on device" error
+          bun-cache: false
       - name: Maven Install
         run: |
           # build everything to make sure dependencies of impacted modules are present
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -pl '!:trino-docs,!:trino-server,!:trino-server-core'
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dtrino.web-ui.skip=true ${MAVEN_GIB} -pl '!:trino-docs,!:trino-server,!:trino-server-core'
       - name: Error Prone Checks
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
           # Skip checks, these are run in `maven-checks` job and e.g. checkstyle is expensive.
-          $MAVEN ${MAVEN_TEST} -T 1C clean test-compile -DskipTests -Dair.check.skip-all=true ${MAVEN_GIB} -Dgib.buildUpstream=never -P errorprone-compiler \
+          $MAVEN ${MAVEN_TEST} -T 1C clean test-compile -DskipTests -Dair.check.skip-all=true -Dtrino.web-ui.skip=true ${MAVEN_GIB} -Dgib.buildUpstream=never -P errorprone-compiler \
             -pl '!:trino-docs,!:trino-server,!:trino-server-core'
       - name: Cancel merge queue workflow
         if: ${{ failure() && github.event_name == 'merge_group' }}
@@ -375,10 +376,11 @@ jobs:
         with:
           cache: restore
           cleanup-node: 'true'
+          bun-cache: false
       - name: Maven Install
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -Dgib.logImpactedTo=gib-impacted.log -pl '!:trino-docs,!:trino-server,!:trino-server-core'
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dtrino.web-ui.skip=true ${MAVEN_GIB} -Dgib.logImpactedTo=gib-impacted.log -pl '!:trino-docs,!:trino-server,!:trino-server-core'
       - name: Test old JDBC vs current server
         id: tests-old
         run: |
@@ -425,10 +427,11 @@ jobs:
         with:
           cache: restore
           cleanup-node: true
+          bun-cache: false
       - name: Maven Install
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -pl '!:trino-docs,!:trino-server,!:trino-server-core'
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dtrino.web-ui.skip=true ${MAVEN_GIB} -pl '!:trino-docs,!:trino-server,!:trino-server-core'
       - name: Maven Tests
         id: tests
         run: |
@@ -525,6 +528,7 @@ jobs:
         timeout-minutes: 15
         with:
           cache: restore
+          bun-cache: false
       - name: Update PR check
         uses: $/.github/actions/update-check
         if: >-
@@ -595,10 +599,13 @@ jobs:
         with:
           cache: restore
           cleanup-node: ${{ format('{0}', matrix.modules == 'plugin/trino-singlestore' || matrix.modules == 'plugin/trino-exasol' || matrix.modules == 'plugin/trino-oracle' || matrix.modules == 'plugin/trino-iceberg' || matrix.modules == 'plugin/trino-lakehouse') }}
+          bun-cache: ${{ format('{0}', contains(matrix.modules, 'trino-web-ui') || contains(matrix.modules, 'trino-main')) }}
       - name: Maven Install
+        env:
+          SKIP_WEB_UI: ${{ !contains(matrix.modules, 'trino-web-ui') && !contains(matrix.modules, 'trino-main') }}
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -am -pl "${MATRIX_MODULES}"
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dtrino.web-ui.skip="${SKIP_WEB_UI}" ${MAVEN_GIB} -am -pl "${MATRIX_MODULES}"
       - name: Maven Tests
         id: tests
         if: >-
@@ -921,10 +928,11 @@ jobs:
         with:
           cache: restore
           cleanup-node: true
+          bun-cache: false
       - name: Maven Install
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} -P product-test-distribution -pl '!:trino-docs'
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dtrino.web-ui.skip=true -P product-test-distribution -pl '!:trino-docs'
       - name: Determine changed Maven modules
         if: >-
           (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
@@ -1028,6 +1036,7 @@ jobs:
         with:
           cache: 'false'
           maven: 'false'
+          bun-cache: 'false'
       - name: Product tests artifact
         id: product-tests-artifact
         uses: actions/download-artifact@v8

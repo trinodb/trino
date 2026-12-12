@@ -16,6 +16,9 @@ inputs:
   cleanup-node:
     description: "Clean up node (true/false) to increase free disk space"
     default: false # Disabled by default as it adds ~4 minutes of test runtime. Should be enabled case by case.
+  bun-cache:
+    description: "Cache/restore Bun and Bun packages (true/false)"
+    default: true
 
 runs:
   using: composite
@@ -62,6 +65,7 @@ runs:
           java-version: ${{ inputs.java-version }}
           cache-jdk: true
       - name: Get Bun version from parent pom
+        if: ${{ format('{0}', inputs.bun-cache) == 'true' }}
         shell: bash
         id: bun-version
         run: |
@@ -69,7 +73,7 @@ runs:
           echo "version=$bun_version" >> "${GITHUB_OUTPUT}"
       - name: Cache and Restore local Bun
         id: cache-bun
-        if: ${{ format('{0}', inputs.cache) == 'true' }}
+        if: ${{ format('{0}', inputs.cache) == 'true' && format('{0}', inputs.bun-cache) == 'true' }}
         uses: actions/cache@v6
         with:
           # Note: must be same set of paths as for cache:restore mode
@@ -79,7 +83,7 @@ runs:
             ${{ runner.os }}-${{ runner.arch }}-bun-
       - name: Restore local Bun
         id: cache_restore-bun
-        if: ${{ format('{0}', inputs.cache) == 'restore' }}
+        if: ${{ format('{0}', inputs.cache) == 'restore' && format('{0}', inputs.bun-cache) == 'true' }}
         uses: actions/cache/restore@v6
         with:
           # Note: must be same set of paths as for cache:true mode
@@ -89,7 +93,7 @@ runs:
             ${{ runner.os }}-${{ runner.arch }}-bun-
       - name: Cache and Restore bun packages
         id: cache-bun-packages
-        if: ${{ format('{0}', inputs.cache) == 'true' }}
+        if: ${{ format('{0}', inputs.cache) == 'true' && format('{0}', inputs.bun-cache) == 'true' }}
         uses: actions/cache@v6
         with:
           # Note: must be same set of paths as for cache:restore mode
@@ -99,7 +103,7 @@ runs:
             ${{ runner.os }}-${{ runner.arch }}-bun-${{ steps.bun-version.outputs.version }}-packages-
       - name: Restore bun packages
         id: cache-restore-bun-packages
-        if: ${{ format('{0}', inputs.cache) == 'restore' }}
+        if: ${{ format('{0}', inputs.cache) == 'restore' && format('{0}', inputs.bun-cache) == 'true' }}
         uses: actions/cache/restore@v6
         with:
           # Note: must be same set of paths as for cache:true mode
