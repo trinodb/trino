@@ -515,6 +515,8 @@ public class TestParquetWriter
                 chunkMetaData,
                 new ColumnDescriptor(new String[] {"columna"}, new PrimitiveType(REQUIRED, INT32, "columna"), 0, 0),
                 null,
+                null,
+                0,
                 Optional.empty(),
                 Optional.empty(),
                 Long.MAX_VALUE);
@@ -570,6 +572,8 @@ public class TestParquetWriter
                 columnAMetaData,
                 new ColumnDescriptor(new String[] {"columna"}, new PrimitiveType(REQUIRED, INT32, "columna"), 0, 0),
                 null,
+                null,
+                0,
                 Optional.empty(),
                 Optional.empty(),
                 Long.MAX_VALUE);
@@ -591,6 +595,8 @@ public class TestParquetWriter
                 columnAMetaData,
                 new ColumnDescriptor(new String[] {"columnb"}, new PrimitiveType(REQUIRED, INT64, "columnb"), 0, 0),
                 null,
+                null,
+                0,
                 Optional.empty(),
                 Optional.empty(),
                 Long.MAX_VALUE);
