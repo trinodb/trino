@@ -356,7 +356,7 @@
             <dependency>
                 <groupId>com.azure</groupId>
                 <artifactId>azure-core-tracing-opentelemetry</artifactId>
-                <version>1.0.0-beta.68</version>
+                <version>1.0.0-beta.69</version>
                 <exclusions>
                     <exclusion>
                         <groupId>com.azure</groupId>
