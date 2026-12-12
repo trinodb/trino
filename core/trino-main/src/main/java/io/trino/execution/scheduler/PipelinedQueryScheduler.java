@@ -253,7 +253,6 @@ public class PipelinedQueryScheduler
                 nodeScheduler,
                 stageManager,
                 nodeManager,
-                schedulerExecutor,
                 distributedStagesScheduler,
                 coordinatorTaskManager);
 
@@ -414,7 +413,14 @@ public class PipelinedQueryScheduler
     private void scheduleRetryWithDelay(long delayInMillis)
     {
         try {
-            schedulerExecutor.schedule(this::scheduleRetry, delayInMillis, MILLISECONDS);
+            schedulerExecutor.schedule(() -> {
+                try {
+                    executor.execute(this::scheduleRetry);
+                }
+                catch (Throwable t) {
+                    queryStateMachine.transitionToFailed(t);
+                }
+            }, delayInMillis, MILLISECONDS);
         }
         catch (Throwable t) {
             queryStateMachine.transitionToFailed(t);
@@ -551,7 +557,6 @@ public class PipelinedQueryScheduler
                 NodeScheduler nodeScheduler,
                 StageManager stageManager,
                 InternalNodeManager nodeManager,
-                Executor executor,
                 AtomicReference<DistributedStagesScheduler> distributedStagesScheduler,
                 SqlTaskManager coordinatorTaskManager)
         {
@@ -567,7 +572,7 @@ public class PipelinedQueryScheduler
                         outputBuffersForStagesConsumedByCoordinator,
                         taskLifecycleListener,
                         nodeManager,
-                        executor,
+                        queryStateMachine.getStateMachineExecutor(),
                         bucketToPartitionForStagesConsumedByCoordinator.get(stage.getFragment().getId()).bucketToPartition(),
                         OptionalInt.empty(),
                         0);
@@ -871,7 +876,7 @@ public class PipelinedQueryScheduler
                 RetryPolicy retryPolicy,
                 int attempt)
         {
-            DistributedStagesSchedulerStateMachine stateMachine = new DistributedStagesSchedulerStateMachine(queryStateMachine.getQueryId(), executor);
+            DistributedStagesSchedulerStateMachine stateMachine = new DistributedStagesSchedulerStateMachine(queryStateMachine.getQueryId(), queryStateMachine.getStateMachineExecutor());
 
             Map<PartitioningKey, NodePartitionMap> partitioningCacheMap = new HashMap<>();
             Function<PartitioningKey, NodePartitionMap> partitioningCache = partitioningKey ->
@@ -929,7 +934,7 @@ public class PipelinedQueryScheduler
                         outputBufferManagers,
                         taskLifecycleListener,
                         nodeManager,
-                        executor,
+                        queryStateMachine.getStateMachineExecutor(),
                         bucketToPartition.bucketToPartition(),
                         skewedBucketCount,
                         attempt);
@@ -1280,6 +1285,7 @@ public class PipelinedQueryScheduler
 
             try (SetThreadName _ = new SetThreadName("Query-" + queryStateMachine.getQueryId())) {
                 stageSchedulers.values().forEach(StageScheduler::start);
+                long sliceStart = System.nanoTime();
                 while (!executionSchedule.isFinished()) {
                     List<ListenableFuture<Void>> blockedStages = new ArrayList<>();
                     StagesScheduleResult stagesScheduleResult = executionSchedule.getStagesToSchedule();
@@ -1325,10 +1331,17 @@ public class PipelinedQueryScheduler
                             try (TimeStat.BlockTimer _ = schedulerStats.getSleepTime().time()) {
                                 tryGetFutureValue(whenAnyComplete(futures.build()), 1, SECONDS);
                             }
+                            sliceStart = System.nanoTime();
                         }
                         for (ListenableFuture<Void> blockedStage : blockedStages) {
                             blockedStage.cancel(true);
                         }
+                    }
+
+                    // Virtual threads are not preempted, so yield after a slice of continuous work
+                    if (System.nanoTime() - sliceStart >= MILLISECONDS.toNanos(10)) {
+                        Thread.yield();
+                        sliceStart = System.nanoTime();
                     }
                 }
 
