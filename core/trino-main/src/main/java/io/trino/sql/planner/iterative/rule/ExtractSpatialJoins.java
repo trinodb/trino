@@ -120,12 +120,14 @@ import static java.util.Objects.requireNonNull;
  * Joins expressed via ST_Contains and ST_Intersects functions must match all of
  * the following criteria:
  * <p>
+ * - the conjunct is deterministic;
  * - arguments of the spatial function are non-scalar expressions;
  * - one of the arguments uses symbols from left side of the join, the other from right.
  * <p>
  * Joins expressed via ST_Distance function must use less than or less than or equals operator
  * to compare ST_Distance value with a radius and must match all of the following criteria:
  * <p>
+ * - the conjunct is deterministic;
  * - arguments of the spatial function are non-scalar expressions;
  * - one of the arguments uses symbols from left side of the join, the other from right;
  * - radius is either scalar expression or uses symbols only from the build side of the join.

@@ -143,6 +143,32 @@ public class TestExtractSpatialInnerJoin
                                     p.values(point)));
                 })
                 .doesNotFire();
+
+        // non-deterministic radius
+        assertRuleApplication()
+                .on(p -> {
+                    Symbol a = p.symbol("a", GEOMETRY);
+                    Symbol b = p.symbol("b", GEOMETRY);
+                    return p.filter(
+                            comparison(LESS_THAN, distanceCall(a.toSymbolReference(), b.toSymbolReference()), randomCall()),
+                            p.join(INNER,
+                                    p.values(a),
+                                    p.values(b)));
+                })
+                .doesNotFire();
+
+        // non-deterministic geometry
+        assertRuleApplication()
+                .on(p -> {
+                    Symbol a = p.symbol("a", GEOMETRY);
+                    Symbol y = p.symbol("y", DOUBLE);
+                    return p.filter(
+                            containsCall(a.toSymbolReference(), toPointCall(randomCall(), y.toSymbolReference())),
+                            p.join(INNER,
+                                    p.values(a),
+                                    p.values(y)));
+                })
+                .doesNotFire();
     }
 
     @Test
@@ -206,6 +232,28 @@ public class TestExtractSpatialInnerJoin
                                 new Logical(AND, ImmutableList.of(new Call(ST_CONTAINS, ImmutableList.of(new Reference(GEOMETRY, "a1"), new Reference(GEOMETRY, "b1"))), new Call(ST_CONTAINS, ImmutableList.of(new Reference(GEOMETRY, "a2"), new Reference(GEOMETRY, "b2"))))),
                                 values(ImmutableMap.of("a1", 0, "a2", 1)),
                                 values(ImmutableMap.of("b1", 0, "b2", 1))));
+
+        // non-deterministic spatial function next to a deterministic one
+        assertRuleApplication()
+                .on(p -> {
+                    Symbol a = p.symbol("a", GEOMETRY);
+                    Symbol b = p.symbol("b", GEOMETRY);
+                    Symbol y = p.symbol("y", DOUBLE);
+                    return p.filter(
+                            Logical.and(
+                                    containsCall(a.toSymbolReference(), toPointCall(randomCall(), y.toSymbolReference())),
+                                    containsCall(a.toSymbolReference(), b.toSymbolReference())),
+                            p.join(INNER,
+                                    p.values(a),
+                                    p.values(b, y)));
+                })
+                .matches(
+                        spatialJoin(
+                                new Logical(AND, ImmutableList.of(
+                                        new Call(ST_CONTAINS, ImmutableList.of(new Reference(GEOMETRY, "a"), new Call(ST_POINT, ImmutableList.of(randomCall(), new Reference(DOUBLE, "y"))))),
+                                        new Call(ST_CONTAINS, ImmutableList.of(new Reference(GEOMETRY, "a"), new Reference(GEOMETRY, "b"))))),
+                                values(ImmutableMap.of("a", 0)),
+                                values(ImmutableMap.of("b", 0, "y", 1))));
     }
 
     @Test

@@ -74,6 +74,11 @@ public abstract class AbstractTestExtractSpatial
         return functionCall("st_point", ImmutableList.of(DOUBLE, DOUBLE), ImmutableList.of(x, y));
     }
 
+    protected Call randomCall()
+    {
+        return functionCall("random", ImmutableList.of(), ImmutableList.of());
+    }
+
     private Call functionCall(String name, List<Type> types, List<Expression> arguments)
     {
         return new Call(tester().getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(TEST_SESSION), name, types), arguments);
