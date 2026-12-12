@@ -17,6 +17,7 @@ import com.google.inject.Module;
 import io.trino.operator.RetryPolicy;
 import io.trino.testing.BaseFailureRecoveryTest;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.sql.TestTable;
 import io.trino.tpch.TpchTable;
 import org.junit.jupiter.api.Test;
 
@@ -55,7 +56,10 @@ public abstract class BaseMongoFailureRecoveryTest
     @Override
     protected void testAnalyzeTable()
     {
-        assertThatThrownBy(super::testAnalyzeTable).hasMessageMatching("This connector does not support analyze");
+        try (TestTable table = newTrinoTable("test_analyze", "AS SELECT 1 AS id")) {
+            assertThatThrownBy(() -> getQueryRunner().execute("ANALYZE " + table.getName()))
+                    .hasMessageMatching("This connector does not support analyze");
+        }
         abort("skipped");
     }
 
@@ -63,7 +67,10 @@ public abstract class BaseMongoFailureRecoveryTest
     @Override
     protected void testDelete()
     {
-        assertThatThrownBy(super::testDeleteWithSubquery).hasMessageContaining("This connector does not support modifying table rows");
+        try (TestTable table = newTrinoTable("test_delete", "AS SELECT 1 AS id")) {
+            assertThatThrownBy(() -> getQueryRunner().execute("DELETE FROM " + table.getName() + " WHERE id % 2 = 0"))
+                    .hasMessageContaining("This connector does not support modifying table rows");
+        }
         abort("skipped");
     }
 
@@ -71,7 +78,10 @@ public abstract class BaseMongoFailureRecoveryTest
     @Override
     protected void testDeleteWithSubquery()
     {
-        assertThatThrownBy(super::testDeleteWithSubquery).hasMessageContaining("This connector does not support modifying table rows");
+        try (TestTable table = newTrinoTable("test_delete_subquery", "AS SELECT 1 AS id")) {
+            assertThatThrownBy(() -> getQueryRunner().execute("DELETE FROM " + table.getName() + " WHERE id IN (SELECT id FROM " + table.getName() + ")"))
+                    .hasMessageContaining("This connector does not support modifying table rows");
+        }
         abort("skipped");
     }
 
@@ -79,7 +89,10 @@ public abstract class BaseMongoFailureRecoveryTest
     @Override
     protected void testMerge()
     {
-        assertThatThrownBy(super::testMerge).hasMessageContaining("This connector does not support modifying table rows");
+        try (TestTable table = newTrinoTable("test_merge", "AS SELECT 1 AS id")) {
+            assertThatThrownBy(() -> getQueryRunner().execute("MERGE INTO " + table.getName() + " t USING " + table.getName() + " s ON (t.id = s.id) WHEN MATCHED THEN DELETE"))
+                    .hasMessageContaining("This connector does not support modifying table rows");
+        }
         abort("skipped");
     }
 
@@ -96,7 +109,10 @@ public abstract class BaseMongoFailureRecoveryTest
     @Override
     protected void testUpdate()
     {
-        assertThatThrownBy(super::testUpdate).hasMessageContaining("This connector does not support modifying table rows");
+        try (TestTable table = newTrinoTable("test_update", "AS SELECT 1 AS id")) {
+            assertThatThrownBy(() -> getQueryRunner().execute("UPDATE " + table.getName() + " SET id = 2 WHERE id = 1"))
+                    .hasMessageContaining("This connector does not support modifying table rows");
+        }
         abort("skipped");
     }
 
@@ -104,7 +120,10 @@ public abstract class BaseMongoFailureRecoveryTest
     @Override
     protected void testUpdateWithSubquery()
     {
-        assertThatThrownBy(super::testUpdateWithSubquery).hasMessageContaining("This connector does not support modifying table rows");
+        try (TestTable table = newTrinoTable("test_update_subquery", "AS SELECT 1 AS id")) {
+            assertThatThrownBy(() -> getQueryRunner().execute("UPDATE " + table.getName() + " SET id = 2 WHERE id IN (SELECT id FROM " + table.getName() + ")"))
+                    .hasMessageContaining("This connector does not support modifying table rows");
+        }
         abort("skipped");
     }
 
