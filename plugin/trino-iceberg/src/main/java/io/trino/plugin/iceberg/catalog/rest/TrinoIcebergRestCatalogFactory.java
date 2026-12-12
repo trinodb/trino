@@ -26,6 +26,7 @@ import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.catalog.TrinoCatalogFactory;
 import io.trino.plugin.iceberg.catalog.rest.IcebergRestCatalogConfig.Security;
 import io.trino.plugin.iceberg.catalog.rest.IcebergRestCatalogConfig.SessionType;
+import io.trino.plugin.iceberg.encryption.EncryptionManagerFactory;
 import io.trino.plugin.iceberg.fileio.ForwardingFileIoFactory;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.TrinoException;
@@ -63,6 +64,7 @@ public class TrinoIcebergRestCatalogFactory
     private final SessionType sessionType;
     private final boolean viewEndpointsEnabled;
     private final boolean serverAssignedTableLocationEnabled;
+    private final EncryptionManagerFactory encryptionManagerFactory;
     private final SecurityProperties securityProperties;
     private final IcebergRestCatalogPropertiesProvider catalogPropertiesProvider;
     private final boolean uniqueTableLocation;
@@ -86,7 +88,8 @@ public class TrinoIcebergRestCatalogFactory
             IcebergRestCatalogPropertiesProvider catalogPropertiesProvider,
             IcebergConfig icebergConfig,
             TypeManager typeManager,
-            NodeVersion nodeVersion)
+            NodeVersion nodeVersion,
+            EncryptionManagerFactory encryptionManagerFactory)
     {
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
         this.fileIoFactory = requireNonNull(fileIoFactory, "fileIoFactory is null");
@@ -98,6 +101,7 @@ public class TrinoIcebergRestCatalogFactory
         this.sessionType = restConfig.getSessionType();
         this.viewEndpointsEnabled = restConfig.isViewEndpointsEnabled();
         this.serverAssignedTableLocationEnabled = restConfig.isServerAssignedTableLocationEnabled();
+        this.encryptionManagerFactory = requireNonNull(encryptionManagerFactory, "encryptionManagerFactory is null");
         this.securityProperties = requireNonNull(securityProperties, "securityProperties is null");
         this.catalogPropertiesProvider = requireNonNull(catalogPropertiesProvider, "catalogPropertiesProvider is null");
         requireNonNull(icebergConfig, "icebergConfig is null");
@@ -192,6 +196,7 @@ public class TrinoIcebergRestCatalogFactory
                 namespaceTableListingCache,
                 namespaceViewListingCache,
                 viewEndpointsEnabled,
-                serverAssignedTableLocationEnabled);
+                serverAssignedTableLocationEnabled,
+                encryptionManagerFactory);
     }
 }
