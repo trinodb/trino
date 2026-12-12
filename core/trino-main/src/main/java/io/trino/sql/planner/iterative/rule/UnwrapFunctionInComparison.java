@@ -27,6 +27,7 @@ import io.trino.sql.planner.SymbolAllocator;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 import static io.trino.SystemSessionProperties.isFunctionPreimagesEnabled;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
@@ -86,11 +87,24 @@ public final class UnwrapFunctionInComparison
             @Override
             public Expression rewriteExpression(Expression node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
             {
+                // Try rewriting compound boolean predicates (NOT, AND, OR) before rewriting their
+                // boolean children, so truth domains compose directly instead of wrapping an
+                // already-emitted 3-valued CASE inside NOT/AND/OR.
+                boolean compound = ComparisonPreimages.isCompoundBoolean(node);
+                if (compound) {
+                    Optional<Expression> rewrittenCompound = preimages.rewrite(session, functionPreimages, node, allocator);
+                    if (rewrittenCompound.isPresent()) {
+                        return treeRewriter.defaultRewrite(rewrittenCompound.get(), context);
+                    }
+                }
                 Expression rewritten = treeRewriter.defaultRewrite(node, context);
                 // Fold comparison constants and fixed function parameters during the
                 // existing traversal, without optimizing the whole expression again.
                 if (!rewritten.children().isEmpty() && rewritten.children().stream().allMatch(Constant.class::isInstance)) {
                     rewritten = plannerContext.getExpressionOptimizer().process(rewritten, session, allocator, ImmutableMap.of()).orElse(rewritten);
+                }
+                if (compound && rewritten == node) {
+                    return rewritten;
                 }
                 return preimages.rewrite(session, functionPreimages, rewritten, allocator).orElse(rewritten);
             }

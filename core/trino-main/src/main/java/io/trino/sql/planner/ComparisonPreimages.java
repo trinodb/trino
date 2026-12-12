@@ -146,7 +146,26 @@ public final class ComparisonPreimages
             return findOperand(((Call) expression).arguments().getFirst());
         }
         if (expression instanceof Logical logical) {
-            return findOperand(logical.terms().getFirst());
+            if (logical.terms().size() > MAX_RANGES) {
+                return Optional.empty();
+            }
+            Optional<Expression> operand = Optional.empty();
+            for (Expression term : logical.terms()) {
+                if (term instanceof Constant constant && constant.type().equals(BOOLEAN)) {
+                    continue;
+                }
+                Optional<Expression> termOperand = findOperand(term);
+                if (termOperand.isEmpty()) {
+                    return Optional.empty();
+                }
+                if (operand.isEmpty()) {
+                    operand = termOperand;
+                }
+                else if (!operand.get().equals(termOperand.get())) {
+                    return Optional.empty();
+                }
+            }
+            return operand;
         }
         return Optional.empty();
     }
@@ -231,6 +250,11 @@ public final class ComparisonPreimages
             complement = complement.intersect(ValueSet.ofRanges(Range.range(values.getType(), bounds.get().getMin(), true, bounds.get().getMax(), true)));
         }
         return complement.isNone() || complement.tryExpandRanges(0).filter(Collection::isEmpty).isPresent();
+    }
+
+    public static boolean isCompoundBoolean(Expression expression)
+    {
+        return expression instanceof Logical || isNot(expression);
     }
 
     private static boolean isNot(Expression expression)

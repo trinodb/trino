@@ -15,6 +15,7 @@ package io.trino.sql.planner;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.graph.SuccessorsFunction;
 import com.google.common.graph.Traverser;
 import io.airlift.slice.Slices;
@@ -35,11 +36,17 @@ import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.assertions.BasePlanTest;
+import io.trino.sql.planner.iterative.IterativeOptimizer;
+import io.trino.sql.planner.iterative.rule.RemoveRedundantIdentityProjections;
 import io.trino.sql.planner.iterative.rule.UnwrapFunctionInComparison;
+import io.trino.sql.planner.optimizations.PlanOptimizer;
+import io.trino.sql.planner.optimizations.PredicatePushDown;
+import io.trino.sql.planner.optimizations.UnaliasSymbolReferences;
 import io.trino.type.DateTimes;
 import io.trino.util.DateTimeUtils;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDate;
 import java.util.List;
 import java.util.stream.IntStream;
 
@@ -77,6 +84,8 @@ import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.output;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.type.Reals.toReal;
 import static java.lang.String.format;
@@ -1171,6 +1180,35 @@ public class TestUnwrapCastInComparison
             assertThat(unwrapped).as("operator %s", operator).isNotInstanceOf(Let.class);
             assertThat(occurrences(unwrapped, operand)).as("operator %s", operator).isZero();
         }
+    }
+
+    @Test
+    public void testPredicatePushDownSimplifiesUnwrappedCase()
+    {
+        List<PlanOptimizer> optimizers = ImmutableList.of(
+                new UnaliasSymbolReferences(),
+                new PredicatePushDown(getPlanTester().getPlannerContext(), false, false),
+                new IterativeOptimizer(
+                        "RemoveRedundantIdentityProjections",
+                        getPlanTester().getPlannerContext(),
+                        new RuleStatsRecorder(),
+                        getPlanTester().getStatsCalculator(),
+                        getPlanTester().getCostCalculator(),
+                        ImmutableSet.of(new RemoveRedundantIdentityProjections())));
+
+        // PredicatePushDown inlines y = year(orderdate), unwraps y IN (1995, NULL) to a three-valued CASE,
+        // and simplifies that CASE directly to a date range before SimplifyFilterPredicate runs.
+        assertPlan(
+                "SELECT y FROM (SELECT year(orderdate) y FROM orders) WHERE y IN (BIGINT '1995', CAST(NULL AS BIGINT))",
+                output(
+                        project(
+                                filter(
+                                        new Logical(AND, ImmutableList.of(
+                                                not(new IsNull(new Reference(DATE, "orderdate"))),
+                                                comparison(GREATER_THAN_OR_EQUAL, new Reference(DATE, "orderdate"), new Constant(DATE, LocalDate.of(1995, 1, 1).toEpochDay())),
+                                                comparison(LESS_THAN, new Reference(DATE, "orderdate"), new Constant(DATE, LocalDate.of(1996, 1, 1).toEpochDay())))),
+                                        tableScan("orders", ImmutableMap.of("orderdate", "orderdate"))))),
+                optimizers);
     }
 
     private static int occurrences(Expression tree, Expression target)

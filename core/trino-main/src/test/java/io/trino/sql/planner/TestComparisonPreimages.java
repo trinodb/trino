@@ -104,12 +104,17 @@ import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.ir.Booleans.FALSE;
+import static io.trino.sql.ir.Booleans.NULL_BOOLEAN;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
+import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
 import static io.trino.sql.ir.IrExpressions.between;
 import static io.trino.sql.ir.IrExpressions.comparison;
+import static io.trino.sql.ir.IrExpressions.ifExpression;
 import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.Logical.and;
 import static io.trino.sql.ir.Logical.or;
@@ -271,6 +276,23 @@ public class TestComparisonPreimages
                 List.of(DATE_INPUT, new IsNull(DATE_INPUT)),
                 ((Bind) emptyDefault).function()));
         assertThat(rewrittenJsonValue.arguments().get(7)).isEqualTo(new Lambda(List.of(), new IsNull(DATE_INPUT)));
+    }
+
+    @Test
+    void testUnwrapComposesCompoundPredicatesTopDown()
+    {
+        Expression inWithNull = new In(year(DATE_INPUT), List.of(new Constant(BIGINT, 2025L), new Constant(BIGINT, null)));
+        Expression expectedRange = and(
+                compare(GREATER_THAN_OR_EQUAL, DATE_INPUT, new Constant(DATE, date("2025-01-01"))),
+                compare(LESS_THAN, DATE_INPUT, new Constant(DATE, date("2026-01-01"))));
+
+        // Top-down NOT composes truth domains directly instead of wrapping an inner CASE in NOT(...)
+        assertThat(rewrite(negate(inWithNull)))
+                .isEqualTo(ifExpression(and(negate(new IsNull(DATE_INPUT)), expectedRange), FALSE, NULL_BOOLEAN));
+
+        // Top-down AND composes truth domains into one range instead of (CASE ...) AND (...)
+        assertThat(rewrite(and(inWithNull, compare(EQUAL, year(DATE_INPUT), new Constant(BIGINT, 2025L)))))
+                .isEqualTo(expectedRange);
     }
 
     @Test
