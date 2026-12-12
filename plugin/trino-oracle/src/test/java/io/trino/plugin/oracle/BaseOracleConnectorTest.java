@@ -647,8 +647,31 @@ public abstract class BaseOracleConnectorTest
         }
     }
 
+    @Test
+    public void testJoinPushdownWithNaN()
+    {
+        try (TestTable left = newTrinoTable("test_nan_join_left", "(id varchar(1), x double)", List.of("'1', nan()", "'2', 1"));
+                TestTable right = newTrinoTable("test_nan_join_right", "(id varchar(1), y double)", List.of("'1', nan()", "'2', 1"))) {
+            String joinQuery = "SELECT l.id FROM " + left.getName() + " l JOIN " + right.getName() + " r ON l.x = r.y";
+            assertThat(query(joinPushdownEnabled(getSession()), joinQuery)).matches("VALUES '2'");
+            Session legacySession = Session.builder(joinPushdownEnabled(getSession()))
+                    .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "complex_join_pushdown_enabled", "false")
+                    .build();
+            assertThat(query(legacySession, joinQuery)).matches("VALUES '2'");
+        }
+    }
+
     protected String getUser()
     {
         return TEST_USER;
+    }
+
+    @Override
+    protected Session joinPushdownEnabled(Session session)
+    {
+        return Session.builder(super.joinPushdownEnabled(session))
+                // strategy is AUTOMATIC by default and would not work for certain test cases (even if statistics are collected)
+                .setCatalogSessionProperty(session.getCatalog().orElseThrow(), "join_pushdown_strategy", "EAGER")
+                .build();
     }
 }
