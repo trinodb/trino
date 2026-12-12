@@ -89,6 +89,38 @@ public class TestDeltaLakeAnalyze
     }
 
     @Test
+    public void testShowStatsWithExtendedStatisticsDisabled()
+    {
+        String tableName = "test_show_stats_extended_disabled_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " AS SELECT nationkey FROM tpch.sf1.nation", 25);
+        assertQuery(
+                "SHOW STATS FOR " + tableName,
+                "VALUES ('nationkey', null, 25.0, 0.0, null, 0, 24), (null, null, null, null, 25.0, null, null)");
+
+        Session extendedStatisticsDisabled = Session.builder(getSession())
+                .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "extended_statistics_enabled", "false")
+                .build();
+        assertQuery(
+                extendedStatisticsDisabled,
+                "SHOW STATS FOR " + tableName,
+                "VALUES ('nationkey', null, null, 0.0, null, 0, 24), (null, null, null, null, 25.0, null, null)");
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    public void testShowStatsAfterMergingCachedColumns()
+    {
+        String tableName = "test_show_stats_merged_columns_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " AS SELECT nationkey, name, regionkey FROM tpch.tiny.nation", 25);
+        computeActual("SHOW STATS FOR (SELECT nationkey FROM " + tableName + ")");
+        computeActual("SHOW STATS FOR (SELECT regionkey FROM " + tableName + ")");
+        assertQuery(
+                "SHOW STATS FOR (SELECT nationkey, regionkey FROM " + tableName + ")",
+                "VALUES ('nationkey', null, 25.0, 0.0, null, 0, 24), ('regionkey', null, 5.0, 0.0, null, 0, 4), (null, null, null, null, 25.0, null, null)");
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
     public void testAnalyzeWithCheckpoints()
     {
         testAnalyze(Optional.of(1));

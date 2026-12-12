@@ -58,8 +58,8 @@ import io.trino.plugin.deltalake.procedure.DeltaLakeTableExecuteHandle;
 import io.trino.plugin.deltalake.procedure.DeltaLakeTableProcedureId;
 import io.trino.plugin.deltalake.procedure.DeltaTableOptimizeHandle;
 import io.trino.plugin.deltalake.statistics.CachingExtendedStatisticsAccess;
+import io.trino.plugin.deltalake.statistics.CachingTableStatisticsProvider;
 import io.trino.plugin.deltalake.statistics.DeltaLakeColumnStatistics;
-import io.trino.plugin.deltalake.statistics.DeltaLakeTableStatisticsProvider;
 import io.trino.plugin.deltalake.statistics.ExtendedStatistics;
 import io.trino.plugin.deltalake.transactionlog.AddFileEntry;
 import io.trino.plugin.deltalake.transactionlog.CdcEntry;
@@ -470,7 +470,7 @@ public class DeltaLakeMetadata
 
     private final DeltaLakeMetastore metastore;
     private final TransactionLogAccess transactionLogAccess;
-    private final DeltaLakeTableStatisticsProvider tableStatisticsProvider;
+    private final CachingTableStatisticsProvider tableStatisticsProvider;
     private final DeltaLakeFileSystemFactory fileSystemFactory;
     private final TypeManager typeManager;
     private final TrinoViewHiveMetastore trinoViewHiveMetastore;
@@ -514,7 +514,7 @@ public class DeltaLakeMetadata
     public DeltaLakeMetadata(
             DeltaLakeMetastore metastore,
             TransactionLogAccess transactionLogAccess,
-            DeltaLakeTableStatisticsProvider tableStatisticsProvider,
+            CachingTableStatisticsProvider tableStatisticsProvider,
             DeltaLakeFileSystemFactory fileSystemFactory,
             TypeManager typeManager,
             TrinoViewHiveMetastore trinoViewHiveMetastore,
@@ -1580,6 +1580,7 @@ public class DeltaLakeMetadata
                     }
                     protocolEntry = protocolEntryForTable(ProtocolEntry.builder(tableHandle.getProtocolEntry()), containsTimestampType, tableMetadata.getProperties());
                     statisticsAccess.deleteExtendedStatistics(session, schemaTableName, location, tableCredentials);
+                    tableStatisticsProvider.invalidateCache(schemaTableName, Optional.of(location));
                 }
                 else {
                     setRollback(() -> deleteRecursivelyIfExists(fileSystem, deltaLogDirectory));
@@ -1620,6 +1621,7 @@ public class DeltaLakeMetadata
         PrincipalPrivileges principalPrivileges = buildInitialPrivilegeSet(table.getOwner().orElseThrow());
         // As a precaution, clear the caches
         statisticsAccess.invalidateCache(schemaTableName, Optional.of(location));
+        tableStatisticsProvider.invalidateCache(schemaTableName, Optional.of(location));
         transactionLogAccess.invalidateCache(schemaTableName, Optional.of(location));
         if (replaceExistingTable) {
             metastore.replaceTable(table, principalPrivileges);
@@ -2017,6 +2019,7 @@ public class DeltaLakeMetadata
 
             // As a precaution, clear the caches
             statisticsAccess.invalidateCache(schemaTableName, Optional.of(location));
+            tableStatisticsProvider.invalidateCache(schemaTableName, Optional.of(location));
             transactionLogAccess.invalidateCache(schemaTableName, Optional.of(location));
             if (handle.readVersion().isPresent()) {
                 metastore.replaceTable(table, principalPrivileges);
@@ -2314,6 +2317,7 @@ public class DeltaLakeMetadata
                         existingStatistics.getAnalyzedColumns()
                                 .map(analyzedColumns -> analyzedColumns.stream().filter(column -> !column.equalsIgnoreCase(dropColumnName)).collect(toImmutableSet())));
                 statisticsAccess.updateExtendedStatistics(session, table.getSchemaTableName(), table.getLocation(), tableCredentials, statistics);
+                tableStatisticsProvider.invalidateCache(table.getSchemaTableName(), Optional.of(table.getLocation()));
             });
         }
         catch (Exception e) {
@@ -3568,6 +3572,7 @@ public class DeltaLakeMetadata
         }
         // As a precaution, clear the caches
         statisticsAccess.invalidateCache(handle.schemaTableName(), Optional.of(handle.location()));
+        tableStatisticsProvider.invalidateCache(handle.schemaTableName(), Optional.of(handle.location()));
         transactionLogAccess.invalidateCache(handle.schemaTableName(), Optional.of(handle.location()));
     }
 
@@ -4451,6 +4456,7 @@ public class DeltaLakeMetadata
 
         try {
             statisticsAccess.updateExtendedStatistics(session, schemaTableName, location, tableCredentials, mergedExtendedStatistics);
+            tableStatisticsProvider.invalidateCache(schemaTableName, Optional.of(location));
         }
         catch (Exception e) {
             if (ignoreFailure) {
