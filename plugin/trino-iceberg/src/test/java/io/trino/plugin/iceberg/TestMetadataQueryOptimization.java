@@ -199,6 +199,58 @@ public class TestMetadataQueryOptimization
                 anyTree(tableScan(testTable)));
     }
 
+    @Test
+    public void testOptimizationSkippedWithDeleteFiles()
+    {
+        String testTable = "test_metadata_optimization_skipped_with_delete_files";
+
+        getPlanTester().executeStatement(format(
+                "CREATE TABLE %s (a, b, c) WITH (format_version = 2, PARTITIONING = ARRAY['b', 'c']) AS VALUES (5, 6, 7), (8, 9, 10)",
+                testTable));
+
+        Session session = Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty("optimize_metadata_queries", "true")
+                .build();
+
+        // Remove all rows of partition (6, 7) with a row-level delete, which leaves its data file in place
+        getPlanTester().executeStatement(format("DELETE FROM %s WHERE a = 5", testTable));
+
+        assertPlan(
+                format("SELECT DISTINCT b, c FROM %s", testTable),
+                session,
+                anyTree(tableScan(testTable)));
+
+        assertPlan(
+                format("SELECT max(b) FROM %s", testTable),
+                session,
+                anyTree(tableScan(testTable)));
+    }
+
+    @Test
+    public void testOptimizationWithDeleteFilesOutsidePredicate()
+    {
+        String testTable = "test_metadata_optimization_with_delete_files_outside_predicate";
+
+        getPlanTester().executeStatement(format(
+                "CREATE TABLE %s (a, b, c) WITH (format_version = 2, PARTITIONING = ARRAY['b', 'c']) AS VALUES (5, 6, 7), (8, 9, 10)",
+                testTable));
+        // Row-level delete in partition (6, 7) only
+        getPlanTester().executeStatement(format("DELETE FROM %s WHERE a = 5", testTable));
+
+        Session session = Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty("optimize_metadata_queries", "true")
+                .build();
+
+        // The scan only plans partition (9, 10), whose data file has no delete files
+        assertPlan(
+                format("SELECT DISTINCT b, c FROM %s WHERE b = 9", testTable),
+                session,
+                anyTree(values(
+                        ImmutableList.of("b", "c"),
+                        ImmutableList.of(
+                                ImmutableList.of(new Constant(INTEGER, 9L), new Constant(INTEGER, 10L))))));
+    }
+
     @AfterAll
     public void cleanup()
             throws Exception

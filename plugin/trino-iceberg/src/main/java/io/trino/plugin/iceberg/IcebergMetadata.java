@@ -21,7 +21,7 @@ import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Iterables;
+import com.google.common.collect.Iterators;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.common.collect.Streams;
@@ -1049,7 +1049,8 @@ public class IcebergMetadata
             Map<Integer, IcebergColumnHandle> columns = getProjectedColumns(icebergTable.schema(), typeManager, partitionSourceIds).stream()
                     .collect(toImmutableMap(IcebergColumnHandle::getId, identity()));
 
-            Supplier<Map<StructLikeWrapperWithFieldIdToIndex, PartitionSpec>> lazyUniquePartitions = Suppliers.memoize(() -> {
+            // Empty when any data file in scope has delete files, since partitions may have no live rows
+            Supplier<Optional<Map<StructLikeWrapperWithFieldIdToIndex, PartitionSpec>>> lazyUniquePartitions = Suppliers.memoize(() -> {
                 TableScan tableScan = icebergTable.newScan()
                         .useSnapshot(table.getSnapshotId().orElseThrow())
                         .filter(toIcebergExpression(enforcedPredicate))
@@ -1059,38 +1060,46 @@ public class IcebergMetadata
                 try (CloseableIterable<FileScanTask> fileScanTasks = tableScan.planFiles()) {
                     Map<StructLikeWrapperWithFieldIdToIndex, PartitionSpec> partitions = new HashMap<>();
                     for (FileScanTask fileScanTask : fileScanTasks) {
+                        if (!fileScanTask.deletes().isEmpty()) {
+                            return Optional.empty();
+                        }
                         PartitionSpec spec = getFileScanPartitionSpec(fileScanTask, specsById);
                         StructLikeWrapperWithFieldIdToIndex structLikeWrapperWithFieldIdToIndex = createStructLikeWrapper(spec, fileScanTask.file().partition());
                         partitions.putIfAbsent(structLikeWrapperWithFieldIdToIndex, spec);
                     }
-                    return partitions;
+                    return Optional.of(partitions);
                 }
                 catch (IOException e) {
                     throw new UncheckedIOException(e);
                 }
             });
 
-            Iterable<TupleDomain<ColumnHandle>> discreteTupleDomain = Iterables.transform(
-                    () -> lazyUniquePartitions.get().entrySet().iterator(),
-                    entry -> {
-                        // Extract partition values
-                        Map<Integer, Optional<String>> partitionColumnValueStrings = getPartitionKeys(entry.getKey().getStructLikeWrapper().get(), entry.getValue());
-                        Map<ColumnHandle, NullableValue> partitionValues = partitionSourceIds.stream()
-                                .filter(partitionColumnValueStrings::containsKey)
-                                .collect(toImmutableMap(
-                                        columns::get,
-                                        columnId -> {
-                                            IcebergColumnHandle column = columns.get(columnId);
-                                            Object partitionValue = deserializePartitionValue(
-                                                    column.getType(),
-                                                    partitionColumnValueStrings.get(columnId).orElse(null),
-                                                    column.getName());
+            Iterable<TupleDomain<ColumnHandle>> discreteTupleDomain = () -> {
+                Optional<Map<StructLikeWrapperWithFieldIdToIndex, PartitionSpec>> uniquePartitions = lazyUniquePartitions.get();
+                if (uniquePartitions.isEmpty()) {
+                    // Unconstrained domain makes MetadataQueryOptimizer keep the table scan
+                    return Iterators.singletonIterator(TupleDomain.<ColumnHandle>all());
+                }
+                return Iterators.transform(uniquePartitions.get().entrySet().iterator(), entry -> {
+                    // Extract partition values
+                    Map<Integer, Optional<String>> partitionColumnValueStrings = getPartitionKeys(entry.getKey().getStructLikeWrapper().get(), entry.getValue());
+                    Map<ColumnHandle, NullableValue> partitionValues = partitionSourceIds.stream()
+                            .filter(partitionColumnValueStrings::containsKey)
+                            .collect(toImmutableMap(
+                                    columns::get,
+                                    columnId -> {
+                                        IcebergColumnHandle column = columns.get(columnId);
+                                        Object partitionValue = deserializePartitionValue(
+                                                column.getType(),
+                                                partitionColumnValueStrings.get(columnId).orElse(null),
+                                                column.getName());
 
-                                            return new NullableValue(column.getType(), partitionValue);
-                                        }));
+                                        return new NullableValue(column.getType(), partitionValue);
+                                    }));
 
-                        return TupleDomain.fromFixedValues(partitionValues);
-                    });
+                    return TupleDomain.fromFixedValues(partitionValues);
+                });
+            };
 
             discretePredicates = new DiscretePredicates(
                     columns.values().stream()
