@@ -230,6 +230,34 @@ public abstract class BaseIcebergSystemTables
     }
 
     @Test
+    public void testPartitionsTableAfterDataFilesRemoved()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable(
+                "test_partitions_data_files_removed_",
+                "(id INTEGER, p INTEGER) WITH (format_version = 2, partitioning = ARRAY['p'])")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 10), (2, 10)", 2);
+            Table icebergTable = loadTable(table.getName());
+            writeEqualityDeleteForTable(
+                    icebergTable,
+                    fileSystemFactory,
+                    Optional.of(icebergTable.spec()),
+                    Optional.of(new PartitionData(new Integer[] {20})),
+                    ImmutableMap.of("id", 100),
+                    Optional.empty());
+
+            assertThat(query("SELECT partition.p, record_count, file_count, total_size, data.id FROM \"" + table.getName() + "$partitions\""))
+                    .matches(
+                            "SELECT 10, BIGINT '2', BIGINT '1', sum(file_size_in_bytes), " +
+                                    "CAST(ROW(1, 2, BIGINT '0', NULL) AS row(\"min\" integer, \"max\" integer, \"null_count\" bigint, \"nan_count\" bigint)) " +
+                                    "FROM \"" + table.getName() + "$files\" WHERE content = " + FileContent.DATA.id() +
+                                    " UNION ALL " +
+                                    "SELECT 20, BIGINT '0', BIGINT '0', BIGINT '0', " +
+                                    "CAST(NULL AS row(\"min\" integer, \"max\" integer, \"null_count\" bigint, \"nan_count\" bigint))");
+        }
+    }
+
+    @Test
     public void testPartitionsTableWithNan()
     {
         assertQuery("SELECT count(*) FROM test_schema.test_table_nan", "VALUES 6");
