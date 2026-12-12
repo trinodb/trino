@@ -25,6 +25,7 @@ import io.trino.operator.WorkProcessor.ProcessState;
 import io.trino.operator.WorkProcessor.Transformation;
 import io.trino.operator.WorkProcessor.TransformationState;
 import io.trino.operator.window.FrameInfo;
+import io.trino.operator.window.MappedWindowFunction;
 import io.trino.operator.window.Partitioner;
 import io.trino.operator.window.PartitionerSupplier;
 import io.trino.operator.window.PatternRecognitionPartitioner;
@@ -207,6 +208,8 @@ public class WindowOperator
     private final List<Type> outputTypes;
     private final int[] outputChannels;
     private final List<WindowFunction> windowFunctions;
+    private final List<MappedWindowFunction> mappedWindowFunctions;
+    private final LocalMemoryContext windowFunctionsMemoryContext;
     private final List<FrameInfo> frames;
     private final WindowInfo.DriverWindowInfoBuilder windowInfo;
     private final AtomicReference<WindowInfo> driverWindowInfo = new AtomicReference<>(WindowInfo.emptyInfo());
@@ -261,9 +264,12 @@ public class WindowOperator
 
         this.operatorContext = operatorContext;
         this.outputChannels = Ints.toArray(outputChannels);
-        this.windowFunctions = windowFunctionDefinitions.stream()
+        this.mappedWindowFunctions = windowFunctionDefinitions.stream()
                 .map(WindowFunctionDefinition::createWindowFunction)
                 .collect(toImmutableList());
+        this.windowFunctions = ImmutableList.copyOf(mappedWindowFunctions);
+        this.windowFunctionsMemoryContext = operatorContext.aggregateUserMemoryContext().newLocalMemoryContext(WindowFunction.class.getSimpleName());
+        mappedWindowFunctions.forEach(function -> function.setMemoryUpdater(this::updateWindowFunctionsMemoryUsage));
         if (windowFunctionDefinitions.stream().anyMatch(definition -> definition.getFrameInfo().isPresent())) {
             this.frames = windowFunctionDefinitions.stream()
                     .map(functionDefinition -> functionDefinition.getFrameInfo().get())
@@ -425,6 +431,15 @@ public class WindowOperator
     public void finishMemoryRevoke()
     {
         spillablePagesToPagesIndexes.get().finishRevokeMemory();
+    }
+
+    private void updateWindowFunctionsMemoryUsage()
+    {
+        long bytes = 0;
+        for (MappedWindowFunction function : mappedWindowFunctions) {
+            bytes += function.getEstimatedSize();
+        }
+        windowFunctionsMemoryContext.setBytes(bytes);
     }
 
     private static class PagesIndexWithHashStrategies
@@ -639,6 +654,7 @@ public class WindowOperator
         {
             boolean finishing = partition == null;
             if (finishing) {
+                windowFunctionsMemoryContext.setBytes(0);
                 if (pageBuilder.isEmpty()) {
                     return TransformationState.finished();
                 }
@@ -652,6 +668,7 @@ public class WindowOperator
             while (!pageBuilder.isFull() && partition.hasNext()) {
                 partition.processNextRow(pageBuilder);
             }
+            updateWindowFunctionsMemoryUsage();
             if (!pageBuilder.isFull()) {
                 return needsMoreData();
             }
