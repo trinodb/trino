@@ -18,6 +18,7 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import jakarta.annotation.Nullable;
 
 import java.util.function.Supplier;
 
@@ -37,11 +38,23 @@ public final class OuterLookupSource
 
     private final LookupSource lookupSource;
     private final OuterPositionTracker outerPositionTracker;
+    @Nullable
+    private final BatchedOutput batchedOutput;
 
     private OuterLookupSource(LookupSource lookupSource, OuterPositionTracker outerPositionTracker)
     {
         this.lookupSource = requireNonNull(lookupSource, "lookupSource is null");
         this.outerPositionTracker = requireNonNull(outerPositionTracker, "outerPositionTracker is null");
+        BatchedOutput delegate = lookupSource.batchedOutput();
+        if (delegate == null) {
+            this.batchedOutput = null;
+        }
+        else {
+            this.batchedOutput = (joinPositions, offset, positionCount, hasNulls, scratchBlockIndices, scratchBlockPositions, pageBuilder) -> {
+                this.outerPositionTracker.positionsVisited(joinPositions, offset, positionCount, hasNulls);
+                delegate.appendTo(joinPositions, offset, positionCount, hasNulls, scratchBlockIndices, scratchBlockPositions, pageBuilder);
+            };
+        }
     }
 
     @Override
@@ -66,6 +79,24 @@ public final class OuterLookupSource
     public long joinPositionWithinPartition(long joinPosition)
     {
         return lookupSource.joinPositionWithinPartition(joinPosition);
+    }
+
+    @Override
+    public boolean requiresExternalHash()
+    {
+        return lookupSource.requiresExternalHash();
+    }
+
+    @Override
+    public void getJoinPosition(int[] positions, Page hashChannelsPage, Page allChannelsPage, long[] rawHashes, long[] result)
+    {
+        lookupSource.getJoinPosition(positions, hashChannelsPage, allChannelsPage, rawHashes, result);
+    }
+
+    @Override
+    public void getJoinPositionRange(int positionCount, Page hashChannelsPage, Page allChannelsPage, long[] rawHashes, long[] result)
+    {
+        lookupSource.getJoinPositionRange(positionCount, hashChannelsPage, allChannelsPage, rawHashes, result);
     }
 
     @Override
@@ -97,6 +128,31 @@ public final class OuterLookupSource
     {
         lookupSource.appendTo(position, pageBuilder, outputChannelOffset);
         outerPositionTracker.positionVisited(position);
+    }
+
+    @Override
+    public boolean hasFilter()
+    {
+        return lookupSource.hasFilter();
+    }
+
+    @Override
+    public boolean hasPositionLinks()
+    {
+        return lookupSource.hasPositionLinks();
+    }
+
+    @Override
+    public boolean tracksVisitedPositions()
+    {
+        return true;
+    }
+
+    @Override
+    @Nullable
+    public BatchedOutput batchedOutput()
+    {
+        return batchedOutput;
     }
 
     @Override
@@ -187,6 +243,24 @@ public final class OuterLookupSource
         {
             verify(!finished);
             visitedPositions[toIntExact(position)] = true;
+        }
+
+        public synchronized void positionsVisited(long[] positions, int offset, int positionCount, boolean hasNulls)
+        {
+            verify(!finished);
+            if (!hasNulls) {
+                for (int index = 0; index < positionCount; index++) {
+                    visitedPositions[toIntExact(positions[offset + index])] = true;
+                }
+            }
+            else {
+                for (int index = 0; index < positionCount; index++) {
+                    long joinPosition = positions[offset + index];
+                    if (joinPosition >= 0) {
+                        visitedPositions[toIntExact(joinPosition)] = true;
+                    }
+                }
+            }
         }
 
         public synchronized OuterPositionIterator getOuterPositionIterator()

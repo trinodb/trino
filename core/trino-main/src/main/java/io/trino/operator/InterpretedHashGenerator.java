@@ -167,8 +167,10 @@ public class InterpretedHashGenerator
                     ValueBlock dictionary = dictionaryBlock.getDictionary();
                     long[] dictionaryHashes = new long[dictionary.getPositionCount()];
                     hashOperator.hashBatched(dictionary, dictionaryHashes, 0, dictionary.getPositionCount());
+                    int[] rawIds = dictionaryBlock.getRawIds();
+                    int rawIdsOffset = dictionaryBlock.getRawIdsOffset() + positionOffset;
                     for (int i = 0; i < length; i++) {
-                        hashes[i] = dictionaryHashes[dictionaryBlock.getId(i + positionOffset)];
+                        hashes[i] = dictionaryHashes[rawIds[rawIdsOffset + i]];
                     }
                 }
                 else {
@@ -191,8 +193,10 @@ public class InterpretedHashGenerator
                     ValueBlock dictionary = dictionaryBlock.getDictionary();
                     long[] dictionaryHashes = new long[dictionary.getPositionCount()];
                     hashOperator.hashBatched(dictionary, dictionaryHashes, 0, dictionary.getPositionCount());
+                    int[] rawIds = dictionaryBlock.getRawIds();
+                    int rawIdsOffset = dictionaryBlock.getRawIdsOffset() + positionOffset;
                     for (int i = 0; i < length; i++) {
-                        long hash = dictionaryHashes[dictionaryBlock.getId(i + positionOffset)];
+                        long hash = dictionaryHashes[rawIds[rawIdsOffset + i]];
                         hashes[i] = CombineHashFunction.getHash(hashes[i], hash);
                     }
                 }
@@ -217,8 +221,10 @@ public class InterpretedHashGenerator
                     long[] dictionaryHashes = new long[dictionary.getPositionCount()];
                     // Dictionary may contain nulls, only the input positions are guaranteed to be non-null
                     hashOperator.hashBatched(dictionary, dictionaryHashes, 0, dictionary.getPositionCount());
+                    int[] rawIds = dictionaryBlock.getRawIds();
+                    int rawIdsOffset = dictionaryBlock.getRawIdsOffset();
                     for (int position : positions) {
-                        hashes[position] = dictionaryHashes[dictionaryBlock.getId(position)];
+                        hashes[position] = dictionaryHashes[rawIds[rawIdsOffset + position]];
                     }
                 }
                 else {
@@ -242,8 +248,10 @@ public class InterpretedHashGenerator
                     long[] dictionaryHashes = new long[dictionary.getPositionCount()];
                     // Dictionary may contain nulls, only the input positions are guaranteed to be non-null
                     hashOperator.hashBatched(dictionary, dictionaryHashes, 0, dictionary.getPositionCount());
+                    int[] rawIds = dictionaryBlock.getRawIds();
+                    int rawIdsOffset = dictionaryBlock.getRawIdsOffset();
                     for (int position : positions) {
-                        long hash = dictionaryHashes[dictionaryBlock.getId(position)];
+                        long hash = dictionaryHashes[rawIds[rawIdsOffset + position]];
                         hashes[position] = CombineHashFunction.getHash(hashes[position], hash);
                     }
                 }

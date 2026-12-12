@@ -17,9 +17,11 @@ import com.google.common.annotations.VisibleForTesting;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.Bitmap;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.BigintType;
 
@@ -53,6 +55,7 @@ public class BigintGroupByHash
     // the hash table from values to groupIds
     private long[] values;
     private int[] groupIds;
+    private final int[] batchPositions = new int[BATCH_SIZE];
 
     // groupId for the null value
     private int nullGroupId = -1;
@@ -110,6 +113,7 @@ public class BigintGroupByHash
                 sizeOf(groupIds) +
                 sizeOf(values) +
                 sizeOf(valuesByGroupId) +
+                sizeOf(batchPositions) +
                 preallocatedMemoryInBytes;
     }
 
@@ -191,33 +195,25 @@ public class BigintGroupByHash
     private int putIfAbsent(int position, Block block)
     {
         if (block.isNull(position)) {
-            if (nullGroupId < 0) {
-                // set null group id
-                nullGroupId = nextGroupId++;
-            }
-
-            return nullGroupId;
+            return getOrCreateNullGroupId();
         }
 
         long value = BIGINT.getLong(block, position);
-        int hashPosition = getHashPosition(value, mask);
-
-        // look for an empty slot or a slot containing this key
-        while (true) {
-            int groupId = groupIds[hashPosition];
-            if (groupId == -1) {
-                break;
-            }
-
-            if (value == values[hashPosition]) {
-                return groupId;
-            }
-
-            // increment position and mask to handle wrap around
-            hashPosition = (hashPosition + 1) & mask;
+        int hashPosition = findSlot(value, getHashPosition(value, mask), values, groupIds, mask);
+        int groupId = groupIds[hashPosition];
+        if (groupId != -1) {
+            return groupId;
         }
-
         return addNewGroup(hashPosition, value);
+    }
+
+    private int getOrCreateNullGroupId()
+    {
+        if (nullGroupId < 0) {
+            // set null group id
+            nullGroupId = nextGroupId++;
+        }
+        return nullGroupId;
     }
 
     private int addNewGroup(int hashPosition, long value)
@@ -234,6 +230,86 @@ public class BigintGroupByHash
             tryRehash();
         }
         return groupId;
+    }
+
+    // Finds the slot containing value, or the first empty slot (groupIds[slot] == -1).
+    // Caller must ensure the table has at least one free slot.
+    private static int findSlot(long value, int hashPosition, long[] values, int[] groupIds, int mask)
+    {
+        while (true) {
+            int groupId = groupIds[hashPosition];
+            if (groupId == -1 || value == values[hashPosition]) {
+                return hashPosition;
+            }
+            hashPosition = (hashPosition + 1) & mask;
+        }
+    }
+
+    // Caller must ensure maxFill - nextGroupId >= batchSize before calling.
+    private void putBatchNoRehash(long[] rawValues, int rawStart, int batchSize, int[] outputGroupIds, int outputStart)
+    {
+        int mask = this.mask;
+        long[] values = this.values;
+        int[] groupIds = this.groupIds;
+        long[] valuesByGroupId = this.valuesByGroupId;
+        int[] positions = this.batchPositions;
+
+        for (int index = 0; index < batchSize; index++) {
+            positions[index] = getHashPosition(rawValues[rawStart + index], mask);
+        }
+
+        int nextGroup = this.nextGroupId;
+        for (int index = 0; index < batchSize; index++) {
+            long value = rawValues[rawStart + index];
+            int hashPosition = findSlot(value, positions[index], values, groupIds, mask);
+            int foundGroupId = groupIds[hashPosition];
+            if (foundGroupId == -1) {
+                foundGroupId = nextGroup++;
+                values[hashPosition] = value;
+                valuesByGroupId[foundGroupId] = value;
+                groupIds[hashPosition] = foundGroupId;
+            }
+            if (outputGroupIds != null) {
+                outputGroupIds[outputStart + index] = foundGroupId;
+            }
+        }
+        this.nextGroupId = nextGroup;
+    }
+
+    // Caller must ensure maxFill - nextGroupId >= batchSize before calling.
+    private void putBatchNullableNoRehash(long[] rawValues, long[] validity, int rawOffset, int start, int batchSize, int[] outputGroupIds)
+    {
+        int mask = this.mask;
+        long[] values = this.values;
+        int[] groupIds = this.groupIds;
+        long[] valuesByGroupId = this.valuesByGroupId;
+
+        int nextGroup = this.nextGroupId;
+        for (int index = 0; index < batchSize; index++) {
+            int position = start + index;
+            int foundGroupId;
+            if (!Bitmap.isSet(validity, rawOffset, position)) {
+                if (nullGroupId < 0) {
+                    nullGroupId = nextGroup++;
+                }
+                foundGroupId = nullGroupId;
+            }
+            else {
+                long value = rawValues[rawOffset + position];
+                int hashPosition = findSlot(value, getHashPosition(value, mask), values, groupIds, mask);
+                foundGroupId = groupIds[hashPosition];
+                if (foundGroupId == -1) {
+                    foundGroupId = nextGroup++;
+                    values[hashPosition] = value;
+                    valuesByGroupId[foundGroupId] = value;
+                    groupIds[hashPosition] = foundGroupId;
+                }
+            }
+            if (outputGroupIds != null) {
+                outputGroupIds[position] = foundGroupId;
+            }
+        }
+        this.nextGroupId = nextGroup;
     }
 
     private boolean tryRehash()
@@ -257,22 +333,20 @@ public class BigintGroupByHash
         int[] newGroupIds = new int[newCapacity];
         Arrays.fill(newGroupIds, -1);
 
-        for (int i = 0; i < values.length; i++) {
-            int groupId = groupIds[i];
-
-            if (groupId != -1) {
-                long value = values[i];
-                int hashPosition = getHashPosition(value, newMask);
-
-                // find an empty slot for the address
-                while (newGroupIds[hashPosition] != -1) {
-                    hashPosition = (hashPosition + 1) & newMask;
-                }
-
-                // record the mapping
-                newValues[hashPosition] = value;
-                newGroupIds[hashPosition] = groupId;
+        long[] existingValues = this.valuesByGroupId;
+        int groupCount = this.nextGroupId;
+        int nullId = this.nullGroupId;
+        for (int groupId = 0; groupId < groupCount; groupId++) {
+            if (groupId == nullId) {
+                continue;
             }
+            long value = existingValues[groupId];
+            int hashPosition = getHashPosition(value, newMask);
+            while (newGroupIds[hashPosition] != -1) {
+                hashPosition = (hashPosition + 1) & newMask;
+            }
+            newValues[hashPosition] = value;
+            newGroupIds[hashPosition] = groupId;
         }
 
         mask = newMask;
@@ -347,6 +421,30 @@ public class BigintGroupByHash
             int positionCount = block.getPositionCount();
             checkState(lastPosition <= positionCount, "position count out of bound");
             int remainingPositions = positionCount - lastPosition;
+
+            if (block instanceof LongArrayBlock longBlock) {
+                long[] rawValues = longBlock.getRawValues();
+                int rawOffset = longBlock.getRawValuesOffset();
+                long[] validity = longBlock.getRawValueIsValid();
+                while (remainingPositions != 0) {
+                    int batchSize = min(remainingPositions, BATCH_SIZE);
+                    if (!ensureHashTableSize(batchSize)) {
+                        return false;
+                    }
+
+                    if (validity == null) {
+                        putBatchNoRehash(rawValues, rawOffset + lastPosition, batchSize, null, 0);
+                    }
+                    else {
+                        putBatchNullableNoRehash(rawValues, validity, rawOffset, lastPosition, batchSize, null);
+                    }
+
+                    lastPosition += batchSize;
+                    remainingPositions -= batchSize;
+                }
+                verify(lastPosition == positionCount);
+                return true;
+            }
 
             while (remainingPositions != 0) {
                 int batchSize = min(remainingPositions, BATCH_SIZE);
@@ -483,6 +581,30 @@ public class BigintGroupByHash
             checkState(!finished);
 
             int remainingPositions = positionCount - lastPosition;
+
+            if (block instanceof LongArrayBlock longBlock) {
+                long[] rawValues = longBlock.getRawValues();
+                int rawOffset = longBlock.getRawValuesOffset();
+                long[] validity = longBlock.getRawValueIsValid();
+                while (remainingPositions != 0) {
+                    int batchSize = min(remainingPositions, BATCH_SIZE);
+                    if (!ensureHashTableSize(batchSize)) {
+                        return false;
+                    }
+
+                    if (validity == null) {
+                        putBatchNoRehash(rawValues, rawOffset + lastPosition, batchSize, groupIds, lastPosition);
+                    }
+                    else {
+                        putBatchNullableNoRehash(rawValues, validity, rawOffset, lastPosition, batchSize, groupIds);
+                    }
+
+                    lastPosition += batchSize;
+                    remainingPositions -= batchSize;
+                }
+                verify(lastPosition == positionCount);
+                return true;
+            }
 
             while (remainingPositions != 0) {
                 int batchSize = min(remainingPositions, BATCH_SIZE);
