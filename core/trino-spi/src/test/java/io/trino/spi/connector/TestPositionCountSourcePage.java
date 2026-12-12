@@ -36,4 +36,17 @@ class TestPositionCountSourcePage
         page.selectPositions(positions, 15, 2);
         assertThat(page.getPositionCount()).isEqualTo(2);
     }
+
+    @Test
+    void testSelectRegionValidatesRegion()
+    {
+        SourcePage page = SourcePage.create(10);
+        assertThatThrownBy(() -> page.selectRegion(8, 3))
+                .isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> page.selectRegion(-1, 3))
+                .isInstanceOf(IndexOutOfBoundsException.class);
+
+        page.selectRegion(8, 2);
+        assertThat(page.getPositionCount()).isEqualTo(2);
+    }
 }

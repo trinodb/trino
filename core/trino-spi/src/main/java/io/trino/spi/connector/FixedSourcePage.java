@@ -91,4 +91,10 @@ final class FixedSourcePage
     {
         page = page.getPositions(positions, offset, size);
     }
+
+    @Override
+    public void selectRegion(int offset, int length)
+    {
+        page = page.getRegion(offset, length);
+    }
 }

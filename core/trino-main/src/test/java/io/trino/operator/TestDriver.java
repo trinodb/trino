@@ -19,16 +19,21 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.common.util.concurrent.Uninterruptibles;
 import io.airlift.units.Duration;
+import io.trino.Session;
 import io.trino.execution.ScheduledSplit;
 import io.trino.execution.SplitAssignment;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.metadata.Split;
 import io.trino.metadata.TableHandle;
+import io.trino.operator.project.InputPageProjection;
+import io.trino.operator.project.PageProcessorMetrics;
+import io.trino.operator.project.PageProjectionsProcessor;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorSplit;
 import io.trino.spi.connector.FixedPageSource;
+import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.Type;
 import io.trino.split.PageSourceProvider;
 import io.trino.sql.planner.plan.PlanNodeId;
@@ -41,6 +46,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
 
+import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
@@ -53,14 +60,20 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.LATE_MATERIALIZATION_ENABLED;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.execution.SplitRunner.BlockedReason.MEMORY;
 import static io.trino.execution.SplitRunner.BlockedReason.OPERATOR;
 import static io.trino.execution.SplitRunner.BlockedReason.OUTPUT;
 import static io.trino.execution.SplitRunner.BlockedReason.SOURCE;
+import static io.trino.operator.PageAssertions.assertPageEquals;
+import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
+import static io.trino.operator.project.SelectedPositions.positionsRange;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -489,6 +502,65 @@ public class TestDriver
         assertThat(driver.getDestroyedFuture().isDone()).isTrue();
     }
 
+    @Test
+    public void testMaskedHandOff()
+    {
+        DriverContext driverContext = createDriverContext(true);
+        Page page = new Page(createLongSequenceBlock(0, 10), createLongSequenceBlock(100, 110));
+        MaskedSourceOperator source = new MaskedSourceOperator(
+                driverContext.addOperatorContext(0, new PlanNodeId("source"), "source"),
+                ImmutableList.of(page.getRegion(0, 0), page));
+        MaskedSinkOperator sink = new MaskedSinkOperator(driverContext.addOperatorContext(1, new PlanNodeId("sink"), "sink"));
+
+        Driver driver = Driver.createDriver(driverContext, source, sink);
+        assertThat(driver.processForDuration(new Duration(1, SECONDS)).isDone()).isTrue();
+        assertThat(driver.isFinished()).isTrue();
+
+        // the empty masked page is skipped
+        assertThat(sink.pages).isEmpty();
+        MaskedPage maskedPage = getOnlyElement(sink.maskedPages);
+        assertThatThrownBy(() -> maskedPage.getBlock(0))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("masked page is invalidated");
+
+        // the sink reads only the first channel
+        long sizeInBytes = page.getBlock(0).getSizeInBytes();
+        OperatorStats sourceStats = source.getOperatorContext().getOperatorStats();
+        assertThat(sourceStats.getOutputPositions()).isEqualTo(10);
+        assertThat(sourceStats.getOutputDataSize().toBytes()).isEqualTo(sizeInBytes);
+        OperatorStats sinkStats = sink.getOperatorContext().getOperatorStats();
+        assertThat(sinkStats.getInputPositions()).isEqualTo(10);
+        assertThat(sinkStats.getInputDataSize().toBytes()).isEqualTo(sizeInBytes);
+    }
+
+    @Test
+    public void testMaskedHandOffDisabled()
+    {
+        DriverContext driverContext = createDriverContext(false);
+        Page page = new Page(createLongSequenceBlock(0, 10), createLongSequenceBlock(100, 110));
+        MaskedSourceOperator source = new MaskedSourceOperator(
+                driverContext.addOperatorContext(0, new PlanNodeId("source"), "source"),
+                ImmutableList.of(page));
+        MaskedSinkOperator sink = new MaskedSinkOperator(driverContext.addOperatorContext(1, new PlanNodeId("sink"), "sink"));
+
+        Driver driver = Driver.createDriver(driverContext, source, sink);
+        assertThat(driver.processForDuration(new Duration(1, SECONDS)).isDone()).isTrue();
+        assertThat(driver.isFinished()).isTrue();
+
+        assertThat(sink.maskedPages).isEmpty();
+        assertPageEquals(ImmutableList.of(BIGINT, BIGINT), getOnlyElement(sink.pages), page);
+    }
+
+    private DriverContext createDriverContext(boolean lateMaterializationEnabled)
+    {
+        Session session = Session.builder(TEST_SESSION)
+                .setSystemProperty(LATE_MATERIALIZATION_ENABLED, Boolean.toString(lateMaterializationEnabled))
+                .build();
+        return createTaskContext(executor, scheduledExecutor, session)
+                .addPipelineContext(0, true, true, false)
+                .addDriverContext();
+    }
+
     private static Split newMockSplit()
     {
         return new Split(TEST_CATALOG_HANDLE, new MockSplit());
@@ -720,6 +792,137 @@ public class TestDriver
         private boolean isCancelled()
         {
             return blocked.isCancelled();
+        }
+    }
+
+    private static class MaskedSourceOperator
+            implements Operator
+    {
+        private final OperatorContext operatorContext;
+        private final Iterator<Page> pages;
+        private final PageProjectionsProcessor projectionsProcessor = new PageProjectionsProcessor(
+                ImmutableList.of(new InputPageProjection(0), new InputPageProjection(1)),
+                MAX_BATCH_SIZE);
+
+        public MaskedSourceOperator(OperatorContext operatorContext, List<Page> pages)
+        {
+            this.operatorContext = operatorContext;
+            this.pages = pages.iterator();
+        }
+
+        @Override
+        public OperatorContext getOperatorContext()
+        {
+            return operatorContext;
+        }
+
+        @Override
+        public boolean needsInput()
+        {
+            return false;
+        }
+
+        @Override
+        public void addInput(Page page)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Page getOutput()
+        {
+            return pages.next();
+        }
+
+        @Override
+        public boolean producesMaskedOutput()
+        {
+            return true;
+        }
+
+        @Override
+        public MaskedPage getMaskedOutput()
+        {
+            Page page = pages.next();
+            return MaskedPage.applyMask(
+                    operatorContext.getSession().toConnectorSession(),
+                    SourcePage.create(page),
+                    positionsRange(0, page.getPositionCount()),
+                    projectionsProcessor,
+                    operatorContext.localUserMemoryContext(),
+                    new PageProcessorMetrics());
+        }
+
+        @Override
+        public void finish() {}
+
+        @Override
+        public boolean isFinished()
+        {
+            return !pages.hasNext();
+        }
+    }
+
+    private static class MaskedSinkOperator
+            implements Operator
+    {
+        private final OperatorContext operatorContext;
+        private final List<MaskedPage> maskedPages = new ArrayList<>();
+        private final List<Page> pages = new ArrayList<>();
+        private boolean finished;
+
+        public MaskedSinkOperator(OperatorContext operatorContext)
+        {
+            this.operatorContext = operatorContext;
+        }
+
+        @Override
+        public OperatorContext getOperatorContext()
+        {
+            return operatorContext;
+        }
+
+        @Override
+        public boolean needsInput()
+        {
+            return !finished;
+        }
+
+        @Override
+        public void addInput(Page page)
+        {
+            pages.add(page);
+        }
+
+        @Override
+        public boolean supportsMaskedInput()
+        {
+            return true;
+        }
+
+        @Override
+        public void addMaskedInput(MaskedPage maskedPage)
+        {
+            maskedPage.getBlock(0);
+            maskedPages.add(maskedPage);
+        }
+
+        @Override
+        public Page getOutput()
+        {
+            return null;
+        }
+
+        @Override
+        public void finish()
+        {
+            finished = true;
+        }
+
+        @Override
+        public boolean isFinished()
+        {
+            return finished;
         }
     }
 

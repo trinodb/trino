@@ -75,6 +75,22 @@ public class OutputValidatingSourceOperator
     }
 
     @Override
+    public boolean producesMaskedOutput()
+    {
+        return delegate.producesMaskedOutput();
+    }
+
+    @Override
+    public MaskedPage getMaskedOutput()
+    {
+        MaskedPage maskedPage = delegate.getMaskedOutput();
+        if (maskedPage != null) {
+            maskedPage.setOutputValidator(outputTypes, debugContextSupplier);
+        }
+        return maskedPage;
+    }
+
+    @Override
     public ListenableFuture<Void> startMemoryRevoke()
     {
         return delegate.startMemoryRevoke();

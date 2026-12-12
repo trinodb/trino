@@ -24,6 +24,7 @@ import io.trino.sql.planner.plan.PlanNodeId;
 import java.util.ArrayDeque;
 import java.util.Deque;
 
+import static com.google.common.base.Preconditions.checkState;
 import static io.trino.SystemSessionProperties.isJoinShortCircuitEnabled;
 import static io.trino.operator.WorkProcessor.ProcessState.blocked;
 import static io.trino.operator.WorkProcessor.ProcessState.finished;
@@ -37,9 +38,12 @@ public class WorkProcessorSourceOperatorAdapter
     private final OperatorContext operatorContext;
     private final PlanNodeId sourceId;
     private final WorkProcessorSourceOperator sourceOperator;
-    private final WorkProcessor<Page> pages;
     private final SplitBuffer splitBuffer;
     private final boolean finishWithoutSplits;
+
+    // the regular and masked streams share one source, so only one of them is ever built
+    private WorkProcessor<Page> pages;
+    private WorkProcessor<MaskedPage> maskedPages;
 
     private boolean operatorFinishing;
 
@@ -63,9 +67,6 @@ public class WorkProcessorSourceOperatorAdapter
                         operatorContext,
                         operatorContext.getDriverContext().getYieldSignal(),
                         WorkProcessor.create(splitBuffer));
-        this.pages = sourceOperator.getOutputPages()
-                .withProcessStateMonitor(_ -> updateOperatorStats())
-                .finishWhen(() -> operatorFinishing);
         operatorContext.setInfoSupplier(() -> sourceOperator.getOperatorInfo().orElse(null));
     }
 
@@ -95,7 +96,10 @@ public class WorkProcessorSourceOperatorAdapter
         splitBuffer.noMoreSplits();
         if (finishWithoutSplits && splitBuffer.isFinishedWithoutSplits()) {
             // nothing to read, so finish without waiting for the next operator to pull pages
-            pages.process();
+            WorkProcessor<?> activePages = activePages();
+            if (activePages != null) {
+                activePages.process();
+            }
         }
     }
 
@@ -108,11 +112,12 @@ public class WorkProcessorSourceOperatorAdapter
     @Override
     public ListenableFuture<Void> isBlocked()
     {
-        if (!pages.isBlocked()) {
+        WorkProcessor<?> activePages = activePages();
+        if (activePages == null || !activePages.isBlocked()) {
             return NOT_BLOCKED;
         }
 
-        return pages.getBlockedFuture();
+        return activePages.getBlockedFuture();
     }
 
     @Override
@@ -130,15 +135,52 @@ public class WorkProcessorSourceOperatorAdapter
     @Override
     public Page getOutput()
     {
-        if (!pages.process()) {
+        checkState(maskedPages == null, "masked output is already requested");
+        if (pages == null) {
+            pages = sourceOperator.getOutputPages()
+                    .withProcessStateMonitor(_ -> updateOperatorStats())
+                    .finishWhen(() -> operatorFinishing);
+        }
+        return nextResult(pages);
+    }
+
+    @Override
+    public boolean producesMaskedOutput()
+    {
+        return sourceOperator.producesMaskedOutput();
+    }
+
+    @Override
+    public MaskedPage getMaskedOutput()
+    {
+        checkState(pages == null, "regular output is already requested");
+        if (maskedPages == null) {
+            maskedPages = sourceOperator.getMaskedOutputPages()
+                    .withProcessStateMonitor(_ -> updateOperatorStats())
+                    .finishWhen(() -> operatorFinishing);
+        }
+        return nextResult(maskedPages);
+    }
+
+    private static <T> T nextResult(WorkProcessor<T> processor)
+    {
+        if (!processor.process()) {
             return null;
         }
 
-        if (pages.isFinished()) {
+        if (processor.isFinished()) {
             return null;
         }
 
-        return pages.getResult();
+        return processor.getResult();
+    }
+
+    private WorkProcessor<?> activePages()
+    {
+        if (maskedPages != null) {
+            return maskedPages;
+        }
+        return pages;
     }
 
     @Override
@@ -151,7 +193,12 @@ public class WorkProcessorSourceOperatorAdapter
     @Override
     public boolean isFinished()
     {
-        return pages.isFinished();
+        WorkProcessor<?> activePages = activePages();
+        if (activePages == null) {
+            // no stream is built until the driver pulls, so a scan without splits finishes on its own
+            return finishWithoutSplits && splitBuffer.isFinishedWithoutSplits();
+        }
+        return activePages.isFinished();
     }
 
     @Override
@@ -159,8 +206,7 @@ public class WorkProcessorSourceOperatorAdapter
             throws Exception
     {
         sourceOperator.close();
-        operatorContext.setLatestMetrics(sourceOperator.getMetrics());
-        operatorContext.setLatestConnectorMetrics(sourceOperator.getConnectorMetrics());
+        updateOperatorStats();
     }
 
     private void updateOperatorStats()

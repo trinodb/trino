@@ -91,4 +91,11 @@ final class PositionCountSourcePage
         }
         positionCount = size;
     }
+
+    @Override
+    public void selectRegion(int offset, int length)
+    {
+        Objects.checkFromIndexSize(offset, length, positionCount);
+        positionCount = length;
+    }
 }

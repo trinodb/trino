@@ -120,4 +120,22 @@ public interface SourcePage
      * the underlying reader to filter positions on subsequent reads.
      */
     void selectPositions(int[] positions, int offset, int size);
+
+    /**
+     * Modify this page to mask data internally to the positions
+     * {@code [offset, offset + length)}. After this method is called this page
+     * and all returned blocks and pages will have {@code length} positions.
+     * <p>
+     * This method should be preferred to {@link Block#getRegion(int, int)}
+     * and {@link Page#getRegion(int, int)} where possible, as this allows
+     * the underlying reader to filter positions on subsequent reads.
+     */
+    default void selectRegion(int offset, int length)
+    {
+        int[] positions = new int[length];
+        for (int i = 0; i < length; i++) {
+            positions[i] = offset + i;
+        }
+        selectPositions(positions, 0, length);
+    }
 }
