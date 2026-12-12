@@ -224,7 +224,8 @@ public class MongoMetadata
 
         SchemaTablePrefix prefix = schemaName.map(SchemaTablePrefix::new)
                 .orElseGet(SchemaTablePrefix::new);
-        for (SchemaTableName tableName : listTables(session, prefix)) {
+        Set<SchemaTableName> tables = relationFilter.apply(ImmutableSet.copyOf(listTables(session, prefix)));
+        for (SchemaTableName tableName : tables) {
             try {
                 relationColumns.put(tableName, forTable(tableName, getTableMetadata(tableName).getColumns()));
             }
@@ -233,9 +234,7 @@ public class MongoMetadata
             }
         }
 
-        return relationFilter.apply(relationColumns.keySet()).stream()
-                .map(relationColumns::get)
-                .iterator();
+        return relationColumns.values().iterator();
     }
 
     private List<SchemaTableName> listTables(ConnectorSession session, SchemaTablePrefix prefix)
