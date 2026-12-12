@@ -483,6 +483,70 @@ public abstract class BaseMySqlConnectorTest
     }
 
     @Test
+    public void testLikeWithBackslashPredicatePushdownWithCollation()
+    {
+        String noBackslashEscapesCatalog = "mysql_no_backslash_escapes";
+        getQueryRunner().createCatalog(noBackslashEscapesCatalog, "mysql", ImmutableMap.of(
+                "connection-url", mySqlServer.getJdbcUrl() + "&sessionVariables=sql_mode=NO_BACKSLASH_ESCAPES",
+                "connection-user", mySqlServer.getUsername(),
+                "connection-password", mySqlServer.getPassword()));
+
+        // no underscore in the table name, since metadata lookups escape it with a backslash, which NO_BACKSLASH_ESCAPES makes a literal character
+        try (TestTable table = new TestTable(
+                onRemoteDatabase(),
+                "tpch.testlikebackslash",
+                "(id integer, v varchar(5) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin)")) {
+            // Inserted through Trino, where backslash in a string literal has no special meaning
+            assertUpdate("INSERT INTO mysql." + table.getName() + " VALUES (1, 'a\\_b'), (2, 'a_b'), (3, 'a\\xb'), (4, 'xy_'), (5, 'x\\z'), (6, 'ab\\')", 6);
+
+            // the same table, read with the backslash escape character of MySQL LIKE on and off
+            for (String catalog : List.of("mysql", noBackslashEscapesCatalog)) {
+                String tableName = catalog + "." + table.getName();
+                // Trino LIKE without ESCAPE has no escape character
+                assertThat(query("SELECT id FROM " + tableName + " WHERE v LIKE '%a\\_b'"))
+                        .matches("VALUES 1, 3")
+                        .isFullyPushedDown();
+                assertThat(query("SELECT id FROM " + tableName + " WHERE v LIKE '%\\_'"))
+                        .matches("VALUES 5")
+                        .isFullyPushedDown();
+                assertThat(query("SELECT id FROM " + tableName + " WHERE v LIKE '%\\'"))
+                        .matches("VALUES 6")
+                        .isFullyPushedDown();
+                assertThat(query("SELECT id FROM " + tableName + " WHERE v LIKE '%a_b'"))
+                        .matches("VALUES 2")
+                        .isFullyPushedDown();
+                assertThat(query("SELECT id FROM " + tableName + " WHERE v LIKE '%a\\_b' ESCAPE '#'"))
+                        .matches("VALUES 1, 3")
+                        .isFullyPushedDown();
+            }
+        }
+    }
+
+    @Test
+    public void testLikeWithDynamicPatternWithoutEscape()
+    {
+        try (TestTable table = new TestTable(
+                onRemoteDatabase(),
+                "tpch.test_like_with_dynamic_pattern",
+                "(id integer, v varchar(5) CHARACTER SET latin1 COLLATE latin1_bin, pattern longtext CHARACTER SET latin1 COLLATE latin1_bin)")) {
+            assertUpdate(
+                    """
+                    INSERT INTO %s VALUES
+                        (1, 'a\\_b', '%%a\\_b'),
+                        (2, 'a_b', '%%a\\_b'),
+                        (3, 'a\\xb', '%%a\\_b'),
+                        (4, 'axb', 'a_b')
+                    """.formatted(table.getName()),
+                    4);
+
+            // a non-constant pattern cannot be escaped during planning, so it is evaluated by Trino
+            assertThat(query("SELECT id FROM " + table.getName() + " WHERE v LIKE pattern"))
+                    .matches("VALUES 1, 3, 4")
+                    .isNotFullyPushedDown(FilterNode.class);
+        }
+    }
+
+    @Test
     @Override
     public void testVarcharEqualityPushdownIgnoresTrailingSpaces()
     {
