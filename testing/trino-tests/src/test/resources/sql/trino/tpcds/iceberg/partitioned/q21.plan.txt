@@ -10,8 +10,7 @@ local exchange (GATHER, SINGLE, [])
                                     partial aggregation over (i_item_id, inv_warehouse_sk)
                                         join (INNER, REPLICATED):
                                             join (INNER, REPLICATED):
-                                                dynamic filter (inv_warehouse_sk::EQUAL, inv_date_sk::EQUAL, inv_item_sk::EQUAL)
-                                                    scan inventory
+                                                scan inventory
                                                 local exchange (GATHER, SINGLE, [])
                                                     remote exchange (REPLICATE, BROADCAST, [])
                                                         scan item

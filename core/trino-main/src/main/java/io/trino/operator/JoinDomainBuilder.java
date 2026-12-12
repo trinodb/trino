@@ -96,6 +96,7 @@ public class JoinDomainBuilder
 
     private boolean collectDistinctValues = true;
     private boolean collectMinMax;
+    private boolean sawInputRow;
 
     private long retainedSizeInBytes = INSTANCE_SIZE;
 
@@ -169,6 +170,7 @@ public class JoinDomainBuilder
         if (block.hasNull()) {
             nullAllowed = true;
         }
+        sawInputRow |= block.getPositionCount() > 0;
         if (collectDistinctValues) {
             switch (block) {
                 case ValueBlock valueBlock -> {
@@ -274,6 +276,16 @@ public class JoinDomainBuilder
                 retainedSizeInBytes += maxValue.getRetainedSizeInBytes();
             }
         }
+    }
+
+    public boolean sawInputRow()
+    {
+        return sawInputRow;
+    }
+
+    public boolean sawNull()
+    {
+        return nullAllowed;
     }
 
     public void disableMinMax()
