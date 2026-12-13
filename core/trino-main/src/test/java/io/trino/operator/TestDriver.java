@@ -28,6 +28,7 @@ import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorSplit;
+import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.FixedPageSource;
 import io.trino.spi.type.Type;
 import io.trino.split.PageSourceProvider;
@@ -183,7 +184,8 @@ public class TestDriver
                         memoryContext),
                 TEST_TABLE_HANDLE,
                 Optional.empty(),
-                ImmutableList.of());
+                ImmutableList.of(),
+                DynamicFilter.EMPTY);
 
         PageConsumerOperator sink = createSinkOperator(types);
         Driver driver = Driver.createDriver(driverContext, source, sink);
@@ -753,7 +755,7 @@ public class TestDriver
                 TableHandle table,
                 List<ColumnHandle> columns)
         {
-            super(operatorContext, planNodeId, pageSourceProvider, table, Optional.empty(), columns);
+            super(operatorContext, planNodeId, pageSourceProvider, table, Optional.empty(), columns, DynamicFilter.EMPTY);
         }
 
         @Override
@@ -773,7 +775,7 @@ public class TestDriver
                 TableHandle table,
                 List<ColumnHandle> columns)
         {
-            super(operatorContext, planNodeId, pageSourceProvider, table, Optional.empty(), columns);
+            super(operatorContext, planNodeId, pageSourceProvider, table, Optional.empty(), columns, DynamicFilter.EMPTY);
         }
 
         @Override
@@ -798,7 +800,7 @@ public class TestDriver
                 TableHandle table,
                 List<ColumnHandle> columns)
         {
-            super(operatorContext, planNodeId, pageSourceProvider, table, Optional.empty(), columns);
+            super(operatorContext, planNodeId, pageSourceProvider, table, Optional.empty(), columns, DynamicFilter.EMPTY);
         }
 
         @Override

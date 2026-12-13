@@ -238,6 +238,39 @@ An address dimension key can be composed of other columns such as
 This usage allows dynamic filtering to succeed even with a large number
 of selected rows from the dimension table.
 
+(topn-dynamic-filtering)=
+## Dynamic filtering for `ORDER BY ... LIMIT`
+
+Trino also derives dynamic filters from queries which select the first rows in
+a specified order, such as the following query:
+
+> SELECT \*
+> FROM events
+> WHERE service = 'checkout'
+> ORDER BY event_time DESC
+> LIMIT 10;
+
+Once a worker has found 10 rows, rows with an `event_time` lower than the
+lowest of these 10 rows cannot be part of the result. The worker uses this
+boundary as a dynamic filter on the `event_time` column of the table scan,
+and narrows the filter while it finds rows with higher values. Each split
+opened by the table scan uses the current filter, so connectors can skip files
+and row groups whose statistics show that they cannot contain rows within the
+boundary.
+
+The dynamic filter is created when the first column of the `ORDER BY` clause
+is a column of the scanned table and the rows of the table scan reach the
+`ORDER BY ... LIMIT` without passing through a join, aggregation, or another
+operation which changes the rows or that column. The column must not be of
+type `REAL`, `DOUBLE`, `NUMBER`, `ARRAY`, or `ROW`. The filter is local to each worker.
+
+The filter is most effective when the table is sorted or clustered on the
+`ORDER BY` column, and when the splits with the most competitive rows are
+processed first. It can be disabled by setting the
+`enable-topn-dynamic-filtering` configuration property, or the
+`enable_topn_dynamic_filtering` session property to `false`. It is also
+disabled when dynamic filtering is disabled.
+
 ## Limitations
 
 - Min-max dynamic filter collection is not supported for `DOUBLE`, `REAL` and unorderable data types.

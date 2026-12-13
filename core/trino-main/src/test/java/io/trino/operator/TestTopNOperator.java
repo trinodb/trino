@@ -14,10 +14,18 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
 import io.trino.ExceededMemoryLimitException;
+import io.trino.connector.TestingColumnHandle;
+import io.trino.operator.TopNOperator.DynamicFilterProducer;
 import io.trino.spi.Page;
+import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.OrderingCompiler;
@@ -29,6 +37,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 
@@ -37,6 +46,7 @@ import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.operator.OperatorAssertion.assertOperatorEquals;
+import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.connector.SortOrder.DESC_NULLS_LAST;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -53,6 +63,8 @@ import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
 @TestInstance(PER_METHOD)
 public class TestTopNOperator
 {
+    private static final ColumnHandle COLUMN = new TestingColumnHandle("column");
+
     private ExecutorService executor;
     private ScheduledExecutorService scheduledExecutor;
     private DriverContext driverContext;
@@ -210,11 +222,120 @@ public class TestTopNOperator
         }
     }
 
+    @Test
+    public void testDynamicFilter()
+            throws Exception
+    {
+        List<Type> types = ImmutableList.of(VARCHAR, BIGINT);
+        TopNDynamicFilter dynamicFilter = new TopNDynamicFilter(COLUMN, BIGINT, ASC_NULLS_LAST, new TypeOperators());
+        OperatorFactory operatorFactory = topNOperatorFactory(
+                types,
+                2,
+                ImmutableList.of(1, 0),
+                ImmutableList.of(ASC_NULLS_LAST, ASC_NULLS_LAST),
+                Optional.of(new DynamicFilterProducer(dynamicFilter, 1)));
+
+        try (Operator operator = operatorFactory.createOperator(driverContext)) {
+            // fewer than N rows are retained
+            addInput(operator, rowPagesBuilder(types).row("a", 5L).build());
+            assertThat(dynamicFilter.getCurrentPredicate().isAll()).isTrue();
+
+            addInput(operator, rowPagesBuilder(types).row("b", 7L).row("c", null).build());
+            assertBoundary(dynamicFilter, 7L);
+
+            addInput(operator, rowPagesBuilder(types).row("d", 9L).row("e", 3L).build());
+            assertBoundary(dynamicFilter, 5L);
+
+            // a row with the same first sort key ranks higher on the second key, so the boundary is inclusive
+            addInput(operator, rowPagesBuilder(types).row("0", 5L).build());
+            assertBoundary(dynamicFilter, 5L);
+
+            assertThat(finish(operator, types)).isEqualTo(resultBuilder(types)
+                    .row("e", 3L)
+                    .row("0", 5L)
+                    .build());
+        }
+    }
+
+    @Test
+    public void testDynamicFilterSharedByOperators()
+            throws Exception
+    {
+        List<Type> types = ImmutableList.of(BIGINT);
+        TopNDynamicFilter dynamicFilter = new TopNDynamicFilter(COLUMN, BIGINT, DESC_NULLS_LAST, new TypeOperators());
+        OperatorFactory operatorFactory = topNOperatorFactory(
+                types,
+                2,
+                ImmutableList.of(0),
+                ImmutableList.of(DESC_NULLS_LAST),
+                Optional.of(new DynamicFilterProducer(dynamicFilter, 0)));
+        PipelineContext pipelineContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION)
+                .addPipelineContext(0, true, true, false);
+
+        try (Operator first = operatorFactory.createOperator(pipelineContext.addDriverContext());
+                Operator second = operatorFactory.createOperator(pipelineContext.addDriverContext())) {
+            addInput(first, rowPagesBuilder(types).row(10L).row(20L).build());
+            assertThat(dynamicFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
+                    COLUMN, Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, 10L)), false))));
+
+            // the boundary of the second operator ranks lower, so it does not widen the filter
+            addInput(second, rowPagesBuilder(types).row(1L).row(2L).build());
+            assertThat(dynamicFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
+                    COLUMN, Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, 10L)), false))));
+
+            addInput(second, rowPagesBuilder(types).row(30L).row(40L).build());
+            assertThat(dynamicFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
+                    COLUMN, Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, 30L)), false))));
+
+            // the filter does not change the result of an operator
+            assertThat(finish(first, types)).isEqualTo(resultBuilder(types).row(20L).row(10L).build());
+            assertThat(finish(second, types)).isEqualTo(resultBuilder(types).row(40L).row(30L).build());
+        }
+    }
+
+    private static void addInput(Operator operator, List<Page> pages)
+    {
+        for (Page page : pages) {
+            assertThat(operator.needsInput()).isTrue();
+            operator.addInput(page);
+            assertThat(operator.getOutput()).isNull();
+        }
+    }
+
+    private static MaterializedResult finish(Operator operator, List<Type> types)
+    {
+        operator.finish();
+        ImmutableList.Builder<Page> pages = ImmutableList.builder();
+        while (!operator.isFinished()) {
+            Page page = operator.getOutput();
+            if (page != null) {
+                pages.add(page);
+            }
+        }
+        return toMaterializedResult(types, pages.build());
+    }
+
+    private static void assertBoundary(TopNDynamicFilter dynamicFilter, long boundary)
+    {
+        assertThat(dynamicFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
+                COLUMN, Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(BIGINT, boundary)), false))));
+    }
+
     private OperatorFactory topNOperatorFactory(
             List<Type> types,
             int n,
             List<Integer> sortChannels,
             List<SortOrder> sortOrders)
+    {
+        return topNOperatorFactory(types, n, sortChannels, sortOrders, Optional.empty());
+    }
+
+    private OperatorFactory topNOperatorFactory(
+            List<Type> types,
+            int n,
+            List<Integer> sortChannels,
+            List<SortOrder> sortOrders,
+            Optional<DynamicFilterProducer> dynamicFilterProducer)
     {
         List<Type> sortTypes = sortChannels.stream()
                 .map(types::get)
@@ -224,6 +345,7 @@ public class TestTopNOperator
                 new PlanNodeId("test"),
                 types,
                 n,
-                orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrders));
+                orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrders),
+                dynamicFilterProducer);
     }
 }

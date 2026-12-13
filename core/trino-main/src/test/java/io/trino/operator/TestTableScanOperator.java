@@ -20,6 +20,7 @@ import io.trino.execution.TestingPageSourceProvider;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.metadata.Split;
 import io.trino.operator.TableScanOperator.TableScanOperatorFactory;
+import io.trino.spi.connector.DynamicFilter;
 import io.trino.split.PageSourceManager;
 import io.trino.split.PageSourceProvider;
 import io.trino.sql.planner.plan.PlanNodeId;
@@ -77,6 +78,7 @@ public class TestTableScanOperator
                 Optional.empty(),
                 ImmutableList.of(new TestingColumnHandle("col0")),
                 ImmutableList.of(BIGINT),
+                DynamicFilter.EMPTY,
                 newSimpleAggregatedMemoryContext());
 
         SourceOperator operator = factory.createOperator(newDriverContext());

@@ -26,8 +26,10 @@ import jakarta.annotation.Nullable;
 
 import java.util.Iterator;
 import java.util.List;
+import java.util.function.ObjIntConsumer;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -100,6 +102,19 @@ public class GroupedTopNRowNumberBuilder
         int groupIdCount = groupByHash.getGroupCount();
         groupByHash = null;
         return new ResultIterator(groupIdCount);
+    }
+
+    /**
+     * Passes the page and the position of the lowest ranked row of the group to the consumer, if the group
+     * already holds topN rows. A row which does not rank higher than that row cannot become part of the result.
+     */
+    public void consumeBoundaryRow(int groupId, ObjIntConsumer<Page> consumer)
+    {
+        checkState(groupByHash != null, "already producing output");
+        long rowId = groupedTopNRowNumberAccumulator.peekBoundaryRowId(groupId);
+        if (rowId >= 0) {
+            consumer.accept(pageManager.getPage(rowId), pageManager.getPosition(rowId));
+        }
     }
 
     @Override

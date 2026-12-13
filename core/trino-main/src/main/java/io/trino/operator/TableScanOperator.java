@@ -61,6 +61,7 @@ public class TableScanOperator
         private final Optional<ConnectorTableCredentials> tableCredentials;
         private final List<ColumnHandle> columns;
         private final List<Type> columnTypes;
+        private final DynamicFilter dynamicFilter;
         private boolean closed;
 
         public TableScanOperatorFactory(
@@ -72,6 +73,7 @@ public class TableScanOperator
                 Optional<ConnectorTableCredentials> tableCredentials,
                 List<ColumnHandle> columns,
                 List<Type> columnTypes,
+                DynamicFilter dynamicFilter,
                 AggregatedMemoryContext pageSourceProviderMemoryContext)
         {
             this.operatorId = operatorId;
@@ -81,6 +83,7 @@ public class TableScanOperator
             this.tableCredentials = requireNonNull(tableCredentials, "tableCredentials is null");
             this.columns = ImmutableList.copyOf(requireNonNull(columns, "columns is null"));
             this.columnTypes = ImmutableList.copyOf(requireNonNull(columnTypes, "columnTypes is null"));
+            this.dynamicFilter = requireNonNull(dynamicFilter, "dynamicFilter is null");
             this.pageSourceProvider = pageSourceProvider.createPageSourceProvider(table.catalogHandle(), pageSourceProviderMemoryContext);
         }
 
@@ -102,7 +105,8 @@ public class TableScanOperator
                     pageSourceProvider,
                     table,
                     tableCredentials,
-                    columns);
+                    columns,
+                    dynamicFilter);
             pageSourceProvider.retain();
 
             if (isSourcePagesValidationEnabled(operatorContext.getSession())) {
@@ -131,6 +135,7 @@ public class TableScanOperator
     private final TableHandle table;
     private final Optional<ConnectorTableCredentials> tableCredentials;
     private final List<ColumnHandle> columns;
+    private final DynamicFilter dynamicFilter;
     private final LocalMemoryContext pageSourceMemoryContext;
     private final SettableFuture<Void> blocked = SettableFuture.create();
 
@@ -152,7 +157,8 @@ public class TableScanOperator
             PageSourceProvider pageSourceProvider,
             TableHandle table,
             Optional<ConnectorTableCredentials> tableCredentials,
-            List<ColumnHandle> columns)
+            List<ColumnHandle> columns,
+            DynamicFilter dynamicFilter)
     {
         this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
         this.sourceId = requireNonNull(sourceId, "planNodeId is null");
@@ -160,6 +166,7 @@ public class TableScanOperator
         this.table = requireNonNull(table, "table is null");
         this.tableCredentials = requireNonNull(tableCredentials, "tableCredentials is null");
         this.columns = ImmutableList.copyOf(requireNonNull(columns, "columns is null"));
+        this.dynamicFilter = requireNonNull(dynamicFilter, "dynamicFilter is null");
         this.pageSourceMemoryContext = operatorContext.newLocalUserMemoryContext(TableScanOperator.class.getSimpleName() + "-ConnectorPageSource");
     }
 
@@ -280,7 +287,7 @@ public class TableScanOperator
             return null;
         }
         if (source == null) {
-            source = pageSourceProvider.createPageSource(operatorContext.getSession(), split, table, tableCredentials, columns, DynamicFilter.EMPTY, pageSourceMemoryContext::setBytes);
+            source = pageSourceProvider.createPageSource(operatorContext.getSession(), split, table, tableCredentials, columns, dynamicFilter, pageSourceMemoryContext::setBytes);
             if (source.isFinished()) {
                 return null;
             }

@@ -20,6 +20,7 @@ import io.trino.spi.type.Type;
 
 import java.util.Iterator;
 import java.util.List;
+import java.util.function.ObjIntConsumer;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
@@ -61,6 +62,15 @@ public class TopNProcessor
         // there is no grouping so work will always be done
         verify(done);
         updateMemoryReservation();
+    }
+
+    /**
+     * Passes the page and the position of the lowest ranked row retained so far to the consumer, if N rows
+     * are already retained. A row which does not rank higher than that row cannot become part of the output.
+     */
+    public void consumeBoundaryRow(ObjIntConsumer<Page> consumer)
+    {
+        topNBuilder.consumeBoundaryRow(0, consumer);
     }
 
     public Page getOutput()

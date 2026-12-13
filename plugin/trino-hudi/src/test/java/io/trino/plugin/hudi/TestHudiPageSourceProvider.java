@@ -35,6 +35,7 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.TupleDomain;
@@ -265,6 +266,7 @@ final class TestHudiPageSourceProvider
                         Optional.empty(),
                         COLUMNS,
                         ImmutableList.of(VARCHAR),
+                        DynamicFilter.EMPTY,
                         newSimpleAggregatedMemoryContext());
             }
             try (SourceOperator operator = factory.createOperator(driverContext)) {

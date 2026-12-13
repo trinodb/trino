@@ -21,7 +21,10 @@ import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.List;
+import java.util.Optional;
+import java.util.function.ObjIntConsumer;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.operator.WorkProcessorOperatorAdapter.createAdapterOperatorFactory;
 import static java.util.Objects.requireNonNull;
@@ -37,9 +40,23 @@ public class TopNOperator
             PlanNodeId planNodeId,
             List<? extends Type> types,
             int n,
-            PageWithPositionComparator comparator)
+            PageWithPositionComparator comparator,
+            Optional<DynamicFilterProducer> dynamicFilterProducer)
     {
-        return createAdapterOperatorFactory(new Factory(operatorId, planNodeId, types, n, comparator));
+        return createAdapterOperatorFactory(new Factory(operatorId, planNodeId, types, n, comparator, dynamicFilterProducer));
+    }
+
+    /**
+     * The operator narrows the {@code dynamicFilter} with the value of {@code sortKeyChannel}, the first sort key,
+     * of the lowest ranked row it retains.
+     */
+    public record DynamicFilterProducer(TopNDynamicFilter dynamicFilter, int sortKeyChannel)
+    {
+        public DynamicFilterProducer
+        {
+            requireNonNull(dynamicFilter, "dynamicFilter is null");
+            checkArgument(sortKeyChannel >= 0, "sortKeyChannel is negative");
+        }
     }
 
     private static class Factory
@@ -50,6 +67,7 @@ public class TopNOperator
         private final List<Type> sourceTypes;
         private final int n;
         private final PageWithPositionComparator comparator;
+        private final Optional<DynamicFilterProducer> dynamicFilterProducer;
         private boolean closed;
 
         private Factory(
@@ -57,13 +75,15 @@ public class TopNOperator
                 PlanNodeId planNodeId,
                 List<? extends Type> types,
                 int n,
-                PageWithPositionComparator comparator)
+                PageWithPositionComparator comparator,
+                Optional<DynamicFilterProducer> dynamicFilterProducer)
         {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
             this.sourceTypes = ImmutableList.copyOf(requireNonNull(types, "types is null"));
             this.n = n;
             this.comparator = requireNonNull(comparator, "comparator is null");
+            this.dynamicFilterProducer = requireNonNull(dynamicFilterProducer, "dynamicFilterProducer is null");
         }
 
         @Override
@@ -78,7 +98,8 @@ public class TopNOperator
                     sourcePages,
                     sourceTypes,
                     n,
-                    comparator);
+                    comparator,
+                    dynamicFilterProducer);
         }
 
         @Override
@@ -108,7 +129,7 @@ public class TopNOperator
         @Override
         public Factory duplicate()
         {
-            return new Factory(operatorId, planNodeId, sourceTypes, n, comparator);
+            return new Factory(operatorId, planNodeId, sourceTypes, n, comparator, dynamicFilterProducer);
         }
     }
 
@@ -119,7 +140,8 @@ public class TopNOperator
             WorkProcessor<Page> sourcePages,
             List<Type> types,
             int n,
-            PageWithPositionComparator comparator)
+            PageWithPositionComparator comparator,
+            Optional<DynamicFilterProducer> dynamicFilterProducer)
     {
         if (n == 0) {
             pages = WorkProcessor.of();
@@ -131,7 +153,8 @@ public class TopNOperator
                                     operatorContext.aggregateUserMemoryContext(),
                                     types,
                                     n,
-                                    comparator)));
+                                    comparator),
+                            dynamicFilterProducer));
         }
     }
 
@@ -145,10 +168,13 @@ public class TopNOperator
             implements WorkProcessor.Transformation<Page, Page>
     {
         private final TopNProcessor topNProcessor;
+        private final Optional<ObjIntConsumer<Page>> dynamicFilterUpdater;
 
-        private TopNPages(TopNProcessor topNProcessor)
+        private TopNPages(TopNProcessor topNProcessor, Optional<DynamicFilterProducer> dynamicFilterProducer)
         {
             this.topNProcessor = requireNonNull(topNProcessor, "topNProcessor is null");
+            this.dynamicFilterUpdater = dynamicFilterProducer.map(producer ->
+                    (page, position) -> producer.dynamicFilter().update(page.getBlock(producer.sortKeyChannel()), position));
         }
 
         @Override
@@ -156,6 +182,7 @@ public class TopNOperator
         {
             if (inputPage != null) {
                 topNProcessor.addInput(inputPage);
+                dynamicFilterUpdater.ifPresent(topNProcessor::consumeBoundaryRow);
                 return TransformationState.needsMoreData();
             }
 
