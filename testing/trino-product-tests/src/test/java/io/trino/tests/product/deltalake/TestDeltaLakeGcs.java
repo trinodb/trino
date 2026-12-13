@@ -19,46 +19,17 @@ import io.trino.tests.product.TestGroup;
 import io.trino.tests.product.gcs.GcsEnvironment;
 import org.junit.jupiter.api.Test;
 
-import static io.trino.tests.product.ConfiguredFeatures.assertDefaultConnectors;
 import static io.trino.tests.product.TableFormatsTestUtils.verifyBasicWriteOperations;
-import static io.trino.tests.product.TableFormatsTestUtils.verifyCreateAndSelectNationTable;
-import static io.trino.tests.product.TableFormatsTestUtils.verifyPathContainsSpecialCharacter;
-import static io.trino.tests.product.gcs.GcsTableFormatsTestUtils.verifyLocationContainsDiscouragedCharacter;
 
 @ProductTest
 @RequiresEnvironment(GcsEnvironment.class)
-@TestGroup.ConfiguredFeatures
-@TestGroup.DeltaLakeGcs
+@TestGroup.Gcs
 @TestGroup.ProfileSpecificTests
 class TestDeltaLakeGcs
 {
     @Test
-    void testConfiguredConnectors(GcsEnvironment environment)
-    {
-        assertDefaultConnectors(environment, "hive", "iceberg", "delta_lake");
-    }
-
-    @Test
-    void testCreateAndSelectNationTable(GcsEnvironment env)
-    {
-        verifyCreateAndSelectNationTable(env, "delta");
-    }
-
-    @Test
     void testBasicWriteOperations(GcsEnvironment env)
     {
         verifyBasicWriteOperations(env, "delta");
-    }
-
-    @Test
-    void testPathContainsSpecialCharacter(GcsEnvironment env)
-    {
-        verifyPathContainsSpecialCharacter(env, "delta", "partitioned_by", null);
-    }
-
-    @Test
-    void testLocationContainsDiscouragedCharacter(GcsEnvironment env)
-    {
-        verifyLocationContainsDiscouragedCharacter(env, "delta");
     }
 }

@@ -33,7 +33,6 @@ import static io.trino.tests.product.utils.HadoopTestUtils.RETRYABLE_FAILURES_MA
 
 @ProductTest
 @RequiresEnvironment(AzureEnvironment.class)
-@TestGroup.ConfiguredFeatures
 @TestGroup.Azure
 class TestAzureBlobFileSystem
 {

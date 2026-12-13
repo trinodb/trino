@@ -226,11 +226,6 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("hive_gcs")
-    @interface HiveGcs {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("hive4")
     @interface Hive4 {}
 
@@ -297,16 +292,6 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("iceberg_gcs")
-    @interface IcebergGcs {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("iceberg_azure")
-    @interface IcebergAzure {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("iceberg_alluxio_caching")
     @interface IcebergAlluxioCaching {}
 
@@ -343,16 +328,6 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("delta-lake-azure")
-    @interface DeltaLakeAzure {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("delta-lake-gcs")
-    @interface DeltaLakeGcs {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("delta-lake-databricks")
     @interface DeltaLakeDatabricks {}
 
@@ -382,6 +357,11 @@ public @interface TestGroup
     @Retention(RUNTIME)
     @Tag("azure")
     @interface Azure {}
+
+    @Target({TYPE, METHOD})
+    @Retention(RUNTIME)
+    @Tag("gcs")
+    @interface Gcs {}
 
     // Test categories
 

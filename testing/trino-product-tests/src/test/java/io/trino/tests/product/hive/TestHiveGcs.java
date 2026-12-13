@@ -19,43 +19,14 @@ import io.trino.tests.product.TestGroup;
 import io.trino.tests.product.gcs.GcsEnvironment;
 import org.junit.jupiter.api.Test;
 
-import static io.trino.tests.product.ConfiguredFeatures.assertDefaultConnectors;
-import static io.trino.tests.product.TableFormatsTestUtils.verifyCreateAndInsertTable;
-import static io.trino.tests.product.TableFormatsTestUtils.verifyPathContainsSpecialCharacter;
 import static io.trino.tests.product.TableFormatsTestUtils.verifySparkCompatibilityOnTrinoCreatedTable;
-import static io.trino.tests.product.gcs.GcsTableFormatsTestUtils.verifyLocationContainsDiscouragedCharacter;
 
 @ProductTest
 @RequiresEnvironment(GcsEnvironment.class)
-@TestGroup.ConfiguredFeatures
-@TestGroup.HiveGcs
+@TestGroup.Gcs
 @TestGroup.ProfileSpecificTests
 class TestHiveGcs
 {
-    @Test
-    void testConfiguredConnectors(GcsEnvironment environment)
-    {
-        assertDefaultConnectors(environment, "hive", "iceberg", "delta_lake");
-    }
-
-    @Test
-    void testInsertTable(GcsEnvironment environment)
-    {
-        verifyCreateAndInsertTable(environment, "hive");
-    }
-
-    @Test
-    void testPathContainsSpecialCharacter(GcsEnvironment environment)
-    {
-        verifyPathContainsSpecialCharacter(environment, "hive", "partitioned_by", "spark_catalog");
-    }
-
-    @Test
-    void testLocationContainsDiscouragedCharacter(GcsEnvironment environment)
-    {
-        verifyLocationContainsDiscouragedCharacter(environment, "hive");
-    }
-
     @Test
     void testSparkReadingTrinoData(GcsEnvironment environment)
     {

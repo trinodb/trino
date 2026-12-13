@@ -174,11 +174,6 @@ public class AzureEnvironment
         return schemaLocation;
     }
 
-    public String getSchemaName()
-    {
-        return schemaName;
-    }
-
     public Connection createHiveConnection()
             throws SQLException
     {
@@ -217,23 +212,6 @@ public class AzureEnvironment
         }
         catch (SQLException e) {
             throw new RuntimeException("Failed to execute Hive command: " + sql, e);
-        }
-    }
-
-    public void executeHadoopFsCommand(String command)
-    {
-        try {
-            ExecResult result = hadoop.execInContainer("bash", "-lc", command);
-            if (result.getExitCode() != 0) {
-                throw new RuntimeException("Hadoop fs command failed: " + command + "\nstdout: " + result.getStdout() + "\nstderr: " + result.getStderr());
-            }
-        }
-        catch (IOException e) {
-            throw new UncheckedIOException("Failed to execute Hadoop fs command: " + command, e);
-        }
-        catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException("Interrupted while executing Hadoop fs command: " + command, e);
         }
     }
 

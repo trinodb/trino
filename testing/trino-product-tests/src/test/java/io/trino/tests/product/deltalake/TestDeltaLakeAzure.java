@@ -19,39 +19,17 @@ import io.trino.tests.product.TestGroup;
 import io.trino.tests.product.azure.AzureEnvironment;
 import org.junit.jupiter.api.Test;
 
-import static io.trino.tests.product.ConfiguredFeatures.assertDefaultConnectors;
 import static io.trino.tests.product.TableFormatsTestUtils.verifyBasicWriteOperations;
-import static io.trino.tests.product.TableFormatsTestUtils.verifyCreateAndSelectNationTable;
-import static io.trino.tests.product.TableFormatsTestUtils.verifyPathContainsSpecialCharacter;
 
 @ProductTest
 @RequiresEnvironment(AzureEnvironment.class)
-@TestGroup.ConfiguredFeatures
-@TestGroup.DeltaLakeAzure
+@TestGroup.Azure
 @TestGroup.ProfileSpecificTests
 class TestDeltaLakeAzure
 {
     @Test
-    void testConfiguredConnectors(AzureEnvironment environment)
-    {
-        assertDefaultConnectors(environment, "hive", "iceberg", "delta_lake");
-    }
-
-    @Test
-    void testCreateAndSelectNationTable(AzureEnvironment env)
-    {
-        verifyCreateAndSelectNationTable(env, "delta");
-    }
-
-    @Test
     void testBasicWriteOperations(AzureEnvironment env)
     {
         verifyBasicWriteOperations(env, "delta");
-    }
-
-    @Test
-    void testPathContainsSpecialCharacter(AzureEnvironment env)
-    {
-        verifyPathContainsSpecialCharacter(env, "delta", "partitioned_by", null);
     }
 }

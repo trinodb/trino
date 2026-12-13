@@ -32,18 +32,7 @@ public final class SuiteAzure
         List<TestRunResult> results = new ArrayList<>();
 
         results.add(SuiteRunner.forEnvironment(AzureEnvironment.class)
-                .includeTag(TestGroup.ConfiguredFeatures.class)
                 .includeTag(TestGroup.Azure.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(AzureEnvironment.class)
-                .includeTag(TestGroup.ConfiguredFeatures.class)
-                .includeTag(TestGroup.DeltaLakeAzure.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(AzureEnvironment.class)
-                .includeTag(TestGroup.ConfiguredFeatures.class)
-                .includeTag(TestGroup.IcebergAzure.class)
                 .run());
 
         SuiteRunner.printSummary(results);
