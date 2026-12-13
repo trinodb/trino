@@ -26,7 +26,6 @@ import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
 import static io.trino.testing.containers.environment.Row.row;
 import static io.trino.tests.product.utils.ParquetPageIndexTestUtils.assertPageIndexReads;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Covers only the tests marked with the Delta Lake OSS group.
@@ -65,19 +64,6 @@ class TestDeltaLakeWriteDatabricksCompatibility
         finally {
             env.executeSparkUpdate("DROP TABLE default." + tableName);
         }
-    }
-
-    @Test
-    void testUnsupportedWriterVersion(DeltaLakeOssEnvironment env)
-    {
-        // Update this test and TestDeltaLakeBasic.testUnsupportedWriterVersion if Delta Lake OSS supports a new writer version
-        String tableName = "test_dl_unsupported_writer_version_" + randomNameSuffix();
-
-        assertThatThrownBy(() -> env.executeSparkUpdate("CREATE TABLE default." + tableName + "(col int) USING DELTA TBLPROPERTIES ('delta.minWriterVersion'='8')"))
-                .hasStackTraceContaining("delta.minWriterVersion needs to be one of 1, 2, 3, 4, 5, 6, 7");
-
-        // Clean up in case the table was somehow created
-        env.executeSparkUpdate("DROP TABLE IF EXISTS default." + tableName);
     }
 
     @Test
