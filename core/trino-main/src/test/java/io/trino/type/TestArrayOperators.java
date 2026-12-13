@@ -6662,29 +6662,6 @@ public class TestArrayOperators
                 new Input("value", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 5, position -> position % 3)));
     }
 
-    private static Block bigintArrayBlock()
-    {
-        ArrayBlockBuilder builder = BIGINT_ARRAY.createBlockBuilder(null, POSITION_COUNT);
-        for (int position = 0; position < POSITION_COUNT; position++) {
-            if (position % 7 == 3) {
-                builder.appendNull();
-                continue;
-            }
-            int value = position;
-            builder.buildEntry(elements -> {
-                for (int i = 0; i < value % 5; i++) {
-                    if (i % 3 == 0) {
-                        elements.appendNull();
-                    }
-                    else {
-                        BIGINT.writeLong(elements, i % 3);
-                    }
-                }
-            });
-        }
-        return builder.build();
-    }
-
     @Test
     public void testColumnarArrayExcept()
     {
@@ -6840,5 +6817,48 @@ public class TestArrayOperators
         COLUMNAR.assertGenerated(
                 COLUMNAR.function("array_position", new Reference(doubleArray, "input"), new Constant(DOUBLE, 1.0)),
                 new Input("input", doubleArray, doubleArray.createBlockBuilder(null, 0).build()));
+    }
+
+    @Test
+    public void testColumnarArrayJoin()
+    {
+        Block input = varcharArrayBlock();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_join", new Reference(VARCHAR_ARRAY, "input"), new Constant(VARCHAR, utf8Slice(","))),
+                new Input("input", VARCHAR_ARRAY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_join", new Reference(VARCHAR_ARRAY, "input"), new Constant(VARCHAR, utf8Slice(",")), new Constant(VARCHAR, utf8Slice("<null>"))),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, input)));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_join", new Reference(VARCHAR_ARRAY, "input"), new Reference(VARCHAR, "delimiter"), new Reference(VARCHAR, "nullReplacement")),
+                new Input("input", VARCHAR_ARRAY, input),
+                new Input("delimiter", VARCHAR, varcharBlock(POSITION_COUNT, position -> position % 11 == 5, position -> position % 2 == 0 ? "," : ":")),
+                new Input("nullReplacement", VARCHAR, varcharBlock(POSITION_COUNT, position -> position % 13 == 6, _ -> "N")));
+        COLUMNAR.assertGenerated(
+                COLUMNAR.function("array_join", new Reference(BIGINT_ARRAY, "input"), new Constant(VARCHAR, utf8Slice(","))),
+                new Input("input", BIGINT_ARRAY, bigintArrayBlock()));
+    }
+
+    private static Block bigintArrayBlock()
+    {
+        ArrayBlockBuilder builder = BIGINT_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                builder.appendNull();
+                continue;
+            }
+            int value = position;
+            builder.buildEntry(elements -> {
+                for (int i = 0; i < value % 5; i++) {
+                    if (i % 3 == 0) {
+                        elements.appendNull();
+                    }
+                    else {
+                        BIGINT.writeLong(elements, i % 3);
+                    }
+                }
+            });
+        }
+        return builder.build();
     }
 }
