@@ -2905,6 +2905,11 @@ public class TestStringFunctions
                 new Input("input", VARCHAR, input),
                 new Input("start", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 2, position -> (position % 9) - 4)),
                 new Input("length", BIGINT, longBlock(POSITION_COUNT, position -> position % 13 == 7, position -> (position % 5) - 1)));
+        // Trailing stray UTF-8 continuation byte after an ASCII prefix must match scalar offsetOfCodePoint
+        Block trailingContinuation = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, _ -> Slices.wrappedBuffer((byte) 0x61, (byte) 0x62, (byte) 0x80));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("substr", new Reference(VARCHAR, "input"), new Constant(BIGINT, 1L), new Constant(BIGINT, 2L)),
+                new Input("input", VARCHAR, trailingContinuation));
     }
 
     @Test
