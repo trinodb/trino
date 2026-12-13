@@ -6763,4 +6763,20 @@ public class TestArrayOperators
                 new Input("left", doubleArray, shortDoubleLeft.build()),
                 new Input("right", doubleArray, longDoubleRight.build()));
     }
+
+    @Test
+    public void testColumnarArrayMinAndMax()
+    {
+        for (String function : ImmutableList.of("array_min", "array_max")) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARCHAR_ARRAY, "input")),
+                    new Input("input", VARCHAR_ARRAY, varcharArrayBlock()));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(NESTED_ARRAY, "input")),
+                    new Input("input", NESTED_ARRAY, nestedArrayBlock()));
+            COLUMNAR.assertGenerated(
+                    COLUMNAR.function(function, new Reference(BIGINT_ARRAY, "input")),
+                    new Input("input", BIGINT_ARRAY, bigintArrayBlock()));
+        }
+    }
 }
