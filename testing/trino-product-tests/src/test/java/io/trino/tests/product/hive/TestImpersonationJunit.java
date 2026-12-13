@@ -26,6 +26,7 @@ import org.testcontainers.containers.Container;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
+import java.util.List;
 
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -41,34 +42,49 @@ class TestImpersonationJunit
     @Test
     void testExternalLocationTableCreationFailure(ProductTestEnvironment env)
     {
-        String commonExternalLocationPath = warehouseDirectory(env) + "/nested_" + TestingNames.randomNameSuffix();
+        for (String catalog : getImpersonationCatalogs(env)) {
+            String commonExternalLocationPath = warehouseDirectory(env) + "/nested_" + TestingNames.randomNameSuffix();
 
-        String tableNameBob = "bob_external_table_" + TestingNames.randomNameSuffix();
-        String tableLocationBob = commonExternalLocationPath + "/bob_table";
-        String tableNameAlice = "alice_external_table_" + TestingNames.randomNameSuffix();
-        String tableLocationAlice = commonExternalLocationPath + "/alice_table";
+            String tableNameBob = catalog + ".default.bob_external_table_" + TestingNames.randomNameSuffix();
+            String tableLocationBob = commonExternalLocationPath + "/bob_table";
+            String tableNameAlice = catalog + ".default.alice_external_table_" + TestingNames.randomNameSuffix();
+            String tableLocationAlice = commonExternalLocationPath + "/alice_table";
 
-        try {
-            executeTrinoUpdateAs(env, "bob", format("CREATE TABLE %s (a bigint) WITH (external_location = '%s')", tableNameBob, tableLocationBob));
-            assertThat(getFileOwner(env, commonExternalLocationPath, "bob")).isEqualTo("bob");
-            // Some environments also run authorization tests, so restrictive permissions cannot be configured globally.
-            setFilePermission(env, commonExternalLocationPath, "0700", "bob");
+            try {
+                executeTrinoUpdateAs(env, "bob", format("CREATE TABLE %s (a bigint) WITH (external_location = '%s')", tableNameBob, tableLocationBob));
+                assertThat(getFileOwner(env, commonExternalLocationPath, "bob")).isEqualTo("bob");
+                // Some environments also run authorization tests, so restrictive permissions cannot be configured globally.
+                setFilePermission(env, commonExternalLocationPath, "0700", "bob");
 
-            assertThatThrownBy(() -> executeTrinoUpdateAs(env, "alice", format("CREATE TABLE %s (a bigint) WITH (external_location = '%s')", tableNameAlice, tableLocationAlice)))
-                    .hasMessageContaining("Permission denied");
-        }
-        finally {
-            executeTrinoUpdateAs(env, "bob", format("DROP TABLE IF EXISTS %s", tableNameBob));
-            executeTrinoUpdateAs(env, "alice", format("DROP TABLE IF EXISTS %s", tableNameAlice));
+                assertThatThrownBy(() -> executeTrinoUpdateAs(env, "alice", format("CREATE TABLE %s (a bigint) WITH (external_location = '%s')", tableNameAlice, tableLocationAlice)))
+                        .hasMessageContaining("Permission denied");
+            }
+            finally {
+                executeTrinoUpdateAs(env, "bob", format("DROP TABLE IF EXISTS %s", tableNameBob));
+                executeTrinoUpdateAs(env, "alice", format("DROP TABLE IF EXISTS %s", tableNameAlice));
+            }
         }
     }
 
     @Test
     void testHdfsImpersonationEnabled(ProductTestEnvironment env)
     {
-        String tableName = "check_hdfs_impersonation_enabled_" + TestingNames.randomNameSuffix();
-        checkTableOwner(tableName, "alice", env);
-        checkTableGroup(tableName, env);
+        for (String catalog : getImpersonationCatalogs(env)) {
+            String tableName = catalog + ".default.check_hdfs_impersonation_enabled_" + TestingNames.randomNameSuffix();
+            checkTableOwner(tableName, "alice", env);
+            checkTableGroup(tableName, env);
+        }
+    }
+
+    private static List<String> getImpersonationCatalogs(ProductTestEnvironment env)
+    {
+        if (env instanceof HiveImpersonationEnvironment hiveImpersonationEnvironment) {
+            return hiveImpersonationEnvironment.getImpersonationCatalogs();
+        }
+        if (env instanceof HiveKerberosMultiImpersonationEnvironment multiImpersonationEnvironment) {
+            return multiImpersonationEnvironment.getImpersonationCatalogs();
+        }
+        return List.of("hive");
     }
 
     private static void checkTableOwner(String tableName, String expectedOwner, ProductTestEnvironment env)
