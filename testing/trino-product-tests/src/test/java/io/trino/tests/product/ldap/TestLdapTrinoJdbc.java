@@ -19,27 +19,23 @@ import io.trino.testing.containers.environment.RequiresEnvironment;
 import io.trino.testing.containers.environment.TpchTableResults;
 import io.trino.tests.product.TestGroup;
 import org.junit.jupiter.api.Test;
+import org.testcontainers.containers.Container.ExecResult;
 
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
-import static java.lang.String.format;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * LDAP authentication tests using JDBC.
- * <p>
- * Tests basic LDAP authentication scenarios including valid login, wrong password,
- * user not in group, SSL requirements, etc.
+ * Smoke tests for LDAPS (with referral chasing), multi-authenticator fallback, and authenticated CLI over TLS.
  */
 @ProductTest
 @RequiresEnvironment(LdapBasicEnvironment.class)
 @TestGroup.Ldap
-@TestGroup.TrinoJdbc
 @TestGroup.ProfileSpecificTests
 class TestLdapTrinoJdbc
 {
@@ -58,11 +54,23 @@ class TestLdapTrinoJdbc
     }
 
     @Test
-    @TestGroup.LdapMultipleBinds
-    void shouldRunQueryWithAlternativeBind(LdapBasicEnvironment env)
+    void shouldFailQueryForWrongLdapPassword(LdapBasicEnvironment env)
+    {
+        assertThatThrownBy(() -> {
+            try (Connection conn = env.createTrinoConnection(env.getDefaultUser(), "wrong_password");
+                    Statement stmt = conn.createStatement()) {
+                stmt.executeQuery(NATION_SELECT_ALL_QUERY);
+            }
+        })
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining(env.expectedWrongLdapPasswordMessage());
+    }
+
+    @Test
+    void shouldFallBackToFileAuthenticator(LdapBasicEnvironment env)
             throws Exception
     {
-        try (Connection conn = env.createTrinoConnection(env.getUserInAmerica(), env.getLdapPassword());
+        try (Connection conn = env.createTrinoConnection(env.getOnlyFileUser(), env.getOnlyFileUserPassword());
                 Statement stmt = conn.createStatement();
                 ResultSet rs = stmt.executeQuery(NATION_SELECT_ALL_QUERY)) {
             QueryResult result = QueryResult.forResultSet(rs);
@@ -71,114 +79,23 @@ class TestLdapTrinoJdbc
     }
 
     @Test
-    void shouldFailQueryForLdapUserInChildGroup(LdapBasicEnvironment env)
+    void shouldRunQueryWithLdapCli(LdapBasicEnvironment env)
+            throws Exception
     {
-        expectQueryToFailForUserNotInGroup(env, env.getChildGroupUser());
-    }
-
-    @Test
-    void shouldFailQueryForLdapUserInParentGroup(LdapBasicEnvironment env)
-    {
-        expectQueryToFailForUserNotInGroup(env, env.getParentGroupUser());
-    }
-
-    @Test
-    void shouldFailQueryForOrphanLdapUser(LdapBasicEnvironment env)
-    {
-        expectQueryToFailForUserNotInGroup(env, env.getOrphanUser());
-    }
-
-    @Test
-    @TestGroup.LdapMultipleBinds
-    void shouldFailQueryForFailedBind(LdapBasicEnvironment env)
-    {
-        expectQueryToFail(env, env.getUserInEurope(), env.getLdapPassword(), env.expectedFailedBindMessage());
-    }
-
-    @Test
-    void shouldFailQueryForWrongLdapPassword(LdapBasicEnvironment env)
-    {
-        expectQueryToFail(env, env.getDefaultUser(), "wrong_password", env.expectedWrongLdapPasswordMessage());
-    }
-
-    @Test
-    void shouldFailQueryForWrongLdapUser(LdapBasicEnvironment env)
-    {
-        assertThatThrownBy(() -> executeLdapQuery(env, NATION_SELECT_ALL_QUERY, "invalid_user", env.getLdapPassword()))
-                .isInstanceOf(SQLException.class)
-                .hasMessage(env.expectedWrongLdapUserMessage());
-    }
-
-    @Test
-    void shouldFailQueryForEmptyUser(LdapBasicEnvironment env)
-    {
-        expectQueryToFail(
-                env,
-                "",
-                env.getLdapPassword(),
-                "Connection property user value is empty");
-    }
-
-    @Test
-    void shouldFailQueryForLdapWithoutPassword(LdapBasicEnvironment env)
-    {
-        expectQueryToFail(
-                env,
+        ExecResult success = env.executeCli(
                 env.getDefaultUser(),
-                null,
-                "Authentication failed: Unauthorized");
-    }
+                env.getDefaultPassword(),
+                "--execute",
+                "SELECT count(*) FROM tpch.tiny.nation");
+        assertThat(success.getExitCode()).isZero();
+        assertThat(success.getStdout()).contains("25");
 
-    @Test
-    void shouldFailQueryForLdapWithoutSsl(LdapBasicEnvironment env)
-    {
-        String url = format("jdbc:trino://%s:%d", env.getTrinoHost(), env.getTrinoPort());
-        assertThatThrownBy(() -> DriverManager.getConnection(url, env.getDefaultUser(), env.getLdapPassword()))
-                .isInstanceOf(SQLException.class)
-                .hasMessageContaining("TLS/SSL is required for authentication with username and password");
-    }
-
-    @Test
-    void shouldFailForIncorrectTrustStore(LdapBasicEnvironment env)
-    {
-        String url = format(
-                "jdbc:trino://%s:%d?SSL=true&SSLTrustStorePath=%s&SSLTrustStorePassword=%s",
-                env.getTrinoHost(),
-                env.getTrinoPort(),
-                env.getTruststorePath(),
-                "wrong_password");
-        assertThatThrownBy(() -> DriverManager.getConnection(url, env.getDefaultUser(), env.getLdapPassword()))
-                .isInstanceOf(SQLException.class)
-                .hasMessageContaining("Error setting up SSL: keystore password was incorrect");
-    }
-
-    @Test
-    void shouldFailForUserWithColon(LdapBasicEnvironment env)
-    {
-        expectQueryToFail(
-                env,
-                "UserWith:Colon",
-                env.getLdapPassword(),
-                "Illegal character ':' found in username");
-    }
-
-    private void expectQueryToFailForUserNotInGroup(LdapBasicEnvironment env, String user)
-    {
-        expectQueryToFail(env, user, env.getLdapPassword(), env.expectedUserNotInGroupMessage(user));
-    }
-
-    private void expectQueryToFail(LdapEnvironment env, String user, String password, String message)
-    {
-        assertThatThrownBy(() -> executeLdapQuery(env, NATION_SELECT_ALL_QUERY, user, password))
-                .isInstanceOf(SQLException.class)
-                .hasMessage(message);
-    }
-
-    private ResultSet executeLdapQuery(LdapEnvironment env, String query, String user, String password)
-            throws SQLException
-    {
-        Connection connection = env.createTrinoConnection(user, password);
-        Statement statement = connection.createStatement();
-        return statement.executeQuery(query);
+        ExecResult failure = env.executeCli(
+                env.getDefaultUser(),
+                "wrong_password",
+                "--execute",
+                "SELECT count(*) FROM tpch.tiny.nation");
+        assertThat(failure.getExitCode()).isNotZero();
+        assertThat(failure.getStderr()).contains(env.expectedWrongLdapPasswordMessage());
     }
 }

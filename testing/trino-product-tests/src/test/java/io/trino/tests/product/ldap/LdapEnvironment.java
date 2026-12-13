@@ -70,7 +70,6 @@ import static java.lang.String.format;
 public abstract class LdapEnvironment
         extends ProductTestEnvironment
 {
-    protected static final String OPENLDAP_IMAGE = "ghcr.io/trinodb/testing/almalinux9-oj17-openldap:" + TestingProperties.getDockerImagesVersion();
     protected static final String OPENLDAP_REFERRALS_IMAGE = "ghcr.io/trinodb/testing/almalinux9-oj17-openldap-referrals:" + TestingProperties.getDockerImagesVersion();
     protected static final int LDAP_PORT = 389;
     protected static final int LDAPS_PORT = 636;
@@ -186,10 +185,7 @@ public abstract class LdapEnvironment
         return System.getProperty(TRINO_IMAGE_PROPERTY, DEFAULT_TRINO_IMAGE);
     }
 
-    protected String getOpenLdapImage()
-    {
-        return OPENLDAP_IMAGE;
-    }
+    protected abstract String getOpenLdapImage();
 
     /**
      * Returns the base config.properties content for HTTPS.
@@ -214,38 +210,7 @@ public abstract class LdapEnvironment
                """.formatted(TRINO_CERTS_DIR, TRINO_HTTPS_CERT_FILE);
     }
 
-    /**
-     * Returns the base password-authenticator.properties content for LDAP.
-     */
-    protected String getLdapPasswordAuthenticatorProperties()
-    {
-        return """
-               password-authenticator.name=ldap
-               ldap.url=ldaps://ldapserver:636
-               ldap.ssl.keystore.path=%s/%s
-               ldap.ssl.truststore.path=%s/openldap-certificate.pem
-               ldap.user-bind-pattern=uid=${USER},ou=America,dc=trino,dc=testldap,dc=com:uid=${USER},ou=Asia,dc=trino,dc=testldap,dc=com
-               ldap.user-base-dn=dc=trino,dc=testldap,dc=com
-               ldap.group-auth-pattern=(&(objectClass=inetOrgPerson)(uid=${USER})(memberof=cn=DefaultGroup,ou=America,dc=trino,dc=testldap,dc=com))
-               """.formatted(TRINO_CERTS_DIR, TRINO_LDAP_CLIENT_CERT_FILE, TRINO_CERTS_DIR);
-    }
-
-    public String expectedUserNotInGroupMessage(String user)
-    {
-        return format("Authentication failed: Access Denied: User [%s] not a member of an authorized group", user);
-    }
-
     public String expectedWrongLdapPasswordMessage()
-    {
-        return "Authentication failed: Access Denied: Invalid credentials";
-    }
-
-    public String expectedWrongLdapUserMessage()
-    {
-        return "Authentication failed: Access Denied: Invalid credentials";
-    }
-
-    public String expectedFailedBindMessage()
     {
         return "Authentication failed: Access Denied: Invalid credentials";
     }
@@ -595,93 +560,6 @@ public abstract class LdapEnvironment
                         .toArray(new String[0]));
     }
 
-    /**
-     * Executes a CLI command without password (for testing auth failure).
-     */
-    public ExecResult executeCliWithoutPassword(String user, String... args)
-            throws IOException, InterruptedException
-    {
-        List<String> command = new ArrayList<>();
-        command.add(CLI_CONTAINER_PATH);
-        command.add("--server");
-        command.add("https://localhost:8443");
-        command.add("--insecure");
-        command.add("--user");
-        command.add(user);
-
-        for (String arg : args) {
-            command.add(arg);
-        }
-
-        return trinoContainer.execInContainer(command.toArray(new String[0]));
-    }
-
-    /**
-     * Executes a CLI command using HTTP URL (for testing SSL requirement).
-     */
-    public ExecResult executeCliWithHttpUrl(String user, String password, String... args)
-            throws IOException, InterruptedException
-    {
-        List<String> command = new ArrayList<>();
-        command.add(CLI_CONTAINER_PATH);
-        command.add("--server");
-        command.add("http://localhost:8080");  // HTTP instead of HTTPS
-        command.add("--user");
-        command.add(user);
-        command.add("--password");
-
-        for (String arg : args) {
-            command.add(arg);
-        }
-
-        // Set TRINO_PASSWORD environment variable
-        return trinoContainer.execInContainer(
-                ImmutableList.<String>builder()
-                        .add("/bin/bash", "-c")
-                        .add("TRINO_PASSWORD=" + escapeForBash(password) + " " + String.join(" ", escapeCommand(command)))
-                        .build()
-                        .toArray(new String[0]));
-    }
-
-    /**
-     * Executes a CLI command with wrong truststore password (for testing SSL setup error).
-     */
-    public ExecResult executeCliWithWrongTruststorePassword(String user, String password, String... args)
-            throws IOException, InterruptedException
-    {
-        List<String> command = new ArrayList<>();
-        command.add(CLI_CONTAINER_PATH);
-        command.add("--server");
-        command.add("https://localhost:8443");
-        command.add("--truststore-path");
-        command.add(TRINO_CERTS_DIR + "/cacerts.jks");
-        command.add("--truststore-password");
-        command.add("wrong_password");  // Wrong password
-        command.add("--user");
-        command.add(user);
-        command.add("--password");
-
-        for (String arg : args) {
-            command.add(arg);
-        }
-
-        // Set TRINO_PASSWORD environment variable
-        return trinoContainer.execInContainer(
-                ImmutableList.<String>builder()
-                        .add("/bin/bash", "-c")
-                        .add("TRINO_PASSWORD=" + escapeForBash(password) + " " + String.join(" ", escapeCommand(command)))
-                        .build()
-                        .toArray(new String[0]));
-    }
-
-    /**
-     * Returns the Trino container for advanced CLI operations.
-     */
-    public GenericContainer<?> getTrinoContainer()
-    {
-        return trinoContainer;
-    }
-
     private List<String> escapeCommand(List<String> command)
     {
         return command.stream()
@@ -734,16 +612,6 @@ public abstract class LdapEnvironment
         return TRINO_HOST;
     }
 
-    public String getTrinoHost()
-    {
-        return trinoContainer.getHost();
-    }
-
-    public int getTrinoPort()
-    {
-        return trinoContainer.getMappedPort(HTTPS_PORT);
-    }
-
     public String getTruststorePath()
     {
         return truststorePath.toAbsolutePath().toString();
@@ -762,50 +630,5 @@ public abstract class LdapEnvironment
     public String getDefaultPassword()
     {
         return LDAP_PASSWORD;
-    }
-
-    public String getLdapPassword()
-    {
-        return LDAP_PASSWORD;
-    }
-
-    public String getChildGroupUser()
-    {
-        return "ChildGroupUser";
-    }
-
-    public String getParentGroupUser()
-    {
-        return "ParentGroupUser";
-    }
-
-    public String getOrphanUser()
-    {
-        return "OrphanUser";
-    }
-
-    public String getSpecialUser()
-    {
-        return "User WithSpecialPwd";
-    }
-
-    public String getSpecialUserPassword()
-    {
-        return "LDAP:Pass ~!@#$%^&*()_+{}|:\"<>?/.,';\\][=-`";
-    }
-
-    public String getUserInMultipleGroups()
-    {
-        return "UserInMultipleGroups";
-    }
-
-    public String getUserInAmerica()
-    {
-        return "AmericanUser";
-    }
-
-    public String getUserInEurope()
-    {
-        return "EuropeUser";
     }
 }

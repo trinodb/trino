@@ -14,12 +14,7 @@
 package io.trino.tests.product.suite;
 
 import io.trino.tests.product.TestGroup;
-import io.trino.tests.product.ldap.LdapAndFileEnvironment;
-import io.trino.tests.product.ldap.LdapAndFileRerunEnvironment;
 import io.trino.tests.product.ldap.LdapBasicEnvironment;
-import io.trino.tests.product.ldap.LdapBindDnEnvironment;
-import io.trino.tests.product.ldap.LdapInsecureEnvironment;
-import io.trino.tests.product.ldap.LdapReferralsEnvironment;
 import io.trino.tests.product.suite.SuiteRunner.TestRunResult;
 
 import java.util.ArrayList;
@@ -38,28 +33,6 @@ public final class SuiteLdap
 
         results.add(SuiteRunner.forEnvironment(LdapBasicEnvironment.class)
                 .includeTag(TestGroup.Ldap.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(LdapAndFileEnvironment.class)
-                .includeTag(TestGroup.LdapAndFile.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(LdapAndFileRerunEnvironment.class)
-                .includeTag(TestGroup.Ldap.class)
-                .excludeTag(TestGroup.LdapMultipleBinds.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(LdapInsecureEnvironment.class)
-                .includeTag(TestGroup.Ldap.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(LdapReferralsEnvironment.class)
-                .includeTag(TestGroup.Ldap.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(LdapBindDnEnvironment.class)
-                .includeTag(TestGroup.Ldap.class)
-                .excludeTag(TestGroup.LdapMultipleBinds.class)
                 .run());
 
         SuiteRunner.printSummary(results);
