@@ -34,6 +34,7 @@ import io.trino.cache.NonEvictableCache;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
+import io.trino.operator.project.CoalescePageProjection;
 import io.trino.operator.project.ColumnarScalarFunctionPageProjection;
 import io.trino.operator.project.ColumnarScalarFunctionPageProjection.Argument;
 import io.trino.operator.project.ConstantPageProjection;
@@ -57,6 +58,7 @@ import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.LambdaBytecodeGenerator.CompiledLambda;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.FieldReference;
@@ -261,6 +263,13 @@ public class PageFunctionCompiler
             }
         }
 
+        if (columnarProjectionEnabled && projection instanceof Coalesce coalesce) {
+            Optional<Supplier<PageProjection>> columnarCoalesce = compileColumnarCoalesceProjection(coalesce, layout);
+            if (columnarCoalesce.isPresent()) {
+                return columnarCoalesce.get();
+            }
+        }
+
         CompiledProjection compiled;
         try {
             if (projectionCache == null) {
@@ -330,6 +339,19 @@ public class PageFunctionCompiler
                 arguments.inputChannels(),
                 arguments.arguments(),
                 implementation.orElseThrow()));
+    }
+
+    private static Optional<Supplier<PageProjection>> compileColumnarCoalesceProjection(Coalesce coalesce, Map<Symbol, Integer> layout)
+    {
+        Optional<ProjectionArguments> projectionArguments = createProjectionArguments(coalesce.operands(), layout);
+        if (projectionArguments.isEmpty()) {
+            return Optional.empty();
+        }
+        ProjectionArguments arguments = projectionArguments.orElseThrow();
+        return Optional.of(() -> new CoalescePageProjection(
+                coalesce,
+                arguments.inputChannels(),
+                arguments.arguments()));
     }
 
     private static Optional<ProjectionArguments> createProjectionArguments(List<Expression> expressions, Map<Symbol, Integer> layout)
