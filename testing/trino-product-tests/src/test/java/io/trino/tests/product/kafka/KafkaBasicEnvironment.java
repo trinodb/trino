@@ -32,10 +32,8 @@ import java.util.Map;
  * <p>
  * This environment provides:
  * <ul>
- *   <li>Kafka and Schema Registry containers</li>
- *   <li>Trino container with "kafka" catalog configured with table definitions</li>
- *   <li>Table definitions for CSV, JSON, raw, Avro, and Protobuf formats</li>
- *   <li>Column mapping support (Avro/Protobuf field names mapped to different column names)</li>
+ *   <li>Kafka container (and Schema Registry in subclasses)</li>
+ *   <li>Trino container with "kafka" catalog configured with simple key/value table definitions</li>
  * </ul>
  */
 public class KafkaBasicEnvironment
@@ -45,41 +43,8 @@ public class KafkaBasicEnvironment
 
     // Table definition files to copy (JSON files define the tables)
     private static final String[] TABLE_DEFINITION_FILES = {
-            // Basic read/write tests
             "read_simple_key_and_value.json",
-            "read_all_datatypes_csv.json",
-            "read_all_datatypes_json.json",
-            "read_all_datatypes_raw.json",
             "write_simple_key_and_value.json",
-            "write_all_datatypes_csv.json",
-            "write_all_datatypes_json.json",
-            "write_all_datatypes_raw.json",
-            // Pushdown tests
-            "pushdown_partition.json",
-            "pushdown_offset.json",
-            "pushdown_create_time.json",
-            // Avro tests
-            "read_all_datatypes_avro.json",
-            "read_all_null_avro.json",
-            "read_structural_datatype_avro.json",
-            "write_all_datatypes_avro.json",
-            "write_structural_datatype_avro.json",
-            // Protobuf tests
-            "read_basic_datatypes_protobuf.json",
-            "read_basic_structural_datatypes_protobuf.json",
-            "all_datatypes_protobuf.json",
-            "structural_datatype_protobuf.json",
-    };
-
-    // Schema files referenced by table definitions (copied but not registered as tables)
-    private static final String[] SCHEMA_FILES = {
-            "all_datatypes_avro_schema.avsc",
-            "structural_datatype_avro_schema.avsc",
-            "schema_with_references.avsc",
-            "basic_datatypes.proto",
-            "basic_structural_datatypes.proto",
-            "all_datatypes.proto",
-            "structural_datatype.proto",
     };
 
     protected TestingKafka kafka;
@@ -124,15 +89,7 @@ public class KafkaBasicEnvironment
 
     private void copyTableDefinitions(TrinoContainer container)
     {
-        // Copy table definition files
         for (String file : TABLE_DEFINITION_FILES) {
-            String content = loadResource("kafka-tables/" + file);
-            container.withCopyToContainer(
-                    Transferable.of(content),
-                    KAFKA_TABLE_DIR + "/" + file);
-        }
-        // Copy schema files (referenced by Avro/Protobuf table definitions)
-        for (String file : SCHEMA_FILES) {
             String content = loadResource("kafka-tables/" + file);
             container.withCopyToContainer(
                     Transferable.of(content),

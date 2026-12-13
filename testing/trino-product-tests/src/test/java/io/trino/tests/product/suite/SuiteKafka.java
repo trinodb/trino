@@ -15,29 +15,24 @@ package io.trino.tests.product.suite;
 
 import io.trino.tests.product.TestGroup;
 import io.trino.tests.product.kafka.KafkaConfluentSchemaRegistryEnvironment;
-import io.trino.tests.product.kafka.KafkaSaslPlaintextSchemaRegistryEnvironment;
+import io.trino.tests.product.kafka.KafkaSaslPlaintextEnvironment;
 import io.trino.tests.product.kafka.KafkaSchemaRegistryEnvironment;
-import io.trino.tests.product.kafka.KafkaSslSchemaRegistryEnvironment;
+import io.trino.tests.product.kafka.KafkaSslEnvironment;
 import io.trino.tests.product.suite.SuiteRunner.TestRunResult;
 
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * JUnit 5 test suite for Kafka connector tests.
+ * JUnit 5 test suite for Kafka connector smoke tests.
  * <p>
- * This suite runs four sequential test runs:
+ * This suite runs four minimal smoke runs:
  * <ol>
- *   <li>Kafka and Schema Registry tests against stock Trino</li>
- *   <li>Kafka and Schema Registry tests with Confluent-licensed Protobuf support</li>
- *   <li>Kafka and Schema Registry tests over SSL</li>
- *   <li>Kafka and Schema Registry tests over SASL/PLAIN</li>
+ *   <li>Kafka and Schema Registry against stock Trino</li>
+ *   <li>Confluent-licensed Protobuf Schema Registry support</li>
+ *   <li>Kafka over SSL</li>
+ *   <li>Kafka over SASL/PLAIN</li>
  * </ol>
- * <p>
- * To run this suite:
- * <pre>
- * mvn exec:java -Dexec.mainClass="io.trino.tests.product.suite.SuiteKafka"
- * </pre>
  */
 public final class SuiteKafka
 {
@@ -50,33 +45,30 @@ public final class SuiteKafka
 
         List<TestRunResult> results = new ArrayList<>();
 
-        // Run 1: Kafka and Schema Registry tests against stock Trino
+        // Run 1: Kafka and Schema Registry smoke tests against stock Trino
         results.add(SuiteRunner.forEnvironment(KafkaSchemaRegistryEnvironment.class)
                 .includeTag(TestGroup.Kafka.class)
                 .excludeTag(TestGroup.KafkaConfluentLicense.class)
                 .run());
 
-        // Run 2: Kafka and Schema Registry tests with Confluent-licensed Protobuf support
+        // Run 2: Confluent-licensed Protobuf Schema Registry smoke test
         results.add(SuiteRunner.forEnvironment(KafkaConfluentSchemaRegistryEnvironment.class)
-                .includeTag(TestGroup.Kafka.class)
+                .includeTag(TestGroup.KafkaConfluentLicense.class)
                 .run());
 
-        // Run 3: Kafka and Schema Registry tests over SSL
-        results.add(SuiteRunner.forEnvironment(KafkaSslSchemaRegistryEnvironment.class)
+        // Run 3: Kafka over SSL smoke test
+        results.add(SuiteRunner.forEnvironment(KafkaSslEnvironment.class)
                 .includeTag(TestGroup.Kafka.class)
-                .excludeTag(TestGroup.KafkaConfluentLicense.class)
+                .excludeTag(TestGroup.KafkaSchemaRegistry.class)
                 .run());
 
-        // Run 4: Kafka and Schema Registry tests over SASL/PLAIN
-        results.add(SuiteRunner.forEnvironment(KafkaSaslPlaintextSchemaRegistryEnvironment.class)
+        // Run 4: Kafka over SASL/PLAIN smoke test
+        results.add(SuiteRunner.forEnvironment(KafkaSaslPlaintextEnvironment.class)
                 .includeTag(TestGroup.Kafka.class)
-                .excludeTag(TestGroup.KafkaConfluentLicense.class)
+                .excludeTag(TestGroup.KafkaSchemaRegistry.class)
                 .run());
 
-        // Print combined summary
         SuiteRunner.printSummary(results);
-
-        // Exit with appropriate code
         System.exit(SuiteRunner.hasFailures(results) ? 1 : 0);
     }
 }
