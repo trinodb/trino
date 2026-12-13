@@ -177,19 +177,41 @@ public final class VarbinaryFunctions
         }
     }
 
+    @ColumnarScalar
+    @ScalarFunction("to_hex")
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block toHexColumnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column)
+    {
+        return HexBlockProjection.toHex(selectedPositions, column);
+    }
+
     @Description("Encode binary data as hex")
     @ScalarFunction(neverFails = true)
     @SqlType(StandardTypes.VARCHAR)
     public static Slice toHex(@SqlType(StandardTypes.VARBINARY) Slice slice)
     {
         byte[] result = new byte[slice.length() * 2];
-        byte[] source = slice.byteArray();
-        for (int sourceIndex = slice.byteArrayOffset(), resultIndex = 0; resultIndex < result.length; sourceIndex++, resultIndex += 2) {
-            int value = source[sourceIndex] & 0xFF;
-            result[resultIndex] = UPPERCASE_HEX_DIGITS[(value & 0xF0) >>> 4];
-            result[resultIndex + 1] = UPPERCASE_HEX_DIGITS[(value & 0x0F)];
-        }
+        encodeHex(slice.byteArray(), slice.byteArrayOffset(), result, 0, slice.length());
         return Slices.wrappedBuffer(result);
+    }
+
+    static void encodeHex(byte[] source, int sourceOffset, byte[] destination, int destinationOffset, int sourceLength)
+    {
+        int destinationEnd = destinationOffset + sourceLength * 2;
+        for (int sourceIndex = sourceOffset, resultIndex = destinationOffset; resultIndex < destinationEnd; sourceIndex++, resultIndex += 2) {
+            int value = source[sourceIndex] & 0xFF;
+            destination[resultIndex] = UPPERCASE_HEX_DIGITS[(value & 0xF0) >>> 4];
+            destination[resultIndex + 1] = UPPERCASE_HEX_DIGITS[value & 0x0F];
+        }
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("from_hex")
+    @LiteralParameters("x")
+    @SqlType(StandardTypes.VARBINARY)
+    public static Block fromHexVarcharColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return HexBlockProjection.fromHex(selectedPositions, column);
     }
 
     @Description("Decode hex encoded binary data")
@@ -198,20 +220,30 @@ public final class VarbinaryFunctions
     @SqlType(StandardTypes.VARBINARY)
     public static Slice fromHexVarchar(@SqlType("varchar(x)") Slice slice)
     {
-        int resultLength = slice.length() / 2;
-        if (resultLength * 2 != slice.length()) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "invalid input length " + slice.length());
-        }
+        int resultLength = decodeHexLength(slice.length());
+        byte[] result = new byte[resultLength];
+        decodeHex(slice.byteArray(), slice.byteArrayOffset(), result, 0, resultLength);
+        return Slices.wrappedBuffer(result);
+    }
 
+    static int decodeHexLength(int inputLength)
+    {
+        int resultLength = inputLength / 2;
+        if (resultLength * 2 != inputLength) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "invalid input length " + inputLength);
+        }
+        return resultLength;
+    }
+
+    static void decodeHex(byte[] source, int sourceOffset, byte[] destination, int destinationOffset, int outputLength)
+    {
         try {
-            byte[] result = new byte[resultLength];
-            byte[] source = slice.byteArray();
-            for (int sourceIndex = slice.byteArrayOffset(), resultIndex = 0; resultIndex < result.length; resultIndex++, sourceIndex += 2) {
+            int destinationEnd = destinationOffset + outputLength;
+            for (int sourceIndex = sourceOffset, resultIndex = destinationOffset; resultIndex < destinationEnd; resultIndex++, sourceIndex += 2) {
                 int high = HexFormat.fromHexDigit(source[sourceIndex]);
                 int low = HexFormat.fromHexDigit(source[sourceIndex + 1]);
-                result[resultIndex] = (byte) ((high << 4) | low);
+                destination[resultIndex] = (byte) ((high << 4) | low);
             }
-            return Slices.wrappedBuffer(result);
         }
         catch (NumberFormatException e) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e.getMessage());
@@ -370,6 +402,14 @@ public final class VarbinaryFunctions
         Slice hash = Slices.allocate(Long.BYTES);
         hash.setLong(0, Long.reverseBytes(SpookyHashV2.hash64(slice, 0, slice.length(), 0)));
         return hash;
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("from_hex")
+    @SqlType(StandardTypes.VARBINARY)
+    public static Block fromHexVarbinaryColumnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column)
+    {
+        return HexBlockProjection.fromHex(selectedPositions, column);
     }
 
     @Description("Decode hex encoded binary data")

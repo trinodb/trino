@@ -29,6 +29,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.Base64;
+import java.util.function.IntPredicate;
 
 import static com.google.common.io.BaseEncoding.base16;
 import static io.airlift.slice.Slices.utf8Slice;
@@ -1066,6 +1067,41 @@ public class TestVarbinaryFunctions
                 new Input("input", VARBINARY, input),
                 new Input("start", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 5, position -> (position % 7) - 3)),
                 new Input("length", BIGINT, longBlock(POSITION_COUNT, position -> position % 13 == 6, position -> (position % 5) - 1)));
+    }
+
+    @Test
+    public void testColumnarHex()
+    {
+        Block binary = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> utf8Slice("bin-" + position));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("to_hex", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, binary));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("to_hex", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, region(VARBINARY, binary)));
+
+        Block hex = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> utf8Slice(encodeHex("bin-" + position)));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("from_hex", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, hex));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("from_hex", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, region(VARBINARY, hex)));
+
+        // Interior symmetric invalid positions (none null under position % 7 == 3) exercise both bad digits and odd lengths inside regions
+        IntPredicate invalid = position -> position == 4 || position == 8 || position == 16 || position == 20;
+        Block invalidHex = sliceBlock(
+                POSITION_COUNT,
+                position -> position % 7 == 3,
+                position -> utf8Slice(invalid.test(position) ? (position == 4 || position == 20 ? "ZZ" : "ABC") : "4142"));
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("from_hex", new Reference(VARCHAR, "input")),
+                invalid,
+                new Input("input", VARCHAR, invalidHex));
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("from_hex", new Reference(VARBINARY, "input")),
+                invalid,
+                new Input("input", VARBINARY, invalidHex));
     }
 
     private static String encodeBase64(byte[] value)
