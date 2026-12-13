@@ -6520,4 +6520,30 @@ public class TestArrayOperators
                 COLUMNAR.function("array_sort", new Reference(VARCHAR_ARRAY, "input")),
                 new Input("input", VARCHAR_ARRAY, sortedBuilder.build()));
     }
+
+    @Test
+    public void testColumnarNgrams()
+    {
+        Block input = varcharArrayBlock();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("ngrams", new Reference(VARCHAR_ARRAY, "input"), new Constant(INTEGER, 2L)),
+                new Input("input", VARCHAR_ARRAY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("ngrams", new Reference(VARCHAR_ARRAY, "input"), new Constant(INTEGER, 2L)),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, input)));
+        BlockBuilder nBuilder = INTEGER.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 11 == 5) {
+                nBuilder.appendNull();
+            }
+            else {
+                INTEGER.writeInt(nBuilder, INVALID.test(position) ? 0 : (position % 3) + 1);
+            }
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("ngrams", new Reference(VARCHAR_ARRAY, "input"), new Reference(INTEGER, "n")),
+                INVALID,
+                new Input("input", VARCHAR_ARRAY, input),
+                new Input("n", INTEGER, nBuilder.build()));
+    }
 }
