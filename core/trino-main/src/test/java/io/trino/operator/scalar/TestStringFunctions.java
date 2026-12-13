@@ -3146,4 +3146,31 @@ public class TestStringFunctions
                 COLUMNAR.function("length", new Reference(VARCHAR, "input")),
                 new Input("input", VARCHAR, region(VARCHAR, input)));
     }
+
+    @Test
+    public void testColumnarTranslate()
+    {
+        Block ascii = varcharBlock(position -> position % 7 == 3, position -> "abc-def-" + position);
+        Block mixed = varcharBlock(position -> position % 7 == 3, position -> position % 3 == 0 ? "Żółw-abc-" + position : "xyz-abc-" + position);
+        for (Block input : ImmutableList.of(ascii, mixed, region(VARCHAR, mixed))) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("translate", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("ab-")), new Constant(VARCHAR, utf8Slice("XY"))),
+                    new Input("input", VARCHAR, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("translate", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("a")), new Constant(VARCHAR, utf8Slice("ą"))),
+                    new Input("input", VARCHAR, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("translate", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("a")), new Constant(VARCHAR, utf8Slice("😀"))),
+                    new Input("input", VARCHAR, input));
+        }
+        // no characters match: returns input without copying
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("translate", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("ZQ")), new Constant(VARCHAR, utf8Slice("12"))),
+                new Input("input", VARCHAR, ascii));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("translate", new Reference(VARCHAR, "input"), new Reference(VARCHAR, "from"), new Reference(VARCHAR, "to")),
+                new Input("input", VARCHAR, mixed),
+                new Input("from", VARCHAR, varcharBlock(position -> position % 11 == 5, _ -> "ab")),
+                new Input("to", VARCHAR, varcharBlock(position -> position % 13 == 6, _ -> "1")));
+    }
 }

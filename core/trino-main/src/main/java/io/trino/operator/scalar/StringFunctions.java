@@ -741,7 +741,7 @@ public final class StringFunctions
         return new CodePoints(castToCodePoints(padSpaces(slice, x)));
     }
 
-    private static int[] castToCodePoints(Slice slice)
+    static int[] castToCodePoints(Slice slice)
     {
         int[] codePoints = new int[safeCountCodePoints(slice)];
         int position = 0;
@@ -1181,6 +1181,19 @@ public final class StringFunctions
         return source.compareTo(source.length() - suffix.length(), suffix.length(), suffix, 0, suffix.length()) == 0;
     }
 
+    @ColumnarScalar
+    @ScalarFunction("translate")
+    @LiteralParameters({"x", "y", "z"})
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block translateColumnar(
+            SelectedPositions selectedPositions,
+            @SqlType("varchar(x)") Block source,
+            @SqlType("varchar(y)") Block from,
+            @SqlType("varchar(z)") Block to)
+    {
+        return TranslateBlockProjection.project(selectedPositions, source, from, to);
+    }
+
     @Description("Translate characters from the source string based on original and translations strings")
     @ScalarFunction
     @LiteralParameters({"x", "y", "z"})
@@ -1195,22 +1208,31 @@ public final class StringFunctions
         int[] toCodePoints = castToCodePoints(to);
 
         Int2IntOpenHashMap map = new Int2IntOpenHashMap(fromCodePoints.length);
+        map.defaultReturnValue(TRANSLATE_UNCHANGED);
         for (int index = 0; index < fromCodePoints.length; index++) {
             int fromCodePoint = fromCodePoints[index];
-            map.putIfAbsent(fromCodePoint, index < toCodePoints.length ? toCodePoints[index] : -1);
+            map.putIfAbsent(fromCodePoint, index < toCodePoints.length ? toCodePoints[index] : TRANSLATE_DELETED);
         }
 
+        return translateWithMap(source, map);
+    }
+
+    static final int TRANSLATE_UNCHANGED = -2;
+    static final int TRANSLATE_DELETED = -1;
+
+    static Slice translateWithMap(Slice source, Int2IntOpenHashMap map)
+    {
         int[] sourceCodePoints = castToCodePoints(source);
         int[] targetCodePoints = new int[sourceCodePoints.length];
         int targetPositions = 0;
         int targetBytes = 0;
         for (int index = 0; index < sourceCodePoints.length; index++) {
             int codePoint = sourceCodePoints[index];
-            if (map.containsKey(codePoint)) {
-                int translatedCodePoint = map.get(codePoint);
-                if (translatedCodePoint == -1) {
-                    continue;
-                }
+            int translatedCodePoint = map.get(codePoint);
+            if (translatedCodePoint == TRANSLATE_DELETED) {
+                continue;
+            }
+            if (translatedCodePoint != TRANSLATE_UNCHANGED) {
                 codePoint = translatedCodePoint;
             }
             targetCodePoints[targetPositions++] = codePoint;
