@@ -19,12 +19,12 @@ import io.trino.testing.containers.environment.RequiresEnvironment;
 import io.trino.testing.containers.environment.Row;
 import io.trino.tests.product.TestGroup;
 import io.trino.tests.product.hive.HiveIcebergRedirectionsEnvironment;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.sql.Date;
 import java.time.LocalDate;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -38,9 +38,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @TestGroup.HiveIcebergRedirections
 class TestHiveIcebergViewTranslation
 {
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testViewReferencingHiveAndIcebergTables(boolean legacyTranslation, HiveIcebergRedirectionsEnvironment env)
+    @Test
+    void testViewReferencingHiveAndIcebergTables(HiveIcebergRedirectionsEnvironment env)
     {
         QueryResult expectedIcebergRows = env.executeTrino(
                 """
@@ -105,27 +104,34 @@ class TestHiveIcebergViewTranslation
 
             assertThat(env.executeTrino("TABLE iceberg.default.view_iceberg_table"))
                     .containsOnly(expectedIcebergRows.getRows().toArray(Row[]::new));
+            // Verify bidirectional Hive <-> Iceberg table redirection smoke check
+            assertThat(env.executeTrino("TABLE hive.default.view_iceberg_table"))
+                    .containsOnly(expectedIcebergRows.getRows().toArray(Row[]::new));
+            assertThat(env.executeTrino("SELECT count(*) FROM iceberg.default.region"))
+                    .containsOnly(row(5L));
 
             assertThatThrownBy(() -> env.executeHive("SELECT * FROM hive_iceberg_view"))
                     .rootCause()
                     .hasMessageContaining("SemanticException")
                     .hasMessageContaining("Invalid column reference 'an_integer' in definition of VIEW hive_iceberg_view");
-            assertThat(queryHiveView(env, legacyTranslation))
-                    .containsOnly(
-                            row(
-                                    true,
-                                    1,
-                                    1L,
-                                    1.0f,
-                                    1d,
-                                    new BigDecimal("13.1"),
-                                    new BigDecimal("123456789123456.123456789"),
-                                    "abc",
-                                    new byte[] {(byte) 0xAB, (byte) 0xCD},
-                                    Date.valueOf(LocalDate.of(2005, 9, 10)),
-                                    0,
-                                    1L,
-                                    "AMERICA"));
+            for (boolean legacyTranslation : List.of(false, true)) {
+                assertThat(queryHiveView(env, legacyTranslation))
+                        .containsOnly(
+                                row(
+                                        true,
+                                        1,
+                                        1L,
+                                        1.0f,
+                                        1d,
+                                        new BigDecimal("13.1"),
+                                        new BigDecimal("123456789123456.123456789"),
+                                        "abc",
+                                        new byte[] {(byte) 0xAB, (byte) 0xCD},
+                                        Date.valueOf(LocalDate.of(2005, 9, 10)),
+                                        0,
+                                        1L,
+                                        "AMERICA"));
+            }
         }
         finally {
             env.executeHiveUpdate("DROP VIEW IF EXISTS hive_iceberg_view");

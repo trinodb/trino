@@ -1329,6 +1329,54 @@ public class TestIcebergV2
     }
 
     @Test
+    public void testOptimizeTableAfterDeleteWithSmallSplitSize()
+    {
+        String tableName = "test_optimize_with_small_split_size_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " (regionkey integer, country varchar, description varchar)");
+        try {
+            assertUpdate("INSERT INTO " + tableName + " VALUES " +
+                    "(1, 'Poland', 'Lorem ipsum dolor sit amet, consectetur adipiscing elit. Pellentesque rutrum erat faucibus tempus ullamcorper. Duis at auctor est, a accumsan magna.'), " +
+                    "(1, 'Austria', ' Aliquam rhoncus tortor eu sagittis vulputate. Donec non erat nec dui tempor mattis pellentesque quis sapien. Proin dolor elit, porttitor aliquam erat et, aliquam eleifend elit. '), " +
+                    "(1, 'France', 'Cras et elit sed nisl faucibus volutpat sed ac sapien. Sed ut metus vulputate, feugiat massa sed, lacinia ipsum. Phasellus ultrices ligula non ultricies gravida'), " +
+                    "(1, 'Germany', 'Suspendisse eu nunc in lectus blandit pretium posuere non libero. Donec eu ligula hendrerit, pellentesque risus et, luctus odio.'), " +
+                    "(2, 'United States of America', 'Pellentesque fermentum, tellus eget laoreet aliquam, nibh libero sollicitudin augue, vel posuere tellus odio vel est. Integer ac sem malesuada nibh imperdiet placerat.'), " +
+                    "(2, 'Canada', 'Pellentesque porta nisi vel viverra sodales. Praesent et magna venenatis, varius quam eget, tristique orci. In ac cursus felis, vel elementum odio.'), " +
+                    "(3, 'Japan', 'Sed vitae dignissim mi, eu mattis ante. Nam vulputate augue magna, vel viverra diam interdum at. Phasellus vehicula ante sit amet cursus venenatis.')," +
+                    "(3, 'China', 'Fusce sit amet eleifend nunc. Maecenas bibendum felis felis, eu cursus neque viverra sed. Sed faucibus augue eu placerat elementum. Nam vitae hendrerit odio.')," +
+                    "(3, 'Laos', 'Nulla vel placerat nibh. Pellentesque a cursus nunc. In tristique sollicitudin vestibulum. Sed imperdiet justo eget rhoncus condimentum. In commodo, purus sit amet malesuada rutrum, neque magna euismod elit')", 9);
+
+            List<Object> initialFiles = computeActual("SELECT file_path FROM \"" + tableName + "$files\"").getOnlyColumnAsSet().stream().toList();
+
+            assertUpdate("DELETE FROM " + tableName + " WHERE regionkey = 1", 4);
+            assertUpdate("DELETE FROM " + tableName + " WHERE regionkey = 2", 2);
+
+            long currentSnapshotId = (long) computeScalar("SELECT snapshot_id FROM \"" + tableName + "$snapshots\" ORDER BY committed_at DESC FETCH FIRST 1 ROW WITH TIES");
+            assertQuery(
+                    "SELECT summary['total-delete-files'] FROM \"" + tableName + "$snapshots\" WHERE snapshot_id = " + currentSnapshotId,
+                    "VALUES '2'");
+
+            loadTable(tableName).updateProperties().set(SPLIT_SIZE, "100").commit();
+
+            Session singleWriterSession = Session.builder(getSession())
+                    .setSystemProperty("task_min_writer_count", "1")
+                    .build();
+            assertUpdate(singleWriterSession, "ALTER TABLE " + tableName + " EXECUTE OPTIMIZE");
+
+            List<Object> updatedFiles = computeActual("SELECT file_path FROM \"" + tableName + "$files\"").getOnlyColumnAsSet().stream().toList();
+            assertThat(updatedFiles)
+                    .hasSize(1)
+                    .isNotEqualTo(initialFiles);
+
+            assertQuery(
+                    "SELECT regionkey, country FROM " + tableName,
+                    "VALUES (3, 'Japan'), (3, 'China'), (3, 'Laos')");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
+    }
+
+    @Test
     public void testMultipleDeletes()
     {
         // Deletes only remove entire data files from the table if the whole file is removed in a single operation

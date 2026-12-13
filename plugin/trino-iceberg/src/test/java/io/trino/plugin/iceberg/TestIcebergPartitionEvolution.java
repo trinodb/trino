@@ -98,6 +98,79 @@ public class TestIcebergPartitionEvolution
     }
 
     @Test
+    public void testDroppedPartitionFieldOnV1Table()
+    {
+        for (boolean dropFirst : List.of(true, false)) {
+            String tableName = "test_dropped_partition_field_" + randomNameSuffix();
+            try {
+                assertUpdate("CREATE TABLE " + tableName + " (a varchar, b varchar, c varchar) WITH (format_version = 1, partitioning = ARRAY['a', 'b'])");
+                assertUpdate(
+                        "INSERT INTO " + tableName + " VALUES " +
+                                "('one', 'small', 'snake')," +
+                                "('one', 'small', 'rabbit')," +
+                                "('one', 'big', 'rabbit')," +
+                                "('another', 'small', 'snake')," +
+                                "('something', 'completely', 'else')," +
+                                "(NULL, NULL, 'nothing')",
+                        6);
+
+                assertUpdate("ALTER TABLE " + tableName + " SET PROPERTIES partitioning = ARRAY['" + (dropFirst ? "b" : "a") + "']");
+
+                assertThat((String) computeScalar("SHOW CREATE TABLE " + tableName))
+                        .contains("format_version = 1")
+                        .contains("partitioning = ARRAY[" + (dropFirst ? "'void(a)','b'" : "'a','void(b)'") + "]");
+
+                assertQuery(
+                        "SELECT * FROM " + tableName,
+                        "VALUES ('one', 'small', 'snake'), ('one', 'small', 'rabbit'), ('one', 'big', 'rabbit'), ('another', 'small', 'snake'), ('something', 'completely', 'else'), (NULL, NULL, 'nothing')");
+
+                assertQuery(
+                        "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = CURRENT_SCHEMA AND table_name = '" + tableName + "$partitions'",
+                        "VALUES " +
+                                "('partition', 'row(\"a\" varchar, \"b\" varchar)')," +
+                                "('record_count', 'bigint')," +
+                                "('file_count', 'bigint')," +
+                                "('total_size', 'bigint')," +
+                                "('data', 'row(\"" + (dropFirst ? "a" : "b") + "\" row(\"min\" varchar, \"max\" varchar, \"null_count\" bigint, \"nan_count\" bigint), \"c\" row(\"min\" varchar, \"max\" varchar, \"null_count\" bigint, \"nan_count\" bigint))')");
+
+                assertQuery(
+                        "SELECT partition.a, partition.b, record_count, file_count FROM \"" + tableName + "$partitions\"",
+                        "VALUES " +
+                                "('one', 'small', 2, 1)," +
+                                "('one', 'big', 1, 1)," +
+                                "('another', 'small', 1, 1)," +
+                                "('something', 'completely', 1, 1)," +
+                                "(NULL, NULL, 1, 1)");
+
+                assertQuery(
+                        "SHOW STATS FOR " + tableName,
+                        "VALUES " +
+                                "('a', 621.0000000000001, 3.0, 0.16666666666666666, null, null, null)," +
+                                "('b', 623.0, 3.0, 0.16666666666666666, null, null, null)," +
+                                "('c', 602.0, 4.0, 0.0, null, null, null)," +
+                                "(null, null, null, null, 6.0, null, null)");
+
+                assertUpdate("INSERT INTO " + tableName + " VALUES ('yet', 'another', 'row')", 1);
+                assertQuery(
+                        "SELECT * FROM " + tableName,
+                        "VALUES ('one', 'small', 'snake'), ('one', 'small', 'rabbit'), ('one', 'big', 'rabbit'), ('another', 'small', 'snake'), ('something', 'completely', 'else'), (NULL, NULL, 'nothing'), ('yet', 'another', 'row')");
+                assertQuery(
+                        "SELECT partition.a, partition.b, record_count, file_count FROM \"" + tableName + "$partitions\"",
+                        "VALUES " +
+                                "('one', 'small', 2, 1)," +
+                                "('one', 'big', 1, 1)," +
+                                "('another', 'small', 1, 1)," +
+                                "('something', 'completely', 1, 1)," +
+                                "(NULL, NULL, 1, 1)," +
+                                (dropFirst ? "(NULL, 'another', 1, 1)" : "('yet', NULL, 1, 1)"));
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            }
+        }
+    }
+
+    @Test
     public void testAddPartitionColumn()
     {
         String tableName = "test_add_partition_column_" + randomNameSuffix();
