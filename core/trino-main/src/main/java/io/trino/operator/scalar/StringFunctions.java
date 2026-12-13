@@ -35,8 +35,10 @@ import io.trino.spi.function.ScalarOperator;
 import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.SqlNullable;
 import io.trino.spi.function.SqlType;
+import io.trino.spi.function.TypeParameter;
 import io.trino.spi.type.Chars;
 import io.trino.spi.type.StandardTypes;
+import io.trino.spi.type.Type;
 import io.trino.type.CodePoints;
 import io.trino.type.CodePointsType;
 import io.trino.util.Soundex;
@@ -485,6 +487,33 @@ public final class StringFunctions
         return result;
     }
 
+    @ColumnarScalar
+    @ScalarFunction("split")
+    @LiteralParameters({"x", "y"})
+    @SqlType("array(varchar(x))")
+    public static Block splitColumnar(
+            @TypeParameter("array(varchar(x))") Type returnType,
+            SelectedPositions selectedPositions,
+            @SqlType("varchar(x)") Block column,
+            @SqlType("varchar(y)") Block delimiter)
+    {
+        return SplitBlockProjection.project(returnType, selectedPositions, column, delimiter, null);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("split")
+    @LiteralParameters({"x", "y"})
+    @SqlType("array(varchar(x))")
+    public static Block splitColumnar(
+            @TypeParameter("array(varchar(x))") Type returnType,
+            SelectedPositions selectedPositions,
+            @SqlType("varchar(x)") Block column,
+            @SqlType("varchar(y)") Block delimiter,
+            @SqlType(StandardTypes.BIGINT) Block limit)
+    {
+        return SplitBlockProjection.project(returnType, selectedPositions, column, delimiter, limit);
+    }
+
     @ScalarFunction
     @LiteralParameters({"x", "y"})
     @SqlType("array(varchar(x))")
@@ -498,9 +527,7 @@ public final class StringFunctions
     @SqlType("array(varchar(x))")
     public static Block split(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice delimiter, @SqlType(StandardTypes.BIGINT) long limit)
     {
-        checkCondition(limit > 0, INVALID_FUNCTION_ARGUMENT, "Limit must be positive");
-        checkCondition(limit <= Integer.MAX_VALUE, INVALID_FUNCTION_ARGUMENT, "Limit is too large");
-        checkCondition(delimiter.length() > 0, INVALID_FUNCTION_ARGUMENT, "The delimiter may not be the empty string");
+        validateSplitArguments(limit, delimiter);
         int expectedEntries = 1;
         int index = 0;
         while (expectedEntries < limit && index < string.length()) {
@@ -523,6 +550,13 @@ public final class StringFunctions
         // The last part includes any remaining delimiters when the limit is reached.
         VARCHAR.writeSlice(parts, string, index, string.length() - index);
         return parts.build();
+    }
+
+    static void validateSplitArguments(long limit, Slice delimiter)
+    {
+        checkCondition(limit > 0, INVALID_FUNCTION_ARGUMENT, "Limit must be positive");
+        checkCondition(limit <= Integer.MAX_VALUE, INVALID_FUNCTION_ARGUMENT, "Limit is too large");
+        checkCondition(delimiter.length() > 0, INVALID_FUNCTION_ARGUMENT, "The delimiter may not be the empty string");
     }
 
     @ColumnarScalar

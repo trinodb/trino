@@ -3173,4 +3173,31 @@ public class TestStringFunctions
                 new Input("from", VARCHAR, varcharBlock(position -> position % 11 == 5, _ -> "ab")),
                 new Input("to", VARCHAR, varcharBlock(position -> position % 13 == 6, _ -> "1")));
     }
+
+    @Test
+    public void testColumnarSplit()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> switch (position % 5) {
+            case 0 -> "a,b,c," + position;
+            case 1 -> "no-delim-" + position;
+            case 2 -> "";
+            case 3 -> "a::b::c::" + position;
+            default -> ",,";
+        });
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("split", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice(","))),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("split", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("::")), new Constant(BIGINT, 2L)),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("split", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice(","))),
+                new Input("input", VARCHAR, region(VARCHAR, input)));
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("split", new Reference(VARCHAR, "input"), new Reference(VARCHAR, "delimiter"), new Reference(BIGINT, "limit")),
+                INVALID,
+                new Input("input", VARCHAR, input),
+                new Input("delimiter", VARCHAR, varcharBlock(position -> position % 11 == 5, position -> INVALID.test(position) && position % 2 == 0 ? "" : ",")),
+                new Input("limit", BIGINT, longBlock(POSITION_COUNT, position -> position % 13 == 6, position -> INVALID.test(position) && position % 2 == 1 ? 0L : (position % 3) + 1)));
+    }
 }
