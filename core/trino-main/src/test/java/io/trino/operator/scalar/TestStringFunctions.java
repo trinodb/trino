@@ -3038,4 +3038,28 @@ public class TestStringFunctions
         // the result does not retain a buffer of the size of the input
         assertThat(result.getRetainedSizeInBytes()).isLessThan(value.length());
     }
+
+    @Test
+    public void testColumnarToUtf8()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> position % 5 == 0 ? "Żółw-" + position : "value-" + position);
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("to_utf8", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("to_utf8", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, region(VARCHAR, input)));
+
+        assertThat(assertions.function("to_utf8", "'hello'"))
+                .hasType(VARBINARY)
+                .isEqualTo(new SqlVarbinary(utf8Slice("hello").getBytes()));
+        assertThat(assertions.function("to_utf8", "'Żółw'"))
+                .hasType(VARBINARY)
+                .isEqualTo(new SqlVarbinary(utf8Slice("Żółw").getBytes()));
+        assertThat(assertions.function("to_utf8", "''"))
+                .hasType(VARBINARY)
+                .isEqualTo(new SqlVarbinary(new byte[0]));
+        assertThat(assertions.function("to_utf8", "CAST(NULL AS varchar)"))
+                .isNull(VARBINARY);
+    }
 }
