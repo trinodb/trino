@@ -334,23 +334,6 @@ public class SparkIcebergEnvironment
                 .getOnlyValue();
     }
 
-    /**
-     * Gets the filename of the latest metadata file for an Iceberg table.
-     *
-     * @param catalog the catalog name
-     * @param schema the schema name
-     * @param tableName the table name
-     * @return the latest metadata filename
-     */
-    public String getLatestMetadataFilename(String catalog, String schema, String tableName)
-    {
-        return (String) executeTrino(
-                ("SELECT substring(file, strpos(file, '/', -1) + 1) " +
-                        "FROM %s.%s.\"%s$metadata_log_entries\" " +
-                        "ORDER BY timestamp DESC LIMIT 1").formatted(catalog, schema, tableName))
-                .getOnlyValue();
-    }
-
     private static Path findIcebergSparkRuntimeJar()
     {
         return downloadedJar("iceberg-spark-runtime.jar");
@@ -359,16 +342,5 @@ public class SparkIcebergEnvironment
     private static Path findIcebergAwsBundleJar()
     {
         return downloadedJar("iceberg-aws-bundle.jar");
-    }
-
-    /**
-     * Strips the namenode URI from an HDFS path, returning just the path component.
-     *
-     * @param location the full HDFS URI (e.g., "hdfs://namenode:9000/path/to/table")
-     * @return just the path (e.g., "/path/to/table")
-     */
-    public static String stripNamenodeURI(String location)
-    {
-        return URI.create(location).getPath();
     }
 }

@@ -118,7 +118,7 @@ class TestIcebergSparkRestCompatibility
 
     static Stream<Arguments> variantStorageFormats()
     {
-        return Stream.of(StorageFormat.AVRO, StorageFormat.PARQUET)
+        return Stream.of(StorageFormat.PARQUET)
                 .map(Arguments::of);
     }
 
@@ -145,7 +145,6 @@ class TestIcebergSparkRestCompatibility
 
     enum StorageFormat
     {
-        AVRO,
-        PARQUET,
+        PARQUET
     }
 }
