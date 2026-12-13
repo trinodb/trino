@@ -27,7 +27,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static io.trino.plugin.iceberg.IcebergUtil.getColumnMetadatas;
-import static io.trino.plugin.iceberg.IcebergUtil.getParquetDictionaryDisabledColumns;
+import static io.trino.plugin.iceberg.IcebergUtil.getParquetDictionaryDisabledColumnNames;
 import static io.trino.plugin.iceberg.IcebergUtil.getProjectedColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.parseVersion;
 import static io.trino.plugin.iceberg.IcebergUtil.resolveParquetDictionaryDisabledColumns;
@@ -174,6 +174,6 @@ public class TestIcebergUtil
 
     private static Set<String> disabledColumns(Schema schema, Map<String, String> properties)
     {
-        return resolveParquetDictionaryDisabledColumns(schema, convert(schema, "table"), getParquetDictionaryDisabledColumns(properties));
+        return resolveParquetDictionaryDisabledColumns(schema, convert(schema, "table"), getParquetDictionaryDisabledColumnNames(properties));
     }
 }
