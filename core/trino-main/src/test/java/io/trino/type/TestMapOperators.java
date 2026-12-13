@@ -20,10 +20,16 @@ import io.airlift.slice.Slice;
 import io.trino.json.Json;
 import io.trino.metadata.InternalFunctionBundle;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.project.GeneratedPageProjection;
+import io.trino.operator.project.PageProjection;
+import io.trino.operator.project.SelectedPositions;
+import io.trino.spi.Page;
 import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
+import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
@@ -36,6 +42,7 @@ import io.trino.sql.gen.ColumnarProjectionAssertions;
 import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.planner.Symbol;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -46,9 +53,12 @@ import org.junit.jupiter.api.parallel.Execution;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.IntPredicate;
 
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.TYPE_MISMATCH;
 import static io.trino.spi.function.OperatorType.EQUAL;
@@ -93,7 +103,8 @@ public class TestMapOperators
 {
     private QueryAssertions assertions;
 
-    private static final ColumnarProjectionAssertions COLUMNAR = new ColumnarProjectionAssertions(new TestingFunctionResolution());
+    private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
+    private static final ColumnarProjectionAssertions COLUMNAR = new ColumnarProjectionAssertions(FUNCTIONS);
     private static final int POSITION_COUNT = 40;
     private static final MapType BIGINT_VARCHAR_MAP = mapType(BIGINT, VARCHAR);
     private static final MapType VARCHAR_MAP = mapType(VARCHAR, VARCHAR);
@@ -2086,6 +2097,131 @@ public class TestMapOperators
                 COLUMNAR.function("map_from_entries", new Reference(entriesType, "input")),
                 invalid,
                 new Input("input", entriesType, invalidBuilder.build()));
+    }
+
+    @Test
+    public void testColumnarMapConstructor()
+    {
+        ArrayType keysType = new ArrayType(BIGINT);
+        ArrayType valuesType = new ArrayType(VARCHAR);
+        ArrayBlockBuilder keysBuilder = keysType.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                keysBuilder.appendNull();
+            }
+            else {
+                int value = position;
+                keysBuilder.buildEntry(elements -> {
+                    for (int i = 0; i < value % 4; i++) {
+                        BIGINT.writeLong(elements, value * 10L + i);
+                    }
+                });
+            }
+        }
+        Block keys = keysBuilder.build();
+        // lengths must match even under dictionary reversal, so test with matching constant length as well
+        ArrayBlockBuilder fixedKeysBuilder = keysType.createBlockBuilder(null, POSITION_COUNT);
+        ArrayBlockBuilder fixedValuesBuilder = valuesType.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            int value = position;
+            fixedKeysBuilder.buildEntry(elements -> {
+                BIGINT.writeLong(elements, value * 10L);
+                BIGINT.writeLong(elements, value * 10L + 1);
+            });
+            fixedValuesBuilder.buildEntry(elements -> {
+                VARCHAR.writeString(elements, "a-" + value);
+                VARCHAR.writeString(elements, "b-" + value);
+            });
+        }
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("map", new Reference(keysType, "keys"), new Reference(valuesType, "values")),
+                new Input("keys", keysType, fixedKeysBuilder.build()),
+                new Input("values", valuesType, fixedValuesBuilder.build()));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("map", new Reference(keysType, "keys"), new Reference(valuesType, "values")),
+                new Input("keys", keysType, region(keysType, fixedKeysBuilder.build())),
+                new Input("values", valuesType, fixedValuesBuilder.build()));
+
+        // mismatched lengths fail on invalid positions and succeed when filtered out
+        ArrayBlockBuilder mismatchValuesBuilder = valuesType.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            int value = position;
+            mismatchValuesBuilder.buildEntry(elements -> {
+                VARCHAR.writeString(elements, "a-" + value);
+                if (!INVALID.test(value)) {
+                    VARCHAR.writeString(elements, "b-" + value);
+                }
+            });
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("map", new Reference(keysType, "keys"), new Reference(valuesType, "values")),
+                INVALID,
+                new Input("keys", keysType, fixedKeysBuilder.build()),
+                new Input("values", valuesType, mismatchValuesBuilder.build()));
+
+        // duplicate keys and null keys fail when selected and succeed when filtered out
+        // interior symmetric invalid positions exercise filtering inside regions and under dictionary reversal
+        IntPredicate symmetricInvalid = position -> position == 4 || position == POSITION_COUNT - 1 - 4;
+        ArrayBlockBuilder dupKeysBuilder = keysType.createBlockBuilder(null, POSITION_COUNT);
+        ArrayBlockBuilder nullKeysBuilder = keysType.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            int value = position;
+            dupKeysBuilder.buildEntry(elements -> {
+                BIGINT.writeLong(elements, value * 10L);
+                BIGINT.writeLong(elements, symmetricInvalid.test(value) ? value * 10L : value * 10L + 1);
+            });
+            nullKeysBuilder.buildEntry(elements -> {
+                BIGINT.writeLong(elements, value * 10L);
+                if (symmetricInvalid.test(value)) {
+                    elements.appendNull();
+                }
+                else {
+                    BIGINT.writeLong(elements, value * 10L + 1);
+                }
+            });
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("map", new Reference(keysType, "keys"), new Reference(valuesType, "values")),
+                symmetricInvalid,
+                new Input("keys", keysType, dupKeysBuilder.build()),
+                new Input("values", valuesType, fixedValuesBuilder.build()));
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("map", new Reference(keysType, "keys"), new Reference(valuesType, "values")),
+                symmetricInvalid,
+                new Input("keys", keysType, nullKeysBuilder.build()),
+                new Input("values", valuesType, fixedValuesBuilder.build()));
+        assertTrinoExceptionThrownBy(assertions.function("map", "ARRAY[1, 1, NULL]", "ARRAY['a', 'b', 'c']")::evaluate)
+                .hasMessageContaining("map key cannot be null");
+
+        // Row-0 null key error must take precedence over row-1 length mismatch (matching scalar evaluation order)
+        ArrayBlockBuilder mixedKeysBuilder = keysType.createBlockBuilder(null, 2);
+        mixedKeysBuilder.buildEntry(BlockBuilder::appendNull);
+        mixedKeysBuilder.buildEntry(elements -> {
+            BIGINT.writeLong(elements, 1);
+            BIGINT.writeLong(elements, 2);
+        });
+        ArrayBlockBuilder mixedValuesBuilder = valuesType.createBlockBuilder(null, 2);
+        mixedValuesBuilder.buildEntry(elements -> VARCHAR.writeString(elements, "a"));
+        mixedValuesBuilder.buildEntry(elements -> VARCHAR.writeString(elements, "b"));
+        PageProjection mapProjection = FUNCTIONS.getPageFunctionCompiler()
+                .compileProjection(
+                        COLUMNAR.function("map", new Reference(keysType, "keys"), new Reference(valuesType, "values")),
+                        ImmutableMap.of(new Symbol(keysType, "keys"), 0, new Symbol(valuesType, "values"), 1),
+                        getCharVarcharCoercion(TEST_SESSION),
+                        Optional.empty(),
+                        true)
+                .get();
+        assertThat(mapProjection).isNotInstanceOf(GeneratedPageProjection.class);
+        assertTrinoExceptionThrownBy(() -> mapProjection.project(
+                TEST_SESSION.toConnectorSession(),
+                SourcePage.create(new Page(mixedKeysBuilder.build(), mixedValuesBuilder.build())),
+                SelectedPositions.positionsRange(0, 2)))
+                .hasMessageContaining("map key cannot be null");
+
+        // verify nulls in keys and values
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("map", new Reference(keysType, "keys"), new Constant(valuesType, null)),
+                new Input("keys", keysType, keys));
     }
 
     private static Block varcharMapBlock()
