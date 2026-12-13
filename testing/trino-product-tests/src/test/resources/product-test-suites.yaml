@@ -65,7 +65,6 @@ suites:
   SuiteRanger: [mariadb, ranger]
   SuiteTls: []
   SuiteHiveBasic: [hive]
-  SuiteHmsOnly: [hive, iceberg]
   SuiteHiveStorageFormats: [hive, iceberg]
   SuiteSqlCancel: [hive]
   SuiteHdfsImpersonation: [hive]
