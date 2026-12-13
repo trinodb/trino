@@ -1041,36 +1041,37 @@ public class TestPageFunctionCompiler
         Reference input = new Reference(VARCHAR, "c");
         Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(VARCHAR, "c"), 0);
 
+        // Disable columnar projections because they bypass the generated projection cache under test
         // Separately created JSON paths with the same pattern: cache hit
-        cacheCompiler.compileProjection(call(jsonExtractScalar, input, new Constant(JSON_PATH, new JsonPath("$.a"))), layout, SQL_STANDARD, Optional.empty());
-        cacheCompiler.compileProjection(call(jsonExtractScalar, input, new Constant(JSON_PATH, new JsonPath("$.a"))), layout, SQL_STANDARD, Optional.empty());
+        cacheCompiler.compileProjection(call(jsonExtractScalar, input, new Constant(JSON_PATH, new JsonPath("$.a"))), layout, SQL_STANDARD, Optional.empty(), false);
+        cacheCompiler.compileProjection(call(jsonExtractScalar, input, new Constant(JSON_PATH, new JsonPath("$.a"))), layout, SQL_STANDARD, Optional.empty(), false);
         assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(2);
         assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(1);
 
         // Different JSON path: cache miss
-        cacheCompiler.compileProjection(call(jsonExtractScalar, input, new Constant(JSON_PATH, new JsonPath("$.b"))), layout, SQL_STANDARD, Optional.empty());
+        cacheCompiler.compileProjection(call(jsonExtractScalar, input, new Constant(JSON_PATH, new JsonPath("$.b"))), layout, SQL_STANDARD, Optional.empty(), false);
         assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(3);
         assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(2);
 
         // Separately created Joni regexps with the same pattern: cache hit
-        cacheCompiler.compileProjection(call(joniRegexpLike, input, new Constant(JONI_REGEXP, joniRegexp(utf8Slice("a.*")))), layout, SQL_STANDARD, Optional.empty());
-        cacheCompiler.compileProjection(call(joniRegexpLike, input, new Constant(JONI_REGEXP, joniRegexp(utf8Slice("a.*")))), layout, SQL_STANDARD, Optional.empty());
+        cacheCompiler.compileProjection(call(joniRegexpLike, input, new Constant(JONI_REGEXP, joniRegexp(utf8Slice("a.*")))), layout, SQL_STANDARD, Optional.empty(), false);
+        cacheCompiler.compileProjection(call(joniRegexpLike, input, new Constant(JONI_REGEXP, joniRegexp(utf8Slice("a.*")))), layout, SQL_STANDARD, Optional.empty(), false);
         assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(5);
         assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(3);
 
         // Different Joni regexp: cache miss
-        cacheCompiler.compileProjection(call(joniRegexpLike, input, new Constant(JONI_REGEXP, joniRegexp(utf8Slice("b.*")))), layout, SQL_STANDARD, Optional.empty());
+        cacheCompiler.compileProjection(call(joniRegexpLike, input, new Constant(JONI_REGEXP, joniRegexp(utf8Slice("b.*")))), layout, SQL_STANDARD, Optional.empty(), false);
         assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(6);
         assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(4);
 
         // Separately created code points with the same content: cache hit
-        cacheCompiler.compileProjection(call(leftTrim, input, new Constant(CODE_POINTS, castVarcharToCodePoints(utf8Slice("ab")))), layout, SQL_STANDARD, Optional.empty());
-        cacheCompiler.compileProjection(call(leftTrim, input, new Constant(CODE_POINTS, castVarcharToCodePoints(utf8Slice("ab")))), layout, SQL_STANDARD, Optional.empty());
+        cacheCompiler.compileProjection(call(leftTrim, input, new Constant(CODE_POINTS, castVarcharToCodePoints(utf8Slice("ab")))), layout, SQL_STANDARD, Optional.empty(), false);
+        cacheCompiler.compileProjection(call(leftTrim, input, new Constant(CODE_POINTS, castVarcharToCodePoints(utf8Slice("ab")))), layout, SQL_STANDARD, Optional.empty(), false);
         assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(8);
         assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(5);
 
         // Different code points: cache miss
-        cacheCompiler.compileProjection(call(leftTrim, input, new Constant(CODE_POINTS, castVarcharToCodePoints(utf8Slice("ac")))), layout, SQL_STANDARD, Optional.empty());
+        cacheCompiler.compileProjection(call(leftTrim, input, new Constant(CODE_POINTS, castVarcharToCodePoints(utf8Slice("ac")))), layout, SQL_STANDARD, Optional.empty(), false);
         assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(9);
         assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(6);
     }

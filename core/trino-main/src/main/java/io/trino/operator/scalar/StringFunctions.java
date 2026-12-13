@@ -702,6 +702,15 @@ public final class StringFunctions
         return trim(slice);
     }
 
+    @ColumnarScalar
+    @ScalarFunction("ltrim")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block leftTrimColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType(CodePointsType.NAME) Block codePointsToTrim)
+    {
+        return TrimBlockProjection.project(selectedPositions, column, codePointsToTrim, Trim.LEFT);
+    }
+
     @Description("Remove the longest string containing only given characters from the beginning of a string")
     @ScalarFunction(value = "ltrim", neverFails = true)
     @LiteralParameters("x")
@@ -721,6 +730,15 @@ public final class StringFunctions
         return leftTrim(slice, codePointsToTrim);
     }
 
+    @ColumnarScalar
+    @ScalarFunction("rtrim")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block rightTrimColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType(CodePointsType.NAME) Block codePointsToTrim)
+    {
+        return TrimBlockProjection.project(selectedPositions, column, codePointsToTrim, Trim.RIGHT);
+    }
+
     @Description("Remove the longest string containing only given characters from the end of a string")
     @ScalarFunction(value = "rtrim", neverFails = true)
     @LiteralParameters("x")
@@ -738,6 +756,15 @@ public final class StringFunctions
     public static Slice charRightTrim(@SqlType("char(x)") Slice slice, @SqlType(CodePointsType.NAME) CodePoints codePointsToTrim)
     {
         return rightTrim(slice, codePointsToTrim);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("trim")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block trimColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType(CodePointsType.NAME) Block codePointsToTrim)
+    {
+        return TrimBlockProjection.project(selectedPositions, column, codePointsToTrim, Trim.BOTH);
     }
 
     @Description("Remove the longest string containing only given characters from the beginning and end of a string")
