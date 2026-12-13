@@ -242,6 +242,15 @@ public final class StringFunctions
         return buffer.slice(0, indexBuffer);
     }
 
+    @ColumnarScalar
+    @ScalarFunction("reverse")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block reverseColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return ReverseBlockProjection.reverseVarchar(selectedPositions, column);
+    }
+
     @Description("Reverse all code points in a given string")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")

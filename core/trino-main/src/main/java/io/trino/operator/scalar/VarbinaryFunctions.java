@@ -512,6 +512,14 @@ public final class VarbinaryFunctions
         return pad(inputSlice, targetLength, padBytes, inputSlice.length());
     }
 
+    @ColumnarScalar
+    @ScalarFunction("reverse")
+    @SqlType(StandardTypes.VARBINARY)
+    public static Block reverseColumnar(SelectedPositions selectedPositions, @SqlType("varbinary") Block column)
+    {
+        return ReverseBlockProjection.reverseVarbinary(selectedPositions, column);
+    }
+
     @Description("Reverse a given varbinary")
     @ScalarFunction(value = "reverse", neverFails = true)
     @SqlType(StandardTypes.VARBINARY)
