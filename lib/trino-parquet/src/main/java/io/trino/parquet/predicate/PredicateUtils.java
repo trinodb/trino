@@ -205,7 +205,13 @@ public final class PredicateUtils
             }
             Map<ColumnDescriptor, Statistics<?>> columnStatistics = getStatistics(columnsMetadata, descriptorsByPath);
             Map<ColumnDescriptor, Long> columnValueCounts = getColumnValueCounts(columnsMetadata, descriptorsByPath);
-            Supplier<Optional<ColumnIndexStore>> indexStore = memoize(() -> getColumnIndexStore(dataSource, block, columnsRead, columnsFiltered, parquetMetadata.getDecryptionContext()));
+            Supplier<Optional<ColumnIndexStore>> indexStore = memoize(() -> getColumnIndexStore(
+                    dataSource,
+                    block,
+                    columnsRead,
+                    columnsFiltered,
+                    parquetMetadata.getDecryptionContext(),
+                    parquetMetadata.getPrefetchedPageIndexes()));
             for (int i = 0; i < parquetTupleDomains.size(); i++) {
                 TupleDomain<ColumnDescriptor> parquetTupleDomain = parquetTupleDomains.get(i);
                 Optional<List<ColumnDescriptor>> candidateColumns = parquetPredicates.get(i).getIndexLookupCandidates(columnValueCounts, columnStatistics, dataSource.getId());
