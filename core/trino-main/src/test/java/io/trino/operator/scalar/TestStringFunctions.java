@@ -37,6 +37,7 @@ import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.query.QueryAssertions;
+import io.trino.type.CodePointsType;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -3244,5 +3245,44 @@ public class TestStringFunctions
                 COLUMNAR.function("concat_ws", new Reference(VARCHAR, "separator"), new Reference(arrayType, "arrays")),
                 new Input("separator", VARCHAR, separator),
                 new Input("arrays", arrayType, region(arrayType, arrays)));
+    }
+
+    @Test
+    public void testColumnarTwoArgTrim()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> switch (position % 4) {
+            case 0 -> "##value-" + position + "##";
+            case 1 -> "xxŻółw-" + position + "xx";
+            case 2 -> "clean-" + position;
+            default -> "###";
+        });
+        Constant chars = new Constant(CodePointsType.CODE_POINTS, StringFunctions.castVarcharToCodePoints(utf8Slice("#x")));
+        Constant multibyteChars = new Constant(CodePointsType.CODE_POINTS, StringFunctions.castVarcharToCodePoints(utf8Slice("#Żx")));
+        Constant noMatch = new Constant(CodePointsType.CODE_POINTS, StringFunctions.castVarcharToCodePoints(utf8Slice("!")));
+        var boundedVarchar = createVarcharType(30);
+        for (String function : ImmutableList.of("trim", "ltrim", "rtrim")) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARCHAR, "input"), chars),
+                    new Input("input", VARCHAR, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARCHAR, "input"), multibyteChars),
+                    new Input("input", VARCHAR, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(boundedVarchar, "input"), chars),
+                    new Input("input", boundedVarchar, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARCHAR, "input"), noMatch),
+                    new Input("input", VARCHAR, region(VARCHAR, input)));
+        }
+
+        // Literal character set constant-folds to CodePoints so QueryAssertions exercises the columnar path
+        assertThat(assertions.expression("trim(input, '#')").binding("input", "'##hello##'"))
+                .isEqualTo("hello");
+        assertThat(assertions.expression("trim(input, 'Żx')").binding("input", "'ŻxŻhelloŻx'"))
+                .isEqualTo("hello");
+        assertThat(assertions.expression("trim(input, '!')").binding("input", "'clean'"))
+                .isEqualTo("clean");
+        assertThat(assertions.expression("trim(input, '#')").binding("input", "CAST(NULL AS varchar)"))
+                .isNull(VARCHAR);
     }
 }
