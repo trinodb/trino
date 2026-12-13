@@ -14,7 +14,13 @@
 package io.trino.operator.scalar;
 
 import io.airlift.slice.Slice;
+import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ValueBlock;
+import io.trino.spi.function.BoundSignature;
+import io.trino.spi.function.ColumnarScalarFunction;
+import io.trino.spi.function.ColumnarScalarSpecializer;
 import io.trino.spi.function.Description;
+import io.trino.spi.function.FunctionDependencies;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlNullable;
 import io.trino.spi.function.SqlType;
@@ -22,13 +28,25 @@ import io.trino.spi.function.TypeParameter;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.Type;
 
+import java.util.Optional;
+
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 
 @Description("Textual representation of expression type")
 @ScalarFunction(value = "typeof", neverFails = true)
 public final class TypeOfFunction
 {
     private TypeOfFunction() {}
+
+    @ColumnarScalarSpecializer
+    public static Optional<ColumnarScalarFunction> specializeColumnar(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+    {
+        Type type = boundSignature.getArgumentType(0);
+        ValueBlock singleValue = writeNativeValue(VARCHAR, utf8Slice(type.getDisplayName())).getUnderlyingValueBlock();
+        return Optional.of((_, _, selectedPositions) -> RunLengthEncodedBlock.create(singleValue, selectedPositions.size()));
+    }
 
     @TypeParameter("T")
     @SqlType(StandardTypes.VARCHAR)
