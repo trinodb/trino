@@ -994,20 +994,33 @@ public final class StringFunctions
         return distance;
     }
 
+    @ColumnarScalar
+    @ScalarFunction("normalize")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block normalizeColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType("varchar(y)") Block form)
+    {
+        return NormalizeBlockProjection.project(selectedPositions, column, form);
+    }
+
     @Description("Transforms the string to normalized form")
     @ScalarFunction
     @LiteralParameters({"x", "y"})
     @SqlType(StandardTypes.VARCHAR)
     public static Slice normalize(@SqlType("varchar(x)") Slice slice, @SqlType("varchar(y)") Slice form)
     {
-        Normalizer.Form targetForm;
+        Normalizer.Form targetForm = parseNormalizationForm(form);
+        return utf8Slice(Normalizer.normalize(slice.toStringUtf8(), targetForm));
+    }
+
+    static Normalizer.Form parseNormalizationForm(Slice form)
+    {
         try {
-            targetForm = Normalizer.Form.valueOf(form.toStringUtf8());
+            return Normalizer.Form.valueOf(form.toStringUtf8());
         }
         catch (IllegalArgumentException e) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Normalization form must be one of [NFD, NFC, NFKD, NFKC]");
         }
-        return utf8Slice(Normalizer.normalize(slice.toStringUtf8(), targetForm));
     }
 
     @ColumnarScalar
