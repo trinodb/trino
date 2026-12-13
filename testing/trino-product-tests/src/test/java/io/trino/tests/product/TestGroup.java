@@ -266,11 +266,6 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("hive_hudi_redirections")
-    @interface HiveHudiRedirections {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("hive_kerberos")
     @interface HiveKerberos {}
 

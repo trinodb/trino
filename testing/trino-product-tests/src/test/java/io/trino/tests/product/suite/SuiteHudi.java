@@ -14,7 +14,6 @@
 package io.trino.tests.product.suite;
 
 import io.trino.tests.product.TestGroup;
-import io.trino.tests.product.hive.HiveHudiRedirectionsEnvironment;
 import io.trino.tests.product.hudi.HudiEnvironment;
 import io.trino.tests.product.suite.SuiteRunner.TestRunResult;
 
@@ -34,10 +33,6 @@ public final class SuiteHudi
 
         results.add(SuiteRunner.forEnvironment(HudiEnvironment.class)
                 .includeTag(TestGroup.Hudi.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(HiveHudiRedirectionsEnvironment.class)
-                .includeTag(TestGroup.HiveHudiRedirections.class)
                 .run());
 
         SuiteRunner.printSummary(results);
