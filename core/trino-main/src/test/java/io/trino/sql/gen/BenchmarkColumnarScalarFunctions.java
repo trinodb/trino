@@ -131,6 +131,7 @@ public class BenchmarkColumnarScalarFunctions
             "replace_noop",
             "to_utf8",
             "from_utf8",
+            "normalize",
             "row_field",
             "row_constructor",
     })
@@ -296,6 +297,13 @@ public class BenchmarkColumnarScalarFunctions
             Block values = createTextBlock(position -> "field-value-" + position);
             pageSupplier = () -> new Page(encode(values, encoding));
             layout = ImmutableMap.of(new Symbol(VARBINARY, "input"), 0);
+        }
+        else if (function.equals("normalize")) {
+            inputType = VARCHAR;
+            expression = call(FUNCTIONS.resolveFunction("normalize", fromTypes(VARCHAR, VARCHAR)), new Reference(VARCHAR, "input"), new Constant(VARCHAR, Slices.utf8Slice("NFC")));
+            Block values = createTextBlock(position -> "field-value-" + position);
+            pageSupplier = () -> new Page(encode(values, encoding));
+            layout = ImmutableMap.of(new Symbol(VARCHAR, "input"), 0);
         }
         else if (function.equals("row_constructor")) {
             inputType = VARCHAR;
@@ -526,7 +534,7 @@ public class BenchmarkColumnarScalarFunctions
     @Test
     public void testBenchmark()
     {
-        for (String function : ImmutableList.of("map_keys", "map_values", "map_entries", "map_cardinality", "flatten", "reverse", "trim_array", "slice", "array_first", "array_last", "element_at", "element_at_nulls", "element_at_column", "cardinality", "cardinality_nulls", "concat", "concat_nulls", "map_element_at", "map_element_at_bigint", "map_element_at_missing", "map_subscript", "lower_noop", "upper", "lower_utf8", "lower_mixed", "substr", "trim", "trim_noop", "split_part", "replace", "replace_noop", "to_utf8", "from_utf8", "row_field", "row_constructor")) {
+        for (String function : ImmutableList.of("map_keys", "map_values", "map_entries", "map_cardinality", "flatten", "reverse", "trim_array", "slice", "array_first", "array_last", "element_at", "element_at_nulls", "element_at_column", "cardinality", "cardinality_nulls", "concat", "concat_nulls", "map_element_at", "map_element_at_bigint", "map_element_at_missing", "map_subscript", "lower_noop", "upper", "lower_utf8", "lower_mixed", "substr", "trim", "trim_noop", "split_part", "replace", "replace_noop", "to_utf8", "from_utf8", "normalize", "row_field", "row_constructor")) {
             for (String encoding : ImmutableList.of("flat", "dictionary", "fresh_dictionary", "rle")) {
                 for (String selection : ImmutableList.of("all", "sparse", "very_sparse")) {
                     this.function = function;

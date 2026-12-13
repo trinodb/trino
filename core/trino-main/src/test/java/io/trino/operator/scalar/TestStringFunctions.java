@@ -3101,4 +3101,32 @@ public class TestStringFunctions
                 COLUMNAR.function("from_utf8", new Reference(VARBINARY, "input"), new Constant(VARCHAR, null)),
                 new Input("input", VARBINARY, mixed));
     }
+
+    @Test
+    public void testColumnarNormalize()
+    {
+        Block ascii = varcharBlock(position -> position % 7 == 3, position -> "ascii-value-" + position);
+        Block mixed = varcharBlock(position -> position % 7 == 3, position -> switch (position % 4) {
+            case 0 -> "ascii-" + position;
+            case 1 -> "e\u0301-" + position;
+            case 2 -> "\u00e9-" + position;
+            default -> "";
+        });
+        for (Block input : ImmutableList.of(ascii, mixed, region(VARCHAR, mixed))) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("normalize", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("NFC"))),
+                    new Input("input", VARCHAR, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("normalize", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("NFD"))),
+                    new Input("input", VARCHAR, input));
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("normalize", new Reference(VARCHAR, "input"), new Reference(VARCHAR, "form")),
+                INVALID,
+                new Input("input", VARCHAR, mixed),
+                new Input("form", VARCHAR, varcharBlock(position -> position % 11 == 5, position -> INVALID.test(position) ? "BAD" : position % 2 == 0 ? "NFC" : "NFD")));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("normalize", new Reference(VARCHAR, "input"), new Constant(VARCHAR, null)),
+                new Input("input", VARCHAR, mixed));
+    }
 }
