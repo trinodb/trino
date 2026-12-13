@@ -3062,4 +3062,43 @@ public class TestStringFunctions
         assertThat(assertions.function("to_utf8", "CAST(NULL AS varchar)"))
                 .isNull(VARBINARY);
     }
+
+    @Test
+    public void testColumnarFromUtf8()
+    {
+        Block ascii = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> utf8Slice("ascii-value-" + position));
+        Block mixed = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> switch (position % 4) {
+            case 0 -> utf8Slice("ascii-" + position);
+            case 1 -> utf8Slice("Żółw-" + position);
+            case 2 -> Slices.wrappedBuffer((byte) 'a', (byte) 0xFF, (byte) 'b', (byte) 0xC3);
+            default -> Slices.EMPTY_SLICE;
+        });
+        for (Block input : ImmutableList.of(ascii, mixed, region(VARBINARY, mixed))) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("from_utf8", new Reference(VARBINARY, "input")),
+                    new Input("input", VARBINARY, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("from_utf8", new Reference(VARBINARY, "input"), new Constant(VARCHAR, utf8Slice("?"))),
+                    new Input("input", VARBINARY, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("from_utf8", new Reference(VARBINARY, "input"), new Constant(VARCHAR, utf8Slice(""))),
+                    new Input("input", VARBINARY, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("from_utf8", new Reference(VARBINARY, "input"), new Constant(BIGINT, (long) '#')),
+                    new Input("input", VARBINARY, input));
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("from_utf8", new Reference(VARBINARY, "input"), new Reference(VARCHAR, "replacement")),
+                INVALID,
+                new Input("input", VARBINARY, mixed),
+                new Input("replacement", VARCHAR, varcharBlock(position -> position % 11 == 5, position -> INVALID.test(position) ? "ab" : "?")));
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("from_utf8", new Reference(VARBINARY, "input"), new Reference(BIGINT, "replacement")),
+                INVALID,
+                new Input("input", VARBINARY, mixed),
+                new Input("replacement", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 5, position -> INVALID.test(position) ? 0xD800L : (long) '?')));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("from_utf8", new Reference(VARBINARY, "input"), new Constant(VARCHAR, null)),
+                new Input("input", VARBINARY, mixed));
+    }
 }

@@ -1010,6 +1010,31 @@ public final class StringFunctions
         return utf8Slice(Normalizer.normalize(slice.toStringUtf8(), targetForm));
     }
 
+    @ColumnarScalar
+    @ScalarFunction("from_utf8")
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block fromUtf8Columnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column)
+    {
+        return FromUtf8BlockProjection.project(selectedPositions, column);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("from_utf8")
+    @LiteralParameters("x")
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block fromUtf8Columnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column, @SqlType("varchar(x)") Block replacementCharacter)
+    {
+        return FromUtf8BlockProjection.projectWithStringReplacement(selectedPositions, column, replacementCharacter);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("from_utf8")
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block fromUtf8CodePointColumnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column, @SqlType(StandardTypes.BIGINT) Block replacementCodePoint)
+    {
+        return FromUtf8BlockProjection.projectWithCodePointReplacement(selectedPositions, column, replacementCodePoint);
+    }
+
     @Description("Decodes the UTF-8 encoded string")
     @ScalarFunction(neverFails = true)
     @SqlType(StandardTypes.VARCHAR)
@@ -1024,24 +1049,24 @@ public final class StringFunctions
     @SqlType(StandardTypes.VARCHAR)
     public static Slice fromUtf8(@SqlType(StandardTypes.VARBINARY) Slice slice, @SqlType("varchar(x)") Slice replacementCharacter)
     {
+        return SliceUtf8.fixInvalidUtf8(slice, parseFromUtf8StringReplacement(replacementCharacter));
+    }
+
+    static OptionalInt parseFromUtf8StringReplacement(Slice replacementCharacter)
+    {
         int count = countCodePoints(replacementCharacter);
         if (count > 1) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Replacement character string must empty or a single character");
         }
-
-        OptionalInt replacementCodePoint;
         if (count == 1) {
             try {
-                replacementCodePoint = OptionalInt.of(getCodePointAt(replacementCharacter, 0));
+                return OptionalInt.of(getCodePointAt(replacementCharacter, 0));
             }
             catch (InvalidUtf8Exception e) {
                 throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid replacement character");
             }
         }
-        else {
-            replacementCodePoint = OptionalInt.empty();
-        }
-        return SliceUtf8.fixInvalidUtf8(slice, replacementCodePoint);
+        return OptionalInt.empty();
     }
 
     @Description("Decodes the UTF-8 encoded string")
@@ -1049,10 +1074,15 @@ public final class StringFunctions
     @SqlType(StandardTypes.VARCHAR)
     public static Slice fromUtf8(@SqlType(StandardTypes.VARBINARY) Slice slice, @SqlType(StandardTypes.BIGINT) long replacementCodePoint)
     {
+        return SliceUtf8.fixInvalidUtf8(slice, parseFromUtf8CodePointReplacement(replacementCodePoint));
+    }
+
+    static OptionalInt parseFromUtf8CodePointReplacement(long replacementCodePoint)
+    {
         if (replacementCodePoint > MAX_CODE_POINT || Character.getType((int) replacementCodePoint) == SURROGATE) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid replacement character");
         }
-        return SliceUtf8.fixInvalidUtf8(slice, OptionalInt.of((int) replacementCodePoint));
+        return OptionalInt.of((int) replacementCodePoint);
     }
 
     @ColumnarScalar
