@@ -11,15 +11,32 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package io.trino.tests.product;
+package io.trino.tests.tpc;
 
 import com.google.common.io.Resources;
-import io.trino.testing.containers.environment.ProductTestEnvironment;
-import io.trino.testing.containers.environment.QueryResult;
+import io.trino.spi.type.BigintType;
+import io.trino.spi.type.BooleanType;
+import io.trino.spi.type.CharType;
+import io.trino.spi.type.DateType;
+import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.DoubleType;
+import io.trino.spi.type.IntegerType;
+import io.trino.spi.type.RealType;
+import io.trino.spi.type.SmallintType;
+import io.trino.spi.type.TimeType;
+import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TinyintType;
+import io.trino.spi.type.Type;
+import io.trino.spi.type.VarcharType;
+import io.trino.testing.MaterializedResult;
+import io.trino.testing.MaterializedRow;
+import io.trino.testing.QueryRunner;
 
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.sql.JDBCType;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -32,32 +49,31 @@ import static com.google.common.io.Resources.getResource;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 
-public final class SqlTestRunner
+final class TpcSqlTestRunner
 {
     private static final Pattern QUERY_SPLITTER = Pattern.compile(";[ ]*\\R");
     private static final double FLOAT_TOLERANCE = 0.000001;
+    private static final DateTimeFormatter TIMESTAMP_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss[.nnnnnnnnn]");
 
-    private SqlTestRunner() {}
+    private TpcSqlTestRunner() {}
 
-    public static void run(ProductTestEnvironment environment, String testCase)
+    static void run(QueryRunner queryRunner, String testCase)
             throws IOException
     {
         String resourcePrefix = "sql-tests/testcases/" + testCase;
         String query = Resources.toString(getResource(resourcePrefix + ".sql"), UTF_8);
         ResultDescriptor expected = readResultDescriptor(resourcePrefix + ".result");
 
-        environment.executeTrinoInSession(session -> {
-            List<String> statements = QUERY_SPLITTER.splitAsStream(removeDescriptor(query))
-                    .map(String::trim)
-                    .filter(statement -> !statement.isEmpty())
-                    .toList();
-            assertThat(statements).as("SQL statements for %s", resourcePrefix).isNotEmpty();
+        List<String> statements = QUERY_SPLITTER.splitAsStream(removeDescriptor(query))
+                .map(String::trim)
+                .filter(statement -> !statement.isEmpty())
+                .toList();
+        assertThat(statements).as("SQL statements for %s", resourcePrefix).isNotEmpty();
 
-            for (String statement : statements.subList(0, statements.size() - 1)) {
-                session.executeUpdate(statement);
-            }
-            assertResult(testCase, expected, session.executeQuery(statements.getLast()));
-        });
+        for (String statement : statements.subList(0, statements.size() - 1)) {
+            queryRunner.execute(statement);
+        }
+        assertResult(testCase, expected, queryRunner.execute(statements.getLast()));
     }
 
     private static String removeDescriptor(String query)
@@ -108,10 +124,10 @@ public final class SqlTestRunner
         return properties;
     }
 
-    private static void assertResult(String testCase, ResultDescriptor expected, QueryResult actual)
+    private static void assertResult(String testCase, ResultDescriptor expected, MaterializedResult actual)
     {
-        List<JDBCType> actualTypes = actual.getColumnTypes().stream()
-                .map(JDBCType::valueOf)
+        List<JDBCType> actualTypes = actual.getTypes().stream()
+                .map(TpcSqlTestRunner::toJdbcType)
                 .toList();
         if (!expected.types().isEmpty()) {
             assertThat(actualTypes).as("column types for test case %s", testCase).isEqualTo(expected.types());
@@ -120,21 +136,68 @@ public final class SqlTestRunner
         List<List<Object>> expectedRows = expected.rows().stream()
                 .map(line -> parseRow(line, actualTypes, expected.delimiter(), expected.trimValues()))
                 .toList();
+        List<List<Object>> actualRows = actual.getMaterializedRows().stream()
+                .map(MaterializedRow::getFields)
+                .toList();
         if (expected.ignoreExcessRows()) {
-            assertThat(actual.rows()).as("row count for test case %s", testCase).hasSizeGreaterThanOrEqualTo(expectedRows.size());
+            assertThat(actualRows).as("row count for test case %s", testCase).hasSizeGreaterThanOrEqualTo(expectedRows.size());
         }
         else {
-            assertThat(actual.rows()).as("row count for test case %s", testCase).hasSize(expectedRows.size());
+            assertThat(actualRows).as("row count for test case %s", testCase).hasSize(expectedRows.size());
         }
 
         if (expected.ignoreOrder()) {
-            assertRowsInAnyOrder(testCase, actualTypes, expectedRows, actual.rows(), expected.ignoreExcessRows());
+            assertRowsInAnyOrder(testCase, actualTypes, expectedRows, actualRows, expected.ignoreExcessRows());
             return;
         }
 
         for (int row = 0; row < expectedRows.size(); row++) {
-            assertRow(testCase, row, actualTypes, expectedRows.get(row), actual.rows().get(row));
+            assertRow(testCase, row, actualTypes, expectedRows.get(row), actualRows.get(row));
         }
+    }
+
+    private static JDBCType toJdbcType(Type type)
+    {
+        if (type instanceof TinyintType) {
+            return JDBCType.TINYINT;
+        }
+        if (type instanceof SmallintType) {
+            return JDBCType.SMALLINT;
+        }
+        if (type instanceof IntegerType) {
+            return JDBCType.INTEGER;
+        }
+        if (type instanceof BigintType) {
+            return JDBCType.BIGINT;
+        }
+        if (type instanceof RealType) {
+            return JDBCType.REAL;
+        }
+        if (type instanceof DoubleType) {
+            return JDBCType.DOUBLE;
+        }
+        if (type instanceof DecimalType) {
+            return JDBCType.DECIMAL;
+        }
+        if (type instanceof BooleanType) {
+            return JDBCType.BOOLEAN;
+        }
+        if (type instanceof CharType) {
+            return JDBCType.CHAR;
+        }
+        if (type instanceof VarcharType) {
+            return JDBCType.VARCHAR;
+        }
+        if (type instanceof DateType) {
+            return JDBCType.DATE;
+        }
+        if (type instanceof TimeType) {
+            return JDBCType.TIME;
+        }
+        if (type instanceof TimestampType) {
+            return JDBCType.TIMESTAMP;
+        }
+        throw new IllegalArgumentException("Unsupported type: " + type);
     }
 
     private static List<Object> parseRow(String line, List<JDBCType> types, String delimiter, boolean trimValues)
@@ -237,11 +300,23 @@ public final class SqlTestRunner
             case REAL, FLOAT, DOUBLE -> {
                 double expectedValue = ((Number) expected).doubleValue();
                 double actualValue = ((Number) actual).doubleValue();
-                yield Math.abs(actualValue - expectedValue) <= Math.abs(expectedValue * FLOAT_TOLERANCE);
+                if (Double.isNaN(expectedValue) && Double.isNaN(actualValue)) {
+                    yield true;
+                }
+                if (Double.compare(expectedValue, actualValue) == 0) {
+                    yield true;
+                }
+                yield Math.abs(actualValue - expectedValue) <= Math.max(Math.abs(expectedValue) * FLOAT_TOLERANCE, FLOAT_TOLERANCE);
             }
             case DECIMAL, NUMERIC -> ((BigDecimal) expected).compareTo((BigDecimal) actual) == 0;
             case TINYINT, SMALLINT, INTEGER, BIGINT -> ((Number) expected).longValue() == ((Number) actual).longValue();
-            case DATE, TIME, TIME_WITH_TIMEZONE, TIMESTAMP, TIMESTAMP_WITH_TIMEZONE -> Objects.toString(actual).equals(expected);
+            case TIMESTAMP -> {
+                String actualString = actual instanceof LocalDateTime localDateTime
+                        ? TIMESTAMP_FORMATTER.format(localDateTime)
+                        : Objects.toString(actual);
+                yield actualString.equals(expected);
+            }
+            case DATE, TIME, TIME_WITH_TIMEZONE, TIMESTAMP_WITH_TIMEZONE -> Objects.toString(actual).equals(expected);
             default -> expected.equals(actual);
         };
     }

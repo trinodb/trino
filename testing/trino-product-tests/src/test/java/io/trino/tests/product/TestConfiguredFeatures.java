@@ -71,4 +71,11 @@ class TestConfiguredFeatures
                 .hasColumns(List.of(VARCHAR, VARCHAR, VARCHAR))
                 .hasAnyRows();
     }
+
+    @Test
+    void testTpcdsConnector(AllConnectorsSmokeEnvironment env)
+    {
+        assertThat(env.executeTrino("SELECT count(*) FROM tpcds.tiny.call_center"))
+                .containsOnly(row(2L));
+    }
 }
