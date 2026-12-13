@@ -6575,4 +6575,60 @@ public class TestArrayOperators
                 new Input("input", VARCHAR_ARRAY, input),
                 new Input("n", INTEGER, nBuilder.build()));
     }
+
+    @Test
+    public void testColumnarArrayDistinct()
+    {
+        ArrayBlockBuilder dupBuilder = VARCHAR_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                dupBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            dupBuilder.buildEntry(elements -> {
+                for (int i = 0; i < value % 5; i++) {
+                    if (i % 3 == 0) {
+                        elements.appendNull();
+                    }
+                    else {
+                        VARCHAR.writeString(elements, "v-" + (i % 2));
+                    }
+                }
+            });
+        }
+        Block withDups = dupBuilder.build();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_distinct", new Reference(VARCHAR_ARRAY, "input")),
+                new Input("input", VARCHAR_ARRAY, withDups));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_distinct", new Reference(VARCHAR_ARRAY, "input")),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, withDups)));
+        // no duplicates: returns input directly without copying
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_distinct", new Reference(VARCHAR_ARRAY, "input")),
+                new Input("input", VARCHAR_ARRAY, varcharArrayBlock()));
+
+        ArrayBlockBuilder bigintBuilder = BIGINT_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                bigintBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            bigintBuilder.buildEntry(elements -> {
+                for (int i = 0; i < value % 5; i++) {
+                    if (i % 3 == 0) {
+                        elements.appendNull();
+                    }
+                    else {
+                        BIGINT.writeLong(elements, i % 2);
+                    }
+                }
+            });
+        }
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_distinct", new Reference(BIGINT_ARRAY, "input")),
+                new Input("input", BIGINT_ARRAY, bigintBuilder.build()));
+    }
 }
