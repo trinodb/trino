@@ -16,6 +16,8 @@ package io.trino.operator.scalar;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceUtf8;
 import io.airlift.slice.Slices;
+import io.trino.operator.scalar.BlockProjectionUtil.VariableWidthBuffer;
+import io.trino.operator.scalar.BlockProjectionUtil.VariableWidthInput;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.function.SelectedPositions;
@@ -24,6 +26,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
 
+import static io.airlift.slice.SliceUtf8.isAscii;
 import static io.trino.operator.scalar.BlockProjectionUtil.MAX_INITIAL_RESULT_SIZE;
 import static io.trino.operator.scalar.BlockProjectionUtil.buildVariableWidthBlock;
 import static io.trino.operator.scalar.BlockProjectionUtil.compactValidBitmap;
@@ -49,6 +52,104 @@ final class CaseConversionBlockProjection
     public static Block toUpperCase(SelectedPositions selectedPositions, Block column)
     {
         return convert(selectedPositions, column, false);
+    }
+
+    public static Block toTitleCase(SelectedPositions selectedPositions, Block column)
+    {
+        VariableWidthInput input = VariableWidthInput.from(column);
+        byte[] bytes = input.bytes();
+
+        int positionCount = selectedPositions.size();
+        int[] valuePositions = new int[positionCount];
+        boolean[] nonAsciiValues = null;
+        boolean changed = false;
+        long totalLength = 0;
+
+        for (int index = 0; index < positionCount; index++) {
+            int valuePosition = input.valuePosition(column, selectedPositions.position(index));
+            valuePositions[index] = valuePosition;
+            if (input.isNull(valuePosition)) {
+                continue;
+            }
+            int start = input.start(valuePosition);
+            int length = input.length(valuePosition);
+            int end = start + length;
+            totalLength += length;
+            if (!isAscii(bytes, start, length)) {
+                if (nonAsciiValues == null) {
+                    nonAsciiValues = new boolean[positionCount];
+                }
+                nonAsciiValues[index] = true;
+                changed = true;
+            }
+            else if (!changed) {
+                boolean startOfWord = true;
+                for (int offset = start; offset < end; offset++) {
+                    int b = bytes[offset];
+                    if (Character.isWhitespace(b)) {
+                        startOfWord = true;
+                    }
+                    else {
+                        if (startOfWord ? (b >= 'a' && b <= 'z') : (b >= 'A' && b <= 'Z')) {
+                            changed = true;
+                            break;
+                        }
+                        startOfWord = false;
+                    }
+                }
+            }
+        }
+
+        if (!changed) {
+            return selectedPositions.select(column);
+        }
+
+        long[] resultIsValid = null;
+        if (input.valueIsValid() != null) {
+            resultIsValid = allocateWords(positionCount, false);
+            for (int index = 0; index < positionCount; index++) {
+                if (!input.isNull(valuePositions[index])) {
+                    set(resultIsValid, 0, index);
+                }
+            }
+        }
+
+        VariableWidthBuffer buffer = new VariableWidthBuffer(positionCount, totalLength);
+        for (int index = 0; index < positionCount; index++) {
+            if (resultIsValid == null || isSet(resultIsValid, 0, index)) {
+                int valuePosition = valuePositions[index];
+                int start = input.start(valuePosition);
+                int length = input.length(valuePosition);
+                if (nonAsciiValues != null && nonAsciiValues[index]) {
+                    buffer.appendSlice(SliceUtf8.toTitleCase(bytes, start, length));
+                }
+                else {
+                    byte[] result = buffer.ensureWritable(length);
+                    int outputOffset = buffer.size();
+                    boolean startOfWord = true;
+                    for (int offset = start; offset < start + length; offset++) {
+                        int currentByte = bytes[offset];
+                        if (Character.isWhitespace(currentByte)) {
+                            startOfWord = true;
+                            result[outputOffset++] = (byte) currentByte;
+                        }
+                        else {
+                            if (startOfWord && currentByte >= 'a' && currentByte <= 'z') {
+                                currentByte ^= 0x20;
+                            }
+                            else if (!startOfWord && currentByte >= 'A' && currentByte <= 'Z') {
+                                currentByte ^= 0x20;
+                            }
+                            result[outputOffset++] = (byte) currentByte;
+                            startOfWord = false;
+                        }
+                    }
+                    buffer.advance(length);
+                }
+            }
+            buffer.finishEntry();
+        }
+        return buffer.build(resultIsValid);
     }
 
     private static Block convert(SelectedPositions selectedPositions, Block column, boolean lowerCase)

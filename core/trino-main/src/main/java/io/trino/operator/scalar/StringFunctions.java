@@ -881,6 +881,15 @@ public final class StringFunctions
         return upper(slice);
     }
 
+    @ColumnarScalar
+    @ScalarFunction("title_case")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block titleCaseColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return CaseConversionBlockProjection.toTitleCase(selectedPositions, column);
+    }
+
     @Description("Converts the string to title case")
     @ScalarFunction(value = "title_case", neverFails = true)
     @LiteralParameters("x")

@@ -3318,4 +3318,26 @@ public class TestStringFunctions
                     new Input("pad", VARCHAR, varcharBlock(position -> position % 13 == 6, position -> position % 2 == 0 ? "xy" : "ąb😀")));
         }
     }
+
+    @Test
+    public void testColumnarTitleCase()
+    {
+        Block mixed = varcharBlock(position -> position % 7 == 3, position -> switch (position % 5) {
+            case 0 -> "hello world " + position;
+            case 1 -> "HELLO-WORLD " + position;
+            case 2 -> "österreich café " + position;
+            case 3 -> "123abc \t def";
+            default -> "";
+        });
+        Block alreadyTitle = varcharBlock(position -> position % 7 == 3, position -> "Hello World " + position);
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("title_case", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, mixed));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("title_case", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, region(VARCHAR, mixed)));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("title_case", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, alreadyTitle));
+    }
 }
