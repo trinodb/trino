@@ -50,10 +50,9 @@ public class TestDeltaLakeSharedFileMetastoreWithTableRedirections
         queryRunner.installPlugin(new TestingDeltaLakePlugin(dataDirectory));
         Map<String, String> deltaLakeProperties = ImmutableMap.<String, String>builder()
                 .put("hive.metastore", "file")
-                .put("hive.metastore.catalog.dir", dataDirectory.toString())
+                .put("hive.metastore.catalog.dir", "local:///shared")
                 .put("delta.enable-non-concurrent-writes", "true")
                 .put("delta.hive-catalog-name", "hive_with_redirections")
-                .put("fs.hadoop.enabled", "true")
                 .buildOrThrow();
 
         queryRunner.createCatalog("delta_with_redirections", CONNECTOR_NAME, deltaLakeProperties);
@@ -66,9 +65,8 @@ public class TestDeltaLakeSharedFileMetastoreWithTableRedirections
                 "hive",
                 ImmutableMap.<String, String>builder()
                         .put("hive.metastore", "file")
-                        .put("hive.metastore.catalog.dir", dataDirectory.toString())
+                        .put("hive.metastore.catalog.dir", "local:///shared")
                         .put("hive.delta-lake-catalog-name", "delta_with_redirections")
-                        .put("fs.hadoop.enabled", "true")
                         .buildOrThrow());
 
         queryRunner.execute("CREATE TABLE hive_with_redirections." + schema + ".hive_table (a_integer) WITH (format='PARQUET') AS VALUES 1, 2, 3");
@@ -92,10 +90,10 @@ public class TestDeltaLakeSharedFileMetastoreWithTableRedirections
                 """
                 CREATE SCHEMA %s.%s
                 WITH (
-                   location = '%s/%s'
+                   location = 'local:///shared/%s'
                 )\
                 """;
-        return format(expectedHiveCreateSchema, catalogName, schema, dataDirectory, schema);
+        return format(expectedHiveCreateSchema, catalogName, schema, schema);
     }
 
     @Override
@@ -105,9 +103,9 @@ public class TestDeltaLakeSharedFileMetastoreWithTableRedirections
                 """
                 CREATE SCHEMA %s.%s
                 WITH (
-                   location = '%s/%s'
+                   location = 'local:///shared/%s'
                 )\
                 """;
-        return format(expectedDeltaLakeCreateSchema, catalogName, schema, dataDirectory, schema);
+        return format(expectedDeltaLakeCreateSchema, catalogName, schema, schema);
     }
 }

@@ -170,13 +170,6 @@ public class DeltaLakeOssEnvironment
         floci.deleteObject(BUCKET_NAME, key);
     }
 
-    public void deleteObjects(String prefix)
-    {
-        for (String key : floci.listObjects(BUCKET_NAME, prefix)) {
-            floci.deleteObject(BUCKET_NAME, key);
-        }
-    }
-
     public String getBucketName()
     {
         return BUCKET_NAME;

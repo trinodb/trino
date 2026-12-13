@@ -13,15 +13,20 @@
  */
 package io.trino.plugin.deltalake;
 
+import io.trino.Session;
 import io.trino.testing.AbstractTestQueryFramework;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
 
 import static io.trino.testing.TestingNames.randomNameSuffix;
+import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
+import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @TestInstance(PER_CLASS)
+@Execution(SAME_THREAD) // Tests share a schema and assert exact table/column listings
 public abstract class BaseDeltaLakeSharedMetastoreWithTableRedirectionsTest
         extends AbstractTestQueryFramework
 {
@@ -55,6 +60,14 @@ public abstract class BaseDeltaLakeSharedMetastoreWithTableRedirectionsTest
                 "VALUES" +
                         "('hive_table', 'a_integer'), " +
                         "('delta_table', 'a_varchar')");
+        assertQuery("SELECT table_cat, table_name, column_name FROM system.jdbc.columns WHERE table_cat = 'hive_with_redirections' AND table_schem = '" + schema + "'",
+                "VALUES" +
+                        "('hive_with_redirections', 'hive_table', 'a_integer'), " +
+                        "('hive_with_redirections', 'delta_table', 'a_varchar')");
+        assertQuery("SELECT table_cat, table_name, column_name FROM system.jdbc.columns WHERE table_cat = 'delta_with_redirections' AND table_schem = '" + schema + "'",
+                "VALUES" +
+                        "('delta_with_redirections', 'hive_table', 'a_integer'), " +
+                        "('delta_with_redirections', 'delta_table', 'a_varchar')");
     }
 
     @Test
@@ -64,6 +77,44 @@ public abstract class BaseDeltaLakeSharedMetastoreWithTableRedirectionsTest
         assertThat(query("SELECT * FROM hive_with_redirections." + schema + ".delta_table")).matches("VALUES CAST('a' AS varchar), CAST('b' AS varchar), CAST('c' AS varchar)");
         assertThat(query("SELECT * FROM delta_with_redirections." + schema + ".hive_table")).matches("VALUES 1, 2, 3");
         assertThat(query("SELECT * FROM delta_with_redirections." + schema + ".delta_table")).matches("VALUES CAST('a' AS varchar), CAST('b' AS varchar), CAST('c' AS varchar)");
+    }
+
+    @Test
+    public void testRedirectToNonexistentCatalogFailure()
+    {
+        Session invalidDeltaTarget = Session.builder(getSession())
+                .setCatalogSessionProperty("hive_with_redirections", "delta_lake_catalog_name", "nonexistent_delta")
+                .build();
+        assertQueryFails(
+                invalidDeltaTarget,
+                "SELECT * FROM hive_with_redirections." + schema + ".delta_table",
+                "Table 'hive_with_redirections\\." + schema + "\\.delta_table' redirected to 'nonexistent_delta\\." + schema + "\\.delta_table', but the target catalog 'nonexistent_delta' does not exist");
+
+        Session invalidHiveTarget = Session.builder(getSession())
+                .setCatalogSessionProperty("delta_with_redirections", "hive_catalog_name", "nonexistent_hive")
+                .build();
+        assertQueryFails(
+                invalidHiveTarget,
+                "SELECT * FROM delta_with_redirections." + schema + ".hive_table",
+                "Table 'delta_with_redirections\\." + schema + "\\.hive_table' redirected to 'nonexistent_hive\\." + schema + "\\.hive_table', but the target catalog 'nonexistent_hive' does not exist");
+    }
+
+    @Test
+    public void testRedirectWithDefaultSchemaInSession()
+    {
+        Session hiveSession = testSessionBuilder()
+                .setCatalog("hive_with_redirections")
+                .setSchema(schema)
+                .build();
+        assertThat(query(hiveSession, "SELECT * FROM delta_table"))
+                .matches("VALUES CAST('a' AS varchar), CAST('b' AS varchar), CAST('c' AS varchar)");
+
+        Session deltaSession = testSessionBuilder()
+                .setCatalog("delta_with_redirections")
+                .setSchema(schema)
+                .build();
+        assertThat(query(deltaSession, "SELECT * FROM hive_table"))
+                .matches("VALUES 1, 2, 3");
     }
 
     @Test
@@ -90,6 +141,61 @@ public abstract class BaseDeltaLakeSharedMetastoreWithTableRedirectionsTest
     }
 
     @Test
+    public void testDescribeAndShowCreateTable()
+    {
+        assertThat(computeActual("DESCRIBE hive_with_redirections." + schema + ".delta_table"))
+                .isEqualTo(computeActual("DESCRIBE delta_with_redirections." + schema + ".delta_table"));
+        assertThat(computeActual("DESCRIBE delta_with_redirections." + schema + ".hive_table"))
+                .isEqualTo(computeActual("DESCRIBE hive_with_redirections." + schema + ".hive_table"));
+
+        assertThat(computeScalar("SHOW CREATE TABLE hive_with_redirections." + schema + ".delta_table"))
+                .isEqualTo(computeScalar("SHOW CREATE TABLE delta_with_redirections." + schema + ".delta_table"));
+        assertThat(computeScalar("SHOW CREATE TABLE delta_with_redirections." + schema + ".hive_table"))
+                .isEqualTo(computeScalar("SHOW CREATE TABLE hive_with_redirections." + schema + ".hive_table"));
+    }
+
+    @Test
+    public void testRedirectDmlAndDdl()
+    {
+        String deltaTable = "redirect_delta_" + randomNameSuffix();
+        String hiveTable = "redirect_hive_" + randomNameSuffix();
+        try {
+            assertUpdate("CREATE TABLE delta_with_redirections." + schema + "." + deltaTable + " (a int) WITH (column_mapping_mode = 'name')");
+            assertUpdate("INSERT INTO hive_with_redirections." + schema + "." + deltaTable + " VALUES 1", 1);
+            assertQuery("SELECT * FROM delta_with_redirections." + schema + "." + deltaTable, "VALUES 1");
+
+            assertUpdate("ALTER TABLE hive_with_redirections." + schema + "." + deltaTable + " ADD COLUMN b varchar");
+            assertUpdate("ALTER TABLE hive_with_redirections." + schema + "." + deltaTable + " RENAME COLUMN b TO c");
+            assertUpdate("COMMENT ON TABLE hive_with_redirections." + schema + "." + deltaTable + " IS 'delta comment'");
+            assertUpdate("COMMENT ON COLUMN hive_with_redirections." + schema + "." + deltaTable + ".c IS 'col comment'");
+            assertThat(computeScalar("SELECT comment FROM system.metadata.table_comments WHERE catalog_name = 'delta_with_redirections' AND schema_name = '" + schema + "' AND table_name = '" + deltaTable + "'"))
+                    .isEqualTo("delta comment");
+            assertThat(computeScalar("SELECT comment FROM delta_with_redirections.information_schema.columns WHERE table_schema = '" + schema + "' AND table_name = '" + deltaTable + "' AND column_name = 'c'"))
+                    .isEqualTo("col comment");
+            assertUpdate("ALTER TABLE hive_with_redirections." + schema + "." + deltaTable + " DROP COLUMN c");
+
+            assertUpdate("CREATE TABLE hive_with_redirections." + schema + "." + hiveTable + " (a int, p int) WITH (format = 'PARQUET', partitioned_by = ARRAY['p'])");
+            assertUpdate("INSERT INTO delta_with_redirections." + schema + "." + hiveTable + " VALUES (1, 10)", 1);
+            assertQuery("SELECT * FROM hive_with_redirections." + schema + "." + hiveTable, "VALUES (1, 10)");
+            assertQuery("SELECT * FROM delta_with_redirections." + schema + ".\"" + hiveTable + "$partitions\"", "VALUES 10");
+
+            assertUpdate("ALTER TABLE delta_with_redirections." + schema + "." + hiveTable + " ADD COLUMN b varchar");
+            assertUpdate("ALTER TABLE delta_with_redirections." + schema + "." + hiveTable + " RENAME COLUMN b TO c");
+            assertUpdate("COMMENT ON TABLE delta_with_redirections." + schema + "." + hiveTable + " IS 'hive comment'");
+            assertUpdate("COMMENT ON COLUMN delta_with_redirections." + schema + "." + hiveTable + ".c IS 'hive col comment'");
+            assertThat(computeScalar("SELECT comment FROM system.metadata.table_comments WHERE catalog_name = 'hive_with_redirections' AND schema_name = '" + schema + "' AND table_name = '" + hiveTable + "'"))
+                    .isEqualTo("hive comment");
+            assertThat(computeScalar("SELECT comment FROM hive_with_redirections.information_schema.columns WHERE table_schema = '" + schema + "' AND table_name = '" + hiveTable + "' AND column_name = 'c'"))
+                    .isEqualTo("hive col comment");
+            assertUpdate("ALTER TABLE delta_with_redirections." + schema + "." + hiveTable + " DROP COLUMN c");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS delta_with_redirections." + schema + "." + deltaTable);
+            assertUpdate("DROP TABLE IF EXISTS hive_with_redirections." + schema + "." + hiveTable);
+        }
+    }
+
+    @Test
     public void testPropertiesTable()
     {
         assertThat(query("SELECT * FROM delta_with_redirections." + schema + ".\"delta_table$properties\""))
@@ -101,5 +207,8 @@ public abstract class BaseDeltaLakeSharedMetastoreWithTableRedirectionsTest
     {
         assertThat(query("SELECT * FROM delta_with_redirections." + schema + ".\"delta_table$partitions\""))
                 .matches("SELECT * FROM hive_with_redirections." + schema + ".\"delta_table$partitions\"");
+        assertQueryFails(
+                "SELECT * FROM delta_with_redirections." + schema + ".\"hive_table$partitions\"",
+                "Table 'delta_with_redirections\\." + schema + "\\.\"hive_table\\$partitions\"' redirected to 'hive_with_redirections\\." + schema + "\\.\"hive_table\\$partitions\"', but the target table 'hive_with_redirections\\." + schema + "\\.\"hive_table\\$partitions\"' does not exist");
     }
 }
