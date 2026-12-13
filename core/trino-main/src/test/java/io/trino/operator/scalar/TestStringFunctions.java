@@ -3340,4 +3340,21 @@ public class TestStringFunctions
                 COLUMNAR.function("title_case", new Reference(VARCHAR, "input")),
                 new Input("input", VARCHAR, alreadyTitle));
     }
+
+    @Test
+    public void testColumnarReverse()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> switch (position % 4) {
+            case 0 -> "hello-" + position;
+            case 1 -> "Żółw-" + position;
+            case 2 -> "";
+            default -> "😀abc-" + position;
+        });
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("reverse", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("reverse", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, region(VARCHAR, input)));
+    }
 }

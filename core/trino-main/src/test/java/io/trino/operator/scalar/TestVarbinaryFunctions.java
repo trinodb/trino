@@ -1038,6 +1038,18 @@ public class TestVarbinaryFunctions
         }
     }
 
+    @Test
+    public void testColumnarReverse()
+    {
+        Block input = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> utf8Slice(position % 3 == 0 ? "" : "bytes-" + position));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("reverse", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("reverse", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, region(VARBINARY, input)));
+    }
+
     private static String encodeBase64(byte[] value)
     {
         return Base64.getEncoder().encodeToString(value);
