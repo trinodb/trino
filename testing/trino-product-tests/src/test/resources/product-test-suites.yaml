@@ -81,7 +81,6 @@ suites:
   SuiteParquet: [hive]
   SuiteIceberg: [iceberg, hive]
   SuiteIcebergVariants: [iceberg, hive, blob-cache-alluxio]
-  SuiteDeltaLakeFloci: [delta-lake, hive, iceberg]
   SuiteDeltaLakeHdfs: [delta-lake, hive]
   SuiteDeltaLakeOss: [delta-lake, hive]
   SuiteDeltaLakeAlluxioCaching: [delta-lake, blob-cache-alluxio]

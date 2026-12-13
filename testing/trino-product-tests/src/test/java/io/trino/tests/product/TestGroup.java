@@ -399,11 +399,6 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("delta-lake-floci")
-    @interface DeltaLakeFloci {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("delta-lake-azure")
     @interface DeltaLakeAzure {}
 
