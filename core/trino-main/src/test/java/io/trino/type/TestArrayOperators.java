@@ -22,13 +22,16 @@ import io.airlift.slice.Slice;
 import io.trino.json.Json;
 import io.trino.metadata.InternalFunctionBundle;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.scalar.ArrayShuffleFunction;
 import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.BooleanType;
@@ -90,6 +93,7 @@ import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.varcharBlock;
 import static io.trino.testing.DateTimeTestingUtils.sqlTimestampOf;
+import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.JsonType.JSON;
 import static io.trino.type.UnknownType.UNKNOWN;
@@ -6417,5 +6421,53 @@ public class TestArrayOperators
         COLUMNAR.assertEquivalent(
                 COLUMNAR.function("repeat", new Reference(VARCHAR_ARRAY, "element"), new Constant(BIGINT, 10_000L)),
                 new Input("element", VARCHAR_ARRAY, smallArrayOverLargeDictionary));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testColumnarShuffle()
+    {
+        Block input = varcharArrayBlock();
+        int[] dictionaryIds = new int[POSITION_COUNT];
+        for (int i = 0; i < POSITION_COUNT; i++) {
+            dictionaryIds[i] = POSITION_COUNT - 1 - i;
+        }
+        Block dictionary = DictionaryBlock.create(POSITION_COUNT, input, dictionaryIds);
+        Block rleNonNull = RunLengthEncodedBlock.create(input.getSingleValueBlock(1), POSITION_COUNT);
+        Block rleNull = RunLengthEncodedBlock.create(VARCHAR_ARRAY, null, POSITION_COUNT);
+        for (Block block : ImmutableList.of(input, region(VARCHAR_ARRAY, input), dictionary, rleNonNull, rleNull)) {
+            Block result = ArrayShuffleFunction.shuffleColumnar(SelectedPositions.positionsRange(0, POSITION_COUNT), block);
+            assertThat(result.getPositionCount()).isEqualTo(POSITION_COUNT);
+            for (int position = 0; position < POSITION_COUNT; position++) {
+                assertThat(result.isNull(position)).isEqualTo(block.isNull(position));
+                if (!block.isNull(position)) {
+                    assertEqualsIgnoreOrder(
+                            (List<Object>) VARCHAR_ARRAY.getObjectValue(result, position),
+                            (List<Object>) VARCHAR_ARRAY.getObjectValue(block, position));
+                }
+            }
+            int[] positions = new int[] {0, 3, 5, 10, 20};
+            Block filtered = ArrayShuffleFunction.shuffleColumnar(SelectedPositions.positionsList(positions, 0, positions.length), block);
+            assertThat(filtered.getPositionCount()).isEqualTo(positions.length);
+            for (int index = 0; index < positions.length; index++) {
+                int position = positions[index];
+                assertThat(filtered.isNull(index)).isEqualTo(block.isNull(position));
+                if (!block.isNull(position)) {
+                    assertEqualsIgnoreOrder(
+                            (List<Object>) VARCHAR_ARRAY.getObjectValue(filtered, index),
+                            (List<Object>) VARCHAR_ARRAY.getObjectValue(block, position));
+                }
+            }
+            // empty selection
+            Block empty = ArrayShuffleFunction.shuffleColumnar(SelectedPositions.positionsRange(0, 0), block);
+            assertThat(empty.getPositionCount()).isEqualTo(0);
+        }
+        // all-null selection on a mixed block
+        int[] nullPositions = new int[] {3, 10, 17};
+        Block allNullSelection = ArrayShuffleFunction.shuffleColumnar(SelectedPositions.positionsList(nullPositions, 0, nullPositions.length), input);
+        assertThat(allNullSelection.getPositionCount()).isEqualTo(nullPositions.length);
+        for (int i = 0; i < nullPositions.length; i++) {
+            assertThat(allNullSelection.isNull(i)).isTrue();
+        }
     }
 }

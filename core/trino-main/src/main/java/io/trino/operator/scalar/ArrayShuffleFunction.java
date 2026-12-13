@@ -14,18 +14,37 @@
 package io.trino.operator.scalar;
 
 import io.trino.spi.block.Block;
+import io.trino.spi.function.ColumnarScalar;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.function.TypeParameter;
+import it.unimi.dsi.fastutil.ints.IntArrays;
 
 import java.util.concurrent.ThreadLocalRandom;
+
+import static io.trino.operator.scalar.BlockProjectionUtil.permuteArrayElements;
 
 @ScalarFunction(value = "shuffle", deterministic = false, neverFails = true)
 @Description("Generates a random permutation of the given array.")
 public final class ArrayShuffleFunction
 {
     private ArrayShuffleFunction() {}
+
+    @ColumnarScalar
+    @TypeParameter("E")
+    @SqlType("array(E)")
+    public static Block shuffleColumnar(SelectedPositions selectedPositions, @SqlType("array(E)") Block arrayColumn)
+    {
+        ThreadLocalRandom random = ThreadLocalRandom.current();
+        return permuteArrayElements(selectedPositions, arrayColumn, (ids, outputOffset, sourceOffset, length) -> {
+            for (int element = 0; element < length; element++) {
+                ids[outputOffset + element] = sourceOffset + element;
+            }
+            IntArrays.shuffle(ids, outputOffset, outputOffset + length, random);
+        });
+    }
 
     @TypeParameter("E")
     @SqlType("array(E)")
