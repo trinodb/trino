@@ -32,6 +32,7 @@ import io.trino.operator.project.ColumnarScalarFunctionPageProjection;
 import io.trino.operator.project.ConstantPageProjection;
 import io.trino.operator.project.GeneratedPageProjection;
 import io.trino.operator.project.InputPageProjection;
+import io.trino.operator.project.IsNullPageProjection;
 import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.PageProjection;
 import io.trino.operator.project.RowConstructorPageProjection;
@@ -74,6 +75,7 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.In;
+import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
@@ -102,6 +104,8 @@ import static io.airlift.bytecode.Parameter.arg;
 import static io.airlift.bytecode.ParameterizedType.type;
 import static io.airlift.slice.Slices.allocate;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.block.BlockAssertions.createBooleansBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
@@ -118,6 +122,8 @@ import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
 import static io.trino.sql.gen.RowConstructorCodeGenerator.MEGAMORPHIC_FIELD_COUNT;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
@@ -374,6 +380,76 @@ public class TestPageFunctionCompiler
     }
 
     @Test
+    public void testColumnarIsNullProjection()
+    {
+        PageFunctionCompiler compiler = FUNCTION_RESOLUTION.getPageFunctionCompiler();
+        IsNull isNull = new IsNull(new Reference(BIGINT, "a"));
+        PageProjection projection = compiler.compileProjection(isNull, ImmutableMap.of(new Symbol(BIGINT, "a"), 0), SQL_STANDARD, Optional.empty()).get();
+        assertThat(projection).isInstanceOf(IsNullPageProjection.class);
+
+        // Constant inputs compile to ConstantPageProjection
+        PageProjection nullConstantProjection = compiler.compileProjection(
+                        new IsNull(constantNull(BIGINT)),
+                        ImmutableMap.of(),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(nullConstantProjection).isInstanceOf(ConstantPageProjection.class);
+        assertBlockEquals(
+                BOOLEAN,
+                project(nullConstantProjection, new Page(3), SelectedPositions.positionsRange(0, 3)),
+                createBooleansBlock(true, true, true));
+
+        PageProjection nonNullConstantProjection = compiler.compileProjection(
+                        new IsNull(new Constant(BIGINT, 1L)),
+                        ImmutableMap.of(),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(nonNullConstantProjection).isInstanceOf(ConstantPageProjection.class);
+        assertBlockEquals(
+                BOOLEAN,
+                project(nonNullConstantProjection, new Page(3), SelectedPositions.positionsRange(0, 3)),
+                createBooleansBlock(false, false, false));
+
+        // Mixed nulls (covers >64 positions to exercise multiple bitmap words) and a region with a non-zero bitmap offset
+        Block mixed = longBlock(150, position -> position % 3 == 0 || position == 64 || position == 127, position -> position * 10L);
+        Block nonNull = longBlock(100, position -> position);
+        Block allNull = createLongsBlock(new Long[100]);
+
+        COLUMNAR.assertEquivalent(isNull, new Input("a", BIGINT, mixed));
+        COLUMNAR.assertEquivalent(isNull, new Input("a", BIGINT, region(BIGINT, mixed)));
+        COLUMNAR.assertEquivalent(isNull, new Input("a", BIGINT, nonNull));
+        COLUMNAR.assertEquivalent(isNull, new Input("a", BIGINT, allNull));
+
+        // Low-cardinality dictionary over nullable values
+        Block dictionaryValues = createStringsBlock("a", null, "b", null);
+        int[] ids = new int[100];
+        for (int i = 0; i < ids.length; i++) {
+            ids[i] = i % dictionaryValues.getPositionCount();
+        }
+        COLUMNAR.assertEquivalent(
+                new IsNull(new Reference(VARCHAR, "s")),
+                new Input("s", VARCHAR, DictionaryBlock.create(ids.length, dictionaryValues, ids)));
+
+        // Direct evaluation over wrapped blocks (without DictionaryAwarePageProjection)
+        Block dictionaryBlock = DictionaryBlock.create(4, createLongsBlock(1L, null, 3L), new int[] {1, 0, 1, 2});
+        assertBlockEquals(
+                BOOLEAN,
+                project(projection, new Page(dictionaryBlock), SelectedPositions.positionsRange(0, 4)),
+                createBooleansBlock(true, false, true, false));
+        assertBlockEquals(
+                BOOLEAN,
+                project(projection, new Page(dictionaryBlock), SelectedPositions.positionsList(new int[] {0, 2, 3}, 0, 3)),
+                createBooleansBlock(true, true, false));
+        Block rleNullBlock = RunLengthEncodedBlock.create(createLongsBlock((Long) null), 3);
+        assertBlockEquals(
+                BOOLEAN,
+                project(projection, new Page(rleNullBlock), SelectedPositions.positionsRange(0, 3)),
+                createBooleansBlock(true, true, true));
+    }
+
+    @Test
     public void testColumnarProjectionDisabled()
     {
         ArrayType arrayType = new ArrayType(BIGINT);
@@ -387,6 +463,9 @@ public class TestPageFunctionCompiler
                 new Symbol(rowType, "row"));
         assertGeneratedProjectionWhenColumnarProjectionDisabled(
                 new Row(ImmutableList.of(new Reference(BIGINT, "value"), new Constant(BIGINT, 7L))),
+                new Symbol(BIGINT, "value"));
+        assertGeneratedProjectionWhenColumnarProjectionDisabled(
+                new IsNull(new Reference(BIGINT, "value")),
                 new Symbol(BIGINT, "value"));
     }
 
