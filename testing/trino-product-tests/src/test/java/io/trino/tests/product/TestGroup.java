@@ -86,11 +86,6 @@ public @interface TestGroup
     // JDBC
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("jdbc")
-    @interface Jdbc {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("jdbc_kerberos_constrained_delegation")
     @interface JdbcKerberosConstrainedDelegation {}
 
