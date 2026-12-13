@@ -17,20 +17,31 @@ import com.google.common.annotations.VisibleForTesting;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.ColumnarArray;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.function.ColumnarScalar;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.function.TypeParameter;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.Type;
 
 import java.util.Optional;
 
 import static com.google.common.base.Verify.verify;
+import static io.trino.operator.scalar.BlockProjectionUtil.compactValidBitmap;
+import static io.trino.operator.scalar.BlockProjectionUtil.isNonNullRun;
+import static io.trino.operator.scalar.BlockProjectionUtil.isNullRun;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static io.trino.spi.block.Bitmap.allocateWords;
+import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.type.StandardTypes.INTEGER;
 import static io.trino.util.Failures.checkCondition;
+import static java.lang.Math.addExact;
 import static java.lang.Math.multiplyExact;
 import static java.lang.StrictMath.toIntExact;
 import static java.lang.String.format;
@@ -45,6 +56,86 @@ public final class ArrayCombinationsFunction
 
     private static final int MAX_COMBINATION_LENGTH = 5;
     private static final int MAX_RESULT_ELEMENTS = 100_000;
+
+    @ColumnarScalar
+    @TypeParameter("T")
+    @SqlType("array(array(T))")
+    public static Block combinationsColumnar(
+            @TypeParameter("array(array(T))") Type returnType,
+            SelectedPositions selectedPositions,
+            @SqlType("array(T)") Block arrayColumn,
+            @SqlType(INTEGER) Block nColumn)
+    {
+        int positionCount = selectedPositions.size();
+        if (isNullRun(arrayColumn) || isNullRun(nColumn)) {
+            return RunLengthEncodedBlock.create(returnType, null, positionCount);
+        }
+
+        ColumnarArray arrays = ColumnarArray.toColumnarArray(arrayColumn.getUnderlyingValueBlock());
+        boolean constantN = isNonNullRun(nColumn);
+        int constantNValue = constantN ? IntegerType.INTEGER.getInt(nColumn, 0) : 0;
+
+        int[] outerOffsets = new int[positionCount + 1];
+        int[] combinationLengths = new int[positionCount];
+        long[] valueIsValid = arrays.mayHaveNull() || (!constantN && nColumn.mayHaveNull()) ? allocateWords(positionCount, false) : null;
+        int totalInnerElements = 0;
+
+        for (int index = 0; index < positionCount; index++) {
+            int position = selectedPositions.position(index);
+            int arrayPosition = arrayColumn.getUnderlyingValuePosition(position);
+            if (arrays.isNull(arrayPosition) || (!constantN && nColumn.isNull(position))) {
+                outerOffsets[index + 1] = outerOffsets[index];
+                continue;
+            }
+            int combinationLength = constantN ? constantNValue : IntegerType.INTEGER.getInt(nColumn, position);
+            checkCondition(combinationLength >= 0, INVALID_FUNCTION_ARGUMENT, "combination size must not be negative: %s", combinationLength);
+            checkCondition(combinationLength <= MAX_COMBINATION_LENGTH, INVALID_FUNCTION_ARGUMENT, "combination size must not exceed %s: %s", MAX_COMBINATION_LENGTH, combinationLength);
+
+            int arrayLength = arrays.getLength(arrayPosition);
+            if (combinationLength > arrayLength) {
+                outerOffsets[index + 1] = outerOffsets[index];
+            }
+            else {
+                int combinationCount = combinationCount(arrayLength, combinationLength);
+                long rowElements = combinationCount * (long) combinationLength;
+                checkCondition(rowElements <= MAX_RESULT_ELEMENTS, INVALID_FUNCTION_ARGUMENT, "combinations exceed max size");
+                combinationLengths[index] = combinationLength;
+                outerOffsets[index + 1] = addExact(outerOffsets[index], combinationCount);
+                totalInnerElements = addExact(totalInnerElements, (int) rowElements);
+            }
+            if (valueIsValid != null) {
+                set(valueIsValid, 0, index);
+            }
+        }
+
+        int totalInnerRecords = outerOffsets[positionCount];
+        int[] innerOffsets = new int[totalInnerRecords + 1];
+        int[] ids = new int[totalInnerElements];
+        int nextInnerRecord = 0;
+        int nextId = 0;
+        for (int index = 0; index < positionCount; index++) {
+            int recordCount = outerOffsets[index + 1] - outerOffsets[index];
+            if (recordCount == 0) {
+                continue;
+            }
+            int arrayPosition = arrayColumn.getUnderlyingValuePosition(selectedPositions.position(index));
+            int arrayLength = arrays.getLength(arrayPosition);
+            int sourceOffset = arrays.getOffset(arrayPosition);
+            int combinationLength = combinationLengths[index];
+            int[] combination = firstCombination(arrayLength, combinationLength);
+            do {
+                for (int element = 0; element < combinationLength; element++) {
+                    ids[nextId++] = sourceOffset + combination[element];
+                }
+                innerOffsets[++nextInnerRecord] = nextId;
+            }
+            while (nextCombination(combination, combinationLength));
+        }
+
+        Block innerElements = DictionaryBlock.create(ids.length, arrays.getElementsBlock(), ids);
+        Block innerArrays = ArrayBlock.fromElementBlock(totalInnerRecords, Optional.empty(), innerOffsets, innerElements);
+        return ArrayBlock.fromElementBlock(positionCount, compactValidBitmap(valueIsValid, positionCount), outerOffsets, innerArrays);
+    }
 
     @TypeParameter("T")
     @SqlType("array(array(T))")
