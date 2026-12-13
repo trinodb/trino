@@ -98,7 +98,7 @@ public class HiveSparkEnvironment
         spark.dependsOn(hadoop);
         spark.start();
 
-        // Start Trino with Hive connector
+        // Start Trino with Hive connectors (default and with Spark statistics fallback disabled)
         trino = TrinoProductTestContainer.builder()
                 .withNetwork(network)
                 .withHdfsConfiguration(hadoop.getHdfsClientSiteXml())
@@ -106,6 +106,10 @@ public class HiveSparkEnvironment
                         .withHadoopFileSystem()
                         .withCommonProperties()
                         .withPartitionProcedures()
+                        .build())
+                .withCatalog("hive_no_stats_fallback", hiveCatalog(HiveCatalogPropertiesBuilder.hadoopMetastoreUri())
+                        .withHadoopFileSystem()
+                        .put("hive.metastore.thrift.use-spark-table-statistics-fallback", "false")
                         .build())
                 .withCatalog("tpch", Map.of("connector.name", "tpch"))
                 .build();

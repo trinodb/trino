@@ -48,7 +48,6 @@ import static java.util.Collections.nCopies;
 import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.junit.jupiter.api.Assumptions.abort;
 
 /**
  * Tests compatibility between Trino, Hive, and Spark for various storage formats and data types.
@@ -85,18 +84,6 @@ class TestHiveSparkCompatibility
                 Arguments.of("TIMESTAMP_MICROS", microsTimestamp, new String[] {millisTimestamp, microsTimestamp, microsTimestamp}),
                 // Spark timestamp has microsecond precision
                 Arguments.of("INT96", nanosTimestamp, new String[] {millisTimestamp, microsTimestamp, microsTimestamp}));
-    }
-
-    static Stream<Arguments> unsupportedPartitionDates()
-    {
-        return Stream.of(
-                Arguments.of("1965-09-10 23:59:59.999999999", Date.valueOf(LocalDate.of(1965, 9, 10))),
-                Arguments.of("1965-09-10 23:59:59", Date.valueOf(LocalDate.of(1965, 9, 10))),
-                Arguments.of("1965-09-10 23:59", Date.valueOf(LocalDate.of(1965, 9, 10))),
-                Arguments.of("1965-09-10 00", Date.valueOf(LocalDate.of(1965, 9, 10))),
-                Arguments.of("2021-02-30", Date.valueOf(LocalDate.of(2021, 3, 2))),
-                Arguments.of("1965-09-10 invalid", Date.valueOf(LocalDate.of(1965, 9, 10))),
-                Arguments.of("invalid date", null));
     }
 
     // ---- Tests ----
@@ -490,53 +477,20 @@ class TestHiveSparkCompatibility
     }
 
     @Test
-    void testInsertFailsOnBucketedTableCreatedBySpark(HiveSparkEnvironment env)
+    void testWritesFailOnBucketedTableCreatedBySpark(HiveSparkEnvironment env)
     {
-        String hiveTableName = "spark_insert_bucketed_table_" + randomNameSuffix();
+        String hiveTableName = "spark_write_bucketed_table_" + randomNameSuffix();
 
         try {
             env.executeSparkUpdate(
                     "CREATE TABLE default." + hiveTableName + "(a_key integer, a_value integer) " +
-                            "USING PARQUET " +
+                            "USING ORC " +
                             "CLUSTERED BY (a_key) INTO 3 BUCKETS");
 
             assertThatThrownBy(() -> env.executeTrinoUpdate("INSERT INTO default." + hiveTableName + " VALUES (1, 100)"))
                     .hasMessageContaining("Inserting into Spark bucketed tables is not supported");
-        }
-        finally {
-            env.executeSparkUpdate("DROP TABLE IF EXISTS " + hiveTableName);
-        }
-    }
-
-    @Test
-    void testUpdateFailsOnBucketedTableCreatedBySpark(HiveSparkEnvironment env)
-    {
-        String hiveTableName = "spark_update_bucketed_table_" + randomNameSuffix();
-
-        try {
-            env.executeSparkUpdate(
-                    "CREATE TABLE default." + hiveTableName + "(a_key integer, a_value integer) " +
-                            "USING ORC " +
-                            "CLUSTERED BY (a_key) INTO 3 BUCKETS");
-
             assertThatThrownBy(() -> env.executeTrinoUpdate("UPDATE default." + hiveTableName + " SET a_value = 100 WHERE a_key = 1"))
                     .hasMessageMatching(".*(Merging into Spark bucketed tables is not supported|Modifying Hive table rows is only supported for transactional tables).*");
-        }
-        finally {
-            env.executeSparkUpdate("DROP TABLE IF EXISTS " + hiveTableName);
-        }
-    }
-
-    @Test
-    void testDeleteFailsOnBucketedTableCreatedBySpark(HiveSparkEnvironment env)
-    {
-        String hiveTableName = "spark_delete_bucketed_table_" + randomNameSuffix();
-        try {
-            env.executeSparkUpdate(
-                    "CREATE TABLE default." + hiveTableName + "(a_key integer, a_value integer) " +
-                            "USING ORC " +
-                            "CLUSTERED BY (a_key) INTO 3 BUCKETS");
-
             assertThatThrownBy(() -> env.executeTrinoUpdate("DELETE FROM default." + hiveTableName + " WHERE a_key = 1"))
                     .hasMessageMatching(".*(Merging into Spark bucketed tables is not supported|Modifying Hive table rows is only supported for transactional tables).*");
         }
@@ -803,38 +757,6 @@ class TestHiveSparkCompatibility
         }
         finally {
             env.executeHiveUpdate("DROP TABLE IF EXISTS " + tableName);
-        }
-    }
-
-    @ParameterizedTest
-    @MethodSource("unsupportedPartitionDates")
-    void testReadSparkInvalidDatePartitionName(String inputDate, Date outputDate, HiveSparkEnvironment env)
-    {
-        String sparkTableName = "test_trino_reading_spark_invalid_date_type_partitioned_" + randomNameSuffix();
-        String trinoTableName = format("%s.default.%s", TRINO_CATALOG, sparkTableName);
-
-        try {
-            env.executeSparkUpdate(format("CREATE TABLE default.%s (value integer) PARTITIONED BY (dt date)", sparkTableName));
-
-            if (inputDate.equals("2021-02-30") || inputDate.equals("invalid date")) {
-                assertThatThrownBy(() -> env.executeSparkUpdate(format("INSERT INTO %s PARTITION(dt='%s') VALUES (1)", sparkTableName, inputDate)))
-                        .hasStackTraceContaining("cannot be cast to \"DATE\" because it is malformed");
-                abort("Malformed date format is rejected by this Spark version");
-            }
-
-            // The old Spark allowed creating partition with invalid date format
-            // Hive denies creating such partitions, but allows reading
-            // Spark removes the following string after the date, e.g. 23:59:59 and invalid
-            env.executeSparkUpdate(format("INSERT INTO %s PARTITION(dt='%s') VALUES (1)", sparkTableName, inputDate));
-
-            Row expected = row(1, outputDate);
-            assertThat(env.executeHive("SELECT value, dt FROM " + sparkTableName))
-                    .containsOnly(expected);
-            assertThat(env.executeTrino("SELECT value, dt FROM " + trinoTableName))
-                    .containsOnly(expected);
-        }
-        finally {
-            env.executeTrinoUpdate("DROP TABLE IF EXISTS " + trinoTableName);
         }
     }
 

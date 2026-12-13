@@ -25,12 +25,12 @@ import static io.trino.testing.containers.environment.Row.row;
 import static java.lang.String.format;
 
 @ProductTest
-@RequiresEnvironment(HiveSparkNoStatsFallbackEnvironment.class)
-@TestGroup.HiveSparkNoStatsFallback
+@RequiresEnvironment(HiveSparkEnvironment.class)
+@TestGroup.HiveSpark
 class TestHiveSparkNoStatsFallback
 {
     @Test
-    void testIgnoringSparkStatisticsWithDisabledFallback(HiveSparkNoStatsFallbackEnvironment env)
+    void testIgnoringSparkStatisticsWithDisabledFallback(HiveSparkEnvironment env)
     {
         String tableName = "test_trino_reading_spark_statistics_table_" + randomNameSuffix();
         try {
@@ -56,7 +56,7 @@ class TestHiveSparkNoStatsFallback
                     "(120, 32760, 2147483640, 9223372036854775800, 123.340, 234.560, CAST(343.0 AS DECIMAL(10, 0)), CAST(345.670 AS DECIMAL(10, 5)), TIMESTAMP '2015-05-10 12:15:30', DATE '2015-05-08', 'p1 varchar', CAST('varchar10' AS VARCHAR(10)), CAST('p1 char10' AS CHAR(10)), false, CAST('p1 binary' as BINARY))," +
                     "(null, null, null, null, null, null, null, null, null, null, null, null, null, null, null)", tableName));
             env.executeSparkUpdate(format("ANALYZE TABLE %s COMPUTE STATISTICS FOR ALL COLUMNS", tableName));
-            assertThat(env.executeTrino(format("SHOW STATS FOR %s", tableName))).containsOnly(ImmutableList.of(
+            assertThat(env.executeTrino(format("SHOW STATS FOR hive_no_stats_fallback.default.%s", tableName))).containsOnly(ImmutableList.of(
                     row("c_tinyint", null, null, null, null, null, null),
                     row("c_smallint", null, null, null, null, null, null),
                     row("c_int", null, null, null, null, null, null),
