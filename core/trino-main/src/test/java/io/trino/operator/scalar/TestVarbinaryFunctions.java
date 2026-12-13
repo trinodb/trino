@@ -1104,6 +1104,18 @@ public class TestVarbinaryFunctions
                 new Input("input", VARBINARY, invalidHex));
     }
 
+    @Test
+    public void testColumnarBase64()
+    {
+        Block binary = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> utf8Slice(position % 4 == 0 ? "" : "b64-" + position + "~?!"));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("to_base64", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, binary));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("to_base64url", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, region(VARBINARY, binary)));
+    }
+
     private static String encodeBase64(byte[] value)
     {
         return Base64.getEncoder().encodeToString(value);

@@ -66,6 +66,14 @@ public final class VarbinaryFunctions
         return slice.length();
     }
 
+    @ColumnarScalar
+    @ScalarFunction("to_base64")
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block toBase64Columnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column)
+    {
+        return Base64BlockProjection.toBase64(selectedPositions, column);
+    }
+
     @Description("Encode binary data as base64")
     @ScalarFunction(neverFails = true)
     @SqlType(StandardTypes.VARCHAR)
@@ -99,6 +107,14 @@ public final class VarbinaryFunctions
         catch (IllegalArgumentException e) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
         }
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("to_base64url")
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block toBase64UrlColumnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column)
+    {
+        return Base64BlockProjection.toBase64Url(selectedPositions, column);
     }
 
     @Description("Encode binary data as base64 using the URL safe alphabet")
