@@ -26,7 +26,7 @@ import static java.lang.String.format;
 
 @ProductTest
 @RequiresEnvironment(HiveStorageFormatsEnvironment.class)
-@TestGroup.StorageFormatsDetailed
+@TestGroup.StorageFormats
 class TestJsonFileHiveTable
 {
     /**

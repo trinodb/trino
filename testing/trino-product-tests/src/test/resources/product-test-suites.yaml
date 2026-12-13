@@ -76,7 +76,6 @@ suites:
   SuiteFaultTolerant: [exchange-filesystem]
   SuiteHiveSpark: [hive]
   SuiteHiveAlluxioCaching: [hive, blob-cache-alluxio]
-  SuiteStorageFormatsDetailed: [hive]
   SuiteParquet: [hive]
   SuiteIceberg: [iceberg, hive]
   SuiteIcebergVariants: [iceberg, hive, blob-cache-alluxio]

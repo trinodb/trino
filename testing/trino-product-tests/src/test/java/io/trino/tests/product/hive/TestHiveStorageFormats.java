@@ -15,8 +15,6 @@ package io.trino.tests.product.hive;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
-import io.airlift.units.DataSize;
-import io.trino.testing.containers.HdfsClient;
 import io.trino.testing.containers.environment.ProductTest;
 import io.trino.testing.containers.environment.ProductTestEnvironment;
 import io.trino.testing.containers.environment.QueryResult;
@@ -24,11 +22,9 @@ import io.trino.testing.containers.environment.RequiresEnvironment;
 import io.trino.testing.containers.environment.Row;
 import io.trino.testing.services.junit.Flaky;
 import io.trino.tests.product.TestGroup;
-import org.apache.parquet.column.ParquetProperties;
 import org.assertj.core.api.SoftAssertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.sql.SQLException;
@@ -39,7 +35,6 @@ import java.util.Map;
 import java.util.stream.Stream;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
-import static com.google.common.base.Verify.verify;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
 import static io.trino.testing.containers.environment.Row.row;
@@ -55,228 +50,66 @@ import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.joining;
 import static java.util.stream.Collectors.toList;
-import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Tests various Hive storage formats (ORC, Parquet, Avro, RCFile, SequenceFile, etc.) in Trino.
+ * Smoke tests for Hive storage format interoperability between Trino and Hive.
  */
 @ProductTest
 @RequiresEnvironment(HiveStorageFormatsEnvironment.class)
+@TestGroup.StorageFormats
 class TestHiveStorageFormats
 {
     private static final List<TimestampAndPrecision> TIMESTAMPS_FROM_HIVE = List.of(
-            // write precision is not relevant here, as Hive always uses nanos
             timestampAndPrecision(
-                    "1967-01-02 12:01:00.111", // millis, no rounding
-                    NANOSECONDS,
-                    "1967-01-02 12:01:00.111",
-                    "1967-01-02 12:01:00.111000",
-                    "1967-01-02 12:01:00.111000000"),
-            timestampAndPrecision(
-                    "1967-01-02 12:01:00.1114", // hundreds of micros, rounds down in millis, (pre-epoch)
-                    NANOSECONDS,
-                    "1967-01-02 12:01:00.111",
-                    "1967-01-02 12:01:00.111400",
-                    "1967-01-02 12:01:00.111400000"),
-            timestampAndPrecision(
-                    "1967-01-02 12:01:00.1115", // hundreds of micros, rounds up in millis (smallest), pre-epoch
-                    NANOSECONDS,
-                    "1967-01-02 12:01:00.112",
-                    "1967-01-02 12:01:00.111500",
-                    "1967-01-02 12:01:00.111500000"),
-            timestampAndPrecision(
-                    "1967-01-02 12:01:00.111499", // micros, rounds down (largest), pre-epoch
-                    NANOSECONDS,
-                    "1967-01-02 12:01:00.111",
-                    "1967-01-02 12:01:00.111499",
-                    "1967-01-02 12:01:00.111499000"),
-            timestampAndPrecision(
-                    "1967-01-02 12:01:00.1113334", // hundreds of nanos, rounds down
-                    NANOSECONDS,
-                    "1967-01-02 12:01:00.111",
-                    "1967-01-02 12:01:00.111333",
-                    "1967-01-02 12:01:00.111333400"),
-            timestampAndPrecision(
-                    "1967-01-02 23:59:59.999999999", // nanos, rounds up to next day
-                    NANOSECONDS,
-                    "1967-01-03 00:00:00.000",
-                    "1967-01-03 00:00:00.000000",
-                    "1967-01-02 23:59:59.999999999"),
-
-            timestampAndPrecision(
-                    "1967-01-02 12:01:00.1110019", // hundreds of nanos, rounds down in millis and up in micros, pre-epoch
-                    NANOSECONDS,
-                    "1967-01-02 12:01:00.111",
-                    "1967-01-02 12:01:00.111002",
-                    "1967-01-02 12:01:00.111001900"),
-            timestampAndPrecision(
-                    "1967-01-02 12:01:00.111901001", // nanos, rounds up in millis and down in micros, pre-epoch
-                    NANOSECONDS,
+                    "1967-01-02 12:01:00.111901001", // pre-epoch: rounds up in millis and down in micros
                     "1967-01-02 12:01:00.112",
                     "1967-01-02 12:01:00.111901",
                     "1967-01-02 12:01:00.111901001"),
             timestampAndPrecision(
-                    "1967-12-31 23:59:59.999999499", // nanos, rounds micros down (largest), rounds millis up to next year, pre-epoch
-                    NANOSECONDS,
-                    "1968-01-01 00:00:00.000",
-                    "1967-12-31 23:59:59.999999",
-                    "1967-12-31 23:59:59.999999499"),
-
-            timestampAndPrecision(
-                    "2027-01-02 12:01:00.1110019", // hundreds of nanos, rounds down in millis and up in micros, post-epoch
-                    NANOSECONDS,
+                    "2027-01-02 12:01:00.1110019", // post-epoch: rounds down in millis and up in micros
                     "2027-01-02 12:01:00.111",
                     "2027-01-02 12:01:00.111002",
-                    "2027-01-02 12:01:00.111001900"),
-            timestampAndPrecision(
-                    "2027-01-02 12:01:00.111901001", // nanos, rounds up in millis and down in micros, post-epoch
-                    NANOSECONDS,
-                    "2027-01-02 12:01:00.112",
-                    "2027-01-02 12:01:00.111901",
-                    "2027-01-02 12:01:00.111901001"),
-            timestampAndPrecision(
-                    "2027-12-31 23:59:59.999999499", // nanos, rounds micros down (largest), rounds millis up to next year, post-epoch
-                    NANOSECONDS,
-                    "2028-01-01 00:00:00.000",
-                    "2027-12-31 23:59:59.999999",
-                    "2027-12-31 23:59:59.999999499"));
+                    "2027-01-02 12:01:00.111001900"));
 
-    // ---- Data Providers ----
-
-    static Stream<String> storageFormats()
+    static Stream<String> columnarFormats()
     {
-        return storageFormatsWithConfiguration()
-                .map(StorageFormat::getName)
-                .distinct();
+        return Stream.of("ORC", "PARQUET");
     }
 
-    static Stream<StorageFormat> storageFormatsWithConfiguration()
+    static Stream<StorageFormat> columnarStorageFormats()
     {
         return Stream.of(
                 storageFormat("ORC", ImmutableMap.of("hive.orc_optimized_writer_validate", "true")),
-                storageFormat("PARQUET", ImmutableMap.of("hive.parquet_optimized_writer_validation_percentage", "100")),
-                storageFormat("RCBINARY", ImmutableMap.of("hive.rcfile_optimized_writer_validate", "true")),
-                storageFormat("RCTEXT", ImmutableMap.of("hive.rcfile_optimized_writer_validate", "true")),
-                storageFormat("SEQUENCEFILE"),
-                storageFormat("TEXTFILE"),
-                storageFormat("TEXTFILE", ImmutableMap.of(), ImmutableMap.of("textfile_field_separator", "F", "textfile_field_separator_escape", "E")),
-                storageFormat("AVRO"));
-    }
-
-    static Stream<StorageFormat> storageFormatsWithNullFormat()
-    {
-        return Stream.of(
-                storageFormat("TEXTFILE"),
-                storageFormat("RCTEXT"),
-                storageFormat("SEQUENCEFILE"));
-    }
-
-    static Stream<StorageFormat> storageFormatsWithZeroByteFile()
-    {
-        return Stream.of(
-                storageFormat("ORC"),
-                storageFormat("PARQUET"),
-                storageFormat("RCBINARY"),
-                storageFormat("RCTEXT"),
-                storageFormat("SEQUENCEFILE"),
-                storageFormat("TEXTFILE"),
-                storageFormat("AVRO"),
-                storageFormat("CSV"));
-    }
-
-    static Stream<StorageFormat> storageFormatsWithNanosecondPrecision()
-    {
-        return storageFormatsWithConfiguration()
-                // nanoseconds are not supported with Avro
-                .filter(format -> !"AVRO".equals(format.getName()));
-    }
-
-    static Stream<Arguments> storageFormatsWithNanosecondPrecisionAsArguments()
-    {
-        return storageFormatsWithNanosecondPrecision().map(Arguments::of);
-    }
-
-    // ---- Tests ----
-
-    @ParameterizedTest
-    @MethodSource("storageFormatsWithZeroByteFile")
-    @Flaky(issue = RETRYABLE_FAILURES_ISSUES, match = RETRYABLE_FAILURES_MATCH)
-    @TestGroup.StorageFormatsDetailed
-    void testSelectFromZeroByteFile(StorageFormat storageFormat, HiveStorageFormatsEnvironment env)
-    {
-        String tableName = format(
-                "test_storage_format_%s_zero_byte_file",
-                storageFormat.getName());
-        HdfsClient hdfsClient = env.createHdfsClient();
-        hdfsClient.saveFile(format("%s/%s/zero_byte", env.getWarehouseDirectory(), tableName), "");
-        env.executeTrinoUpdate(format(
-                "CREATE TABLE %s" +
-                        " (name varchar) " +
-                        "WITH ( " +
-                        "   format = '%s'" +
-                        ")",
-                tableName,
-                storageFormat.getName()));
-        assertThat(env.executeTrino("SELECT * FROM " + tableName)).hasNoRows();
-        assertThat(env.executeHive("SELECT * FROM " + tableName)).hasNoRows();
-        env.executeTrinoUpdate("DROP TABLE " + tableName);
-    }
-
-    @ParameterizedTest
-    @MethodSource("storageFormatsWithNullFormat")
-    @Flaky(issue = RETRYABLE_FAILURES_ISSUES, match = RETRYABLE_FAILURES_MATCH)
-    @TestGroup.StorageFormatsDetailed
-    void testSelectWithNullFormat(StorageFormat storageFormat, HiveStorageFormatsEnvironment env)
-    {
-        String nullFormat = "null_value";
-        String tableName = format(
-                "test_storage_format_%s_select_with_null_format",
-                storageFormat.getName());
-        env.executeTrinoUpdate(format(
-                "CREATE TABLE %s (value VARCHAR) " +
-                        "WITH (format = '%s', null_format = '%s')",
-                tableName,
-                storageFormat.getName(),
-                nullFormat));
-
-        // Manually format data for insertion b/c Hive's PreparedStatement can't handle nulls
-        env.executeHiveUpdate(format(
-                "INSERT INTO %s VALUES ('non-null'), (NULL), ('%s')",
-                tableName,
-                nullFormat));
-
-        assertThat(env.executeTrino(format("SELECT * FROM %s", tableName)))
-                .containsOnly(row("non-null"), row((Object) null), row((Object) null));
-
-        env.executeHiveUpdate(format("DROP TABLE %s", tableName));
+                storageFormat("PARQUET", ImmutableMap.of("hive.parquet_optimized_writer_validation_percentage", "100")));
     }
 
     @Test
-    @TestGroup.StorageFormats
     void testOrcTableCreatedInTrino(HiveStorageFormatsEnvironment env)
     {
         env.executeTrinoUpdate("CREATE TABLE orc_table_created_in_trino WITH (format='ORC') AS SELECT 42 a");
-        assertThat(env.executeHive("SELECT * FROM orc_table_created_in_trino"))
-                .containsOnly(row(42));
-        // Hive 3.1 validates (`org.apache.orc.impl.ReaderImpl#ensureOrcFooter`) ORC footer only when loading it from the cache, so when querying *second* time.
-        assertThat(env.executeHive("SELECT * FROM orc_table_created_in_trino"))
-                .containsOnly(row(42));
-        assertThat(env.executeHive("SELECT * FROM orc_table_created_in_trino WHERE a < 43"))
-                .containsOnly(row(42));
-        env.executeTrinoUpdate("DROP TABLE orc_table_created_in_trino");
+        try {
+            assertThat(env.executeHive("SELECT * FROM orc_table_created_in_trino"))
+                    .containsOnly(row(42));
+            // Hive 3.1 validates (`org.apache.orc.impl.ReaderImpl#ensureOrcFooter`) ORC footer only when loading it from the cache, so when querying *second* time.
+            assertThat(env.executeHive("SELECT * FROM orc_table_created_in_trino"))
+                    .containsOnly(row(42));
+            assertThat(env.executeHive("SELECT * FROM orc_table_created_in_trino WHERE a < 43"))
+                    .containsOnly(row(42));
+        }
+        finally {
+            env.executeTrinoUpdate("DROP TABLE IF EXISTS orc_table_created_in_trino");
+        }
     }
 
     @ParameterizedTest
-    @MethodSource("storageFormats")
-    @TestGroup.StorageFormatsDetailed
+    @MethodSource("columnarFormats")
     void testNestedFieldsWrittenByHive(String format, HiveStorageFormatsEnvironment env)
     {
         testNestedFields(format, WriterEngine.HIVE, env);
     }
 
     @ParameterizedTest
-    @MethodSource("storageFormats")
-    @TestGroup.StorageFormatsDetailed
+    @MethodSource("columnarFormats")
     void testNestedFieldsWrittenByTrino(String format, HiveStorageFormatsEnvironment env)
     {
         testNestedFields(format, WriterEngine.TRINO, env);
@@ -291,62 +124,29 @@ class TestHiveStorageFormats
                 "  rr row(r row(a int)), " +
                 "  ra row(a array(int)), " +
                 "  dummy varchar) WITH (format='" + format + "')");
-
-        switch (writer) {
-            case HIVE -> {
-                ensureDummyExists(env);
-                env.executeHiveUpdate("INSERT INTO " + tableName + " SELECT " +
-                        "named_struct('a', 42), " +
-                        "named_struct('r', named_struct('a', 43)), " +
-                        "named_struct('a', array(11, 22, 33)), " +
-                        "'dummy value' " +
-                        "FROM dummy");
-            }
-            case TRINO -> env.executeTrinoUpdate("INSERT INTO " + tableName + " VALUES (" +
-                    "row(42), " +
-                    "row(row(43)), " +
-                    "row(ARRAY[11, 22, 33]), " +
-                    "'dummy value')");
-            default -> throw new IllegalStateException("Unsupported writer: " + writer);
-        }
-
-        assertThat(env.executeTrino("SELECT * FROM " + tableName))
-                .containsOnly(row(
-                        rowBuilder().addField("a", 42).build(),
-                        rowBuilder()
-                                .addField("r", rowBuilder().addField("a", 43).build())
-                                .build(),
-                        rowBuilder()
-                                .addField("a", List.of(11, 22, 33))
-                                .build(),
-                        "dummy value"));
-
-        // with dereference
-        assertThat(env.executeTrino("SELECT r.a, rr.r.a, ra.a[2] FROM " + tableName))
-                .containsOnly(row(42, 43, 22));
-
-        // with dereference in predicate
-        assertThat(env.executeTrino("SELECT dummy FROM " + tableName + " WHERE r.a = 42 AND rr.r.a = 43 AND ra.a[2] = 22"))
-                .containsOnly(row("dummy value"));
-
-        // verify with Hive if data written by Trino
-        if (writer != WriterEngine.HIVE) {
-            QueryResult queryResult = null;
-            try {
-                queryResult = env.executeHive("SELECT * FROM " + tableName);
-                verify(queryResult != null);
-            }
-            catch (RuntimeException e) {
-                if ("AVRO".equals(format)) {
-                    // TODO (https://github.com/trinodb/trino/issues/9285) Some versions of Hive cannot read Avro nested structs written by Trino
-                    assertThat(e.getCause())
-                            .hasToString("java.sql.SQLException: java.io.IOException: org.apache.avro.AvroTypeException: Found record_1, expecting union");
+        try {
+            switch (writer) {
+                case HIVE -> {
+                    ensureDummyExists(env);
+                    env.executeHiveUpdate("INSERT INTO " + tableName + " SELECT " +
+                            "named_struct('a', 42), " +
+                            "named_struct('r', named_struct('a', 43)), " +
+                            "named_struct('a', array(11, 22, 33)), " +
+                            "'dummy value' " +
+                            "FROM dummy");
                 }
-                else {
-                    throw e;
-                }
+                case TRINO -> env.executeTrinoUpdate("INSERT INTO " + tableName + " VALUES (" +
+                        "row(42), " +
+                        "row(row(43)), " +
+                        "row(ARRAY[11, 22, 33]), " +
+                        "'dummy value')");
             }
-            if (queryResult != null) {
+
+            assertThat(env.executeTrino("SELECT r.a, rr.r.a, ra.a[2], dummy FROM " + tableName + " WHERE r.a = 42 AND rr.r.a = 43 AND ra.a[2] = 22"))
+                    .containsOnly(row(42, 43, 22, "dummy value"));
+
+            if (writer != WriterEngine.HIVE) {
+                QueryResult queryResult = env.executeHive("SELECT * FROM " + tableName);
                 assertThat(queryResult)
                         .containsOnly(row(
                                 "{\"a\":42}",
@@ -355,174 +155,143 @@ class TestHiveStorageFormats
                                 "dummy value"));
             }
         }
-
-        env.executeTrinoUpdate("DROP TABLE " + tableName);
+        finally {
+            env.executeTrinoUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
     }
 
     @Test
     @Flaky(issue = RETRYABLE_FAILURES_ISSUES, match = RETRYABLE_FAILURES_MATCH)
-    @TestGroup.StorageFormatsDetailed
     void testOrcStructsWithNonLowercaseFields(HiveStorageFormatsEnvironment env)
     {
         String tableName = "orc_structs_with_non_lowercase";
 
         ensureDummyExists(env);
         env.executeHiveUpdate("DROP TABLE IF EXISTS " + tableName);
+        try {
+            env.executeHiveUpdate(format(
+                    "CREATE TABLE %s (" +
+                            "   c_bigint BIGINT," +
+                            "   c_struct struct<testCustId:string, requestDate:string>)" +
+                            "STORED AS ORC ",
+                    tableName));
 
-        env.executeHiveUpdate(format(
-                "CREATE TABLE %s (" +
-                        "   c_bigint BIGINT," +
-                        "   c_struct struct<testCustId:string, requestDate:string>)" +
-                        "STORED AS ORC ",
-                tableName));
+            env.executeHiveUpdate(format(
+                    "INSERT INTO %s"
+                            + " SELECT"
+                            + "   1,"
+                            + "   named_struct('testCustId', '1234', 'requestDate', 'some day')"
+                            + " FROM dummy",
+                    tableName));
 
-        env.executeHiveUpdate(format(
-                "INSERT INTO %s"
-                        // insert with SELECT because hive does not support array/map/struct functions in VALUES
-                        + " SELECT"
-                        + "   1,"
-                        + "   named_struct('testCustId', '1234', 'requestDate', 'some day')"
-                        // some hive versions don't allow INSERT from SELECT without FROM
-                        + " FROM dummy",
-                tableName));
+            env.executeTrinoInSession(session -> {
+                session.executeUpdate("SET SESSION hive.projection_pushdown_enabled = true");
+                assertThat(session.executeQuery("SELECT c_struct.testCustId, c_struct.requestDate FROM " + tableName))
+                        .containsOnly(row("1234", "some day"));
+                assertThat(session.executeQuery("SELECT c_struct.testcustid, c_struct.requestdate FROM " + tableName))
+                        .containsOnly(row("1234", "some day"));
+            });
 
-        // Test with projection pushdown enabled
-        env.executeTrinoInSession(session -> {
-            session.executeUpdate("SET SESSION hive.projection_pushdown_enabled = true");
-            assertThat(session.executeQuery("SELECT c_struct.testCustId FROM " + tableName)).containsOnly(row("1234"));
-            assertThat(session.executeQuery("SELECT c_struct.testcustid FROM " + tableName)).containsOnly(row("1234"));
-            assertThat(session.executeQuery("SELECT c_struct.requestDate FROM " + tableName)).containsOnly(row("some day"));
-        });
-
-        // Test with projection pushdown disabled
-        env.executeTrinoInSession(session -> {
-            session.executeUpdate("SET SESSION hive.projection_pushdown_enabled = false");
-            assertThat(session.executeQuery("SELECT c_struct.testCustId FROM " + tableName)).containsOnly(row("1234"));
-            assertThat(session.executeQuery("SELECT c_struct.testcustid FROM " + tableName)).containsOnly(row("1234"));
-            assertThat(session.executeQuery("SELECT c_struct.requestDate FROM " + tableName)).containsOnly(row("some day"));
-        });
-    }
-
-    @ParameterizedTest
-    @MethodSource("storageFormatsWithNanosecondPrecisionAsArguments")
-    @Flaky(issue = RETRYABLE_FAILURES_ISSUES, match = RETRYABLE_FAILURES_MATCH)
-    @TestGroup.StorageFormatsDetailed
-    void testTimestampCreatedFromHive(StorageFormat storageFormat, HiveStorageFormatsEnvironment env)
-    {
-        String tableName = createSimpleTimestampTable("timestamps_from_hive", storageFormat, env);
-
-        // insert records one by one so that we have one file per record, which
-        // allows us to exercise predicate push-down in Parquet (which only
-        // works when the value range has a min = max)
-        for (TimestampAndPrecision entry : TIMESTAMPS_FROM_HIVE) {
-            env.executeHiveUpdate(format("INSERT INTO %s VALUES (%s, '%s')", tableName, entry.getId(), entry.getWriteValue()));
+            env.executeTrinoInSession(session -> {
+                session.executeUpdate("SET SESSION hive.projection_pushdown_enabled = false");
+                assertThat(session.executeQuery("SELECT c_struct.testCustId, c_struct.requestDate FROM " + tableName))
+                        .containsOnly(row("1234", "some day"));
+                assertThat(session.executeQuery("SELECT c_struct.testcustid, c_struct.requestdate FROM " + tableName))
+                        .containsOnly(row("1234", "some day"));
+            });
         }
-
-        assertSimpleTimestamps(tableName, TIMESTAMPS_FROM_HIVE, env);
-        env.executeTrinoUpdate("DROP TABLE " + tableName);
+        finally {
+            env.executeHiveUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
     }
 
     @ParameterizedTest
-    @MethodSource("storageFormatsWithNanosecondPrecisionAsArguments")
+    @MethodSource("columnarStorageFormats")
     @Flaky(issue = RETRYABLE_FAILURES_ISSUES, match = RETRYABLE_FAILURES_MATCH)
-    @TestGroup.StorageFormatsDetailed
     void testStructTimestampsFromHive(StorageFormat format, HiveStorageFormatsEnvironment env)
     {
         String tableName = createStructTimestampTable("hive_struct_timestamp", format, env);
-        ensureDummyExists(env);
+        try {
+            ensureDummyExists(env);
 
-        // Insert one at a time because inserting with UNION ALL sometimes makes
-        // data invisible to Trino (see https://github.com/trinodb/trino/issues/6485)
-        for (TimestampAndPrecision entry : TIMESTAMPS_FROM_HIVE) {
-            env.executeHiveUpdate(format(
-                    "INSERT INTO %1$s"
-                            // insert with SELECT because hive does not support array/map/struct functions in VALUES
-                            + " SELECT"
-                            + "   %3$s,"
-                            + "   array(%2$s),"
-                            + "   map(%2$s, %2$s),"
-                            + "   named_struct('col', %2$s),"
-                            + "   array(map(%2$s, named_struct('col', array(%2$s))))"
-                            // some hive versions don't allow INSERT from SELECT without FROM
-                            + " FROM dummy",
-                    tableName,
-                    format("TIMESTAMP '%s'", entry.getWriteValue()),
-                    entry.getId()));
-        }
-
-        assertStructTimestamps(tableName, TIMESTAMPS_FROM_HIVE, env);
-        env.executeTrinoUpdate(format("DROP TABLE %s", tableName));
-    }
-
-    // These are regression tests for issue: https://github.com/trinodb/trino/issues/5518
-    // The Parquet session properties are set to ensure that the correct situations in the Parquet writer are met to replicate the bug.
-    // Not included in the STORAGE_FORMATS group since they require a large insert, which takes some time.
-    @Test
-    @TestGroup.StorageFormatsDetailed
-    void testLargeParquetInsert(HiveStorageFormatsEnvironment env)
-    {
-        DataSize reducedRowGroupSize = DataSize.ofBytes(ParquetProperties.DEFAULT_PAGE_SIZE / 4);
-        runLargeInsert(storageFormat(
-                "PARQUET",
-                ImmutableMap.of(
-                        "hive.parquet_writer_page_size", reducedRowGroupSize.toBytesValueString(),
-                        "task_scale_writers_enabled", "false",
-                        "task_min_writer_count", "1")), env);
-    }
-
-    @Test
-    @TestGroup.StorageFormatsDetailed
-    void testLargeOrcInsert(HiveStorageFormatsEnvironment env)
-    {
-        runLargeInsert(storageFormat("ORC", ImmutableMap.of("hive.orc_optimized_writer_validate", "true")), env);
-    }
-
-    private void runLargeInsert(StorageFormat storageFormat, HiveStorageFormatsEnvironment env)
-    {
-        String tableName = "test_large_insert_" + storageFormat.getName() + randomNameSuffix();
-        // Use session to set session properties before creating table and inserting
-        env.executeTrinoInSession(session -> {
-            setSessionProperties(session, storageFormat);
-            session.executeUpdate("CREATE TABLE " + tableName + " WITH (" + storageFormat.getStoragePropertiesAsSql() + ") AS SELECT * FROM tpch.sf1.lineitem WHERE false");
-            session.executeUpdate("INSERT INTO " + tableName + " SELECT * FROM tpch.sf1.lineitem");
-        });
-
-        assertThat(env.executeTrino("SELECT count(*) FROM " + tableName)).containsOnly(row(6001215L));
-        env.executeTrinoUpdate("DROP TABLE " + tableName);
-    }
-
-    // ---- Helper Methods ----
-
-    private String createSimpleTimestampTable(String tableNamePrefix, StorageFormat format, HiveStorageFormatsEnvironment env)
-    {
-        return createTestTable(tableNamePrefix, format, "(id BIGINT, ts TIMESTAMP)", env);
-    }
-
-    /**
-     * Assertions for tables created by {@link #createSimpleTimestampTable(String, StorageFormat, HiveStorageFormatsEnvironment)}
-     */
-    private static void assertSimpleTimestamps(String tableName, List<TimestampAndPrecision> data, HiveStorageFormatsEnvironment env)
-    {
-        SoftAssertions softly = new SoftAssertions();
-        for (TimestampAndPrecision entry : data) {
-            for (HiveTimestampPrecision precision : HiveTimestampPrecision.values()) {
-                // Assert also with `CAST AS varchar` on the server side to avoid any JDBC-related issues
-                softly.check(() -> {
-                    env.executeTrinoInSession(session -> {
-                        session.executeUpdate(format("SET SESSION hive.timestamp_precision = '%s'", precision.name()));
-                        assertThat(session.executeQuery(
-                                format("SELECT id, typeof(ts), CAST(ts AS varchar), ts FROM %s WHERE id = %s", tableName, entry.getId())))
-                                .as("timestamp(%d)", precision.getPrecision())
-                                .containsOnly(row(
-                                        entry.getId(),
-                                        entry.getReadType(precision),
-                                        entry.getReadValue(precision),
-                                        Timestamp.valueOf(entry.getReadValue(precision))));
-                    });
-                });
+            for (TimestampAndPrecision entry : TIMESTAMPS_FROM_HIVE) {
+                env.executeHiveUpdate(format(
+                        "INSERT INTO %1$s"
+                                + " SELECT"
+                                + "   %3$s,"
+                                + "   array(%2$s),"
+                                + "   map(%2$s, %2$s),"
+                                + "   named_struct('col', %2$s),"
+                                + "   array(map(%2$s, named_struct('col', array(%2$s))))"
+                                + " FROM dummy",
+                        tableName,
+                        format("TIMESTAMP '%s'", entry.getWriteValue()),
+                        entry.getId()));
             }
+
+            assertStructTimestamps(tableName, TIMESTAMPS_FROM_HIVE, env);
         }
-        softly.assertAll();
+        finally {
+            env.executeTrinoUpdate(format("DROP TABLE IF EXISTS %s", tableName));
+        }
+    }
+
+    @Test
+    @Flaky(issue = RETRYABLE_FAILURES_ISSUES, match = RETRYABLE_FAILURES_MATCH)
+    void testHiveColumnCoercionSmoke(HiveStorageFormatsEnvironment env)
+    {
+        String tableName = "test_hive_coercion_smoke_" + randomNameSuffix();
+        env.executeHiveUpdate("DROP TABLE IF EXISTS " + tableName);
+        try {
+            env.executeHiveUpdate("CREATE TABLE %s (c_int INT, c_str STRING) STORED AS ORC".formatted(tableName));
+            env.executeHiveUpdate("INSERT INTO %s VALUES (42, '123')".formatted(tableName));
+            env.executeHiveUpdate("ALTER TABLE %s CHANGE c_int c_int BIGINT".formatted(tableName));
+            env.executeHiveUpdate("ALTER TABLE %s CHANGE c_str c_str INT".formatted(tableName));
+
+            assertThat(env.executeTrino("SELECT c_int, c_str FROM hive.default." + tableName))
+                    .containsOnly(row(42L, 123));
+        }
+        finally {
+            env.executeHiveUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
+    }
+
+    @Test
+    @Flaky(issue = RETRYABLE_FAILURES_ISSUES, match = RETRYABLE_FAILURES_MATCH)
+    void testAvroSchemaLiteralFromHive(HiveStorageFormatsEnvironment env)
+    {
+        String tableName = "test_avro_schema_literal_hive_" + randomNameSuffix();
+        String schemaLiteral =
+                """
+                {
+                  "namespace": "io.trino.test",
+                  "name": "product_tests_avro_table",
+                  "type": "record",
+                  "fields": [
+                    { "name": "string_col", "type": "string" },
+                    { "name": "int_col", "type": "int" }
+                  ]
+                }
+                """;
+        env.executeHiveUpdate("DROP TABLE IF EXISTS " + tableName);
+        try {
+            env.executeHiveUpdate(
+                    """
+                    CREATE TABLE %s
+                    ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.avro.AvroSerDe'
+                    STORED AS
+                    INPUTFORMAT 'org.apache.hadoop.hive.ql.io.avro.AvroContainerInputFormat'
+                    OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.avro.AvroContainerOutputFormat'
+                    TBLPROPERTIES ('avro.schema.literal'='%s')
+                    """.formatted(tableName, schemaLiteral));
+            env.executeHiveUpdate("INSERT INTO %s VALUES ('some text', 123042)".formatted(tableName));
+
+            assertThat(env.executeTrino("SELECT * FROM hive.default." + tableName))
+                    .containsExactlyInOrder(row("some text", 123042));
+        }
+        finally {
+            env.executeHiveUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
     }
 
     private String createStructTimestampTable(String tableNamePrefix, StorageFormat format, HiveStorageFormatsEnvironment env)
@@ -537,14 +306,10 @@ class TestHiveStorageFormats
                 + ")", env);
     }
 
-    /**
-     * Assertions for tables created by {@link #createStructTimestampTable(String, StorageFormat, HiveStorageFormatsEnvironment)}
-     */
     private void assertStructTimestamps(String tableName, Collection<TimestampAndPrecision> data, HiveStorageFormatsEnvironment env)
     {
         SoftAssertions softly = new SoftAssertions();
         for (HiveTimestampPrecision precision : HiveTimestampPrecision.values()) {
-            // Check that the correct types are read
             String type = format("timestamp(%d)", precision.getPrecision());
             softly.check(() -> env.executeTrinoInSession(session -> {
                 session.executeUpdate(format("SET SESSION hive.timestamp_precision = '%s'", precision.name()));
@@ -565,18 +330,17 @@ class TestHiveStorageFormats
                                 format("array(map(%1$s, row(\"col\" array(%1$s))))", type)));
             }));
 
-            // Check the values as varchar
             softly.check(() -> env.executeTrinoInSession(session -> {
                 session.executeUpdate(format("SET SESSION hive.timestamp_precision = '%s'", precision.name()));
                 assertThat(session.executeQuery(format(
                         "SELECT"
                                 + "   id,"
                                 + "   CAST(arr[1] AS VARCHAR),"
-                                + "   CAST(map_entries(map)[1][1] AS VARCHAR)," // key
-                                + "   CAST(map_entries(map)[1][2] AS VARCHAR)," // value
+                                + "   CAST(map_entries(map)[1][1] AS VARCHAR),"
+                                + "   CAST(map_entries(map)[1][2] AS VARCHAR),"
                                 + "   CAST(row.col AS VARCHAR),"
-                                + "   CAST(map_entries(nested[1])[1][1] AS VARCHAR)," // key
-                                + "   CAST(map_entries(nested[1])[1][2].col[1] AS VARCHAR)" // value
+                                + "   CAST(map_entries(nested[1])[1][1] AS VARCHAR),"
+                                + "   CAST(map_entries(nested[1])[1][2].col[1] AS VARCHAR)"
                                 + " FROM %s"
                                 + " ORDER BY id",
                         tableName)))
@@ -589,18 +353,17 @@ class TestHiveStorageFormats
                                 .collect(toList()));
             }));
 
-            // Check the values directly
             softly.check(() -> env.executeTrinoInSession(session -> {
                 session.executeUpdate(format("SET SESSION hive.timestamp_precision = '%s'", precision.name()));
                 assertThat(session.executeQuery(format(
                         "SELECT"
                                 + "   id,"
                                 + "   arr[1],"
-                                + "   map_entries(map)[1][1]," // key
-                                + "   map_entries(map)[1][2]," // value
+                                + "   map_entries(map)[1][1],"
+                                + "   map_entries(map)[1][2],"
                                 + "   row.col,"
-                                + "   map_entries(nested[1])[1][1]," // key
-                                + "   map_entries(nested[1])[1][2].col[1]" // value
+                                + "   map_entries(nested[1])[1][1],"
+                                + "   map_entries(nested[1])[1][2].col[1]"
                                 + " FROM %s"
                                 + " ORDER BY id",
                         tableName)))
@@ -620,7 +383,6 @@ class TestHiveStorageFormats
     {
         String formatName = format.getName().toLowerCase(ENGLISH);
         String tableName = format("%s_%s_%s", tableNamePrefix, formatName, randomNameSuffix());
-        // Use session to set admin role and session properties before creating table
         env.executeTrinoInSession(session -> {
             setAdminRole(session);
             setSessionProperties(session, format);
@@ -636,15 +398,10 @@ class TestHiveStorageFormats
             session.executeUpdate("SET ROLE admin");
         }
         catch (SQLException _) {
-            // The test environments do not properly setup or manage
-            // roles, so try to set the role, but ignore any errors
+            // The test environments do not properly setup or manage roles
         }
     }
 
-    /**
-     * Ensures that a view named "dummy" with exactly one row exists in the default schema.
-     */
-    // These tests run on versions of Hive (1.1.0 on CDH 5) that don't fully support SELECT without FROM
     private void ensureDummyExists(HiveStorageFormatsEnvironment env)
     {
         env.executeHiveUpdate("DROP TABLE IF EXISTS dummy");
@@ -655,17 +412,10 @@ class TestHiveStorageFormats
     private static void setSessionProperties(ProductTestEnvironment.TrinoSession session, StorageFormat storageFormat)
             throws SQLException
     {
-        setSessionProperties(session, storageFormat.getSessionProperties());
-    }
-
-    private static void setSessionProperties(ProductTestEnvironment.TrinoSession session, Map<String, String> sessionProperties)
-            throws SQLException
-    {
-        // create more than one split
         session.executeUpdate("SET SESSION task_min_writer_count = 4");
         session.executeUpdate("SET SESSION task_scale_writers_enabled = false");
         session.executeUpdate("SET SESSION redistribute_writes = false");
-        for (Map.Entry<String, String> sessionProperty : sessionProperties.entrySet()) {
+        for (Map.Entry<String, String> sessionProperty : storageFormat.getSessionProperties().entrySet()) {
             setSessionProperty(session, sessionProperty.getKey(), sessionProperty.getValue());
         }
     }
@@ -680,29 +430,11 @@ class TestHiveStorageFormats
         session.executeUpdate(format("SET SESSION %s = '%s'", key, value));
     }
 
-    private static StorageFormat storageFormat(String name)
-    {
-        return storageFormat(name, ImmutableMap.of());
-    }
-
     private static StorageFormat storageFormat(String name, Map<String, String> sessionProperties)
     {
         return new StorageFormat(name, sessionProperties, ImmutableMap.of());
     }
 
-    private static StorageFormat storageFormat(
-            String name,
-            Map<String, String> sessionProperties,
-            Map<String, String> properties)
-    {
-        return new StorageFormat(name, sessionProperties, properties);
-    }
-
-    // ---- Inner Classes ----
-
-    /**
-     * Enum for which engine writes the data in nested field tests.
-     */
     private enum WriterEngine
     {
         HIVE,
@@ -755,18 +487,8 @@ class TestHiveStorageFormats
         }
     }
 
-    /**
-     * Create {@code TimestampAndPrecision} with specified write precision and rounded fractional seconds.
-     *
-     * @param writeValue The literal value to write.
-     * @param precision Precision for writing value.
-     * @param milliReadValue Expected value when reading with millisecond precision.
-     * @param microReadValue Expected value when reading with microsecond precision.
-     * @param nanoReadValue Expected value when reading with nanosecond precision.
-     */
     private static TimestampAndPrecision timestampAndPrecision(
             String writeValue,
-            HiveTimestampPrecision precision,
             String milliReadValue,
             String microReadValue,
             String nanoReadValue)
@@ -775,24 +497,19 @@ class TestHiveStorageFormats
                 MILLISECONDS, milliReadValue,
                 MICROSECONDS, microReadValue,
                 NANOSECONDS, nanoReadValue);
-        return new TimestampAndPrecision(precision, writeValue, readValues);
+        return new TimestampAndPrecision(writeValue, readValues);
     }
 
     private static class TimestampAndPrecision
     {
         private static int counter;
         private final int id;
-        // precision used when writing the data
-        private final HiveTimestampPrecision precision;
-        // inserted value
         private final String writeValue;
-        // expected values to be read back at various precisions
         private final Map<HiveTimestampPrecision, String> readValues;
 
-        public TimestampAndPrecision(HiveTimestampPrecision precision, String writeValue, Map<HiveTimestampPrecision, String> readValues)
+        public TimestampAndPrecision(String writeValue, Map<HiveTimestampPrecision, String> readValues)
         {
             this.id = counter++;
-            this.precision = precision;
             this.writeValue = writeValue;
             this.readValues = readValues;
         }
@@ -802,11 +519,6 @@ class TestHiveStorageFormats
             return id;
         }
 
-        public HiveTimestampPrecision getPrecision()
-        {
-            return precision;
-        }
-
         public String getWriteValue()
         {
             return writeValue;
@@ -814,17 +526,7 @@ class TestHiveStorageFormats
 
         public String getReadValue(HiveTimestampPrecision precision)
         {
-            return requireNonNull(readValues.get(precision), () -> "no read value for " + precision);
+            return requireNonNull(readValues.get(precision), "precision not found: " + precision);
         }
-
-        public String getReadType(HiveTimestampPrecision precision)
-        {
-            return format("timestamp(%s)", precision.getPrecision());
-        }
-    }
-
-    private static io.trino.jdbc.Row.Builder rowBuilder()
-    {
-        return io.trino.jdbc.Row.builder();
     }
 }

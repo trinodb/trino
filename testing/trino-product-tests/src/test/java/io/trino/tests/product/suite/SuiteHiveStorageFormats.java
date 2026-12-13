@@ -33,8 +33,6 @@ public final class SuiteHiveStorageFormats
 
         results.add(SuiteRunner.forEnvironment(HiveStorageFormatsEnvironment.class)
                 .includeTag(TestGroup.StorageFormats.class)
-                .excludeTag(TestGroup.StorageFormatsDetailed.class)
-                .excludeTag(TestGroup.HiveCompression.class)
                 .run());
 
         SuiteRunner.printSummary(results);

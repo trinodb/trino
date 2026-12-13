@@ -13,18 +13,36 @@
  */
 package io.trino.plugin.hive;
 
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.io.Resources;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.metastore.Column;
+import io.trino.metastore.HiveMetastore;
+import io.trino.metastore.HiveMetastoreFactory;
+import io.trino.metastore.HiveType;
+import io.trino.metastore.PrincipalPrivileges;
+import io.trino.metastore.Storage;
+import io.trino.metastore.StorageFormat;
+import io.trino.metastore.Table;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
 
+import java.io.OutputStream;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 
 import static io.trino.plugin.hive.TestingHiveUtils.getConnectorService;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.lang.String.format;
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestHiveConnectorTest
         extends BaseHiveConnectorTest
@@ -60,6 +78,75 @@ public class TestHiveConnectorTest
         }
         finally {
             assertUpdate("DROP TABLE " + table);
+        }
+    }
+
+    @Test
+    public void testAvroSchemaLiteral()
+    {
+        String table = "test_avro_schema_literal_" + randomNameSuffix();
+        String schemaLiteral =
+                """
+                {
+                  "namespace": "io.trino.test",
+                  "name": "avro_literal_table",
+                  "type": "record",
+                  "fields": [
+                    { "name": "string_col", "type": "string" },
+                    { "name": "int_col", "type": "int" }
+                  ]
+                }
+                """;
+
+        assertUpdate("CREATE TABLE %s (string_col varchar, int_col int) WITH (format = 'AVRO', avro_schema_literal = '%s')".formatted(table, schemaLiteral));
+        try {
+            assertUpdate("INSERT INTO %s VALUES ('some text', 123042)".formatted(table), 1);
+            assertQuery("SELECT string_col, int_col FROM " + table, "VALUES ('some text', 123042)");
+        }
+        finally {
+            assertUpdate("DROP TABLE " + table);
+        }
+    }
+
+    @Test
+    public void testAvroInvalidUnionDefaults()
+            throws Exception
+    {
+        String table = "test_avro_invalid_union_default_" + randomNameSuffix();
+        TrinoFileSystem fileSystem = getConnectorService(getQueryRunner(), TrinoFileSystemFactory.class)
+                .create(ConnectorIdentity.ofUser("test"));
+        Location tempDir = Location.of("local:///temp_" + UUID.randomUUID());
+        Location tableDir = tempDir.appendPath("data");
+        Location schemaLocation = tempDir.appendPath("invalid_default.avsc");
+        fileSystem.createDirectory(tableDir);
+        try {
+            try (OutputStream out = fileSystem.newOutputFile(tableDir.appendPath("data.avro")).create()) {
+                Resources.copy(Resources.getResource("avro/invalid_default.avro"), out);
+            }
+            try (OutputStream out = fileSystem.newOutputFile(schemaLocation).create()) {
+                Resources.copy(Resources.getResource("avro/invalid_default.avsc"), out);
+            }
+
+            assertUpdate(
+                    """
+                    CREATE TABLE %s (valid varchar, invalid varchar)
+                    WITH (
+                        format = 'AVRO',
+                        avro_schema_url = '%s',
+                        external_location = '%s'
+                    )
+                    """.formatted(table, schemaLocation, tableDir));
+            try {
+                assertQuery(
+                        "SELECT valid, invalid FROM " + table,
+                        "VALUES ('valid', 'invalid'), (NULL, NULL)");
+            }
+            finally {
+                assertUpdate("DROP TABLE " + table);
+            }
+        }
+        finally {
+            fileSystem.deleteDirectory(tempDir);
         }
     }
 
@@ -124,6 +211,151 @@ public class TestHiveConnectorTest
             assertUpdate("DROP TABLE IF EXISTS " + unpartitionedTable);
             assertUpdate("DROP TABLE IF EXISTS " + tableName);
             fileSystem.deleteDirectory(tempDir);
+        }
+    }
+
+    @Test
+    public void testSymlinkTextInputFormat()
+            throws Exception
+    {
+        HiveMetastore metastore = getConnectorService(getDistributedQueryRunner(), HiveMetastoreFactory.class)
+                .createMetastore(Optional.empty());
+        TrinoFileSystem fileSystem = getConnectorService(getQueryRunner(), TrinoFileSystemFactory.class)
+                .create(ConnectorIdentity.ofUser("test"));
+        String schema = getSession().getSchema().orElseThrow();
+        Location tempDir = Location.of("local:///temp_symlink_" + UUID.randomUUID());
+
+        String textSymlinkTable = "test_symlink_text_" + randomNameSuffix();
+        String parquetSourceTable = "test_symlink_parquet_src_" + randomNameSuffix();
+        String parquetSymlinkTable = "test_symlink_parquet_" + randomNameSuffix();
+        try {
+            // Unpartitioned TEXTFILE symlink table pointing to two files, ignoring hidden _SUCCESS file
+            Location dataDir = tempDir.appendPath("text_data");
+            Location symlinkDir = tempDir.appendPath("text_symlink");
+            fileSystem.createDirectory(dataDir);
+            fileSystem.createDirectory(symlinkDir);
+            Location file1 = dataDir.appendPath("part1.txt");
+            Location file2 = dataDir.appendPath("part2.txt");
+            try (OutputStream out = fileSystem.newOutputFile(file1).create()) {
+                out.write("1\u0001alpha\n2\u0001beta\n".getBytes(UTF_8));
+            }
+            try (OutputStream out = fileSystem.newOutputFile(file2).create()) {
+                out.write("3\u0001gamma\n".getBytes(UTF_8));
+            }
+            try (OutputStream out = fileSystem.newOutputFile(symlinkDir.appendPath("manifest.txt")).create()) {
+                out.write((file1 + "\n" + file2 + "\n").getBytes(UTF_8));
+            }
+            try (OutputStream out = fileSystem.newOutputFile(symlinkDir.appendPath("_SUCCESS")).create()) {
+                out.write("invalid_location_must_be_ignored\n".getBytes(UTF_8));
+            }
+
+            StorageFormat textSymlinkFormat = StorageFormat.create(
+                    HiveStorageFormat.TEXTFILE.getSerde(),
+                    "org.apache.hadoop.hive.ql.io.SymlinkTextInputFormat",
+                    HiveStorageFormat.TEXTFILE.getOutputFormat());
+            metastore.createTable(
+                    new Table(
+                            schema,
+                            textSymlinkTable,
+                            Optional.of("hive"),
+                            "EXTERNAL_TABLE",
+                            new Storage(textSymlinkFormat, Optional.of(symlinkDir.toString()), Optional.empty(), false, ImmutableMap.of()),
+                            List.of(
+                                    new Column("id", HiveType.HIVE_INT, Optional.empty(), Map.of()),
+                                    new Column("val", HiveType.HIVE_STRING, Optional.empty(), Map.of())),
+                            List.of(),
+                            ImmutableMap.of("EXTERNAL", "TRUE"),
+                            Optional.empty(),
+                            Optional.empty(),
+                            OptionalLong.empty()),
+                    PrincipalPrivileges.fromHivePrivilegeInfos(ImmutableSet.of()));
+
+            assertQuery("SELECT id, val FROM " + textSymlinkTable, "VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma')");
+
+            // Parquet symlink table pointing to a Trino-written Parquet file
+            Location parquetSymlinkDir = tempDir.appendPath("parquet_symlink");
+            fileSystem.createDirectory(parquetSymlinkDir);
+            assertUpdate(format("CREATE TABLE %s (id int, val varchar) WITH (format = 'PARQUET')", parquetSourceTable));
+            assertUpdate(format("INSERT INTO %s VALUES (10, 'ten'), (20, 'twenty')", parquetSourceTable), 2);
+            Location parquetDir = Location.of(metastore.getTable(schema, parquetSourceTable).orElseThrow().getStorage().getLocation());
+            Location parquetFile = null;
+            var parquetFiles = fileSystem.listFiles(parquetDir);
+            while (parquetFiles.hasNext()) {
+                Location candidate = parquetFiles.next().location();
+                if (!candidate.fileName().startsWith(".") && !candidate.fileName().startsWith("_")) {
+                    parquetFile = candidate;
+                    break;
+                }
+            }
+            assertThat(parquetFile).isNotNull();
+            try (OutputStream out = fileSystem.newOutputFile(parquetSymlinkDir.appendPath("manifest")).create()) {
+                out.write((parquetFile + "\n").getBytes(UTF_8));
+            }
+
+            StorageFormat parquetSymlinkFormat = StorageFormat.create(
+                    HiveStorageFormat.PARQUET.getSerde(),
+                    "org.apache.hadoop.hive.ql.io.SymlinkTextInputFormat",
+                    HiveStorageFormat.PARQUET.getOutputFormat());
+            metastore.createTable(
+                    new Table(
+                            schema,
+                            parquetSymlinkTable,
+                            Optional.of("hive"),
+                            "EXTERNAL_TABLE",
+                            new Storage(parquetSymlinkFormat, Optional.of(parquetSymlinkDir.toString()), Optional.empty(), false, ImmutableMap.of()),
+                            List.of(
+                                    new Column("id", HiveType.HIVE_INT, Optional.empty(), Map.of()),
+                                    new Column("val", HiveType.HIVE_STRING, Optional.empty(), Map.of())),
+                            List.of(),
+                            ImmutableMap.of("EXTERNAL", "TRUE"),
+                            Optional.empty(),
+                            Optional.empty(),
+                            OptionalLong.empty()),
+                    PrincipalPrivileges.fromHivePrivilegeInfos(ImmutableSet.of()));
+
+            assertQuery("SELECT id, val FROM " + parquetSymlinkTable, "VALUES (10, 'ten'), (20, 'twenty')");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + parquetSymlinkTable);
+            assertUpdate("DROP TABLE IF EXISTS " + parquetSourceTable);
+            assertUpdate("DROP TABLE IF EXISTS " + textSymlinkTable);
+            fileSystem.deleteDirectory(tempDir);
+        }
+    }
+
+    @Test
+    public void testQueryDeltaLakeTableRejected()
+    {
+        HiveMetastore metastore = getConnectorService(getDistributedQueryRunner(), HiveMetastoreFactory.class)
+                .createMetastore(Optional.empty());
+        String schema = getSession().getSchema().orElseThrow();
+        String tableName = "test_delta_table_rejected_" + randomNameSuffix();
+        metastore.createTable(
+                new Table(
+                        schema,
+                        tableName,
+                        Optional.of("hive"),
+                        "MANAGED_TABLE",
+                        new Storage(
+                                HiveStorageFormat.PARQUET.toStorageFormat(),
+                                Optional.of("local:///hive/" + schema + "/" + tableName),
+                                Optional.empty(),
+                                false,
+                                ImmutableMap.of()),
+                        List.of(new Column("id", HiveType.HIVE_INT, Optional.empty(), Map.of())),
+                        List.of(),
+                        ImmutableMap.of("spark.sql.sources.provider", "DELTA"),
+                        Optional.empty(),
+                        Optional.empty(),
+                        OptionalLong.empty()),
+                PrincipalPrivileges.fromHivePrivilegeInfos(ImmutableSet.of()));
+        try {
+            assertQueryFails(
+                    "SELECT * FROM " + tableName,
+                    format("Cannot query Delta Lake table '%s\\.%s'", schema, tableName));
+        }
+        finally {
+            metastore.dropTable(schema, tableName, false);
         }
     }
 }

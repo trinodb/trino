@@ -20,7 +20,6 @@ import io.trino.testing.containers.environment.ProductTestEnvironment;
 import io.trino.testing.containers.environment.QueryResult;
 import org.intellij.lang.annotations.Language;
 import org.testcontainers.containers.Network;
-import org.testcontainers.images.builder.Transferable;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -163,14 +162,6 @@ public class HiveStorageFormatsEnvironment
     public HdfsClient createHdfsClient()
     {
         return hadoop.createHdfsClient();
-    }
-
-    public void copyFileToContainers(String path, String contents)
-    {
-        hadoop.copyFileToContainer(Transferable.of(contents), path);
-        trinoCluster.getCoordinator().copyFileToContainer(Transferable.of(contents), path);
-        trinoCluster.getWorkers().forEach(worker ->
-                worker.copyFileToContainer(Transferable.of(contents), path));
     }
 
     /**

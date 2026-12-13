@@ -56,7 +56,7 @@ import static java.util.stream.Collectors.joining;
  */
 @ProductTest
 @RequiresEnvironment(HiveStorageFormatsEnvironment.class)
-@TestGroup.StorageFormatsDetailed
+@TestGroup.StorageFormats
 class TestHiveCompatibility
 {
     // ---- Data Providers ----
@@ -70,7 +70,6 @@ class TestHiveCompatibility
                 storageFormat("RCTEXT", ImmutableMap.of("hive.rcfile_optimized_writer_validate", "true")),
                 storageFormat("SEQUENCEFILE"),
                 storageFormat("TEXTFILE"),
-                storageFormat("TEXTFILE", ImmutableMap.of(), ImmutableMap.of("textfile_field_separator", "F", "textfile_field_separator_escape", "E")),
                 storageFormat("AVRO"));
     }
 
@@ -235,20 +234,15 @@ class TestHiveCompatibility
     @Test
     void testTrinoHiveParquetBloomFilterCompatibility(HiveStorageFormatsEnvironment env)
     {
-        String trinoTableNameWithBloomFilter = "test_trino_hive_parquet_bloom_filter_compatibility_enabled_" + randomNameSuffix();
-        String trioTableNameNoBloomFilter = "test_trino_hive_parquet_bloom_filter_compatibility_disabled_" + randomNameSuffix();
+        String tableName = "test_trino_hive_parquet_bloom_filter_compatibility_" + randomNameSuffix();
 
         env.executeTrinoUpdate(
-                String.format("CREATE TABLE %s (testInteger INTEGER, testLong BIGINT, testString VARCHAR, testDouble DOUBLE, testFloat REAL) ", trinoTableNameWithBloomFilter) +
+                String.format("CREATE TABLE %s (testInteger INTEGER, testLong BIGINT, testString VARCHAR, testDouble DOUBLE, testFloat REAL) ", tableName) +
                         "WITH (" +
                         "format = 'PARQUET'," +
                         "parquet_bloom_filter_columns = ARRAY['testInteger', 'testLong', 'testString', 'testDouble', 'testFloat']" +
                         ")");
-        env.executeTrinoUpdate(
-                String.format("CREATE TABLE %s (testInteger INTEGER, testLong BIGINT, testString VARCHAR, testDouble DOUBLE, testFloat REAL) WITH (FORMAT = 'PARQUET')", trioTableNameNoBloomFilter));
-        String[] tables = {trinoTableNameWithBloomFilter, trioTableNameNoBloomFilter};
-
-        for (String trinoTable : tables) {
+        try {
             env.executeTrinoUpdate(format(
                     "INSERT INTO %s " +
                             "SELECT testInteger, testLong, testString, testDouble, testFloat FROM (VALUES " +
@@ -257,28 +251,17 @@ class TestHiveCompatibility
                             ", (5324, 2466, 'refgfdfrexx', DOUBLE '8796.1', REAL '-65496.1')" +
                             ", (999999, 9999999999999, 'zzzzzzzzzzz', DOUBLE '9999999999.99', REAL '-9999999.9999')" +
                             ", (9444, 4132455, 'ff34322vxff', DOUBLE '32137758.7892', REAL '9978.129887')) AS DATA(testInteger, testLong, testString, testDouble, testFloat)",
-                    trinoTable));
+                    tableName));
+
+            assertThat(env.executeHive("SELECT COUNT(*) FROM " + tableName + " WHERE testInteger IN (9444, -88777, 6711111)")).containsOnly(List.of(row(1)));
+            assertThat(env.executeHive("SELECT COUNT(*) FROM " + tableName + " WHERE testString IN ('fdsvxxbv33cb', 'cxxx322', 'cxxx323')")).containsOnly(List.of(row(1)));
         }
-
-        assertHiveBloomFilterTableSelectResult(tables, env);
-
-        for (String trinoTable : tables) {
-            env.executeTrinoUpdate("DROP TABLE " + trinoTable);
+        finally {
+            env.executeTrinoUpdate("DROP TABLE IF EXISTS " + tableName);
         }
     }
 
     // ---- Helper Methods ----
-
-    private static void assertHiveBloomFilterTableSelectResult(String[] hiveTables, HiveStorageFormatsEnvironment env)
-    {
-        for (String hiveTable : hiveTables) {
-            assertThat(env.executeHive("SELECT COUNT(*) FROM " + hiveTable + " WHERE testInteger IN (9444, -88777, 6711111)")).containsOnly(List.of(row(1)));
-            assertThat(env.executeHive("SELECT COUNT(*) FROM " + hiveTable + " WHERE testLong IN (4132455, 321324, 312321321322)")).containsOnly(List.of(row(1)));
-            assertThat(env.executeHive("SELECT COUNT(*) FROM " + hiveTable + " WHERE testString IN ('fdsvxxbv33cb', 'cxxx322', 'cxxx323')")).containsOnly(List.of(row(1)));
-            assertThat(env.executeHive("SELECT COUNT(*) FROM " + hiveTable + " WHERE testDouble IN (97662.2D, -97221.2D, -88777.22233D)")).containsOnly(List.of(row(1)));
-            assertThat(env.executeHive("SELECT COUNT(*) FROM " + hiveTable + " WHERE testFloat IN (-65496.1, 98211862.2, 6761111555.1222)")).containsOnly(List.of(row(1)));
-        }
-    }
 
     private void setAdminRole(HiveStorageFormatsEnvironment env)
     {

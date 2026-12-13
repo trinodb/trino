@@ -19,17 +19,23 @@ import io.trino.testing.services.junit.Flaky;
 import io.trino.tests.product.TestGroup;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.stream.Stream;
 
+import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
 import static io.trino.testing.containers.environment.Row.row;
 import static io.trino.tests.product.utils.HadoopTestUtils.RETRYABLE_FAILURES_ISSUES;
 import static io.trino.tests.product.utils.HadoopTestUtils.RETRYABLE_FAILURES_MATCH;
-import static java.lang.String.format;
+import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
 
 /**
  * Tests for Hive compression support.
@@ -37,9 +43,76 @@ import static org.assertj.core.api.Assertions.assertThat;
 @ProductTest
 @RequiresEnvironment(HiveStorageFormatsEnvironment.class)
 @TestGroup.StorageFormats
-@TestGroup.HiveCompression
 class TestHiveCompression
 {
+    @ParameterizedTest
+    @MethodSource("compressionCodecs")
+    void testCompressionCodecRoundTrip(String format, String codec, boolean verifyHiveRead, HiveStorageFormatsEnvironment env)
+    {
+        String table = "test_codec_" + format.toLowerCase(ENGLISH) + "_" + codec.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+        String tableName = "hive.default." + table;
+        try {
+            env.executeTrinoInSession(session -> {
+                session.executeUpdate("SET SESSION hive.compression_codec = '%s'".formatted(codec));
+                session.executeUpdate("CREATE TABLE %s WITH (format = '%s') AS SELECT nationkey, name FROM tpch.tiny.nation".formatted(tableName, format));
+            });
+            assertThat(env.executeTrino("SELECT count(*), sum(nationkey) FROM " + tableName))
+                    .containsExactlyInOrder(row(25L, 300L));
+            if (verifyHiveRead) {
+                assertThat(env.executeHive("SELECT count(*), sum(nationkey) FROM " + table))
+                        .containsExactlyInOrder(row(25L, 300L));
+            }
+        }
+        finally {
+            env.executeTrinoUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
+    }
+
+    private static Stream<Arguments> compressionCodecs()
+    {
+        return Stream.of(
+                arguments("ORC", "NONE", true),
+                arguments("ORC", "SNAPPY", true),
+                arguments("ORC", "LZ4", false),
+                arguments("ORC", "ZSTD", false),
+                arguments("ORC", "GZIP", true),
+                arguments("PARQUET", "SNAPPY", true),
+                arguments("PARQUET", "ZSTD", false),
+                arguments("PARQUET", "GZIP", true),
+                arguments("AVRO", "SNAPPY", true),
+                arguments("AVRO", "ZSTD", false),
+                arguments("AVRO", "GZIP", true),
+                arguments("TEXTFILE", "LZ4", false),
+                arguments("TEXTFILE", "SNAPPY", false),
+                arguments("TEXTFILE", "ZSTD", false),
+                arguments("TEXTFILE", "GZIP", true));
+    }
+
+    @Test
+    @Flaky(issue = RETRYABLE_FAILURES_ISSUES, match = RETRYABLE_FAILURES_MATCH)
+    void testReadSnappyParquetCreatedInHive(HiveStorageFormatsEnvironment env)
+    {
+        String sourceTable = "test_snappy_source_" + randomNameSuffix();
+        String targetTable = "test_snappy_parquet_hive_" + randomNameSuffix();
+        try {
+            env.executeTrinoUpdate("CREATE TABLE hive.default.%s AS SELECT nationkey, name FROM tpch.tiny.nation".formatted(sourceTable));
+            try (Connection conn = env.createHiveConnection();
+                    Statement stmt = conn.createStatement()) {
+                stmt.execute("SET parquet.compression=SNAPPY");
+                stmt.execute("CREATE TABLE %s STORED AS PARQUET AS SELECT nationkey, name FROM %s".formatted(targetTable, sourceTable));
+            }
+            catch (SQLException e) {
+                throw new RuntimeException("Failed to create Hive Snappy Parquet table", e);
+            }
+            assertThat(env.executeTrino("SELECT count(*), sum(nationkey) FROM hive.default." + targetTable))
+                    .containsExactlyInOrder(row(25L, 300L));
+        }
+        finally {
+            env.executeHiveUpdate("DROP TABLE IF EXISTS " + targetTable);
+            env.executeTrinoUpdate("DROP TABLE IF EXISTS hive.default." + sourceTable);
+        }
+    }
+
     @Test
     @Flaky(issue = RETRYABLE_FAILURES_ISSUES, match = RETRYABLE_FAILURES_MATCH)
     void testReadTextfileWithLzop(HiveStorageFormatsEnvironment env)
@@ -63,52 +136,6 @@ class TestHiveCompression
                 "\\d+_0");
     }
 
-    @Test
-    @Flaky(issue = RETRYABLE_FAILURES_ISSUES, match = RETRYABLE_FAILURES_MATCH)
-    void testSnappyCompressedParquetTableCreatedInHive(HiveStorageFormatsEnvironment env)
-    {
-        String tableName = "table_hive_parquet_snappy";
-        env.executeHiveUpdate("DROP TABLE IF EXISTS " + tableName);
-        env.executeHiveUpdate(format(
-                "CREATE TABLE %s (" +
-                        "   c_bigint BIGINT," +
-                        "   c_varchar VARCHAR(255))" +
-                        "STORED AS PARQUET " +
-                        "TBLPROPERTIES(\"parquet.compression\"=\"SNAPPY\")",
-                tableName));
-        env.executeHiveUpdate(format("INSERT INTO %s VALUES(1, 'test data')", tableName));
-
-        assertThat(env.executeTrino("SELECT * FROM hive.default." + tableName))
-                .containsExactlyInOrder(row(1L, "test data"));
-
-        env.executeHiveUpdate("DROP TABLE " + tableName);
-    }
-
-    @Test
-    @Flaky(issue = RETRYABLE_FAILURES_ISSUES, match = RETRYABLE_FAILURES_MATCH)
-    void testSnappyCompressedParquetTableCreatedInTrino(HiveStorageFormatsEnvironment env)
-    {
-        String tableName = "table_trino_parquet_snappy";
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS hive.default." + tableName);
-        env.executeTrinoUpdate(format(
-                "CREATE TABLE hive.default.%s (" +
-                        "   c_bigint BIGINT," +
-                        "   c_varchar VARCHAR(255))" +
-                        "WITH (format='PARQUET')",
-                tableName));
-
-        String catalog = (String) env.executeTrino("SELECT CURRENT_CATALOG").getOnlyValue();
-        env.executeTrinoUpdate("SET SESSION " + catalog + ".compression_codec = 'SNAPPY'");
-        env.executeTrinoUpdate(format("INSERT INTO hive.default.%s VALUES(1, 'test data')", tableName));
-
-        assertThat(env.executeTrino("SELECT * FROM hive.default." + tableName))
-                .containsExactlyInOrder(row(1L, "test data"));
-        assertThat(env.executeHive("SELECT * FROM " + tableName))
-                .containsExactlyInOrder(row(1L, "test data"));
-
-        env.executeTrinoUpdate("DROP TABLE hive.default." + tableName);
-    }
-
     private void testReadCompressedTextfileTable(
             HiveStorageFormatsEnvironment env,
             String tableStorageDefinition,
@@ -119,9 +146,6 @@ class TestHiveCompression
         env.executeHiveUpdate("DROP TABLE IF EXISTS orders");
 
         try {
-            // First create the orders table with TPCH data using Trino
-            // (the original Tempto tests used immutableTable(ORDERS) to pre-populate this)
-            // Use column aliases to match TPCH standard column naming (with o_ prefix)
             env.executeTrinoUpdate(
                     """
                     CREATE TABLE hive.default.orders AS
@@ -134,7 +158,7 @@ class TestHiveCompression
                            clerk AS o_clerk,
                            shippriority AS o_shippriority,
                            comment AS o_comment
-                    FROM tpch.sf1.orders
+                    FROM tpch.tiny.orders
                     """);
 
             // Use a single Hive connection for all SET commands and the CTAS query
@@ -147,23 +171,19 @@ class TestHiveCompression
                 stmt.execute("SET mapreduce.map.output.compress=true");
                 stmt.execute("SET mapreduce.map.output.compress.codec=" + compressionCodec);
 
-                // Create compressed table from the orders table
                 stmt.execute("CREATE TABLE test_read_compressed " + tableStorageDefinition + " AS SELECT * FROM orders");
             }
             catch (SQLException e) {
                 throw new RuntimeException("Failed to create compressed table", e);
             }
 
-            assertThat(env.executeTrino("SELECT count(*) FROM hive.default.test_read_compressed"))
-                    .containsExactlyInOrder(row(1500000L));
-            assertThat(env.executeTrino("SELECT sum(o_orderkey) FROM hive.default.test_read_compressed"))
-                    .containsExactlyInOrder(row(4499987250000L));
+            assertThat(env.executeTrino("SELECT count(*), sum(o_orderkey) FROM hive.default.test_read_compressed"))
+                    .containsExactlyInOrder(row(15000L, 449872500L));
 
             String path = (String) env.executeTrino("SELECT regexp_replace(\"$path\", '.*/') FROM hive.default.test_read_compressed LIMIT 1").getOnlyValue();
             assertThat(path).matches(expectedFileNamePattern);
         }
         finally {
-            // Reset Hive settings
             env.executeHiveUpdate("RESET");
             env.executeHiveUpdate("DROP TABLE IF EXISTS test_read_compressed");
             env.executeTrinoUpdate("DROP TABLE IF EXISTS hive.default.orders");
