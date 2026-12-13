@@ -435,11 +435,7 @@ public final class VarbinaryFunctions
 
     private static Slice pad(Slice inputSlice, long targetLength, Slice padSlice, int paddingOffset)
     {
-        checkCondition(
-                0 <= targetLength && targetLength <= Integer.MAX_VALUE,
-                INVALID_FUNCTION_ARGUMENT,
-                "Target length must be in the range [0.." + Integer.MAX_VALUE + "]");
-        checkCondition(padSlice.length() > 0, INVALID_FUNCTION_ARGUMENT, "Padding bytes must not be empty");
+        validatePadArguments(targetLength, padSlice);
 
         int inputLength = inputSlice.length();
         int resultLength = (int) targetLength;
@@ -475,12 +471,37 @@ public final class VarbinaryFunctions
         return buffer;
     }
 
+    static void validatePadArguments(long targetLength, Slice padSlice)
+    {
+        checkCondition(
+                0 <= targetLength && targetLength <= Integer.MAX_VALUE,
+                INVALID_FUNCTION_ARGUMENT,
+                "Target length must be in the range [0.." + Integer.MAX_VALUE + "]");
+        checkCondition(padSlice.length() > 0, INVALID_FUNCTION_ARGUMENT, "Padding bytes must not be empty");
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("lpad")
+    @SqlType(StandardTypes.VARBINARY)
+    public static Block leftPadColumnar(SelectedPositions selectedPositions, @SqlType("varbinary") Block input, @SqlType(StandardTypes.BIGINT) Block targetLength, @SqlType("varbinary") Block padBytes)
+    {
+        return PadBlockProjection.lpadVarbinary(selectedPositions, input, targetLength, padBytes);
+    }
+
     @Description("Pads a varbinary on the left")
     @ScalarFunction("lpad")
     @SqlType(StandardTypes.VARBINARY)
     public static Slice leftPad(@SqlType("varbinary") Slice inputSlice, @SqlType(StandardTypes.BIGINT) long targetLength, @SqlType("varbinary") Slice padBytes)
     {
         return pad(inputSlice, targetLength, padBytes, 0);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("rpad")
+    @SqlType(StandardTypes.VARBINARY)
+    public static Block rightPadColumnar(SelectedPositions selectedPositions, @SqlType("varbinary") Block input, @SqlType(StandardTypes.BIGINT) Block targetLength, @SqlType("varbinary") Block padBytes)
+    {
+        return PadBlockProjection.rpadVarbinary(selectedPositions, input, targetLength, padBytes);
     }
 
     @Description("Pads a varbinary on the right")
