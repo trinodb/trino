@@ -464,6 +464,26 @@ public final class StringFunctions
         return substring(padSpaces(utf8, x), start, length);
     }
 
+    @ColumnarScalar
+    @ScalarFunction(value = OVERLAY_FUNCTION_NAME, hidden = true)
+    @LiteralParameters({"x", "y", "u"})
+    @Constraint(variable = "u", expression = "min(2147483647, x + y)")
+    @SqlType("varchar(u)")
+    public static Block overlayColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block source, @SqlType("varchar(y)") Block replacement, @SqlType(StandardTypes.BIGINT) Block start)
+    {
+        return OverlayBlockProjection.project(selectedPositions, source, replacement, start, null);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction(value = OVERLAY_FUNCTION_NAME, hidden = true)
+    @LiteralParameters({"x", "y", "u"})
+    @Constraint(variable = "u", expression = "min(2147483647, x + y)")
+    @SqlType("varchar(u)")
+    public static Block overlayColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block source, @SqlType("varchar(y)") Block replacement, @SqlType(StandardTypes.BIGINT) Block start, @SqlType(StandardTypes.BIGINT) Block length)
+    {
+        return OverlayBlockProjection.project(selectedPositions, source, replacement, start, length);
+    }
+
     @ScalarFunction(value = OVERLAY_FUNCTION_NAME, hidden = true)
     @LiteralParameters({"x", "y", "u"})
     @Constraint(variable = "u", expression = "min(2147483647, x + y)")
@@ -479,10 +499,7 @@ public final class StringFunctions
     @SqlType("varchar(u)")
     public static Slice overlay(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice replacement, @SqlType(StandardTypes.BIGINT) long start, @SqlType(StandardTypes.BIGINT) long length)
     {
-        // SQL OVERLAY is defined as: SUBSTRING(source FROM 1 FOR start - 1) || replacement || SUBSTRING(source FROM start + length).
-        // The prefix SUBSTRING(source FROM 1 FOR start - 1) ends at position E = start, and the standard raises a substring error
-        // when E < S (here S = 1), i.e. when start < 1. Reject that case rather than silently clamping it to a valid position.
-        checkCondition(start >= 1, INVALID_FUNCTION_ARGUMENT, "OVERLAY start position must be greater than 0, got: %s", start);
+        validateOverlayStart(start);
 
         // Positions are 1-based; reuse substring() so out-of-range positions are clamped consistently with it. A non-positive
         // length removes nothing, so the replacement is inserted at start (matching PostgreSQL).
@@ -494,6 +511,14 @@ public final class StringFunctions
         result.setBytes(prefix.length(), replacement);
         result.setBytes(prefix.length() + replacement.length(), suffix);
         return result;
+    }
+
+    static void validateOverlayStart(long start)
+    {
+        // SQL OVERLAY is defined as: SUBSTRING(source FROM 1 FOR start - 1) || replacement || SUBSTRING(source FROM start + length).
+        // The prefix SUBSTRING(source FROM 1 FOR start - 1) ends at position E = start, and the standard raises a substring error
+        // when E < S (here S = 1), i.e. when start < 1. Reject that case rather than silently clamping it to a valid position.
+        checkCondition(start >= 1, INVALID_FUNCTION_ARGUMENT, "OVERLAY start position must be greater than 0, got: %s", start);
     }
 
     @ColumnarScalar

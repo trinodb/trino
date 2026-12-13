@@ -517,57 +517,112 @@ public class TestStringFunctions
     public void testOverlay()
     {
         // canonical SQL example
-        assertThat(assertions.expression("OVERLAY('Txxxxas' PLACING 'hom' FROM 2 FOR 4)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'Txxxxas'")
+                .binding("replacement", "'hom'")
+                .binding("start", "BIGINT '2'")
+                .binding("length", "BIGINT '4'"))
                 .hasType(createVarcharType(10))
                 .isEqualTo("Thomas");
 
         // FOR defaults to the length of the replacement
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING 'XY' FROM 3)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '3'"))
                 .hasType(createVarcharType(8))
                 .isEqualTo("abXYef");
 
         // FOR 0 inserts without removing
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING 'XY' FROM 3 FOR 0)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '3'")
+                .binding("length", "BIGINT '0'"))
                 .isEqualTo("abXYcdef");
 
         // a negative FOR removes nothing and inserts at start, like FOR 0 (matches PostgreSQL; the standard does not error here)
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING 'XY' FROM 3 FOR -2)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '3'")
+                .binding("length", "BIGINT '-2'"))
                 .isEqualTo("abXYcdef");
 
         // FOR longer than the remaining string truncates the tail
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING 'XY' FROM 3 FOR 100)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '3'")
+                .binding("length", "BIGINT '100'"))
                 .isEqualTo("abXY");
 
         // a start position below 1 is a substring error per the SQL standard, not a clamped value
-        assertTrinoExceptionThrownBy(assertions.expression("OVERLAY('abcdef' PLACING 'XY' FROM 0 FOR 2)")::evaluate)
+        assertTrinoExceptionThrownBy(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '0'")
+                .binding("length", "BIGINT '2'")::evaluate)
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
-        assertTrinoExceptionThrownBy(assertions.expression("OVERLAY('abcdef' PLACING 'XY' FROM -1)")::evaluate)
+        assertTrinoExceptionThrownBy(assertions.expression("OVERLAY(input PLACING replacement FROM start)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '-1'")::evaluate)
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
 
         // start at 1 replaces from the beginning
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING 'XYZ' FROM 1 FOR 2)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XYZ'")
+                .binding("start", "BIGINT '1'")
+                .binding("length", "BIGINT '2'"))
                 .isEqualTo("XYZcdef");
 
         // start past the end appends
-        assertThat(assertions.expression("OVERLAY('abc' PLACING 'XY' FROM 10 FOR 2)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'abc'")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '10'")
+                .binding("length", "BIGINT '2'"))
                 .isEqualTo("abcXY");
 
         // empty replacement is a deletion
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING '' FROM 2 FOR 3)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "''")
+                .binding("start", "BIGINT '2'")
+                .binding("length", "BIGINT '3'"))
                 .isEqualTo("aef");
 
         // multi-byte code points are handled per code point, not per byte
-        assertThat(assertions.expression("OVERLAY('\u00E4\u00F6\u00FC' PLACING 'X' FROM 2 FOR 1)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'\u00E4\u00F6\u00FC'")
+                .binding("replacement", "'X'")
+                .binding("start", "BIGINT '2'")
+                .binding("length", "BIGINT '1'"))
                 .isEqualTo("\u00E4X\u00FC");
 
         // any null argument propagates to a null result (RETURNS NULL ON NULL INPUT)
-        assertThat(assertions.expression("OVERLAY(CAST(NULL AS varchar) PLACING 'XY' FROM 3)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start)")
+                .binding("input", "CAST(NULL AS varchar)")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '3'"))
                 .isNull();
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING CAST(NULL AS varchar) FROM 3)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "CAST(NULL AS varchar)")
+                .binding("start", "BIGINT '3'"))
                 .isNull();
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING 'XY' FROM CAST(NULL AS bigint))"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XY'")
+                .binding("start", "CAST(NULL AS bigint)"))
                 .isNull();
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING 'XY' FROM 3 FOR CAST(NULL AS bigint))"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '3'")
+                .binding("length", "CAST(NULL AS bigint)"))
                 .isNull();
     }
 
@@ -3356,5 +3411,24 @@ public class TestStringFunctions
         COLUMNAR.assertEquivalent(
                 COLUMNAR.function("reverse", new Reference(VARCHAR, "input")),
                 new Input("input", VARCHAR, region(VARCHAR, input)));
+    }
+
+    @Test
+    public void testColumnarOverlay()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> position % 3 == 0 ? "Żółw-hello-" + position : "abcdef-" + position);
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function(StringFunctions.OVERLAY_FUNCTION_NAME, new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("XY")), new Constant(BIGINT, 2L)),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function(StringFunctions.OVERLAY_FUNCTION_NAME, new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("XYZ")), new Constant(BIGINT, 3L), new Constant(BIGINT, 2L)),
+                new Input("input", VARCHAR, region(VARCHAR, input)));
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function(StringFunctions.OVERLAY_FUNCTION_NAME, new Reference(VARCHAR, "input"), new Reference(VARCHAR, "replacement"), new Reference(BIGINT, "start"), new Reference(BIGINT, "length")),
+                INVALID,
+                new Input("input", VARCHAR, input),
+                new Input("replacement", VARCHAR, varcharBlock(position -> position % 11 == 5, position -> "R" + position)),
+                new Input("start", BIGINT, longBlock(POSITION_COUNT, position -> position % 13 == 6, position -> INVALID.test(position) ? 0L : (position % 4) + 1)),
+                new Input("length", BIGINT, longBlock(POSITION_COUNT, position -> position % 5)));
     }
 }
