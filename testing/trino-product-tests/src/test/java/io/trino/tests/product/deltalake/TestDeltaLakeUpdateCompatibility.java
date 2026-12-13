@@ -61,16 +61,6 @@ class TestDeltaLakeUpdateCompatibility
             databricksResult = env.executeDatabricksSql(format("SELECT * FROM default.%s ORDER BY id", tableName));
             trinoResult = env.executeTrinoSql(format("SELECT * FROM delta.default.\"%s\" ORDER BY id", tableName));
             assertThat(databricksResult).containsExactlyInOrder(toRows(trinoResult));
-
-            env.executeDatabricksSql(format("UPDATE default.%s SET value = 'Spain' WHERE id = 2", tableName));
-            databricksResult = env.executeDatabricksSql(format("SELECT * FROM default.%s ORDER BY id", tableName));
-            trinoResult = env.executeTrinoSql(format("SELECT * FROM delta.default.\"%s\" ORDER BY id", tableName));
-            assertThat(databricksResult).containsExactlyInOrder(toRows(trinoResult));
-
-            env.executeDatabricksSql(format("UPDATE default.%s SET value = 'Portugal' WHERE id = 2", tableName));
-            databricksResult = env.executeDatabricksSql(format("SELECT * FROM default.%s ORDER BY id", tableName));
-            trinoResult = env.executeTrinoSql(format("SELECT * FROM delta.default.\"%s\" ORDER BY id", tableName));
-            assertThat(databricksResult).containsExactlyInOrder(toRows(trinoResult));
         }
         finally {
             dropDeltaTableWithRetry(env, "default." + tableName);

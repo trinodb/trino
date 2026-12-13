@@ -94,23 +94,11 @@ public final class DeltaLakeDatabricksUtilsJunit
                 .toList();
     }
 
-    public static String getColumnCommentOnTrino(DeltaLakeDatabricksEnvironment env, String schemaName, String tableName, String columnName)
-    {
-        return (String) env.executeTrinoSql("SELECT comment FROM delta.information_schema.columns WHERE table_schema = '" + schemaName + "' AND table_name = '" + tableName + "' AND column_name = '" + columnName + "'")
-                .getOnlyValue();
-    }
-
     public static String getColumnCommentOnDatabricks(DeltaLakeDatabricksEnvironment env, String schemaName, String tableName, String columnName)
     {
         QueryResult result = Failsafe.with(DATABRICKS_COMMUNICATION_FAILURE_RETRY_POLICY)
                 .get(() -> env.executeDatabricksSql("DESCRIBE " + schemaName + "." + tableName + " " + columnName));
         return (String) result.rows().get(2).get(1);
-    }
-
-    public static String getTableCommentOnTrino(DeltaLakeDatabricksEnvironment env, String schemaName, String tableName)
-    {
-        return (String) env.executeTrinoSql("SELECT comment FROM system.metadata.table_comments WHERE catalog_name = 'delta' AND schema_name = '" + schemaName + "' AND table_name = '" + tableName + "'")
-                .getOnlyValue();
     }
 
     public static String getTableCommentOnDatabricks(DeltaLakeDatabricksEnvironment env, String schemaName, String tableName)
