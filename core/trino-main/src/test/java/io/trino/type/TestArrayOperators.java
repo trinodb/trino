@@ -34,6 +34,7 @@ import io.trino.spi.type.RowType;
 import io.trino.spi.type.StandardTypes;
 import io.trino.sql.gen.ColumnarProjectionAssertions;
 import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
@@ -110,6 +111,7 @@ public class TestArrayOperators
 
     private static final ColumnarProjectionAssertions COLUMNAR = new ColumnarProjectionAssertions(new TestingFunctionResolution());
     private static final int POSITION_COUNT = 40;
+    private static final ArrayType BIGINT_ARRAY = new ArrayType(BIGINT);
     private static final ArrayType VARCHAR_ARRAY = new ArrayType(VARCHAR);
     private static final ArrayType NESTED_ARRAY = new ArrayType(VARCHAR_ARRAY);
     // positions with invalid arguments for the functions that can fail
@@ -6351,5 +6353,36 @@ public class TestArrayOperators
                 invalid,
                 INVALID_CAST_ARGUMENT,
                 new Input("input", VARCHAR_ARRAY, failingArrayBuilder.build()));
+    }
+
+    @Test
+    public void testColumnarZip()
+    {
+        Block first = varcharArrayBlock();
+        ArrayBlockBuilder secondBuilder = BIGINT_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 11 == 5) {
+                secondBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            secondBuilder.buildEntry(elements -> {
+                for (int i = 0; i < (value + 1) % 5; i++) {
+                    BIGINT.writeLong(elements, value * 10L + i);
+                }
+            });
+        }
+        Block second = secondBuilder.build();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("zip", new Reference(VARCHAR_ARRAY, "first"), new Reference(BIGINT_ARRAY, "second")),
+                new Input("first", VARCHAR_ARRAY, first),
+                new Input("second", BIGINT_ARRAY, second));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("zip", new Reference(VARCHAR_ARRAY, "first"), new Reference(BIGINT_ARRAY, "second")),
+                new Input("first", VARCHAR_ARRAY, region(VARCHAR_ARRAY, first)),
+                new Input("second", BIGINT_ARRAY, second));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("zip", new Reference(VARCHAR_ARRAY, "first"), new Constant(BIGINT_ARRAY, null)),
+                new Input("first", VARCHAR_ARRAY, first));
     }
 }

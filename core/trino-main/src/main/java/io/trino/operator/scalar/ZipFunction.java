@@ -15,11 +15,18 @@ package io.trino.operator.scalar;
 
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.metadata.SqlScalarFunction;
+import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.ColumnarArray;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RowBlockBuilder;
+import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.BoundSignature;
+import io.trino.spi.function.ColumnarScalarFunction;
 import io.trino.spi.function.FunctionDependencies;
 import io.trino.spi.function.FunctionMetadata;
+import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.Signature;
 import io.trino.spi.function.TypeVariableConstraint;
 import io.trino.spi.type.ArrayType;
@@ -33,12 +40,18 @@ import java.util.Optional;
 import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.operator.scalar.ArrayElementBlockProjection.selectElements;
+import static io.trino.operator.scalar.BlockProjectionUtil.compactValidBitmap;
+import static io.trino.operator.scalar.BlockProjectionUtil.isNullRun;
+import static io.trino.spi.block.Bitmap.allocateWords;
+import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.type.TypeTemplates.arrayType;
 import static io.trino.spi.type.TypeTemplates.rowType;
 import static io.trino.spi.type.TypeTemplates.typeVariable;
 import static io.trino.util.Reflection.methodHandle;
+import static java.lang.Math.addExact;
 import static java.lang.invoke.MethodType.methodType;
 import static java.util.Collections.nCopies;
 
@@ -93,6 +106,103 @@ public final class ZipFunction
                 FAIL_ON_NULL,
                 nCopies(types.size(), NEVER_NULL),
                 methodHandle);
+    }
+
+    @Override
+    public Optional<ColumnarScalarFunction> getColumnarScalarFunction(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+    {
+        Type returnType = boundSignature.getReturnType();
+        List<Type> elementTypes = boundSignature.getArgumentTypes().stream()
+                .map(ArrayType.class::cast)
+                .map(ArrayType::getElementType)
+                .collect(toImmutableList());
+        return Optional.of((_, arguments, selectedPositions) -> zipColumnar(returnType, elementTypes, selectedPositions, arguments));
+    }
+
+    private static Block zipColumnar(Type returnType, List<Type> elementTypes, SelectedPositions selectedPositions, SourcePage arguments)
+    {
+        int positionCount = selectedPositions.size();
+        int arity = elementTypes.size();
+        Block[] columns = new Block[arity];
+        ColumnarArray[] arrays = new ColumnarArray[arity];
+        boolean mayHaveNull = false;
+        for (int arg = 0; arg < arity; arg++) {
+            Block column = arguments.getBlock(arg);
+            if (isNullRun(column)) {
+                return RunLengthEncodedBlock.create(returnType, null, positionCount);
+            }
+            columns[arg] = column;
+            arrays[arg] = ColumnarArray.toColumnarArray(column.getUnderlyingValueBlock());
+            mayHaveNull |= arrays[arg].mayHaveNull();
+        }
+
+        int[] offsets = new int[positionCount + 1];
+        long[] valueIsValid = mayHaveNull ? allocateWords(positionCount, false) : null;
+        for (int index = 0; index < positionCount; index++) {
+            int position = selectedPositions.position(index);
+            int maxLength = 0;
+            boolean isNull = false;
+            for (int arg = 0; arg < arity; arg++) {
+                int arrayPosition = columns[arg].getUnderlyingValuePosition(position);
+                if (arrays[arg].isNull(arrayPosition)) {
+                    isNull = true;
+                    break;
+                }
+                maxLength = Math.max(maxLength, arrays[arg].getLength(arrayPosition));
+            }
+            if (isNull) {
+                offsets[index + 1] = offsets[index];
+            }
+            else {
+                offsets[index + 1] = addExact(offsets[index], maxLength);
+                if (valueIsValid != null) {
+                    set(valueIsValid, 0, index);
+                }
+            }
+        }
+
+        int totalElements = offsets[positionCount];
+        Block[] fieldBlocks = new Block[arity];
+        for (int arg = 0; arg < arity; arg++) {
+            Block elements = arrays[arg].getElementsBlock();
+            int[] ids = new int[totalElements];
+            int missingCount = 0;
+            boolean identity = totalElements == elements.getPositionCount();
+            for (int index = 0; index < positionCount; index++) {
+                int outputStart = offsets[index];
+                int rowLength = offsets[index + 1] - outputStart;
+                if (rowLength == 0) {
+                    continue;
+                }
+                int arrayPosition = columns[arg].getUnderlyingValuePosition(selectedPositions.position(index));
+                int sourceStart = arrays[arg].getOffset(arrayPosition);
+                int sourceLength = arrays[arg].getLength(arrayPosition);
+                for (int element = 0; element < sourceLength; element++) {
+                    int sourcePosition = sourceStart + element;
+                    if (identity && sourcePosition != outputStart + element) {
+                        identity = false;
+                    }
+                    ids[outputStart + element] = sourcePosition;
+                }
+                for (int element = sourceLength; element < rowLength; element++) {
+                    ids[outputStart + element] = -1;
+                    missingCount++;
+                    identity = false;
+                }
+            }
+            if (identity) {
+                fieldBlocks[arg] = elements;
+            }
+            else if (missingCount == totalElements) {
+                fieldBlocks[arg] = RunLengthEncodedBlock.create(elementTypes.get(arg), null, totalElements);
+            }
+            else {
+                fieldBlocks[arg] = selectElements(elements, ids, missingCount);
+            }
+        }
+
+        Block rowBlock = RowBlock.fromFieldBlocks(totalElements, fieldBlocks);
+        return ArrayBlock.fromElementBlock(positionCount, compactValidBitmap(valueIsValid, positionCount), offsets, rowBlock);
     }
 
     @UsedByGeneratedCode
