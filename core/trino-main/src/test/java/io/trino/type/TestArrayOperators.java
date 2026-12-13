@@ -53,6 +53,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.function.IntPredicate;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.block.BlockSerdeUtil.writeBlock;
 import static io.trino.operator.scalar.BlockSet.MAX_FUNCTION_MEMORY;
 import static io.trino.spi.StandardErrorCode.AMBIGUOUS_FUNCTION_CALL;
@@ -6630,5 +6631,57 @@ public class TestArrayOperators
         COLUMNAR.assertEquivalent(
                 COLUMNAR.function("array_distinct", new Reference(BIGINT_ARRAY, "input")),
                 new Input("input", BIGINT_ARRAY, bigintBuilder.build()));
+    }
+
+    @Test
+    public void testColumnarArrayRemove()
+    {
+        Block input = varcharArrayBlock();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_remove", new Reference(VARCHAR_ARRAY, "input"), new Constant(VARCHAR, utf8Slice("value-0-0"))),
+                new Input("input", VARCHAR_ARRAY, input));
+        // no match: returns input directly without copying
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_remove", new Reference(VARCHAR_ARRAY, "input"), new Constant(VARCHAR, utf8Slice("missing"))),
+                new Input("input", VARCHAR_ARRAY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_remove", new Reference(VARCHAR_ARRAY, "input"), new Reference(VARCHAR, "value")),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, input)),
+                new Input("value", VARCHAR, varcharBlock(POSITION_COUNT, position -> position % 11 == 5, position -> "value-" + position + "-0")));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_remove", new Reference(VARCHAR_ARRAY, "input"), new Constant(VARCHAR, null)),
+                new Input("input", VARCHAR_ARRAY, input));
+
+        Block bigintInput = bigintArrayBlock();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_remove", new Reference(BIGINT_ARRAY, "input"), new Constant(BIGINT, 1L)),
+                new Input("input", BIGINT_ARRAY, bigintInput));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_remove", new Reference(BIGINT_ARRAY, "input"), new Reference(BIGINT, "value")),
+                new Input("input", BIGINT_ARRAY, bigintInput),
+                new Input("value", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 5, position -> position % 3)));
+    }
+
+    private static Block bigintArrayBlock()
+    {
+        ArrayBlockBuilder builder = BIGINT_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                builder.appendNull();
+                continue;
+            }
+            int value = position;
+            builder.buildEntry(elements -> {
+                for (int i = 0; i < value % 5; i++) {
+                    if (i % 3 == 0) {
+                        elements.appendNull();
+                    }
+                    else {
+                        BIGINT.writeLong(elements, i % 3);
+                    }
+                }
+            });
+        }
+        return builder.build();
     }
 }

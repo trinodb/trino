@@ -19,9 +19,13 @@ import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.ColumnarArray;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.function.SelectedPositions;
+import io.trino.spi.type.Type;
+import io.trino.spi.type.VarbinaryType;
+import io.trino.spi.type.VarcharType;
 import io.trino.type.BlockTypeOperators.BlockPositionHashCode;
 import io.trino.type.BlockTypeOperators.BlockPositionIsIdentical;
 import jakarta.annotation.Nullable;
@@ -33,6 +37,7 @@ import static io.trino.spi.block.Bitmap.allocateWords;
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.spi.block.Bitmap.isSet;
 import static io.trino.spi.block.Bitmap.set;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Math.addExact;
 import static java.lang.Math.toIntExact;
@@ -166,6 +171,47 @@ final class BlockProjectionUtil
             }
         }
         return -1;
+    }
+
+    @FunctionalInterface
+    interface ArrayElementMatcher
+    {
+        boolean matches(int elementPosition, int valuePosition);
+    }
+
+    static boolean hasFastElementEquality(Type elementType)
+    {
+        // Only BIGINT uses plain long equality; floating-point types have -0.0/NaN semantics and narrower integers use other ValueBlock types
+        return elementType.equals(BIGINT) || elementType instanceof VarcharType || elementType instanceof VarbinaryType;
+    }
+
+    static ArrayElementMatcher createElementMatcher(Type elementType, Block elements, Block values)
+    {
+        if (elementType.equals(BIGINT)) {
+            LongArrayBlock elementValues = (LongArrayBlock) elements.getUnderlyingValueBlock();
+            LongArrayBlock targetValues = (LongArrayBlock) values.getUnderlyingValueBlock();
+            if (elements == elementValues) {
+                return (elementPosition, valuePosition) -> elementValues.getLong(elementPosition) == targetValues.getLong(valuePosition);
+            }
+            return (elementPosition, valuePosition) -> elementValues.getLong(elements.getUnderlyingValuePosition(elementPosition)) == targetValues.getLong(valuePosition);
+        }
+        if (elementType instanceof VarcharType || elementType instanceof VarbinaryType) {
+            VariableWidthInput elementInput = VariableWidthInput.from(elements);
+            VariableWidthInput targetInput = VariableWidthInput.from(values);
+            byte[] elementBytes = elementInput.bytes();
+            byte[] targetBytes = targetInput.bytes();
+            return (elementPosition, valuePosition) -> {
+                int resolvedElementPosition = elementInput.valuePosition(elements, elementPosition);
+                int elementStart = elementInput.start(resolvedElementPosition);
+                int elementLength = elementInput.length(resolvedElementPosition);
+                int resolvedTargetPosition = targetInput.arrayBase() + valuePosition;
+                int targetStart = targetInput.start(resolvedTargetPosition);
+                int targetLength = targetInput.length(resolvedTargetPosition);
+                return elementLength == targetLength
+                        && Arrays.equals(elementBytes, elementStart, elementStart + elementLength, targetBytes, targetStart, targetStart + targetLength);
+            };
+        }
+        throw new IllegalArgumentException("Unsupported fast element equality type: " + elementType);
     }
 
     static Block buildSlicePartsBlock(byte[] sourceBytes, int[] partStarts, int[] resultOffsets, @Nullable long[] resultIsValid, int positionCount)
