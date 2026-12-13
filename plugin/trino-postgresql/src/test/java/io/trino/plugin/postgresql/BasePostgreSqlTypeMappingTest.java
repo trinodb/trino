@@ -332,6 +332,8 @@ public abstract class BasePostgreSqlTypeMappingTest
                 .addRoundTrip("real", "'NaN'::real", REAL, "CAST(nan() AS real)")
                 .addRoundTrip("real", "'-Infinity'::real", REAL, "CAST(-infinity() AS real)")
                 .addRoundTrip("real", "'+Infinity'::real", REAL, "CAST(+infinity() AS real)")
+                .addRoundTrip("float(2)", "3.14", REAL, "REAL '3.14'")
+                .addRoundTrip("float(2)", "NULL", REAL, "CAST(NULL AS real)")
                 .execute(getQueryRunner(), postgresCreateAndInsert("postgresql_test_special_real"));
     }
 
@@ -345,6 +347,10 @@ public abstract class BasePostgreSqlTypeMappingTest
                 .addRoundTrip("double precision", "'NaN'::double precision", DOUBLE, "nan()")
                 .addRoundTrip("double precision", "'+Infinity'::double precision", DOUBLE, "+infinity()")
                 .addRoundTrip("double precision", "'-Infinity'::double precision", DOUBLE, "-infinity()")
+                .addRoundTrip("float", "100.5", DOUBLE, "DOUBLE '100.5'")
+                .addRoundTrip("float", "NULL", DOUBLE, "CAST(NULL AS double)")
+                .addRoundTrip("float(40)", "96.42", DOUBLE, "DOUBLE '96.42'")
+                .addRoundTrip("float(40)", "NULL", DOUBLE, "CAST(NULL AS double)")
                 .execute(getQueryRunner(), postgresCreateAndInsert("postgresql_test_double"));
 
         SqlDataTypeTest.create()

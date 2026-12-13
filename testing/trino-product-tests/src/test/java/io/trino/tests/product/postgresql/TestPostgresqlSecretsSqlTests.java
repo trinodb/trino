@@ -15,12 +15,35 @@ package io.trino.tests.product.postgresql;
 
 import io.trino.testing.containers.environment.ProductTest;
 import io.trino.testing.containers.environment.RequiresEnvironment;
+import io.trino.testing.containers.environment.TpchTableResults;
 import io.trino.tests.product.TestGroup;
+import org.junit.jupiter.api.Test;
 
+import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Smoke test for PostgreSQL with keystore-backed secrets, TLS, and file password authentication.
+ */
 @ProductTest
 @RequiresEnvironment(PostgresqlSecretsProviderEnvironment.class)
 @TestGroup.Postgresql
 @TestGroup.PostgresqlSecretsProvider
 @TestGroup.ProfileSpecificTests
 class TestPostgresqlSecretsSqlTests
-        extends BasePostgresqlSqlTests {}
+{
+    @Test
+    void testCreateTableAsSelect(PostgresqlSecretsProviderEnvironment env)
+    {
+        env.executeTrinoUpdate("DROP TABLE IF EXISTS postgresql.public.nation");
+        int count = env.executeTrinoUpdate("CREATE TABLE postgresql.public.nation AS SELECT * FROM tpch.tiny.nation");
+        try {
+            assertThat(count).isEqualTo(TpchTableResults.NATION_ROW_COUNT);
+            assertThat(env.executeTrino("SELECT * FROM postgresql.public.nation"))
+                    .containsOnly(TpchTableResults.NATION_ROWS);
+        }
+        finally {
+            env.executeTrinoUpdate("DROP TABLE IF EXISTS postgresql.public.nation");
+        }
+    }
+}

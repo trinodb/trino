@@ -11,7 +11,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package io.trino.tests.product.postgresql;
+package io.trino.tests.product.spooling;
 
 import io.trino.testing.containers.environment.ProductTest;
 import io.trino.testing.containers.environment.RequiresEnvironment;
@@ -30,24 +30,18 @@ import java.net.http.HttpResponse;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * PostgreSQL SQL tests running against the PostgreSQL + spooling environment.
- * <p>
- * This class inherits all test methods from {@link BasePostgresqlSqlTests}
- * and runs them against {@link PostgresqlSpoolingEnvironment}, which includes
- * Floci for result spooling.
+ * Smoke test verifying filesystem result spooling with Floci S3 storage.
  */
 @ProductTest
-@RequiresEnvironment(PostgresqlSpoolingEnvironment.class)
-@TestGroup.Postgresql
-@TestGroup.PostgresqlSpooling
+@RequiresEnvironment(SpoolingEnvironment.class)
+@TestGroup.Spooling
 @TestGroup.ProfileSpecificTests
-class TestPostgresqlSpoolingSqlTests
-        extends BasePostgresqlSqlTests
+class TestFilesystemSpooling
 {
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     @Test
-    void testResultsAreSpooled(PostgresqlSpoolingEnvironment env)
+    void testResultsAreSpooled(SpoolingEnvironment env)
             throws Exception
     {
         URI coordinatorUri = URI.create(env.getTrinoJdbcUrl().replace("jdbc:trino:", "http:"));
@@ -55,7 +49,7 @@ class TestPostgresqlSpoolingSqlTests
             JsonNode results = send(client, HttpRequest.newBuilder(coordinatorUri.resolve("/v1/statement"))
                     .header("X-Trino-User", "hive")
                     .header("X-Trino-Query-Data-Encoding", "json")
-                    .POST(BodyPublishers.ofString("SELECT * FROM postgresql.public.workers_psql")));
+                    .POST(BodyPublishers.ofString("SELECT * FROM tpch.tiny.nation")));
             while (!results.has("data")) {
                 results = send(client, HttpRequest.newBuilder(URI.create(results.required("nextUri").asString())));
             }

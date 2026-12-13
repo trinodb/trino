@@ -168,11 +168,6 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("postgresql_postgis")
-    @interface PostgresqlPostgis {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("sqlserver")
     @interface Sqlserver {}
 
@@ -225,8 +220,8 @@ public @interface TestGroup
     // Spooling / Schema Registry subtags
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("postgresql_spooling")
-    @interface PostgresqlSpooling {}
+    @Tag("spooling")
+    @interface Spooling {}
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)

@@ -47,7 +47,8 @@ smoke-only:
 suites:
   SuiteMysql: [mysql, mariadb]
   # PostgreSQL connector requires the geometry type
-  SuitePostgresql: [postgresql, geospatial, password-authenticators, spooling-filesystem]
+  SuitePostgresql: [postgresql, geospatial, password-authenticators]
+  SuiteSpooling: [spooling-filesystem]
   SuiteSqlServer: [sqlserver]
   SuiteTpch: [hive]
   SuiteTpcds: [hive]

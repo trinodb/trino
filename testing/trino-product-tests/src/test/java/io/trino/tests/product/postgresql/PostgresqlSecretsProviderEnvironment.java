@@ -95,7 +95,6 @@ public class PostgresqlSecretsProviderEnvironment
         coordinator.start();
         worker.start();
         waitForClusterReady();
-        PostgresqlBasicEnvironment.createTestTables(postgresql);
     }
 
     private GenericContainer<?> createTrinoContainer(String alias, String fullyQualifiedName, String configProperties)
