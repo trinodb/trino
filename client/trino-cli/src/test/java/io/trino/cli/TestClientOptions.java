@@ -32,6 +32,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.ZoneId;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -252,6 +253,70 @@ public class TestClientOptions
         explicitCommandLine.parseArgs("--output-format=CSV", "--agent");
         assertThat(explicitCommandLine.getParseResult().hasMatchedOption("--output-format")).isTrue();
         assertThat(explicit.clientOptions.agent).contains(true);
+    }
+
+    @Test
+    public void testConfigurationFileCatalogSchemaAndOverrides()
+            throws Exception
+    {
+        Path configFile = tempDirectory.resolve("catalog-config.properties");
+        Files.writeString(configFile, "catalog=tpch\nschema=tiny\n");
+
+        Console fromConfig = new Console();
+        CommandLine fromConfigCommandLine = createCommandLine(fromConfig);
+        ValidatingPropertiesDefaultProvider.attach(fromConfigCommandLine, configFile.toFile());
+        fromConfigCommandLine.parseArgs();
+        ClientSession fromConfigSession = fromConfig.clientOptions.toClientSession(fromConfig.clientOptions.getTrinoUri());
+        assertThat(fromConfigSession.getCatalog()).contains("tpch");
+        assertThat(fromConfigSession.getSchema()).contains("tiny");
+
+        Console overridden = new Console();
+        CommandLine overriddenCommandLine = createCommandLine(overridden);
+        ValidatingPropertiesDefaultProvider.attach(overriddenCommandLine, configFile.toFile());
+        overriddenCommandLine.parseArgs("--catalog", "memory", "--schema", "default");
+        ClientSession overriddenSession = overridden.clientOptions.toClientSession(overridden.clientOptions.getTrinoUri());
+        assertThat(overriddenSession.getCatalog()).contains("memory");
+        assertThat(overriddenSession.getSchema()).contains("default");
+    }
+
+    @Test
+    public void testUnknownPropertyInConfigurationFile()
+            throws Exception
+    {
+        Path configFile = tempDirectory.resolve("invalid-config.properties");
+        Files.writeString(configFile, "catalog=tpch\nunknown_property=value\n");
+
+        Console console = new Console();
+        CommandLine commandLine = createCommandLine(console);
+        assertThat(ValidatingPropertiesDefaultProvider.findUnknownConfigurationProperties(commandLine.getCommandSpec(), configFile))
+                .containsExactly("unknown_property");
+    }
+
+    @Test
+    public void testConfigFileSearchPrecedence()
+            throws Exception
+    {
+        Path homeDir = Files.createDirectories(tempDirectory.resolve("home"));
+        Path homeConfig = Files.writeString(homeDir.resolve(".trino_config"), "catalog=memory\n");
+        Path envConfig = Files.writeString(tempDirectory.resolve("explicit.config"), "catalog=system\n");
+
+        Map<String, String> envWithConfig = Map.of("TRINO_CONFIG", envConfig.toString());
+        assertThat(Trino.getConfigFile(envWithConfig::get, homeDir.toString())).contains(envConfig.toFile());
+
+        Map<String, String> emptyEnv = Map.of();
+        assertThat(Trino.getConfigFile(emptyEnv::get, homeDir.toString())).contains(homeConfig.toFile());
+
+        Files.delete(homeConfig);
+        assertThat(Trino.getConfigFile(emptyEnv::get, homeDir.toString())).isEmpty();
+    }
+
+    @Test
+    public void testSessionUser()
+    {
+        Console console = createConsole("--user", "test", "--session-user", "other-user");
+        ClientSession session = console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+        assertThat(session.getUser()).contains("test");
+        assertThat(session.getSessionUser()).contains("other-user");
     }
 
     @Test

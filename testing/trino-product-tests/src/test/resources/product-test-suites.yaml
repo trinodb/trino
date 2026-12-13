@@ -59,7 +59,7 @@ suites:
   SuiteKafka: [kafka]
   SuiteLdap: [password-authenticators]
   SuiteOauth2: []
-  SuiteClients: [hive, postgresql, geospatial]
+  SuiteClients: []
   SuiteJdbcKerberos: []
   SuiteLoki: [loki]
   SuiteRanger: [mariadb, ranger]
