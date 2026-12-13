@@ -237,12 +237,6 @@ public @interface TestGroup
     @Tag("loki")
     @interface Loki {}
 
-    // Blackhole
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("blackhole")
-    @interface Blackhole {}
-
     // Spooling / Schema Registry subtags
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)

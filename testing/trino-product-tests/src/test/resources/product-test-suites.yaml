@@ -13,6 +13,7 @@ installed-by-default: [jmx, memory, tpcds, tpch, blob-cache-memory]
 smoke-only:
   - ai-functions
   - bigquery
+  - blackhole
   - datasketches
   - druid
   - duckdb
@@ -54,7 +55,6 @@ suites:
   SuiteSnowflake: [snowflake]
   SuiteCassandra: [cassandra]
   SuiteClickhouse: [clickhouse]
-  SuiteBlackHole: [blackhole]
   SuiteIgnite: [ignite]
   SuiteKafka: [kafka]
   SuiteLdap: [password-authenticators]
