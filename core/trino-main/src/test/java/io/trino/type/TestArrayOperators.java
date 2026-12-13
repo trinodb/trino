@@ -22,9 +22,11 @@ import io.airlift.slice.Slice;
 import io.trino.json.Json;
 import io.trino.metadata.InternalFunctionBundle;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
@@ -45,6 +47,7 @@ import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.IntPredicate;
 
 import static io.trino.block.BlockSerdeUtil.writeBlock;
@@ -85,6 +88,7 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.varcharBlock;
 import static io.trino.testing.DateTimeTestingUtils.sqlTimestampOf;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.JsonType.JSON;
@@ -6384,5 +6388,34 @@ public class TestArrayOperators
         COLUMNAR.assertEquivalent(
                 COLUMNAR.function("zip", new Reference(VARCHAR_ARRAY, "first"), new Constant(BIGINT_ARRAY, null)),
                 new Input("first", VARCHAR_ARRAY, first));
+    }
+
+    @Test
+    public void testColumnarRepeat()
+    {
+        Block elements = varcharBlock(POSITION_COUNT, position -> position % 7 == 3, position -> "elem-" + position);
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("repeat", new Reference(VARCHAR, "element"), new Constant(BIGINT, 3L)),
+                new Input("element", VARCHAR, elements));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("repeat", new Reference(VARCHAR, "element"), new Reference(BIGINT, "count")),
+                new Input("element", VARCHAR, elements),
+                new Input("count", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 5, position -> position % 4)));
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("repeat", new Reference(VARCHAR, "element"), new Reference(BIGINT, "count")),
+                INVALID,
+                new Input("element", VARCHAR, elements),
+                new Input("count", BIGINT, longBlock(POSITION_COUNT, position -> INVALID.test(position) ? -1L : position % 3)));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("repeat", new Reference(VARCHAR, "element"), new Constant(BIGINT, null)),
+                new Input("element", VARCHAR, elements));
+
+        // Array of small strings backed by a dictionary dominated by large strings must measure the referenced values, not the dictionary average
+        Block dictionary = varcharBlock(50, _ -> false, position -> position == 0 ? "a" : "x".repeat(1000));
+        Block dictionaryElements = DictionaryBlock.create(6, dictionary, new int[] {0, 0, 0, 0, 0, 0});
+        Block smallArrayOverLargeDictionary = ArrayBlock.fromElementBlock(3, Optional.empty(), new int[] {0, 2, 4, 6}, dictionaryElements);
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("repeat", new Reference(VARCHAR_ARRAY, "element"), new Constant(BIGINT, 10_000L)),
+                new Input("element", VARCHAR_ARRAY, smallArrayOverLargeDictionary));
     }
 }
