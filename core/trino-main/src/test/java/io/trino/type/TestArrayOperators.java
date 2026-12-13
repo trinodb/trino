@@ -6707,4 +6707,60 @@ public class TestArrayOperators
                 COLUMNAR.function("array_except", new Reference(VARCHAR_ARRAY, "left"), new Constant(VARCHAR_ARRAY, null)),
                 new Input("left", VARCHAR_ARRAY, left));
     }
+
+    @Test
+    public void testColumnarArrayIntersect()
+    {
+        Block left = varcharArrayBlock();
+        Block right = region(VARCHAR_ARRAY, varcharArrayBlock());
+        BlockBuilder constBuilder = VARCHAR.createBlockBuilder(null, 3);
+        VARCHAR.writeString(constBuilder, "value-0-0");
+        VARCHAR.writeString(constBuilder, "value-2-0");
+        constBuilder.appendNull();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_intersect", new Reference(VARCHAR_ARRAY, "left"), new Constant(VARCHAR_ARRAY, constBuilder.build())),
+                new Input("left", VARCHAR_ARRAY, left));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_intersect", new Reference(VARCHAR_ARRAY, "left"), new Reference(VARCHAR_ARRAY, "right")),
+                new Input("left", VARCHAR_ARRAY, left),
+                new Input("right", VARCHAR_ARRAY, right));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_intersect", new Reference(VARCHAR_ARRAY, "left"), new Constant(VARCHAR_ARRAY, null)),
+                new Input("left", VARCHAR_ARRAY, left));
+
+        // Verify left-shorter branch preserves element instances from the larger (right) array, e.g. -0.0 vs 0.0
+        ArrayType doubleArray = new ArrayType(DOUBLE);
+        ArrayBlockBuilder shortDoubleLeft = doubleArray.createBlockBuilder(null, 4);
+        ArrayBlockBuilder longDoubleRight = doubleArray.createBlockBuilder(null, 4);
+        // Row 0: left shorter (1 vs 3), right has -0.0
+        shortDoubleLeft.buildEntry(elements -> DOUBLE.writeDouble(elements, 0.0));
+        longDoubleRight.buildEntry(elements -> {
+            DOUBLE.writeDouble(elements, -0.0);
+            DOUBLE.writeDouble(elements, 1.0);
+            DOUBLE.writeDouble(elements, 2.0);
+        });
+        // Row 1: left longer (3 vs 1), left has -0.0
+        shortDoubleLeft.buildEntry(elements -> {
+            DOUBLE.writeDouble(elements, -0.0);
+            DOUBLE.writeDouble(elements, 1.0);
+            DOUBLE.writeDouble(elements, 2.0);
+        });
+        longDoubleRight.buildEntry(elements -> DOUBLE.writeDouble(elements, 0.0));
+        // Row 2: equal length (2 vs 2)
+        shortDoubleLeft.buildEntry(elements -> {
+            DOUBLE.writeDouble(elements, 0.0);
+            DOUBLE.writeDouble(elements, 3.0);
+        });
+        longDoubleRight.buildEntry(elements -> {
+            DOUBLE.writeDouble(elements, -0.0);
+            DOUBLE.writeDouble(elements, 4.0);
+        });
+        // Row 3: null
+        shortDoubleLeft.appendNull();
+        longDoubleRight.buildEntry(elements -> DOUBLE.writeDouble(elements, 1.0));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_intersect", new Reference(doubleArray, "left"), new Reference(doubleArray, "right")),
+                new Input("left", doubleArray, shortDoubleLeft.build()),
+                new Input("right", doubleArray, longDoubleRight.build()));
+    }
 }
