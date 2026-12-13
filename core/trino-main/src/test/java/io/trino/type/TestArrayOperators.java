@@ -6779,4 +6779,35 @@ public class TestArrayOperators
                     new Input("input", BIGINT_ARRAY, bigintArrayBlock()));
         }
     }
+
+    @Test
+    public void testColumnarContains()
+    {
+        Block input = varcharArrayBlock();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("contains", new Reference(VARCHAR_ARRAY, "input"), new Constant(VARCHAR, utf8Slice("value-0-0"))),
+                new Input("input", VARCHAR_ARRAY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("contains", new Reference(VARCHAR_ARRAY, "input"), new Reference(VARCHAR, "value")),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, input)),
+                new Input("value", VARCHAR, varcharBlock(POSITION_COUNT, position -> position % 11 == 5, position -> "value-" + position + "-0")));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("contains", new Reference(VARCHAR_ARRAY, "input"), new Constant(VARCHAR, null)),
+                new Input("input", VARCHAR_ARRAY, input));
+
+        Block bigintInput = bigintArrayBlock();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("contains", new Reference(BIGINT_ARRAY, "input"), new Constant(BIGINT, 1L)),
+                new Input("input", BIGINT_ARRAY, bigintInput));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("contains", new Reference(BIGINT_ARRAY, "input"), new Reference(BIGINT, "value")),
+                new Input("input", BIGINT_ARRAY, bigintInput),
+                new Input("value", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 5, position -> position % 4)));
+
+        // Non-BIGINT/VARCHAR/VARBINARY element types stay on the generated path
+        ArrayType doubleArray = new ArrayType(DOUBLE);
+        COLUMNAR.assertGenerated(
+                COLUMNAR.function("contains", new Reference(doubleArray, "input"), new Constant(DOUBLE, 1.0)),
+                new Input("input", doubleArray, doubleArray.createBlockBuilder(null, 0).build()));
+    }
 }
