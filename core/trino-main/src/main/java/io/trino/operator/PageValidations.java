@@ -73,6 +73,18 @@ public final class PageValidations
         }
     }
 
+    public static void validateOutputBlockType(int channel, Block block, Type type, Supplier<String> debugContextSupplier)
+    {
+        if (block.getPositionCount() != 0 && !isBlockValidForType(block, type)) {
+            throw new TrinoException(GENERIC_INTERNAL_ERROR,
+                    "Bad block %s for channel %s of type %s; context=%s".formatted(
+                            blockDebugInfo(block),
+                            channel,
+                            type,
+                            debugContextSupplier.get()));
+        }
+    }
+
     private static boolean isBlockValidForType(Block block, Type type)
     {
         ValueBlock underlyingValueBlock = block.getUnderlyingValueBlock();

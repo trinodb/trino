@@ -158,5 +158,11 @@ public class MappedPageSource
         {
             sourcePage.selectPositions(positions, offset, size);
         }
+
+        @Override
+        public void selectRegion(int offset, int length)
+        {
+            sourcePage.selectRegion(offset, length);
+        }
     }
 }

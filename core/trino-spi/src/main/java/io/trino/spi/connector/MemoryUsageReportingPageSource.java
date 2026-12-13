@@ -177,5 +177,12 @@ public final class MemoryUsageReportingPageSource
             sourcePage.selectPositions(positions, offset, size);
             memoryContext.setBytes(pageSource.getMemoryUsage());
         }
+
+        @Override
+        public void selectRegion(int offset, int length)
+        {
+            sourcePage.selectRegion(offset, length);
+            memoryContext.setBytes(pageSource.getMemoryUsage());
+        }
     }
 }

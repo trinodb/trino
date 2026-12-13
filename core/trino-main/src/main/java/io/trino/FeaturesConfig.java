@@ -59,7 +59,6 @@ import static io.trino.sql.analyzer.RegexLibrary.JONI;
         "experimental.aggregation-operator-unspill-memory-limit",
         "experimental.filter-and-project-min-output-page-row-count",
         "experimental.filter-and-project-min-output-page-size",
-        "experimental.late-materialization.enabled",
         "experimental.memory-revoking-target",
         "experimental.memory-revoking-threshold",
         "experimental.resource-groups-enabled",
@@ -127,6 +126,7 @@ public class FeaturesConfig
     private boolean joinShortCircuitEnabled = true;
 
     private boolean columnarFilterEvaluationEnabled = true;
+    private boolean lateMaterializationEnabled = true;
     private boolean adaptiveFilterReorderingEnabled = true;
 
     private boolean externalExchangeEncryptionEnabled = true;
@@ -533,6 +533,19 @@ public class FeaturesConfig
     public FeaturesConfig setColumnarFilterEvaluationEnabled(boolean columnarFilterEvaluationEnabled)
     {
         this.columnarFilterEvaluationEnabled = columnarFilterEvaluationEnabled;
+        return this;
+    }
+
+    public boolean isLateMaterializationEnabled()
+    {
+        return lateMaterializationEnabled;
+    }
+
+    @Config("experimental.late-materialization.enabled")
+    @ConfigDescription("Enables late materialization, which defers decoding of columns an operator may not need")
+    public FeaturesConfig setLateMaterializationEnabled(boolean lateMaterializationEnabled)
+    {
+        this.lateMaterializationEnabled = lateMaterializationEnabled;
         return this;
     }
 

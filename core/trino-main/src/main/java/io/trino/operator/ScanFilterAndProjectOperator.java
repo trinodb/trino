@@ -27,6 +27,7 @@ import io.trino.operator.WorkProcessor.ProcessState;
 import io.trino.operator.WorkProcessor.TransformationState;
 import io.trino.operator.project.PageProcessor;
 import io.trino.operator.project.PageProcessorMetrics;
+import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.Page;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorPageSource;
@@ -48,9 +49,7 @@ import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.function.LongConsumer;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
@@ -67,11 +66,18 @@ public class ScanFilterAndProjectOperator
         implements WorkProcessorSourceOperator
 {
     private final PageSourceProvider pageSourceProvider;
-    private final WorkProcessor<Page> pages;
+    private final SplitToPages splitToPages;
+    // getOutputPages and getMaskedOutputPages both read from this stream; the driver calls only one of them
+    private final WorkProcessor<SourcePage> sourcePages;
     private final PageProcessorMetrics pageProcessorMetrics = new PageProcessorMetrics();
 
     @Nullable
     private ConnectorPageSource pageSource;
+    // the consumer may decode channels after the page is emitted, so its size is accounted on the next page or on close
+    @Nullable
+    private SourcePage unaccountedPage;
+    @Nullable
+    private MaskedPage unaccountedMaskedPage;
 
     private long processedPositions;
     private long processedBytes;
@@ -97,20 +103,20 @@ public class ScanFilterAndProjectOperator
             int minOutputPageRowCount)
     {
         this.pageSourceProvider = requireNonNull(pageSourceProvider, "pageSourceProvider is null");
-        pages = split.flatTransform(
-                new SplitToPages(
-                        operatorContext.getSession(),
-                        yieldSignal,
-                        pageSourceProvider,
-                        pageProcessor,
-                        table,
-                        tableCredentials,
-                        columns,
-                        dynamicFilter,
-                        types,
-                        operatorContext.aggregateUserMemoryContext(),
-                        minOutputPageSize,
-                        minOutputPageRowCount));
+        this.splitToPages = new SplitToPages(
+                operatorContext.getSession(),
+                yieldSignal,
+                pageSourceProvider,
+                pageProcessor,
+                table,
+                tableCredentials,
+                columns,
+                dynamicFilter,
+                types,
+                operatorContext.aggregateUserMemoryContext(),
+                minOutputPageSize,
+                minOutputPageRowCount);
+        this.sourcePages = split.flatTransform(splitToPages);
     }
 
     @Override
@@ -164,12 +170,26 @@ public class ScanFilterAndProjectOperator
     @Override
     public WorkProcessor<Page> getOutputPages()
     {
-        return pages;
+        return splitToPages.toPages(sourcePages);
+    }
+
+    @Override
+    public boolean producesMaskedOutput()
+    {
+        return true;
+    }
+
+    @Override
+    public WorkProcessor<MaskedPage> getMaskedOutputPages()
+    {
+        return splitToPages.toMaskedPages(sourcePages);
     }
 
     @Override
     public void close()
     {
+        accountProcessedBytes();
+        splitToPages.close();
         try {
             if (pageSource != null) {
                 pageSource.close();
@@ -188,7 +208,7 @@ public class ScanFilterAndProjectOperator
     }
 
     private class SplitToPages
-            implements WorkProcessor.Transformation<Split, WorkProcessor<Page>>
+            implements WorkProcessor.Transformation<Split, WorkProcessor<SourcePage>>
     {
         final Session session;
         final DriverYieldSignal yieldSignal;
@@ -238,10 +258,9 @@ public class ScanFilterAndProjectOperator
         }
 
         @Override
-        public TransformationState<WorkProcessor<Page>> process(Split split)
+        public TransformationState<WorkProcessor<SourcePage>> process(Split split)
         {
             if (split == null) {
-                memoryContext.close();
                 return finished();
             }
 
@@ -260,56 +279,60 @@ public class ScanFilterAndProjectOperator
             }
 
             pageSource = source;
-            return ofResult(processPageSource());
+            return ofResult(sourcePages());
         }
 
-        WorkProcessor<Page> processPageSource()
+        WorkProcessor<SourcePage> sourcePages()
         {
-            ConnectorSession connectorSession = session.toConnectorSession();
             return WorkProcessor
                     .create(new ConnectorPageSourceToPages())
-                    .yielding(yieldSignal::isSet)
-                    .flatMap(page -> {
-                        WorkProcessor<Page> workProcessor = pageProcessor.createWorkProcessor(
-                                connectorSession,
-                                outputMemoryContext,
-                                pageProcessorMetrics,
-                                page);
-                        // Note this is monitoring the original source page not the result page
-                        return workProcessor.withProcessStateMonitor(new ProcessedBytesMonitor(page, bytes -> processedBytes += bytes));
-                    })
+                    .yielding(yieldSignal::isSet);
+        }
+
+        WorkProcessor<MaskedPage> toMaskedPages(WorkProcessor<SourcePage> sourcePages)
+        {
+            ConnectorSession connectorSession = session.toConnectorSession();
+            return sourcePages.flatMap(page -> {
+                if (page.getPositionCount() == 0) {
+                    return WorkProcessor.of();
+                }
+                SelectedPositions selectedPositions = pageProcessor.evaluateFilter(connectorSession, pageProcessorMetrics, page);
+                if (selectedPositions.isEmpty()) {
+                    return WorkProcessor.of();
+                }
+                // the masked page is read by the consumer outside this processor, so it reports to the operator memory directly
+                MaskedPage maskedPage = pageProcessor.applyMask(connectorSession, page, selectedPositions, memoryContext, pageProcessorMetrics);
+                unaccountedMaskedPage = maskedPage;
+                return WorkProcessor.of(maskedPage);
+            });
+        }
+
+        WorkProcessor<Page> toPages(WorkProcessor<SourcePage> sourcePages)
+        {
+            ConnectorSession connectorSession = session.toConnectorSession();
+            return sourcePages
+                    .flatMap(page -> pageProcessor.createWorkProcessor(connectorSession, outputMemoryContext, pageProcessorMetrics, page))
                     .transformProcessor(processor -> mergePages(types, minOutputPageSize.toBytes(), minOutputPageRowCount, processor, localAggregatedMemoryContext))
                     .blocking(() -> memoryContext.setBytes(localAggregatedMemoryContext.getBytes()));
         }
+
+        void close()
+        {
+            memoryContext.close();
+        }
     }
 
-    static class ProcessedBytesMonitor
-            implements Consumer<ProcessState<Page>>
+    private void accountProcessedBytes()
     {
-        private final SourcePage page;
-        private final LongConsumer processedBytesConsumer;
-        private long localProcessedBytes;
-
-        public ProcessedBytesMonitor(SourcePage page, LongConsumer processedBytesConsumer)
-        {
-            this.page = requireNonNull(page, "page is null");
-            this.processedBytesConsumer = requireNonNull(processedBytesConsumer, "processedBytesConsumer is null");
-            localProcessedBytes = page.getSizeInBytes();
-            processedBytesConsumer.accept(localProcessedBytes);
+        if (unaccountedMaskedPage != null) {
+            // includes bytes the consumer loaded before narrowing the mask
+            processedBytes += unaccountedMaskedPage.getSourceSizeInBytes();
         }
-
-        @Override
-        public void accept(ProcessState<Page> state)
-        {
-            update();
+        else if (unaccountedPage != null) {
+            processedBytes += unaccountedPage.getSizeInBytes();
         }
-
-        void update()
-        {
-            long newProcessedBytes = page.getSizeInBytes();
-            processedBytesConsumer.accept(newProcessedBytes - localProcessedBytes);
-            localProcessedBytes = newProcessedBytes;
-        }
+        unaccountedPage = null;
+        unaccountedMaskedPage = null;
     }
 
     private class ConnectorPageSourceToPages
@@ -318,6 +341,8 @@ public class ScanFilterAndProjectOperator
         @Override
         public ProcessState<SourcePage> process()
         {
+            accountProcessedBytes();
+
             if (pageSource.isFinished()) {
                 return ProcessState.finished();
             }
@@ -343,6 +368,7 @@ public class ScanFilterAndProjectOperator
                 return ProcessState.yielded();
             }
 
+            unaccountedPage = page;
             return ProcessState.ofResult(page);
         }
     }
