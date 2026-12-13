@@ -18,9 +18,6 @@ import org.testcontainers.images.builder.Transferable;
 
 /**
  * OAuth2 environment without refresh token support.
- * <p>
- * This environment is used for basic OAuth2 authentication tests where
- * the user must re-authenticate when the access token expires.
  */
 public class JdbcOAuth2BasicEnvironment
         extends JdbcOAuth2Environment

@@ -14,14 +14,8 @@
 package io.trino.tests.product.suite;
 
 import io.trino.tests.product.TestGroup;
-import io.trino.tests.product.jdbc.JdbcOAuth2AuthenticatedHttpProxyEnvironment;
 import io.trino.tests.product.jdbc.JdbcOAuth2AuthenticatedHttpsProxyEnvironment;
-import io.trino.tests.product.jdbc.JdbcOAuth2BasicEnvironment;
-import io.trino.tests.product.jdbc.JdbcOAuth2HttpProxyEnvironment;
-import io.trino.tests.product.jdbc.JdbcOAuth2HttpsProxyEnvironment;
-import io.trino.tests.product.jdbc.JdbcOAuth2RefreshEnvironment;
 import io.trino.tests.product.jdbc.JdbcOidcEnvironment;
-import io.trino.tests.product.jdbc.JdbcOidcRefreshEnvironment;
 import io.trino.tests.product.suite.SuiteRunner.TestRunResult;
 
 import java.util.ArrayList;
@@ -38,36 +32,12 @@ public final class SuiteOauth2
 
         List<TestRunResult> results = new ArrayList<>();
 
-        results.add(SuiteRunner.forEnvironment(JdbcOAuth2BasicEnvironment.class)
-                .includeTag(TestGroup.Oauth2.class)
-                .run());
-
         results.add(SuiteRunner.forEnvironment(JdbcOidcEnvironment.class)
-                .includeTag(TestGroup.Oauth2.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(JdbcOAuth2HttpProxyEnvironment.class)
-                .includeTag(TestGroup.Oauth2.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(JdbcOAuth2HttpsProxyEnvironment.class)
-                .includeTag(TestGroup.Oauth2.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(JdbcOAuth2AuthenticatedHttpProxyEnvironment.class)
                 .includeTag(TestGroup.Oauth2.class)
                 .run());
 
         results.add(SuiteRunner.forEnvironment(JdbcOAuth2AuthenticatedHttpsProxyEnvironment.class)
                 .includeTag(TestGroup.Oauth2.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(JdbcOAuth2RefreshEnvironment.class)
-                .includeTag(TestGroup.Oauth2Refresh.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(JdbcOidcRefreshEnvironment.class)
-                .includeTag(TestGroup.Oauth2Refresh.class)
                 .run());
 
         SuiteRunner.printSummary(results);

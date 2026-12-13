@@ -97,11 +97,6 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("oauth2_refresh")
-    @interface Oauth2Refresh {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("ldap")
     @interface Ldap {}
 

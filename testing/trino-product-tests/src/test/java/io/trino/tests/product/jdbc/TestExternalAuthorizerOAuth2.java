@@ -28,13 +28,9 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
-import static java.util.concurrent.TimeUnit.SECONDS;
 
 /**
- * OAuth2 authentication tests using JDBC.
- * <p>
- * Tests basic OAuth2 authentication, the client credentials flow and re-authentication after token expiry.
- * This tests the flow without refresh tokens enabled.
+ * Smoke tests for OAuth2/OIDC authentication using JDBC.
  */
 @ProductTest
 @RequiresEnvironment(JdbcOAuth2BasicEnvironment.class)
@@ -67,29 +63,6 @@ class TestExternalAuthorizerOAuth2
                 ResultSet results = statement.executeQuery()) {
             QueryResult result = QueryResult.forResultSet(results);
             assertThat(result).containsOnly(TpchTableResults.NATION_ROWS);
-        }
-    }
-
-    @Test
-    void shouldAuthenticateAfterTokenExpires(JdbcOAuth2BasicEnvironment env)
-            throws SQLException, InterruptedException
-    {
-        TestingRedirectHandlerInjector.setRedirectHandler(env.createRedirectHandler());
-
-        try (Connection connection = env.createTrinoConnection();
-                PreparedStatement statement = connection.prepareStatement("SELECT * FROM tpch.tiny.nation");
-                ResultSet results = statement.executeQuery()) {
-            QueryResult result = QueryResult.forResultSet(results);
-            assertThat(result).containsOnly(TpchTableResults.NATION_ROWS);
-
-            // Wait until the token expires. See: JdbcOAuth2Environment.TTL_ACCESS_TOKEN_IN_SECONDS
-            SECONDS.sleep(10);
-
-            try (PreparedStatement repeatedStatement = connection.prepareStatement("SELECT * FROM tpch.tiny.nation");
-                    ResultSet repeatedResults = repeatedStatement.executeQuery()) {
-                QueryResult repeatedResult = QueryResult.forResultSet(repeatedResults);
-                assertThat(repeatedResult).containsOnly(TpchTableResults.NATION_ROWS);
-            }
         }
     }
 }

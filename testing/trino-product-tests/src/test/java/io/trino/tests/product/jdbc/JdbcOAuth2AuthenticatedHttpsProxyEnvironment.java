@@ -13,9 +13,72 @@
  */
 package io.trino.tests.product.jdbc;
 
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.images.builder.Transferable;
+import org.testcontainers.utility.DockerImageName;
+import org.testcontainers.utility.MountableFile;
+
+import java.nio.file.Path;
+
+/**
+ * OAuth2 environment routing coordinator JWK and token requests through an authenticated HTTPS proxy.
+ */
 public class JdbcOAuth2AuthenticatedHttpsProxyEnvironment
-        extends AbstractJdbcOAuth2ProxyEnvironment
+        extends JdbcOAuth2BasicEnvironment
 {
+    private static final String HTTPD_IMAGE = "httpd:2.4.51";
+
+    private GenericContainer<?> proxyContainer;
+
+    @Override
+    protected void startAdditionalServices(Path hydraPemPath, Path trinoPemPath)
+            throws Exception
+    {
+        proxyContainer = new GenericContainer<>(DockerImageName.parse(HTTPD_IMAGE))
+                .withNetwork(network)
+                .withNetworkAliases("proxy")
+                .withExposedPorts(8888)
+                .withCopyFileToContainer(
+                        MountableFile.forHostPath(extractClasspathResource("oauth2/proxy/authenticated-https-proxy/httpd.conf")),
+                        "/usr/local/apache2/conf/httpd.conf")
+                .withCopyFileToContainer(
+                        MountableFile.forHostPath(extractClasspathResource("oauth2/proxy/authenticated-https-proxy/.htpasswd")),
+                        "/usr/local/apache2/conf/.htpasswd")
+                .withCopyFileToContainer(
+                        MountableFile.forHostPath(extractClasspathResource("oauth2/proxy/common/https-proxy/proxy.pem")),
+                        "/usr/local/apache2/conf/cert/proxy.pem");
+        proxyContainer.start();
+    }
+
+    @Override
+    protected void configureTrino(GenericContainer<?> container)
+    {
+        container.withCopyToContainer(
+                Transferable.of(getBaseConfigProperties()),
+                "/etc/trino/config.properties");
+        container.withCopyToContainer(
+                Transferable.of("io.trino=INFO\n"),
+                "/etc/trino/log.properties");
+
+        try {
+            container.withCopyFileToContainer(
+                    MountableFile.forHostPath(extractClasspathResource("oauth2/proxy/common/https-proxy/truststore.jks")),
+                    "/etc/trino/proxy-truststore.jks");
+        }
+        catch (Exception e) {
+            throw new RuntimeException("Failed to copy OAuth2 proxy trust store", e);
+        }
+    }
+
+    @Override
+    protected void stopAdditionalServices()
+    {
+        if (proxyContainer != null) {
+            proxyContainer.close();
+            proxyContainer = null;
+        }
+    }
+
     @Override
     protected String getBaseConfigProperties()
     {
@@ -27,29 +90,5 @@ public class JdbcOAuth2AuthenticatedHttpsProxyEnvironment
                 "oauth2-jwk.http-client.http-proxy.user=proxy_user\n" +
                 "oauth2-jwk.http-client.http-proxy.password=proxy_pass\n" +
                 "http-server.log.enabled=false\n";
-    }
-
-    @Override
-    protected String getProxyHttpdConfResource()
-    {
-        return "oauth2/proxy/authenticated-https-proxy/httpd.conf";
-    }
-
-    @Override
-    protected String getProxyHtpasswdResource()
-    {
-        return "oauth2/proxy/authenticated-https-proxy/.htpasswd";
-    }
-
-    @Override
-    protected String getProxyPemResource()
-    {
-        return "oauth2/proxy/common/https-proxy/proxy.pem";
-    }
-
-    @Override
-    protected String getProxyTrustStoreResource()
-    {
-        return "oauth2/proxy/common/https-proxy/truststore.jks";
     }
 }
