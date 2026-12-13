@@ -3285,4 +3285,37 @@ public class TestStringFunctions
         assertThat(assertions.expression("trim(input, '#')").binding("input", "CAST(NULL AS varchar)"))
                 .isNull(VARCHAR);
     }
+
+    @Test
+    public void testColumnarPad()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> switch (position % 4) {
+            case 0 -> "abc";
+            case 1 -> "Żółw-" + position;
+            case 2 -> "exact5";
+            default -> "";
+        });
+        Block sameLength = varcharBlock(position -> position % 7 == 3, _ -> "12345");
+        Slice invalidUtf8Pad = Slices.wrappedBuffer((byte) 0x61, (byte) 0x80, (byte) 0x62);
+        for (String function : ImmutableList.of("lpad", "rpad")) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARCHAR, "input"), new Constant(BIGINT, 8L), new Constant(VARCHAR, utf8Slice("0"))),
+                    new Input("input", VARCHAR, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARCHAR, "input"), new Constant(BIGINT, 8L), new Constant(VARCHAR, utf8Slice("ąb"))),
+                    new Input("input", VARCHAR, region(VARCHAR, input)));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARCHAR, "input"), new Constant(BIGINT, 5L), new Constant(VARCHAR, utf8Slice("*"))),
+                    new Input("input", VARCHAR, sameLength));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARCHAR, "input"), new Constant(BIGINT, 8L), new Constant(VARCHAR, invalidUtf8Pad)),
+                    new Input("input", VARCHAR, input));
+            COLUMNAR.assertEquivalentForValidPositions(
+                    COLUMNAR.function(function, new Reference(VARCHAR, "input"), new Reference(BIGINT, "length"), new Reference(VARCHAR, "pad")),
+                    INVALID,
+                    new Input("input", VARCHAR, input),
+                    new Input("length", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 5, position -> INVALID.test(position) ? -1L : (position % 10))),
+                    new Input("pad", VARCHAR, varcharBlock(position -> position % 13 == 6, position -> position % 2 == 0 ? "xy" : "ąb😀")));
+        }
+    }
 }

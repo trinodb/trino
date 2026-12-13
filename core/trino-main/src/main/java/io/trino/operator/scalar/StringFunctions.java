@@ -901,11 +901,7 @@ public final class StringFunctions
 
     private static Slice pad(Slice text, long targetLength, Slice padString, int paddingOffset)
     {
-        checkCondition(
-                0 <= targetLength && targetLength <= Integer.MAX_VALUE,
-                INVALID_FUNCTION_ARGUMENT,
-                "Target length must be in the range [0.." + Integer.MAX_VALUE + "]");
-        checkCondition(padString.length() > 0, INVALID_FUNCTION_ARGUMENT, "Padding string must not be empty");
+        validatePadArguments(targetLength, padString);
 
         int textLength = countCodePoints(text);
         int resultLength = (int) targetLength;
@@ -962,6 +958,24 @@ public final class StringFunctions
         return leftPad(text, targetLength, padString);
     }
 
+    static void validatePadArguments(long targetLength, Slice padString)
+    {
+        checkCondition(
+                0 <= targetLength && targetLength <= Integer.MAX_VALUE,
+                INVALID_FUNCTION_ARGUMENT,
+                "Target length must be in the range [0.." + Integer.MAX_VALUE + "]");
+        checkCondition(padString.length() > 0, INVALID_FUNCTION_ARGUMENT, "Padding string must not be empty");
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("lpad")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block leftPadColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block text, @SqlType(StandardTypes.BIGINT) Block targetLength, @SqlType("varchar(y)") Block padString)
+    {
+        return PadBlockProjection.lpadVarchar(selectedPositions, text, targetLength, padString);
+    }
+
     @Description("Pads a string on the left")
     @ScalarFunction("lpad")
     @LiteralParameters({"x", "y"})
@@ -969,6 +983,15 @@ public final class StringFunctions
     public static Slice leftPad(@SqlType("varchar(x)") Slice text, @SqlType(StandardTypes.BIGINT) long targetLength, @SqlType("varchar(y)") Slice padString)
     {
         return pad(text, targetLength, padString, 0);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("rpad")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block rightPadColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block text, @SqlType(StandardTypes.BIGINT) Block targetLength, @SqlType("varchar(y)") Block padString)
+    {
+        return PadBlockProjection.rpadVarchar(selectedPositions, text, targetLength, padString);
     }
 
     @Description("Pads a string on the right")

@@ -13,11 +13,13 @@
  */
 package io.trino.operator.scalar;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.io.BaseEncoding;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.block.Block;
 import io.trino.sql.gen.ColumnarProjectionAssertions;
 import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
@@ -32,6 +34,7 @@ import static com.google.common.io.BaseEncoding.base16;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.function.OperatorType.INDETERMINATE;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
@@ -1019,6 +1022,20 @@ public class TestVarbinaryFunctions
         COLUMNAR.assertEquivalent(
                 COLUMNAR.function("length", new Reference(VARBINARY, "input")),
                 new Input("input", VARBINARY, region(VARBINARY, input)));
+    }
+
+    @Test
+    public void testColumnarPad()
+    {
+        Block input = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> utf8Slice("v" + position));
+        for (String function : ImmutableList.of("lpad", "rpad")) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARBINARY, "input"), new Constant(BIGINT, 6L), new Constant(VARBINARY, utf8Slice("0"))),
+                    new Input("input", VARBINARY, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARBINARY, "input"), new Constant(BIGINT, 6L), new Constant(VARBINARY, utf8Slice("ab"))),
+                    new Input("input", VARBINARY, region(VARBINARY, input)));
+        }
     }
 
     private static String encodeBase64(byte[] value)
