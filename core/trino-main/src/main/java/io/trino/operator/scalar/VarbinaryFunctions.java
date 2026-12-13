@@ -390,6 +390,14 @@ public final class VarbinaryFunctions
         return crc32.getValue();
     }
 
+    @ColumnarScalar
+    @ScalarFunction("substr")
+    @SqlType(StandardTypes.VARBINARY)
+    public static Block substrColumnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column, @SqlType(StandardTypes.BIGINT) Block start)
+    {
+        return SubstringBlockProjection.projectVarbinary(selectedPositions, column, start, null);
+    }
+
     @Description("Suffix starting at given index")
     @ScalarFunction(neverFails = true)
     @SqlType(StandardTypes.VARBINARY)
@@ -398,13 +406,33 @@ public final class VarbinaryFunctions
         return substr(slice, start, slice.length() - start + 1);
     }
 
+    @ColumnarScalar
+    @ScalarFunction("substr")
+    @SqlType(StandardTypes.VARBINARY)
+    public static Block substrColumnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column, @SqlType(StandardTypes.BIGINT) Block start, @SqlType(StandardTypes.BIGINT) Block length)
+    {
+        return SubstringBlockProjection.projectVarbinary(selectedPositions, column, start, length);
+    }
+
     @Description("Substring of given length starting at an index")
     @ScalarFunction(neverFails = true)
     @SqlType(StandardTypes.VARBINARY)
     public static Slice substr(@SqlType(StandardTypes.VARBINARY) Slice slice, @SqlType(StandardTypes.BIGINT) long start, @SqlType(StandardTypes.BIGINT) long length)
     {
-        if (start == 0 || length <= 0 || slice.length() == 0) {
+        long range = byteSubstringRange(slice.length(), start, length);
+        int indexStart = (int) (range >>> 32);
+        int rangeLength = (int) range;
+        if (rangeLength == 0) {
             return EMPTY_SLICE;
+        }
+        return slice.slice(indexStart, rangeLength);
+    }
+
+    /// Returns the start offset in the upper 32 bits and the length in the lower 32 bits.
+    static long byteSubstringRange(int valueLength, long start, long length)
+    {
+        if (start == 0 || length <= 0 || valueLength == 0) {
+            return 0L;
         }
 
         int startByte = Ints.saturatedCast(start);
@@ -412,25 +440,24 @@ public final class VarbinaryFunctions
 
         if (startByte > 0) {
             int indexStart = startByte - 1; // index starts with 1.
-            if (indexStart >= slice.length()) {
-                return EMPTY_SLICE;
+            if (indexStart >= valueLength) {
+                return 0L;
             }
-            int indexEnd = (int) Math.min((long) indexStart + byteLength, slice.length());
-            return slice.slice(indexStart, indexEnd - indexStart);
+            int indexEnd = (int) Math.min((long) indexStart + byteLength, valueLength);
+            return (((long) indexStart) << 32) | (indexEnd - indexStart);
         }
 
         // negative start is relative to end of string
-        startByte += slice.length();
+        startByte += valueLength;
 
         // before beginning of string
         if (startByte < 0) {
-            return EMPTY_SLICE;
+            return 0L;
         }
 
         int indexStart = startByte;
-        int indexEnd = (int) Math.min((long) indexStart + byteLength, slice.length());
-
-        return slice.slice(indexStart, indexEnd - indexStart);
+        int indexEnd = (int) Math.min((long) indexStart + byteLength, valueLength);
+        return (((long) indexStart) << 32) | (indexEnd - indexStart);
     }
 
     private static Slice pad(Slice inputSlice, long targetLength, Slice padSlice, int paddingOffset)

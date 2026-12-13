@@ -40,6 +40,7 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.sliceBlock;
 import static io.trino.testing.SqlVarbinaryTestingUtil.sqlVarbinary;
@@ -1048,6 +1049,23 @@ public class TestVarbinaryFunctions
         COLUMNAR.assertEquivalent(
                 COLUMNAR.function("reverse", new Reference(VARBINARY, "input")),
                 new Input("input", VARBINARY, region(VARBINARY, input)));
+    }
+
+    @Test
+    public void testColumnarSubstr()
+    {
+        Block input = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> utf8Slice("abcdefgh-" + position));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("substr", new Reference(VARBINARY, "input"), new Constant(BIGINT, 3L)),
+                new Input("input", VARBINARY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("substr", new Reference(VARBINARY, "input"), new Constant(BIGINT, -4L), new Constant(BIGINT, 3L)),
+                new Input("input", VARBINARY, region(VARBINARY, input)));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("substr", new Reference(VARBINARY, "input"), new Reference(BIGINT, "start"), new Reference(BIGINT, "length")),
+                new Input("input", VARBINARY, input),
+                new Input("start", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 5, position -> (position % 7) - 3)),
+                new Input("length", BIGINT, longBlock(POSITION_COUNT, position -> position % 13 == 6, position -> (position % 5) - 1)));
     }
 
     private static String encodeBase64(byte[] value)
