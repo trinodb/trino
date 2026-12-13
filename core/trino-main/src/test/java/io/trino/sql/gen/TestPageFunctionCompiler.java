@@ -27,6 +27,7 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.SqlScalarFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.TestingSourcePage;
+import io.trino.operator.project.CoalescePageProjection;
 import io.trino.operator.project.ColumnarScalarFunctionPageProjection;
 import io.trino.operator.project.ConstantPageProjection;
 import io.trino.operator.project.GeneratedPageProjection;
@@ -64,6 +65,7 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.PlannerContext;
+import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
@@ -146,6 +148,7 @@ public class TestPageFunctionCompiler
 {
     private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
+    private static final ColumnarProjectionAssertions COLUMNAR = new ColumnarProjectionAssertions(FUNCTION_RESOLUTION);
     private static final Map<Symbol, Integer> LAYOUT = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 2);
     private static final Call ADD_10_EXPRESSION = call(
             FUNCTION_RESOLUTION.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT)),
@@ -238,6 +241,108 @@ public class TestPageFunctionCompiler
         Block rowResult = project(rowProjection, createLongBlockPage(10, 20, 30), SelectedPositions.positionsList(new int[] {2, 0}, 0, 2));
         assertThat(row.type().getObjectValue(rowResult, 0)).isEqualTo(ImmutableList.of(30L, 7L));
         assertThat(row.type().getObjectValue(rowResult, 1)).isEqualTo(ImmutableList.of(10L, 7L));
+    }
+
+    @Test
+    public void testColumnarCoalesceProjection()
+    {
+        Block a = createLongsBlock(null, 1L, null, 3L, null, null, 6L, 7L);
+        Block b = createLongsBlock(10L, 20L, null, null, 40L, null, 60L, 70L);
+        Block nonNull = createLongsBlock(100L, 200L, 300L, 400L, 500L, 600L, 700L, 800L);
+        Block allNull = createLongsBlock(null, null, null, null, null, null, null, null);
+
+        Coalesce twoArgs = new Coalesce(new Reference(BIGINT, "a"), new Constant(BIGINT, -1L));
+        PageProjection twoArgsProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(twoArgs, ImmutableMap.of(new Symbol(BIGINT, "a"), 0), SQL_STANDARD, Optional.empty())
+                .get();
+        assertThat(twoArgsProjection).isInstanceOf(CoalescePageProjection.class);
+
+        // Zero-copy fast path returns the input block directly when the first input has no nulls
+        assertThat(project(twoArgsProjection, new Page(nonNull), SelectedPositions.positionsRange(0, nonNull.getPositionCount())))
+                .isSameAs(nonNull);
+
+        // Mixed nulls with constant fallback
+        COLUMNAR.assertEquivalent(twoArgs, new Input("a", BIGINT, a));
+        // First input has no nulls
+        COLUMNAR.assertEquivalent(twoArgs, new Input("a", BIGINT, nonNull));
+        // All-null first input falls through to the constant
+        COLUMNAR.assertEquivalent(twoArgs, new Input("a", BIGINT, allNull));
+
+        // Leading null constant is skipped
+        COLUMNAR.assertEquivalent(
+                new Coalesce(new Constant(BIGINT, null), new Reference(BIGINT, "a"), new Reference(BIGINT, "b")),
+                new Input("a", BIGINT, a),
+                new Input("b", BIGINT, b));
+        // Trailing constant fills rows null in both inputs
+        COLUMNAR.assertEquivalent(
+                new Coalesce(new Reference(BIGINT, "a"), new Reference(BIGINT, "b"), new Constant(BIGINT, 999L)),
+                new Input("a", BIGINT, a),
+                new Input("b", BIGINT, b));
+
+        // Later operand with no nulls
+        COLUMNAR.assertEquivalent(
+                new Coalesce(new Reference(BIGINT, "a"), new Reference(BIGINT, "nonNull")),
+                new Input("a", BIGINT, a),
+                new Input("nonNull", BIGINT, nonNull));
+        // Later operand wrapped in a dictionary
+        Block dictionaryB = DictionaryBlock.create(8, b, new int[] {7, 6, 5, 4, 3, 2, 1, 0});
+        COLUMNAR.assertEquivalent(
+                new Coalesce(new Reference(BIGINT, "a"), new Reference(BIGINT, "b")),
+                new Input("a", BIGINT, a),
+                new Input("b", BIGINT, dictionaryB));
+        // Null RLE operand after the first operand is skipped
+        Block nullRun = RunLengthEncodedBlock.create(BIGINT.createNullBlock(), 8);
+        COLUMNAR.assertEquivalent(
+                new Coalesce(new Reference(BIGINT, "a"), new Reference(BIGINT, "nullRun"), new Reference(BIGINT, "b")),
+                new Input("a", BIGINT, a),
+                new Input("nullRun", BIGINT, nullRun),
+                new Input("b", BIGINT, b));
+
+        // Variable-width strings
+        Block s1 = createStringsBlock("first", null, "third", null, null, "sixth");
+        Block s2 = createStringsBlock("x", "second", null, null, "fifth", "y");
+        COLUMNAR.assertEquivalent(
+                new Coalesce(new Reference(VARCHAR, "s1"), new Reference(VARCHAR, "s2"), new Constant(VARCHAR, utf8Slice("fallback"))),
+                new Input("s1", VARCHAR, s1),
+                new Input("s2", VARCHAR, s2));
+
+        // Trailing operand is not loaded when earlier operands cover every selected row
+        Coalesce threeArgs = new Coalesce(new Reference(BIGINT, "a"), new Reference(BIGINT, "b"), new Reference(BIGINT, "c"));
+        PageProjection threeArgsProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(
+                        threeArgs,
+                        ImmutableMap.of(
+                                new Symbol(BIGINT, "a"), 0,
+                                new Symbol(BIGINT, "b"), 1,
+                                new Symbol(BIGINT, "c"), 2),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        TestingSourcePage coveredByFirstTwo = new TestingSourcePage(
+                2,
+                createLongsBlock(1L, null),
+                createLongsBlock(null, 2L),
+                createLongsBlock(3L, 4L));
+        Block coveredResult = threeArgsProjection.project(
+                SESSION,
+                threeArgsProjection.getInputChannels().getInputChannels(coveredByFirstTwo),
+                SelectedPositions.positionsRange(0, 2));
+        assertBlockValues(coveredResult, 1L, 2L);
+        assertThat(coveredByFirstTwo.wasLoaded(0)).isTrue();
+        assertThat(coveredByFirstTwo.wasLoaded(1)).isTrue();
+        assertThat(coveredByFirstTwo.wasLoaded(2)).isFalse();
+
+        TestingSourcePage needsThird = new TestingSourcePage(
+                2,
+                createLongsBlock(1L, null),
+                createLongsBlock(null, null),
+                createLongsBlock(3L, 4L));
+        Block thirdResult = threeArgsProjection.project(
+                SESSION,
+                threeArgsProjection.getInputChannels().getInputChannels(needsThird),
+                SelectedPositions.positionsRange(0, 2));
+        assertBlockValues(thirdResult, 1L, 4L);
+        assertThat(needsThird.wasLoaded(2)).isTrue();
     }
 
     @Test
@@ -363,7 +468,8 @@ public class TestPageFunctionCompiler
                         new Coalesce(new Reference(BIGINT, "$col_0"), new Constant(BIGINT, 42L)),
                         LAYOUT,
                         SQL_STANDARD,
-                        Optional.empty())
+                        Optional.empty(),
+                        false)
                 .get();
 
         // dictionary block with nulls, read out of order and with repeats
@@ -824,12 +930,14 @@ public class TestPageFunctionCompiler
                 new Coalesce(input, new Constant(JSON, JsonItems.fromText(utf8Slice("1")))),
                 layout,
                 SQL_STANDARD,
-                Optional.empty()).get();
+                Optional.empty(),
+                false).get();
         PageProjection second = compiler.compileProjection(
                 new Coalesce(input, new Constant(JSON, JsonItems.fromText(utf8Slice("1.0")))),
                 layout,
                 SQL_STANDARD,
-                Optional.empty()).get();
+                Optional.empty(),
+                false).get();
         SourcePage page = SourcePage.create(new Page(JSON.createBlockBuilder(null, 1).appendNull().build()));
         Block firstResult = first.project(SESSION, first.getInputChannels().getInputChannels(page), SelectedPositions.positionsRange(0, 1));
         Block secondResult = second.project(SESSION, second.getInputChannels().getInputChannels(page), SelectedPositions.positionsRange(0, 1));
