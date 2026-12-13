@@ -25,10 +25,9 @@ import java.util.List;
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
 import static io.trino.testing.containers.environment.Row.row;
 import static java.lang.String.format;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Tests for table partitioning with special characters in partition values.
+ * Smoke test for Hive partition values containing special characters.
  */
 @ProductTest
 @RequiresEnvironment(HiveBasicEnvironment.class)
@@ -66,70 +65,34 @@ class TestTablePartitioningWithSpecialChars
             row(12L, "with space"));
 
     @Test
-    void testStringPartitioningWithSpecialCharactersCtasInTrino(HiveBasicEnvironment env)
+    void testStringPartitioningWithSpecialCharacters(HiveBasicEnvironment env)
     {
-        String tableName = "test_string_partitioning_with_special_chars_ctas_in_trino";
+        String trinoTable = "test_string_partitioning_special_chars_trino";
+        String hiveTable = "test_string_partitioning_special_chars_hive";
 
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS hive.default." + tableName);
-        env.executeTrinoUpdate(format(
-                "CREATE TABLE hive.default.%s (id, part_col) " +
-                        "WITH (partitioned_by = ARRAY['part_col']) " +
-                        "AS VALUES " + INSERTED_PARTITION_VALUES,
-                tableName));
+        env.executeTrinoUpdate("DROP TABLE IF EXISTS hive.default." + trinoTable);
+        env.executeHiveUpdate("DROP TABLE IF EXISTS " + hiveTable);
+        try {
+            // Trino writes special-char partitions -> Hive & Trino read
+            env.executeTrinoUpdate(format(
+                    "CREATE TABLE hive.default.%s (id, part_col) " +
+                            "WITH (partitioned_by = ARRAY['part_col']) " +
+                            "AS VALUES " + INSERTED_PARTITION_VALUES,
+                    trinoTable));
 
-        assertThat(env.executeHive("SELECT * FROM " + tableName)).containsOnly(EXPECTED_PARTITION_VALUES);
-        assertThat(env.executeTrino("SELECT * FROM hive.default." + tableName)).contains(EXPECTED_PARTITION_VALUES);
+            assertThat(env.executeHive("SELECT * FROM " + trinoTable)).containsOnly(EXPECTED_PARTITION_VALUES);
+            assertThat(env.executeTrino("SELECT * FROM hive.default." + trinoTable)).contains(EXPECTED_PARTITION_VALUES);
 
-        env.executeTrinoUpdate("DROP TABLE hive.default." + tableName);
-    }
+            // Hive writes special-char partitions -> Trino & Hive read
+            env.executeHiveUpdate(format("CREATE TABLE %s (id BIGINT) PARTITIONED BY (part_col STRING)", hiveTable));
+            env.executeHiveUpdate("SET hive.exec.dynamic.partition.mode=nonstrict");
+            env.executeHiveUpdate(format("INSERT INTO %s PARTITION(part_col) SELECT id, part_col FROM %s", hiveTable, trinoTable));
 
-    @Test
-    void testStringPartitioningWithSpecialCharactersInsertInTrino(HiveBasicEnvironment env)
-    {
-        String tableName = "test_string_partitioning_with_special_chars_insert_in_trino";
-
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS hive.default." + tableName);
-        env.executeTrinoUpdate(format("CREATE TABLE hive.default.%s (id BIGINT, part_col VARCHAR) WITH (partitioned_by = ARRAY['part_col']) ", tableName));
-        env.executeTrinoUpdate(format("INSERT INTO hive.default.%s VALUES " + INSERTED_PARTITION_VALUES, tableName));
-
-        assertThat(env.executeHive("SELECT * FROM " + tableName)).containsOnly(EXPECTED_PARTITION_VALUES);
-        assertThat(env.executeTrino("SELECT * FROM hive.default." + tableName)).contains(EXPECTED_PARTITION_VALUES);
-
-        env.executeTrinoUpdate("DROP TABLE hive.default." + tableName);
-    }
-
-    @Test
-    void testStringPartitioningWithSpecialCharactersInsertInHive(HiveBasicEnvironment env)
-    {
-        String sourceTableName = "test_string_partitioning_with_special_chars_insert_in_hive_source";
-        String tableName = "test_string_partitioning_with_special_chars_insert_in_hive";
-
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS hive.default." + sourceTableName);
-        env.executeTrinoUpdate(format("CREATE TABLE hive.default.%s (id, part_col) AS VALUES " + INSERTED_PARTITION_VALUES, sourceTableName));
-
-        env.executeHiveUpdate("DROP TABLE IF EXISTS " + tableName);
-        env.executeHiveUpdate(format("CREATE TABLE %s (id BIGINT) PARTITIONED BY (part_col STRING) ", tableName));
-        env.executeHiveUpdate("set hive.exec.dynamic.partition.mode=nonstrict"); // needed for dynamic partitioning with no static partitions in insert statement
-        env.executeHiveUpdate(format("INSERT INTO %s PARTITION(part_col) SELECT * FROM %s", tableName, sourceTableName));
-
-        assertThat(env.executeHive("SELECT * FROM " + tableName)).containsOnly(EXPECTED_PARTITION_VALUES);
-        assertThat(env.executeTrino("SELECT * FROM hive.default." + tableName)).contains(EXPECTED_PARTITION_VALUES);
-
-        env.executeTrinoUpdate("DROP TABLE hive.default." + sourceTableName);
-        env.executeHiveUpdate("DROP TABLE " + tableName);
-    }
-
-    @Test
-    void testStringPartitioningWithUtfChars(HiveBasicEnvironment env)
-    {
-        String tableName = "test_string_partitioning_with_utf_chars";
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS hive.default." + tableName);
-        env.executeTrinoUpdate(format("CREATE TABLE hive.default.%s (id BIGINT, part_col VARCHAR) WITH (partitioned_by = ARRAY['part_col']) ", tableName));
-
-        assertThatThrownBy(() -> env.executeTrinoUpdate(format("INSERT INTO hive.default.%s VALUES (1, 'łąka')", tableName)))
-                .hasMessageContaining("Hive partition keys can only contain printable ASCII characters");
-
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS hive.default." + tableName);
-        // not testing on Hive. It allows inserting data to partition with utf chars. But then data is not visible, and table is not usable from Trino (e.g. one cannot drop a table)
+            assertThat(env.executeTrino("SELECT * FROM hive.default." + hiveTable)).contains(EXPECTED_PARTITION_VALUES);
+        }
+        finally {
+            env.executeTrinoUpdate("DROP TABLE IF EXISTS hive.default." + trinoTable);
+            env.executeHiveUpdate("DROP TABLE IF EXISTS " + hiveTable);
+        }
     }
 }

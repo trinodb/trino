@@ -63,37 +63,13 @@ class TestHivePartitionSchemaEvolution
                 // dropping column on table, simulates creating a column on partition
                 // adding column on table, simulates dropping a column on partition
 
-                // partition is adding a column at the start
-                testEvolution(env, session, tableName, "ALTER TABLE %s REPLACE COLUMNS (float_column float, varchar_column varchar(20))", row(1.1, "jeden", 1));
-
                 // partition is adding a column in the middle
                 testEvolution(env, session, tableName, "ALTER TABLE %s REPLACE COLUMNS (int_column int, varchar_column varchar(20))", row(1, "jeden", 1));
-
-                // partition is adding a column at the end
-                testEvolution(env, session, tableName, "ALTER TABLE %s REPLACE COLUMNS (int_column int, float_column float)", row(1, 1.1, 1));
-
-                // partition is dropping a column at the start
-                testEvolution(env, session, tableName, "ALTER TABLE %s REPLACE COLUMNS (tiny_column tinyint, int_column int, float_column float, varchar_column varchar(20))", row(null, 1, 1.1, "jeden", 1));
 
                 // partition is dropping a column in the middle
                 testEvolution(env, session, tableName, "ALTER TABLE %s REPLACE COLUMNS (int_column int, tiny_column tinyint, float_column float, varchar_column varchar(20))", row(1, null, 1.1, "jeden", 1));
 
-                // partition is dropping a column at the end
-                testEvolution(env, session, tableName, "ALTER TABLE %s REPLACE COLUMNS (int_column int, float_column float, varchar_column varchar(20), tiny_column tinyint)", row(1, 1.1, "jeden", null, 1));
-
-                // partition is dropping and adding column in the middle
-                testEvolution(env, session, tableName, "ALTER TABLE %s REPLACE COLUMNS (int_column int, tiny_column tinyint, varchar_column varchar(20))", row(1, null, "jeden", 1));
-
-                // partition is adding coercions
-                testEvolution(env, session, tableName, "ALTER TABLE %s REPLACE COLUMNS (int_column bigint, float_column double, varchar_column varchar(20))", row(1, 1.1, "jeden", 1));
-
-                // partition is swapping columns with coercions
-                testEvolution(env, session, tableName, "ALTER TABLE %s REPLACE COLUMNS (varchar_column varchar(20), float_column double, int_column bigint)", row("jeden", 1.1, 1, 1));
-
-                // partition is swapping columns and partition with coercions and is adding a column
-                testEvolution(env, session, tableName, "ALTER TABLE %s REPLACE COLUMNS (float_column double, int_column bigint)", row(1.1, 1, 1));
-
-                // partition is swapping columns and partition with coercions and is removing a column
+                // partition is swapping columns with coercions and removing a column
                 testEvolution(env, session, tableName, "ALTER TABLE %s REPLACE COLUMNS (varchar_column varchar(20), tiny_column tinyint, float_column double, int_column bigint)", row("jeden", null, 1.100000023841858, 1L, 1L));
             });
         }

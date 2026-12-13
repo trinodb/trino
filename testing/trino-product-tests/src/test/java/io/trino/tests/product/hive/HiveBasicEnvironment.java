@@ -88,26 +88,6 @@ public class HiveBasicEnvironment
                 .withConfigProperty("task.max-writer-count", "2")
                 .withFile("/etc/trino/hdfs-site.xml", hadoop.getHdfsClientSiteXml())
                 .withCatalog("hive", partitionAwareHiveCatalogProperties())
-                // Second catalog for testing external table writes
-                .withCatalog("hive_with_external_writes", hiveCatalog(HIVE_METASTORE_URI)
-                        .withHadoopFileSystem()
-                        .withCommonProperties()
-                        .withPartitionProcedures()
-                        .put("hive.non-managed-table-writes-enabled", "true")
-                        .build())
-                // Catalog for testing nanosecond timestamp precision
-                .withCatalog("hive_timestamp_nanos", hiveCatalog(HIVE_METASTORE_URI)
-                        .withHadoopFileSystem()
-                        .withCommonProperties()
-                        .put("hive.timestamp-precision", "NANOSECONDS")
-                        .build())
-                // Catalog for testing run-as-invoker mode for views
-                .withCatalog("hive_with_run_view_as_invoker", hiveCatalog(HIVE_METASTORE_URI)
-                        .withHadoopFileSystem()
-                        .withCommonProperties()
-                        .put("hive.hive-views.run-as-invoker", "true")
-                        .put("hive.security", "sql-standard")
-                        .build())
                 .withCatalog("tpch", Map.of("connector.name", "tpch"))
                 .build();
         trinoCluster.start();
@@ -274,30 +254,6 @@ public class HiveBasicEnvironment
 
     @Override
     public Connection createTrinoConnection(String user)
-            throws SQLException
-    {
-        return trinoCluster.createConnection(user, "hive", "default");
-    }
-
-    /**
-     * Creates a JDBC connection to Trino without a default catalog/schema.
-     * <p>
-     * This is useful for testing scenarios where queries must fully qualify table names.
-     */
-    public Connection createTrinoConnectionWithoutDefaultCatalog()
-            throws SQLException
-    {
-        return trinoCluster.createConnection("hive");
-    }
-
-    /**
-     * Creates a JDBC connection to Trino as the specified user.
-     * <p>
-     * This is useful for testing user-specific behavior such as view invoker mode.
-     *
-     * @param user the user name to connect as
-     */
-    public Connection createTrinoConnectionAsUser(String user)
             throws SQLException
     {
         return trinoCluster.createConnection(user, "hive", "default");

@@ -16,10 +16,12 @@ package io.trino.plugin.hive;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.io.Resources;
+import io.trino.Session;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.metastore.Column;
+import io.trino.metastore.Database;
 import io.trino.metastore.HiveMetastore;
 import io.trino.metastore.HiveMetastoreFactory;
 import io.trino.metastore.HiveType;
@@ -28,6 +30,7 @@ import io.trino.metastore.Storage;
 import io.trino.metastore.StorageFormat;
 import io.trino.metastore.Table;
 import io.trino.spi.security.ConnectorIdentity;
+import io.trino.spi.security.PrincipalType;
 import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
 
@@ -146,6 +149,155 @@ public class TestHiveConnectorTest
             }
         }
         finally {
+            fileSystem.deleteDirectory(tempDir);
+        }
+    }
+
+    @Test
+    public void testHiveSystemSchemasFilteredOut()
+    {
+        HiveMetastore metastore = getConnectorService(getDistributedQueryRunner(), HiveMetastoreFactory.class)
+                .createMetastore(Optional.empty());
+        String tableName = "test_sys_filter_" + randomNameSuffix();
+
+        metastore.createDatabase(Database.builder()
+                .setDatabaseName("sys")
+                .setOwnerName(Optional.of("public"))
+                .setOwnerType(Optional.of(PrincipalType.ROLE))
+                .build());
+        metastore.createTable(
+                new Table(
+                        "sys",
+                        "version",
+                        Optional.of("hive"),
+                        "MANAGED_TABLE",
+                        new Storage(
+                                HiveStorageFormat.ORC.toStorageFormat(),
+                                Optional.of("local:///hive/sys/version"),
+                                Optional.empty(),
+                                false,
+                                ImmutableMap.of()),
+                        List.of(new Column("ver_id", HiveType.HIVE_LONG, Optional.empty(), Map.of())),
+                        List.of(),
+                        ImmutableMap.of(),
+                        Optional.empty(),
+                        Optional.empty(),
+                        OptionalLong.empty()),
+                PrincipalPrivileges.fromHivePrivilegeInfos(ImmutableSet.of()));
+
+        metastore.createDatabase(Database.builder()
+                .setDatabaseName("information_schema")
+                .setOwnerName(Optional.of("public"))
+                .setOwnerType(Optional.of(PrincipalType.ROLE))
+                .build());
+        metastore.createTable(
+                new Table(
+                        "information_schema",
+                        "column_privileges",
+                        Optional.of("hive"),
+                        "MANAGED_TABLE",
+                        new Storage(
+                                HiveStorageFormat.ORC.toStorageFormat(),
+                                Optional.of("local:///hive/information_schema/column_privileges"),
+                                Optional.empty(),
+                                false,
+                                ImmutableMap.of()),
+                        List.of(new Column("is_updatable", HiveType.HIVE_STRING, Optional.empty(), Map.of())),
+                        List.of(),
+                        ImmutableMap.of(),
+                        Optional.empty(),
+                        Optional.empty(),
+                        OptionalLong.empty()),
+                PrincipalPrivileges.fromHivePrivilegeInfos(ImmutableSet.of()));
+
+        assertUpdate("CREATE TABLE %s (a bigint)".formatted(tableName));
+        try {
+            assertThat(computeActual("SHOW SCHEMAS").getOnlyColumnAsSet())
+                    .contains("information_schema", getSession().getSchema().orElseThrow())
+                    .doesNotContain("sys");
+            assertQueryFails("SHOW TABLES FROM sys", ".*Schema 'sys' does not exist");
+            assertQueryFails("DESCRIBE sys.version", ".*Schema 'sys' does not exist");
+            assertQueryFails("SELECT * FROM sys.version", ".*Schema 'sys' does not exist");
+            assertQueryReturnsEmptyResult("SELECT table_name FROM information_schema.tables WHERE table_schema = 'sys'");
+            assertQueryReturnsEmptyResult("SELECT column_name FROM information_schema.columns WHERE table_schema = 'sys'");
+
+            assertThat(computeActual("SHOW TABLES FROM information_schema").getOnlyColumnAsSet())
+                    .contains("tables", "columns")
+                    .doesNotContain("column_privileges");
+            assertQueryFails("DESCRIBE information_schema.column_privileges", ".*Table 'hive.information_schema.column_privileges' does not exist");
+            assertQueryFails("SELECT * FROM information_schema.column_privileges", ".*Table 'hive.information_schema.column_privileges' does not exist");
+            assertQueryReturnsEmptyResult("SELECT table_name FROM information_schema.tables WHERE table_schema = 'information_schema' AND table_name = 'column_privileges'");
+            assertQueryReturnsEmptyResult("SELECT column_name FROM information_schema.columns WHERE table_schema = 'information_schema' AND table_name = 'column_privileges'");
+        }
+        finally {
+            assertUpdate("DROP TABLE " + tableName);
+            metastore.dropTable("sys", "version", false);
+            metastore.dropDatabase("sys", false);
+            metastore.dropTable("information_schema", "column_privileges", false);
+            metastore.dropDatabase("information_schema", false);
+        }
+    }
+
+    @Test
+    public void testIgnoreAbsentPartitions()
+            throws Exception
+    {
+        TrinoFileSystem fileSystem = getConnectorService(getQueryRunner(), TrinoFileSystemFactory.class)
+                .create(ConnectorIdentity.ofUser("test"));
+        String schema = getSession().getSchema().orElseThrow();
+        Session ignoreAbsentSession = Session.builder(getSession())
+                .setCatalogSessionProperty("hive", "ignore_absent_partitions", "true")
+                .build();
+        Session failOnAbsentSession = Session.builder(getSession())
+                .setCatalogSessionProperty("hive", "ignore_absent_partitions", "false")
+                .build();
+
+        Location tempDir = Location.of("local:///temp_absent_" + UUID.randomUUID());
+        Location partitionedDir = tempDir.appendPath("partitioned");
+        Location existingPartition = tempDir.appendPath("p_regionkey=1");
+        Location absentPartition = tempDir.appendPath("p_regionkey=9999");
+        Location unpartitionedDir = tempDir.appendPath("unpartitioned");
+        fileSystem.createDirectory(partitionedDir);
+        fileSystem.createDirectory(existingPartition);
+        try (OutputStream out = fileSystem.newOutputFile(existingPartition.appendPath("data.txt")).create()) {
+            out.write("10\n20\n30\n".getBytes(UTF_8));
+        }
+        fileSystem.createDirectory(absentPartition);
+        fileSystem.createDirectory(unpartitionedDir);
+
+        String partitionedTable = "test_ignore_absent_partitions_" + randomNameSuffix();
+        String unpartitionedTable = "test_unpartitioned_absent_" + randomNameSuffix();
+        try {
+            assertUpdate(
+                    """
+                    CREATE TABLE %s (n_nationkey bigint, p_regionkey bigint)
+                    WITH (format = 'TEXTFILE', external_location = '%s', partitioned_by = ARRAY['p_regionkey'])
+                    """.formatted(partitionedTable, partitionedDir));
+            assertUpdate("CALL system.register_partition('%s', '%s', ARRAY['p_regionkey'], ARRAY['1'], '%s')".formatted(
+                    schema,
+                    partitionedTable,
+                    existingPartition));
+            assertUpdate("CALL system.register_partition('%s', '%s', ARRAY['p_regionkey'], ARRAY['9999'], '%s')".formatted(
+                    schema,
+                    partitionedTable,
+                    absentPartition));
+
+            fileSystem.deleteDirectory(absentPartition);
+
+            assertQueryFails(failOnAbsentSession, "SELECT count(*) FROM " + partitionedTable, "Partition location does not exist: .*");
+            assertQuery(ignoreAbsentSession, "SELECT count(*) FROM " + partitionedTable, "VALUES 3");
+
+            assertUpdate("CREATE TABLE %s (col integer) WITH (external_location = '%s')".formatted(
+                    unpartitionedTable,
+                    unpartitionedDir));
+            fileSystem.deleteDirectory(unpartitionedDir);
+
+            assertQueryFails(failOnAbsentSession, "SELECT count(*) FROM " + unpartitionedTable, "Partition location does not exist: .*");
+            assertQueryFails(ignoreAbsentSession, "SELECT count(*) FROM " + unpartitionedTable, "Partition location does not exist: .*");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + partitionedTable);
+            assertUpdate("DROP TABLE IF EXISTS " + unpartitionedTable);
             fileSystem.deleteDirectory(tempDir);
         }
     }
