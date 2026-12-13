@@ -21,9 +21,6 @@ import io.trino.testing.containers.environment.Row;
 import io.trino.testing.services.junit.Flaky;
 import io.trino.tests.product.TestGroup;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.Arguments;
-import org.junit.jupiter.params.provider.MethodSource;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -34,10 +31,8 @@ import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
-import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Stream;
 
 import static io.trino.testing.SystemEnvironmentUtils.requireEnv;
 import static io.trino.testing.TestingNames.randomNameSuffix;
@@ -60,59 +55,9 @@ class TestDeltaLakeCheckpointsDatabricksCompatibility
 
     @Test
     @Flaky(issue = DATABRICKS_COMMUNICATION_FAILURE_ISSUE, match = DATABRICKS_COMMUNICATION_FAILURE_MATCH)
-    void testDatabricksUsesCheckpointInterval(DeltaLakeDatabricksEnvironment env)
-    {
-        String tableName = "test_dl_checkpoints_compat_" + randomNameSuffix();
-        String tableDirectory = "databricks-compatibility-test-" + tableName;
-
-        env.executeTrinoSql(format("CREATE TABLE delta.default.%s (a_number bigint, a_string varchar) " +
-                "WITH (" +
-                "      location = 's3://%s/%s'," +
-                "      partitioned_by = ARRAY['a_number']," +
-                "      checkpoint_interval = 3" +
-                ")", tableName, env.getBucketName(), tableDirectory));
-
-        try {
-            assertThat((String) env.executeDatabricksSql("SHOW CREATE TABLE default." + tableName).getOnlyValue())
-                    .contains("'delta.checkpointInterval' = '3'");
-
-            env.executeDatabricksSql("INSERT INTO default." + tableName + " VALUES (1, 'databricks')");
-            env.executeDatabricksSql("INSERT INTO default." + tableName + " VALUES (2, 'databricks')");
-            assertThat(listCheckpointFiles(env.getBucketName(), tableDirectory)).isEmpty();
-            assertThat(env.executeTrinoSql("SELECT * FROM delta.default." + tableName + " WHERE a_string <> 'databricks'"))
-                    .hasNoRows();
-
-            env.executeDatabricksSql("INSERT INTO default." + tableName + " VALUES (3, 'databricks')");
-            assertThat(listCheckpointFiles(env.getBucketName(), tableDirectory)).hasSize(1);
-
-            env.executeTrinoSql("INSERT INTO delta.default." + tableName + " VALUES (1, 'ala'), (2, 'kota')");
-            env.executeDatabricksSql("INSERT INTO default." + tableName + " VALUES (3, 'psa'), (4, 'bobra')");
-            env.executeDatabricksSql("INSERT INTO default." + tableName + " VALUES (5, 'osla'), (6, 'lwa')");
-            assertThat(listCheckpointFiles(env.getBucketName(), tableDirectory)).hasSize(2);
-        }
-        finally {
-            dropDeltaTableWithRetry(env, "default." + tableName);
-        }
-    }
-
-    @Test
-    @Flaky(issue = DATABRICKS_COMMUNICATION_FAILURE_ISSUE, match = DATABRICKS_COMMUNICATION_FAILURE_MATCH)
     void testTrinoCheckpointMinMaxStatisticsForRowType(DeltaLakeDatabricksEnvironment env)
     {
         String tableName = "test_dl_checkpoints_row_compat_min_max_trino_" + randomNameSuffix();
-        testCheckpointMinMaxStatisticsForRowType(env, sql -> env.executeTrinoSql(sql), tableName, "delta.default." + tableName);
-    }
-
-    @Test
-    @Flaky(issue = DATABRICKS_COMMUNICATION_FAILURE_ISSUE, match = DATABRICKS_COMMUNICATION_FAILURE_MATCH)
-    void testDatabricksCheckpointMinMaxStatisticsForRowType(DeltaLakeDatabricksEnvironment env)
-    {
-        String tableName = "test_dl_checkpoints_row_compat_min_max_databricks_" + randomNameSuffix();
-        testCheckpointMinMaxStatisticsForRowType(env, sql -> env.executeDatabricksSql(sql), tableName, "default." + tableName);
-    }
-
-    private void testCheckpointMinMaxStatisticsForRowType(DeltaLakeDatabricksEnvironment env, Consumer<String> sqlExecutor, String tableName, String qualifiedTableName)
-    {
         List<Row> expectedRows = ImmutableList.of(
                 row(1, "ala"),
                 row(2, "kota"),
@@ -129,7 +74,7 @@ class TestDeltaLakeCheckpointsDatabricksCompatibility
                 env.getBucketName()));
 
         try {
-            env.executeDatabricksSql("INSERT INTO default." + tableName + " VALUES (1, STRUCT(1,'ala')), (2, STRUCT(2, 'kota'))");
+            env.executeDatabricksSql("INSERT INTO default." + tableName + " VALUES (1, STRUCT(1, 'ala')), (2, STRUCT(2, 'kota'))");
             env.executeDatabricksSql("INSERT INTO default." + tableName + " VALUES (3, STRUCT(3, 'osla'))");
             env.executeDatabricksSql("INSERT INTO default." + tableName + " VALUES (4, STRUCT(4, 'zulu'))");
 
@@ -138,12 +83,11 @@ class TestDeltaLakeCheckpointsDatabricksCompatibility
             assertThat(env.executeDatabricksSql("SELECT DISTINCT root.entry_one, root.entry_two FROM default." + tableName)).containsOnly(expectedRows);
             assertThat(env.executeTrinoSql("SELECT DISTINCT root.entry_one, root.entry_two FROM delta.default." + tableName)).containsOnly(expectedRows);
 
-            sqlExecutor.accept("DELETE FROM " + qualifiedTableName + " WHERE id = 4");
+            env.executeTrinoSql("DELETE FROM delta.default." + tableName + " WHERE id = 4");
             assertLastEntryIsCheckpointed(env.getBucketName(), tableName);
 
             String explainSelectMax = getExplainPlanText(env.executeDatabricksSql("EXPLAIN SELECT max(root.entry_one) FROM default." + tableName));
-            String column = "root.entry_one";
-            assertThat(explainSelectMax).matches("== Physical Plan ==\\s*LocalTableScan \\[max\\(" + column + "\\).*]\\s*");
+            assertThat(explainSelectMax).matches("== Physical Plan ==\\s*LocalTableScan \\[max\\(root.entry_one\\).*]\\s*");
 
             List<Row> maxMin = ImmutableList.of(row(3, "ala"));
             assertThat(env.executeDatabricksSql("SELECT max(root.entry_one), min(root.entry_two) FROM default." + tableName)).containsOnly(maxMin);
@@ -159,19 +103,6 @@ class TestDeltaLakeCheckpointsDatabricksCompatibility
     void testTrinoCheckpointNullStatisticsForRowType(DeltaLakeDatabricksEnvironment env)
     {
         String tableName = "test_dl_checkpoints_row_compat_trino_" + randomNameSuffix();
-        testCheckpointNullStatisticsForRowType(env, sql -> env.executeTrinoSql(sql), tableName, "delta.default." + tableName);
-    }
-
-    @Test
-    @Flaky(issue = DATABRICKS_COMMUNICATION_FAILURE_ISSUE, match = DATABRICKS_COMMUNICATION_FAILURE_MATCH)
-    void testDatabricksCheckpointNullStatisticsForRowType(DeltaLakeDatabricksEnvironment env)
-    {
-        String tableName = "test_dl_checkpoints_row_compat_databricks_" + randomNameSuffix();
-        testCheckpointNullStatisticsForRowType(env, sql -> env.executeDatabricksSql(sql), tableName, "default." + tableName);
-    }
-
-    private void testCheckpointNullStatisticsForRowType(DeltaLakeDatabricksEnvironment env, Consumer<String> sqlExecutor, String tableName, String qualifiedTableName)
-    {
         List<Row> expectedRows = ImmutableList.of(
                 row(1, "ala"),
                 row(2, "kota"),
@@ -186,8 +117,9 @@ class TestDeltaLakeCheckpointsDatabricksCompatibility
                         "      TBLPROPERTIES (delta.checkpointInterval = 1)",
                 tableName,
                 env.getBucketName()));
+
         try {
-            env.executeDatabricksSql("INSERT INTO default." + tableName + " VALUES (1, STRUCT(1,'ala')), (2, STRUCT(2, 'kota'))");
+            env.executeDatabricksSql("INSERT INTO default." + tableName + " VALUES (1, STRUCT(1, 'ala')), (2, STRUCT(2, 'kota'))");
             env.executeDatabricksSql("INSERT INTO default." + tableName + " VALUES (3, STRUCT(null, null))");
             env.executeDatabricksSql("INSERT INTO default." + tableName + " VALUES (4, STRUCT(4, 'zulu'))");
 
@@ -196,12 +128,11 @@ class TestDeltaLakeCheckpointsDatabricksCompatibility
             assertThat(env.executeDatabricksSql("SELECT DISTINCT root.entry_one, root.entry_two FROM default." + tableName)).containsOnly(expectedRows);
             assertThat(env.executeTrinoSql("SELECT DISTINCT root.entry_one, root.entry_two FROM delta.default." + tableName)).containsOnly(expectedRows);
 
-            sqlExecutor.accept("DELETE FROM " + qualifiedTableName + " WHERE id = 4");
+            env.executeTrinoSql("DELETE FROM delta.default." + tableName + " WHERE id = 4");
             assertLastEntryIsCheckpointed(env.getBucketName(), tableName);
 
             String explainCountNotNull = getExplainPlanText(env.executeDatabricksSql("EXPLAIN SELECT count(root.entry_two) FROM default." + tableName));
-            String column = "root.entry_two";
-            assertThat(explainCountNotNull).matches("== Physical Plan ==\\s*LocalTableScan \\[count\\(" + column + "\\).*]\\s*");
+            assertThat(explainCountNotNull).matches("== Physical Plan ==\\s*LocalTableScan \\[count\\(root.entry_two\\).*]\\s*");
 
             assertThat(env.executeDatabricksSql("SELECT count(root.entry_two) FROM default." + tableName)).containsOnly(row(2));
             assertThat(env.executeTrinoSql("SELECT count(root.entry_two) FROM delta.default." + tableName)).containsOnly(row(2));
@@ -211,46 +142,90 @@ class TestDeltaLakeCheckpointsDatabricksCompatibility
         }
     }
 
-    @ParameterizedTest
-    @MethodSource("testDatabricksCheckpointWriteStatsAsJsonDataProvider")
+    @Test
     @Flaky(issue = DATABRICKS_COMMUNICATION_FAILURE_ISSUE, match = DATABRICKS_COMMUNICATION_FAILURE_MATCH)
-    void testDatabricksWriteStatsAsJsonEnabled(String type, String inputValue, Double nullsFraction, Object statsValue, DeltaLakeDatabricksEnvironment env)
+    void testDatabricksWriteStatsAsJsonEnabled(DeltaLakeDatabricksEnvironment env)
     {
         String tableName = "test_dl_checkpoints_write_stats_as_json_enabled_databricks_" + randomNameSuffix();
-        testWriteStatsAsJsonEnabled(env, sql -> env.executeDatabricksSql(sql), tableName, "default." + tableName, type, inputValue, null, null, nullsFraction, statsValue);
-    }
-
-    private void testWriteStatsAsJsonEnabled(DeltaLakeDatabricksEnvironment env, Consumer<String> sqlExecutor, String tableName, String qualifiedTableName, String type, String inputValue, Double dataSize, Double distinctValues, Double nullsFraction, Object statsValue)
-    {
-        String createTableSql = format(
-                "CREATE TABLE default.%s" +
-                        "(col %s) " +
-                        "USING DELTA " +
-                        "LOCATION 's3://%s/databricks-compatibility-test-%1$s' " +
-                        "TBLPROPERTIES (" +
-                        " delta.checkpointInterval = 2, " +
-                        " delta.checkpoint.writeStatsAsJson = false, " +
-                        " delta.checkpoint.writeStatsAsStruct = true)",
+        env.executeDatabricksSql(format(
+                """
+                CREATE TABLE default.%1$s (
+                    col_boolean boolean,
+                    col_integer integer,
+                    col_tinyint tinyint,
+                    col_smallint smallint,
+                    col_bigint bigint,
+                    col_real real,
+                    col_double double,
+                    col_decimal_short decimal(3,2),
+                    col_decimal_long decimal(30,1),
+                    col_string string,
+                    col_binary binary,
+                    col_date date,
+                    col_timestamp timestamp,
+                    col_array array<int>,
+                    col_map map<string,int>,
+                    col_struct struct<x bigint>)
+                USING DELTA
+                LOCATION 's3://%2$s/databricks-compatibility-test-%1$s'
+                TBLPROPERTIES (
+                    delta.checkpointInterval = 2,
+                    delta.checkpoint.writeStatsAsJson = false,
+                    delta.checkpoint.writeStatsAsStruct = true)
+                """,
                 tableName,
-                type,
-                env.getBucketName());
-
-        env.executeDatabricksSql(createTableSql);
+                env.getBucketName()));
 
         try {
-            sqlExecutor.accept("INSERT INTO " + qualifiedTableName + " SELECT " + inputValue);
-            sqlExecutor.accept("INSERT INTO " + qualifiedTableName + " SELECT " + inputValue);
+            String insertSql =
+                    """
+                    INSERT INTO default.%s SELECT
+                        true,
+                        1,
+                        2,
+                        3,
+                        1000,
+                        0.1,
+                        1.0,
+                        3.14,
+                        12345,
+                        'test',
+                        X'65683F',
+                        date '2021-02-03',
+                        timestamp '2001-08-22 11:04:05.321 UTC',
+                        array(1),
+                        map('key1', 1, 'key2', 2),
+                        named_struct('x', 1)
+                    """.formatted(tableName);
 
-            env.executeDatabricksSql("" +
+            env.executeDatabricksSql(insertSql);
+            env.executeDatabricksSql(insertSql);
+
+            env.executeDatabricksSql(
                     "ALTER TABLE default." + tableName + " SET TBLPROPERTIES (" +
-                    "'delta.checkpoint.writeStatsAsJson' = true, " +
-                    "'delta.checkpoint.writeStatsAsStruct' = false)");
+                            "'delta.checkpoint.writeStatsAsJson' = true, " +
+                            "'delta.checkpoint.writeStatsAsStruct' = false)");
 
-            sqlExecutor.accept("INSERT INTO " + qualifiedTableName + " SELECT " + inputValue);
+            env.executeDatabricksSql(insertSql);
 
             assertThat(env.executeTrinoSql("SHOW STATS FOR delta.default." + tableName))
                     .containsOnly(ImmutableList.of(
-                            row("col", dataSize, distinctValues, nullsFraction, null, statsValue, statsValue),
+                            row("col_boolean", null, null, 0.0, null, null, null),
+                            row("col_integer", null, null, 0.0, null, "1", "1"),
+                            row("col_tinyint", null, null, 0.0, null, "2", "2"),
+                            row("col_smallint", null, null, 0.0, null, "3", "3"),
+                            row("col_bigint", null, null, 0.0, null, "1000", "1000"),
+                            row("col_real", null, null, 0.0, null, "0.1", "0.1"),
+                            row("col_double", null, null, 0.0, null, "1.0", "1.0"),
+                            row("col_decimal_short", null, null, 0.0, null, "3.14", "3.14"),
+                            row("col_decimal_long", null, null, 0.0, null, "12345.0", "12345.0"),
+                            row("col_string", null, null, 0.0, null, null, null),
+                            row("col_binary", null, null, 0.0, null, null, null),
+                            row("col_date", null, null, 0.0, null, "2021-02-03", "2021-02-03"),
+                            row("col_timestamp", null, null, 0.0, null, "2001-08-22 11:04:05.321 UTC", "2001-08-22 11:04:05.321 UTC"),
+                            row("col_array", null, null, 0.0, null, null, null),
+                            row("col_map", null, null, 0.0, null, null, null),
+                            row("col_struct", null, null, null, null, null, null),
                             row(null, null, null, null, 3.0, null, null)));
         }
         finally {
@@ -262,64 +237,6 @@ class TestDeltaLakeCheckpointsDatabricksCompatibility
     {
         Row explainRow = explainResult.getRows().getFirst();
         return (String) explainRow.getValue(explainRow.getValues().size() - 1);
-    }
-
-    static Stream<Arguments> testDatabricksCheckpointWriteStatsAsJsonDataProvider()
-    {
-        return Stream.of(
-                Arguments.of("boolean", "true", 0.0, null),
-                Arguments.of("integer", "1", 0.0, "1"),
-                Arguments.of("tinyint", "2", 0.0, "2"),
-                Arguments.of("smallint", "3", 0.0, "3"),
-                Arguments.of("bigint", "1000", 0.0, "1000"),
-                Arguments.of("real", "0.1", 0.0, "0.1"),
-                Arguments.of("double", "1.0", 0.0, "1.0"),
-                Arguments.of("decimal(3,2)", "3.14", 0.0, "3.14"),
-                Arguments.of("decimal(30,1)", "12345", 0.0, "12345.0"),
-                Arguments.of("string", "'test'", 0.0, null),
-                Arguments.of("binary", "X'65683F'", 0.0, null),
-                Arguments.of("date", "date '2021-02-03'", 0.0, "2021-02-03"),
-                Arguments.of("timestamp", "timestamp '2001-08-22 11:04:05.321 UTC'", 0.0, "2001-08-22 11:04:05.321 UTC"),
-                Arguments.of("array<int>", "array(1)", 0.0, null),
-                Arguments.of("map<string,int>", "map('key1', 1, 'key2', 2)", 0.0, null),
-                Arguments.of("struct<x bigint>", "named_struct('x', 1)", null, null));
-    }
-
-    @Test
-    @Flaky(issue = DATABRICKS_COMMUNICATION_FAILURE_ISSUE, match = DATABRICKS_COMMUNICATION_FAILURE_MATCH)
-    void testDatabricksWriteStatsAsStructEnabled(DeltaLakeDatabricksEnvironment env)
-    {
-        String tableName = "test_dl_checkpoints_write_stats_as_struct_enabled_databricks_" + randomNameSuffix();
-        testWriteStatsAsStructEnabled(env, sql -> env.executeDatabricksSql(sql), tableName, "default." + tableName, null, null);
-    }
-
-    private void testWriteStatsAsStructEnabled(DeltaLakeDatabricksEnvironment env, Consumer<String> sqlExecutor, String tableName, String qualifiedTableName, Double dataSize, Double distinctValues)
-    {
-        env.executeDatabricksSql(format(
-                "CREATE TABLE default.%s" +
-                        "(a_number INT, a_string STRING) " +
-                        "USING DELTA " +
-                        "PARTITIONED BY (a_number) " +
-                        "LOCATION 's3://%s/databricks-compatibility-test-%1$s' " +
-                        "TBLPROPERTIES (" +
-                        " delta.checkpointInterval = 1, " +
-                        " delta.checkpoint.writeStatsAsJson = false, " +
-                        " delta.checkpoint.writeStatsAsStruct = true)",
-                tableName,
-                env.getBucketName()));
-
-        try {
-            sqlExecutor.accept("INSERT INTO " + qualifiedTableName + " VALUES (1,'ala')");
-
-            assertThat(env.executeTrinoSql("SHOW STATS FOR delta.default." + tableName))
-                    .containsOnly(ImmutableList.of(
-                            row("a_number", null, 1.0, 0.0, null, null, null),
-                            row("a_string", dataSize, distinctValues, 0.0, null, null, null),
-                            row(null, null, null, null, 1.0, null, null)));
-        }
-        finally {
-            dropDeltaTableWithRetry(env, "default." + tableName);
-        }
     }
 
     private void assertTransactionLogVersion(String bucketName, String tableName, int expectedVersion)

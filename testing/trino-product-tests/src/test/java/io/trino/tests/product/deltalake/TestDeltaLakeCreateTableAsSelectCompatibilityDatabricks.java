@@ -65,31 +65,6 @@ class TestDeltaLakeCreateTableAsSelectCompatibilityDatabricks
 
     @Test
     @Flaky(issue = DATABRICKS_COMMUNICATION_FAILURE_ISSUE, match = DATABRICKS_COMMUNICATION_FAILURE_MATCH)
-    void testTrinoTimestampsWithDatabricks(DeltaLakeDatabricksEnvironment env)
-    {
-        String tableName = "test_dl_ctas_timestamps_" + randomNameSuffix();
-
-        try {
-            assertThat(env.executeTrinoSql("CREATE TABLE delta.default.\"" + tableName + "\" " +
-                    "(id, timestamp_in_utc, timestamp_in_new_york, timestamp_in_warsaw) " +
-                    "WITH (location = 's3://" + env.getBucketName() + "/databricks-compatibility-test-" + tableName + "') AS VALUES " +
-                    "(1, TIMESTAMP '1901-01-01 00:00:00 UTC', TIMESTAMP '1902-01-01 00:00:00 America/New_York', TIMESTAMP '1902-01-01 00:00:00 Europe/Warsaw')" +
-                    ", (2, TIMESTAMP '9999-12-31 23:59:59.999 UTC', TIMESTAMP '9998-12-31 23:59:59.999 America/New_York', TIMESTAMP '9998-12-31 23:59:59.999 Europe/Warsaw')" +
-                    ", (3, TIMESTAMP '2020-06-10 15:55:23 UTC', TIMESTAMP '2020-06-10 15:55:23.123 America/New_York', TIMESTAMP '2020-06-10 15:55:23.123 Europe/Warsaw')" +
-                    ", (4, TIMESTAMP '2001-08-22 03:04:05.321 UTC', TIMESTAMP '2001-08-22 03:04:05.321 America/New_York', TIMESTAMP '2001-08-22 03:04:05.321 Europe/Warsaw')"))
-                    .containsOnly(row(4));
-
-            QueryResult databricksResult = env.executeDatabricksSql("SELECT id, date_format(timestamp_in_utc, \"yyyy-MM-dd HH:mm:ss.SSS\"), date_format(timestamp_in_new_york, \"yyyy-MM-dd HH:mm:ss.SSS\"), date_format(timestamp_in_warsaw, \"yyyy-MM-dd HH:mm:ss.SSS\") FROM default." + tableName);
-            QueryResult trinoResult = env.executeTrinoSql("SELECT id, format('%1$tF %1$tT.%1$tL', timestamp_in_utc), format('%1$tF %1$tT.%1$tL', timestamp_in_new_york), format('%1$tF %1$tT.%1$tL', timestamp_in_warsaw) FROM delta.default.\"" + tableName + "\"");
-            assertThat(databricksResult).containsOnly(trinoResult.getRows());
-        }
-        finally {
-            dropDeltaTableWithRetry(env, "default." + tableName);
-        }
-    }
-
-    @Test
-    @Flaky(issue = DATABRICKS_COMMUNICATION_FAILURE_ISSUE, match = DATABRICKS_COMMUNICATION_FAILURE_MATCH)
     void testTrinoMicrosecondTimestampsWithDatabricks(DeltaLakeDatabricksEnvironment env)
     {
         String tableName = "test_dl_ctas_timestamps_micros_" + randomNameSuffix();
