@@ -2072,7 +2072,7 @@ public class TestDeltaLakeBasic
                         entry("delta.identity.step", 1),
                         entry("delta.identity.allowExplicitInsert", false));
 
-        // Verify a column operation preserves delta.identity.* column properties
+        // Verify metadata operations preserve delta.identity.* column properties
         assertUpdate("COMMENT ON COLUMN " + tableName + ".b IS 'test column comment'");
 
         List<DeltaLakeTransactionLogEntry> transactionLogAfterComment = getEntriesFromJson(1, tableLocation.resolve("_delta_log").toString());
@@ -2084,6 +2084,26 @@ public class TestDeltaLakeBasic
                         entry("delta.identity.start", 1),
                         entry("delta.identity.step", 1),
                         entry("delta.identity.allowExplicitInsert", false));
+
+        assertUpdate("COMMENT ON TABLE " + tableName + " IS 'test table comment'");
+        assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN c INT");
+
+        List<DeltaLakeTransactionLogEntry> transactionLogAfterAddColumn = getEntriesFromJson(3, tableLocation.resolve("_delta_log").toString());
+        MetadataEntry addColumnMetadataEntry = transactionLogAfterAddColumn.stream()
+                .map(DeltaLakeTransactionLogEntry::getMetaData)
+                .filter(Objects::nonNull)
+                .findFirst()
+                .orElseThrow();
+        assertThat(addColumnMetadataEntry.getDescription()).isEqualTo("test table comment");
+        assertThat(getColumnsMetadata(addColumnMetadataEntry).get("b"))
+                .containsExactly(
+                        entry("comment", "test column comment"),
+                        entry("delta.identity.start", 1),
+                        entry("delta.identity.step", 1),
+                        entry("delta.identity.allowExplicitInsert", false));
+        assertUpdate("CALL system.vacuum(CURRENT_SCHEMA, '%s', '7d')".formatted(tableName));
+
+        assertUpdate("DROP TABLE " + tableName);
     }
 
     /**

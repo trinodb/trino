@@ -37,7 +37,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -161,63 +160,9 @@ public class DeltaLakeDatabricksEnvironment
         return executeSql(this::createTrinoConnection, sql, "Trino");
     }
 
-    public List<QueryResult> executeTrinoSqlStatements(String... sqlStatements)
-    {
-        try (Connection connection = createTrinoConnection();
-                Statement statement = connection.createStatement()) {
-            List<QueryResult> results = new ArrayList<>(sqlStatements.length);
-            for (String sql : sqlStatements) {
-                boolean hasResultSet = statement.execute(sql);
-                if (hasResultSet) {
-                    try (ResultSet resultSet = statement.getResultSet()) {
-                        results.add(QueryResult.forResultSet(resultSet));
-                    }
-                    continue;
-                }
-
-                int updateCount = statement.getUpdateCount();
-                if (updateCount < 0) {
-                    updateCount = 0;
-                }
-                results.add(QueryResult.forRows(List.of(List.of(updateCount))));
-            }
-            return results;
-        }
-        catch (SQLException e) {
-            throw new RuntimeException("Failed to execute Trino statements: " + String.join(" | ", sqlStatements) + " (" + e.getMessage() + ")", e);
-        }
-    }
-
     public QueryResult executeDatabricksSql(@Language("SQL") String sql)
     {
         return executeSql(this::createDatabricksConnection, sql, "Databricks");
-    }
-
-    public List<QueryResult> executeDatabricksSqlStatements(String... sqlStatements)
-    {
-        try (Connection connection = createDatabricksConnection();
-                Statement statement = connection.createStatement()) {
-            List<QueryResult> results = new ArrayList<>(sqlStatements.length);
-            for (String sql : sqlStatements) {
-                boolean hasResultSet = statement.execute(sql);
-                if (hasResultSet) {
-                    try (ResultSet resultSet = statement.getResultSet()) {
-                        results.add(QueryResult.forResultSet(resultSet));
-                    }
-                    continue;
-                }
-
-                int updateCount = statement.getUpdateCount();
-                if (updateCount < 0) {
-                    updateCount = 0;
-                }
-                results.add(QueryResult.forRows(List.of(List.of(updateCount))));
-            }
-            return results;
-        }
-        catch (SQLException e) {
-            throw new RuntimeException("Failed to execute Databricks statements: " + String.join(" | ", sqlStatements) + " (" + e.getMessage() + ")", e);
-        }
     }
 
     public GlueClient createGlueClient()
