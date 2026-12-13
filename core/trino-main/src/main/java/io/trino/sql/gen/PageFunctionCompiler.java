@@ -41,6 +41,7 @@ import io.trino.operator.project.ConstantPageProjection;
 import io.trino.operator.project.GeneratedPageProjection;
 import io.trino.operator.project.InputChannels;
 import io.trino.operator.project.InputPageProjection;
+import io.trino.operator.project.IsNullPageProjection;
 import io.trino.operator.project.PageFieldsToInputParametersRewriter;
 import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.PageProjection;
@@ -62,6 +63,7 @@ import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.FieldReference;
+import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.Row;
@@ -104,6 +106,7 @@ import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewritePageFieldsToInputParameters;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.gen.InputReferenceCompiler.generateInputReference;
 import static io.trino.sql.gen.LambdaBytecodeGenerator.generateMethodsForLambda;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
@@ -270,6 +273,13 @@ public class PageFunctionCompiler
             }
         }
 
+        if (columnarProjectionEnabled && projection instanceof IsNull isNull) {
+            Optional<Supplier<PageProjection>> columnarIsNull = compileColumnarIsNullProjection(isNull, layout);
+            if (columnarIsNull.isPresent()) {
+                return columnarIsNull.get();
+            }
+        }
+
         CompiledProjection compiled;
         try {
             if (projectionCache == null) {
@@ -352,6 +362,22 @@ public class PageFunctionCompiler
                 coalesce,
                 arguments.inputChannels(),
                 arguments.arguments()));
+    }
+
+    private static Optional<Supplier<PageProjection>> compileColumnarIsNullProjection(IsNull isNull, Map<Symbol, Integer> layout)
+    {
+        if (isNull.value() instanceof Reference reference) {
+            Integer channel = layout.get(Symbol.from(reference));
+            if (channel != null) {
+                IsNullPageProjection projectionFunction = new IsNullPageProjection(isNull, channel);
+                return Optional.of(() -> projectionFunction);
+            }
+        }
+        else if (isNull.value() instanceof Constant constant) {
+            ConstantPageProjection projectionFunction = new ConstantPageProjection(constant.value() == null, BOOLEAN);
+            return Optional.of(() -> projectionFunction);
+        }
+        return Optional.empty();
     }
 
     private static Optional<ProjectionArguments> createProjectionArguments(List<Expression> expressions, Map<Symbol, Integer> layout)
