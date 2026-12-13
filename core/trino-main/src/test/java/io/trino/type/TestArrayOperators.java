@@ -6470,4 +6470,54 @@ public class TestArrayOperators
             assertThat(allNullSelection.isNull(i)).isTrue();
         }
     }
+
+    @Test
+    public void testColumnarArraySort()
+    {
+        ArrayBlockBuilder unsortedBuilder = VARCHAR_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                unsortedBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            unsortedBuilder.buildEntry(elements -> {
+                for (int i = value % 5; i > 0; i--) {
+                    if (i == 2 && value % 2 == 0) {
+                        elements.appendNull();
+                    }
+                    else {
+                        VARCHAR.writeString(elements, "v-" + i);
+                    }
+                }
+            });
+        }
+        Block unsorted = unsortedBuilder.build();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_sort", new Reference(VARCHAR_ARRAY, "input")),
+                new Input("input", VARCHAR_ARRAY, unsorted));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_sort", new Reference(VARCHAR_ARRAY, "input")),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, unsorted)));
+        // already sorted arrays (with nulls last) return the input directly without copying
+        ArrayBlockBuilder sortedBuilder = VARCHAR_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                sortedBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            sortedBuilder.buildEntry(elements -> {
+                for (int i = 0; i < value % 4; i++) {
+                    VARCHAR.writeString(elements, "v-" + i);
+                }
+                if (value % 2 == 0) {
+                    elements.appendNull();
+                }
+            });
+        }
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_sort", new Reference(VARCHAR_ARRAY, "input")),
+                new Input("input", VARCHAR_ARRAY, sortedBuilder.build()));
+    }
 }
