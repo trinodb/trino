@@ -96,7 +96,7 @@ import static io.trino.plugin.iceberg.IcebergUtil.getHiveCompressionCodec;
 import static io.trino.plugin.iceberg.IcebergUtil.getOrcBloomFilterColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.getOrcBloomFilterFpp;
 import static io.trino.plugin.iceberg.IcebergUtil.getParquetBloomFilterColumns;
-import static io.trino.plugin.iceberg.IcebergUtil.getParquetDictionaryDisabledColumns;
+import static io.trino.plugin.iceberg.IcebergUtil.getParquetDictionaryDisabledColumnNames;
 import static io.trino.plugin.iceberg.IcebergUtil.resolveParquetDictionaryDisabledColumns;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
 import static io.trino.plugin.iceberg.util.IcebergParquetSchemaConverter.convert;
@@ -159,7 +159,7 @@ public class IcebergFileWriterFactory
     {
         return switch (fileFormat) {
             // TODO use metricsConfig https://github.com/trinodb/trino/issues/9791
-            case PARQUET -> createParquetWriter(MetricsConfig.getDefault(), fileSystem, outputPath, icebergSchema, session, storageProperties, getParquetDictionaryDisabledColumns(storageProperties));
+            case PARQUET -> createParquetWriter(MetricsConfig.getDefault(), fileSystem, outputPath, icebergSchema, session, storageProperties, getParquetDictionaryDisabledColumnNames(storageProperties));
             case ORC -> createOrcWriter(metricsConfig, fileSystem, outputPath, icebergSchema, session, storageProperties, getOrcStringStatisticsLimit(session));
             case AVRO -> createAvroWriter(fileSystem, outputPath, icebergSchema, storageProperties);
         };

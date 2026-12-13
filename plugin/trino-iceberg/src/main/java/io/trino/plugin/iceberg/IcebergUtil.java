@@ -476,7 +476,7 @@ public final class IcebergUtil
                 .collect(toImmutableSet());
     }
 
-    public static Set<String> getParquetDictionaryDisabledColumns(Map<String, String> properties)
+    public static Set<String> getParquetDictionaryDisabledColumnNames(Map<String, String> properties)
     {
         return properties.entrySet().stream()
                 .filter(entry -> entry.getKey().startsWith(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX) && !parseBoolean(entry.getValue()))
