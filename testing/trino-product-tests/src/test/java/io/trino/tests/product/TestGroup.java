@@ -45,11 +45,6 @@ public @interface TestGroup
     // Core functionality
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("functions")
-    @interface Functions {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("cli")
     @interface Cli {}
 
