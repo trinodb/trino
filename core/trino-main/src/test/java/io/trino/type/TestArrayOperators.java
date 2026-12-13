@@ -6684,4 +6684,27 @@ public class TestArrayOperators
         }
         return builder.build();
     }
+
+    @Test
+    public void testColumnarArrayExcept()
+    {
+        Block left = varcharArrayBlock();
+        Block right = region(VARCHAR_ARRAY, varcharArrayBlock());
+        BlockBuilder constBuilder = VARCHAR.createBlockBuilder(null, 2);
+        VARCHAR.writeString(constBuilder, "value-0-0");
+        VARCHAR.writeString(constBuilder, "value-1-0");
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_except", new Reference(VARCHAR_ARRAY, "left"), new Constant(VARCHAR_ARRAY, constBuilder.build())),
+                new Input("left", VARCHAR_ARRAY, left));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_except", new Reference(VARCHAR_ARRAY, "left"), new Constant(VARCHAR_ARRAY, VARCHAR.createBlockBuilder(null, 0).build())),
+                new Input("left", VARCHAR_ARRAY, left));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_except", new Reference(VARCHAR_ARRAY, "left"), new Reference(VARCHAR_ARRAY, "right")),
+                new Input("left", VARCHAR_ARRAY, left),
+                new Input("right", VARCHAR_ARRAY, right));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_except", new Reference(VARCHAR_ARRAY, "left"), new Constant(VARCHAR_ARRAY, null)),
+                new Input("left", VARCHAR_ARRAY, left));
+    }
 }
