@@ -1055,6 +1055,15 @@ public final class StringFunctions
         return SliceUtf8.fixInvalidUtf8(slice, OptionalInt.of((int) replacementCodePoint));
     }
 
+    @ColumnarScalar
+    @ScalarFunction("to_utf8")
+    @LiteralParameters("x")
+    @SqlType(StandardTypes.VARBINARY)
+    public static Block toUtf8Columnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return selectedPositions.select(column);
+    }
+
     @Description("Encodes the string to UTF-8")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
