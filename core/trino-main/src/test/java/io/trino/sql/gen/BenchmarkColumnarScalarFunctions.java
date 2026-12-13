@@ -76,6 +76,7 @@ import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.function.OperatorType.SUBSCRIPT;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.IrExpressions.call;
@@ -129,6 +130,7 @@ public class BenchmarkColumnarScalarFunctions
             "replace",
             "replace_noop",
             "to_utf8",
+            "from_utf8",
             "row_field",
             "row_constructor",
     })
@@ -287,6 +289,13 @@ public class BenchmarkColumnarScalarFunctions
             Block values = createTextBlock(position -> "field-value-" + position);
             pageSupplier = () -> new Page(encode(values, encoding));
             layout = ImmutableMap.of(new Symbol(VARCHAR, "input"), 0);
+        }
+        else if (function.equals("from_utf8")) {
+            inputType = VARBINARY;
+            expression = call(FUNCTIONS.resolveFunction("from_utf8", fromTypes(VARBINARY)), new Reference(VARBINARY, "input"));
+            Block values = createTextBlock(position -> "field-value-" + position);
+            pageSupplier = () -> new Page(encode(values, encoding));
+            layout = ImmutableMap.of(new Symbol(VARBINARY, "input"), 0);
         }
         else if (function.equals("row_constructor")) {
             inputType = VARCHAR;
@@ -517,7 +526,7 @@ public class BenchmarkColumnarScalarFunctions
     @Test
     public void testBenchmark()
     {
-        for (String function : ImmutableList.of("map_keys", "map_values", "map_entries", "map_cardinality", "flatten", "reverse", "trim_array", "slice", "array_first", "array_last", "element_at", "element_at_nulls", "element_at_column", "cardinality", "cardinality_nulls", "concat", "concat_nulls", "map_element_at", "map_element_at_bigint", "map_element_at_missing", "map_subscript", "lower_noop", "upper", "lower_utf8", "lower_mixed", "substr", "trim", "trim_noop", "split_part", "replace", "replace_noop", "to_utf8", "row_field", "row_constructor")) {
+        for (String function : ImmutableList.of("map_keys", "map_values", "map_entries", "map_cardinality", "flatten", "reverse", "trim_array", "slice", "array_first", "array_last", "element_at", "element_at_nulls", "element_at_column", "cardinality", "cardinality_nulls", "concat", "concat_nulls", "map_element_at", "map_element_at_bigint", "map_element_at_missing", "map_subscript", "lower_noop", "upper", "lower_utf8", "lower_mixed", "substr", "trim", "trim_noop", "split_part", "replace", "replace_noop", "to_utf8", "from_utf8", "row_field", "row_constructor")) {
             for (String encoding : ImmutableList.of("flat", "dictionary", "fresh_dictionary", "rle")) {
                 for (String selection : ImmutableList.of("all", "sparse", "very_sparse")) {
                     this.function = function;
