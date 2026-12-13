@@ -6546,4 +6546,33 @@ public class TestArrayOperators
                 new Input("input", VARCHAR_ARRAY, input),
                 new Input("n", INTEGER, nBuilder.build()));
     }
+
+    @Test
+    public void testColumnarCombinations()
+    {
+        Block input = varcharArrayBlock();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("combinations", new Reference(VARCHAR_ARRAY, "input"), new Constant(INTEGER, 2L)),
+                new Input("input", VARCHAR_ARRAY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("combinations", new Reference(VARCHAR_ARRAY, "input"), new Constant(INTEGER, 0L)),
+                new Input("input", VARCHAR_ARRAY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("combinations", new Reference(VARCHAR_ARRAY, "input"), new Constant(INTEGER, 2L)),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, input)));
+        BlockBuilder nBuilder = INTEGER.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 11 == 5) {
+                nBuilder.appendNull();
+            }
+            else {
+                INTEGER.writeInt(nBuilder, INVALID.test(position) ? -1 : position % 4);
+            }
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("combinations", new Reference(VARCHAR_ARRAY, "input"), new Reference(INTEGER, "n")),
+                INVALID,
+                new Input("input", VARCHAR_ARRAY, input),
+                new Input("n", INTEGER, nBuilder.build()));
+    }
 }
