@@ -13,20 +13,34 @@
  */
 package io.trino.operator.scalar;
 
+import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.BufferedArrayValueBuilder;
+import io.trino.spi.block.ColumnarArray;
+import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ValueBlock;
+import io.trino.spi.function.ColumnarScalar;
 import io.trino.spi.function.Convention;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.OperatorDependency;
 import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.function.TypeParameter;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Type;
 import io.trino.type.BlockTypeOperators.BlockPositionHashCode;
 import io.trino.type.BlockTypeOperators.BlockPositionIsIdentical;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 
+import static io.trino.operator.scalar.BlockProjectionUtil.buildArrayFromElementIds;
+import static io.trino.operator.scalar.BlockProjectionUtil.compactValidBitmap;
+import static io.trino.operator.scalar.BlockProjectionUtil.isNonNullRun;
+import static io.trino.operator.scalar.BlockProjectionUtil.isNullRun;
 import static io.trino.operator.scalar.BlockSet.MAX_FUNCTION_MEMORY;
+import static io.trino.spi.block.Bitmap.allocateWords;
+import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
@@ -43,6 +57,139 @@ public final class ArrayIntersectFunction
     public ArrayIntersectFunction(@TypeParameter("E") Type elementType)
     {
         arrayValueBuilder = BufferedArrayValueBuilder.createBuffered(new ArrayType(elementType));
+    }
+
+    @ColumnarScalar
+    @TypeParameter("E")
+    @SqlType("array(E)")
+    public static Block intersectColumnar(
+            @TypeParameter("E") Type elementType,
+            @TypeParameter("array(E)") Type returnType,
+            @OperatorDependency(
+                    operator = IDENTICAL,
+                    argumentTypes = {"E", "E"},
+                    convention = @Convention(arguments = {BLOCK_POSITION, BLOCK_POSITION}, result = FAIL_ON_NULL))
+            BlockPositionIsIdentical elementIdentical,
+            @OperatorDependency(
+                    operator = HASH_CODE,
+                    argumentTypes = "E",
+                    convention = @Convention(arguments = BLOCK_POSITION_NOT_NULL, result = FAIL_ON_NULL))
+            BlockPositionHashCode elementHashCode,
+            SelectedPositions selectedPositions,
+            @SqlType("array(E)") Block leftColumn,
+            @SqlType("array(E)") Block rightColumn)
+    {
+        int positionCount = selectedPositions.size();
+        if (isNullRun(leftColumn) || isNullRun(rightColumn)) {
+            return RunLengthEncodedBlock.create(returnType, null, positionCount);
+        }
+
+        ColumnarArray leftArrays = ColumnarArray.toColumnarArray(leftColumn.getUnderlyingValueBlock());
+        ColumnarArray rightArrays = ColumnarArray.toColumnarArray(rightColumn.getUnderlyingValueBlock());
+        Block leftElements = leftArrays.getElementsBlock();
+        Block rightElements = rightArrays.getElementsBlock();
+
+        boolean constantRight = isNonNullRun(rightColumn);
+        BlockSet constantRightSet = null;
+        if (constantRight) {
+            int rightLength = rightArrays.getLength(0);
+            int rightOffset = rightArrays.getOffset(0);
+            constantRightSet = new BlockSet(elementIdentical, elementHashCode, rightLength);
+            for (int i = 0; i < rightLength; i++) {
+                constantRightSet.add(rightElements, rightOffset + i);
+            }
+        }
+
+        int[] offsets = new int[positionCount + 1];
+        long[] valueIsValid = leftArrays.mayHaveNull() || (!constantRight && rightArrays.mayHaveNull()) ? allocateWords(positionCount, false) : null;
+        // Non-negative ids reference leftElements; bitwise-inverted (~pos < 0) ids reference rightElements
+        IntArrayList ids = new IntArrayList();
+        boolean hasLeftElements = false;
+        boolean hasRightElements = false;
+
+        for (int index = 0; index < positionCount; index++) {
+            int position = selectedPositions.position(index);
+            int leftPosition = leftColumn.getUnderlyingValuePosition(position);
+            int rightPosition = constantRight ? 0 : rightColumn.getUnderlyingValuePosition(position);
+            if (leftArrays.isNull(leftPosition) || (!constantRight && rightArrays.isNull(rightPosition))) {
+                offsets[index + 1] = offsets[index];
+                continue;
+            }
+            if (valueIsValid != null) {
+                set(valueIsValid, 0, index);
+            }
+
+            int leftStart = leftArrays.getOffset(leftPosition);
+            int leftLength = leftArrays.getLength(leftPosition);
+            int rightStart = rightArrays.getOffset(rightPosition);
+            int rightLength = rightArrays.getLength(rightPosition);
+            if (leftLength == 0 || rightLength == 0) {
+                offsets[index + 1] = ids.size();
+                continue;
+            }
+
+            if (leftLength >= rightLength) {
+                BlockSet rightSet;
+                if (constantRightSet != null) {
+                    rightSet = constantRightSet;
+                }
+                else {
+                    rightSet = new BlockSet(elementIdentical, elementHashCode, rightLength);
+                    for (int i = 0; i < rightLength; i++) {
+                        rightSet.add(rightElements, rightStart + i);
+                    }
+                }
+                BlockSet emitted = new BlockSet(elementIdentical, elementHashCode, rightSet.size());
+                for (int i = 0; i < leftLength; i++) {
+                    int elementPosition = leftStart + i;
+                    if (rightSet.contains(leftElements, elementPosition) && emitted.add(leftElements, elementPosition)) {
+                        ids.add(elementPosition);
+                        hasLeftElements = true;
+                    }
+                }
+            }
+            else {
+                // Match scalar: swap so we iterate the larger (right) array and emit its element instances
+                BlockSet leftSet = new BlockSet(elementIdentical, elementHashCode, leftLength);
+                for (int i = 0; i < leftLength; i++) {
+                    leftSet.add(leftElements, leftStart + i);
+                }
+                BlockSet emitted = new BlockSet(elementIdentical, elementHashCode, leftSet.size());
+                for (int i = 0; i < rightLength; i++) {
+                    int elementPosition = rightStart + i;
+                    if (leftSet.contains(rightElements, elementPosition) && emitted.add(rightElements, elementPosition)) {
+                        ids.add(~elementPosition);
+                        hasRightElements = true;
+                    }
+                }
+            }
+            offsets[index + 1] = ids.size();
+        }
+
+        if (!hasRightElements) {
+            return buildArrayFromElementIds(leftElements, ids.toIntArray(), offsets, valueIsValid, positionCount);
+        }
+        if (!hasLeftElements) {
+            int[] rightIds = ids.toIntArray();
+            for (int i = 0; i < rightIds.length; i++) {
+                rightIds[i] = ~rightIds[i];
+            }
+            return buildArrayFromElementIds(rightElements, rightIds, offsets, valueIsValid, positionCount);
+        }
+
+        ValueBlock leftValues = leftElements.getUnderlyingValueBlock();
+        ValueBlock rightValues = rightElements.getUnderlyingValueBlock();
+        BlockBuilder elementBuilder = elementType.createBlockBuilder(null, ids.size());
+        for (int i = 0; i < ids.size(); i++) {
+            int id = ids.getInt(i);
+            if (id >= 0) {
+                elementBuilder.append(leftValues, leftElements.getUnderlyingValuePosition(id));
+            }
+            else {
+                elementBuilder.append(rightValues, rightElements.getUnderlyingValuePosition(~id));
+            }
+        }
+        return ArrayBlock.fromElementBlock(positionCount, compactValidBitmap(valueIsValid, positionCount), offsets, elementBuilder.build());
     }
 
     @TypeParameter("E")
