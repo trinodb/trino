@@ -3200,4 +3200,49 @@ public class TestStringFunctions
                 new Input("delimiter", VARCHAR, varcharBlock(position -> position % 11 == 5, position -> INVALID.test(position) && position % 2 == 0 ? "" : ",")),
                 new Input("limit", BIGINT, longBlock(POSITION_COUNT, position -> position % 13 == 6, position -> INVALID.test(position) && position % 2 == 1 ? 0L : (position % 3) + 1)));
     }
+
+    @Test
+    public void testColumnarConcatWs()
+    {
+        Block first = varcharBlock(position -> position % 7 == 3, position -> "first-" + position);
+        Block second = varcharBlock(position -> position % 5 == 2, position -> "second-" + position);
+        Block separator = varcharBlock(position -> position % 11 == 4, position -> position % 2 == 0 ? "," : "::");
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("concat_ws", new Constant(VARCHAR, utf8Slice(",")), new Reference(VARCHAR, "first"), new Reference(VARCHAR, "second")),
+                new Input("first", VARCHAR, first),
+                new Input("second", VARCHAR, second));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("concat_ws", new Reference(VARCHAR, "separator"), new Reference(VARCHAR, "first"), new Constant(VARCHAR, null), new Reference(VARCHAR, "second")),
+                new Input("separator", VARCHAR, separator),
+                new Input("first", VARCHAR, region(VARCHAR, first)),
+                new Input("second", VARCHAR, second));
+
+        var arrayType = new ArrayType(VARCHAR);
+        var arrayBuilder = arrayType.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                arrayBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            arrayBuilder.buildEntry(elements -> {
+                for (int i = 0; i < value % 4; i++) {
+                    if (i == 1) {
+                        elements.appendNull();
+                    }
+                    else {
+                        VARCHAR.writeString(elements, "e-" + value + "-" + i);
+                    }
+                }
+            });
+        }
+        Block arrays = arrayBuilder.build();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("concat_ws", new Constant(VARCHAR, utf8Slice("-")), new Reference(arrayType, "arrays")),
+                new Input("arrays", arrayType, arrays));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("concat_ws", new Reference(VARCHAR, "separator"), new Reference(arrayType, "arrays")),
+                new Input("separator", VARCHAR, separator),
+                new Input("arrays", arrayType, region(arrayType, arrays)));
+    }
 }

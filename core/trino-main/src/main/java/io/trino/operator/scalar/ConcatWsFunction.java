@@ -21,15 +21,19 @@ import io.trino.metadata.SqlScalarFunction;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.function.BoundSignature;
+import io.trino.spi.function.ColumnarScalar;
+import io.trino.spi.function.ColumnarScalarFunction;
 import io.trino.spi.function.FunctionDependencies;
 import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.InvocationConvention;
 import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.Signature;
 import io.trino.spi.function.SqlType;
 
 import java.lang.invoke.MethodHandle;
 import java.util.Collections;
+import java.util.Optional;
 
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
@@ -61,6 +65,13 @@ public final class ConcatWsFunction
     public static final class ConcatArrayWs
     {
         private ConcatArrayWs() {}
+
+        @ColumnarScalar
+        @SqlType("varchar")
+        public static Block concatWsArrayColumnar(SelectedPositions selectedPositions, @SqlType("varchar") Block separator, @SqlType("array(varchar)") Block elements)
+        {
+            return ConcatWsBlockProjection.projectArray(selectedPositions, separator, elements, MAX_OUTPUT_LENGTH);
+        }
 
         @SqlType("varchar")
         public static Slice concatWsArray(@SqlType("varchar") Slice separator, @SqlType("array(varchar)") Block elements)
@@ -120,6 +131,15 @@ public final class ConcatWsFunction
                         .addAll(Collections.nCopies(valueCount, BOXED_NULLABLE))
                         .build(),
                 customMethodHandle);
+    }
+
+    @Override
+    public Optional<ColumnarScalarFunction> getColumnarScalarFunction(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+    {
+        if (boundSignature.getArity() < 2) {
+            return Optional.empty();
+        }
+        return Optional.of((_, arguments, selectedPositions) -> ConcatWsBlockProjection.projectArgs(selectedPositions, arguments, MAX_OUTPUT_LENGTH));
     }
 
     @UsedByGeneratedCode
