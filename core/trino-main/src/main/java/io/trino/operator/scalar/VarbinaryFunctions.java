@@ -23,9 +23,12 @@ import io.airlift.slice.Slices;
 import io.airlift.slice.SpookyHashV2;
 import io.airlift.slice.XxHash64;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.Block;
+import io.trino.spi.function.ColumnarScalar;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.StandardTypes;
 
@@ -46,6 +49,14 @@ public final class VarbinaryFunctions
     };
 
     private VarbinaryFunctions() {}
+
+    @ColumnarScalar
+    @ScalarFunction("length")
+    @SqlType(StandardTypes.BIGINT)
+    public static Block lengthColumnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column)
+    {
+        return LengthBlockProjection.byteLength(selectedPositions, column);
+    }
 
     @Description("Length of the given binary")
     @ScalarFunction(neverFails = true)

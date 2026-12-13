@@ -110,6 +110,15 @@ public final class StringFunctions
         return getCodePointAt(slice, 0);
     }
 
+    @ColumnarScalar
+    @ScalarFunction("length")
+    @LiteralParameters("x")
+    @SqlType(StandardTypes.BIGINT)
+    public static Block lengthColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return LengthBlockProjection.codePointLength(selectedPositions, column);
+    }
+
     @Description("Count of code points of the given string")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")

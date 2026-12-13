@@ -14,6 +14,11 @@
 package io.trino.operator.scalar;
 
 import com.google.common.io.BaseEncoding;
+import io.trino.metadata.TestingFunctionResolution;
+import io.trino.spi.block.Block;
+import io.trino.sql.gen.ColumnarProjectionAssertions;
+import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
+import io.trino.sql.ir.Reference;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -24,6 +29,7 @@ import org.junit.jupiter.api.parallel.Execution;
 import java.util.Base64;
 
 import static com.google.common.io.BaseEncoding.base16;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.function.OperatorType.INDETERMINATE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -31,6 +37,8 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.sliceBlock;
 import static io.trino.testing.SqlVarbinaryTestingUtil.sqlVarbinary;
 import static io.trino.testing.SqlVarbinaryTestingUtil.sqlVarbinaryFromHex;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
@@ -43,6 +51,9 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 @Execution(CONCURRENT)
 public class TestVarbinaryFunctions
 {
+    private static final int POSITION_COUNT = 25;
+    private static final ColumnarProjectionAssertions COLUMNAR = new ColumnarProjectionAssertions(new TestingFunctionResolution());
+
     private static final byte[] ALL_BYTES;
 
     static {
@@ -996,6 +1007,18 @@ public class TestVarbinaryFunctions
 
         assertThat(assertions.function("reverse", "CAST('racecar' AS VARBINARY)"))
                 .isEqualTo(sqlVarbinary("racecar"));
+    }
+
+    @Test
+    public void testColumnarLength()
+    {
+        Block input = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> utf8Slice("value-" + position + "-".repeat(position % 4)));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("length", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("length", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, region(VARBINARY, input)));
     }
 
     private static String encodeBase64(byte[] value)

@@ -3129,4 +3129,21 @@ public class TestStringFunctions
                 COLUMNAR.function("normalize", new Reference(VARCHAR, "input"), new Constant(VARCHAR, null)),
                 new Input("input", VARCHAR, mixed));
     }
+
+    @Test
+    public void testColumnarLength()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> switch (position % 4) {
+            case 0 -> "ascii-value-" + position;
+            case 1 -> "Żółw-" + position;
+            case 2 -> "";
+            default -> "😀-" + position;
+        });
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("length", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("length", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, region(VARCHAR, input)));
+    }
 }
