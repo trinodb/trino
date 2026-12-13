@@ -1272,6 +1272,8 @@ public abstract class BaseMySqlTypeMappingTest
                 .addRoundTrip("float", "3.14", REAL, "REAL '3.14'")
                 .addRoundTrip("float", "10.3e0", REAL, "REAL '10.3e0'")
                 .addRoundTrip("float", "NULL", REAL, "CAST(NULL AS REAL)")
+                .addRoundTrip("float(2)", "3.14", REAL, "REAL '3.14'")
+                .addRoundTrip("float(2)", "NULL", REAL, "CAST(NULL AS REAL)")
                 // .addRoundTrip("float", "3.1415927", REAL, "REAL '3.1415927'") // Overeagerly rounded by mysql to 3.14159
                 .execute(getQueryRunner(), mysqlCreateAndInsert("tpch.mysql_test_float"));
     }
@@ -1287,6 +1289,13 @@ public abstract class BaseMySqlTypeMappingTest
                 .execute(getQueryRunner(), trinoCreateAsSelect("trino_test_double"))
                 .execute(getQueryRunner(), trinoCreateAndInsert("trino_test_double"))
                 .execute(getQueryRunner(), mysqlCreateAndInsert("tpch.mysql_test_double"));
+
+        SqlDataTypeTest.create()
+                .addRoundTrip("real", "1.0E100", DOUBLE, "1.0E100")
+                .addRoundTrip("real", "NULL", DOUBLE, "CAST(NULL AS DOUBLE)")
+                .addRoundTrip("float(30)", "50.49", DOUBLE, "DOUBLE '50.49'")
+                .addRoundTrip("float(30)", "NULL", DOUBLE, "CAST(NULL AS DOUBLE)")
+                .execute(getQueryRunner(), mysqlCreateAndInsert("tpch.mysql_test_double_aliases"));
     }
 
     @Test
