@@ -246,7 +246,10 @@ public class ParquetReader
         this.columnFields = ImmutableList.copyOf(columnFields);
         this.appendRowNumberColumn = appendRowNumberColumn;
         this.primitiveFields = getPrimitiveFields(columnFields.stream().map(Column::field).collect(toImmutableList()));
-        this.rowGroups = requireNonNull(rowGroups, "rowGroups is null");
+        requireNonNull(rowGroups, "rowGroups is null");
+        this.rowGroups = rowGroups.stream()
+                .map(RowGroupInfo::withoutPrefetchedPageIndexes)
+                .collect(toImmutableList());
         this.dataSource = requireNonNull(dataSource, "dataSource is null");
         this.zoneId = requireNonNull(timeZone, "timeZone is null").toTimeZone().toZoneId();
         this.columnReaderFactory = new ColumnReaderFactory(timeZone, options);
@@ -280,11 +283,18 @@ public class ParquetReader
                 .collect(toImmutableSet());
         Map<String, LongCount> codecMetrics = new HashMap<>();
         for (int rowGroup = 0; rowGroup < rowGroups.size(); rowGroup++) {
-            PrunedBlockMetadata blockMetadata = rowGroups.get(rowGroup).prunedBlockMetadata();
+            RowGroupInfo rowGroupInfo = rowGroups.get(rowGroup);
+            PrunedBlockMetadata blockMetadata = rowGroupInfo.prunedBlockMetadata();
             long rowGroupRowCount = blockMetadata.getRowCount();
             // Reads the offset indexes of the large column chunks together when the first of them is needed
             List<ColumnChunkMetadata> largeChunks = new ArrayList<>();
-            ColumnIndexStore largeChunkOffsetIndexes = new TrinoColumnIndexStore(dataSource, new BlockMetadata(0, rowGroupRowCount, largeChunks), readPaths, ImmutableSet.of(), Optional.empty());
+            ColumnIndexStore largeChunkOffsetIndexes = new TrinoColumnIndexStore(
+                    dataSource,
+                    new BlockMetadata(0, rowGroupRowCount, largeChunks),
+                    readPaths,
+                    ImmutableSet.of(),
+                    Optional.empty(),
+                    rowGroupInfo.prefetchedPageIndexes());
             for (PrimitiveField field : primitiveFields) {
                 int columnId = field.getId();
                 ColumnChunkMetadata chunkMetadata = blockMetadata.getColumnChunkMetaData(field.getDescriptor());

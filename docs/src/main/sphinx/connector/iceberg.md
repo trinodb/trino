@@ -214,7 +214,9 @@ implementation is used:
     bounded, in-memory cache.
   - `none`
 * - `iceberg.parquet-footer-cache.memory.max-size`
-  - Maximum size of the in-memory Parquet footer cache.
+  - Maximum size of the in-memory Parquet footer cache. Cached entries are
+    Zstd-compressed and also include page indexes when they fit within the
+    footer tail read.
   - `10MB`
 * - `iceberg.object-store-layout.enabled`
   - Set to `true` to enable Iceberg's [object store file layout](https://iceberg.apache.org/docs/latest/aws/#object-store-file-layout). 

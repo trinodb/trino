@@ -1285,22 +1285,6 @@ public class TestParquetWriter
         ColumnChunkMetadata lastRowGroupLastColumn = blocks.getLast().columns().getLast();
         long expectedOffset = lastRowGroupLastColumn.getStartingPos() + lastRowGroupLastColumn.getTotalSize();
         for (BlockMetadata block : blocks) {
-            for (ColumnChunkMetadata column : block.columns()) {
-                IndexReference index = column.getColumnIndexReference();
-                if (index != null) {
-                    assertThat(index.getOffset()).isEqualTo(expectedOffset);
-                    expectedOffset += index.getLength();
-                }
-            }
-        }
-        for (BlockMetadata block : blocks) {
-            for (ColumnChunkMetadata column : block.columns()) {
-                IndexReference index = column.getOffsetIndexReference();
-                assertThat(index.getOffset()).isEqualTo(expectedOffset);
-                expectedOffset += index.getLength();
-            }
-        }
-        for (BlockMetadata block : blocks) {
             for (int i = 0; i < block.columns().size(); i++) {
                 ColumnChunkMetadata chunkMetaData = block.columns().get(i);
                 assertThat(hasBloomFilter(chunkMetaData)).isTrue();
@@ -1312,6 +1296,20 @@ public class TestParquetWriter
                 // The recorded length covers the Bloom filter header and the bitset
                 assertThat(chunkMetaData.getBloomFilterLength()).isBetween(33, 4096 + 17);
                 expectedOffset += chunkMetaData.getBloomFilterLength();
+            }
+        }
+        for (BlockMetadata block : blocks) {
+            for (ColumnChunkMetadata column : block.columns()) {
+                IndexReference index = column.getColumnIndexReference();
+                if (index != null) {
+                    assertThat(index.getOffset()).isEqualTo(expectedOffset);
+                    expectedOffset += index.getLength();
+                }
+            }
+            for (ColumnChunkMetadata column : block.columns()) {
+                IndexReference index = column.getOffsetIndexReference();
+                assertThat(index.getOffset()).isEqualTo(expectedOffset);
+                expectedOffset += index.getLength();
             }
         }
 
