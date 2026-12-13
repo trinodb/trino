@@ -342,7 +342,7 @@ public class Console
         }
     }
 
-    private static boolean executeCommand(
+    static boolean executeCommand(
             QueryRunner queryRunner,
             AtomicBoolean exiting,
             String query,
@@ -351,11 +351,25 @@ public class Console
             boolean showProgress,
             boolean decimalDataSize)
     {
+        return executeCommand(queryRunner, exiting, query, outputFormat, ignoreErrors, showProgress, decimalDataSize, System.out, System.err);
+    }
+
+    static boolean executeCommand(
+            QueryRunner queryRunner,
+            AtomicBoolean exiting,
+            String query,
+            OutputFormat outputFormat,
+            boolean ignoreErrors,
+            boolean showProgress,
+            boolean decimalDataSize,
+            PrintStream out,
+            PrintStream errorChannel)
+    {
         boolean success = true;
         StatementSplitter splitter = new StatementSplitter(query);
         for (Statement split : splitter.getCompleteStatements()) {
             if (!isEmptyStatement(split.statement())) {
-                if (!process(queryRunner, split.statement(), outputFormat, () -> {}, Optional.of(""), showProgress, decimalDataSize, getTerminal(), System.out, System.err)) {
+                if (!process(queryRunner, split.statement(), outputFormat, () -> {}, Optional.of(""), showProgress, decimalDataSize, getTerminal(), out, errorChannel)) {
                     if (!ignoreErrors) {
                         return false;
                     }

@@ -32,6 +32,7 @@ import java.util.Enumeration;
 import java.util.Map;
 import java.util.Optional;
 import java.util.ResourceBundle;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 import static com.google.common.base.StandardSystemProperty.USER_HOME;
@@ -40,7 +41,6 @@ import static com.google.common.base.Throwables.getStackTraceAsString;
 import static io.trino.cli.ClientOptions.DEBUG_OPTION_NAME;
 import static io.trino.client.spooling.encoding.QueryDataDecoders.getPreferredEncodings;
 import static io.trino.client.spooling.encoding.QueryDataDecoders.getSupportedEncodings;
-import static java.lang.System.getenv;
 import static java.util.Collections.enumeration;
 import static java.util.Objects.requireNonNullElse;
 import static java.util.regex.Pattern.quote;
@@ -99,7 +99,12 @@ public final class Trino
 
     private static Optional<File> getConfigFile()
     {
-        return getConfigSearchPaths()
+        return getConfigFile(System::getenv, USER_HOME.value());
+    }
+
+    static Optional<File> getConfigFile(Function<String, String> env, String userHome)
+    {
+        return getConfigSearchPaths(env, userHome)
                 .filter(Optional::isPresent)
                 .map(Optional::get)
                 .map(Path::of)
@@ -108,12 +113,12 @@ public final class Trino
                 .map(Path::toFile);
     }
 
-    private static Stream<Optional<String>> getConfigSearchPaths()
+    private static Stream<Optional<String>> getConfigSearchPaths(Function<String, String> env, String userHome)
     {
         return Stream.of(
-                Optional.ofNullable(emptyToNull(getenv("TRINO_CONFIG"))),
-                resolveConfigPath(USER_HOME.value(), ".trino_config"),
-                resolveConfigPath(getenv("XDG_CONFIG_HOME"), "/trino/config"));
+                Optional.ofNullable(emptyToNull(env.apply("TRINO_CONFIG"))),
+                resolveConfigPath(userHome, ".trino_config"),
+                resolveConfigPath(env.apply("XDG_CONFIG_HOME"), "/trino/config"));
     }
 
     private static Optional<String> resolveConfigPath(String root, String file)
