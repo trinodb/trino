@@ -1223,21 +1223,27 @@ public class TranslationMap
         }
 
         return switch (valueType) {
-            case TimeType type -> BuiltinFunctionCallBuilder.resolve(plannerContext.getMetadata(), getCharVarcharCoercion(session))
-                    .setName(AT_TIMEZONE_FUNCTION_NAME)
-                    .addArgument(createTimeWithTimeZoneType(type.getPrecision()), cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), value, createTimeWithTimeZoneType(type.getPrecision())))
-                    .addArgument(timeZoneType, timeZone)
-                    .build();
+            case TimeType type -> {
+                TimeWithTimeZoneType coerced = createTimeWithTimeZoneType(type.getPrecision());
+                yield BuiltinFunctionCallBuilder.resolve(plannerContext.getMetadata(), getCharVarcharCoercion(session))
+                        .setName(AT_TIMEZONE_FUNCTION_NAME)
+                        .addArgument(coerced, cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), value, coerced))
+                        .addArgument(timeZoneType, timeZone)
+                        .build();
+            }
             case TimeWithTimeZoneType _ -> BuiltinFunctionCallBuilder.resolve(plannerContext.getMetadata(), getCharVarcharCoercion(session))
                     .setName(AT_TIMEZONE_FUNCTION_NAME)
                     .addArgument(valueType, value)
                     .addArgument(timeZoneType, timeZone)
                     .build();
-            case TimestampType type -> BuiltinFunctionCallBuilder.resolve(plannerContext.getMetadata(), getCharVarcharCoercion(session))
-                    .setName("at_timezone")
-                    .addArgument(createTimestampWithTimeZoneType(type.getPrecision()), cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), value, createTimestampWithTimeZoneType(type.getPrecision())))
-                    .addArgument(timeZoneType, timeZone)
-                    .build();
+            case TimestampType type -> {
+                TimestampWithTimeZoneType coerced = createTimestampWithTimeZoneType(type.getPrecision());
+                yield BuiltinFunctionCallBuilder.resolve(plannerContext.getMetadata(), getCharVarcharCoercion(session))
+                        .setName("at_timezone")
+                        .addArgument(coerced, cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), value, coerced))
+                        .addArgument(timeZoneType, timeZone)
+                        .build();
+            }
             case TimestampWithTimeZoneType _ -> BuiltinFunctionCallBuilder.resolve(plannerContext.getMetadata(), getCharVarcharCoercion(session))
                     .setName("at_timezone")
                     .addArgument(valueType, value)
