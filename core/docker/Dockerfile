@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Allows building the final stage on a prebuilt base image (see core/docker/build.sh)
+# CI product tests build the final stage on a cached prebuilt base (see core/docker/build.sh and .github/bin/build-pt-image.py)
 ARG RUNTIME_BASE=base
 
 FROM ghcr.io/airlift/jvmkill:latest AS jvmkill

@@ -113,9 +113,10 @@ If you need to run a suite locally (for CI parity), use:
   -Dexec.mainClass=io.trino.tests.product.suite.SuiteHiveBasic
 ```
 
-CI follows the same model: it builds the Maven artifacts, packages a Trino image from them, transfers that image to
-the product-test jobs, and passes it with `trino.product-tests.image`. Thus CI suites always test the checked-out
-revision rather than the published `trinodb/trino:latest` image.
+CI follows the same model: `build-pt` builds the Maven artifacts and uploads the server tarball, CLI, and product-test
+distribution, and each product-test job assembles a suite-specific Trino image on a cached base image and passes it with
+`trino.product-tests.image`. Thus CI suites always test the checked-out revision rather than the published
+`trinodb/trino:latest` image.
 
 ## Intel-only and credential-gated environments
 
