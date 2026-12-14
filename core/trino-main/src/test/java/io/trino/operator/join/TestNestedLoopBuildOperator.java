@@ -15,6 +15,7 @@ package io.trino.operator.join;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.operator.DriverContext;
+import io.trino.operator.Operator;
 import io.trino.operator.TaskContext;
 import io.trino.operator.join.NestedLoopBuildOperator.NestedLoopBuildOperatorFactory;
 import io.trino.operator.project.PageProcessor;
@@ -36,6 +37,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.operator.join.BuildDriverWakeUp.assertBuildDriverFinishesWhenProbeFinishes;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
@@ -196,6 +198,24 @@ public class TestNestedLoopBuildOperator
             nestedLoopBuildOperator.finish();
             assertThat(nestedLoopJoinBridge.getPagesFuture().isDone()).isFalse();
         }
+    }
+
+    @Test
+    public void testNestedLoopBuildDriverFinishesWhenWokenUpByProbeFinishing()
+            throws Exception
+    {
+        TaskContext taskContext = createTaskContext();
+        JoinBridgeManager<NestedLoopJoinBridge> nestedLoopJoinBridgeManager = new JoinBridgeManager<>(
+                false,
+                true,
+                new NestedLoopJoinPagesSupplier(),
+                ImmutableList.of(BIGINT));
+        nestedLoopJoinBridgeManager.incrementProbeFactoryCount();
+        NestedLoopBuildOperatorFactory nestedLoopBuildOperatorFactory = new NestedLoopBuildOperatorFactory(3, new PlanNodeId("test"), nestedLoopJoinBridgeManager);
+        DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
+        Operator nestedLoopBuildOperator = nestedLoopBuildOperatorFactory.createOperator(driverContext);
+
+        assertBuildDriverFinishesWhenProbeFinishes(driverContext, nestedLoopBuildOperator, nestedLoopJoinBridgeManager::probeOperatorFactoryClosed);
     }
 
     @Test

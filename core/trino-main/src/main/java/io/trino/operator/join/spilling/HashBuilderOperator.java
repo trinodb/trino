@@ -136,10 +136,6 @@ public class HashBuilderOperator
             PartitionedLookupSourceFactory lookupSourceFactory = this.lookupSourceFactoryManager.getJoinBridge();
             verify(partitionIndex < lookupSourceFactory.partitions());
             partitionIndex++;
-            if (lookupSourceFactoryManager.isBuildNotNeededAfterProbe()) {
-                // wake up the driver when the probe side finishes before the build does
-                operatorContext.setMayHaveFinishedFuture(lookupSourceFactory.isDestroyed());
-            }
             return new HashBuilderOperator(
                     operatorContext,
                     lookupSourceFactory,
@@ -275,6 +271,8 @@ public class HashBuilderOperator
         this.index = pagesIndexFactory.newPagesIndex(lookupSourceFactory.getTypes(), expectedPositions);
         this.lookupSourceFactory = lookupSourceFactory;
         lookupSourceFactoryDestroyed = lookupSourceFactory.isDestroyed();
+        // wake up the driver when the probe side finishes before the build does
+        operatorContext.setMayHaveFinishedFuture(lookupSourceFactoryDestroyed);
 
         this.outputChannels = outputChannels;
         this.hashChannels = hashChannels;

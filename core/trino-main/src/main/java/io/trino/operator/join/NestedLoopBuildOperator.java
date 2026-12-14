@@ -53,10 +53,6 @@ public class NestedLoopBuildOperator
             checkState(!closed, "Factory is already closed");
             OperatorContext operatorContext = driverContext.addOperatorContext(operatorId, planNodeId, NestedLoopBuildOperator.class.getSimpleName());
             NestedLoopJoinBridge nestedLoopJoinBridge = nestedLoopJoinBridgeManager.getJoinBridge();
-            if (nestedLoopJoinBridgeManager.isBuildNotNeededAfterProbe()) {
-                // wake up the driver when the probe side finishes before the build does
-                operatorContext.setMayHaveFinishedFuture(nestedLoopJoinBridge.whenPagesNoLongerNeeded());
-            }
             return new NestedLoopBuildOperator(operatorContext, nestedLoopJoinBridge);
         }
 
@@ -95,6 +91,8 @@ public class NestedLoopBuildOperator
         this.nestedLoopJoinPagesBuilder = new NestedLoopJoinPagesBuilder(operatorContext);
         this.localUserMemoryContext = operatorContext.localUserMemoryContext();
         this.pagesNoLongerNeeded = nestedLoopJoinBridge.whenPagesNoLongerNeeded();
+        // wake up the driver when the probe side finishes before the build does
+        operatorContext.setMayHaveFinishedFuture(pagesNoLongerNeeded);
     }
 
     @Override
