@@ -30,6 +30,7 @@ import org.junit.jupiter.api.parallel.Execution;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.TimeZone;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
@@ -342,6 +343,16 @@ final class TestDuckDbTypeMapping
                 .addRoundTrip("TIMESTAMP '1969-12-31 23:59:59.999999999 +00:00'", "TIMESTAMP '1969-12-31 23:59:59.999999999 UTC'")
                 .execute(getQueryRunner(), trinoCreateAsSelect("test_timestamptz"))
                 .execute(getQueryRunner(), trinoCreateAndInsert("test_timestamptz"));
+        TimeZone originalTimeZone = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone(ZoneId.of("Asia/Kolkata")));
+            SqlDataTypeTest.create()
+                    .addRoundTrip("TIMESTAMP '1800-01-01 00:00:00.123456789 +00:00'", "TIMESTAMP '1800-01-01 00:00:00.123456789 UTC'")
+                    .execute(getQueryRunner(), trinoCreateAsSelect("test_timestamptz_historical"));
+        }
+        finally {
+            TimeZone.setDefault(originalTimeZone);
+        }
     }
 
     private DataSetup duckDbCreateAndInsert(String tableNamePrefix)
