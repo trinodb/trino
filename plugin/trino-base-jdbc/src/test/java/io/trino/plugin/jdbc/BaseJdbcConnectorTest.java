@@ -14,9 +14,13 @@
 package io.trino.plugin.jdbc;
 
 import com.google.common.collect.ImmutableList;
+import dev.failsafe.Failsafe;
+import dev.failsafe.RetryPolicy;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
 import io.trino.Session;
+import io.trino.dispatcher.DispatchManager;
+import io.trino.server.BasicQueryInfo;
 import io.trino.spi.QueryId;
 import io.trino.spi.connector.JoinCondition;
 import io.trino.spi.connector.SortOrder;
@@ -37,7 +41,6 @@ import io.trino.sql.planner.plan.TopNNode;
 import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.sql.query.QueryAssertions.QueryAssert;
 import io.trino.testing.BaseConnectorTest;
-import io.trino.testing.MaterializedResult;
 import io.trino.testing.QueryFailedException;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
@@ -60,12 +63,13 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
-import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.collect.MoreCollectors.toOptional;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.SystemSessionProperties.DISTINCT_AGGREGATIONS_STRATEGY;
+import static io.trino.connector.system.KillQueryProcedure.createKillQueryException;
 import static io.trino.plugin.jdbc.JdbcDynamicFilteringSessionProperties.DYNAMIC_FILTERING_ENABLED;
 import static io.trino.plugin.jdbc.JdbcDynamicFilteringSessionProperties.DYNAMIC_FILTERING_WAIT_TIMEOUT;
 import static io.trino.plugin.jdbc.JdbcMetadataSessionProperties.COMPLEX_JOIN_PUSHDOWN_ENABLED;
@@ -1588,14 +1592,16 @@ public abstract class BaseJdbcConnectorTest
             startTracingDatabaseEvent(runningTracingEvent);
 
             String query = "SELECT * FROM " + sleepingView.getName();
-            Future<?> future = executor.submit(() -> assertQueryFails(query, "Query killed by user '.*'\\. Message: Killed by test"));
+            Future<?> future = executor.submit(() -> assertQueryFails(query, "Query killed by user 'killer'\\. Message: Killed by test"));
+            DispatchManager dispatchManager = getQueryRunner().getCoordinator().getDispatchManager();
             QueryId queryId = getQueryId(getQueryRunner(), query);
             assertEventually(() -> assertThat(runningTracingEvent.hasHappened()).isTrue());
             stopTracingDatabaseEvent(runningTracingEvent);
 
             RemoteLogTracingEvent cancelledTracingEvent = new RemoteLogTracingEvent(event -> isScanOf(event, tableNameToScan) && event.getStatus() == CANCELLED);
             startTracingDatabaseEvent(cancelledTracingEvent);
-            assertUpdate(format("CALL system.runtime.kill_query(query_id => '%s', message => '%s')", queryId, "Killed by test"));
+            // Kill query without another query, to avoid deadlock with tests waiting for query runner's exclusive lock
+            dispatchManager.failQuery(queryId, createKillQueryException("Killed by test", "killer"));
             future.get();
             assertEventually(() -> assertThat(cancelledTracingEvent.hasHappened()).isTrue());
             stopTracingDatabaseEvent(cancelledTracingEvent);
@@ -1620,21 +1626,17 @@ public abstract class BaseJdbcConnectorTest
     }
 
     public static QueryId getQueryId(QueryRunner queryRunner, String query)
-            throws Exception
     {
-        for (int i = 0; i < 100; i++) {
-            MaterializedResult queriesResult = queryRunner.execute(format(
-                    "SELECT query_id FROM system.runtime.queries WHERE query = '%s' AND query NOT LIKE '%%system.runtime.queries%%'",
-                    query.replaceAll("'", "''")));
-            int rowCount = queriesResult.getRowCount();
-            if (rowCount == 0) {
-                Thread.sleep(100);
-                continue;
-            }
-            checkState(rowCount == 1, "Too many (%s) query ids were found for: %s", rowCount, query);
-            return new QueryId((String) queriesResult.getOnlyValue());
-        }
-        throw new IllegalStateException("Query id not found for: " + query);
+        DispatchManager dispatchManager = queryRunner.getCoordinator().getDispatchManager();
+        return Failsafe.with(RetryPolicy.<QueryId>builder()
+                        .withMaxDuration(java.time.Duration.ofSeconds(30))
+                        .withMaxRetries(-1)
+                        .withDelay(java.time.Duration.ofMillis(100))
+                        .build())
+                .get(() -> dispatchManager.getQueries().stream()
+                        .filter(info -> info.getQuery().equals(query))
+                        .map(BasicQueryInfo::getQueryId)
+                        .collect(onlyElement()));
     }
 
     protected TestView createSleepingView(Duration minimalSleepDuration)
