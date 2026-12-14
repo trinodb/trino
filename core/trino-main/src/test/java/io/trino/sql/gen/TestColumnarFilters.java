@@ -15,18 +15,22 @@ package io.trino.sql.gen;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.FullConnectorSession;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.metadata.InternalFunctionBundle;
 import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.SqlScalarFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.TestingSourcePage;
 import io.trino.operator.WorkProcessor;
 import io.trino.operator.project.PageProcessor;
 import io.trino.operator.project.PageProcessorMetrics;
 import io.trino.operator.project.SelectedPositions;
+import io.trino.operator.scalar.ChoicesSpecializedSqlScalarFunction;
+import io.trino.operator.scalar.SpecializedSqlScalarFunction;
 import io.trino.spi.Page;
 import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.BitArrayBlock;
@@ -37,13 +41,21 @@ import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.IntArrayBlockBuilder;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ShortArrayBlock;
+import io.trino.spi.block.ValueBlock;
 import io.trino.spi.block.VariableWidthBlockBuilder;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.function.BlockIndex;
+import io.trino.spi.function.BlockPosition;
+import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.FunctionBundle;
+import io.trino.spi.function.FunctionDependencies;
+import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.Signature;
 import io.trino.spi.function.SqlNullable;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.function.TypeParameter;
@@ -51,8 +63,10 @@ import io.trino.spi.security.ConnectorIdentity;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.Type;
+import io.trino.sql.gen.columnar.ColumnarFilter;
 import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
 import io.trino.sql.gen.columnar.FilterEvaluator;
+import io.trino.sql.ir.Call;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -68,26 +82,41 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.lang.invoke.MethodHandle;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Random;
+import java.util.function.Function;
+import java.util.function.IntFunction;
+import java.util.function.IntPredicate;
+import java.util.function.Supplier;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.operator.project.SelectedPositions.positionsList;
+import static io.trino.operator.project.SelectedPositions.positionsRange;
 import static io.trino.spi.block.Bitmap.isSet;
 import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.Bitmap.wordsForBits;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.gen.columnar.FilterEvaluator.createColumnarFilterEvaluator;
@@ -106,8 +135,10 @@ import static io.trino.testing.DataProviders.toDataProvider;
 import static io.trino.testing.DataProviders.trueFalse;
 import static io.trino.type.LikePatternType.LIKE_PATTERN;
 import static io.trino.type.UnknownType.UNKNOWN;
+import static io.trino.util.Reflection.methodHandle;
 import static java.lang.Double.doubleToLongBits;
 import static java.lang.Math.toIntExact;
+import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestColumnarFilters
@@ -158,6 +189,9 @@ public class TestColumnarFilters
             .scalar(ConnectorSessionFunction.class)
             .scalar(InstanceFactoryFunction.class)
             .scalar(CustomIsDistinctFrom.class)
+            .scalar(FailOnSentinelFunction.class)
+            .scalar(BlockPositionLessThanFunction.class)
+            .function(new AllPositiveFunction())
             .build();
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution(FUNCTION_BUNDLE);
     private static final ColumnarFilterCompiler COMPILER = FUNCTION_RESOLUTION.getColumnarFilterCompiler();
@@ -277,6 +311,12 @@ public class TestColumnarFilters
         Expression notReference = createNotExpression(reference);
         assertThatColumnarFilterEvaluationIsSupported(notReference);
         verifyFilter(inputPages, notReference);
+
+        for (boolean value : ImmutableList.of(true, false)) {
+            Expression equalConstant = comparison(EQUAL, reference, new Constant(BOOLEAN, value));
+            assertThatColumnarFilterEvaluationIsSupported(equalConstant);
+            verifyFilter(inputPages, equalConstant);
+        }
     }
 
     @ParameterizedTest
@@ -363,6 +403,188 @@ public class TestColumnarFilters
                 new Reference(INTEGER, COL_INT_A));
         assertThatColumnarFilterEvaluationIsNotSupported(identicalNullFilter);
         verifyFilter(inputPages, identicalNullFilter);
+    }
+
+    @Test
+    public void testSlicedBlocksWithMixedEncodings()
+    {
+        String tinyintColumn = "$col_0";
+        String flatColumn = "$col_1";
+        String dictionaryColumn = "$col_2";
+        String rleColumn = "$col_3";
+        String doubleColumn = "$col_4";
+        String smallintColumn = "$col_5";
+        String varcharColumn = "$col_6";
+        String varcharDictionaryColumn = "$col_7";
+        String nullRleColumn = "$col_8";
+        String slicedRleColumn = "$col_9";
+        Map<Symbol, Integer> layout = ImmutableMap.<Symbol, Integer>builder()
+                .put(new Symbol(TINYINT, tinyintColumn), 0)
+                .put(new Symbol(INTEGER, flatColumn), 1)
+                .put(new Symbol(INTEGER, dictionaryColumn), 2)
+                .put(new Symbol(INTEGER, rleColumn), 3)
+                .put(new Symbol(DOUBLE, doubleColumn), 4)
+                .put(new Symbol(SMALLINT, smallintColumn), 5)
+                .put(new Symbol(VARCHAR, varcharColumn), 6)
+                .put(new Symbol(VARCHAR, varcharDictionaryColumn), 7)
+                .put(new Symbol(INTEGER, nullRleColumn), 8)
+                .put(new Symbol(INTEGER, slicedRleColumn), 9)
+                .buildOrThrow();
+
+        int positionCount = 1000;
+        Page page = new Page(
+                positionCount,
+                sliced(positionCount, 37, TestColumnarFilters::randomTinyintBlock),
+                sliced(positionCount, 53, TestColumnarFilters::randomIntegerBlock),
+                slicedDictionaryBlock(positionCount, new IntArrayBlock(30, Optional.of(validityWithNulls(30)), randomInts(30)).getRegion(5, 20), 11),
+                RunLengthEncodedBlock.create(INTEGER, 7L, positionCount),
+                slicedDictionaryBlock(positionCount, sliced(50, 3, TestColumnarFilters::randomDoubleBlock), 17),
+                sliced(positionCount, 29, TestColumnarFilters::randomSmallintBlock),
+                sliced(positionCount, 41, TestColumnarFilters::randomVarcharBlock),
+                slicedDictionaryBlock(positionCount, sliced(30, 7, TestColumnarFilters::randomVarcharBlock), 13),
+                RunLengthEncodedBlock.create(INTEGER, null, positionCount),
+                RunLengthEncodedBlock.create(new IntArrayBlock(2, Optional.of(new long[] {0b10}), new int[] {0, 7}).getRegion(1, 1), positionCount));
+        Block tinyint = page.getBlock(0);
+        Block flat = page.getBlock(1);
+        Block dictionary = page.getBlock(2);
+        Block rle = page.getBlock(3);
+        Block doubles = page.getBlock(4);
+        Block smallint = page.getBlock(5);
+        Block varchar = page.getBlock(6);
+        Block varcharDictionary = page.getBlock(7);
+
+        assertSelectedPositions(
+                page,
+                layout,
+                comparison(LESS_THAN, new Reference(TINYINT, tinyintColumn), new Constant(TINYINT, 5L)),
+                position -> !tinyint.isNull(position) && TINYINT.getLong(tinyint, position) < 5);
+        assertSelectedPositions(
+                page,
+                layout,
+                comparison(LESS_THAN, new Reference(SMALLINT, smallintColumn), new Constant(SMALLINT, -3L)),
+                position -> !smallint.isNull(position) && SMALLINT.getLong(smallint, position) < -3);
+        assertSelectedPositions(
+                page,
+                layout,
+                comparison(EQUAL, new Reference(DOUBLE, doubleColumn), new Constant(DOUBLE, 0.0)),
+                position -> !doubles.isNull(position) && DOUBLE.getDouble(doubles, position) == 0.0);
+        assertSelectedPositions(
+                page,
+                layout,
+                comparison(EQUAL, new Reference(VARCHAR, varcharColumn), new Constant(VARCHAR, Slices.utf8Slice("3"))),
+                position -> !varchar.isNull(position) && VARCHAR.getSlice(varchar, position).equals(Slices.utf8Slice("3")));
+        assertSelectedPositions(
+                page,
+                layout,
+                comparison(EQUAL, new Reference(VARCHAR, varcharColumn), new Reference(VARCHAR, varcharDictionaryColumn)),
+                position -> !varchar.isNull(position)
+                        && !varcharDictionary.isNull(position)
+                        && VARCHAR.getSlice(varchar, position).equals(VARCHAR.getSlice(varcharDictionary, position)));
+        assertSelectedPositions(
+                page,
+                layout,
+                comparison(LESS_THAN_OR_EQUAL, new Reference(INTEGER, flatColumn), new Reference(INTEGER, dictionaryColumn)),
+                position -> !flat.isNull(position) && !dictionary.isNull(position) && INTEGER.getInt(flat, position) <= INTEGER.getInt(dictionary, position));
+        assertSelectedPositions(
+                page,
+                layout,
+                comparison(LESS_THAN, new Reference(INTEGER, rleColumn), new Reference(INTEGER, dictionaryColumn)),
+                position -> !dictionary.isNull(position) && INTEGER.getInt(rle, position) < INTEGER.getInt(dictionary, position));
+        assertSelectedPositions(
+                page,
+                layout,
+                comparison(LESS_THAN, new Reference(INTEGER, nullRleColumn), new Reference(INTEGER, dictionaryColumn)),
+                _ -> false);
+        assertSelectedPositions(
+                page,
+                layout,
+                comparison(LESS_THAN, new Reference(INTEGER, slicedRleColumn), new Reference(INTEGER, dictionaryColumn)),
+                position -> !dictionary.isNull(position) && 7 < INTEGER.getInt(dictionary, position));
+        assertCompiledFilterPositions(
+                page,
+                layout,
+                new In(new Reference(INTEGER, dictionaryColumn), ImmutableList.of(new Constant(INTEGER, 3L), new Constant(INTEGER, 8L), new Constant(INTEGER, 13L))),
+                position -> !dictionary.isNull(position) && ImmutableSet.of(3, 8, 13).contains(INTEGER.getInt(dictionary, position)));
+        assertSelectedPositions(
+                page,
+                layout,
+                new Logical(Logical.Operator.AND, ImmutableList.of(
+                        comparison(GREATER_THAN, new Reference(TINYINT, tinyintColumn), new Constant(TINYINT, -15L)),
+                        comparison(LESS_THAN_OR_EQUAL, new Reference(INTEGER, flatColumn), new Reference(INTEGER, dictionaryColumn)),
+                        comparison(LESS_THAN, new Reference(INTEGER, rleColumn), new Reference(INTEGER, dictionaryColumn)),
+                        comparison(GREATER_THAN, new Reference(DOUBLE, doubleColumn), new Constant(DOUBLE, 0.0)))),
+                position -> !tinyint.isNull(position)
+                        && !flat.isNull(position)
+                        && !dictionary.isNull(position)
+                        && !doubles.isNull(position)
+                        && TINYINT.getLong(tinyint, position) > -15
+                        && INTEGER.getInt(flat, position) <= INTEGER.getInt(dictionary, position)
+                        && INTEGER.getInt(rle, position) < INTEGER.getInt(dictionary, position)
+                        && DOUBLE.getDouble(doubles, position) > 0.0);
+    }
+
+    @Test
+    public void testNullPositionsNotEvaluated()
+    {
+        String leftColumn = "$col_0";
+        String rightColumn = "$col_1";
+        String dictionaryColumn = "$col_2";
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                new Symbol(INTEGER, leftColumn), 0,
+                new Symbol(INTEGER, rightColumn), 1,
+                new Symbol(INTEGER, dictionaryColumn), 2);
+        int positionCount = 1000;
+        Page page = new Page(
+                positionCount,
+                sentinelAtNullsBlock(positionCount + 20).getRegion(11, positionCount),
+                sentinelAtNullsBlock(positionCount + 20).getRegion(7, positionCount),
+                slicedDictionaryBlock(positionCount, sentinelAtNullsBlock(40).getRegion(3, 30), 19));
+        Block left = page.getBlock(0);
+        Block right = page.getBlock(1);
+        Block dictionary = page.getBlock(2);
+        ResolvedFunction failOnSentinel = FUNCTION_RESOLUTION.resolveFunction("fail_on_sentinel", fromTypes(INTEGER, INTEGER));
+
+        assertSelectedPositions(
+                page,
+                layout,
+                call(failOnSentinel, new Reference(INTEGER, leftColumn), new Reference(INTEGER, rightColumn)),
+                position -> !left.isNull(position) && !right.isNull(position) && INTEGER.getInt(left, position) < INTEGER.getInt(right, position));
+        assertSelectedPositions(
+                page,
+                layout,
+                call(failOnSentinel, new Reference(INTEGER, leftColumn), new Reference(INTEGER, dictionaryColumn)),
+                position -> !left.isNull(position) && !dictionary.isNull(position) && INTEGER.getInt(left, position) < INTEGER.getInt(dictionary, position));
+    }
+
+    @Test
+    public void testBlockPositionArgument()
+    {
+        String flatColumn = "$col_0";
+        String dictionaryColumn = "$col_1";
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                new Symbol(INTEGER, flatColumn), 0,
+                new Symbol(INTEGER, dictionaryColumn), 1);
+        int positionCount = 1000;
+        Page page = new Page(
+                positionCount,
+                sliced(positionCount, 53, TestColumnarFilters::randomIntegerBlock),
+                slicedDictionaryBlock(positionCount, sliced(30, 5, TestColumnarFilters::randomIntegerBlock), 11));
+        Block flat = page.getBlock(0);
+        Block dictionary = page.getBlock(1);
+        ResolvedFunction lessThan = FUNCTION_RESOLUTION.resolveFunction("block_position_less_than", fromTypes(INTEGER, INTEGER));
+
+        assertSelectedPositions(
+                page,
+                layout,
+                call(lessThan, new Reference(INTEGER, flatColumn), new Reference(INTEGER, dictionaryColumn)),
+                position -> !flat.isNull(position) && !dictionary.isNull(position) && INTEGER.getInt(flat, position) < INTEGER.getInt(dictionary, position));
+    }
+
+    @Test
+    public void testOversizedFilterNotSupported()
+    {
+        assertThat(createAllPositiveEvaluator(2)).isPresent();
+        assertThat(createAllPositiveEvaluator(100)).isEmpty();
     }
 
     @ParameterizedTest
@@ -955,6 +1177,166 @@ public class TestColumnarFilters
         return builder.build();
     }
 
+    private static void assertSelectedPositions(Page page, Map<Symbol, Integer> layout, Expression filter, IntPredicate expected)
+    {
+        Supplier<FilterEvaluator> evaluator = createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, filter, layout, COMPILER, false, false).orElseThrow();
+        assertFilterPositions(page.getPositionCount(), activePositions -> evaluate(evaluator, page, activePositions), expected);
+    }
+
+    // Compiles the filter directly, skipping the dictionary-aware wrapper that single-column filters get
+    private static void assertCompiledFilterPositions(Page page, Map<Symbol, Integer> layout, Expression filter, IntPredicate expected)
+    {
+        ColumnarFilter columnarFilter = COMPILER.generateFilter(CHAR_VARCHAR_COERCION, filter, layout).orElseThrow().get();
+        SourcePage filterPage = columnarFilter.getInputChannels().getInputChannels(SourcePage.create(page));
+        assertFilterPositions(page.getPositionCount(), activePositions -> filterPositions(columnarFilter, filterPage, activePositions), expected);
+    }
+
+    private static void assertFilterPositions(int positionCount, Function<SelectedPositions, int[]> filter, IntPredicate expected)
+    {
+        assertThat(filter.apply(positionsRange(0, positionCount)))
+                .containsExactly(IntStream.range(0, positionCount).filter(expected).toArray());
+        assertThat(filter.apply(positionsRange(101, positionCount - 202)))
+                .containsExactly(IntStream.range(101, positionCount - 101).filter(expected).toArray());
+
+        int leadingEntries = 4;
+        int[] activePositions = new int[leadingEntries + (positionCount + 2) / 3];
+        for (int index = leadingEntries; index < activePositions.length; index++) {
+            activePositions[index] = (index - leadingEntries) * 3;
+        }
+        assertThat(filter.apply(positionsList(activePositions, leadingEntries, activePositions.length - leadingEntries)))
+                .containsExactly(Arrays.stream(activePositions, leadingEntries, activePositions.length).filter(expected).toArray());
+    }
+
+    private static int[] filterPositions(ColumnarFilter columnarFilter, SourcePage page, SelectedPositions activePositions)
+    {
+        int[] outputPositions = new int[activePositions.size()];
+        int selectedCount;
+        if (activePositions.isList()) {
+            selectedCount = columnarFilter.filterPositionsList(FULL_CONNECTOR_SESSION, outputPositions, activePositions.getPositions(), activePositions.getOffset(), activePositions.size(), page);
+        }
+        else {
+            selectedCount = columnarFilter.filterPositionsRange(FULL_CONNECTOR_SESSION, outputPositions, activePositions.getOffset(), activePositions.size(), page);
+        }
+        return Arrays.copyOf(outputPositions, selectedCount);
+    }
+
+    private static Optional<Supplier<FilterEvaluator>> createAllPositiveEvaluator(int columnCount)
+    {
+        Map<Symbol, Integer> layout = IntStream.range(0, columnCount).boxed()
+                .collect(toImmutableMap(channel -> new Symbol(INTEGER, "$col_" + channel), channel -> channel));
+        List<Expression> arguments = IntStream.range(0, columnCount)
+                .mapToObj(channel -> (Expression) new Reference(INTEGER, "$col_" + channel))
+                .collect(toImmutableList());
+        ResolvedFunction allPositive = FUNCTION_RESOLUTION.resolveFunction("all_positive", fromTypes(nCopies(columnCount, INTEGER)));
+        return createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, new Call(allPositive, arguments), layout, COMPILER, false, false);
+    }
+
+    private static int[] evaluate(Supplier<FilterEvaluator> evaluator, Page page, SelectedPositions activePositions)
+    {
+        SelectedPositions selected = evaluator.get().evaluate(FULL_CONNECTOR_SESSION, activePositions, SourcePage.create(page)).selectedPositions();
+        if (selected.isList()) {
+            return Arrays.copyOfRange(selected.getPositions(), selected.getOffset(), selected.getOffset() + selected.size());
+        }
+        return IntStream.range(selected.getOffset(), selected.getOffset() + selected.size()).toArray();
+    }
+
+    private static Block sliced(int positionCount, int offset, IntFunction<ValueBlock> blockFactory)
+    {
+        return blockFactory.apply(offset + positionCount + 9).getRegion(offset, positionCount);
+    }
+
+    private static ValueBlock randomTinyintBlock(int size)
+    {
+        byte[] values = new byte[size];
+        for (int position = 0; position < size; position++) {
+            values[position] = (byte) RANDOM.nextInt(-20, 20);
+        }
+        return new ByteArrayBlock(size, Optional.of(validityWithNulls(size)), values);
+    }
+
+    private static ValueBlock randomIntegerBlock(int size)
+    {
+        return new IntArrayBlock(size, Optional.of(validityWithNulls(size)), randomInts(size));
+    }
+
+    private static ValueBlock randomSmallintBlock(int size)
+    {
+        short[] values = new short[size];
+        for (int position = 0; position < size; position++) {
+            values[position] = (short) RANDOM.nextInt(-20, 20);
+        }
+        return new ShortArrayBlock(size, Optional.of(validityWithNulls(size)), values);
+    }
+
+    private static ValueBlock randomVarcharBlock(int size)
+    {
+        VariableWidthBlockBuilder builder = new VariableWidthBlockBuilder(null, size, size);
+        for (int position = 0; position < size; position++) {
+            if (RANDOM.nextInt(4) == 0) {
+                builder.appendNull();
+            }
+            else {
+                VARCHAR.writeSlice(builder, Slices.utf8Slice(String.valueOf(RANDOM.nextInt(10))));
+            }
+        }
+        return builder.buildValueBlock();
+    }
+
+    private static Block sentinelAtNullsBlock(int size)
+    {
+        long[] validity = validityWithNulls(size);
+        int[] values = randomInts(size);
+        for (int position = 0; position < size; position++) {
+            if (!isSet(validity, 0, position)) {
+                values[position] = FailOnSentinelFunction.SENTINEL;
+            }
+        }
+        return new IntArrayBlock(size, Optional.of(validity), values);
+    }
+
+    private static ValueBlock randomDoubleBlock(int size)
+    {
+        long[] values = new long[size];
+        for (int position = 0; position < size; position++) {
+            values[position] = switch (RANDOM.nextInt(8)) {
+                case 0 -> doubleToLongBits(Double.NaN);
+                case 1 -> doubleToLongBits(-0.0);
+                case 2 -> doubleToLongBits(0.0);
+                default -> doubleToLongBits(RANDOM.nextDouble(-1, 1));
+            };
+        }
+        return new LongArrayBlock(size, Optional.of(validityWithNulls(size)), values);
+    }
+
+    private static Block slicedDictionaryBlock(int positionCount, Block dictionary, int idsOffset)
+    {
+        int[] ids = new int[idsOffset + positionCount + 9];
+        for (int index = 0; index < ids.length; index++) {
+            ids[index] = RANDOM.nextInt(dictionary.getPositionCount());
+        }
+        return DictionaryBlock.create(ids.length, dictionary, ids).getRegion(idsOffset, positionCount);
+    }
+
+    private static int[] randomInts(int size)
+    {
+        int[] values = new int[size];
+        for (int position = 0; position < size; position++) {
+            values[position] = RANDOM.nextInt(0, 20);
+        }
+        return values;
+    }
+
+    private static long[] validityWithNulls(int size)
+    {
+        long[] validity = new long[wordsForBits(size)];
+        for (int position = 0; position < size; position++) {
+            if (RANDOM.nextInt(4) != 0) {
+                set(validity, 0, position);
+            }
+        }
+        return validity;
+    }
+
     private static Block createIntArray(Long... values)
     {
         IntArrayBlockBuilder builder = new IntArrayBlockBuilder(null, values.length);
@@ -1104,6 +1486,74 @@ public class TestColumnarFilters
         public boolean isAnswerToUniverse(@SqlType(StandardTypes.INTEGER) long value)
         {
             return precomputed == value;
+        }
+    }
+
+    @ScalarFunction("fail_on_sentinel")
+    public static final class FailOnSentinelFunction
+    {
+        static final int SENTINEL = Integer.MIN_VALUE;
+
+        private FailOnSentinelFunction() {}
+
+        @SqlType(StandardTypes.BOOLEAN)
+        public static boolean failOnSentinel(@SqlType(StandardTypes.INTEGER) long left, @SqlType(StandardTypes.INTEGER) long right)
+        {
+            if (left == SENTINEL || right == SENTINEL) {
+                throw new IllegalStateException("Function invoked on a null position");
+            }
+            return left < right;
+        }
+    }
+
+    @ScalarFunction("block_position_less_than")
+    public static final class BlockPositionLessThanFunction
+    {
+        private BlockPositionLessThanFunction() {}
+
+        @SqlType(StandardTypes.BOOLEAN)
+        public static boolean lessThan(@BlockPosition @SqlType(StandardTypes.INTEGER) ValueBlock block, @BlockIndex int position, @SqlType(StandardTypes.INTEGER) long right)
+        {
+            return INTEGER.getInt(block, position) < right;
+        }
+    }
+
+    public static final class AllPositiveFunction
+            extends SqlScalarFunction
+    {
+        private static final MethodHandle METHOD_HANDLE = methodHandle(AllPositiveFunction.class, "allPositive", long[].class);
+
+        public AllPositiveFunction()
+        {
+            super(FunctionMetadata.scalarBuilder("all_positive")
+                    .signature(Signature.builder()
+                            .returnType(BOOLEAN)
+                            .argumentType(INTEGER)
+                            .variableArity()
+                            .build())
+                    .description("Returns whether all arguments are positive")
+                    .build());
+        }
+
+        @Override
+        public SpecializedSqlScalarFunction specialize(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+        {
+            int arity = boundSignature.getArity();
+            return new ChoicesSpecializedSqlScalarFunction(
+                    boundSignature,
+                    FAIL_ON_NULL,
+                    nCopies(arity, NEVER_NULL),
+                    METHOD_HANDLE.asCollector(long[].class, arity));
+        }
+
+        public static boolean allPositive(long[] values)
+        {
+            for (long value : values) {
+                if (value <= 0) {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 }
