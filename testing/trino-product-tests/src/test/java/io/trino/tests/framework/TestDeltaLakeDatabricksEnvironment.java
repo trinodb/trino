@@ -15,6 +15,7 @@ package io.trino.tests.framework;
 
 import io.trino.testing.containers.environment.QueryResult;
 import io.trino.tests.product.deltalake.DeltaLakeDatabricksEnvironment;
+import io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -115,6 +116,9 @@ class TestDeltaLakeDatabricksEnvironment
                     executionCount.incrementAndGet();
                     return "ok-" + connectionId;
                 },
+                (_, _) -> {
+                    throw new UnsupportedOperationException("Unexpected Trino SQL call");
+                },
                 _ -> false,
                 () -> {
                     if (closeCount.incrementAndGet() == 2) {
@@ -200,6 +204,36 @@ class TestDeltaLakeDatabricksEnvironment
         assertThat(env.closedConnections()).isEqualTo(threads);
     }
 
+    @Test
+    void testDropDeltaTableWithRetryUsesTrinoAndRetriesConcurrentModification()
+    {
+        AtomicInteger trinoAttempts = new AtomicInteger();
+        List<String> executedTrinoSql = new CopyOnWriteArrayList<>();
+        StubDatabricksEnvironment env = new StubDatabricksEnvironment(
+                (_, _) -> {
+                    throw new AssertionError("dropDeltaTableWithRetry must not call Databricks");
+                },
+                (_, sql) -> {
+                    executedTrinoSql.add(sql);
+                    if (trinoAttempts.incrementAndGet() == 1) {
+                        throw new SQLException("Table being modified concurrently");
+                    }
+                    return "dropped";
+                });
+
+        try {
+            assertThat(DeltaLakeDatabricksUtilsJunit.dropDeltaTableWithRetry(env, "default.test_table"))
+                    .containsOnly(row("dropped"));
+            assertThat(executedTrinoSql).containsExactly(
+                    "DROP TABLE IF EXISTS delta.default.test_table",
+                    "DROP TABLE IF EXISTS delta.default.test_table");
+            assertThat(env.createdConnections()).isEqualTo(0);
+        }
+        finally {
+            env.close();
+        }
+    }
+
     @FunctionalInterface
     private interface QueryHandler
     {
@@ -225,6 +259,7 @@ class TestDeltaLakeDatabricksEnvironment
             extends DeltaLakeDatabricksEnvironment
     {
         private final QueryHandler databricksHandler;
+        private final QueryHandler trinoHandler;
         private final ClosedCheck closedCheck;
         private final StatementCloseHandler statementCloseHandler;
         private final AtomicInteger nextConnectionId = new AtomicInteger();
@@ -237,15 +272,24 @@ class TestDeltaLakeDatabricksEnvironment
 
         private StubDatabricksEnvironment(QueryHandler databricksHandler, ClosedCheck closedCheck)
         {
-            this(databricksHandler, closedCheck, () -> {});
+            this(databricksHandler, (_, _) -> {
+                throw new UnsupportedOperationException("Unexpected Trino SQL call");
+            }, closedCheck, () -> {});
+        }
+
+        private StubDatabricksEnvironment(QueryHandler databricksHandler, QueryHandler trinoHandler)
+        {
+            this(databricksHandler, trinoHandler, _ -> false, () -> {});
         }
 
         private StubDatabricksEnvironment(
                 QueryHandler databricksHandler,
+                QueryHandler trinoHandler,
                 ClosedCheck closedCheck,
                 StatementCloseHandler statementCloseHandler)
         {
             this.databricksHandler = databricksHandler;
+            this.trinoHandler = trinoHandler;
             this.closedCheck = closedCheck;
             this.statementCloseHandler = statementCloseHandler;
         }
@@ -257,6 +301,12 @@ class TestDeltaLakeDatabricksEnvironment
             AtomicBoolean closed = new AtomicBoolean();
             closedFlags.add(closed);
             return stubConnection(connectionId, closed, databricksHandler, closedCheck, statementCloseHandler);
+        }
+
+        @Override
+        public Connection createTrinoConnection()
+        {
+            return stubConnection(0, new AtomicBoolean(), trinoHandler, _ -> false, () -> {});
         }
 
         int createdConnections()
