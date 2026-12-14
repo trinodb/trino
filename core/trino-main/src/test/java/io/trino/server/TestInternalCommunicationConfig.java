@@ -14,6 +14,7 @@
 package io.trino.server;
 
 import com.google.common.collect.ImmutableMap;
+import jakarta.validation.constraints.AssertTrue;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -24,6 +25,8 @@ import java.util.Map;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static io.airlift.testing.ValidationAssertions.assertValidates;
 
 public class TestInternalCommunicationConfig
 {
@@ -70,5 +73,40 @@ public class TestInternalCommunicationConfig
                 .setHttpServerHttpsEnabled(true);
 
         assertFullMapping(properties, expected);
+    }
+
+    @Test
+    public void testAutomaticHttpsSharedSecretValidation()
+            throws IOException
+    {
+        assertFailsValidation(
+                new InternalCommunicationConfig()
+                        .setHttpServerHttpsEnabled(true)
+                        .setHttpsRequired(true)
+                        .setSharedSecret("too-short-shared-secret"),
+                "automaticHttpsSharedSecretValid",
+                "Internal shared secret (internal-communication.shared-secret) must be at least 32 characters when automatic HTTPS is enabled for internal communications",
+                AssertTrue.class);
+
+        assertValidates(new InternalCommunicationConfig()
+                .setHttpServerHttpsEnabled(true)
+                .setHttpsRequired(true)
+                .setSharedSecret("a".repeat(32)));
+
+        // Shorter secret is still allowed when HTTPS is not required or when manual TLS keystore is configured
+        assertValidates(new InternalCommunicationConfig()
+                .setSharedSecret("short"));
+
+        Path keystoreFile = Files.createTempFile(null, null);
+        try {
+            assertValidates(new InternalCommunicationConfig()
+                    .setHttpServerHttpsEnabled(true)
+                    .setHttpsRequired(true)
+                    .setKeyStorePath(keystoreFile.toString())
+                    .setSharedSecret("short"));
+        }
+        finally {
+            Files.deleteIfExists(keystoreFile);
+        }
     }
 }

@@ -136,6 +136,15 @@ public class InternalCommunicationConfig
         return !isHttpsRequired() || getSharedSecret().isPresent();
     }
 
+    @AssertTrue(message = "Internal shared secret (internal-communication.shared-secret) must be at least 32 characters when automatic HTTPS is enabled for internal communications")
+    public boolean isAutomaticHttpsSharedSecretValid()
+    {
+        return !isHttpsRequired()
+                || getKeyStorePath() != null
+                || getTrustStorePath() != null
+                || getSharedSecret().map(secret -> secret.length() >= 32).orElse(true);
+    }
+
     public boolean isHttpServerHttpsEnabled()
     {
         return httpServerHttpsEnabled;

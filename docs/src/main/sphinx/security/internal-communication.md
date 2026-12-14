@@ -22,8 +22,9 @@ Set the shared secret to the same value in {ref}`config.properties
 internal-communication.shared-secret=<secret>
 ```
 
-A large random key is recommended, and can be generated with the following Linux
-command:
+A large random key is recommended, and is required to be at least 32 characters
+long when [automatic internal TLS](internal-tls) is enabled. A suitable key can
+be generated with the following Linux command:
 
 ```text
 openssl rand 512 | base64 -w 0
