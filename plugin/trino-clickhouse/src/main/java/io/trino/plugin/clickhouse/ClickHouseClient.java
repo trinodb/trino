@@ -46,6 +46,8 @@ import io.trino.plugin.jdbc.LongReadFunction;
 import io.trino.plugin.jdbc.LongWriteFunction;
 import io.trino.plugin.jdbc.ObjectReadFunction;
 import io.trino.plugin.jdbc.ObjectWriteFunction;
+import io.trino.plugin.jdbc.PredicatePushdownController;
+import io.trino.plugin.jdbc.PredicatePushdownController.DomainPushdownResult;
 import io.trino.plugin.jdbc.QueryBuilder;
 import io.trino.plugin.jdbc.RemoteTableName;
 import io.trino.plugin.jdbc.SliceWriteFunction;
@@ -71,6 +73,9 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.Variable;
+import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Decimals;
@@ -78,6 +83,7 @@ import io.trino.spi.type.Int128;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.NumberType;
 import io.trino.spi.type.StandardTypes;
+import io.trino.spi.type.TimeZoneKey;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
@@ -133,7 +139,10 @@ import static io.trino.plugin.clickhouse.ClickHouseTableProperties.PRIMARY_KEY_P
 import static io.trino.plugin.clickhouse.ClickHouseTableProperties.SAMPLE_BY_PROPERTY;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.DATETIME;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.DATETIME64;
+import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.DATETIME64_MAX;
+import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.DATETIME64_MIN;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.DATETIME64_NANOS;
+import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.DATETIME64_NANOS_MAX;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.UINT16;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.UINT32;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.UINT64;
@@ -186,7 +195,9 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
+import static io.trino.spi.type.TimeZoneKey.getTimeZoneKeyForOffset;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_SECONDS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_SECONDS;
@@ -196,6 +207,7 @@ import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
+import static io.trino.spi.type.Timestamps.SECONDS_PER_MINUTE;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.UuidType.javaUuidToTrinoUuid;
 import static io.trino.spi.type.UuidType.trinoUuidToJavaUuid;
@@ -799,7 +811,6 @@ public class ClickHouseClient
                             clickHouseTimestampReadFunction(TIMESTAMP_SECONDS),
                             timestampSecondsWriteFunction(version)));
                 }
-                // TODO Add support for DateTime32 type
                 yield Optional.of(timestampColumnMapping(TIMESTAMP_MILLIS));
             }
             case Types.TIMESTAMP_WITH_TIMEZONE -> {
@@ -1006,16 +1017,19 @@ public class ClickHouseClient
     private static ColumnMapping timestampWithTimeZoneColumnMapping(int precision, ClickHouseVersionUtils version)
     {
         verifyDateTime64Precision(precision);
-        if (precision <= TimestampWithTimeZoneType.MAX_SHORT_PRECISION) {
+        TimestampWithTimeZoneType type = createTimestampWithTimeZoneType(precision);
+        if (type.isShort()) {
             return ColumnMapping.longMapping(
-                    createTimestampWithTimeZoneType(precision),
+                    type,
                     shortTimestampWithTimeZoneReadFunction(),
-                    shortDateTime64WriteFunction(precision, version));
+                    shortDateTime64WriteFunction(precision, version),
+                    dateTime64PredicatePushdown(type));
         }
         return ColumnMapping.objectMapping(
-                createTimestampWithTimeZoneType(precision),
+                type,
                 longTimestampWithTimeZoneReadFunction(),
-                longDateTime64WriteFunction(precision, version));
+                longDateTime64WriteFunction(precision, version),
+                dateTime64PredicatePushdown(type));
     }
 
     private static void verifyDateTime64Precision(int precision)
@@ -1023,12 +1037,55 @@ public class ClickHouseClient
         checkArgument(precision >= 0 && precision <= CLICKHOUSE_MAX_SUPPORTED_DATETIME64_PRECISION, "Precision is out of range: %s", precision);
     }
 
+    private static PredicatePushdownController dateTime64PredicatePushdown(TimestampWithTimeZoneType type)
+    {
+        LocalDateTime maximum = type.getPrecision() == 9 ? DATETIME64_NANOS_MAX : DATETIME64_MAX;
+        Domain belowMinimum = Domain.create(ValueSet.ofRanges(Range.lessThan(type, dateTime64Bound(type, DATETIME64_MIN))), false);
+        Domain aboveMaximum = Domain.create(ValueSet.ofRanges(Range.greaterThan(type, dateTime64Bound(type, maximum))), false);
+        return (session, domain) -> {
+            DomainPushdownResult result = FULL_PUSHDOWN.apply(session, domain);
+            Domain pushedDown = result.getPushedDown();
+            // The JDBC writer cannot bind out-of-range values. Widen only the affected side so that
+            // an out-of-range dynamic filter cannot discard a previously pushed down constraint.
+            if (pushedDown.overlaps(belowMinimum)) {
+                pushedDown = pushedDown.union(belowMinimum);
+            }
+            if (pushedDown.overlaps(aboveMaximum)) {
+                pushedDown = pushedDown.union(aboveMaximum);
+            }
+            if (pushedDown.equals(result.getPushedDown())) {
+                return result;
+            }
+            return new DomainPushdownResult(pushedDown, domain);
+        };
+    }
+
+    private static Object dateTime64Bound(TimestampWithTimeZoneType type, LocalDateTime value)
+    {
+        // Truncate the shared upper bound for precisions 0 through 8 to the column precision.
+        long nanosPerUnit = Decimals.longTenToNth(9 - type.getPrecision());
+        Instant instant = value.minusNanos(value.get(NANO_OF_SECOND) % nanosPerUnit).toInstant(UTC);
+        if (type.isShort()) {
+            return packDateTimeWithZone(instant.toEpochMilli(), UTC_KEY);
+        }
+        return LongTimestampWithTimeZone.fromEpochSecondsAndFraction(instant.getEpochSecond(), (long) instant.getNano() * PICOSECONDS_PER_NANOSECOND, UTC_KEY);
+    }
+
+    private static TimeZoneKey timeZoneKey(ZonedDateTime dateTime)
+    {
+        int offsetSeconds = dateTime.getOffset().getTotalSeconds();
+        // Trino has no fixed-offset keys for historical offsets with seconds.
+        if (offsetSeconds % SECONDS_PER_MINUTE != 0) {
+            return getTimeZoneKey(dateTime.getZone().getId());
+        }
+        return getTimeZoneKeyForOffset(offsetSeconds / SECONDS_PER_MINUTE);
+    }
+
     private static LongReadFunction shortTimestampWithTimeZoneReadFunction()
     {
         return (resultSet, columnIndex) -> {
             ZonedDateTime zonedDateTime = resultSet.getObject(columnIndex, ZonedDateTime.class);
-            // clickhouse-jdbc 0.10+ returns a named zone (e.g. Asia/Kathmandu); normalize to fixed offset (eg: +05:45) to match Trino's representation
-            return packDateTimeWithZone(zonedDateTime.toInstant().toEpochMilli(), zonedDateTime.withFixedOffsetZone().getZone().getId());
+            return packDateTimeWithZone(zonedDateTime.toInstant().toEpochMilli(), timeZoneKey(zonedDateTime));
         };
     }
 
@@ -1075,7 +1132,7 @@ public class ClickHouseClient
                     return LongTimestampWithTimeZone.fromEpochSecondsAndFraction(
                             zonedDateTime.toEpochSecond(),
                             (long) zonedDateTime.getNano() * PICOSECONDS_PER_NANOSECOND,
-                            getTimeZoneKey(zonedDateTime.withFixedOffsetZone().getZone().getId()));
+                            timeZoneKey(zonedDateTime));
                 });
     }
 

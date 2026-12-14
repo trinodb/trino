@@ -53,6 +53,10 @@ public class TrinoToClickHouseWriteChecker<T>
     // the incorrect result, so we need to check the range of the written value to
     // prevent ClickHouse from storing the incorrect value.
 
+    static final LocalDateTime DATETIME64_MIN = LocalDateTime.parse("1900-01-01T00:00:00");
+    static final LocalDateTime DATETIME64_MAX = LocalDateTime.parse("2299-12-31T23:59:59.99999999");
+    static final LocalDateTime DATETIME64_NANOS_MAX = LocalDateTime.parse("2262-04-11T23:47:16.854775807");
+
     public static final TrinoToClickHouseWriteChecker<Long> UINT8 = new TrinoToClickHouseWriteChecker<>(ImmutableList.of(new LongWriteValueChecker(alwaysTrue(), new Range<>(0L, 255L))));
     public static final TrinoToClickHouseWriteChecker<Long> UINT16 = new TrinoToClickHouseWriteChecker<>(ImmutableList.of(new LongWriteValueChecker(alwaysTrue(), new Range<>(0L, 65535L))));
     public static final TrinoToClickHouseWriteChecker<Long> UINT32 = new TrinoToClickHouseWriteChecker<>(ImmutableList.of(new LongWriteValueChecker(alwaysTrue(), new Range<>(0L, 4294967295L))));
@@ -74,12 +78,12 @@ public class TrinoToClickHouseWriteChecker<T>
             ImmutableList.of(
                     new TimestampWriteValueChecker(
                             alwaysTrue(),
-                            new Range<>(LocalDateTime.parse("1900-01-01T00:00:00"), LocalDateTime.parse("2299-12-31T23:59:59.99999999")))));
+                            new Range<>(DATETIME64_MIN, DATETIME64_MAX))));
     public static final TrinoToClickHouseWriteChecker<LocalDateTime> DATETIME64_NANOS = new TrinoToClickHouseWriteChecker<>(
             ImmutableList.of(
                     new TimestampWriteValueChecker(
                             alwaysTrue(),
-                            new Range<>(LocalDateTime.parse("1900-01-01T00:00:00"), LocalDateTime.parse("2262-04-11T23:47:16.854775807")))));
+                            new Range<>(DATETIME64_MIN, DATETIME64_NANOS_MAX))));
 
     private final List<Checker<T>> checkers;
 

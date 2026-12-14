@@ -1103,12 +1103,12 @@ public abstract class BaseClickHouseTypeMapping
     }
 
     @Test
-    public void testClickHouseDateTime64()
+    void testClickHouseDateTime64()
     {
         testClickHouseDateTime64(getQueryRunner(), onRemoteDatabase(), UTC);
     }
 
-    protected void testClickHouseDateTime64(QueryRunner queryRunner, SqlExecutor sqlExecutor, ZoneId serverTimeZone)
+    void testClickHouseDateTime64(QueryRunner queryRunner, SqlExecutor sqlExecutor, ZoneId serverTimeZone)
     {
         for (ZoneId sessionZone : timezones()) {
             Session session = Session.builder(queryRunner.getDefaultSession())
@@ -1119,10 +1119,10 @@ public abstract class BaseClickHouseTypeMapping
             for (int precision = 0; precision <= CLICKHOUSE_MAX_SUPPORTED_DATETIME64_PRECISION; precision++) {
                 ImmutableList.Builder<String> timestamps = ImmutableList.<String>builder()
                         .add("1958-01-01 13:18:03")
-                        .add("1986-01-01 00:13:07") // time gap in Kathmandu
-                        .add("2018-03-25 03:17:17") // time gap in Vilnius
-                        .add("2018-10-28 01:33:17") // time doubled in JVM zone
-                        .add("2018-10-28 03:33:33") // time doubled in Vilnius
+                        .add("1986-01-01 00:13:07")
+                        .add("2018-03-25 03:17:17")
+                        .add("2018-10-28 01:33:17")
+                        .add("2018-10-28 03:33:33")
                         .add("2018-10-28 00:33:33") // first occurrence of 03:33:33 in Vilnius
                         .add("2018-10-28 01:33:33"); // second occurrence of 03:33:33 in Vilnius
                 if (precision < CLICKHOUSE_MAX_SUPPORTED_DATETIME64_PRECISION) {
@@ -1151,7 +1151,17 @@ public abstract class BaseClickHouseTypeMapping
     }
 
     @Test
-    public void testClickHouseDateTime64MinMaxValues()
+    void testClickHouseDateTime64WithHistoricalOffset()
+    {
+        // Before 1920, Kathmandu's offset was +05:41:16, which has no fixed-offset time zone key in Trino.
+        SqlDataTypeTest.create()
+                .addRoundTrip("DateTime64(3, 'Asia/Kathmandu')", "TIMESTAMP '1900-01-01 00:00:00.123 UTC'", createTimestampWithTimeZoneType(3), "at_timezone(TIMESTAMP '1900-01-01 00:00:00.123 UTC', 'Asia/Kathmandu')")
+                .addRoundTrip("DateTime64(6, 'Asia/Kathmandu')", "TIMESTAMP '1900-01-01 00:00:00.000000 UTC'", createTimestampWithTimeZoneType(6), "at_timezone(TIMESTAMP '1900-01-01 00:00:00.000000 UTC', 'Asia/Kathmandu')")
+                .execute(getQueryRunner(), clickhouseCreateAndTrinoInsert("tpch.test_datetime64"));
+    }
+
+    @Test
+    void testClickHouseDateTime64MinMaxValues()
     {
         for (int precision = 0; precision <= CLICKHOUSE_MAX_SUPPORTED_DATETIME64_PRECISION; precision++) {
             String fractionalSeconds = precision == 0 ? "" : "." + "0".repeat(precision);
@@ -1318,39 +1328,38 @@ public abstract class BaseClickHouseTypeMapping
 
     private SqlDataTypeTest dateTime64WithTimeZoneTest(BiFunction<Integer, ZoneId, String> inputTypeFactory)
     {
-        ZoneId utc = ZoneId.of("UTC");
         SqlDataTypeTest tests = SqlDataTypeTest.create()
-                .addRoundTrip(format("Nullable(%s)", inputTypeFactory.apply(0, utc)), "NULL", TIMESTAMP_TZ_SECONDS, "CAST(NULL AS TIMESTAMP(0) WITH TIME ZONE)")
+                .addRoundTrip(format("Nullable(%s)", inputTypeFactory.apply(0, UTC)), "NULL", TIMESTAMP_TZ_SECONDS, "CAST(NULL AS TIMESTAMP(0) WITH TIME ZONE)")
 
                 // before epoch
-                .addRoundTrip(inputTypeFactory.apply(0, utc), "'1958-01-01 13:18:03'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '1958-01-01 13:18:03 Z'")
+                .addRoundTrip(inputTypeFactory.apply(0, UTC), "'1958-01-01 13:18:03'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '1958-01-01 13:18:03 Z'")
                 .addRoundTrip(inputTypeFactory.apply(0, KATHMANDU), "'1958-01-01 13:18:03'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '1958-01-01 13:18:03 +05:30'")
 
                 // epoch
-                .addRoundTrip(inputTypeFactory.apply(0, utc), "0", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '1970-01-01 00:00:00 Z'")
-                .addRoundTrip(inputTypeFactory.apply(0, utc), "'1970-01-01 00:00:00'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '1970-01-01 00:00:00 Z'")
+                .addRoundTrip(inputTypeFactory.apply(0, UTC), "0", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '1970-01-01 00:00:00 Z'")
+                .addRoundTrip(inputTypeFactory.apply(0, UTC), "'1970-01-01 00:00:00'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '1970-01-01 00:00:00 Z'")
                 .addRoundTrip(inputTypeFactory.apply(0, KATHMANDU), "'1970-01-01 00:00:00'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '1970-01-01 00:00:00 +05:30'")
 
                 // after epoch
-                .addRoundTrip(inputTypeFactory.apply(0, utc), "'2019-03-18 10:01:17'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '2019-03-18 10:01:17 Z'")
+                .addRoundTrip(inputTypeFactory.apply(0, UTC), "'2019-03-18 10:01:17'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '2019-03-18 10:01:17 Z'")
                 .addRoundTrip(inputTypeFactory.apply(0, KATHMANDU), "'2019-03-18 10:01:17'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '2019-03-18 10:01:17 +05:45'")
                 .addRoundTrip(inputTypeFactory.apply(0, ZoneId.of("GMT")), "'2019-03-18 10:01:17'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '2019-03-18 10:01:17 Z'")
                 .addRoundTrip(inputTypeFactory.apply(0, ZoneId.of("UTC+00:00")), "'2019-03-18 10:01:17'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '2019-03-18 10:01:17 Z'")
 
                 // time doubled in JVM zone
-                .addRoundTrip(inputTypeFactory.apply(0, utc), "'2018-10-28 01:33:17'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '2018-10-28 01:33:17 Z'")
+                .addRoundTrip(inputTypeFactory.apply(0, UTC), "'2018-10-28 01:33:17'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '2018-10-28 01:33:17 Z'")
                 .addRoundTrip(inputTypeFactory.apply(0, JVM_ZONE), "'2018-10-28 01:33:17'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '2018-10-28 01:33:17 -05:00'")
                 .addRoundTrip(inputTypeFactory.apply(0, KATHMANDU), "'2018-10-28 01:33:17'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '2018-10-28 01:33:17 +05:45'")
 
                 // time doubled in Vilnius
-                .addRoundTrip(inputTypeFactory.apply(0, utc), "'2018-10-28 03:33:33'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '2018-10-28 03:33:33 Z'")
+                .addRoundTrip(inputTypeFactory.apply(0, UTC), "'2018-10-28 03:33:33'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '2018-10-28 03:33:33 Z'")
                 .addRoundTrip(inputTypeFactory.apply(0, VILNIUS), "'2018-10-28 03:33:33'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '2018-10-28 03:33:33 +03:00'")
                 .addRoundTrip(inputTypeFactory.apply(0, KATHMANDU), "'2018-10-28 03:33:33'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '2018-10-28 03:33:33 +05:45'")
 
                 // time gap in JVM zone
-                .addRoundTrip(inputTypeFactory.apply(0, utc), "'1970-01-01 00:13:42'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '1970-01-01 00:13:42 Z'")
+                .addRoundTrip(inputTypeFactory.apply(0, UTC), "'1970-01-01 00:13:42'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '1970-01-01 00:13:42 Z'")
                 .addRoundTrip(inputTypeFactory.apply(0, KATHMANDU), "'1970-01-01 00:13:42'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '1970-01-01 00:13:42 +05:30'")
-                .addRoundTrip(inputTypeFactory.apply(0, utc), "'2018-04-01 02:13:55'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '2018-04-01 02:13:55 Z'")
+                .addRoundTrip(inputTypeFactory.apply(0, UTC), "'2018-04-01 02:13:55'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '2018-04-01 02:13:55 Z'")
                 .addRoundTrip(inputTypeFactory.apply(0, KATHMANDU), "'2018-04-01 02:13:55'", TIMESTAMP_TZ_SECONDS, "TIMESTAMP '2018-04-01 02:13:55 +05:45'")
 
                 // time gap in Vilnius

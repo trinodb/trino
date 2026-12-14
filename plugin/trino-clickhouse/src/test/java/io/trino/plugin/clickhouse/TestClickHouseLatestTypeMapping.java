@@ -33,7 +33,7 @@ public class TestClickHouseLatestTypeMapping
     }
 
     @Test
-    public void testClickHouseDateTime64WithServerTimeZone()
+    void testClickHouseDateTime64WithServerTimeZone()
             throws Exception
     {
         try (TestingClickHouseServer server = new TestingClickHouseServer(CLICKHOUSE_LATEST_IMAGE, ZoneId.of("Asia/Kathmandu"));

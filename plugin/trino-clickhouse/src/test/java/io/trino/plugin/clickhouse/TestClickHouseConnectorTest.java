@@ -828,6 +828,56 @@ public class TestClickHouseConnectorTest
     }
 
     @Test
+    void testDateTime64PredicatePushdown()
+    {
+        try (TestTable table = new TestTable(
+                onRemoteDatabase(),
+                "tpch.test_datetime64_predicate_pushdown",
+                "(id Int32, d3 DateTime64(3), d6 DateTime64(6), d9 DateTime64(9)) ENGINE=Log",
+                List.of("1, 0, 0, 0"))) {
+            assertThat(query("SELECT id FROM %s WHERE d3 > TIMESTAMP '1800-01-01 00:00:00 UTC'".formatted(table.getName())))
+                    .matches("VALUES 1")
+                    .isNotFullyPushedDown(FilterNode.class);
+            assertThat(query("SELECT id FROM %s WHERE d6 < TIMESTAMP '2300-01-01 00:00:00 UTC'".formatted(table.getName())))
+                    .matches("VALUES 1")
+                    .isNotFullyPushedDown(FilterNode.class);
+            assertThat(query("SELECT id FROM %s WHERE d6 >= TIMESTAMP '2300-01-01 00:00:00 UTC'".formatted(table.getName())))
+                    .returnsEmptyResult()
+                    .isNotFullyPushedDown(FilterNode.class);
+            assertThat(query("SELECT id FROM %s WHERE d9 < TIMESTAMP '2262-04-11 23:47:16.854775808 UTC'".formatted(table.getName())))
+                    .matches("VALUES 1")
+                    .isNotFullyPushedDown(FilterNode.class);
+            assertThat(query("SELECT id FROM %s WHERE d3 >= TIMESTAMP '1900-01-01 00:00:00 UTC'".formatted(table.getName())))
+                    .isFullyPushedDown();
+            assertThat(query("SELECT id FROM %s WHERE d9 <= TIMESTAMP '2262-04-11 23:47:16.854775807 UTC'".formatted(table.getName())))
+                    .isFullyPushedDown();
+        }
+    }
+
+    @Test
+    void testDateTime64DynamicFilter()
+    {
+        try (TestTable table = new TestTable(
+                onRemoteDatabase(),
+                "tpch.test_datetime64_dynamic_filter",
+                "(id Int32, d3 DateTime64(3)) ENGINE=Log",
+                List.of("1, 0", "2, 86400"))) {
+            // The dynamic upper bound is out of range, but the static lower bound must still apply.
+            assertThat(query(noJoinReordering(),
+                    """
+                    SELECT p.id
+                    FROM %s p
+                    JOIN (VALUES
+                        (1, TIMESTAMP '2300-01-01 00:00:00.000 UTC'),
+                        (2, TIMESTAMP '2301-01-01 00:00:00.000 UTC')) b(id, dt)
+                        ON p.id = b.id AND p.d3 < b.dt
+                    WHERE p.d3 > TIMESTAMP '1970-01-01 00:00:00 UTC'
+                    """.formatted(table.getName())))
+                    .matches("VALUES 2");
+        }
+    }
+
+    @Test
     public void testFloatPredicatePushdown()
     {
         try (TestTable table = newTrinoTable(
