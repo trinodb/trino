@@ -50,7 +50,7 @@ final class TestIcebergHiveCatalogWithoutLock
             throws Exception
     {
         String bucketName = "test-bucket" + randomNameSuffix();
-        Hive4FlociDataLake hiveFlociDataLake = closeAfterClass(new Hive4FlociDataLake(bucketName));
+        Hive4FlociDataLake hiveFlociDataLake = closeAfterClass(Hive4FlociDataLake.builder(bucketName).build());
         hiveFlociDataLake.start();
 
         return IcebergQueryRunner.builder()

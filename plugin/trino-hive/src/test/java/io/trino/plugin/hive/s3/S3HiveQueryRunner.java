@@ -186,7 +186,7 @@ public final class S3HiveQueryRunner
         static void main()
                 throws Exception
         {
-            Hive4FlociDataLake hiveFlociDataLake = new Hive4FlociDataLake("tpch");
+            Hive4FlociDataLake hiveFlociDataLake = Hive4FlociDataLake.builder("tpch").build();
             hiveFlociDataLake.start();
 
             QueryRunner queryRunner = S3HiveQueryRunner.builder(hiveFlociDataLake)
