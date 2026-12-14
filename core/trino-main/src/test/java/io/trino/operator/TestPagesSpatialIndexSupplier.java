@@ -178,6 +178,43 @@ final class TestPagesSpatialIndexSupplier
     }
 
     @Test
+    void testDistanceRoundingWithLargeProbeOrdinates()
+    {
+        // The probe line has ordinates far larger than the radius and the build point's ordinates
+        Geometry line = GEOMETRY_FACTORY.createLineString(new Coordinate[] {
+                new Coordinate(-380.2613451072594, -8.33290765081936e-5),
+                new Coordinate(2.899014361901209e-14, -1.0000000000010001e-9),
+        });
+        assertThat(point(0, 0).distance(line)).isLessThanOrEqualTo(1e-9);
+
+        PagesSpatialIndex index = createSupplier(DISTANCE_LESS_THAN_OR_EQUAL, OptionalDouble.of(1e-9), newMemoryContext(), point(0, 0)).get();
+        assertThat(index.findJoinPositions(0, page(line), 0, OptionalInt.empty())).containsExactly(0);
+    }
+
+    @Test
+    void testDistancePointProbeInTwoPartitions()
+    {
+        Map<Integer, Rectangle> partitions = ImmutableMap.of(
+                0, new Rectangle(0, -10, 10, 10),
+                1, new Rectangle(10, -10, 20, 10));
+        // The radius of the build point reaches across the split, so spatial_partitions sends it to both partitions
+        PagesSpatialIndex index = createSupplier(
+                ImmutableList.of(VARBINARY, INTEGER),
+                OptionalInt.empty(),
+                OptionalDouble.of(1),
+                OptionalInt.of(1),
+                DISTANCE_LESS_THAN_OR_EQUAL,
+                partitions,
+                newMemoryContext(),
+                new Page(geometryBlock(point(10.5, 0), point(10.5, 0)), createIntsBlock(0, 1))).get();
+
+        // Both partitions receive the probe, but only partition 0 contains it and reports the match
+        Geometry nearBoundary = point(9.999999999995, 0);
+        assertThat(index.findJoinPositions(0, new Page(geometryBlock(nearBoundary), createIntsBlock(0)), 0, OptionalInt.of(1))).containsExactly(0);
+        assertThat(index.findJoinPositions(0, new Page(geometryBlock(nearBoundary), createIntsBlock(1)), 0, OptionalInt.of(1))).isEmpty();
+    }
+
+    @Test
     void testNanNegativeAndInfiniteRadius()
     {
         int positionCount = 1000;
