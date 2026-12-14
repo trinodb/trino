@@ -13,11 +13,15 @@
  */
 package io.trino.testing.containers.environment;
 
+import io.airlift.log.Logger;
+
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 import static io.trino.testing.containers.environment.QueryRetry.executeWithRetry;
 
@@ -76,10 +80,12 @@ import static io.trino.testing.containers.environment.QueryRetry.executeWithRetr
 public abstract class ProductTestEnvironment
         implements AutoCloseable
 {
+    private static final Logger log = Logger.get(ProductTestEnvironment.class);
+
     // Tracks whether this environment is being managed by an EnvironmentManager
     private volatile boolean managed;
     private volatile boolean closeAllowed;
-    private Connection trinoSessionConnection;
+    private final ConcurrentMap<Long, Connection> trinoSessionConnections = new ConcurrentHashMap<>();
 
     /**
      * Starts the environment. This method should be idempotent - calling it
@@ -283,20 +289,39 @@ public abstract class ProductTestEnvironment
     private Connection getTrinoSessionConnection()
             throws SQLException
     {
-        if (trinoSessionConnection == null || trinoSessionConnection.isClosed()) {
-            trinoSessionConnection = createTrinoConnection();
+        long threadId = Thread.currentThread().threadId();
+        Connection connection = trinoSessionConnections.get(threadId);
+        if (connection == null || connection.isClosed()) {
+            connection = createTrinoConnection();
+            trinoSessionConnections.put(threadId, connection);
         }
-        return trinoSessionConnection;
+        return connection;
     }
 
     private void closeTrinoSessionConnection()
             throws SQLException
     {
-        if (trinoSessionConnection == null) {
+        Connection connection = trinoSessionConnections.remove(Thread.currentThread().threadId());
+        if (connection == null) {
             return;
         }
-        trinoSessionConnection.close();
-        trinoSessionConnection = null;
+        connection.close();
+    }
+
+    private void closeAllTrinoSessionConnections()
+    {
+        for (Long threadId : trinoSessionConnections.keySet()) {
+            Connection connection = trinoSessionConnections.remove(threadId);
+            if (connection == null) {
+                continue;
+            }
+            try {
+                connection.close();
+            }
+            catch (SQLException e) {
+                log.debug(e, "Failed to close Trino session connection");
+            }
+        }
     }
 
     final void cleanupFrameworkState()
@@ -392,6 +417,7 @@ public abstract class ProductTestEnvironment
             // This can happen when JUnit tries to close AutoCloseables in stores.
             return;
         }
+        closeAllTrinoSessionConnections();
         doClose();
     }
 
