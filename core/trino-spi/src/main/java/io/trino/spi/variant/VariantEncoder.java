@@ -139,7 +139,7 @@ public final class VariantEncoder
 
     public static int encodedDecimalSize(BigDecimal value)
     {
-        int precision = value.precision();
+        int precision = withNonNegativeScale(value).precision();
         if (precision <= 9) {
             return ENCODED_DECIMAL4_SIZE;
         }
@@ -156,6 +156,7 @@ public final class VariantEncoder
     {
         // We could improve the fit into int/long by checking the actual unscaled value,
         // but this code matches the existing Iceberg logic.
+        value = withNonNegativeScale(value);
         int precision = value.precision();
         BigInteger unscaled = value.unscaledValue();
         int scale = value.scale();
@@ -169,6 +170,12 @@ public final class VariantEncoder
             return encodeDecimal16(unscaled, scale, data, offset);
         }
         throw new IllegalArgumentException("Decimal precision out of range: " + precision);
+    }
+
+    private static BigDecimal withNonNegativeScale(BigDecimal value)
+    {
+        // variant decimals cannot have a negative scale, e.g. 1E+3 must be stored as 1000; values over 38 digits are rejected later
+        return value.scale() < 0 && value.precision() - value.scale() <= 38 ? value.setScale(0) : value;
     }
 
     public static int encodeDecimal4(int unscaled, int scale, Slice data, int offset)
