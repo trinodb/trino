@@ -17,14 +17,20 @@ import com.google.common.io.BaseEncoding;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.metadata.ParquetMetadata;
 import org.apache.parquet.column.statistics.BinaryStatistics;
 import org.apache.parquet.column.statistics.DoubleStatistics;
 import org.apache.parquet.column.statistics.FloatStatistics;
 import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.column.statistics.LongStatistics;
+import org.apache.parquet.format.ConvertedType;
+import org.apache.parquet.format.FieldRepetitionType;
 import org.apache.parquet.format.FileMetaData;
+import org.apache.parquet.format.LogicalType;
 import org.apache.parquet.format.SchemaElement;
 import org.apache.parquet.format.Statistics;
+import org.apache.parquet.format.Type;
+import org.apache.parquet.schema.ColumnOrder;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
@@ -64,6 +70,31 @@ public class TestMetadataReader
     // org.apache.parquet:parquet-common:jar:1.10.1, org.apache.parquet.Version.FULL_VERSION
     // Used by Presto [305, ?)
     private static final Optional<String> PARQUET_MR_1_10 = Optional.of("parquet-mr version 1.10.1 (build a89df8f9932b6ef6633d06069e50c9b7970bebd1)");
+
+    @Test
+    public void testUnrecognizedLogicalType()
+            throws IOException
+    {
+        // Thrift leaves the union unset when the writer uses a newer logical type.
+        List<SchemaElement> schema = List.of(
+                new SchemaElement("root").setNum_children(2),
+                new SchemaElement("future")
+                        .setType(Type.INT32)
+                        .setRepetition_type(FieldRepetitionType.OPTIONAL)
+                        .setConverted_type(ConvertedType.DATE)
+                        .setLogicalType(new LogicalType()),
+                new SchemaElement("legacy_date")
+                        .setType(Type.INT32)
+                        .setRepetition_type(FieldRepetitionType.OPTIONAL)
+                        .setConverted_type(ConvertedType.DATE));
+        ParquetMetadata metadata = new ParquetMetadata(new FileMetaData(1, schema, 0, List.of()), new ParquetDataSourceId("test"), Optional.empty());
+
+        PrimitiveType column = metadata.getFileMetaData().getSchema().getType("future").asPrimitiveType();
+        assertThat(column.getPrimitiveTypeName()).isEqualTo(INT32);
+        assertThat(column.getLogicalTypeAnnotation()).isNull();
+        assertThat(column.columnOrder()).isEqualTo(ColumnOrder.undefined());
+        assertThat(metadata.getFileMetaData().getSchema().getType("legacy_date").getLogicalTypeAnnotation()).isEqualTo(LogicalTypeAnnotation.dateType());
+    }
 
     @Test
     public void testTruncatedFooter()
