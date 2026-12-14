@@ -300,13 +300,13 @@ public class TestMemoryConnectorTest
     @Test
     public void testJoinDynamicFilteringLegacyVarcharToCharCoercion()
     {
-        try (TestTable probe = newTrinoTable("legacy_coercion_probe", "AS SELECT CAST(v AS varchar(5)) v FROM (VALUES 'ab', 'ab ', 'ab  ', 'abc', 'x', 'x ', 'y', 'b', NULL) t(v)");
+        try (TestTable probe = newTrinoTable("legacy_coercion_probe", "AS SELECT CAST(v AS varchar(5)) v FROM (VALUES 'ab', 'ab ', 'ab  ', U&'ab \\0001', 'ab !', 'abc', 'x', 'x ', 'y', 'b', NULL) t(v)");
                 TestTable build = newTrinoTable("legacy_coercion_build", "AS SELECT CAST(c AS char(5)) c FROM (VALUES 'ab', 'x') t(c)")) {
             Session legacyCoercion = Session.builder(noJoinReordering(BROADCAST))
                     .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
                     .build();
-            // Probe rows starting with a build value pass the filter, and the join keeps those that cast to it
-            // 'abc' starts with 'ab', so it passes the filter but does not join
+            // Probe rows within the bounds of a build value pass the filter, and the join keeps those that cast to it
+            // U&'ab \0001' is within the bounds of 'ab', so it passes the filter but does not join, while 'ab !' is above them
             assertDynamicFiltering(
                     "SELECT * FROM %s p JOIN %s b ON p.v = b.c".formatted(probe.getName(), build.getName()),
                     legacyCoercion,
@@ -328,10 +328,19 @@ public class TestMemoryConnectorTest
                         "AS SELECT CAST(lpad(CAST(orderkey AS varchar), 7, '0') AS char(7)) char_key, CAST(lpad(CAST(orderkey AS varchar), 7, '0') AS varchar(7)) varchar_key, custkey FROM orders")) {
             for (JoinDistributionType joinDistributionType : JoinDistributionType.values()) {
                 Session session = noJoinReordering(joinDistributionType);
+                Session legacyCoercion = Session.builder(session)
+                        .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
+                        .build();
                 // Probe-side is filtered by the min/max range extracted from the large build-side, through the implicit cast on the probe column
                 assertDynamicFiltering(
                         "SELECT * FROM %s l JOIN %s o ON l.char_key = o.varchar_key AND o.custkey BETWEEN 300 AND 700".formatted(probe.getName(), build.getName()),
                         session,
+                        15793,
+                        60139,
+                        3977);
+                assertDynamicFiltering(
+                        "SELECT * FROM %s l JOIN %s o ON l.varchar_key = o.char_key AND o.custkey BETWEEN 300 AND 700".formatted(probe.getName(), build.getName()),
+                        legacyCoercion,
                         15793,
                         60139,
                         3977);

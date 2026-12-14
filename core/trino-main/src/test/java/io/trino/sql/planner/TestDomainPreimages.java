@@ -48,8 +48,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
@@ -66,17 +68,19 @@ import static io.trino.spi.predicate.Range.range;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.Chars.trimTrailingSpaces;
+import static io.trino.spi.type.Chars.truncateToLengthAndTrimSpaces;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
-import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.type.Reals.toReal;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 
 public class TestDomainPreimages
 {
@@ -607,12 +611,27 @@ public class TestDomainPreimages
         Type source = createCharType(5);
         Domain result = multipleValues(createVarcharType(5), values, true);
         Domain expected = multipleValues(source, values, true);
+        Type varcharSource = createVarcharType(5);
+        // A longer varchar maps to a value when it starts with it
+        Type longVarcharSource = createVarcharType(10);
+        List<Range> prefixRanges = values.stream()
+                .map(Slice.class::cast)
+                .map(value -> {
+                    Slice next = value.copy();
+                    next.setByte(next.length() - 1, next.getByte(next.length() - 1) + 1);
+                    return range(longVarcharSource, value, true, next, false);
+                })
+                .collect(toImmutableList());
+        Domain longVarcharExpected = Domain.create(ValueSet.ofRanges(prefixRanges), true);
         Session legacySession = Session.builder(TEST_SESSION)
                 .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
                 .build();
         for (Session session : List.of(TEST_SESSION, legacySession)) {
             assertThat(castPreimage(session, result, source)).isEqualTo(expected);
             assertThat(castPreimage(session, result.complement(), source)).isEqualTo(expected.complement());
+            assertThat(castPreimage(session, expected, varcharSource)).isEqualTo(result);
+            assertThat(castPreimage(session, expected.complement(), varcharSource)).isEqualTo(result.complement());
+            assertThat(castPreimage(session, expected, longVarcharSource)).isEqualTo(longVarcharExpected);
         }
     }
 
@@ -730,79 +749,153 @@ public class TestDomainPreimages
     }
 
     @Test
-    public void testTruncatingVarcharToChar()
+    public void testVarcharToChar()
     {
-        // CAST(varchar(10) AS char(3)) truncates, so every string mapped to a value starts with it
+        // A value shorter than the char length is followed by spaces up to the char length, then anything
         assertThat(castPreimage(Domain.singleValue(createCharType(3), utf8Slice("ab")), createVarcharType(10)))
-                .isEqualTo(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), utf8Slice("ab"), true, utf8Slice("ac"), false)), false));
+                .isEqualTo(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), utf8Slice("ab"), true, utf8Slice("ab!"), false)), false));
         // A value longer than the source cannot be produced
         assertThat(castPreimage(Domain.singleValue(createCharType(5), utf8Slice("abcde")), createVarcharType(3)))
                 .isEqualTo(Domain.none(createVarcharType(3)));
         assertThat(castPreimage(multipleValues(createCharType(5), ImmutableList.of(utf8Slice("abcd"), utf8Slice("abcde"))), createVarcharType(3)))
                 .isEqualTo(Domain.none(createVarcharType(3)));
-        // Each value contributes its prefix range, and values longer than the source are dropped
+        // A value as long as the source is only produced by itself
         assertThat(castPreimage(multipleValues(createCharType(5), ImmutableList.of(utf8Slice("ab"), utf8Slice("abc"), utf8Slice("x"), utf8Slice("abcde"))), createVarcharType(3)))
                 .isEqualTo(Domain.create(ValueSet.ofRanges(
-                        range(createVarcharType(3), utf8Slice("ab"), true, utf8Slice("ac"), false),
-                        range(createVarcharType(3), utf8Slice("x"), true, utf8Slice("y"), false)), false));
-        // A value without an ASCII character has no prefix range
+                        range(createVarcharType(3), utf8Slice("ab"), true, utf8Slice("ab "), true),
+                        Range.equal(createVarcharType(3), utf8Slice("abc")),
+                        range(createVarcharType(3), utf8Slice("x"), true, utf8Slice("x  "), true)), false));
+        // Non-ASCII and empty values
         assertThat(castPreimage(multipleValues(createCharType(5), ImmutableList.of(utf8Slice("ab"), utf8Slice("é"))), createVarcharType(3)))
-                .isEqualTo(Domain.all(createVarcharType(3)));
-        // The empty value is the prefix of every string
-        assertThat(castPreimage(multipleValues(createCharType(3), ImmutableList.of(utf8Slice(""), utf8Slice("ab"))), createVarcharType(10)))
-                .isEqualTo(Domain.all(createVarcharType(10)));
-        // Null is kept
-        assertThat(castPreimage(Domain.create(ValueSet.of(createCharType(3), utf8Slice("ab"), utf8Slice("x")), true), createVarcharType(10)))
                 .isEqualTo(Domain.create(ValueSet.ofRanges(
-                        range(createVarcharType(10), utf8Slice("ab"), true, utf8Slice("ac"), false),
-                        range(createVarcharType(10), utf8Slice("x"), true, utf8Slice("y"), false)), true));
+                        range(createVarcharType(3), utf8Slice("ab"), true, utf8Slice("ab "), true),
+                        range(createVarcharType(3), utf8Slice("é"), true, utf8Slice("é  "), true)), false));
+        assertThat(castPreimage(multipleValues(createCharType(3), ImmutableList.of(utf8Slice(""), utf8Slice("ab"))), createVarcharType(10)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(
+                        range(createVarcharType(10), utf8Slice(""), true, utf8Slice("  !"), false),
+                        range(createVarcharType(10), utf8Slice("ab"), true, utf8Slice("ab!"), false)), false));
+        // Null is kept
+        assertThat(castPreimage(multipleValues(createCharType(3), ImmutableList.of(utf8Slice("ab"), utf8Slice("x")), true), createVarcharType(10)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(
+                        range(createVarcharType(10), utf8Slice("ab"), true, utf8Slice("ab!"), false),
+                        range(createVarcharType(10), utf8Slice("x"), true, utf8Slice("x !"), false)), true));
         assertThat(castPreimage(Domain.onlyNull(createCharType(3)), createVarcharType(10)))
                 .isEqualTo(Domain.onlyNull(createVarcharType(10)));
         assertThat(castPreimage(Domain.none(createCharType(3)), createVarcharType(10)))
                 .isEqualTo(Domain.none(createVarcharType(10)));
-        // An unbounded source keeps every value, and a range inside another merges into it
-        assertThat(castPreimage(multipleValues(createCharType(5), ImmutableList.of(utf8Slice("ab"), utf8Slice("abcde"), utf8Slice("x"))), createUnboundedVarcharType()))
+        // A value as long as the char is a prefix of every string truncated to it
+        assertThat(castPreimage(multipleValues(createCharType(5), ImmutableList.of(utf8Slice("ab"), utf8Slice("abcde"))), VARCHAR))
                 .isEqualTo(Domain.create(ValueSet.ofRanges(
-                        range(createUnboundedVarcharType(), utf8Slice("ab"), true, utf8Slice("ac"), false),
-                        range(createUnboundedVarcharType(), utf8Slice("x"), true, utf8Slice("y"), false)), false));
+                        range(VARCHAR, utf8Slice("ab"), true, utf8Slice("ab  !"), false),
+                        range(VARCHAR, utf8Slice("abcde"), true, utf8Slice("abcdf"), false)), false));
         // The source length counts code points
         assertThat(castPreimage(multipleValues(createCharType(5), ImmutableList.of(utf8Slice("aé"), utf8Slice("aéé"), utf8Slice("x"))), createVarcharType(2)))
                 .isEqualTo(Domain.create(ValueSet.ofRanges(
-                        range(createVarcharType(2), utf8Slice("aé"), true, utf8Slice("b"), false),
-                        range(createVarcharType(2), utf8Slice("x"), true, utf8Slice("y"), false)), false));
-        // The upper bound increments the last character below DEL
-        assertThat(castPreimage(multipleValues(createCharType(3), ImmutableList.of(utf8Slice("c\u007f"), utf8Slice("~"))), createVarcharType(10)))
+                        Range.equal(createVarcharType(2), utf8Slice("aé")),
+                        range(createVarcharType(2), utf8Slice("x"), true, utf8Slice("x "), true)), false));
+        // The prefix bound increments the last character below DEL
+        assertThat(castPreimage(multipleValues(createCharType(2), ImmutableList.of(utf8Slice("c\u007f"), utf8Slice("~\u007f"))), VARCHAR))
                 .isEqualTo(Domain.create(ValueSet.ofRanges(
-                        range(createVarcharType(10), utf8Slice("c\u007f"), true, utf8Slice("d"), false),
-                        range(createVarcharType(10), utf8Slice("~"), true, utf8Slice("\u007f"), false)), false));
+                        range(VARCHAR, utf8Slice("c\u007f"), true, utf8Slice("d"), false),
+                        range(VARCHAR, utf8Slice("~\u007f"), true, utf8Slice("\u007f"), false)), false));
+        assertThat(castPreimage(Domain.singleValue(createCharType(1), utf8Slice("é")), VARCHAR))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThanOrEqual(VARCHAR, utf8Slice("é"))), false));
         // Invalid UTF-8 is bounded by its bytes
         Slice continuationAfterAscii = Slices.wrappedBuffer((byte) 'a', (byte) 0x80);
         Slice continuationFirst = Slices.wrappedBuffer((byte) 0x80, (byte) 'a');
-        assertThat(castPreimage(multipleValues(createCharType(3), ImmutableList.of(continuationAfterAscii, continuationFirst)), createVarcharType(10)))
+        assertThat(castPreimage(multipleValues(createCharType(1), ImmutableList.of(continuationAfterAscii, continuationFirst)), VARCHAR))
                 .isEqualTo(Domain.create(ValueSet.ofRanges(
-                        range(createVarcharType(10), continuationAfterAscii, true, utf8Slice("b"), false),
-                        range(createVarcharType(10), continuationFirst, true, Slices.wrappedBuffer((byte) 0x80, (byte) 'b'), false)), false));
+                        range(VARCHAR, continuationAfterAscii, true, utf8Slice("b"), false),
+                        range(VARCHAR, continuationFirst, true, Slices.wrappedBuffer((byte) 0x80, (byte) 'b'), false)), false));
     }
 
     @Test
-    public void testTruncatingVarcharToCharContainsEveryCastInput()
+    public void testVarcharToCharRanges()
+    {
+        Type varchar = createVarcharType(10);
+        CharType charType = createCharType(3);
+        // A two-sided range keeps both bounds, and the upper bound allows trailing spaces
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(range(charType, utf8Slice("ab"), true, utf8Slice("b"), true)), true), varchar))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(range(varchar, utf8Slice("ab"), true, utf8Slice("b !"), false)), true));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(charType, utf8Slice("ab"))), false), varchar))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThan(varchar, utf8Slice("ab"))), false));
+        // A value as long as the char bounds every string truncated to it
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThan(charType, utf8Slice("abc"))), false), varchar))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThan(varchar, utf8Slice("abd"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThan(charType, utf8Slice("abc"))), false), createVarcharType(3)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThan(createVarcharType(3), utf8Slice("abc"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThanOrEqual(createCharType(1), utf8Slice("é"))), false), VARCHAR))
+                .isEqualTo(Domain.all(VARCHAR));
+        // An upper bound longer than the source is cut to the source length
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThanOrEqual(createCharType(5), utf8Slice("abcde"))), false), createVarcharType(3)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThanOrEqual(createVarcharType(3), utf8Slice("abc"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThanOrEqual(charType, utf8Slice("abé"))), false), createVarcharType(2)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThan(createVarcharType(2), utf8Slice("ac"))), false));
+        // A lower bound stops before a character below the space, without trailing spaces
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(charType, utf8Slice("a \u0001"))), false), varchar))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThanOrEqual(varchar, utf8Slice("a"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(charType, utf8Slice(" \u0001"))), false), varchar))
+                .isEqualTo(Domain.all(varchar));
+        // A lower bound longer than the source is truncated and excludes its truncation
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(createCharType(5), utf8Slice("abcde"))), false), createVarcharType(3)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThan(createVarcharType(3), utf8Slice("abc"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThanOrEqual(createCharType(5), utf8Slice("abcd\u0001"))), false), createVarcharType(3)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThan(createVarcharType(3), utf8Slice("abc"))), false));
+        // Points and ranges combine
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(Range.equal(charType, utf8Slice("ab")), greaterThan(charType, utf8Slice("x"))), false), varchar))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(
+                        range(varchar, utf8Slice("ab"), true, utf8Slice("ab!"), false),
+                        greaterThan(varchar, utf8Slice("x"))), false));
+        // A complement leaves every string
+        assertThat(castPreimage(Domain.create(ValueSet.of(charType, utf8Slice("ab")).complement(), false), varchar))
+                .isEqualTo(Domain.all(varchar));
+    }
+
+    @Test
+    public void testVarcharToCharContainsEveryCastInput()
     {
         List<Slice> inputs = strings(5);
-        Type source = createVarcharType(5);
-        List<List<String>> resultValues = ImmutableList.of(
-                ImmutableList.of("a"),
-                ImmutableList.of("a", "b\0"),
-                ImmutableList.of("a b", "\0", "~\u007f"),
-                ImmutableList.of("aé", "b\u007f", "ab"));
-        for (List<String> values : resultValues) {
-            Domain result = multipleValues(createCharType(3), values.stream().map(Slices::utf8Slice).collect(toImmutableList()));
-            Domain preimage = castPreimage(result, source);
-            assertThat(preimage.isAll()).isFalse();
-            for (Slice input : inputs) {
-                if (result.includesNullableValue(varcharToCharCast(3, input))) {
-                    assertThat(preimage.includesNullableValue(input))
-                            .as("%s casts into %s", input.toStringUtf8(), values)
-                            .isTrue();
+        List<Function<CharType, Domain>> resultDomains = ImmutableList.of(
+                charType -> multipleValues(charType, ImmutableList.of(utf8Slice("a"))),
+                charType -> multipleValues(charType, ImmutableList.of(utf8Slice("a"), utf8Slice("b\0"))),
+                charType -> multipleValues(charType, ImmutableList.of(utf8Slice("a b"), utf8Slice("\0"), utf8Slice("~\u007f"))),
+                charType -> multipleValues(charType, ImmutableList.of(utf8Slice("aé"), utf8Slice("b\u007f"), utf8Slice("ab"), utf8Slice(""))),
+                charType -> multipleValues(charType, ImmutableList.of(truncateToLengthAndTrimSpaces(utf8Slice("ab!ba"), charType), truncateToLengthAndTrimSpaces(utf8Slice("b\u007fa\u007f\u007f"), charType))),
+                charType -> rangesDomain(range(charType, utf8Slice("a"), false, utf8Slice("b\0"), true)),
+                charType -> rangesDomain(range(charType, utf8Slice("a\0"), true, utf8Slice("a!"), true)),
+                charType -> rangesDomain(range(charType, utf8Slice("\0"), true, utf8Slice("a b"), true)),
+                charType -> rangesDomain(range(charType, utf8Slice("ab"), false, utf8Slice("b"), false)),
+                charType -> rangesDomain(range(charType, utf8Slice("aba"), true, utf8Slice("b!a"), true)),
+                charType -> rangesDomain(range(charType, utf8Slice("a !"), false, utf8Slice("b\u007f\u007f"), true)),
+                charType -> rangesDomain(greaterThanOrEqual(charType, utf8Slice("abé"))),
+                charType -> rangesDomain(lessThan(charType, utf8Slice("éé"))),
+                charType -> rangesDomain(lessThanOrEqual(charType, utf8Slice("a\u0001"))),
+                charType -> rangesDomain(lessThanOrEqual(charType, utf8Slice("abé"))),
+                charType -> rangesDomain(Range.equal(charType, utf8Slice("ab")), Range.equal(charType, utf8Slice("b")), greaterThanOrEqual(charType, utf8Slice("b!"))));
+        List<VarcharType> sources = ImmutableList.of(createVarcharType(5), createVarcharType(3), createVarcharType(2), VARCHAR);
+        for (int charLength : ImmutableList.of(3, 5)) {
+            CharType charType = createCharType(charLength);
+            List<Slice> casts = inputs.stream()
+                    .map(input -> varcharToCharCast(charLength, input))
+                    .collect(toImmutableList());
+            for (VarcharType source : sources) {
+                for (Function<CharType, Domain> resultDomain : resultDomains) {
+                    Domain result = resultDomain.apply(charType);
+                    Domain preimage = castPreimage(result, source);
+                    assertThat(preimage.getValues().isAll()).describedAs("%s %s", source, result).isFalse();
+                    // Printing the domain, as EXPLAIN does, requires every bound to fit the source type
+                    assertThatCode(preimage::toString).describedAs("%s %s", source, result).doesNotThrowAnyException();
+                    for (int index = 0; index < inputs.size(); index++) {
+                        Slice input = inputs.get(index);
+                        if (!source.isUnbounded() && countCodePoints(input) > source.getBoundedLength()) {
+                            continue;
+                        }
+                        if (result.includesNullableValue(casts.get(index))) {
+                            assertThat(preimage.includesNullableValue(input))
+                                    .describedAs("%s casts into %s from %s", escaped(input), result, source)
+                                    .isTrue();
+                        }
+                    }
                 }
             }
         }

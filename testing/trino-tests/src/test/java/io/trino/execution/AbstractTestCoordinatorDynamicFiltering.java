@@ -66,6 +66,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -318,11 +319,13 @@ public abstract class AbstractTestCoordinatorDynamicFiltering
                 .build();
         String query = "SELECT * FROM customer_varchar c JOIN memory.default.customer_char s ON c.name = s.name AND s.custkey <= 10";
 
-        // Each name becomes a prefix range, and adjacent ranges merge
+        // Each name becomes a range that includes the name with trailing spaces
         TupleDomain<ColumnHandle> expected = TupleDomain.withColumnDomains(ImmutableMap.of(
                 VARCHAR_NAME_HANDLE, Domain.create(ValueSet.ofRanges(
-                        range(createVarcharType(25), utf8Slice("Customer#000000001"), true, utf8Slice("Customer#00000000:"), false),
-                        range(createVarcharType(25), utf8Slice("Customer#000000010"), true, utf8Slice("Customer#000000011"), false)), false)));
+                        IntStream.rangeClosed(1, 10)
+                                .mapToObj("Customer#%09d"::formatted)
+                                .map(name -> range(createVarcharType(25), utf8Slice(name), true, utf8Slice(name + " ".repeat(6) + "!"), false))
+                                .collect(toImmutableList())), false)));
         assertQueryDynamicFilters(legacyCoercion, query, Set.of(VARCHAR_NAME_HANDLE), expected);
     }
 
