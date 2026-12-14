@@ -63,6 +63,8 @@ public abstract class BaseLakehouseConnectorSmokeTest
                 .addLakehouseProperty("s3.streaming.part-size", "5MB")
                 // Hive tests here use transactional (ACID) tables and assert the storage format; keep ORC as the default
                 .addLakehouseProperty("hive.storage-format", "ORC")
+                // Some tests delete metadata files and rely on queries reading them again
+                .addLakehouseProperty("iceberg.metadata-cache.enabled", "false")
                 .build();
     }
 
