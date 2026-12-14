@@ -107,7 +107,7 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * Applies to broadcast spatial joins, inner and left, expressed via ST_Contains,
- * ST_Intersects and ST_Distance functions.
+ * ST_Within, ST_Intersects and ST_Distance functions.
  * <p>
  * For example:
  * <ul>
@@ -117,10 +117,11 @@ import static java.util.Objects.requireNonNull;
  * <li>{@code SELECT ... FROM a, b WHERE 15.5 > ST_Distance(b.geometry, a.geometry)}</li>
  * </ul>
  * <p>
- * Joins expressed via ST_Contains and ST_Intersects functions must match all of
+ * Joins expressed via ST_Contains, ST_Within and ST_Intersects functions must match all of
  * the following criteria:
  * <p>
  * - the conjunct is deterministic;
+ * - arguments of the spatial function are geometries;
  * - arguments of the spatial function are non-scalar expressions;
  * - one of the arguments uses symbols from left side of the join, the other from right.
  * <p>
@@ -128,6 +129,7 @@ import static java.util.Objects.requireNonNull;
  * to compare ST_Distance value with a radius and must match all of the following criteria:
  * <p>
  * - the conjunct is deterministic;
+ * - arguments of the spatial function are geometries, a distance between spherical geographies stays a filter;
  * - arguments of the spatial function are non-scalar expressions;
  * - one of the arguments uses symbols from left side of the join, the other from right;
  * - radius is either scalar expression or uses symbols only from the build side of the join.
@@ -162,7 +164,6 @@ import static java.util.Objects.requireNonNull;
 public class ExtractSpatialJoins
 {
     private static final TypeDescriptor GEOMETRY_TYPE_SIGNATURE = new TypeDescriptor("Geometry");
-    private static final TypeDescriptor SPHERICAL_GEOGRAPHY_TYPE_SIGNATURE = new TypeDescriptor("SphericalGeography");
     private static final String KDB_TREE_TYPENAME = "KdbTree";
     // Minimum ratio of right to left estimated size that flips an inner join
     private static final double BUILD_SIDE_SIZE_RATIO = 2;
@@ -393,12 +394,6 @@ public class ExtractSpatialJoins
 
         Expression firstArgument = arguments.get(0);
         Expression secondArgument = arguments.get(1);
-
-        Type sphericalGeographyType = plannerContext.getTypeManager().getType(SPHERICAL_GEOGRAPHY_TYPE_SIGNATURE);
-        if (firstArgument.type().equals(sphericalGeographyType)
-                || secondArgument.type().equals(sphericalGeographyType)) {
-            return Result.empty();
-        }
 
         Set<Symbol> firstSymbols = extractUnique(firstArgument);
         Set<Symbol> secondSymbols = extractUnique(secondArgument);

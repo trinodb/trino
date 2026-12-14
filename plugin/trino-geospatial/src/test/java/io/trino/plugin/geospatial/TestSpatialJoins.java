@@ -154,6 +154,11 @@ public class TestSpatialJoins
         assertThat(buildTables).containsExactly(tableName);
     }
 
+    private static void assertSpatialJoin(Plan plan)
+    {
+        assertThat(searchFrom(plan.getRoot()).where(SpatialJoinNode.class::isInstance).matches()).isTrue();
+    }
+
     private static void assertPartitionedSpatialJoin(Plan plan)
     {
         SpatialJoinNode join = (SpatialJoinNode) searchFrom(plan.getRoot())
@@ -395,6 +400,26 @@ public class TestSpatialJoins
                 TestSpatialJoins::assertPartitionedSpatialJoin);
 
         assertUpdate("DROP TABLE boundary_partitioning");
+    }
+
+    @Test
+    public void testDistanceQueryWithPlanarAndSphericalDistance()
+    {
+        // The spherical distance comes first and compares columns, and stays a filter of the join on the planar distance
+        String left = "(SELECT to_spherical_geography(ST_Point(longitude, 0)) AS location, x, name " +
+                "FROM (VALUES (0e0, 0e0, 'a_0'), (1e0, 0.25e0, 'a_1'), (2e0, 0.25e0, 'a_2')) AS t (longitude, x, name))";
+        String right = "(SELECT to_spherical_geography(ST_Point(longitude, 0)) AS location, x, name " +
+                "FROM (VALUES (0.001e0, 0e0, 'b_0'), (1.001e0, 0.5e0, 'b_1'), (0.001e0, 5e0, 'b_apart')) AS t (longitude, x, name))";
+        assertQuery(
+                "SELECT a.name, b.name FROM " + left + " a, " + right + " b " +
+                        "WHERE ST_Distance(a.location, b.location) <= 1000 AND ST_Distance(ST_Point(a.x, 0), ST_Point(b.x, 0)) <= 1",
+                "VALUES ('a_0', 'b_0'), ('a_1', 'b_1')",
+                TestSpatialJoins::assertSpatialJoin);
+        assertQuery(
+                "SELECT a.name, b.name FROM " + left + " a LEFT JOIN " + right + " b " +
+                        "ON ST_Distance(a.location, b.location) <= 1000 AND ST_Distance(ST_Point(a.x, 0), ST_Point(b.x, 0)) <= 1",
+                "VALUES ('a_0', 'b_0'), ('a_1', 'b_1'), ('a_2', NULL)",
+                TestSpatialJoins::assertSpatialJoin);
     }
 
     @Test

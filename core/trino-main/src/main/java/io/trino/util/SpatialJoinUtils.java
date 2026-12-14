@@ -24,6 +24,7 @@ import java.util.List;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
+import static io.trino.spi.type.StandardTypes.GEOMETRY;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 
@@ -42,7 +43,8 @@ public final class SpatialJoinUtils
      * - ST_Within(...)
      * - ST_Intersects(...)
      * <p>
-     * Skips non-deterministic conjuncts. Doesn't check or guarantee anything else about function arguments.
+     * Skips non-deterministic conjuncts and functions whose arguments are not geometries.
+     * Doesn't otherwise check the function arguments.
      */
     public static List<Call> extractSupportedSpatialFunctions(Expression filterExpression)
     {
@@ -57,13 +59,14 @@ public final class SpatialJoinUtils
     private static boolean isSupportedSpatialFunction(Call call)
     {
         CatalogSchemaFunctionName functionName = call.function().name();
-        return functionName.equals(builtinFunctionName(ST_CONTAINS)) ||
+        boolean supportedFunction = functionName.equals(builtinFunctionName(ST_CONTAINS)) ||
                 functionName.equals(builtinFunctionName(ST_WITHIN)) ||
                 functionName.equals(builtinFunctionName(ST_INTERSECTS));
+        return supportedFunction && hasGeometryArguments(call);
     }
 
     /**
-     * Returns a subset of conjuncts matching one the following shapes:
+     * Returns a subset of conjuncts matching one of the following shapes:
      * <ul>
      * <li>{@code ST_Distance(...) <= ...}</li>
      * <li>{@code ST_Distance(...) < ...}</li>
@@ -76,8 +79,8 @@ public final class SpatialJoinUtils
      * {@link IrExpressions#comparison}); the {@code >} / {@code >=} forms flip their operands onto
      * {@code <} / {@code <=}.
      * <p>
-     * Skips non-deterministic conjuncts. Doesn't otherwise check the arguments of
-     * {@code ST_Distance} or the radius.
+     * Skips non-deterministic conjuncts and distances whose arguments are not geometries.
+     * Doesn't otherwise check the arguments of {@code ST_Distance} or the radius.
      */
     public static List<Call> extractSupportedSpatialComparisons(Expression filterExpression)
     {
@@ -99,17 +102,19 @@ public final class SpatialJoinUtils
         return switch (comparison.operator()) {
             // ST_Distance(...) < r and ST_Distance(...) <= r. The > / >= forms are canonicalized to this shape
             // with ST_Distance(...) on the left, so it is sufficient to check the left operand.
-            case LESS_THAN, LESS_THAN_OR_EQUAL -> isSTDistance(comparison.left());
+            case LESS_THAN, LESS_THAN_OR_EQUAL -> comparison.left() instanceof Call call && isSTDistance(call) && hasGeometryArguments(call);
             default -> false;
         };
     }
 
-    private static boolean isSTDistance(Expression expression)
+    private static boolean isSTDistance(Call call)
     {
-        if (expression instanceof Call call) {
-            return call.function().name().equals(builtinFunctionName(ST_DISTANCE));
-        }
+        return call.function().name().equals(builtinFunctionName(ST_DISTANCE));
+    }
 
-        return false;
+    // The spatial index holds planar geometries, so a function of spherical geographies stays in the join filter
+    private static boolean hasGeometryArguments(Call call)
+    {
+        return call.function().signature().getArgumentTypes().stream().allMatch(type -> type.getBaseName().equals(GEOMETRY));
     }
 }
