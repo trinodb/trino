@@ -87,8 +87,8 @@ public final class TimestampWithTimeZoneCastPreimage
             return Optional.empty();
         }
         if (source.equals(DATE)) {
-            // The DATE cast samples the offset at UTC midnight. Its result can fall
-            // on a different local date, so the reverse cast need not find the boundary.
+            // A date skipped entirely by an offset change (e.g. 2011-12-30 in Pacific/Apia) casts
+            // to the start of the next date, so the reverse cast need not find the boundary.
             Optional<Object> previous = DATE.getPreviousValue(input);
             Optional<Object> next = DATE.getNextValue(input);
             if ((previous.isPresent() && comparison.compare(forward.get().apply(previous.get()), value) >= 0) ||

@@ -359,6 +359,39 @@ public class TestDate
     }
 
     @Test
+    public void testCastToTimestampWithTimeZoneAtOffsetChange()
+    {
+        assertThat(assertions.expression("CAST(DATE '2022-04-03' AS timestamp(3) with time zone)", withZone("America/Santiago")))
+                .matches("TIMESTAMP '2022-04-03 00:00:00.000 America/Santiago'");
+        assertThat(assertions.expression("CAST(DATE '2022-09-11' AS timestamp(3) with time zone)", withZone("America/Santiago")))
+                .matches("TIMESTAMP '2022-09-11 01:00:00.000 America/Santiago'");
+        assertThat(assertions.expression("CAST(DATE '2021-10-29' AS timestamp(3) with time zone)", withZone("Asia/Amman")))
+                .matches("TIMESTAMP '2021-10-29 00:00:00.000 Asia/Amman'");
+        assertThat(assertions.expression("CAST(DATE '2011-12-30' AS timestamp(3) with time zone)", withZone("Pacific/Apia")))
+                .matches("TIMESTAMP '2011-12-31 00:00:00.000 Pacific/Apia'");
+    }
+
+    @Test
+    public void testCastToTimestampWithTimeZoneMatchesCastThroughTimestamp()
+    {
+        assertCastMatchesCastThroughTimestamp("America/Santiago", "2022-04-03");
+        assertCastMatchesCastThroughTimestamp("America/Santiago", "2022-09-11");
+        assertCastMatchesCastThroughTimestamp("Asia/Amman", "2021-10-29");
+        assertCastMatchesCastThroughTimestamp("America/Havana", "2022-11-06");
+        assertCastMatchesCastThroughTimestamp("Asia/Beirut", "2022-10-30");
+        assertCastMatchesCastThroughTimestamp("Pacific/Apia", "2011-12-30");
+        assertCastMatchesCastThroughTimestamp("Pacific/Apia", "2011-12-31");
+        assertCastMatchesCastThroughTimestamp("Antarctica/Vostok", "1994-01-31");
+        assertCastMatchesCastThroughTimestamp("Europe/Warsaw", "2021-10-31");
+    }
+
+    private void assertCastMatchesCastThroughTimestamp(String zone, String date)
+    {
+        assertThat(assertions.expression("CAST(DATE '%s' AS timestamp(3) with time zone)".formatted(date), withZone(zone)))
+                .matches("CAST(CAST(DATE '%s' AS timestamp(3)) AS timestamp(3) with time zone)".formatted(date));
+    }
+
+    @Test
     public void testCastToVarchar()
     {
         assertThat(assertions.expression("cast(a as varchar)")
@@ -773,5 +806,12 @@ public class TestDate
     private static SqlDate toDate(DateTime dateTime)
     {
         return new SqlDate((int) TimeUnit.MILLISECONDS.toDays(dateTime.getMillis()));
+    }
+
+    private static Session withZone(String zone)
+    {
+        return testSessionBuilder()
+                .setTimeZoneKey(getTimeZoneKey(zone))
+                .build();
     }
 }
