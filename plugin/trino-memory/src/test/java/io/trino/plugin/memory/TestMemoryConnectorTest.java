@@ -317,6 +317,29 @@ public class TestMemoryConnectorTest
     }
 
     @Test
+    @Timeout(60)
+    public void testJoinLargeBuildSideDynamicFilteringCharVarcharCoercion()
+    {
+        try (TestTable probe = newTrinoTable(
+                "lineitem_text_key",
+                "AS SELECT CAST(lpad(CAST(orderkey AS varchar), 7, '0') AS char(7)) char_key, CAST(lpad(CAST(orderkey AS varchar), 7, '0') AS varchar(7)) varchar_key FROM lineitem");
+                TestTable build = newTrinoTable(
+                        "orders_text_key",
+                        "AS SELECT CAST(lpad(CAST(orderkey AS varchar), 7, '0') AS char(7)) char_key, CAST(lpad(CAST(orderkey AS varchar), 7, '0') AS varchar(7)) varchar_key, custkey FROM orders")) {
+            for (JoinDistributionType joinDistributionType : JoinDistributionType.values()) {
+                Session session = noJoinReordering(joinDistributionType);
+                // Probe-side is filtered by the min/max range extracted from the large build-side, through the implicit cast on the probe column
+                assertDynamicFiltering(
+                        "SELECT * FROM %s l JOIN %s o ON l.char_key = o.varchar_key AND o.custkey BETWEEN 300 AND 700".formatted(probe.getName(), build.getName()),
+                        session,
+                        15793,
+                        60139,
+                        3977);
+            }
+        }
+    }
+
+    @Test
     @Timeout(30)
     public void testJoinDynamicFilteringBlockProbeSide()
     {

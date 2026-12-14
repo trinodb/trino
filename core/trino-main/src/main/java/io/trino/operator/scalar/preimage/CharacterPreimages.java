@@ -33,8 +33,9 @@ import static io.trino.operator.scalar.CharacterStringCasts.codePointsToSliceUtf
 import static io.trino.operator.scalar.CharacterStringCasts.toCodePoints;
 import static io.trino.operator.scalar.CharacterStringCasts.trimTrailing;
 import static io.trino.spi.function.PreimageResult.Exactness.EXACT;
+import static io.trino.spi.type.Chars.trimTrailingSpaces;
 
-/// Domain boundaries for the legacy space-padding CHAR-to-VARCHAR policy.
+/// Domain boundaries for casts between CHAR and VARCHAR.
 final class CharacterPreimages
 {
     private CharacterPreimages() {}
@@ -68,6 +69,19 @@ final class CharacterPreimages
         return ValueSet.ofRanges(lower
                 ? (include ? Range.greaterThanOrEqual(source, input) : Range.greaterThan(source, input))
                 : (include ? Range.lessThanOrEqual(source, input) : Range.lessThan(source, input)));
+    }
+
+    /// Returns the value up to its first character below the space, without trailing spaces. Char
+    /// comparison pads with spaces, so such a character makes a value sort before its own prefix as
+    /// a char and after it as a varchar.
+    static Slice prefixBeforeCharacterBelowSpace(Slice value)
+    {
+        for (int position = 0; position < value.length(); position++) {
+            if (value.getUnsignedByte(position) < ' ') {
+                return trimTrailingSpaces(value.slice(0, position));
+            }
+        }
+        return value;
     }
 
     private static Slice floor(int length, Slice slice)

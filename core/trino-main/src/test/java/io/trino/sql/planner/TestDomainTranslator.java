@@ -2186,16 +2186,23 @@ public class TestDomainTranslator
                 greaterThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("abcdefg"))),
                 tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.greaterThan(charType, utf8Slice("abcde"))), false)));
 
-        // The last character of a lower bound must decrement within ASCII, which rules out a '!', an empty bound and
-        // a non-ASCII character
-        assertUnsupportedPredicate(greaterThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("ab!"))));
+        // A lower bound ending in a '!' or a non-ASCII character drops that character, and an empty bound is unsupported
+        assertPredicateDerives(
+                greaterThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("ab!"))),
+                tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.greaterThan(charType, utf8Slice("ab"))), false)));
+        assertPredicateDerives(
+                greaterThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("ab\u0105"))),
+                tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.greaterThan(charType, utf8Slice("ab"))), false)));
         assertUnsupportedPredicate(greaterThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("   "))));
-        assertUnsupportedPredicate(greaterThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("ab\u0105"))));
 
-        // A constant containing a character below the space is not usable as a bound: char(5) 'a' sorts above
-        // char(5) 'a' + U+0001 while their varchar forms compare the other way around
-        assertUnsupportedPredicate(lessThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("a\u0001b"))));
-        assertUnsupportedPredicate(greaterThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("a\u0001b"))));
+        // A bound stops before a character below the space: char(5) 'a' sorts above char(5) 'a' + U+0001 while their
+        // varchar forms compare the other way around
+        assertPredicateDerives(
+                lessThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("a\u0001b"))),
+                tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(charType, utf8Slice("a"))), false)));
+        assertPredicateDerives(
+                greaterThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("a\u0001b"))),
+                tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.greaterThan(charType, utf8Slice("`"))), false)));
 
         // A cast to a varchar shorter than the char length truncates
         Type shortCastType = createVarcharType(3);
@@ -2205,6 +2212,17 @@ public class TestDomainTranslator
         assertPredicateDerives(
                 lessThan(cast(C_CHAR_5, VARCHAR), new Constant(VARCHAR, utf8Slice("abc"))),
                 tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.lessThan(charType, utf8Slice("abc"))), false)));
+
+        // A two-sided range intersects the bounds of each side, and a side without a usable bound is dropped
+        assertPredicateDerives(
+                between(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("abc")), new Constant(castType, utf8Slice("abd"))),
+                tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.range(charType, utf8Slice("abb"), false, utf8Slice("abd"), true)), false)));
+        assertPredicateDerives(
+                between(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("abc")), new Constant(castType, utf8Slice("b\u0001"))),
+                tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.range(charType, utf8Slice("abb"), false, utf8Slice("b"), true)), false)));
+        assertPredicateDerives(
+                between(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("!")), new Constant(castType, utf8Slice("b\u0001"))),
+                tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(charType, utf8Slice("b"))), false)));
     }
 
     @Test

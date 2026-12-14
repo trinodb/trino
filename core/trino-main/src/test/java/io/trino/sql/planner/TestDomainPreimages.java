@@ -14,6 +14,7 @@
 package io.trino.sql.planner;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.primitives.Bytes;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.Session;
@@ -29,10 +30,13 @@ import io.trino.spi.function.InvocationConvention;
 import io.trino.spi.function.ScalarFunctionImplementation;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.FloatingPointValueSet;
+import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.VarcharType;
 import io.trino.sql.InterpretedFunctionInvoker;
 import io.trino.tracing.TracingMetadata;
 import io.trino.type.CharVarcharCoercion;
@@ -46,12 +50,12 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.operator.scalar.CharToVarcharCast.charToVarcharCast;
 import static io.trino.operator.scalar.CharacterStringCasts.varcharToCharCast;
 import static io.trino.spi.predicate.Domain.multipleValues;
 import static io.trino.spi.predicate.Range.greaterThan;
@@ -61,6 +65,7 @@ import static io.trino.spi.predicate.Range.lessThanOrEqual;
 import static io.trino.spi.predicate.Range.range;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.CharType.createCharType;
+import static io.trino.spi.type.Chars.trimTrailingSpaces;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -618,7 +623,7 @@ public class TestDomainPreimages
     }
 
     @Test
-    public void testVarcharToChar()
+    public void testCharToVarchar()
     {
         Domain values = multipleValues(createVarcharType(10), ImmutableList.of(utf8Slice("I"), utf8Slice("P")));
         assertThat(castPreimage(values, createCharType(10))).isEqualTo(multipleValues(createCharType(10), ImmutableList.of(utf8Slice("I"), utf8Slice("P"))));
@@ -628,6 +633,100 @@ public class TestDomainPreimages
         // A value extending the bound with a character below the space sorts below it as a char
         assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(createVarcharType(10), utf8Slice("abc"))), false), createCharType(5)))
                 .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThan(createCharType(5), utf8Slice("abb"))), false));
+        // A two-sided range intersects the bounds of each side
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), utf8Slice("abc"), true, utf8Slice("abd"), true)), true), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(range(createCharType(5), utf8Slice("abb"), false, utf8Slice("abd"), true)), true));
+        // A bound stops before a character below the space, without trailing spaces
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), utf8Slice("a\u0001b"), true, utf8Slice("c"), true)), false), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(range(createCharType(5), utf8Slice("`"), false, utf8Slice("c"), true)), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThan(createVarcharType(10), utf8Slice("b \u0001"))), false), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThanOrEqual(createCharType(5), utf8Slice("b"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThan(createVarcharType(10), utf8Slice("\u0001"))), false), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThanOrEqual(createCharType(5), utf8Slice(""))), false));
+        // A side without a usable bound leaves that side unbounded
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), utf8Slice("!"), false, utf8Slice("b\u0001"), false)), false), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThanOrEqual(createCharType(5), utf8Slice("b"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(createVarcharType(10), utf8Slice("\u0001a"))), false), createCharType(5)))
+                .isEqualTo(Domain.all(createCharType(5)));
+        // A lower bound ending in a character other than a single ASCII byte above '!' drops that character
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), utf8Slice("ab!"), false, utf8Slice("b\u0001"), false)), false), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(range(createCharType(5), utf8Slice("ab"), false, utf8Slice("b"), true)), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThanOrEqual(createVarcharType(10), utf8Slice("a é"))), false), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThan(createCharType(5), utf8Slice("a"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(createVarcharType(10), utf8Slice("é"))), false), createCharType(5)))
+                .isEqualTo(Domain.all(createCharType(5)));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(createVarcharType(10), Slices.wrappedBuffer((byte) 'a', (byte) ' ', (byte) 0x80))), false), createCharType(5)))
+                .isEqualTo(Domain.all(createCharType(5)));
+        // A full-length lower bound is included when its varchar form satisfies the comparison
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThanOrEqual(createVarcharType(10), utf8Slice("abc"))), false), createCharType(3)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThanOrEqual(createCharType(3), utf8Slice("abc"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThanOrEqual(createVarcharType(10), utf8Slice("abcd"))), false), createCharType(3)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThan(createCharType(3), utf8Slice("abc"))), false));
+        // Single values within ranges map exactly, and a value with a trailing space has no input
+        assertThat(castPreimage(
+                Domain.create(ValueSet.ofRanges(
+                        Range.equal(createVarcharType(10), utf8Slice("P")),
+                        Range.equal(createVarcharType(10), utf8Slice("Q ")),
+                        greaterThan(createVarcharType(10), utf8Slice("x"))), false),
+                createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(
+                        Range.equal(createCharType(5), utf8Slice("P")),
+                        greaterThan(createCharType(5), utf8Slice("w"))), false));
+        // Invalid UTF-8 is compared by its bytes
+        Slice continuationAfterAscii = Slices.wrappedBuffer((byte) 'a', (byte) 0x80);
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThan(createVarcharType(10), continuationAfterAscii)), false), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThan(createCharType(5), continuationAfterAscii)), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), continuationAfterAscii, true, utf8Slice("b"), false)), false), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThan(createCharType(5), utf8Slice("b"))), false));
+        // An upper bound cut before a byte above ASCII ends below its last byte under 0x7F incremented, or is unbounded without one
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), utf8Slice("a"), true, Slices.wrappedBuffer((byte) 0xC3, (byte) 0xC3, (byte) 0xA9), true)), false), createCharType(1)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThanOrEqual(createCharType(1), utf8Slice("a"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), utf8Slice("a"), true, utf8Slice("aaé"), true)), false), createCharType(2)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(range(createCharType(2), utf8Slice("`"), false, utf8Slice("ab"), false)), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThanOrEqual(createVarcharType(10), utf8Slice("aéé"))), false), createCharType(2)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThan(createCharType(2), utf8Slice("b"))), false));
+        assertThat(castPreimage(Domain.onlyNull(createVarcharType(10)), createCharType(5))).isEqualTo(Domain.onlyNull(createCharType(5)));
+        assertThat(castPreimage(Domain.none(createVarcharType(10)), createCharType(5))).isEqualTo(Domain.none(createCharType(5)));
+    }
+
+    @Test
+    public void testCharToVarcharContainsEveryCastInput()
+    {
+        List<Slice> inputs = strings(3);
+        CharType source = createCharType(3);
+        VarcharType target = createVarcharType(5);
+        List<Domain> results = ImmutableList.of(
+                rangesDomain(lessThan(target, utf8Slice("b"))),
+                rangesDomain(greaterThan(target, utf8Slice("a"))),
+                rangesDomain(range(target, utf8Slice("a"), true, utf8Slice("b"), false)),
+                rangesDomain(range(target, utf8Slice("a "), false, utf8Slice("b\0"), true)),
+                rangesDomain(range(target, utf8Slice("a\0"), true, utf8Slice("a!"), true)),
+                rangesDomain(range(target, utf8Slice("\0"), true, utf8Slice(" "), true)),
+                rangesDomain(range(target, utf8Slice("aba"), true, utf8Slice("b!a"), true)),
+                rangesDomain(range(target, utf8Slice("abab"), false, utf8Slice("baba"), false)),
+                rangesDomain(range(target, utf8Slice("a  "), true, utf8Slice("b  "), true)),
+                rangesDomain(range(target, utf8Slice("a!"), true, utf8Slice("b"), true)),
+                rangesDomain(greaterThan(target, utf8Slice("a !"))),
+                rangesDomain(greaterThanOrEqual(target, utf8Slice("aé"))),
+                rangesDomain(greaterThan(target, utf8Slice(" é"))),
+                rangesDomain(Range.equal(target, utf8Slice("a ")), Range.equal(target, utf8Slice("b")), greaterThanOrEqual(target, utf8Slice("c"))));
+        Session legacySession = Session.builder(TEST_SESSION)
+                .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
+                .build();
+        for (Session session : ImmutableList.of(TEST_SESSION, legacySession)) {
+            for (Domain result : results) {
+                Domain preimage = castPreimage(session, result, source);
+                assertThat(preimage.getValues().isAll()).describedAs("%s %s", getCharVarcharCoercion(session), result).isFalse();
+                for (Slice input : inputs) {
+                    Slice value = trimTrailingSpaces(input);
+                    if (result.includesNullableValue(charToVarcharCast(session.toConnectorSession(), source.getLength(), target.getBoundedLength(), value))) {
+                        assertThat(preimage.includesNullableValue(value))
+                                .describedAs("%s: %s casts into %s", getCharVarcharCoercion(session), escaped(value), result)
+                                .isTrue();
+                    }
+                }
+            }
+        }
     }
 
     @Test
@@ -688,20 +787,7 @@ public class TestDomainPreimages
     @Test
     public void testTruncatingVarcharToCharContainsEveryCastInput()
     {
-        List<Slice> inputs = new ArrayList<>();
-        inputs.add(utf8Slice(""));
-        List<String> characters = ImmutableList.of("a", "b", " ", "\0", "\u007f", "é");
-        for (int length = 1; length <= 5; length++) {
-            List<Slice> longer = new ArrayList<>();
-            for (Slice input : inputs) {
-                if (countCodePoints(input) == length - 1) {
-                    for (String character : characters) {
-                        longer.add(utf8Slice(input.toStringUtf8() + character));
-                    }
-                }
-            }
-            inputs.addAll(longer);
-        }
+        List<Slice> inputs = strings(5);
         Type source = createVarcharType(5);
         List<List<String>> resultValues = ImmutableList.of(
                 ImmutableList.of("a"),
@@ -720,6 +806,55 @@ public class TestDomainPreimages
                 }
             }
         }
+    }
+
+    /// Every string of up to the given number of symbols from a small alphabet, which includes a stray continuation byte
+    private static List<Slice> strings(int maxSymbols)
+    {
+        List<Slice> symbols = ImmutableList.of(
+                utf8Slice("a"),
+                utf8Slice("b"),
+                utf8Slice(" "),
+                utf8Slice("!"),
+                utf8Slice("\0"),
+                utf8Slice("\u007f"),
+                utf8Slice("é"),
+                Slices.wrappedBuffer((byte) 0x80));
+        List<Slice> inputs = new ArrayList<>();
+        List<Slice> previous = ImmutableList.of(utf8Slice(""));
+        inputs.addAll(previous);
+        for (int count = 1; count <= maxSymbols; count++) {
+            List<Slice> longer = new ArrayList<>();
+            for (Slice input : previous) {
+                for (Slice symbol : symbols) {
+                    longer.add(Slices.wrappedBuffer(Bytes.concat(input.getBytes(), symbol.getBytes())));
+                }
+            }
+            inputs.addAll(longer);
+            previous = longer;
+        }
+        return inputs;
+    }
+
+    private static Domain rangesDomain(Range first, Range... rest)
+    {
+        return Domain.create(ValueSet.ofRanges(first, rest), false);
+    }
+
+    /// Prints bytes outside printable ASCII as hex escapes
+    private static String escaped(Slice value)
+    {
+        StringBuilder builder = new StringBuilder();
+        for (int position = 0; position < value.length(); position++) {
+            int current = value.getUnsignedByte(position);
+            if (current >= ' ' && current < 0x7F) {
+                builder.append((char) current);
+            }
+            else {
+                builder.append("\\x%02X".formatted(current));
+            }
+        }
+        return builder.toString();
     }
 
     @Test
