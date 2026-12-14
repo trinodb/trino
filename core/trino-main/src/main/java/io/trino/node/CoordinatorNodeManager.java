@@ -15,6 +15,7 @@ package io.trino.node;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Ticker;
+import com.google.common.collect.Comparators;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
@@ -25,6 +26,9 @@ import com.google.inject.Inject;
 import io.airlift.http.client.HttpClient;
 import io.airlift.log.Logger;
 import io.airlift.node.NodeInfo;
+import io.airlift.units.Duration;
+import io.trino.execution.QueryManagerConfig;
+import io.trino.operator.DirectExchangeClientConfig;
 import io.trino.server.NodeStateManager.CurrentNodeState;
 import io.trino.spi.HostAddress;
 import jakarta.annotation.PostConstruct;
@@ -47,6 +51,7 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.trino.node.NodeState.GONE;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
@@ -66,6 +71,9 @@ public final class CoordinatorNodeManager
     private final ScheduledExecutorService nodeStateUpdateExecutor;
     private final ExecutorService nodeStateEventExecutor;
     private final InternalNode currentNode;
+    private final long goneHostRetentionNanos;
+    // Hosts of gone nodes that are no longer tracked, with the time until which failures of their tasks can still arrive
+    private final ConcurrentHashMap<HostAddress, Long> untrackedGoneHosts = new ConcurrentHashMap<>();
     private final Ticker ticker;
 
     @GuardedBy("this")
@@ -86,13 +94,17 @@ public final class CoordinatorNodeManager
             NodeInfo nodeInfo,
             InternalNode currentNode,
             CurrentNodeState currentNodeState,
-            @ForNodeManager HttpClient httpClient)
+            @ForNodeManager HttpClient httpClient,
+            QueryManagerConfig queryManagerConfig,
+            DirectExchangeClientConfig exchangeClientConfig)
     {
         this(nodeInventory,
                 currentNode,
                 currentNodeState,
                 nodeInfo.getEnvironment(),
                 httpClient,
+                // keep a gone host for as long as requests to it are retried
+                Comparators.max(queryManagerConfig.getRemoteTaskMaxErrorDuration(), exchangeClientConfig.getMaxErrorDuration()),
                 Ticker.systemTicker());
     }
 
@@ -103,6 +115,7 @@ public final class CoordinatorNodeManager
             Supplier<NodeState> currentNodeState,
             String expectedNodeEnvironment,
             HttpClient httpClient,
+            Duration goneHostRetention,
             Ticker ticker)
     {
         this.nodeInventory = requireNonNull(nodeInventory, "nodeInventory is null");
@@ -110,6 +123,7 @@ public final class CoordinatorNodeManager
         this.currentNodeState = requireNonNull(currentNodeState, "currentNodeState is null");
         this.expectedNodeEnvironment = requireNonNull(expectedNodeEnvironment, "expectedNodeEnvironment is null");
         this.httpClient = requireNonNull(httpClient, "httpClient is null");
+        this.goneHostRetentionNanos = goneHostRetention.roundTo(TimeUnit.NANOSECONDS);
         this.nodeStateUpdateExecutor = newSingleThreadScheduledExecutor(daemonThreadsNamed("node-state-poller-%s"));
         this.nodeStateEventExecutor = newCachedThreadPool(daemonThreadsNamed("node-state-events-%s"));
         this.ticker = requireNonNull(ticker, "ticker is null");
@@ -166,13 +180,19 @@ public final class CoordinatorNodeManager
         // listing it, so its entry does not keep probing a process restarted at the same address for 30 seconds.
         for (var entry : nodeStates.entrySet()) {
             RemoteNodeState remoteNodeState = entry.getValue();
-            if (remoteNodeState.isMissing() || (!listedNodes.contains(entry.getKey()) && canRemoveOnceUnlisted(remoteNodeState.getState()))) {
+            NodeState state = remoteNodeState.getState();
+            if (remoteNodeState.isMissing() || (!listedNodes.contains(entry.getKey()) && canRemoveOnceUnlisted(state))) {
                 if (remoteNodeState.hasBeenActive() && !remoteNodeState.lastReportedDrainedOrShuttingDown()) {
                     log.info("Previously active node is missing: %s", entry.getKey());
+                }
+                if (state == GONE) {
+                    remoteNodeState.getInternalNode().ifPresent(node -> untrackedGoneHosts.put(node.getHostAndPort(), ticker.read() + goneHostRetentionNanos));
                 }
                 nodeStates.remove(entry.getKey());
             }
         }
+        long now = ticker.read();
+        untrackedGoneHosts.values().removeIf(retainedUntil -> retainedUntil - now <= 0);
 
         // Schedule refresh
         ListenableFuture<List<Boolean>> future = Futures.allAsList(nodeStates.values().stream()
@@ -214,7 +234,11 @@ public final class CoordinatorNodeManager
                 continue;
             }
             switch (remoteNodeState.getState()) {
-                case ACTIVE -> activeNodesBuilder.add(node);
+                case ACTIVE -> {
+                    activeNodesBuilder.add(node);
+                    // a process restarted at the address of a gone node runs none of its tasks
+                    untrackedGoneHosts.remove(node.getHostAndPort());
+                }
                 case INACTIVE -> inactiveNodesBuilder.add(node);
                 case DRAINING -> drainingNodesBuilder.add(node);
                 case DRAINED -> drainedNodesBuilder.add(node);
@@ -309,7 +333,11 @@ public final class CoordinatorNodeManager
     public synchronized boolean isGone(HostAddress hostAddress)
     {
         requireNonNull(hostAddress, "hostAddress is null");
-        return goneNodes.containsKey(hostAddress);
+        if (goneNodes.containsKey(hostAddress)) {
+            return true;
+        }
+        Long retainedUntil = untrackedGoneHosts.get(hostAddress);
+        return retainedUntil != null && retainedUntil - ticker.read() > 0;
     }
 
     @Override
