@@ -55,6 +55,7 @@ import static io.trino.node.NodeState.INVALID;
 import static io.trino.node.NodeState.SHUTTING_DOWN;
 import static io.trino.node.RemoteNodeState.UNKNOWN_INSTANCE_ID;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -62,6 +63,7 @@ class TestCoordinatorNodeManager
 {
     private static final JsonCodec<ServerInfo> SERVER_INFO_JSON_CODEC = JsonCodec.jsonCodec(ServerInfo.class);
     private static final String EXPECTED_ENVIRONMENT = "test_1";
+    private static final Duration GONE_HOST_RETENTION = new Duration(1, MINUTES);
 
     private final Set<InternalNode> activeNodes;
     private final Set<InternalNode> inactiveNodes;
@@ -121,6 +123,7 @@ class TestCoordinatorNodeManager
                 () -> ACTIVE,
                 EXPECTED_ENVIRONMENT,
                 testHttpClient,
+                GONE_HOST_RETENTION,
                 new TestingTicker());
         try {
             AllNodes allNodes = manager.getAllNodes();
@@ -167,6 +170,7 @@ class TestCoordinatorNodeManager
                 () -> ACTIVE,
                 EXPECTED_ENVIRONMENT,
                 testHttpClient,
+                GONE_HOST_RETENTION,
                 new TestingTicker());
         try {
             assertThat(manager.getCoordinators()).isEqualTo(ImmutableSet.of(coordinator));
@@ -191,6 +195,7 @@ class TestCoordinatorNodeManager
                 () -> ACTIVE,
                 EXPECTED_ENVIRONMENT,
                 testHttpClient,
+                GONE_HOST_RETENTION,
                 testingTicker);
         try {
             BlockingQueue<AllNodes> notifications = new ArrayBlockingQueue<>(100);
@@ -243,6 +248,7 @@ class TestCoordinatorNodeManager
                 () -> ACTIVE,
                 EXPECTED_ENVIRONMENT,
                 httpClient,
+                GONE_HOST_RETENTION,
                 testingTicker);
         try {
             manager.refreshNodes(true);
@@ -324,6 +330,7 @@ class TestCoordinatorNodeManager
                 () -> ACTIVE,
                 EXPECTED_ENVIRONMENT,
                 httpClient,
+                GONE_HOST_RETENTION,
                 testingTicker);
         try {
             manager.refreshNodes(true);
@@ -359,7 +366,108 @@ class TestCoordinatorNodeManager
             assertThat(allNodes.drainingNodes()).isEmpty();
             assertThat(allNodes.drainedNodes()).containsExactly(listedDrainedNode);
             assertThat(allNodes.shuttingDownNodes()).isEmpty();
-            assertThat(manager.isGone(goneNode.getHostAndPort())).isFalse();
+            assertThat(manager.isGone(inactiveNode.getHostAndPort())).isFalse();
+        }
+        finally {
+            manager.stop();
+        }
+    }
+
+    @Test
+    void testRemembersGoneHostForLateRequestFailures()
+    {
+        InternalNode node = new InternalNode("crashed", "crashed-instance", URI.create("https://192.0.6.3"), currentNode.getNodeVersion(), false);
+        AtomicReference<TestingHttpClient.Processor> probeAnswer = new AtomicReference<>(_ -> serverInfoResponse(toServerInfo(node, ACTIVE, EXPECTED_ENVIRONMENT)));
+        TestingHttpClient httpClient = new TestingHttpClient(request -> probeAnswer.get().handle(request));
+        AtomicReference<Set<URI>> listedNodes = new AtomicReference<>(ImmutableSet.of(node.getInternalUri()));
+        TestingTicker testingTicker = new TestingTicker();
+        CoordinatorNodeManager manager = new CoordinatorNodeManager(
+                listedNodes::get,
+                copy(currentNode),
+                () -> ACTIVE,
+                EXPECTED_ENVIRONMENT,
+                httpClient,
+                GONE_HOST_RETENTION,
+                testingTicker);
+        try {
+            manager.refreshNodes(true);
+
+            probeAnswer.set(_ -> {
+                throw new ConnectException("Connection refused");
+            });
+            listedNodes.set(ImmutableSet.of());
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.isGone(node.getHostAndPort())).isTrue();
+
+            // a later timeout before the entry is dropped keeps the node gone, and retention has not started yet
+            probeAnswer.set(_ -> {
+                throw new SocketTimeoutException("Read timed out");
+            });
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.isGone(node.getHostAndPort())).isTrue();
+
+            // the node is no longer tracked once it has not been listed for 30 seconds; retention starts now
+            testingTicker.increment(25, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.isGone(node.getHostAndPort())).isTrue();
+
+            testingTicker.increment(59, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.isGone(node.getHostAndPort())).isTrue();
+
+            // expiry takes effect on read without another refresh
+            testingTicker.increment(1, SECONDS);
+            assertThat(manager.isGone(node.getHostAndPort())).isFalse();
+        }
+        finally {
+            manager.stop();
+        }
+    }
+
+    @Test
+    void testForgetsGoneHostOnceNodeAtItsAddressIsActive()
+    {
+        URI uri = URI.create("https://192.0.6.4");
+        InternalNode node = new InternalNode("crashed", "crashed-instance", uri, currentNode.getNodeVersion(), false);
+        InternalNode restartedNode = new InternalNode("crashed", "restarted-instance", uri, currentNode.getNodeVersion(), false);
+        AtomicReference<TestingHttpClient.Processor> probeAnswer = new AtomicReference<>(_ -> serverInfoResponse(toServerInfo(node, ACTIVE, EXPECTED_ENVIRONMENT)));
+        TestingHttpClient httpClient = new TestingHttpClient(request -> probeAnswer.get().handle(request));
+        AtomicReference<Set<URI>> listedNodes = new AtomicReference<>(ImmutableSet.of(uri));
+        TestingTicker testingTicker = new TestingTicker();
+        CoordinatorNodeManager manager = new CoordinatorNodeManager(
+                listedNodes::get,
+                copy(currentNode),
+                () -> ACTIVE,
+                EXPECTED_ENVIRONMENT,
+                httpClient,
+                GONE_HOST_RETENTION,
+                testingTicker);
+        try {
+            manager.refreshNodes(true);
+
+            probeAnswer.set(_ -> {
+                throw new ConnectException("Connection refused");
+            });
+            listedNodes.set(ImmutableSet.of());
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            testingTicker.increment(30, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.isGone(node.getHostAndPort())).isTrue();
+
+            // relisting alone does not clear the retained host while it still refuses connections
+            listedNodes.set(ImmutableSet.of(uri));
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.isGone(node.getHostAndPort())).isTrue();
+
+            probeAnswer.set(_ -> serverInfoResponse(toServerInfo(restartedNode, ACTIVE, EXPECTED_ENVIRONMENT)));
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.getAllNodes().activeNodes()).containsExactlyInAnyOrder(currentNode, restartedNode);
+            assertThat(manager.isGone(node.getHostAndPort())).isFalse();
         }
         finally {
             manager.stop();
