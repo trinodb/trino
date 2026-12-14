@@ -30,7 +30,7 @@ class TestHive4OnDataLake
 
     public TestHive4OnDataLake()
     {
-        super(BUCKET_NAME, new Hive4FlociDataLake(BUCKET_NAME));
+        super(BUCKET_NAME, Hive4FlociDataLake.builder(BUCKET_NAME).withHiveServer().build());
     }
 
     @BeforeAll
