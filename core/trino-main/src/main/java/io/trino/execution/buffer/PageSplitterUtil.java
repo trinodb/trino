@@ -56,7 +56,7 @@ public final class PageSplitterUtil
         // the recursion would only terminate when page.getPositionCount() == 1
         // and create potentially a large number of Page's of size 1. So we check here that
         // if the size of the page doesn't improve from the previous call we terminate the recursion.
-        long currentPageSize = getPageSizeForSplit(page);
+        long currentPageSize = estimateSerializedSizeInBytes(page);
         if (currentPageSize == previousPageSize || currentPageSize <= maxPageSizeInBytes || page.getPositionCount() == 1) {
             return ImmutableList.of(page);
         }
@@ -75,13 +75,13 @@ public final class PageSplitterUtil
     }
 
     /**
-     * Returns the size of the page in bytes, used to decide whether to split it.
+     * Returns the estimated serialized size of the page in bytes.
      * Unlike {@link Page#getSizeInBytes()}, an RLE block counts only its underlying value block,
      * so an RLE-only page with many positions is not split into many small pages.
      * A dictionary block counts at most its dictionary plus its ids, which bounds its serialized size.
      * The ids count only the block's own positions, so each region is smaller than its parent.
      */
-    private static long getPageSizeForSplit(Page page)
+    static long estimateSerializedSizeInBytes(Page page)
     {
         long size = 0;
         for (int channel = 0; channel < page.getChannelCount(); channel++) {

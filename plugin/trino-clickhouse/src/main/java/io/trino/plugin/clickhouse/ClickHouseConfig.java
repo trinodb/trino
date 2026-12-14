@@ -16,9 +16,14 @@ package io.trino.plugin.clickhouse;
 import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.DefunctConfig;
+import io.airlift.units.Duration;
+import io.airlift.units.MinDuration;
 import jakarta.validation.constraints.AssertTrue;
+import jakarta.validation.constraints.NotNull;
 
 import java.util.Optional;
+
+import static java.util.concurrent.TimeUnit.MINUTES;
 
 @DefunctConfig("clickhouse.legacy-driver")
 public class ClickHouseConfig
@@ -26,6 +31,7 @@ public class ClickHouseConfig
     // TODO (https://github.com/trinodb/trino/issues/7102) reconsider default behavior
     private boolean mapStringAsVarchar;
     private Optional<String> clusterName = Optional.empty();
+    private Duration socketTimeout = new Duration(10, MINUTES);
 
     public boolean isMapStringAsVarchar()
     {
@@ -50,6 +56,21 @@ public class ClickHouseConfig
     public ClickHouseConfig setClusterName(String clusterName)
     {
         this.clusterName = Optional.ofNullable(clusterName);
+        return this;
+    }
+
+    @NotNull
+    @MinDuration("1ms")
+    public Duration getSocketTimeout()
+    {
+        return socketTimeout;
+    }
+
+    @Config("clickhouse.socket-timeout")
+    @ConfigDescription("Maximum time to wait for data from ClickHouse on an open connection, including the request sent to cancel a query")
+    public ClickHouseConfig setSocketTimeout(Duration socketTimeout)
+    {
+        this.socketTimeout = socketTimeout;
         return this;
     }
 

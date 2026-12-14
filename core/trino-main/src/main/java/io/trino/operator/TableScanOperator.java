@@ -33,6 +33,7 @@ import io.trino.split.EmptySplit;
 import io.trino.split.PageSourceProvider;
 import io.trino.split.PageSourceProviderFactory;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintDynamicFilter;
 import jakarta.annotation.Nullable;
 
 import java.io.IOException;
@@ -40,6 +41,7 @@ import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
@@ -61,7 +63,7 @@ public class TableScanOperator
         private final Optional<ConnectorTableCredentials> tableCredentials;
         private final List<ColumnHandle> columns;
         private final List<Type> columnTypes;
-        private final DynamicFilter dynamicFilter;
+        private volatile DynamicFilter dynamicFilter;
         private boolean closed;
 
         public TableScanOperatorFactory(
@@ -73,8 +75,22 @@ public class TableScanOperator
                 Optional<ConnectorTableCredentials> tableCredentials,
                 List<ColumnHandle> columns,
                 List<Type> columnTypes,
-                DynamicFilter dynamicFilter,
                 AggregatedMemoryContext pageSourceProviderMemoryContext)
+        {
+            this(operatorId, planNodeId, sourceId, pageSourceProvider, table, tableCredentials, columns, columnTypes, pageSourceProviderMemoryContext, DynamicFilter.EMPTY);
+        }
+
+        public TableScanOperatorFactory(
+                int operatorId,
+                PlanNodeId planNodeId,
+                PlanNodeId sourceId,
+                PageSourceProviderFactory pageSourceProvider,
+                TableHandle table,
+                Optional<ConnectorTableCredentials> tableCredentials,
+                List<ColumnHandle> columns,
+                List<Type> columnTypes,
+                AggregatedMemoryContext pageSourceProviderMemoryContext,
+                DynamicFilter dynamicFilter)
         {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
@@ -119,6 +135,25 @@ public class TableScanOperator
         }
 
         @Override
+        public void propagateRuntimeConstraint(
+                RuntimeConstraintRequest request,
+                Consumer<RuntimeConstraintRequest> input,
+                RuntimeConstraintWiringContext context)
+        {
+            if (!request.channelsMatch(channel -> channel < columns.size()) || request.isCollection()) {
+                context.stop(this, request);
+                return;
+            }
+            context.bindScan(sourceId, request.channels().stream().map(columns::get).toList(), request);
+        }
+
+        @Override
+        public void completeRuntimeConstraintWiring(RuntimeConstraintWiringContext context)
+        {
+            context.completeScan(sourceId, columns, dynamicFilter -> this.dynamicFilter = RuntimeConstraintDynamicFilter.combine(this.dynamicFilter, dynamicFilter));
+        }
+
+        @Override
         public void noMoreOperators()
         {
             if (closed) {
@@ -150,6 +185,17 @@ public class TableScanOperator
     private long completedBytes;
     private long completedPositions;
     private long readTimeNanos;
+
+    public TableScanOperator(
+            OperatorContext operatorContext,
+            PlanNodeId sourceId,
+            PageSourceProvider pageSourceProvider,
+            TableHandle table,
+            Optional<ConnectorTableCredentials> tableCredentials,
+            List<ColumnHandle> columns)
+    {
+        this(operatorContext, sourceId, pageSourceProvider, table, tableCredentials, columns, DynamicFilter.EMPTY);
+    }
 
     public TableScanOperator(
             OperatorContext operatorContext,

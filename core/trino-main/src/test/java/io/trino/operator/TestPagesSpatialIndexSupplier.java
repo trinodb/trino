@@ -15,10 +15,13 @@ package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.trino.geospatial.Rectangle;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate;
 import io.trino.spi.Page;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.type.Type;
 import org.junit.jupiter.api.Test;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Envelope;
@@ -27,18 +30,23 @@ import org.locationtech.jts.geom.GeometryFactory;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalInt;
 import java.util.stream.IntStream;
 
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.block.BlockAssertions.createDoublesBlock;
+import static io.trino.block.BlockAssertions.createIntsBlock;
 import static io.trino.geospatial.serde.JtsGeometrySerde.serialize;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.BUILD_CONTAINS_PROBE;
 import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.BUILD_WITHIN_PROBE;
 import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.DISTANCE_LESS_THAN;
 import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.INTERSECTS;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -121,6 +129,84 @@ final class TestPagesSpatialIndexSupplier
                 .isGreaterThan(createSupplier(BUILD_WITHIN_PROBE, OptionalDouble.empty(), newMemoryContext(), CIRCLE).getEstimatedSize().toBytes());
     }
 
+    @Test
+    void testNullGeometryAcrossPages()
+    {
+        PagesSpatialIndex index = createSupplier(
+                ImmutableList.of(VARBINARY),
+                OptionalInt.empty(),
+                OptionalDouble.empty(),
+                OptionalInt.empty(),
+                BUILD_CONTAINS_PROBE,
+                ImmutableMap.of(),
+                newMemoryContext(),
+                page(CIRCLE, null),
+                page(),
+                page(CIRCLE)).get();
+
+        assertThat(index.findJoinPositions(0, page(point(1, 1)), 0, OptionalInt.empty())).containsExactlyInAnyOrder(0, 2);
+    }
+
+    @Test
+    void testRadiusChannelAcrossPages()
+    {
+        PagesSpatialIndex index = createSupplier(
+                ImmutableList.of(VARBINARY, DOUBLE),
+                OptionalInt.of(1),
+                OptionalDouble.empty(),
+                OptionalInt.empty(),
+                DISTANCE_LESS_THAN,
+                ImmutableMap.of(),
+                newMemoryContext(),
+                new Page(geometryBlock(point(0, 0), point(5, 0)), createDoublesBlock(1.0, 10.0)),
+                new Page(geometryBlock(point(0, 5)), createDoublesBlock(6.0))).get();
+
+        assertThat(index.findJoinPositions(0, page(point(3, 0)), 0, OptionalInt.empty())).containsExactlyInAnyOrder(1, 2);
+        assertThat(index.findJoinPositions(0, page(point(0, 4.5)), 0, OptionalInt.empty())).containsExactlyInAnyOrder(1, 2);
+    }
+
+    @Test
+    void testPartitionChannelAcrossPages()
+    {
+        Map<Integer, Rectangle> partitions = ImmutableMap.of(
+                0, new Rectangle(-100, -100, 0, 100),
+                1, new Rectangle(0, -100, 100, 100));
+        PagesSpatialIndex index = createSupplier(
+                ImmutableList.of(VARBINARY, INTEGER),
+                OptionalInt.empty(),
+                OptionalDouble.empty(),
+                OptionalInt.of(1),
+                BUILD_CONTAINS_PROBE,
+                partitions,
+                newMemoryContext(),
+                new Page(geometryBlock(CIRCLE), createIntsBlock(0)),
+                new Page(geometryBlock(CIRCLE, CIRCLE), createIntsBlock(1, 0))).get();
+
+        Page probe = new Page(geometryBlock(point(1, 1)), createIntsBlock(1));
+        assertThat(index.findJoinPositions(0, probe, 0, OptionalInt.of(1))).containsExactly(1);
+    }
+
+    @Test
+    void testItemsSizeGrowsWithPages()
+    {
+        SpatialRTreeBuilder rtreeBuilder = new SpatialRTreeBuilder(0, OptionalInt.empty(), OptionalDouble.empty(), OptionalInt.empty());
+        assertThat(rtreeBuilder.itemsSizeInBytes()).isZero();
+
+        rtreeBuilder.addPage(page(CIRCLE), 0);
+        long firstPageSize = rtreeBuilder.itemsSizeInBytes();
+        // About 44 bytes per vertex
+        assertThat(firstPageSize).isGreaterThan(80_000);
+
+        rtreeBuilder.addPage(page(CIRCLE, null), 1);
+        assertThat(rtreeBuilder.itemsSizeInBytes()).isEqualTo(2 * firstPageSize);
+        assertThat(rtreeBuilder.build().sizeInBytes()).isGreaterThan(2 * firstPageSize);
+    }
+
+    private static Geometry point(double x, double y)
+    {
+        return GEOMETRY_FACTORY.createPoint(new Coordinate(x, y));
+    }
+
     private static LocalMemoryContext newMemoryContext()
     {
         return newSimpleAggregatedMemoryContext().newLocalMemoryContext("test");
@@ -128,28 +214,54 @@ final class TestPagesSpatialIndexSupplier
 
     private static PagesSpatialIndexSupplier createSupplier(SpatialPredicate spatialPredicate, OptionalDouble constantRadius, LocalMemoryContext memoryContext, Geometry... geometries)
     {
-        PagesIndex pagesIndex = new PagesIndex.TestingFactory(false).newPagesIndex(ImmutableList.of(VARBINARY), geometries.length);
-        pagesIndex.addPage(page(geometries));
+        return createSupplier(ImmutableList.of(VARBINARY), OptionalInt.empty(), constantRadius, OptionalInt.empty(), spatialPredicate, ImmutableMap.of(), memoryContext, page(geometries));
+    }
+
+    private static PagesSpatialIndexSupplier createSupplier(
+            List<Type> types,
+            OptionalInt radiusChannel,
+            OptionalDouble constantRadius,
+            OptionalInt partitionChannel,
+            SpatialPredicate spatialPredicate,
+            Map<Integer, Rectangle> partitions,
+            LocalMemoryContext memoryContext,
+            Page... pages)
+    {
+        PagesIndex pagesIndex = new PagesIndex.TestingFactory(false).newPagesIndex(types, 10);
+        SpatialRTreeBuilder rtreeBuilder = new SpatialRTreeBuilder(0, radiusChannel, constantRadius, partitionChannel);
+        for (Page page : pages) {
+            rtreeBuilder.addPage(page, pagesIndex.getPositionCount());
+            pagesIndex.addPage(page);
+        }
         return pagesIndex.createPagesSpatialIndex(
                 TEST_SESSION,
-                0,
-                OptionalInt.empty(),
+                rtreeBuilder.build(),
+                radiusChannel,
                 constantRadius,
-                OptionalInt.empty(),
                 spatialPredicate,
                 Optional.empty(),
                 ImmutableList.of(0),
-                ImmutableMap.of(),
+                partitions,
                 memoryContext);
     }
 
     private static Page page(Geometry... geometries)
     {
+        return new Page(geometries.length, geometryBlock(geometries));
+    }
+
+    private static Block geometryBlock(Geometry... geometries)
+    {
         BlockBuilder blockBuilder = VARBINARY.createBlockBuilder(null, geometries.length);
         for (Geometry geometry : geometries) {
-            VARBINARY.writeSlice(blockBuilder, serialize(geometry));
+            if (geometry == null) {
+                blockBuilder.appendNull();
+            }
+            else {
+                VARBINARY.writeSlice(blockBuilder, serialize(geometry));
+            }
         }
-        return new Page(blockBuilder.build());
+        return blockBuilder.build();
     }
 
     private static Geometry createCircle(int vertices)

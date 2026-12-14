@@ -174,6 +174,24 @@ public class TestSpatialJoins
                 "VALUES ('a', 'x1'), ('a', 'x2'), ('b', 'y1')");
     }
 
+    @Test
+    public void testBroadcastSpatialJoinReadsBuildGeometry()
+    {
+        String polygons = "SELECT ST_GeometryFromText(wkt) AS geometry, name FROM (" + POLYGONS_SQL + ") AS t (wkt, name, id)";
+
+        assertQuery(
+                "SELECT b.name, a.name, ST_XMax(b.geometry) " +
+                        "FROM (" + POINTS_SQL + ") AS a (latitude, longitude, name, id), (" + polygons + ") AS b " +
+                        "WHERE ST_Contains(b.geometry, ST_Point(longitude, latitude))",
+                "VALUES ('a', 'x', 1.5), ('b', 'y', 3.0), ('c', 'y', 5.0), ('d', 'z', 11.0)");
+
+        assertQuery(
+                "SELECT b.name, a.name " +
+                        "FROM (" + POINTS_SQL + ") AS a (latitude, longitude, name, id), (" + polygons + ") AS b " +
+                        "WHERE ST_Contains(b.geometry, ST_Point(longitude, latitude)) AND ST_Area(b.geometry) < a.id",
+                "VALUES ('b', 'y')");
+    }
+
     private static String generatePointsSql(double minX, double minY, double maxX, double maxY, int pointCount, String prefix)
     {
         return format(
@@ -322,6 +340,14 @@ public class TestSpatialJoins
                         "(VALUES (0, 1, '0_1'), (1, 1, '1_1'), (3, 1, '3_1'), (10, 1, '10_1')) as b (x, y, name) " +
                         "WHERE ST_Distance(ST_Point(a.x, a.y), ST_Point(b.x, b.y)) <= sqrt(b.x * b.x + b.y * b.y)",
                 "VALUES ('0_0', '0_1'), ('0_0', '1_1'), ('0_0', '3_1'), ('0_0', '10_1'), ('1_0', '1_1'), ('1_0', '3_1'), ('1_0', '10_1'), ('3_0', '3_1'), ('3_0', '10_1'), ('10_0', '10_1')");
+
+        // null radius
+        assertQuery(
+                session,
+                "SELECT a.name, b.name FROM (VALUES (0, 0, '0_0'), (1, 0, '1_0'), (3, 0, '3_0')) as a (x, y, name), " +
+                        "(VALUES (0, 0, '0_0', CAST(NULL AS DOUBLE)), (1, 0, '1_0', 0.5e0), (3, 0, '3_0', 0e0)) as b (x, y, name, r) " +
+                        "WHERE ST_Distance(ST_Point(a.x, a.y), ST_Point(b.x, b.y)) <= b.r",
+                "VALUES ('1_0', '1_0'), ('3_0', '3_0')");
     }
 
     @Test

@@ -12,7 +12,6 @@
  * limitations under the License.
  */
 package io.trino.server;
-
 import com.google.inject.Binder;
 import com.google.inject.Inject;
 import com.google.inject.Key;
@@ -148,6 +147,7 @@ import io.trino.sql.planner.PartitionFunctionProvider;
 import io.trino.sql.planner.RuleStatsRecorder;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolKeyDeserializer;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPayloadModule;
 import io.trino.tracing.ForTracing;
 import io.trino.tracing.TracingMetadata;
 import io.trino.type.BlockTypeOperators;
@@ -180,6 +180,7 @@ import static io.airlift.json.JsonCodecBinder.jsonCodecBinder;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.operator.RetryPolicy.TASK;
 import static io.trino.server.InternalCommunicationHttpClientModule.internalHttpClientModule;
+import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
@@ -420,6 +421,7 @@ public class ServerMainModule
 
         // handle resolver
         binder.install(new HandleJsonModule());
+        binder.install(new RuntimeConstraintPayloadModule());
 
         // system connector
         install(new SystemConnectorModule());
@@ -509,7 +511,8 @@ public class ServerMainModule
                 nodeInfo.getInstanceId(),
                 internalCommunicationConfig.isHttpsRequired() ? httpServerInfo.getHttpsUri() : httpServerInfo.getHttpUri(),
                 nodeVersion,
-                serverConfig.isCoordinator());
+                serverConfig.isCoordinator(),
+                CURRENT_FORMAT_VERSION);
     }
 
     private static class RegisterFunctionBundles

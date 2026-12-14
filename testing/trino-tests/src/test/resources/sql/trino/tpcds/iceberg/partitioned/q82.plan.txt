@@ -8,14 +8,12 @@ local exchange (GATHER, SINGLE, [])
                             intermediate aggregation over (i_item_id, i_item_desc, i_current_price)
                                 join (INNER, REPLICATED, can skip output duplicates):
                                     partial aggregation over (ss_item_sk)
-                                        dynamic filter (ss_item_sk::EQUAL)
-                                            scan store_sales
+                                        scan store_sales
                                     local exchange (GATHER, SINGLE, [])
                                         remote exchange (REPLICATE, BROADCAST, [])
                                             join (INNER, REPLICATED, can skip output duplicates):
                                                 join (INNER, REPLICATED, can skip output duplicates):
-                                                    dynamic filter (inv_date_sk::EQUAL, inv_item_sk::EQUAL)
-                                                        scan inventory
+                                                    scan inventory
                                                     local exchange (GATHER, SINGLE, [])
                                                         remote exchange (REPLICATE, BROADCAST, [])
                                                             scan item

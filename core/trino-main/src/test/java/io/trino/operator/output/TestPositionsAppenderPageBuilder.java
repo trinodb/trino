@@ -18,8 +18,11 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
+import io.trino.spi.type.RowType;
+import io.trino.spi.type.Type;
 import io.trino.type.BlockTypeOperators;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import org.junit.jupiter.api.Test;
@@ -28,14 +31,19 @@ import java.util.List;
 import java.util.Optional;
 
 import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRandomBlockForType;
 import static io.trino.block.BlockAssertions.createStringsBlock;
+import static io.trino.operator.output.PositionsAppenderPageBuilder.isFullPage;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Math.toIntExact;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestPositionsAppenderPageBuilder
 {
+    private static final PositionsAppenderFactory POSITIONS_APPENDER_FACTORY = new PositionsAppenderFactory(new BlockTypeOperators());
+
     @Test
     public void testFullOnPositionCountLimit()
     {
@@ -305,5 +313,101 @@ public class TestPositionsAppenderPageBuilder
         assertThat(result.getBlock(0) instanceof ValueBlock)
                 .as("result should not be a dictionary block")
                 .isTrue();
+    }
+
+    @Test
+    public void testIsFullPage()
+    {
+        int maxPageBytes = 1000;
+
+        // Zero-channel page depends only on MAX_POSITION_COUNT
+        assertThat(isFullPage(new Page(PositionsAppenderPageBuilder.MAX_POSITION_COUNT - 1), maxPageBytes)).isFalse();
+        assertThat(isFullPage(new Page(PositionsAppenderPageBuilder.MAX_POSITION_COUNT), maxPageBytes)).isTrue();
+
+        // ValueBlock page matches maxPageBytes threshold
+        Page smallValuePage = new Page(createLongsBlock(1, 2, 3));
+        assertThat(smallValuePage.getSizeInBytes()).isLessThan(maxPageBytes);
+        assertFullness(smallValuePage, BIGINT, maxPageBytes, false);
+
+        Page exactLimitValuePage = new Page(createStringsBlock("a".repeat(maxPageBytes - Integer.BYTES - Byte.BYTES)));
+        assertThat(exactLimitValuePage.getSizeInBytes()).isEqualTo(maxPageBytes);
+        assertFullness(exactLimitValuePage, VARCHAR, maxPageBytes, true);
+
+        Page largeValuePage = new Page(createStringsBlock("a".repeat(maxPageBytes)));
+        assertFullness(largeValuePage, VARCHAR, maxPageBytes, true);
+
+        // RLE page with a small value buffers until direct size reaches 8 * maxPageBytes, while a value at maxPageBytes is full immediately
+        Page belowDirectLimitRlePage = new Page(RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice("a".repeat(200)), 10));
+        assertThat(belowDirectLimitRlePage.getSizeInBytes()).isGreaterThanOrEqualTo(maxPageBytes);
+        assertFullness(belowDirectLimitRlePage, VARCHAR, maxPageBytes, false);
+
+        Page aboveDirectLimitRlePage = new Page(RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice("a".repeat(200)), 50));
+        assertFullness(aboveDirectLimitRlePage, VARCHAR, maxPageBytes, true);
+
+        Page largeValueRlePage = new Page(RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice("a".repeat(maxPageBytes)), 2));
+        assertThat(largeValueRlePage.getSizeInBytes()).isLessThan(maxPageBytes * 8L);
+        assertFullness(largeValueRlePage, VARCHAR, maxPageBytes, true);
+
+        // Dictionary page is full when ids reach maxPageBytes or direct size reaches 8 * maxPageBytes
+        Block dictionary = createStringsBlock("a".repeat(200), "b".repeat(200));
+        Page belowDirectLimitDictionaryPage = new Page(DictionaryBlock.create(10, dictionary, new int[] {0, 1, 0, 1, 0, 1, 0, 1, 0, 1}));
+        assertThat(belowDirectLimitDictionaryPage.getSizeInBytes()).isGreaterThanOrEqualTo(maxPageBytes);
+        assertFullness(belowDirectLimitDictionaryPage, VARCHAR, maxPageBytes, false);
+
+        int[] largeIds = new int[50];
+        for (int i = 0; i < largeIds.length; i++) {
+            largeIds[i] = i % 2;
+        }
+        Page aboveDirectLimitDictionaryPage = new Page(DictionaryBlock.create(largeIds.length, dictionary, largeIds));
+        assertFullness(aboveDirectLimitDictionaryPage, VARCHAR, maxPageBytes, true);
+
+        Block shortDictionary = createStringsBlock("a", "b");
+        Page belowIdsLimitDictionaryPage = new Page(DictionaryBlock.create(249, shortDictionary, new int[249]));
+        assertThat(belowIdsLimitDictionaryPage.getSizeInBytes()).isLessThan(maxPageBytes * 8L);
+        assertFullness(belowIdsLimitDictionaryPage, VARCHAR, maxPageBytes, false);
+
+        Page atIdsLimitDictionaryPage = new Page(DictionaryBlock.create(250, shortDictionary, new int[250]));
+        assertThat(atIdsLimitDictionaryPage.getSizeInBytes()).isLessThan(maxPageBytes * 8L);
+        assertFullness(atIdsLimitDictionaryPage, VARCHAR, maxPageBytes, true);
+
+        // RowBlock with nested RLE field stays compact in RowPositionsAppender even though RowBlock.getSizeInBytes() counts expanded size
+        RowType rowType = RowType.anonymous(List.of(VARCHAR));
+        Page rowWithNestedRlePage = new Page(RowBlock.fromFieldBlocks(50, new Block[] {RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice("a".repeat(200)), 50)}));
+        assertThat(rowWithNestedRlePage.getSizeInBytes()).isGreaterThanOrEqualTo(maxPageBytes * 8L);
+        assertFullness(rowWithNestedRlePage, rowType, maxPageBytes, false);
+
+        Page largeRowWithNestedRlePage = new Page(RowBlock.fromFieldBlocks(200, new Block[] {RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice("a".repeat(200)), 200)}));
+        assertFullness(largeRowWithNestedRlePage, rowType, maxPageBytes, true);
+
+        // RowBlock with nested dictionary field also matches RowPositionsAppender compactness
+        Page rowWithNestedDictionaryPage = new Page(RowBlock.fromFieldBlocks(50, new Block[] {DictionaryBlock.create(largeIds.length, dictionary, largeIds)}));
+        assertThat(rowWithNestedDictionaryPage.getSizeInBytes()).isGreaterThanOrEqualTo(maxPageBytes * 8L);
+        assertFullness(rowWithNestedDictionaryPage, rowType, maxPageBytes, false);
+
+        // Nested RowBlock inside RowBlock with non-zero region offsets counts only the visible region
+        RowType twoFieldRowType = RowType.anonymous(List.of(VARCHAR, VARCHAR));
+        RowType nestedRowType = RowType.anonymous(List.of(twoFieldRowType));
+        String[] offsetValues = new String[60];
+        for (int i = 0; i < offsetValues.length; i++) {
+            offsetValues[i] = (i >= 15 && i < 35) ? "a" : "x".repeat(500);
+        }
+        Block innerRow = RowBlock.fromFieldBlocks(
+                        60,
+                        new Block[] {
+                                RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice("a".repeat(200)), 60),
+                                createStringsBlock(offsetValues),
+                        })
+                .getRegion(5, 50);
+        Page nestedRowPage = new Page(RowBlock.fromFieldBlocks(50, new Block[] {innerRow}).getRegion(10, 20));
+        assertThat(nestedRowPage.getSizeInBytes()).isGreaterThanOrEqualTo(maxPageBytes);
+        assertFullness(nestedRowPage, nestedRowType, maxPageBytes, false);
+    }
+
+    private static void assertFullness(Page page, Type type, int maxPageBytes, boolean expected)
+    {
+        assertThat(isFullPage(page, maxPageBytes)).isEqualTo(expected);
+        PositionsAppenderPageBuilder builder = PositionsAppenderPageBuilder.withMaxPageSize(maxPageBytes, List.of(type), POSITIONS_APPENDER_FACTORY);
+        builder.appendToOutputPartition(page);
+        assertThat(builder.isFull()).isEqualTo(expected);
     }
 }
