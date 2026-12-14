@@ -24,11 +24,8 @@ import software.amazon.awssdk.services.glue.model.ConcurrentModificationExceptio
 
 import java.sql.SQLException;
 import java.time.temporal.ChronoUnit;
-import java.util.List;
 import java.util.Optional;
 import java.util.regex.Pattern;
-
-import static com.google.common.collect.MoreCollectors.onlyElement;
 
 public final class DeltaLakeDatabricksUtilsJunit
 {
@@ -87,32 +84,6 @@ public final class DeltaLakeDatabricksUtilsJunit
             return Optional.empty();
         }
         return Optional.of(DatabricksVersion.parse(version));
-    }
-
-    public static List<String> getColumnNamesOnDatabricks(DeltaLakeDatabricksEnvironment env, String schemaName, String tableName)
-    {
-        QueryResult result = Failsafe.with(DATABRICKS_COMMUNICATION_FAILURE_RETRY_POLICY)
-                .get(() -> env.executeDatabricksSql("SHOW COLUMNS IN " + schemaName + "." + tableName));
-        return result.column(1).stream()
-                .map(String.class::cast)
-                .toList();
-    }
-
-    public static String getColumnCommentOnDatabricks(DeltaLakeDatabricksEnvironment env, String schemaName, String tableName, String columnName)
-    {
-        QueryResult result = Failsafe.with(DATABRICKS_COMMUNICATION_FAILURE_RETRY_POLICY)
-                .get(() -> env.executeDatabricksSql("DESCRIBE " + schemaName + "." + tableName + " " + columnName));
-        return (String) result.rows().get(2).get(1);
-    }
-
-    public static String getTableCommentOnDatabricks(DeltaLakeDatabricksEnvironment env, String schemaName, String tableName)
-    {
-        QueryResult result = Failsafe.with(DATABRICKS_COMMUNICATION_FAILURE_RETRY_POLICY)
-                .get(() -> env.executeDatabricksSql("DESCRIBE EXTENDED " + schemaName + "." + tableName));
-        return (String) result.rows().stream()
-                .filter(row -> "Comment".equals(row.get(0)))
-                .map(row -> row.get(1))
-                .collect(onlyElement());
     }
 
     public static QueryResult dropDeltaTableWithRetry(DeltaLakeDatabricksEnvironment env, String tableName)

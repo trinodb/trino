@@ -22,6 +22,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
+import static io.trino.testing.containers.environment.Row.row;
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.DATABRICKS_COMMUNICATION_FAILURE_ISSUE;
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.DATABRICKS_COMMUNICATION_FAILURE_MATCH;
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.GLUE_METASTORE_RESOURCE;
@@ -38,22 +39,29 @@ class TestDeltaLakeDeleteCompatibilityDatabricks
 {
     @Test
     @Flaky(issue = DATABRICKS_COMMUNICATION_FAILURE_ISSUE, match = DATABRICKS_COMMUNICATION_FAILURE_MATCH)
-    void testDeletionVectorsTruncateTable(DeltaLakeDatabricksEnvironment env)
+    void testDeletionVectorsCompatibility(DeltaLakeDatabricksEnvironment env)
     {
-        String tableName = "test_deletion_vectors_delete_all_" + randomNameSuffix();
-        env.executeDatabricksSql("" +
+        String tableName = "test_deletion_vectors_" + randomNameSuffix();
+        env.executeDatabricksSql(
                 "CREATE TABLE default." + tableName +
-                "(a INT)" +
-                "USING delta " +
-                "LOCATION 's3://" + env.getBucketName() + "/databricks-compatibility-test-" + tableName + "' " +
-                "TBLPROPERTIES ('delta.enableDeletionVectors' = true)");
+                        " (a INT)" +
+                        " USING delta" +
+                        " LOCATION 's3://" + env.getBucketName() + "/databricks-compatibility-test-" + tableName + "'" +
+                        " TBLPROPERTIES ('delta.enableDeletionVectors' = true)");
         try {
             env.executeDatabricksSql("INSERT INTO default." + tableName + " SELECT explode(sequence(1, 1000))");
-            assertThat(env.executeTrinoSql("SELECT * FROM delta.default." + tableName)).hasRowsCount(1000);
+            assertThat(env.executeTrinoSql("SELECT count(*), min(a), max(a), sum(a) FROM delta.default." + tableName))
+                    .containsOnly(row(1000L, 1, 1000, 500500L));
+
+            env.executeDatabricksSql("DELETE FROM default." + tableName + " WHERE a % 10 = 0");
+            assertThat(env.executeTrinoSql("SELECT count(*), min(a), max(a), sum(a) FROM delta.default." + tableName))
+                    .containsOnly(row(900L, 1, 999, 450000L));
+
+            env.executeTrinoSql("DELETE FROM delta.default." + tableName + " WHERE a % 10 = 1");
+            assertThat(env.executeDatabricksSql("SELECT count(*), min(a), max(a), sum(a) FROM default." + tableName))
+                    .containsOnly(row(800L, 2, 999, 400400L));
 
             env.executeDatabricksSql("TRUNCATE TABLE default." + tableName);
-
-            assertThat(env.executeDatabricksSql("SELECT * FROM default." + tableName)).hasNoRows();
             assertThat(env.executeTrinoSql("SELECT * FROM delta.default." + tableName)).hasNoRows();
         }
         finally {
