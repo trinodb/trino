@@ -118,7 +118,7 @@ public final class DuckDbClient
             .append(DateTimeFormatter.ISO_LOCAL_DATE)
             .appendLiteral(' ')
             .append(DateTimeFormatter.ISO_LOCAL_TIME)
-            .appendOffset("+HH:mm", "+00")
+            .appendOffset("+HH:mm:ss", "+00")
             .toFormatter(Locale.ENGLISH);
 
     @Inject
