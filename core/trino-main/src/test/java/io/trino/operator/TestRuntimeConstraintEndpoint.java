@@ -16,8 +16,11 @@ package io.trino.operator;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import io.trino.execution.StageId;
+import io.trino.connector.TestingColumnHandle;
 import io.trino.execution.TaskId;
 import io.trino.spi.QueryId;
+import io.trino.spi.connector.ColumnHandle;
+import io.trino.spi.connector.DynamicFilter;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintKind;
@@ -27,12 +30,15 @@ import io.trino.sql.planner.runtimeconstraint.TestingUpperBoundPayload;
 import io.trino.sql.planner.runtimeconstraint.TestingValuesPayload;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.atomic.AtomicReference;
+
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.planner.runtimeconstraint.DistributedCompletionPolicy.UNION_ALL_PARTITIONS;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.FINAL;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.REFINING;
+import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestRuntimeConstraintEndpoint
@@ -63,6 +69,40 @@ final class TestRuntimeConstraintEndpoint
         RuntimeConstraintSnapshot second = endpoint.waitForUpdate(first.version()).join();
         assertThat(second.version()).isGreaterThan(first.version());
         assertThat(endpoint.payload(TestingUpperBoundPayload.class)).contains(new TestingUpperBoundPayload(40));
+    }
+
+    @Test
+    void testScanDoesNotWaitForSameTaskSoundProducer()
+    {
+        // a scan may produce the input of the producer, so waiting for its first value would deadlock
+        TaskRuntimeConstraintManager manager = manager();
+        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(manager);
+        context.registerSource(SOURCE_ID, ImmutableList.of(new CollectedConstraint(BOUND, RuntimeConstraintKind.ORDERING_BOUND, EQUAL, false, 0)), ImmutableList.of(BIGINT), UNION_ALL_PARTITIONS);
+        assertThat(scanFilter(context, "scan").isAwaitable()).isFalse();
+    }
+
+    @Test
+    void testScanStopsWaitingWhenSameTaskSoundProducerRegisters()
+    {
+        TaskRuntimeConstraintManager manager = manager();
+        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(manager);
+        DynamicFilter filter = scanFilter(context, "scan");
+        assertThat(filter.isAwaitable()).isTrue();
+
+        context.registerSource(SOURCE_ID, ImmutableList.of(new CollectedConstraint(BOUND, RuntimeConstraintKind.ORDERING_BOUND, EQUAL, false, 0)), ImmutableList.of(BIGINT), UNION_ALL_PARTITIONS);
+        assertThat(filter.isAwaitable()).isFalse();
+        assertThat(filter.isBlocked()).isDone();
+        assertThat(filter.getCurrentPredicate().isAll()).isTrue();
+    }
+
+    private static DynamicFilter scanFilter(RuntimeConstraintWiringContext context, String scanName)
+    {
+        PlanNodeId scanId = new PlanNodeId(scanName);
+        ColumnHandle column = new TestingColumnHandle("key");
+        AtomicReference<DynamicFilter> filter = new AtomicReference<>();
+        context.bindScan(scanId, column, context.enterOperator(scanName, new RuntimeConstraintRequest(BOUND, 0)));
+        context.completeScan(scanId, ImmutableList.of(column), filter::set);
+        return requireNonNull(filter.get(), "scan filter is not installed");
     }
 
     @Test

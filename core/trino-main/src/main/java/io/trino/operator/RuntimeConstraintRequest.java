@@ -224,6 +224,12 @@ public record RuntimeConstraintRequest(
         return new RuntimeConstraintId("join_" + joinId + "_constraint_" + keyIndex);
     }
 
+    public static RuntimeConstraintId topNConstraintId(PlanNodeId topNId)
+    {
+        requireNonNull(topNId, "topNId is null");
+        return new RuntimeConstraintId("topn_" + topNId + "_bound");
+    }
+
     public static RuntimeConstraintId semiJoinConstraintId(PlanNodeId semiJoinId)
     {
         requireNonNull(semiJoinId, "semiJoinId is null");

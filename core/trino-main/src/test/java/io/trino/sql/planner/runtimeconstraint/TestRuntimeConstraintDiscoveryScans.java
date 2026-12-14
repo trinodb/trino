@@ -27,6 +27,7 @@ import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.JoinType;
+import io.trino.sql.planner.plan.LimitNode;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.TableScanNode;
@@ -102,12 +103,28 @@ final class TestRuntimeConstraintDiscoveryScans
     @Test
     void testIntegrationOrigin()
     {
-        Symbol key = builder.symbol("key");
-        TableScanNode scan = builder.tableScan(ImmutableList.of(key), false);
-        PlanNode root = builder.topN(10, ImmutableList.of(key), scan);
-        RuntimeConstraintOrigin topN = node -> node instanceof TopNNode;
+        TableScanNode scan = scan();
+        PlanNode root = builder.limit(10, scan);
+        RuntimeConstraintOrigin limit = node -> node instanceof LimitNode;
         assertThat(findDiscoveryScans(subPlan("0", root), ImmutableSet.of())).isEmpty();
-        assertThat(findDiscoveryScans(subPlan("0", root), Set.of(topN))).containsExactly(scan.getId());
+        assertThat(findDiscoveryScans(subPlan("0", root), Set.of(limit))).containsExactly(scan.getId());
+    }
+
+    @Test
+    void testTopNOrigin()
+    {
+        // a single or partial TopN originates an ordering bound for its input
+        Symbol key = builder.symbol("key");
+        TableScanNode singleScan = builder.tableScan(ImmutableList.of(key), false);
+        assertThat(findDiscoveryScans(subPlan("0", builder.topN(10, ImmutableList.of(key), singleScan)), ImmutableSet.of()))
+                .containsExactly(singleScan.getId());
+        TableScanNode partialScan = builder.tableScan(ImmutableList.of(key), false);
+        assertThat(findDiscoveryScans(subPlan("0", builder.topN(10, ImmutableList.of(key), TopNNode.Step.PARTIAL, partialScan)), ImmutableSet.of()))
+                .containsExactly(partialScan.getId());
+        // a final TopN does not, as its bound cannot pass the partial TopN below it
+        TableScanNode finalScan = builder.tableScan(ImmutableList.of(key), false);
+        assertThat(findDiscoveryScans(subPlan("0", builder.topN(10, ImmutableList.of(key), TopNNode.Step.FINAL, finalScan)), ImmutableSet.of()))
+                .isEmpty();
     }
 
     @Test
@@ -123,10 +140,11 @@ final class TestRuntimeConstraintDiscoveryScans
                 ImmutableList.of(subPlan("1", builder.join(JoinType.INNER, scan(), scan()))));
         assertThat(hasRuntimeConstraintOrigin(joinInChild, ImmutableSet.of())).isTrue();
 
+        assertThat(hasRuntimeConstraintOrigin(withoutOrigin, Set.of(node -> node instanceof LimitNode))).isTrue();
+
         Symbol key = builder.symbol("key");
         SubPlan topN = subPlan("0", builder.topN(10, ImmutableList.of(key), builder.tableScan(ImmutableList.of(key), false)));
-        assertThat(hasRuntimeConstraintOrigin(topN, ImmutableSet.of())).isFalse();
-        assertThat(hasRuntimeConstraintOrigin(topN, Set.of(node -> node instanceof TopNNode))).isTrue();
+        assertThat(hasRuntimeConstraintOrigin(topN, ImmutableSet.of())).isTrue();
     }
 
     private TableScanNode scan()

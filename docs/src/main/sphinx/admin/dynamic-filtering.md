@@ -265,18 +265,18 @@ a specified order, such as the following query:
 > LIMIT 10;
 
 Once a worker has found 10 rows, rows with an `event_time` lower than the
-lowest of these 10 rows cannot be part of the result. The worker uses this
-boundary as a dynamic filter on the `event_time` column of the table scan,
-and narrows the filter while it finds rows with higher values. Each split
-opened by the table scan uses the current filter, so connectors can skip files
-and row groups whose statistics show that they cannot contain rows within the
-boundary.
+lowest of these 10 rows cannot be part of the result. The worker publishes
+this boundary as a dynamic filter on the `event_time` column of the table
+scan, and narrows the filter while it finds rows with higher values. The
+coordinator combines the boundaries of all workers and shares the narrowest
+one with them. Each split opened by the table scan uses the current filter,
+so connectors can skip splits, files and row groups whose statistics show that
+they cannot contain rows within the boundary.
 
 The dynamic filter is created when the first column of the `ORDER BY` clause
-is a column of the scanned table and the rows of the table scan reach the
-`ORDER BY ... LIMIT` without passing through a join, aggregation, or another
-operation which changes the rows or that column. The column must not be of
-type `REAL`, `DOUBLE`, `NUMBER`, `ARRAY`, or `ROW`. The filter is local to each worker.
+is not of type `REAL`, `DOUBLE`, `NUMBER`, `ARRAY`, or `ROW`. It reaches the
+table scan through the same operations as other dynamic filters, for example
+filters, projections that do not change the column, and inner joins.
 
 The filter is most effective when the table is sorted or clustered on the
 `ORDER BY` column, and when the splits with the most competitive rows are

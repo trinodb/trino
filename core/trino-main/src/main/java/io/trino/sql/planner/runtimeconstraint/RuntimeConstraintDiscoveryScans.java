@@ -25,6 +25,7 @@ import io.trino.sql.planner.plan.RemoteSourceNode;
 import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.SpatialJoinNode;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.sql.planner.plan.TopNNode;
 
 import java.util.HashSet;
 import java.util.Set;
@@ -42,6 +43,10 @@ public final class RuntimeConstraintDiscoveryScans
     // join originates membership for its source. Spatial and index joins are included conservatively.
     private static final RuntimeConstraintOrigin JOINS = node ->
             node instanceof JoinNode || node instanceof SemiJoinNode || node instanceof SpatialJoinNode || node instanceof IndexJoinNode;
+    // A partial or single TopN originates an ordering bound for its input. A final TopN does not: its bound cannot pass
+    // the partial TopN below it.
+    private static final RuntimeConstraintOrigin TOP_N = node ->
+            node instanceof TopNNode topN && topN.getStep() != TopNNode.Step.FINAL;
 
     private RuntimeConstraintDiscoveryScans() {}
 
@@ -90,7 +95,7 @@ public final class RuntimeConstraintDiscoveryScans
 
     private static boolean isOrigin(PlanNode node, Set<RuntimeConstraintOrigin> origins)
     {
-        if (JOINS.canOriginate(node)) {
+        if (JOINS.canOriginate(node) || TOP_N.canOriginate(node)) {
             return true;
         }
         for (RuntimeConstraintOrigin origin : origins) {

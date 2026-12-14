@@ -20,13 +20,15 @@ import java.util.Optional;
 
 /// The value of a runtime constraint.
 ///
-/// Trino's own kind is [RuntimeMembershipPayload]. An integration adds kinds by registering a
+/// Trino's own kinds are [RuntimeMembershipPayload] and [RuntimeBoundPayload]. An integration adds kinds by registering a
 /// [RuntimeConstraintPayloadType] for each. Every kind is organized in the collected lanes of its producer's source and
 /// defines a membership projection: per lane, a domain containing every value the payload admits. Connectors, the
 /// coordinator mirror, and transforms that do not accept the kind use that projection. The default methods work on the
 /// projection, so a kind overrides only what its exact form does better.
 @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "type")
-@JsonSubTypes(@JsonSubTypes.Type(value = RuntimeMembershipPayload.class, name = RuntimeConstraintPayloadTypes.MEMBERSHIP))
+@JsonSubTypes({
+        @JsonSubTypes.Type(value = RuntimeMembershipPayload.class, name = RuntimeConstraintPayloadTypes.MEMBERSHIP),
+        @JsonSubTypes.Type(value = RuntimeBoundPayload.class, name = RuntimeConstraintPayloadTypes.BOUND)})
 public interface RuntimeConstraintPayload
 {
     /// A membership payload admitting every value this payload admits.
@@ -37,7 +39,9 @@ public interface RuntimeConstraintPayload
 
     long getRetainedSizeInBytes();
 
-    /// Combines the contributions of two producer partitions. The result admits every value either one admits.
+    /// Combines the contributions of two producer partitions. The result admits every value either one admits. For a
+    /// kind that is sound before completion, each contribution already restricts the values on its own, so the result
+    /// admits the values both admit.
     default RuntimeConstraintPayload union(RuntimeConstraintPayload other)
     {
         return membershipProjection().union(other);

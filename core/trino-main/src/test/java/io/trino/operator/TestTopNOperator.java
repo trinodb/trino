@@ -14,22 +14,20 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
 import io.trino.ExceededMemoryLimitException;
-import io.trino.connector.TestingColumnHandle;
-import io.trino.operator.TopNOperator.DynamicFilterProducer;
+import io.trino.operator.TopNOperator.RuntimeBoundProducer;
 import io.trino.spi.Page;
-import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
-import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.OrderingCompiler;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeBoundPayload;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
 import io.trino.testing.MaterializedResult;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -47,6 +45,7 @@ import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.operator.OperatorAssertion.assertOperatorEquals;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
+import static io.trino.operator.RuntimeConstraintRequest.topNConstraintId;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.connector.SortOrder.DESC_NULLS_LAST;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -63,7 +62,7 @@ import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
 @TestInstance(PER_METHOD)
 public class TestTopNOperator
 {
-    private static final ColumnHandle COLUMN = new TestingColumnHandle("column");
+    private static final RuntimeConstraintId BOUND_ID = topNConstraintId(new PlanNodeId("test"));
 
     private ExecutorService executor;
     private ScheduledExecutorService scheduledExecutor;
@@ -223,74 +222,105 @@ public class TestTopNOperator
     }
 
     @Test
-    public void testDynamicFilter()
+    public void testRuntimeBound()
             throws Exception
     {
         List<Type> types = ImmutableList.of(VARCHAR, BIGINT);
-        TopNDynamicFilter dynamicFilter = new TopNDynamicFilter(COLUMN, BIGINT, ASC_NULLS_LAST, new TypeOperators());
         OperatorFactory operatorFactory = topNOperatorFactory(
                 types,
                 2,
                 ImmutableList.of(1, 0),
                 ImmutableList.of(ASC_NULLS_LAST, ASC_NULLS_LAST),
-                Optional.of(new DynamicFilterProducer(dynamicFilter, 1)));
+                Optional.of(new RuntimeBoundProducer(1, BIGINT, ASC_NULLS_LAST, new TypeOperators())));
+        assertThat(operatorFactory.getInputRuntimeConstraints()).containsExactly(new RuntimeConstraintRequest(BOUND_ID, 1));
+        RuntimeConstraintEndpoint endpoint = wire(operatorFactory, driverContext);
 
         try (Operator operator = operatorFactory.createOperator(driverContext)) {
             // fewer than N rows are retained
             addInput(operator, rowPagesBuilder(types).row("a", 5L).build());
-            assertThat(dynamicFilter.getCurrentPredicate().isAll()).isTrue();
+            assertThat(endpoint.latest()).isEmpty();
 
             addInput(operator, rowPagesBuilder(types).row("b", 7L).row("c", null).build());
-            assertBoundary(dynamicFilter, 7L);
+            assertThat(endpoint.payload(RuntimeBoundPayload.class)).contains(lessThanOrEqual(7L));
 
             addInput(operator, rowPagesBuilder(types).row("d", 9L).row("e", 3L).build());
-            assertBoundary(dynamicFilter, 5L);
-
             // a row with the same first sort key ranks higher on the second key, so the boundary is inclusive
             addInput(operator, rowPagesBuilder(types).row("0", 5L).build());
-            assertBoundary(dynamicFilter, 5L);
 
+            // the bound does not change the result, and the latest bound is published when the operator finishes
             assertThat(finish(operator, types)).isEqualTo(resultBuilder(types)
                     .row("e", 3L)
                     .row("0", 5L)
                     .build());
+            assertThat(endpoint.payload(RuntimeBoundPayload.class)).contains(lessThanOrEqual(5L));
         }
     }
 
     @Test
-    public void testDynamicFilterSharedByOperators()
+    public void testRuntimeBoundSharedByOperators()
             throws Exception
     {
         List<Type> types = ImmutableList.of(BIGINT);
-        TopNDynamicFilter dynamicFilter = new TopNDynamicFilter(COLUMN, BIGINT, DESC_NULLS_LAST, new TypeOperators());
         OperatorFactory operatorFactory = topNOperatorFactory(
                 types,
                 2,
                 ImmutableList.of(0),
                 ImmutableList.of(DESC_NULLS_LAST),
-                Optional.of(new DynamicFilterProducer(dynamicFilter, 0)));
+                Optional.of(new RuntimeBoundProducer(0, BIGINT, DESC_NULLS_LAST, new TypeOperators())));
         PipelineContext pipelineContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION)
                 .addPipelineContext(0, true, true, false);
+        DriverContext firstContext = pipelineContext.addDriverContext();
+        RuntimeConstraintEndpoint endpoint = wire(operatorFactory, firstContext);
 
-        try (Operator first = operatorFactory.createOperator(pipelineContext.addDriverContext());
+        try (Operator first = operatorFactory.createOperator(firstContext);
                 Operator second = operatorFactory.createOperator(pipelineContext.addDriverContext())) {
             addInput(first, rowPagesBuilder(types).row(10L).row(20L).build());
-            assertThat(dynamicFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
-                    COLUMN, Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, 10L)), false))));
+            assertThat(endpoint.payload(RuntimeBoundPayload.class)).contains(greaterThanOrEqual(10L));
 
-            // the boundary of the second operator ranks lower, so it does not widen the filter
+            // the boundary of the second operator ranks lower, so it does not widen the bound
             addInput(second, rowPagesBuilder(types).row(1L).row(2L).build());
-            assertThat(dynamicFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
-                    COLUMN, Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, 10L)), false))));
-
             addInput(second, rowPagesBuilder(types).row(30L).row(40L).build());
-            assertThat(dynamicFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
-                    COLUMN, Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, 30L)), false))));
 
-            // the filter does not change the result of an operator
             assertThat(finish(first, types)).isEqualTo(resultBuilder(types).row(20L).row(10L).build());
+            assertThat(endpoint.payload(RuntimeBoundPayload.class)).contains(greaterThanOrEqual(30L));
             assertThat(finish(second, types)).isEqualTo(resultBuilder(types).row(40L).row(30L).build());
+            assertThat(endpoint.payload(RuntimeBoundPayload.class)).contains(greaterThanOrEqual(30L));
         }
+    }
+
+    @Test
+    public void testRuntimeBoundWithoutWiring()
+            throws Exception
+    {
+        // without wiring, e.g. when runtime constraint propagation is disabled, the operators publish nothing
+        List<Type> types = ImmutableList.of(BIGINT);
+        OperatorFactory operatorFactory = topNOperatorFactory(
+                types,
+                1,
+                ImmutableList.of(0),
+                ImmutableList.of(ASC_NULLS_LAST),
+                Optional.of(new RuntimeBoundProducer(0, BIGINT, ASC_NULLS_LAST, new TypeOperators())));
+        try (Operator operator = operatorFactory.createOperator(driverContext)) {
+            addInput(operator, rowPagesBuilder(types).row(2L).row(1L).build());
+            assertThat(finish(operator, types)).isEqualTo(resultBuilder(types).row(1L).build());
+        }
+    }
+
+    private static RuntimeConstraintEndpoint wire(OperatorFactory operatorFactory, DriverContext driverContext)
+    {
+        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(driverContext.getPipelineContext().getTaskContext().getRuntimeConstraintManager());
+        operatorFactory.completeRuntimeConstraintWiring(context);
+        return context.endpoint(context.enterOperator("scan", new RuntimeConstraintRequest(BOUND_ID, 0)));
+    }
+
+    private static RuntimeBoundPayload lessThanOrEqual(long value)
+    {
+        return new RuntimeBoundPayload(Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(BIGINT, value)), false));
+    }
+
+    private static RuntimeBoundPayload greaterThanOrEqual(long value)
+    {
+        return new RuntimeBoundPayload(Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, value)), false));
     }
 
     private static void addInput(Operator operator, List<Page> pages)
@@ -315,12 +345,6 @@ public class TestTopNOperator
         return toMaterializedResult(types, pages.build());
     }
 
-    private static void assertBoundary(TopNDynamicFilter dynamicFilter, long boundary)
-    {
-        assertThat(dynamicFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
-                COLUMN, Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(BIGINT, boundary)), false))));
-    }
-
     private OperatorFactory topNOperatorFactory(
             List<Type> types,
             int n,
@@ -335,7 +359,7 @@ public class TestTopNOperator
             int n,
             List<Integer> sortChannels,
             List<SortOrder> sortOrders,
-            Optional<DynamicFilterProducer> dynamicFilterProducer)
+            Optional<RuntimeBoundProducer> runtimeBoundProducer)
     {
         List<Type> sortTypes = sortChannels.stream()
                 .map(types::get)
@@ -346,6 +370,6 @@ public class TestTopNOperator
                 types,
                 n,
                 orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrders),
-                dynamicFilterProducer);
+                runtimeBoundProducer);
     }
 }

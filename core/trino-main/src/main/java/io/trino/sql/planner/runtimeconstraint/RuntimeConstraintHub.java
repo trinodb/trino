@@ -34,6 +34,7 @@ import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.sql.planner.runtimeconstraint.DistributedCompletionPolicy.EQUIVALENT_REPLICAS;
 import static io.trino.sql.planner.runtimeconstraint.DistributedCompletionPolicy.SINGLE;
@@ -169,6 +170,10 @@ public final class RuntimeConstraintHub
                             }
                         }
                     });
+                    if (spec.isSoundBeforeCompletion()) {
+                        // workers learn that nothing waits for a sound constraint only from a published value
+                        publishUnrestrictedLocked(spec, completions);
+                    }
                 }
                 producerBindings.put(bindingId, groupId);
             }
@@ -712,6 +717,23 @@ public final class RuntimeConstraintHub
         removeContributionLocked(key);
         disableUnrestrictedConstraintsLocked(group, completions);
         evaluateCompletionLocked(group, completions);
+    }
+
+    /// Publishes an unrestricted value for every constraint of a sound group. A consumer in another task waits for a
+    /// constraint until it receives a value, but a sound producer may need the output of that consumer before it
+    /// contributes anything, e.g. a TopN above the scan.
+    private void publishUnrestrictedLocked(RuntimeConstraintProducerGroup spec, List<Completion> completions)
+    {
+        RuntimeMembershipPayload unrestricted = new RuntimeMembershipPayload(
+                spec.collectedLanes().stream()
+                        .map(lane -> Domain.all(lane.type()))
+                        .collect(toImmutableList()),
+                RuntimeConstraintNullMatchMode.ORDINARY);
+        RuntimeConstraintDeriver.derive(spec, ImmutableList.of(unrestricted)).forEach((constraintId, payload) -> {
+            if (snapshots.get(constraintId).state() == PENDING) {
+                completions.add(publishLocked(constraintId, RuntimeConstraintPublicationState.REFINING, payload));
+            }
+        });
     }
 
     /// Every contribution of a sound group is sound alone, so each one tightens the published value. Such a group is

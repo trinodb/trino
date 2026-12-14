@@ -13,26 +13,24 @@
  */
 package io.trino.operator;
 
-import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
+import com.google.common.base.Ticker;
 import com.google.errorprone.annotations.ThreadSafe;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.spi.block.Block;
-import io.trino.spi.connector.ColumnHandle;
-import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
-import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import io.trino.sql.planner.runtimeconstraint.RuntimeBoundPayload;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPayload;
 import jakarta.annotation.Nullable;
 
 import java.lang.invoke.MethodHandle;
-import java.util.Set;
-import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
@@ -45,45 +43,66 @@ import static io.trino.spi.type.NumberType.NUMBER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 /**
- * Dynamic filter derived from the rows retained by the TopN operators of a task.
+ * The bound on the first sort key that the TopN operators of a plan node within a task publish as an
+ * {@code ORDERING_BOUND} runtime constraint.
  * <p>
  * Once a TopN operator retains N rows, a row which ranks lower than the lowest ranked of these rows
  * cannot be part of the result. The first sort key of that row, the boundary, therefore limits the
- * values the table scan below the operator needs to produce: {@code key <= boundary} for ascending
- * and {@code key >= boundary} for descending order. The limit is inclusive, because rows with the
- * same first sort key can still rank higher on the following sort keys.
+ * values the input of the operator needs to produce: {@code key <= boundary} for ascending and
+ * {@code key >= boundary} for descending order. The bound is inclusive, because rows with the same
+ * first sort key can still rank higher on the following sort keys.
  * <p>
- * The operators of a TopN plan node within a task share one filter, and each of them only narrows
- * it. The boundary of any operator holds for the whole task, because that operator retains rows that
- * rank at least as high as the boundary and outputs them. A predicate read earlier is wider but still
- * correct, so consumers may read the current predicate at any time, e.g. when a split is opened.
+ * The operators of a plan node within a task share one bound, and each of them only tightens it.
+ * The boundary of any operator holds for the whole query, because that operator retains rows that
+ * rank at least as high as the boundary and outputs them. Every published bound is therefore sound
+ * on its own, and the runtime constraint framework combines the bounds of all tasks.
  * <p>
- * The filter is never awaitable, because its producer consumes the output of the filtered table scan.
+ * The boundary changes often while the operators fill their heaps, so a tighter bound is published
+ * at most once per {@code minPublishInterval}. The latest one is published when an operator finishes.
  */
 @ThreadSafe
-public final class TopNDynamicFilter
-        implements DynamicFilter
+public final class TopNRuntimeBound
 {
-    // Larger values are not used as a boundary, so that neither the filter nor the connectors copy them
+    static final long DEFAULT_MIN_PUBLISH_INTERVAL_NANOS = MILLISECONDS.toNanos(50);
+
+    // Larger values are not used as a boundary, so that neither the constraint nor the connectors copy them
     private static final long MAX_BOUNDARY_SIZE_IN_BYTES = 64 * 1024;
 
-    private final ColumnHandle column;
     private final Type type;
     private final SortOrder sortOrder;
     private final MethodHandle ordering;
+    private final Consumer<RuntimeConstraintPayload> publisher;
+    private final long minPublishIntervalNanos;
+    private final Ticker ticker;
 
     @Nullable
-    private volatile Boundary boundary;
+    private volatile Block boundary;
 
-    public TopNDynamicFilter(ColumnHandle column, Type type, SortOrder sortOrder, TypeOperators typeOperators)
+    @GuardedBy("this")
+    private boolean published;
+    @GuardedBy("this")
+    private boolean pending;
+    @GuardedBy("this")
+    private long lastPublishNanos;
+
+    public TopNRuntimeBound(Type type, SortOrder sortOrder, TypeOperators typeOperators, Consumer<RuntimeConstraintPayload> publisher)
     {
-        this.column = requireNonNull(column, "column is null");
+        this(type, sortOrder, typeOperators, publisher, DEFAULT_MIN_PUBLISH_INTERVAL_NANOS, Ticker.systemTicker());
+    }
+
+    TopNRuntimeBound(Type type, SortOrder sortOrder, TypeOperators typeOperators, Consumer<RuntimeConstraintPayload> publisher, long minPublishIntervalNanos, Ticker ticker)
+    {
         this.type = requireNonNull(type, "type is null");
         this.sortOrder = requireNonNull(sortOrder, "sortOrder is null");
         checkArgument(isSupportedType(type), "Unsupported type: %s", type);
         this.ordering = typeOperators.getOrderingOperator(type, sortOrder, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION, BLOCK_POSITION));
+        this.publisher = requireNonNull(publisher, "publisher is null");
+        checkArgument(minPublishIntervalNanos >= 0, "minPublishIntervalNanos is negative");
+        this.minPublishIntervalNanos = minPublishIntervalNanos;
+        this.ticker = requireNonNull(ticker, "ticker is null");
     }
 
     /**
@@ -103,8 +122,8 @@ public final class TopNDynamicFilter
     }
 
     /**
-     * Narrows the filter with the first sort key of the lowest ranked row retained by a TopN operator,
-     * which already retains N rows. Does nothing if another operator already narrowed the filter more.
+     * Tightens the bound with the first sort key of the lowest ranked row retained by a TopN operator,
+     * which already retains N rows. Does nothing if another operator already tightened the bound more.
      */
     public void update(Block block, int position)
     {
@@ -113,68 +132,60 @@ public final class TopNDynamicFilter
         }
         synchronized (this) {
             if (ranksHigherThanBoundary(block, position)) {
-                Block value = block.getSingleValueBlock(position);
-                boundary = new Boundary(value, TupleDomain.withColumnDomains(ImmutableMap.of(column, createDomain(value))));
+                boundary = block.getSingleValueBlock(position);
+                pending = true;
+                publishIfDue();
             }
         }
     }
 
     /**
-     * Returns a dynamic filter, which predicate is the intersection of the predicates of this and the other filter.
-     * The returned filter can be awaited as long as the other filter can be awaited.
+     * Publishes a tighter bound that was held back by the publish interval, once the interval passed.
      */
-    public DynamicFilter intersect(DynamicFilter other)
+    public synchronized void publishIfDue()
     {
-        requireNonNull(other, "other is null");
-        if (other == EMPTY) {
-            return this;
+        if (pending && (!published || ticker.read() - lastPublishNanos >= minPublishIntervalNanos)) {
+            publish();
         }
-        return new IntersectedDynamicFilter(this, other);
     }
 
-    @Override
-    public Set<ColumnHandle> getColumnsCovered()
+    /**
+     * Publishes the latest bound. A task that finishes without any contribution would stop the bound of the whole
+     * query from narrowing, so an unrestricted bound is published if the operators never retained N rows.
+     */
+    public synchronized void finish()
     {
-        return ImmutableSet.of(column);
+        if (pending || !published) {
+            publish();
+        }
     }
 
-    @Override
-    public CompletableFuture<?> isBlocked()
+    @GuardedBy("this")
+    private void publish()
     {
-        return NOT_BLOCKED;
+        publisher.accept(new RuntimeBoundPayload(currentDomain()));
+        published = true;
+        pending = false;
+        lastPublishNanos = ticker.read();
     }
 
-    @Override
-    public boolean isComplete()
+    public Domain currentDomain()
     {
-        // The filter narrows until all TopN operators are finished
-        return false;
-    }
-
-    @Override
-    public boolean isAwaitable()
-    {
-        return false;
-    }
-
-    @Override
-    public TupleDomain<ColumnHandle> getCurrentPredicate()
-    {
-        Boundary currentBoundary = boundary;
+        Block currentBoundary = boundary;
         if (currentBoundary == null) {
-            return TupleDomain.all();
+            return Domain.all(type);
         }
-        return currentBoundary.predicate();
+        return createDomain(currentBoundary);
     }
 
     private boolean ranksHigherThanBoundary(Block block, int position)
     {
-        Boundary currentBoundary = boundary;
+        Block currentBoundary = boundary;
         if (currentBoundary == null) {
             return true;
         }
         try {
-            return (int) ordering.invokeExact(block, position, currentBoundary.value(), 0) < 0;
+            return (int) ordering.invokeExact(block, position, currentBoundary, 0) < 0;
         }
         catch (Throwable throwable) {
             throwIfUnchecked(throwable);
@@ -206,61 +217,9 @@ public final class TopNDynamicFilter
     public String toString()
     {
         return toStringHelper(this)
-                .add("column", column)
+                .add("type", type)
                 .add("sortOrder", sortOrder)
-                .add("currentPredicate", getCurrentPredicate())
+                .add("currentDomain", currentDomain())
                 .toString();
-    }
-
-    private record IntersectedDynamicFilter(TopNDynamicFilter topNDynamicFilter, DynamicFilter other)
-            implements DynamicFilter
-    {
-        private IntersectedDynamicFilter
-        {
-            requireNonNull(topNDynamicFilter, "topNDynamicFilter is null");
-            requireNonNull(other, "other is null");
-        }
-
-        @Override
-        public Set<ColumnHandle> getColumnsCovered()
-        {
-            return ImmutableSet.<ColumnHandle>builder()
-                    .addAll(other.getColumnsCovered())
-                    .add(topNDynamicFilter.column)
-                    .build();
-        }
-
-        @Override
-        public CompletableFuture<?> isBlocked()
-        {
-            return other.isBlocked();
-        }
-
-        @Override
-        public boolean isComplete()
-        {
-            return false;
-        }
-
-        @Override
-        public boolean isAwaitable()
-        {
-            return other.isAwaitable();
-        }
-
-        @Override
-        public TupleDomain<ColumnHandle> getCurrentPredicate()
-        {
-            return other.getCurrentPredicate().intersect(topNDynamicFilter.getCurrentPredicate());
-        }
-    }
-
-    private record Boundary(Block value, TupleDomain<ColumnHandle> predicate)
-    {
-        private Boundary
-        {
-            requireNonNull(value, "value is null");
-            requireNonNull(predicate, "predicate is null");
-        }
     }
 }

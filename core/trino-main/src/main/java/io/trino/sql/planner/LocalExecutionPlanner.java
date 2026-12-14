@@ -103,6 +103,7 @@ import io.trino.operator.TableWriterOperator.TableWriterOperatorFactory;
 import io.trino.operator.TaskContext;
 import io.trino.operator.TopNOperator;
 import io.trino.operator.TopNRankingOperator;
+import io.trino.operator.TopNRuntimeBound;
 import io.trino.operator.ValuesOperator.ValuesOperatorFactory;
 import io.trino.operator.WindowFunctionDefinition;
 import io.trino.operator.WindowOperator.WindowOperatorFactory;
@@ -345,7 +346,9 @@ import static io.trino.SystemSessionProperties.getWriterScalingMinDataProcessed;
 import static io.trino.SystemSessionProperties.isAdaptiveFilterReorderingEnabled;
 import static io.trino.SystemSessionProperties.isAdaptivePartialAggregationEnabled;
 import static io.trino.SystemSessionProperties.isColumnarFilterEvaluationEnabled;
+import static io.trino.SystemSessionProperties.isEnableDynamicFiltering;
 import static io.trino.SystemSessionProperties.isEnableDynamicRowFiltering;
+import static io.trino.SystemSessionProperties.isEnableTopNDynamicFiltering;
 import static io.trino.SystemSessionProperties.isForceSpillingOperator;
 import static io.trino.SystemSessionProperties.isFunctionPreimagesEnabled;
 import static io.trino.SystemSessionProperties.isJoinShortCircuitEnabled;
@@ -1924,9 +1927,24 @@ public class LocalExecutionPlanner
                     node.getId(),
                     source.getTypes(),
                     (int) node.getCount(),
-                    orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrders));
+                    orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrders),
+                    topNRuntimeBoundProducer(node, context, sortChannels.getFirst(), sortTypes.getFirst(), sortOrders.getFirst()));
 
             return new PhysicalOperation(operator, source.getLayout(), source);
+        }
+
+        private Optional<TopNOperator.RuntimeBoundProducer> topNRuntimeBoundProducer(TopNNode node, LocalExecutionPlanContext context, int sortChannel, Type sortType, SortOrder sortOrder)
+        {
+            // the bound of a final step cannot pass the partial steps below it, which publish the same bound
+            if (node.getCount() == 0 ||
+                    node.getStep() == TopNNode.Step.FINAL ||
+                    !isEnableDynamicFiltering(session) ||
+                    !isEnableTopNDynamicFiltering(session) ||
+                    context.getIndexSourceContext().isPresent() ||
+                    !TopNRuntimeBound.isSupportedType(sortType)) {
+                return Optional.empty();
+            }
+            return Optional.of(new TopNOperator.RuntimeBoundProducer(sortChannel, sortType, sortOrder, typeOperators));
         }
 
         @Override

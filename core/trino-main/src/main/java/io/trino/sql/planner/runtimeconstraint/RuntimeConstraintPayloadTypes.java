@@ -25,10 +25,11 @@ import java.util.Set;
 import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
 
-/// The payload kinds registered in addition to Trino's membership.
+/// The payload kinds registered in addition to Trino's own kinds.
 public final class RuntimeConstraintPayloadTypes
 {
     public static final String MEMBERSHIP = "membership";
+    public static final String BOUND = "bound";
 
     private final Set<RuntimeConstraintPayloadType> types;
 
@@ -43,8 +44,10 @@ public final class RuntimeConstraintPayloadTypes
         this.types = ImmutableSet.copyOf(requireNonNull(types, "types is null"));
         Set<String> names = new HashSet<>();
         names.add(MEMBERSHIP);
+        names.add(BOUND);
         Set<Class<?>> classes = new HashSet<>();
         classes.add(RuntimeMembershipPayload.class);
+        classes.add(RuntimeBoundPayload.class);
         for (RuntimeConstraintPayloadType type : this.types) {
             checkArgument(names.add(type.name()), "Duplicate runtime constraint payload type name: %s", type.name());
             checkArgument(classes.add(type.payloadClass()), "Duplicate runtime constraint payload type class: %s", type.payloadClass().getName());

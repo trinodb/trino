@@ -59,9 +59,13 @@ final class TestRuntimeConstraintRefinement
     void testHubPublishesEachTighterBound()
     {
         RuntimeConstraintHub hub = hub();
-        // nothing ever waits for a bound
+        // nothing ever waits for a bound, and consumers in other tasks learn it from an unrestricted value
         assertThat(hub.waitForInitialUnblock(CONSTRAINT_ID)).isDone();
-        CompletableFuture<RuntimeConstraintSnapshot> first = hub.waitForUpdate(CONSTRAINT_ID, 0);
+        RuntimeConstraintSnapshot unrestricted = hub.get(CONSTRAINT_ID);
+        assertThat(unrestricted.state()).isEqualTo(REFINING);
+        assertThat(unrestricted.payload().orElseThrow().isUnrestricted()).isTrue();
+        CompletableFuture<RuntimeConstraintSnapshot> first = hub.waitForUpdate(CONSTRAINT_ID, unrestricted.version());
+        assertThat(first).isNotDone();
 
         hub.acceptContributions(task(0), batch(0, 1, new TestingUpperBoundPayload(100)));
         RuntimeConstraintSnapshot refined = first.join();

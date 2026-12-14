@@ -48,6 +48,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -56,6 +57,7 @@ import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.sql.planner.runtimeconstraint.DistributedCompletionPolicy.EQUIVALENT_REPLICAS;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintNullMatchMode.ORDINARY;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.CLOSED;
@@ -86,6 +88,7 @@ public final class TaskRuntimeConstraintManager
     private long soundContributionVersion;
     private final Set<RuntimeConstraintRequest> runtimeConstraintWiringRequests = new HashSet<>();
     private final Map<RuntimeConstraintId, List<CompletableFuture<RuntimeConstraintSnapshot>>> waiters = new HashMap<>();
+    private final Map<RuntimeConstraintId, List<CompletableFuture<Void>>> soundProducerWaiters = new HashMap<>();
 
     private final List<RuntimeConstraintSubscriptions> subscriptionGraphs = new ArrayList<>();
     private long subscriptionRetainedBytes;
@@ -173,7 +176,7 @@ public final class TaskRuntimeConstraintManager
 
     public RuntimeConstraintSubscriptions createSubscriptions(RuntimeConstraintTransform.Context context, long maxRetainedBytesPerConstraint)
     {
-        RuntimeConstraintSubscriptions graph = new RuntimeConstraintSubscriptions(generation, maxRetainedBytesPerConstraint, context, this::reserveSubscriptionMemory, null);
+        RuntimeConstraintSubscriptions graph = new RuntimeConstraintSubscriptions(generation, maxRetainedBytesPerConstraint, context, this::reserveSubscriptionMemory, this::waitForSoundProducer);
         boolean finished;
         synchronized (this) {
             finished = consumerStateClosed;
@@ -185,6 +188,19 @@ public final class TaskRuntimeConstraintManager
             graph.close();
         }
         return graph;
+    }
+
+    /// Completes once a producer in this task derives the constraint with a kind whose every contribution is sound.
+    /// Nothing waits for such a constraint: its producer publishes a value only after it consumed input, possibly the
+    /// output of the very scan that would wait for it.
+    private synchronized CompletableFuture<Void> waitForSoundProducer(RuntimeConstraintId constraintId)
+    {
+        if (isSoundInTask(constraintId)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        soundProducerWaiters.computeIfAbsent(constraintId, _ -> new ArrayList<>()).add(future);
+        return future;
     }
 
     private synchronized boolean reserveSubscriptionMemory(long delta)
@@ -211,7 +227,13 @@ public final class TaskRuntimeConstraintManager
         }
     }
 
-    public synchronized void registerSource(RuntimeConstraintWiringReport.Source source)
+    public void registerSource(RuntimeConstraintWiringReport.Source source)
+    {
+        // the scans waiting for a sound producer are unblocked outside the lock
+        registerSourceLocked(source).forEach(future -> future.complete(null));
+    }
+
+    private synchronized List<CompletableFuture<Void>> registerSourceLocked(RuntimeConstraintWiringReport.Source source)
     {
         requireNonNull(source, "source is null");
         ProducerGroupId groupId = RuntimeConstraintHub.dynamicGroupId(source.sourceId());
@@ -239,6 +261,14 @@ public final class TaskRuntimeConstraintManager
         }
         checkArgument(previous == null || previous.equals(group), "runtime constraint source was registered with a different contract: %s", source.sourceId());
         producerBindings.putIfAbsent(bindingId, groupId);
+        if (!group.isSoundBeforeCompletion()) {
+            return ImmutableList.of();
+        }
+        return group.derivations().stream()
+                .map(derivation -> soundProducerWaiters.remove(derivation.constraintId()))
+                .filter(Objects::nonNull)
+                .flatMap(List::stream)
+                .collect(toImmutableList());
     }
 
     public void registerRuntimeConstraintWiring(Consumer<List<RuntimeConstraintRequest>> wiring)

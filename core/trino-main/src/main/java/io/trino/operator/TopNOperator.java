@@ -15,18 +15,25 @@ package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.operator.WorkProcessor.TransformationState;
 import io.trino.spi.Page;
+import io.trino.spi.connector.SortOrder;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperators;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.CollectedConstraint;
 
 import java.util.List;
 import java.util.Optional;
-import java.util.function.ObjIntConsumer;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static io.trino.operator.RuntimeConstraintRequest.topNConstraintId;
 import static io.trino.operator.WorkProcessorOperatorAdapter.createAdapterOperatorFactory;
+import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintKind.ORDERING_BOUND;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -40,22 +47,35 @@ public class TopNOperator
             PlanNodeId planNodeId,
             List<? extends Type> types,
             int n,
-            PageWithPositionComparator comparator,
-            Optional<DynamicFilterProducer> dynamicFilterProducer)
+            PageWithPositionComparator comparator)
     {
-        return createAdapterOperatorFactory(new Factory(operatorId, planNodeId, types, n, comparator, dynamicFilterProducer));
+        return createOperatorFactory(operatorId, planNodeId, types, n, comparator, Optional.empty());
+    }
+
+    public static OperatorFactory createOperatorFactory(
+            int operatorId,
+            PlanNodeId planNodeId,
+            List<? extends Type> types,
+            int n,
+            PageWithPositionComparator comparator,
+            Optional<RuntimeBoundProducer> runtimeBoundProducer)
+    {
+        return createAdapterOperatorFactory(new Factory(operatorId, planNodeId, types, n, comparator, runtimeBoundProducer));
     }
 
     /**
-     * The operator narrows the {@code dynamicFilter} with the value of {@code sortKeyChannel}, the first sort key,
-     * of the lowest ranked row it retains.
+     * The operators publish a bound on {@code sortKeyChannel}, the first sort key, as an {@code ORDERING_BOUND}
+     * runtime constraint on their input. See {@link TopNRuntimeBound}.
      */
-    public record DynamicFilterProducer(TopNDynamicFilter dynamicFilter, int sortKeyChannel)
+    public record RuntimeBoundProducer(int sortKeyChannel, Type sortKeyType, SortOrder sortOrder, TypeOperators typeOperators)
     {
-        public DynamicFilterProducer
+        public RuntimeBoundProducer
         {
-            requireNonNull(dynamicFilter, "dynamicFilter is null");
             checkArgument(sortKeyChannel >= 0, "sortKeyChannel is negative");
+            requireNonNull(sortKeyType, "sortKeyType is null");
+            checkArgument(TopNRuntimeBound.isSupportedType(sortKeyType), "Unsupported type: %s", sortKeyType);
+            requireNonNull(sortOrder, "sortOrder is null");
+            requireNonNull(typeOperators, "typeOperators is null");
         }
     }
 
@@ -67,8 +87,13 @@ public class TopNOperator
         private final List<Type> sourceTypes;
         private final int n;
         private final PageWithPositionComparator comparator;
-        private final Optional<DynamicFilterProducer> dynamicFilterProducer;
+        private final Optional<RuntimeBoundProducer> runtimeBoundProducer;
+        private final RuntimeConstraintId runtimeBoundId;
         private boolean closed;
+        @GuardedBy("this")
+        private boolean runtimeBoundRegistered;
+        @GuardedBy("this")
+        private TopNRuntimeBound runtimeBound;
 
         private Factory(
                 int operatorId,
@@ -76,14 +101,16 @@ public class TopNOperator
                 List<? extends Type> types,
                 int n,
                 PageWithPositionComparator comparator,
-                Optional<DynamicFilterProducer> dynamicFilterProducer)
+                Optional<RuntimeBoundProducer> runtimeBoundProducer)
         {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
             this.sourceTypes = ImmutableList.copyOf(requireNonNull(types, "types is null"));
             this.n = n;
             this.comparator = requireNonNull(comparator, "comparator is null");
-            this.dynamicFilterProducer = requireNonNull(dynamicFilterProducer, "dynamicFilterProducer is null");
+            this.runtimeBoundProducer = requireNonNull(runtimeBoundProducer, "runtimeBoundProducer is null")
+                    .filter(_ -> n > 0);
+            this.runtimeBoundId = topNConstraintId(planNodeId);
         }
 
         @Override
@@ -99,7 +126,45 @@ public class TopNOperator
                     sourceTypes,
                     n,
                     comparator,
-                    dynamicFilterProducer);
+                    runtimeBound(operatorContext));
+        }
+
+        private synchronized Optional<RuntimeBoundUpdater> runtimeBound(OperatorContext operatorContext)
+        {
+            if (!runtimeBoundRegistered) {
+                return Optional.empty();
+            }
+            RuntimeBoundProducer producer = runtimeBoundProducer.orElseThrow();
+            if (runtimeBound == null) {
+                TaskRuntimeConstraintManager manager = operatorContext.getDriverContext().getPipelineContext().getTaskContext().getRuntimeConstraintManager();
+                runtimeBound = new TopNRuntimeBound(
+                        producer.sortKeyType(),
+                        producer.sortOrder(),
+                        producer.typeOperators(),
+                        payload -> manager.addContribution(planNodeId, payload));
+            }
+            return Optional.of(new RuntimeBoundUpdater(runtimeBound, producer.sortKeyChannel()));
+        }
+
+        @Override
+        public List<RuntimeConstraintRequest> getInputRuntimeConstraints()
+        {
+            return runtimeBoundProducer
+                    .map(producer -> ImmutableList.of(new RuntimeConstraintRequest(runtimeBoundId, producer.sortKeyChannel())))
+                    .orElse(ImmutableList.of());
+        }
+
+        @Override
+        public synchronized void completeRuntimeConstraintWiring(RuntimeConstraintWiringContext context)
+        {
+            if (runtimeBoundRegistered || runtimeBoundProducer.isEmpty()) {
+                return;
+            }
+            context.registerSource(
+                    planNodeId,
+                    ImmutableList.of(new CollectedConstraint(runtimeBoundId, ORDERING_BOUND, EQUAL, false, 0)),
+                    ImmutableList.of(runtimeBoundProducer.get().sortKeyType()));
+            runtimeBoundRegistered = true;
         }
 
         @Override
@@ -129,7 +194,20 @@ public class TopNOperator
         @Override
         public Factory duplicate()
         {
-            return new Factory(operatorId, planNodeId, sourceTypes, n, comparator, dynamicFilterProducer);
+            return new Factory(operatorId, planNodeId, sourceTypes, n, comparator, runtimeBoundProducer);
+        }
+    }
+
+    private record RuntimeBoundUpdater(TopNRuntimeBound runtimeBound, int sortKeyChannel)
+    {
+        private RuntimeBoundUpdater
+        {
+            requireNonNull(runtimeBound, "runtimeBound is null");
+        }
+
+        public void update(Page page, int position)
+        {
+            runtimeBound.update(page.getBlock(sortKeyChannel), position);
         }
     }
 
@@ -141,7 +219,7 @@ public class TopNOperator
             List<Type> types,
             int n,
             PageWithPositionComparator comparator,
-            Optional<DynamicFilterProducer> dynamicFilterProducer)
+            Optional<RuntimeBoundUpdater> runtimeBound)
     {
         if (n == 0) {
             pages = WorkProcessor.of();
@@ -154,7 +232,7 @@ public class TopNOperator
                                     types,
                                     n,
                                     comparator),
-                            dynamicFilterProducer));
+                            runtimeBound));
         }
     }
 
@@ -168,13 +246,13 @@ public class TopNOperator
             implements WorkProcessor.Transformation<Page, Page>
     {
         private final TopNProcessor topNProcessor;
-        private final Optional<ObjIntConsumer<Page>> dynamicFilterUpdater;
+        private final Optional<RuntimeBoundUpdater> runtimeBound;
+        private boolean inputFinished;
 
-        private TopNPages(TopNProcessor topNProcessor, Optional<DynamicFilterProducer> dynamicFilterProducer)
+        private TopNPages(TopNProcessor topNProcessor, Optional<RuntimeBoundUpdater> runtimeBound)
         {
             this.topNProcessor = requireNonNull(topNProcessor, "topNProcessor is null");
-            this.dynamicFilterUpdater = dynamicFilterProducer.map(producer ->
-                    (page, position) -> producer.dynamicFilter().update(page.getBlock(producer.sortKeyChannel()), position));
+            this.runtimeBound = requireNonNull(runtimeBound, "runtimeBound is null");
         }
 
         @Override
@@ -182,8 +260,16 @@ public class TopNOperator
         {
             if (inputPage != null) {
                 topNProcessor.addInput(inputPage);
-                dynamicFilterUpdater.ifPresent(topNProcessor::consumeBoundaryRow);
+                runtimeBound.ifPresent(bound -> {
+                    topNProcessor.consumeBoundaryRow(bound::update);
+                    bound.runtimeBound().publishIfDue();
+                });
                 return TransformationState.needsMoreData();
+            }
+
+            if (!inputFinished) {
+                inputFinished = true;
+                runtimeBound.ifPresent(bound -> bound.runtimeBound().finish());
             }
 
             // no more input, return results
