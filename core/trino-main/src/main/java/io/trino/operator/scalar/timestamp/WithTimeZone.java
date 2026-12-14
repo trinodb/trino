@@ -32,10 +32,10 @@ import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static io.trino.type.DateTimes.getMicrosOfMilli;
+import static io.trino.type.DateTimes.localMillisToUtc;
 import static io.trino.type.DateTimes.scaleEpochMicrosToMillis;
 import static io.trino.util.DateTimeZoneIndex.getDateTimeZone;
 import static java.lang.String.format;
-import static org.joda.time.DateTimeZone.UTC;
 
 @ScalarFunction("with_timezone")
 public final class WithTimeZone
@@ -57,7 +57,7 @@ public final class WithTimeZone
         }
         DateTimeZone toDateTimeZone = getDateTimeZone(toTimeZoneKey);
         try {
-            return packDateTimeWithZone(UTC.getMillisKeepLocal(toDateTimeZone, scaleEpochMicrosToMillis(timestamp)), toTimeZoneKey);
+            return packDateTimeWithZone(localMillisToUtc(toDateTimeZone, scaleEpochMicrosToMillis(timestamp)), toTimeZoneKey);
         }
         catch (IllegalArgumentException e) {
             throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp out of range", e);
@@ -93,7 +93,7 @@ public final class WithTimeZone
         DateTimeZone toDateTimeZone = getDateTimeZone(toTimeZoneKey);
 
         long epochMillis = scaleEpochMicrosToMillis(epochMicros);
-        epochMillis = UTC.getMillisKeepLocal(toDateTimeZone, epochMillis);
+        epochMillis = localMillisToUtc(toDateTimeZone, epochMillis);
 
         int picosOfMilli = getMicrosOfMilli(epochMicros) * PICOSECONDS_PER_MICROSECOND + picosOfMicro;
         try {

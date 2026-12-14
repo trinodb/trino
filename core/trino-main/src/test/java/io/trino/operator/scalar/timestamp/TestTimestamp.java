@@ -2707,6 +2707,23 @@ public class TestTimestamp
     }
 
     @Test
+    public void testWithTimeZoneAmbiguousLocalTime()
+    {
+        assertThat(assertions.expression("to_unixtime(with_timezone(TIMESTAMP '2021-10-31 02:30:00.123', 'Europe/Warsaw'))")).isEqualTo(1635640200.123);
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '2021-10-31 02:30:00.123', 'Europe/Warsaw')")).matches("TIMESTAMP '2021-10-31 02:30:00.123 Europe/Warsaw'");
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '2021-10-31 02:30:00.123456', 'Europe/Warsaw')")).matches("TIMESTAMP '2021-10-31 02:30:00.123456 Europe/Warsaw'");
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '2021-10-31 02:30:00.123456789', 'Europe/Warsaw')")).matches("TIMESTAMP '2021-10-31 02:30:00.123456789 Europe/Warsaw'");
+
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '2021-11-07 01:30:00.123', 'America/New_York')")).matches("TIMESTAMP '2021-11-07 01:30:00.123 America/New_York'");
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '2021-11-07 01:30:00.123456', 'America/New_York')")).matches("TIMESTAMP '2021-11-07 01:30:00.123456 America/New_York'");
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '2021-11-07 01:30:00.123456789', 'America/New_York')")).matches("TIMESTAMP '2021-11-07 01:30:00.123456789 America/New_York'");
+
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '1994-01-31 20:00:00.123', 'Antarctica/Vostok')")).matches("TIMESTAMP '1994-01-31 20:00:00.123 Antarctica/Vostok'");
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '1994-01-31 20:00:00.123456', 'Antarctica/Vostok')")).matches("TIMESTAMP '1994-01-31 20:00:00.123456 Antarctica/Vostok'");
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '1994-01-31 20:00:00.123456789', 'Antarctica/Vostok')")).matches("TIMESTAMP '1994-01-31 20:00:00.123456789 Antarctica/Vostok'");
+    }
+
+    @Test
     public void testWithTimeZoneOutOfRange()
     {
         assertTrinoExceptionThrownBy(assertions.expression("with_timezone(TIMESTAMP '123001-05-01 12:34:56.123', 'America/Los_Angeles')")::evaluate)
