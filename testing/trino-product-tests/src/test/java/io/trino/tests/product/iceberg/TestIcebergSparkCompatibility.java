@@ -3245,10 +3245,17 @@ class TestIcebergSparkCompatibility
         QueryResult trinoResult = env.executeTrino(trinoSelect + trinoTableName);
         assertThat(trinoResult).containsOnly(row);
 
-        // After removing the name mapping, columns from migrated files should be null since they are missing the Iceberg Field IDs
+        // After removing the name mapping, columns from migrated files are null since they are missing the Iceberg Field IDs.
+        // Parquet is the exception: top-level fields are resolved by position, but nested struct fields are still null.
         env.executeSparkUpdate(format("ALTER TABLE %s UNSET TBLPROPERTIES ('schema.name-mapping.default')", sparkTableName));
-        assertThat(env.executeTrino(trinoSelect + trinoTableName)).containsOnly(row(null, null, null, null, null, null, null, null));
-        assertThat(env.executeTrino("SELECT * FROM " + trinoTableName)).containsOnly(row(null, null, null, null));
+        if (storageFormat == StorageFormat.PARQUET) {
+            assertThat(env.executeTrino(trinoSelect + trinoTableName)).containsOnly(row("Doc213", null, null, null, null, null, null, null));
+            assertThat(env.executeTrino("SELECT * FROM " + trinoTableName)).containsOnly(row("Doc213", null, null, null));
+        }
+        else {
+            assertThat(env.executeTrino(trinoSelect + trinoTableName)).containsOnly(row(null, null, null, null, null, null, null, null));
+            assertThat(env.executeTrino("SELECT * FROM " + trinoTableName)).containsOnly(row(null, null, null, null));
+        }
         assertThat(env.executeTrino("SELECT nested_struct.address.street_number, nested_struct.address.street_name FROM " + trinoTableName)).containsOnly(row(null, null));
     }
 
