@@ -163,6 +163,7 @@ public final class GeometryUtils
 
     /**
      * Returns the envelope expanded on every side by {@code distance} plus a margin that covers the rounding error of the distance between two points.
+     * The result has finite bounds, like the result of {@link #toFiniteEnvelope(Envelope)}.
      */
     public static Envelope expandByDistance(Envelope envelope, double distance)
     {
@@ -174,12 +175,43 @@ public final class GeometryUtils
                 max(finiteMagnitude(envelope.getMinX()), finiteMagnitude(envelope.getMaxX())),
                 max(finiteMagnitude(envelope.getMinY()), finiteMagnitude(envelope.getMaxY())));
         double expansion = min(distance + max(distance, largestOrdinate) * DISTANCE_ROUNDING_MARGIN, Double.MAX_VALUE);
-        // Finite bounds keep the envelope centre defined
         return new Envelope(
-                clamp(envelope.getMinX() - expansion, -Double.MAX_VALUE, Double.MAX_VALUE),
-                clamp(envelope.getMaxX() + expansion, -Double.MAX_VALUE, Double.MAX_VALUE),
-                clamp(envelope.getMinY() - expansion, -Double.MAX_VALUE, Double.MAX_VALUE),
-                clamp(envelope.getMaxY() + expansion, -Double.MAX_VALUE, Double.MAX_VALUE));
+                finiteLowerBound(envelope.getMinX() - expansion),
+                finiteUpperBound(envelope.getMaxX() + expansion),
+                finiteLowerBound(envelope.getMinY() - expansion),
+                finiteUpperBound(envelope.getMaxY() + expansion));
+    }
+
+    /**
+     * Returns the envelope with infinite bounds moved to {@code -Double.MAX_VALUE} or {@code Double.MAX_VALUE} and NaN bounds widened to the whole axis.
+     * Finite bounds keep the envelope centre defined, which an R-tree needs to order its entries.
+     */
+    public static Envelope toFiniteEnvelope(Envelope envelope)
+    {
+        if (Double.isFinite(envelope.getMinX()) && Double.isFinite(envelope.getMaxX()) && Double.isFinite(envelope.getMinY()) && Double.isFinite(envelope.getMaxY())) {
+            return envelope;
+        }
+        return new Envelope(
+                finiteLowerBound(envelope.getMinX()),
+                finiteUpperBound(envelope.getMaxX()),
+                finiteLowerBound(envelope.getMinY()),
+                finiteUpperBound(envelope.getMaxY()));
+    }
+
+    private static double finiteLowerBound(double bound)
+    {
+        if (Double.isNaN(bound)) {
+            return -Double.MAX_VALUE;
+        }
+        return clamp(bound, -Double.MAX_VALUE, Double.MAX_VALUE);
+    }
+
+    private static double finiteUpperBound(double bound)
+    {
+        if (Double.isNaN(bound)) {
+            return Double.MAX_VALUE;
+        }
+        return clamp(bound, -Double.MAX_VALUE, Double.MAX_VALUE);
     }
 
     // A non-finite ordinate has no rounding error to cover

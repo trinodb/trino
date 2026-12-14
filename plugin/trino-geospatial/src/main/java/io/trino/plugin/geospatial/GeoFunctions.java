@@ -103,6 +103,7 @@ import static io.trino.geospatial.GeometryUtils.jsonFromJtsGeometry;
 import static io.trino.geospatial.GeometryUtils.jtsGeometryFromJson;
 import static io.trino.geospatial.GeometryUtils.legacyLenientOverlay;
 import static io.trino.geospatial.GeometryUtils.normalizeSignedZeros;
+import static io.trino.geospatial.GeometryUtils.toFiniteEnvelope;
 import static io.trino.geospatial.serde.JtsGeometrySerde.hasZ;
 import static io.trino.geospatial.serde.JtsGeometrySerde.serializeWithoutSrid;
 import static io.trino.geospatial.serde.JtsGeometrySerde.validateAndGetSrid;
@@ -2175,13 +2176,15 @@ public final class GeoFunctions
 
     private static Block spatialPartitions(KdbTree kdbTree, Envelope envelope)
     {
+        // A NaN bound covers the whole axis
+        Envelope finiteEnvelope = toFiniteEnvelope(envelope);
         // The outermost partitions take geometries outside the tree extent
         Rectangle extent = kdbTree.getRoot().getExtent();
         Rectangle clampedEnvelope = new Rectangle(
-                extent.clampX(envelope.getMinX()),
-                extent.clampY(envelope.getMinY()),
-                extent.clampX(envelope.getMaxX()),
-                extent.clampY(envelope.getMaxY()));
+                extent.clampX(finiteEnvelope.getMinX()),
+                extent.clampY(finiteEnvelope.getMinY()),
+                extent.clampX(finiteEnvelope.getMaxX()),
+                extent.clampY(finiteEnvelope.getMaxY()));
 
         Map<Integer, Rectangle> partitions = kdbTree.findIntersectingLeaves(clampedEnvelope);
 

@@ -33,6 +33,7 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.geospatial.GeometryUtils.expandByDistance;
 import static io.trino.geospatial.GeometryUtils.normalizeSignedZeros;
+import static io.trino.geospatial.GeometryUtils.toFiniteEnvelope;
 import static io.trino.geospatial.serde.JtsGeometrySerde.deserialize;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
@@ -116,9 +117,12 @@ public class SpatialRTreeBuilder
             }
 
             Envelope geometryEnvelope = geometry.getEnvelopeInternal();
-            Envelope searchEnvelope = geometryEnvelope;
+            Envelope searchEnvelope;
             if (distanceJoin) {
                 searchEnvelope = expandByDistance(geometryEnvelope, radius);
+            }
+            else {
+                searchEnvelope = toFiniteEnvelope(geometryEnvelope);
             }
             GeometryWithPosition item = new GeometryWithPosition(geometry, geometryEnvelope, partition, startPosition + pagePosition);
             rtree.insert(searchEnvelope, item);
@@ -146,7 +150,7 @@ public class SpatialRTreeBuilder
     private static long computeItemSizeInBytes(Envelope searchEnvelope, GeometryWithPosition item)
     {
         long size = ITEM_BOUNDABLE_INSTANCE_SIZE + ITEM_LIST_ENTRY_SIZE + item.getEstimatedMemorySizeInBytes();
-        // A search envelope widened by a radius is a separate object
+        // A search envelope widened by a radius or made finite is a separate object
         if (searchEnvelope != item.getEnvelope()) {
             size += ENVELOPE_INSTANCE_SIZE;
         }
