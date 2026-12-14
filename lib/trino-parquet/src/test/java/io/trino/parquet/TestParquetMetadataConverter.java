@@ -270,4 +270,12 @@ class TestParquetMetadataConverter
         assertThat(statistics.isSetMin_value()).isFalse();
         assertThat(statistics.isSetMax_value()).isFalse();
     }
+
+    @Test
+    void testUnknownLogicalTypeIsIgnored()
+    {
+        // A union member this reader does not know deserializes to a LogicalType with no field set
+        assertThat(new LogicalType().getSetField()).isNull();
+        assertThat(getLogicalTypeAnnotation(new LogicalType())).isNull();
+    }
 }
