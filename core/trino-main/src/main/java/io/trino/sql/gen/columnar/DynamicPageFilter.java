@@ -22,8 +22,10 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.FloatingPointValueSet;
 import io.trino.spi.predicate.SortedRangeSet;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.optimizer.IrExpressionOptimizer;
@@ -49,6 +51,9 @@ import static java.util.Objects.requireNonNull;
 
 public final class DynamicPageFilter
 {
+    // Past 4 ranges, the range checks cost more than letting the extra rows of the span reach the join
+    private static final int MAX_RANGE_TERMS = 4;
+
     private final Session session;
     private final IrExpressionOptimizer irExpressionOptimizer;
     private final DomainTranslator domainTranslator;
@@ -137,6 +142,9 @@ public final class DynamicPageFilter
                     if (inSetEvaluator.isPresent()) {
                         return inSetEvaluator;
                     }
+                    if (rangeTermCount(domain) > MAX_RANGE_TERMS) {
+                        domain = domain.simplify(1);
+                    }
                     Expression expression = domainTranslator.toPredicate(getCharVarcharCoercion(session), domain, symbol.toSymbolReference());
                     // Run the expression derived from TupleDomain through IR optimizer to simplify predicates. E.g. SimplifyContinuousInValues
                     expression = irExpressionOptimizer.process(expression, session, symbolAllocator, ImmutableMap.of()).orElse(expression);
@@ -152,6 +160,21 @@ public final class DynamicPageFilter
             }
             return new DynamicFilterEvaluator(filterEvaluators, selectivityThreshold);
         };
+    }
+
+    // Single values share one in-list, while every other range is its own OR term
+    private static long rangeTermCount(Domain domain)
+    {
+        ValueSet values = domain.getValues();
+        if (values instanceof FloatingPointValueSet floatingPoint) {
+            values = floatingPoint.getOrderedValues();
+        }
+        if (!(values instanceof SortedRangeSet sortedRangeSet)) {
+            return 0;
+        }
+        return sortedRangeSet.getOrderedRanges().stream()
+                .filter(range -> !range.isSingleValue())
+                .count();
     }
 
     // Builds the filter from the values of a discrete set of non-null values, which is what an equi-join produces
