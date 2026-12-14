@@ -65,8 +65,11 @@ public final class DeltaLakeDatabricksUtilsJunit
             .build();
 
     private static final RetryPolicy<QueryResult> CONCURRENT_MODIFICATION_EXCEPTION_RETRY_POLICY = RetryPolicy.<QueryResult>builder()
-            .handleIf(throwable -> Throwables.getRootCause(throwable) instanceof ConcurrentModificationException)
-            .handleIf(throwable -> throwable.getMessage() != null && throwable.getMessage().contains("Table being modified concurrently"))
+            .handleIf(throwable -> Throwables.getCausalChain(throwable).stream().anyMatch(cause ->
+                    cause instanceof ConcurrentModificationException ||
+                            (cause.getMessage() != null &&
+                                    (cause.getMessage().contains("Table being modified concurrently") ||
+                                            cause.getMessage().contains("ConcurrentModificationException")))))
             .withBackoff(1, 10, ChronoUnit.SECONDS)
             .withMaxRetries(3)
             .onRetry(event -> log.warn(event.getLastException(), "Query failed on attempt %d, will retry.", event.getAttemptCount()))
@@ -115,6 +118,6 @@ public final class DeltaLakeDatabricksUtilsJunit
     public static QueryResult dropDeltaTableWithRetry(DeltaLakeDatabricksEnvironment env, String tableName)
     {
         return Failsafe.with(CONCURRENT_MODIFICATION_EXCEPTION_RETRY_POLICY)
-                .get(() -> env.executeDatabricksSql("DROP TABLE IF EXISTS " + tableName));
+                .get(() -> env.executeTrinoSql("DROP TABLE IF EXISTS delta." + tableName));
     }
 }
