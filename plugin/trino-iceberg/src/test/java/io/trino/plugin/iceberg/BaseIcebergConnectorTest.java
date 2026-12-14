@@ -164,6 +164,7 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.REMOTE;
@@ -5303,9 +5304,12 @@ public abstract class BaseIcebergConnectorTest
         assertQuery(session, "SELECT DISTINCT b FROM test_metadata_optimization WHERE b < 7", "VALUES (6)");
         assertQuery(session, "SELECT DISTINCT b FROM test_metadata_optimization WHERE c > 8", "VALUES (9)");
 
-        // Predicates on hidden columns are enforced by the split source, so the optimization must not apply
         assertQuery(session, "SELECT DISTINCT b, c FROM test_metadata_optimization WHERE \"$partition\".b = 6 AND \"$partition\".c = 7", "VALUES (6, 7)");
-        assertQuery(session, "SELECT DISTINCT b, c FROM test_metadata_optimization WHERE \"$path\" = (SELECT \"$path\" FROM test_metadata_optimization WHERE a = 5)", "VALUES (6, 7)");
+        assertQuery(session, "SELECT DISTINCT b, c FROM test_metadata_optimization WHERE \"$partition\" = ROW(9, 10)", "VALUES (9, 10)");
+        String path = (String) computeScalar("SELECT \"$path\" FROM test_metadata_optimization WHERE a = 5");
+        assertThat(query(session, "SELECT DISTINCT b, c FROM test_metadata_optimization WHERE \"$path\" = '" + path + "'"))
+                .hasPlan(anyTree(node(ValuesNode.class)))
+                .matches("VALUES (BIGINT '6', BIGINT '7')");
         assertQueryReturnsEmptyResult(session, "SELECT DISTINCT b, c FROM test_metadata_optimization WHERE \"$file_modified_time\" < TIMESTAMP '2000-01-01 00:00:00 UTC'");
 
         // Assert behavior after metadata delete
