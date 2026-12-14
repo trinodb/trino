@@ -64,6 +64,7 @@ import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
+import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
 import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.Logical.Operator.AND;
@@ -96,6 +97,8 @@ public class TestSpatialJoinPlanning
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution(new GeoPlugin());
     private static final ResolvedFunction RANDOM = FUNCTIONS.resolveFunction("random", fromTypes());
     private static final ResolvedFunction SPATIAL_PARTITIONS = FUNCTIONS.resolveFunction("spatial_partitions", fromTypes(KDB_TREE, GEOMETRY));
+    private static final ResolvedFunction SPATIAL_PARTITIONS_WITH_DISTANCE = FUNCTIONS.resolveFunction("spatial_partitions", fromTypes(KDB_TREE, GEOMETRY, DOUBLE));
+    private static final ResolvedFunction ST_DISTANCE = FUNCTIONS.resolveFunction("st_distance", fromTypes(GEOMETRY, GEOMETRY));
     private static final ResolvedFunction ST_CONTAINS = FUNCTIONS.resolveFunction("st_contains", fromTypes(GEOMETRY, GEOMETRY));
     private static final ResolvedFunction ST_INTERSECTS = FUNCTIONS.resolveFunction("st_intersects", fromTypes(GEOMETRY, GEOMETRY));
     private static final ResolvedFunction ST_WITHIN = FUNCTIONS.resolveFunction("st_within", fromTypes(GEOMETRY, GEOMETRY));
@@ -352,6 +355,32 @@ public class TestSpatialJoinPlanning
                                         project(ImmutableMap.of("partitions_b", expression(new Call(SPATIAL_PARTITIONS, ImmutableList.of(KDB_TREE_LITERAL, new Reference(GEOMETRY, "geometry_b"))))),
                                                 project(ImmutableMap.of("geometry_b", expression(new Call(ST_GEOMETRY_FROM_TEXT, ImmutableList.of(new Cast(new Reference(VARCHAR, "wkt_b"), VARCHAR))))),
                                                         tableScan("polygons", ImmutableMap.of("wkt_b", "wkt", "name_b", "name"))))))));
+    }
+
+    @Test
+    public void testDistributedDistanceJoin()
+    {
+        // The build side partitions by the radius, the probe side by a zero distance
+        assertDistributedPlan(
+                "SELECT b.name, a.name " +
+                        "FROM polygons a, polygons b " +
+                        "WHERE ST_Distance(ST_GeometryFromText(b.wkt), ST_GeometryFromText(a.wkt)) <= 3.1e0",
+                withSpatialPartitioning("default.kdb_tree"),
+                anyTree(
+                        spatialJoin(
+                                comparison(LESS_THAN_OR_EQUAL, new Call(ST_DISTANCE, ImmutableList.of(new Reference(GEOMETRY, "geometry_b"), new Reference(GEOMETRY, "geometry_a"))), new Constant(DOUBLE, 3.1)),
+                                Optional.of(KDB_TREE_JSON),
+                                Optional.empty(),
+                                anyTree(
+                                        unnest(
+                                                project(ImmutableMap.of("partitions_a", expression(new Call(SPATIAL_PARTITIONS_WITH_DISTANCE, ImmutableList.of(KDB_TREE_LITERAL, new Reference(GEOMETRY, "geometry_a"), new Constant(DOUBLE, 0.0))))),
+                                                        project(ImmutableMap.of("geometry_a", expression(new Call(ST_GEOMETRY_FROM_TEXT, ImmutableList.of(new Cast(new Reference(VARCHAR, "wkt_a"), VARCHAR))))),
+                                                                tableScan("polygons", ImmutableMap.of("wkt_a", "wkt", "name_a", "name")))))),
+                                anyTree(
+                                        unnest(
+                                                project(ImmutableMap.of("partitions_b", expression(new Call(SPATIAL_PARTITIONS_WITH_DISTANCE, ImmutableList.of(KDB_TREE_LITERAL, new Reference(GEOMETRY, "geometry_b"), new Constant(DOUBLE, 3.1))))),
+                                                        project(ImmutableMap.of("geometry_b", expression(new Call(ST_GEOMETRY_FROM_TEXT, ImmutableList.of(new Cast(new Reference(VARCHAR, "wkt_b"), VARCHAR))))),
+                                                                tableScan("polygons", ImmutableMap.of("wkt_b", "wkt", "name_b", "name")))))))));
     }
 
     @Test

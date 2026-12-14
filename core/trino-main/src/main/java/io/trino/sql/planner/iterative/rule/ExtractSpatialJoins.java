@@ -438,12 +438,15 @@ public class ExtractSpatialJoins
             leftPartitionSymbol = Optional.of(context.getSymbolAllocator().newSymbol("pid", INTEGER));
             rightPartitionSymbol = Optional.of(context.getSymbolAllocator().newSymbol("pid", INTEGER));
 
+            // Partitioning by a zero distance widens every probe by the rounding margin.
+            // The operator searches with a point probe alone, but still discards the duplicate when this sends the point to two partitions.
+            Optional<Expression> probeDistance = radius.map(_ -> new Constant(DOUBLE, 0.0));
             if (alignment > 0) {
-                newLeftNode = addPartitioningNodes(plannerContext, context, newLeftNode, leftPartitionSymbol.get(), kdbTree.get(), newFirstArgument, Optional.empty());
+                newLeftNode = addPartitioningNodes(plannerContext, context, newLeftNode, leftPartitionSymbol.get(), kdbTree.get(), newFirstArgument, probeDistance);
                 newRightNode = addPartitioningNodes(plannerContext, context, newRightNode, rightPartitionSymbol.get(), kdbTree.get(), newSecondArgument, radius);
             }
             else {
-                newLeftNode = addPartitioningNodes(plannerContext, context, newLeftNode, leftPartitionSymbol.get(), kdbTree.get(), newSecondArgument, Optional.empty());
+                newLeftNode = addPartitioningNodes(plannerContext, context, newLeftNode, leftPartitionSymbol.get(), kdbTree.get(), newSecondArgument, probeDistance);
                 newRightNode = addPartitioningNodes(plannerContext, context, newRightNode, rightPartitionSymbol.get(), kdbTree.get(), newFirstArgument, radius);
             }
         }
@@ -609,7 +612,7 @@ public class ExtractSpatialJoins
         return new ProjectNode(context.getIdAllocator().getNextId(), node, projections.build());
     }
 
-    private static PlanNode addPartitioningNodes(PlannerContext plannerContext, Context context, PlanNode node, Symbol partitionSymbol, KdbTree kdbTree, Expression geometry, Optional<Expression> radius)
+    private static PlanNode addPartitioningNodes(PlannerContext plannerContext, Context context, PlanNode node, Symbol partitionSymbol, KdbTree kdbTree, Expression geometry, Optional<Expression> distance)
     {
         Assignments.Builder projections = Assignments.builder();
         for (Symbol outputSymbol : node.getOutputSymbols()) {
@@ -622,7 +625,7 @@ public class ExtractSpatialJoins
                 .setName("spatial_partitions")
                 .addArgument(kdbTreeType, new Cast(new Constant(VARCHAR, KdbTreeUtils.toJson(kdbTree)), kdbTreeType))
                 .addArgument(geometryType, geometry);
-        radius.ifPresent(value -> spatialPartitionsCall.addArgument(DOUBLE, value));
+        distance.ifPresent(value -> spatialPartitionsCall.addArgument(DOUBLE, value));
         Call partitioningFunction = spatialPartitionsCall.build();
 
         Symbol partitionsSymbol = context.getSymbolAllocator().newSymbol(partitioningFunction);

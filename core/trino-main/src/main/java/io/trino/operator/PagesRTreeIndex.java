@@ -55,6 +55,7 @@ import static com.google.common.base.Verify.verifyNotNull;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.trino.geospatial.GeometryType.POINT;
 import static io.trino.geospatial.GeometryUtils.estimateMemorySize;
+import static io.trino.geospatial.GeometryUtils.expandByDistance;
 import static io.trino.geospatial.GeometryUtils.isProperRectangle;
 import static io.trino.geospatial.GeometryUtils.normalizeSignedZeros;
 import static io.trino.geospatial.GeometryUtils.toFiniteEnvelope;
@@ -71,6 +72,7 @@ import static io.trino.operator.SyntheticAddress.decodeSliceIndex;
 import static io.trino.operator.join.JoinUtils.channelsToPages;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
 
 public class PagesRTreeIndex
@@ -105,7 +107,8 @@ public class PagesRTreeIndex
     @Nullable
     private Geometry probeGeometry;
     private Envelope probeEnvelope;
-    // Search envelopes in the R-tree have finite bounds, so the probe meets them with finite bounds too
+    // The envelope the probe searches the R-tree with: finite like the build search envelopes,
+    // and widened by the rounding margin for a non-point distance probe
     private Envelope probeSearchEnvelope;
     private final Envelope pointProbeEnvelope = new Envelope();
     private boolean probeIsLocatablePolygon;
@@ -239,7 +242,7 @@ public class PagesRTreeIndex
         if (!setProbe(probeGeometryBlock.getSlice(probePosition))) {
             return EMPTY_ADDRESSES;
         }
-        probeSearchEnvelope = toFiniteEnvelope(probeEnvelope);
+        probeSearchEnvelope = computeProbeSearchEnvelope();
 
         matchingPositions.clear();
         queryRTree(rtreeRoot, probePartition);
@@ -288,6 +291,17 @@ public class PagesRTreeIndex
         return true;
     }
 
+    private Envelope computeProbeSearchEnvelope()
+    {
+        // The computed distance rounds in proportion to the ordinates of both geometries.
+        // A point probe within the radius lies inside the build search envelope, whose margin covers the point's ordinates,
+        // so only a non-point probe needs its own margin.
+        if (spatialPredicate.isDistance() && !probeIsPoint) {
+            return expandByDistance(probeEnvelope, 0);
+        }
+        return toFiniteEnvelope(probeEnvelope);
+    }
+
     private Geometry probeGeometry()
     {
         if (probeGeometry == null) {
@@ -326,8 +340,9 @@ public class PagesRTreeIndex
             if (probePartition != candidate.getPartition()) {
                 return;
             }
-            // A distance join assigns a build point to every partition within the radius, so it needs the reference point too
-            boolean inSinglePartition = probeIsPoint || (candidate.getGeometry() instanceof Point && !spatialPredicate.isDistance());
+            // A distance join assigns each geometry to every partition its search envelope reaches, so every pair needs the reference point.
+            // Partitioning widens even a point probe by the rounding margin, so it can reach two partitions.
+            boolean inSinglePartition = !spatialPredicate.isDistance() && (probeIsPoint || candidate.locatablePoint);
             if (!inSinglePartition && !testReferencePoint(searchEnvelope, probePartition)) {
                 return;
             }
@@ -411,16 +426,12 @@ public class PagesRTreeIndex
 
     private boolean testReferencePoint(Envelope searchEnvelope, int partition)
     {
-        Envelope intersection = searchEnvelope.intersection(probeSearchEnvelope);
-        if (intersection.isNull()) {
-            return false;
-        }
-
         Rectangle extent = partitions.get(partition);
 
-        // The outermost partitions take reference points outside the tree extent
-        double x = partitionsExtent.clampX(intersection.getMinX());
-        double y = partitionsExtent.clampY(intersection.getMinY());
+        // The reference point is the lower left corner of the intersection of the two search envelopes, which the R-tree query found to intersect.
+        // The outermost partitions take reference points outside the tree extent.
+        double x = partitionsExtent.clampX(max(searchEnvelope.getMinX(), probeSearchEnvelope.getMinX()));
+        double y = partitionsExtent.clampY(max(searchEnvelope.getMinY(), probeSearchEnvelope.getMinY()));
         return x >= extent.getXMin() && x < extent.getXMax() && y >= extent.getYMin() && y < extent.getYMax();
     }
 

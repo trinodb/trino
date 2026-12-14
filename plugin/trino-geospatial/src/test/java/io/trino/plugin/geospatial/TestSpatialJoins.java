@@ -399,6 +399,15 @@ public class TestSpatialJoins
                         "('right', 'build_left'), ('right', 'build_right'), ('middle', 'build_left'), ('middle', 'build_right')",
                 TestSpatialJoins::assertPartitionedSpatialJoin);
 
+        // probe points within the rounding margin of the split
+        assertQuery(
+                session,
+                "SELECT a.name, b.name FROM (VALUES (ST_Point(9.999999999995e0, 0), 'left'), (ST_Point(10.000000000005e0, 0), 'right')) AS a (geometry, name), " +
+                        "(VALUES (ST_Point(9.5e0, 0), 'build_left'), (ST_Point(10.5e0, 0), 'build_right')) AS b (geometry, name) " +
+                        "WHERE ST_Distance(a.geometry, b.geometry) <= 1e0",
+                "VALUES ('left', 'build_left'), ('left', 'build_right'), ('right', 'build_left'), ('right', 'build_right')",
+                TestSpatialJoins::assertPartitionedSpatialJoin);
+
         assertUpdate("DROP TABLE boundary_partitioning");
     }
 
@@ -420,6 +429,33 @@ public class TestSpatialJoins
                         "ON ST_Distance(a.location, b.location) <= 1000 AND ST_Distance(ST_Point(a.x, 0), ST_Point(b.x, 0)) <= 1",
                 "VALUES ('a_0', 'b_0'), ('a_1', 'b_1'), ('a_2', NULL)",
                 TestSpatialJoins::assertSpatialJoin);
+    }
+
+    @Test
+    public void testDistributedDistanceQueryRoundingWithLargeProbeOrdinates()
+    {
+        // The split lies between the line and the envelope of the point expanded by the radius
+        Rectangle below = new Rectangle(-1000, -10, 1000, -1.00000000000095e-9);
+        Rectangle above = new Rectangle(-1000, -1.00000000000095e-9, 1000, 10);
+        KdbTree kdbTree = new KdbTree(newInternal(below.merge(above), newLeaf(below, 0), newLeaf(above, 1)));
+        assertUpdate("CREATE TABLE rounding_partitioning AS SELECT CAST('%s' AS varchar) AS v".formatted(KdbTreeUtils.toJson(kdbTree).toStringUtf8()), 1);
+
+        Session session = Session.builder(getSession())
+                .setSystemProperty(SPATIAL_PARTITIONING_TABLE_NAME, "rounding_partitioning")
+                .build();
+
+        String line = "ST_LineString(ARRAY[ST_Point(-380.2613451072594e0, -8.33290765081936e-5), ST_Point(2.899014361901209e-14, -1.0000000000010001e-9)])";
+        assertQuery("SELECT ST_Distance(" + line + ", ST_Point(0, 0)) <= 1e-9", "VALUES true");
+        // The apart rows keep each side from being a single row, which turns the join into a projection
+        assertQuery(
+                session,
+                "SELECT a.name, b.name FROM (VALUES (" + line + ", 'line'), (ST_Point(0, 5), 'apart')) AS a (geometry, name), " +
+                        "(VALUES (ST_Point(0, 0), 'point'), (ST_Point(500, 5), 'apart')) AS b (geometry, name) " +
+                        "WHERE ST_Distance(a.geometry, b.geometry) <= 1e-9",
+                "VALUES ('line', 'point')",
+                TestSpatialJoins::assertPartitionedSpatialJoin);
+
+        assertUpdate("DROP TABLE rounding_partitioning");
     }
 
     @Test
