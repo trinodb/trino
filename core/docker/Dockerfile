@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+# Allows building the final stage on a prebuilt base image (see core/docker/build.sh)
+ARG RUNTIME_BASE=base
+
 FROM ghcr.io/airlift/jvmkill:latest AS jvmkill
 
 # Download and extract JDK using a build platform to avoid tar extract issue while running in qemu
@@ -47,9 +50,8 @@ RUN \
 # retains bash and coreutils (required by the launcher wrapper script and by health-check),
 # libstdc++ (required by snappy and duckdb) and zlib. Note this image publishes amd64 and arm64
 # only -- there is no ppc64le.
-FROM registry.access.redhat.com/hi/core-runtime:latest
+FROM registry.access.redhat.com/hi/core-runtime:latest AS base
 ARG JDK_VERSION
-ARG ARCH
 ENV JAVA_HOME="/usr/lib/jvm/${JDK_VERSION}"
 ENV PATH=$PATH:$JAVA_HOME/bin
 ENV LANG=C.UTF-8
@@ -67,14 +69,17 @@ RUN \
     set -xeu && \
     echo 'trino:x:1000:1000::/home/trino:/bin/bash' >> /etc/passwd && \
     echo 'trino:x:1000:' >> /etc/group && \
-    mkdir -p /home/trino /usr/lib/trino /data/trino && \
+    mkdir -p /home/trino /usr/lib/trino/bin /data/trino && \
     chown -R "trino:trino" /home/trino /usr/lib/trino /data/trino
 
+COPY --chown=trino:trino --from=jvmkill /libjvmkill.so /usr/lib/trino/bin/
+
+FROM ${RUNTIME_BASE}
+ARG ARCH
 COPY --chown=trino:trino trino-cli.jar /usr/bin/trino
 COPY --chown=trino:trino --exclude=bin/darwin-* --exclude=bin/linux-* trino-server /usr/lib/trino
 COPY --chown=trino:trino trino-server/bin/linux-${ARCH} /usr/lib/trino/bin/linux-${ARCH}
 COPY --chown=trino:trino default/etc /etc/trino
-COPY --chown=trino:trino --from=jvmkill /libjvmkill.so /usr/lib/trino/bin
 
 EXPOSE 8080
 USER trino:trino
