@@ -54,6 +54,7 @@ import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.OutputNode;
+import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.TableWriterNode;
 import io.trino.sql.planner.plan.ValuesNode;
@@ -5505,6 +5506,19 @@ public abstract class BaseIcebergConnectorTest
                 .matches("VALUES BIGINT '1'");
 
         assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    public void testRemoveRedundantAtTimeZone()
+    {
+        try (TestTable table = newTrinoTable("test_at_timezone_", "AS SELECT TIMESTAMP '2020-05-01 12:34:56.123456 Europe/Warsaw' ts")) {
+            assertThat(query("SELECT at_timezone(ts, 'UTC') FROM " + table.getName()))
+                    .isFullyPushedDown();
+            assertThat(query("SELECT ts AT TIME ZONE 'UTC' FROM " + table.getName()))
+                    .isFullyPushedDown();
+            assertThat(query("SELECT at_timezone(ts, 'Europe/Warsaw') FROM " + table.getName()))
+                    .isNotFullyPushedDown(ProjectNode.class);
+        }
     }
 
     @Test
