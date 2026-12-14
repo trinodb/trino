@@ -123,7 +123,7 @@ public class TestExtractSpatialLeftJoin
                             p.values(a),
                             p.values(b),
                             comparison(
-                                    ComparisonOperator.GREATER_THAN,
+                                    ComparisonOperator.LESS_THAN,
                                     sphericalDistanceCall(a.toSymbolReference(), b.toSymbolReference()),
                                     new Constant(DOUBLE, 5.0)));
                 })
@@ -138,7 +138,7 @@ public class TestExtractSpatialLeftJoin
                             p.values(wkt),
                             p.values(point),
                             comparison(
-                                    ComparisonOperator.GREATER_THAN,
+                                    ComparisonOperator.LESS_THAN,
                                     sphericalDistanceCall(toSphericalGeographyCall(wkt), point.toSymbolReference()),
                                     new Constant(DOUBLE, 5.0)));
                 })
