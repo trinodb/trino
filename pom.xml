@@ -5,7 +5,7 @@
     <parent>
         <groupId>io.airlift</groupId>
         <artifactId>airbase</artifactId>
-        <version>430</version>
+        <version>433</version>
     </parent>
 
     <groupId>io.trino</groupId>
@@ -657,12 +657,6 @@
                 <groupId>io.airlift</groupId>
                 <artifactId>junit-extensions</artifactId>
                 <version>2</version>
-            </dependency>
-
-            <dependency>
-                <groupId>io.airlift</groupId>
-                <artifactId>units</artifactId>
-                <version>1.14</version>
             </dependency>
 
             <dependency>
