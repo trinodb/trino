@@ -947,6 +947,7 @@ jobs:
         run: |
           .github/bin/build-pt-matrix.py --test
           .github/bin/build-pt-image.py --test
+          .github/bin/warmup-databricks.py --test
       - name: Determine changed Maven modules
         id: changed-modules
         if: >-
@@ -1022,6 +1023,13 @@ jobs:
           fi
           echo "PT matrix: $(jq '.' matrix.json)"
           echo "matrix=$(jq -c '.' matrix.json)" >> $GITHUB_OUTPUT
+      - name: Warm up Databricks clusters
+        if: steps.set-matrix.outputs.matrix != '{}'
+        env:
+          DATABRICKS_154_JDBC_URL: ${{ vars.DATABRICKS_154_JDBC_URL }}
+          DATABRICKS_18_JDBC_URL: ${{ vars.DATABRICKS_18_JDBC_URL }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+        run: .github/bin/warmup-databricks.py --matrix matrix.json || true
       # Base image staleness bound: changes to Dockerfile, build scripts, or corretto.release
       # invalidate the cache immediately; floating :latest upstream images refresh at least weekly
       # (at most 7 days stale via the UTC ISO week in the cache key).
