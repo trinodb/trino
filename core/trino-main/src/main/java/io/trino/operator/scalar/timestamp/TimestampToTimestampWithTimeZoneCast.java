@@ -33,6 +33,7 @@ import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.round;
 import static io.trino.spi.type.Timestamps.roundDiv;
 import static io.trino.type.DateTimes.getMicrosOfMilli;
+import static io.trino.type.DateTimes.localMillisToUtc;
 import static io.trino.type.DateTimes.rescale;
 import static io.trino.type.DateTimes.roundToNearest;
 import static io.trino.type.DateTimes.scaleEpochMicrosToMillis;
@@ -134,7 +135,7 @@ public final class TimestampToTimestampWithTimeZoneCast
         // This cast does treat TIMESTAMP as wall time in session TZ. This means that in order to get
         // its UTC representation we need to shift the value by the offset of TZ.
         DateTimeZone zone = getDateTimeZone(session.getTimeZoneKey());
-        epochMillis = zone.convertLocalToUTC(epochMillis, false);
+        epochMillis = localMillisToUtc(zone, epochMillis);
 
         try {
             return packDateTimeWithZone(epochMillis, session.getTimeZoneKey());
@@ -149,7 +150,7 @@ public final class TimestampToTimestampWithTimeZoneCast
         // This cast does treat TIMESTAMP as wall time in session TZ. This means that in order to get
         // its UTC representation we need to shift the value by the offset of TZ.
         DateTimeZone zone = getDateTimeZone(session.getTimeZoneKey());
-        long epochMillis = zone.convertLocalToUTC(scaleEpochMicrosToMillis(epochMicros), false);
+        long epochMillis = localMillisToUtc(zone, scaleEpochMicrosToMillis(epochMicros));
 
         int picoOfMilliFraction = getMicrosOfMilli(epochMicros) * PICOSECONDS_PER_MICROSECOND + picoOfMicroFraction;
         try {
