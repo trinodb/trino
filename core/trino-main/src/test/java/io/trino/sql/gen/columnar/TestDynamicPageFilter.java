@@ -63,6 +63,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.block.BlockAssertions.createBlockOfReals;
+import static io.trino.block.BlockAssertions.createDoubleSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRowBlock;
@@ -192,6 +193,60 @@ public class TestDynamicPageFilter
                 TupleDomain.withColumnDomains(ImmutableMap.of(column, Domain.notNull(INTEGER))),
                 ImmutableMap.of(column, 0));
         verifySelectedPositions(filterPage(page, filterEvaluator), new int[] {0, 1, 3});
+    }
+
+    @Test
+    public void testManyRangesCollapseToSpan()
+    {
+        SourcePage page = SourcePage.create(new Page(createLongSequenceBlock(0, 100)));
+
+        FilterEvaluator filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, Domain.create(ranges(4), false))),
+                ImmutableMap.of(COLUMN, 0));
+        verifySelectedPositions(
+                filterPage(page, filterEvaluator),
+                IntStream.range(0, 70).filter(position -> (position / 10) % 2 == 0).toArray());
+
+        filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, Domain.create(ranges(5), false))),
+                ImmutableMap.of(COLUMN, 0));
+        verifySelectedPositions(filterPage(page, filterEvaluator), IntStream.range(0, 90).toArray());
+
+        // Single values share one in-list, so they do not count as ranges
+        filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, Domain.create(ranges(4).union(ValueSet.of(BIGINT, 91L, 93L, 95L)), false))),
+                ImmutableMap.of(COLUMN, 0));
+        verifySelectedPositions(
+                filterPage(page, filterEvaluator),
+                IntStream.concat(IntStream.range(0, 70).filter(position -> (position / 10) % 2 == 0), IntStream.of(91, 93, 95)).toArray());
+
+        SourcePage doublePage = SourcePage.create(new Page(createDoubleSequenceBlock(0, 100)));
+        ValueSet doubleRanges = ValueSet.ofRanges(IntStream.range(0, 5)
+                .mapToObj(index -> Range.range(DOUBLE, index * 20.0, true, index * 20.0 + 10, false))
+                .collect(toImmutableList()));
+        filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, Domain.create(doubleRanges, false))),
+                ImmutableMap.of(COLUMN, 0));
+        verifySelectedPositions(filterPage(doublePage, filterEvaluator), IntStream.range(0, 90).toArray());
+
+        // A span unbounded on both ends keeps only the null handling of the domain
+        SourcePage nullablePage = SourcePage.create(new Page(createLongsBlock(-5L, null, 15L, 85L, null)));
+        ValueSet unboundedRanges = ranges(5).union(ValueSet.ofRanges(Range.lessThan(BIGINT, -10L), Range.greaterThan(BIGINT, 100L)));
+        filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, Domain.create(unboundedRanges, false))),
+                ImmutableMap.of(COLUMN, 0));
+        verifySelectedPositions(filterPage(nullablePage, filterEvaluator), new int[] {0, 2, 3});
+        filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, Domain.create(unboundedRanges, true))),
+                ImmutableMap.of(COLUMN, 0));
+        verifySelectedPositions(filterPage(nullablePage, filterEvaluator), 5);
+    }
+
+    private static ValueSet ranges(int count)
+    {
+        return ValueSet.ofRanges(IntStream.range(0, count)
+                .mapToObj(index -> Range.range(BIGINT, index * 20L, true, index * 20L + 10, false))
+                .collect(toImmutableList()));
     }
 
     @Test

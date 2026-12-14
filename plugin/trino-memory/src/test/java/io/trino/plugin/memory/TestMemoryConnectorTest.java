@@ -317,6 +317,24 @@ public class TestMemoryConnectorTest
     }
 
     @Test
+    public void testJoinDynamicFilteringLegacyVarcharToCharCoercionManyRanges()
+    {
+        try (TestTable probe = newTrinoTable("legacy_ranges_probe", "AS SELECT CAST(lpad(CAST(orderkey AS varchar), 7, '0') AS varchar(10)) v FROM lineitem");
+                TestTable build = newTrinoTable("legacy_ranges_build", "AS SELECT CAST(lpad(CAST(orderkey AS varchar), 7, '0') AS char(7)) c FROM orders WHERE orderkey BETWEEN 1000 AND 2000 AND orderkey % 10 = 0")) {
+            Session legacyCoercion = Session.builder(noJoinReordering(BROADCAST))
+                    .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
+                    .build();
+            // Probe rows within the span of the build values pass the filter
+            assertDynamicFiltering(
+                    "SELECT * FROM %s p JOIN %s b ON p.v = b.c".formatted(probe.getName(), build.getName()),
+                    legacyCoercion,
+                    91,
+                    970,
+                    25);
+        }
+    }
+
+    @Test
     @Timeout(60)
     public void testJoinLargeBuildSideDynamicFilteringCharVarcharCoercion()
     {
