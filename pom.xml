@@ -221,6 +221,8 @@
         Since 1.1.0, the default behaviour for such conflicts changed from overwriting the artifact to failing the build.
         -->
         <provisio.fallbackTargetFileNameMode>GA</provisio.fallbackTargetFileNameMode>
+        <!-- CI-only flag for build-pt: skips test compilation (except trino-product-tests) and test-helper module compilation -->
+        <trino.ci.pt-build>false</trino.ci.pt-build>
         <!-- Enabled by the gib profile, see the gitflow-incremental-builder plugin declaration below. -->
         <gib-extension.enabled>false</gib-extension.enabled>
     </properties>
@@ -2705,6 +2707,45 @@
     </build>
 
     <profiles>
+        <!-- CI-only profile for build-pt. Skips default test compilation (except trino-product-tests,
+             which re-enables it in product-test-distribution) and creates empty JAR stubs so Maven
+             reactor test-scope dependency resolution succeeds on a clean local repository. -->
+        <profile>
+            <id>ci-pt-build</id>
+            <activation>
+                <property>
+                    <name>trino.ci.pt-build</name>
+                    <value>true</value>
+                </property>
+            </activation>
+            <properties>
+                <trino.ci.pt-build>true</trino.ci.pt-build>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-compiler-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>default-testCompile</id>
+                                <configuration>
+                                    <skip>true</skip>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-jar-plugin</artifactId>
+                        <configuration>
+                            <skipIfEmpty>false</skipIfEmpty>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
         <profile>
             <id>errorprone-compiler</id>
             <build>

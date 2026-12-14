@@ -141,9 +141,26 @@
 
     <build>
         <plugins>
+            <!-- Compiles against trino-testing, which ci-pt-build skips -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>default-compile</id>
+                        <configuration>
+                            <skipMain>${trino.ci.pt-build}</skipMain>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
             <plugin>
                 <groupId>io.airlift</groupId>
                 <artifactId>provisio-maven-plugin</artifactId>
+                <configuration>
+                    <skipProvision>${trino.ci.pt-build}</skipProvision>
+                </configuration>
                 <executions>
                     <execution>
                         <goals>
