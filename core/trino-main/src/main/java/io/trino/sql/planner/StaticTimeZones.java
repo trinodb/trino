@@ -15,6 +15,7 @@ package io.trino.sql.planner;
 
 import io.airlift.slice.Slice;
 import io.trino.Session;
+import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.spi.function.FunctionKind;
 import io.trino.spi.type.ArrayType;
@@ -48,6 +49,17 @@ import io.trino.sql.ir.NodeRef;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.Row;
 import io.trino.sql.ir.WhenClause;
+import io.trino.sql.planner.plan.AggregationNode;
+import io.trino.sql.planner.plan.ExchangeNode;
+import io.trino.sql.planner.plan.GroupIdNode;
+import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.PlanVisitor;
+import io.trino.sql.planner.plan.ProjectNode;
+import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.sql.planner.plan.UnionNode;
+import io.trino.sql.planner.plan.UnnestNode;
+import io.trino.sql.planner.plan.ValuesNode;
+import io.trino.sql.planner.plan.WindowNode;
 import io.trino.type.IntervalDayTimeType;
 import io.trino.type.IntervalYearMonthType;
 
@@ -57,10 +69,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
 
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
 import static io.trino.operator.scalar.timestamptz.CurrentTimestamp.CURRENT_TIMESTAMP_FUNCTION_NAME;
+import static io.trino.spi.function.FunctionKind.AGGREGATE;
 import static io.trino.spi.function.FunctionKind.SCALAR;
+import static io.trino.spi.function.FunctionKind.WINDOW;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateTimeEncoding.unpackZoneKey;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -70,9 +85,14 @@ import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTim
 import static io.trino.spi.type.TypeUtils.containsTimestampWithTimeZone;
 import static java.util.Objects.requireNonNull;
 
-/// Zones of `timestamp with time zone` values that are known at planning time. An expression has a
-/// known zone when every `timestamp with time zone` value it produces, nested in a row, array or map
-/// or not, is in that zone. Many functions produce the session zone or a zone given as a constant.
+/// Zones of `timestamp with time zone` values that are known at planning time. An expression or an
+/// output symbol of a plan node has a known zone when every `timestamp with time zone` value it
+/// carries, nested in a row, array or map or not, is in that zone. This holds for many such values:
+/// connectors read them in a declared zone (see [io.trino.spi.connector.ColumnMetadata#getTimeZone]),
+/// and many functions produce the session zone or a zone given as a constant.
+///
+/// A zone is of a symbol as a given plan node outputs it, as a symbol can be defined more than once:
+/// delete and merge plans define the columns of the target table again.
 ///
 /// A row whose fields are in different zones has an unknown zone, and so do the fields taken out of it.
 ///
@@ -85,6 +105,17 @@ public final class StaticTimeZones
     private static final Zone NONE = new Zone.None();
     private static final Zone UNKNOWN = new Zone.Unknown();
 
+    /// Zone of the values of `symbol` as `node` outputs it, with `sourceZones` giving the zones of
+    /// the outputs of the sources of `node`. `sourceZones` is called only for the sources and symbols
+    /// that define the values.
+    public static Zone outputZone(Session session, Metadata metadata, PlanNode node, Symbol symbol, StaticTimeZoneProvider sourceZones)
+    {
+        if (!containsTimestampWithTimeZone(symbol.type())) {
+            return NONE;
+        }
+        return node.accept(new Visitor(session, metadata, sourceZones), symbol);
+    }
+
     /// Zones of `expression` and of each of its subexpressions, given the zones of the symbols it
     /// references. `inputZones` is called only for symbols holding `timestamp with time zone` values.
     public static Map<NodeRef<Expression>, Zone> derive(Session session, Expression expression, Function<Symbol, Zone> inputZones)
@@ -92,6 +123,140 @@ public final class StaticTimeZones
         ExpressionVisitor visitor = new ExpressionVisitor(session);
         visitor.process(expression, inputZones);
         return visitor.zones;
+    }
+
+    /// Derives the zone of an output of a plan node from the nodes that define it
+    private static final class Visitor
+            extends PlanVisitor<Zone, Symbol>
+    {
+        private final Session session;
+        private final Metadata metadata;
+        private final StaticTimeZoneProvider sourceZones;
+
+        public Visitor(Session session, Metadata metadata, StaticTimeZoneProvider sourceZones)
+        {
+            this.session = requireNonNull(session, "session is null");
+            this.metadata = requireNonNull(metadata, "metadata is null");
+            this.sourceZones = requireNonNull(sourceZones, "sourceZones is null");
+        }
+
+        /// Zone of `symbol` as `source` outputs it, for a symbol that `source` must output
+        private Zone sourceZone(PlanNode source, Symbol symbol)
+        {
+            checkState(source.getOutputSymbols().contains(symbol), "Symbol %s is not an output of the source", symbol);
+            return sourceZones.getZone(source, symbol);
+        }
+
+        private Zone zone(Expression expression, PlanNode source)
+        {
+            return new ExpressionVisitor(session).process(expression, symbol -> sourceZone(source, symbol));
+        }
+
+        private List<Zone> zones(List<Expression> expressions, PlanNode source)
+        {
+            return expressions.stream()
+                    .map(expression -> zone(expression, source))
+                    .collect(toImmutableList());
+        }
+
+        /// A node not handled below passes on the outputs of its sources it outputs, and defines the others
+        @Override
+        protected Zone visitPlan(PlanNode node, Symbol symbol)
+        {
+            List<PlanNode> sources = node.getSources().stream()
+                    .filter(source -> source.getOutputSymbols().contains(symbol))
+                    .collect(toImmutableList());
+            if (sources.isEmpty()) {
+                return UNKNOWN;
+            }
+            return sources.stream()
+                    .map(source -> sourceZones.getZone(source, symbol))
+                    .reduce(NONE, Zone::merge);
+        }
+
+        @Override
+        public Zone visitTableScan(TableScanNode node, Symbol symbol)
+        {
+            return Zone.of(metadata.getColumnMetadata(session, node.getTable(), node.getAssignments().get(symbol)).getTimeZone());
+        }
+
+        @Override
+        public Zone visitValues(ValuesNode node, Symbol symbol)
+        {
+            int index = node.getOutputSymbols().indexOf(symbol);
+            Zone zone = NONE;
+            for (Expression expression : node.getRows().orElseThrow()) {
+                if (!(expression instanceof Row row)) {
+                    return UNKNOWN;
+                }
+                zone = zone.merge(new ExpressionVisitor(session).process(row.items().get(index), _ -> UNKNOWN));
+            }
+            return zone;
+        }
+
+        @Override
+        public Zone visitProject(ProjectNode node, Symbol symbol)
+        {
+            return zone(node.getAssignments().get(symbol), node.getSource());
+        }
+
+        @Override
+        public Zone visitExchange(ExchangeNode node, Symbol symbol)
+        {
+            int index = node.getOutputSymbols().indexOf(symbol);
+            Zone zone = NONE;
+            for (int source = 0; source < node.getSources().size(); source++) {
+                zone = zone.merge(sourceZone(node.getSources().get(source), node.getInputs().get(source).get(index)));
+            }
+            return zone;
+        }
+
+        @Override
+        public Zone visitUnion(UnionNode node, Symbol symbol)
+        {
+            List<Symbol> inputs = node.getSymbolMapping().get(symbol);
+            Zone zone = NONE;
+            for (int source = 0; source < node.getSources().size(); source++) {
+                zone = zone.merge(sourceZone(node.getSources().get(source), inputs.get(source)));
+            }
+            return zone;
+        }
+
+        @Override
+        public Zone visitAggregation(AggregationNode node, Symbol symbol)
+        {
+            AggregationNode.Aggregation aggregation = node.getAggregations().get(symbol);
+            if (aggregation == null) {
+                return sourceZone(node.getSource(), symbol);
+            }
+            return functionZone(session, aggregation.getResolvedFunction(), aggregation.getArguments(), zones(aggregation.getArguments(), node.getSource()));
+        }
+
+        @Override
+        public Zone visitWindow(WindowNode node, Symbol symbol)
+        {
+            WindowNode.Function function = node.getWindowFunctions().get(symbol);
+            if (function == null) {
+                return sourceZone(node.getSource(), symbol);
+            }
+            return functionZone(session, function.getResolvedFunction(), function.getArguments(), zones(function.getArguments(), node.getSource()));
+        }
+
+        @Override
+        public Zone visitUnnest(UnnestNode node, Symbol symbol)
+        {
+            return node.getMappings().stream()
+                    .filter(mapping -> mapping.getOutputs().contains(symbol))
+                    .map(mapping -> sourceZone(node.getSource(), mapping.getInput()))
+                    .findFirst()
+                    .orElseGet(() -> visitPlan(node, symbol));
+        }
+
+        @Override
+        public Zone visitGroupId(GroupIdNode node, Symbol symbol)
+        {
+            return sourceZone(node.getSource(), node.getGroupingColumns().getOrDefault(symbol, symbol));
+        }
     }
 
     /// Derives the zone of an expression and of each of its subexpressions from the zones of the symbols they reference
@@ -422,6 +587,86 @@ public final class StaticTimeZones
                         && mapType.getKeyType().equals(keysType.getElementType())
                         && mapType.getValueType().equals(valuesType.getElementType())) {
                     yield argumentZones.get(0).merge(argumentZones.get(1));
+                }
+                yield UNKNOWN;
+            }
+            // The argument of an aggregation step after the first is the state the earlier step passed
+            // on, which for `min_by(x, y)` holds `y` too, so an aggregation takes the zone of all its
+            // arguments
+            case "min", "max" -> {
+                if (kind == AGGREGATE && argumentTypes.size() == 1 && returnType.equals(argumentTypes.get(0))) {
+                    yield merge(argumentZones);
+                }
+                // `min(x, n)` returns the `n` smallest values of `x`
+                if (kind == AGGREGATE
+                        && argumentTypes.size() == 2
+                        && argumentTypes.get(1) == BIGINT
+                        && returnType.equals(new ArrayType(argumentTypes.get(0)))) {
+                    yield merge(argumentZones);
+                }
+                yield UNKNOWN;
+            }
+            // `min_by(x, y)` returns the value of `x` for the smallest `y`, and `min_by(x, y, n)` the values for the `n` smallest
+            case "min_by", "max_by" -> {
+                if (kind == AGGREGATE && argumentTypes.size() == 2 && returnType.equals(argumentTypes.get(0))) {
+                    yield merge(argumentZones);
+                }
+                if (kind == AGGREGATE
+                        && argumentTypes.size() == 3
+                        && argumentTypes.get(2) == BIGINT
+                        && returnType.equals(new ArrayType(argumentTypes.get(0)))) {
+                    yield merge(argumentZones);
+                }
+                yield UNKNOWN;
+            }
+            case "arbitrary", "any_value" -> {
+                if (kind == AGGREGATE && argumentTypes.size() == 1 && returnType.equals(argumentTypes.get(0))) {
+                    yield merge(argumentZones);
+                }
+                yield UNKNOWN;
+            }
+            case "array_agg" -> {
+                if (kind == AGGREGATE && argumentTypes.size() == 1 && returnType.equals(new ArrayType(argumentTypes.get(0)))) {
+                    yield merge(argumentZones);
+                }
+                yield UNKNOWN;
+            }
+            case "map_agg" -> {
+                if (kind == AGGREGATE
+                        && argumentTypes.size() == 2
+                        && returnType instanceof MapType mapType
+                        && mapType.getKeyType().equals(argumentTypes.get(0))
+                        && mapType.getValueType().equals(argumentTypes.get(1))) {
+                    yield merge(argumentZones);
+                }
+                yield UNKNOWN;
+            }
+            case "first_value", "last_value" -> {
+                if (kind == WINDOW && argumentTypes.size() == 1 && returnType.equals(argumentTypes.get(0))) {
+                    yield argumentZones.get(0);
+                }
+                yield UNKNOWN;
+            }
+            case "nth_value" -> {
+                if (kind == WINDOW && argumentTypes.size() == 2 && argumentTypes.get(1) == BIGINT && returnType.equals(argumentTypes.get(0))) {
+                    yield argumentZones.get(0);
+                }
+                yield UNKNOWN;
+            }
+            // `lag(x, offset, default)` returns `x` from another row, or `default` when there is no such row
+            case "lag", "lead" -> {
+                if (kind == WINDOW && argumentTypes.size() == 1 && returnType.equals(argumentTypes.get(0))) {
+                    yield argumentZones.get(0);
+                }
+                if (kind == WINDOW && argumentTypes.size() == 2 && argumentTypes.get(1) == BIGINT && returnType.equals(argumentTypes.get(0))) {
+                    yield argumentZones.get(0);
+                }
+                if (kind == WINDOW
+                        && argumentTypes.size() == 3
+                        && argumentTypes.get(1) == BIGINT
+                        && argumentTypes.get(2).equals(argumentTypes.get(0))
+                        && returnType.equals(argumentTypes.get(0))) {
+                    yield argumentZones.get(0).merge(argumentZones.get(2));
                 }
                 yield UNKNOWN;
             }
