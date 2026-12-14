@@ -115,6 +115,7 @@ import static io.trino.plugin.iceberg.IcebergTestUtils.getParquetFileMetadata;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getTrinoCatalog;
 import static io.trino.plugin.iceberg.util.EqualityDeleteUtils.writeEqualityDeleteForTable;
 import static io.trino.plugin.iceberg.util.EqualityDeleteUtils.writeEqualityDeleteForTableWithSchema;
+import static io.trino.spi.StandardErrorCode.CONSTRAINT_VIOLATION;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.testing.MaterializedResult.resultBuilder;
@@ -2409,6 +2410,69 @@ public class TestIcebergV2
                 .matches("VALUES 1");
         assertThat(query(projectionPushdownEnabled, "SELECT id FROM " + table + " WHERE struct.field IS NULL"))
                 .matches("VALUES 2");
+
+        catalog.dropTable(SESSION, schemaTableName);
+    }
+
+    @Test
+    void testFixedTypeWriteOtherLength()
+    {
+        testFixedTypeWriteOtherLength("PARQUET");
+        testFixedTypeWriteOtherLength("ORC");
+        testFixedTypeWriteOtherLength("AVRO");
+    }
+
+    private void testFixedTypeWriteOtherLength(String fileFormat)
+    {
+        String table = "test_fixed_type_write_other_length" + randomNameSuffix();
+        SchemaTableName schemaTableName = new SchemaTableName("tpch", table);
+
+        // Trino cannot create a fixed column
+        catalog.newCreateTableTransaction(
+                        SESSION,
+                        schemaTableName,
+                        new Schema(
+                                Types.NestedField.optional(1, "fixed_value", Types.FixedType.ofLength(4)),
+                                Types.NestedField.optional(2, "row_value", Types.StructType.of(
+                                        Types.NestedField.optional(3, "fixed_value", Types.FixedType.ofLength(4)))),
+                                Types.NestedField.optional(4, "array_value", Types.ListType.ofOptional(5, Types.FixedType.ofLength(4))),
+                                Types.NestedField.optional(6, "map_value", Types.MapType.ofOptional(7, 8, Types.FixedType.ofLength(4), Types.FixedType.ofLength(4)))),
+                        PartitionSpec.unpartitioned(),
+                        SortOrder.unsorted(),
+                        Optional.ofNullable(catalog.defaultTableLocation(SESSION, schemaTableName)),
+                        ImmutableMap.of(TableProperties.DEFAULT_FILE_FORMAT, fileFormat))
+                .commitTransaction();
+
+        String validRow = "X'00000001', CAST(ROW(X'00000001') AS ROW(fixed_value VARBINARY)), ARRAY[X'00000001', NULL], MAP(ARRAY[X'00000001'], ARRAY[X'00000001'])";
+        assertUpdate("INSERT INTO " + table + " VALUES (" + validRow + "), (NULL, NULL, NULL, NULL)", 2);
+
+        assertThat(query("INSERT INTO " + table + " (fixed_value) VALUES X'01'"))
+                .failure()
+                .hasErrorCode(CONSTRAINT_VIOLATION)
+                .hasMessage("Value of length 1 not allowed for fixed[4] column: fixed_value");
+        assertThat(query("INSERT INTO " + table + " (fixed_value) VALUES X'0000000001'"))
+                .failure()
+                .hasErrorCode(CONSTRAINT_VIOLATION)
+                .hasMessage("Value of length 5 not allowed for fixed[4] column: fixed_value");
+        assertThat(query("INSERT INTO " + table + " (row_value) SELECT CAST(ROW(X'01') AS ROW(fixed_value VARBINARY))"))
+                .failure()
+                .hasErrorCode(CONSTRAINT_VIOLATION)
+                .hasMessage("Value of length 1 not allowed for fixed[4] column: row_value.fixed_value");
+        assertThat(query("INSERT INTO " + table + " (array_value) VALUES ARRAY[X'00000001', X'01']"))
+                .failure()
+                .hasErrorCode(CONSTRAINT_VIOLATION)
+                .hasMessage("Value of length 1 not allowed for fixed[4] column: array_value.element");
+        assertThat(query("INSERT INTO " + table + " (map_value) VALUES MAP(ARRAY[X'01'], ARRAY[X'00000001'])"))
+                .failure()
+                .hasErrorCode(CONSTRAINT_VIOLATION)
+                .hasMessage("Value of length 1 not allowed for fixed[4] column: map_value.key");
+        assertThat(query("INSERT INTO " + table + " (map_value) VALUES MAP(ARRAY[X'00000001'], ARRAY[X'01'])"))
+                .failure()
+                .hasErrorCode(CONSTRAINT_VIOLATION)
+                .hasMessage("Value of length 1 not allowed for fixed[4] column: map_value.value");
+
+        assertThat(query("SELECT * FROM " + table))
+                .matches("VALUES (" + validRow + "), (NULL, NULL, NULL, NULL)");
 
         catalog.dropTable(SESSION, schemaTableName);
     }
