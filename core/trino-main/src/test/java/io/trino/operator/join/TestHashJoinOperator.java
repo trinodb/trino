@@ -95,6 +95,7 @@ import static io.trino.operator.OperatorAssertion.assertOperatorEquals;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.operator.OperatorFactories.spillingJoin;
 import static io.trino.operator.SpillMetrics.SPILL_COUNT_METRIC_NAME;
+import static io.trino.operator.join.BuildDriverWakeUp.assertBuildDriverFinishesWhenProbeFinishes;
 import static io.trino.operator.join.JoinTestUtils.buildLookupSource;
 import static io.trino.operator.join.JoinTestUtils.innerJoinOperatorFactory;
 import static io.trino.operator.join.JoinTestUtils.instantiateBuildDrivers;
@@ -1824,6 +1825,21 @@ public class TestHashJoinOperator
             buildDriver.processForNumberOfIterations(1);
             assertThat(buildDriver.isFinished()).isTrue();
         }
+    }
+
+    @Test
+    public void testBuildDriverFinishesWhenWokenUpByProbeFinishing()
+            throws Exception
+    {
+        TaskContext taskContext = createTaskContext();
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(BIGINT))
+                .addSequencePage(10, 20);
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, false, taskContext, buildPages, Ints.asList(0), Optional.empty(), false, SINGLE_STREAM_SPILLER_FACTORY);
+        OperatorFactory joinOperatorFactory = innerJoinOperatorFactory(buildSideSetup.getLookupSourceFactoryManager(), buildPages, Ints.asList(0), PARTITIONING_SPILLER_FACTORY, false);
+        DriverContext buildDriverContext = taskContext.addPipelineContext(1, true, true, false).addDriverContext();
+        HashBuilderOperator buildOperator = buildSideSetup.getBuildOperatorFactory().createOperator(buildDriverContext);
+
+        assertBuildDriverFinishesWhenProbeFinishes(buildDriverContext, buildOperator, joinOperatorFactory::noMoreOperators);
     }
 
     private OperatorFactory createJoinOperatorFactoryWithBlockingLookupSource(TaskContext taskContext, boolean parallelBuild, boolean waitForBuild)
