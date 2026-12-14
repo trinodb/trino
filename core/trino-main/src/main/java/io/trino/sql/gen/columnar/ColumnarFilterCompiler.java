@@ -17,16 +17,9 @@ import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.Inject;
-import io.airlift.bytecode.BytecodeBlock;
 import io.airlift.bytecode.ClassDefinition;
 import io.airlift.bytecode.FieldDefinition;
 import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.IfStatement;
-import io.airlift.bytecode.expression.BytecodeExpression;
-import io.airlift.bytecode.expression.BytecodeExpressions;
 import io.airlift.log.Logger;
 import io.trino.cache.CacheStatsMBean;
 import io.trino.cache.NonEvictableCache;
@@ -35,9 +28,6 @@ import io.trino.metadata.Metadata;
 import io.trino.operator.project.InputChannels;
 import io.trino.operator.project.PageFieldsToInputParametersRewriter;
 import io.trino.spi.TrinoException;
-import io.trino.spi.block.Block;
-import io.trino.spi.block.DictionaryBlock;
-import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.gen.CallSiteBinder;
@@ -55,7 +45,6 @@ import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
 import java.lang.invoke.MethodHandle;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -64,18 +53,11 @@ import java.util.concurrent.ExecutionException;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
-import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.base.Preconditions.checkState;
 import static io.airlift.bytecode.Access.FINAL;
 import static io.airlift.bytecode.Access.PRIVATE;
 import static io.airlift.bytecode.Access.PUBLIC;
 import static io.airlift.bytecode.Access.a;
 import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.add;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantFalse;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantTrue;
-import static io.airlift.bytecode.expression.BytecodeExpressions.inlineIf;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewritePageFieldsToInputParameters;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
@@ -87,7 +69,6 @@ import static io.trino.sql.gen.columnar.IsNullColumnarFilter.createIsNullColumna
 import static io.trino.util.CompilerUtils.defineHiddenClass;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
 import static io.trino.util.Reflection.constructorMethodHandle;
-import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
 
 public class ColumnarFilterCompiler
@@ -321,6 +302,9 @@ public class ColumnarFilterCompiler
         try {
             return compilation.get();
         }
+        catch (FilterMethodTooLargeException e) {
+            throw e;
+        }
         catch (Exception e) {
             throw handleCompilationError(e);
         }
@@ -335,130 +319,5 @@ public class ColumnarFilterCompiler
                     e);
         }
         return new TrinoException(COMPILER_ERROR, e.getCause());
-    }
-
-    // Declares one set of variables per distinct input channel referenced by the expressions:
-    //   block_N              the raw Block from the page
-    //   valueBlock_N         block_N.getUnderlyingValueBlock(), hoisted once per page
-    //   underlyingPosition_N position within valueBlock_N, assigned per row by setUnderlyingPositions
-    static void declareInputVariables(List<? extends Expression> expressions, Map<Symbol, Integer> layout, Parameter page, Scope scope, BytecodeBlock body)
-    {
-        Set<Integer> seen = new HashSet<>(); // There may be multiple References on the same input channel
-        for (Expression expression : expressions) {
-            if (!(expression instanceof Reference reference)) {
-                continue;
-            }
-            Integer field = layout.get(Symbol.from(reference));
-            checkState(field != null, "Reference not in layout: %s", reference.name());
-            if (!seen.add(field)) {
-                continue;
-            }
-            Variable rawBlock = scope.declareVariable(
-                    "block_" + field,
-                    body,
-                    page.invoke(
-                            "getBlock",
-                            Block.class,
-                            constantInt(field)));
-            scope.declareVariable(
-                    "valueBlock_" + field,
-                    body,
-                    rawBlock.invoke("getUnderlyingValueBlock", ValueBlock.class));
-            scope.declareVariable(int.class, "underlyingPosition_" + field);
-        }
-    }
-
-    // Sets underlyingPosition_N for every distinct referenced channel with an inlined dispatch:
-    //   if (block_N instanceof ValueBlock) underlyingPosition_N = position;
-    //   else if (block_N instanceof DictionaryBlock) underlyingPosition_N = ((DictionaryBlock) block_N).getId(position);
-    //   else underlyingPosition_N = 0; // RunLengthEncodedBlock
-    static BytecodeBlock setUnderlyingPositions(List<? extends Expression> expressions, Map<Symbol, Integer> layout, Scope scope, Variable position)
-    {
-        BytecodeBlock block = new BytecodeBlock();
-        Set<Integer> seen = new HashSet<>();
-        for (Expression expression : expressions) {
-            if (!(expression instanceof Reference reference)) {
-                continue;
-            }
-            Integer field = layout.get(Symbol.from(reference));
-            checkState(field != null, "Reference not in layout: %s", reference.name());
-            if (!seen.add(field)) {
-                continue;
-            }
-            Variable rawBlock = scope.getVariable("block_" + field);
-            Variable underlyingPosition = scope.getVariable("underlyingPosition_" + field);
-            block.append(new IfStatement()
-                    .condition(rawBlock.instanceOf(ValueBlock.class))
-                    .ifTrue(underlyingPosition.set(position))
-                    .ifFalse(new IfStatement()
-                            .condition(rawBlock.instanceOf(DictionaryBlock.class))
-                            .ifTrue(underlyingPosition.set(rawBlock.cast(DictionaryBlock.class).invoke("getId", int.class, position)))
-                            .ifFalse(underlyingPosition.set(constantInt(0)))));
-        }
-        return block;
-    }
-
-    static BytecodeExpression generateBlockMayHaveNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, Scope scope)
-    {
-        return generateBlockMayHaveNull(expressions, layout, nCopies(expressions.size(), false), scope);
-    }
-
-    static BytecodeExpression generateBlockMayHaveNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, List<Boolean> isNullableArgument, Scope scope)
-    {
-        checkArgument(
-                expressions.size() == isNullableArgument.size(),
-                "expressions size %s does not match isNullableArgument size %s",
-                expressions.size(),
-                isNullableArgument.size());
-        BytecodeExpression mayHaveNull = constantFalse();
-        for (int i = 0; i < expressions.size(); i++) {
-            Expression expression = expressions.get(i);
-            // Function with nullable argument should get adapted to a MethodHandle which returns false on NULL, so explicit isNull check isn't needed
-            if (expression instanceof Reference reference && !isNullableArgument.get(i)) {
-                Integer field = layout.get(Symbol.from(reference));
-                checkState(field != null, "Reference not in layout: %s", reference.name());
-                mayHaveNull = BytecodeExpressions.or(
-                        mayHaveNull,
-                        scope.getVariable("block_" + field).invoke("mayHaveNull", boolean.class));
-            }
-        }
-        return mayHaveNull;
-    }
-
-    static BytecodeExpression generateBlockPositionNotNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, Scope scope, Variable position)
-    {
-        return generateBlockPositionNotNull(expressions, layout, nCopies(expressions.size(), false), scope, position);
-    }
-
-    static BytecodeExpression generateBlockPositionNotNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, List<Boolean> isNullableArgument, Scope scope, Variable position)
-    {
-        checkArgument(
-                expressions.size() == isNullableArgument.size(),
-                "expressions size %s does not match isNullableArgument size %s",
-                expressions.size(),
-                isNullableArgument.size());
-        BytecodeExpression isNotNull = constantTrue();
-        for (int i = 0; i < expressions.size(); i++) {
-            Expression expression = expressions.get(i);
-            // Function with nullable argument should get adapted to a MethodHandle which returns false on NULL, so explicit isNull check isn't needed
-            if (expression instanceof Reference reference && !isNullableArgument.get(i)) {
-                Integer field = layout.get(Symbol.from(reference));
-                checkState(field != null, "Reference not in layout: %s", reference.name());
-                Variable valueBlock = scope.getVariable("valueBlock_" + field);
-                Variable underlyingPosition = scope.getVariable("underlyingPosition_" + field);
-                isNotNull = BytecodeExpressions.and(
-                        isNotNull,
-                        BytecodeExpressions.not(valueBlock.invoke("isNull", boolean.class, underlyingPosition)));
-            }
-        }
-        return isNotNull;
-    }
-
-    static BytecodeBlock updateOutputPositions(Variable result, Variable position, Parameter outputPositions, Variable outputPositionsCount)
-    {
-        return new BytecodeBlock()
-                .append(outputPositions.setElement(outputPositionsCount, position))
-                .append(outputPositionsCount.set(
-                        add(outputPositionsCount, inlineIf(result, constantInt(1), constantInt(0)))));
     }
 }
