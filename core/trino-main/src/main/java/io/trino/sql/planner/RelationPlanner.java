@@ -1348,24 +1348,25 @@ class RelationPlanner
         // planning subqueries so that handleSubqueries can rewrite a subquery's operand against the correct
         // mappings — e.g. an IN-subquery whose left-hand side is a NEAREST relation column, which planInPredicate
         // rewrites eagerly against the side builder rather than via candidateTranslations.
+        Scope leftScope = leftPlan.getScope();
+        Scope nearestScope = analysis.getScope(nearest);
         PlanBuilder leftPlanBuilder = newPlanBuilder(leftPlanWithId, analysis, lambdaDeclarationToSymbolMap, session, plannerContext, symbolAllocator)
-                .withScope(analysis.getScope(nearest), candidateOutputs);
+                .withScope(nearestScope, candidateOutputs);
         PlanBuilder rightPlanBuilder = newPlanBuilder(rightPlan, analysis, lambdaDeclarationToSymbolMap, session, plannerContext, symbolAllocator)
-                .withScope(analysis.getScope(nearest), candidateOutputs);
+                .withScope(nearestScope, candidateOutputs);
         Analysis.SubqueryAnalysis subqueries = analysis.getSubqueries(nearest);
-        for (io.trino.sql.tree.Expression predicate : predicates) {
-            Set<QualifiedName> dependencies = NamesExtractor.extractNamesNoSubqueries(predicate, analysis.getColumnReferences());
-            if (dependencies.stream().allMatch(leftPlan.getScope().getRelationType()::canResolve)) {
-                leftPlanBuilder = subqueryPlanner.handleSubqueries(leftPlanBuilder, predicate, subqueries);
-            }
-            else {
-                // Correlated subqueries in NEAREST predicates are rejected during analysis.
-                // Any subquery reaching this mixed-predicate path is therefore uncorrelated and can be planned
-                // on one side before building the combined candidate join, so the rewritten predicate can still
-                // be attached to the join condition, which matters for LEFT JOIN NEAREST semantics.
-                rightPlanBuilder = subqueryPlanner.handleSubqueries(rightPlanBuilder, predicate, subqueries);
-            }
-        }
+        // Correlated subqueries in NEAREST predicates are rejected during analysis, so every subquery here is
+        // uncorrelated and can be planned on whichever join side produces its operand before building the
+        // candidate join, keeping the rewritten predicate in the join condition for LEFT JOIN NEAREST semantics.
+        SubqueryPlanner.JoinSidePlanBuilders sideBuilders = subqueryPlanner.handleNearestSubqueries(
+                leftPlanBuilder,
+                rightPlanBuilder,
+                leftScope,
+                nearestScope,
+                subqueries,
+                join.getType());
+        leftPlanBuilder = sideBuilders.left();
+        rightPlanBuilder = sideBuilders.right();
 
         TranslationMap candidateTranslations = new TranslationMap(
                 outerContext,
