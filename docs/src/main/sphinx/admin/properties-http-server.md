@@ -172,8 +172,9 @@ communication](/security/internal-communication) between all
 - **Type:** [](prop-type-string)
 
 The string to use as secret that only the coordinators and workers in a specific
-cluster share and use to authenticate within the cluster. See
-[](internal-secret) for details.
+cluster share and use to authenticate within the cluster. Must be at least 32
+characters long when automatic internal TLS is enabled. See [](internal-secret)
+for details.
 
 ### `internal-communication.http2.enabled`
 
