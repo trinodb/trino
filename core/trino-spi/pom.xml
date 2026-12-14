@@ -329,6 +329,12 @@
                                     <code>java.method.removed</code>
                                     <old>method java.util.concurrent.CompletableFuture&lt;?&gt; io.trino.spi.connector.ConnectorMetadata::refreshMaterializedView(io.trino.spi.connector.ConnectorSession, io.trino.spi.connector.SchemaTableName)</old>
                                 </item>
+                                <item>
+                                    <ignore>true</ignore>
+                                    <code>java.class.externalClassExposedInAPI</code>
+                                    <new>class io.airlift.slice.ByteSet</new>
+                                    <justification>New Slice API</justification>
+                                </item>
                             </differences>
                         </revapi.differences>
                     </analysisConfiguration>
