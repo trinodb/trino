@@ -57,6 +57,7 @@ import static io.trino.geospatial.GeometryType.POINT;
 import static io.trino.geospatial.GeometryUtils.estimateMemorySize;
 import static io.trino.geospatial.GeometryUtils.isProperRectangle;
 import static io.trino.geospatial.GeometryUtils.normalizeSignedZeros;
+import static io.trino.geospatial.GeometryUtils.toFiniteEnvelope;
 import static io.trino.geospatial.serde.JtsGeometrySerde.deserialize;
 import static io.trino.geospatial.serde.JtsGeometrySerde.deserializeType;
 import static io.trino.geospatial.serde.JtsGeometrySerde.extractSrid;
@@ -70,7 +71,6 @@ import static io.trino.operator.SyntheticAddress.decodeSliceIndex;
 import static io.trino.operator.join.JoinUtils.channelsToPages;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
-import static java.lang.Math.clamp;
 import static java.util.Objects.requireNonNull;
 
 public class PagesRTreeIndex
@@ -105,6 +105,8 @@ public class PagesRTreeIndex
     @Nullable
     private Geometry probeGeometry;
     private Envelope probeEnvelope;
+    // Search envelopes in the R-tree have finite bounds, so the probe meets them with finite bounds too
+    private Envelope probeSearchEnvelope;
     private final Envelope pointProbeEnvelope = new Envelope();
     private boolean probeIsLocatablePolygon;
     private boolean probeIsRectangle;
@@ -237,9 +239,7 @@ public class PagesRTreeIndex
         if (!setProbe(probeGeometryBlock.getSlice(probePosition))) {
             return EMPTY_ADDRESSES;
         }
-        if (spatialPredicate.isDistance()) {
-            clampProbeEnvelope();
-        }
+        probeSearchEnvelope = toFiniteEnvelope(probeEnvelope);
 
         matchingPositions.clear();
         queryRTree(rtreeRoot, probePartition);
@@ -288,19 +288,6 @@ public class PagesRTreeIndex
         return true;
     }
 
-    // Search envelopes stop at the largest finite value, so an infinite probe ordinate is clamped to meet them
-    private void clampProbeEnvelope()
-    {
-        if (Double.isFinite(probeEnvelope.getMinX()) && Double.isFinite(probeEnvelope.getMaxX()) && Double.isFinite(probeEnvelope.getMinY()) && Double.isFinite(probeEnvelope.getMaxY())) {
-            return;
-        }
-        probeEnvelope = new Envelope(
-                clamp(probeEnvelope.getMinX(), -Double.MAX_VALUE, Double.MAX_VALUE),
-                clamp(probeEnvelope.getMaxX(), -Double.MAX_VALUE, Double.MAX_VALUE),
-                clamp(probeEnvelope.getMinY(), -Double.MAX_VALUE, Double.MAX_VALUE),
-                clamp(probeEnvelope.getMaxY(), -Double.MAX_VALUE, Double.MAX_VALUE));
-    }
-
     private Geometry probeGeometry()
     {
         if (probeGeometry == null) {
@@ -313,7 +300,7 @@ public class PagesRTreeIndex
     private void queryRTree(AbstractNode node, int probePartition)
     {
         Envelope nodeBounds = (Envelope) node.getBounds();
-        if (!nodeBounds.intersects(probeEnvelope)) {
+        if (!nodeBounds.intersects(probeSearchEnvelope)) {
             return;
         }
         List<?> children = node.getChildBoundables();
@@ -321,7 +308,7 @@ public class PagesRTreeIndex
             for (int i = 0; i < children.size(); i++) {
                 ItemBoundable child = (ItemBoundable) children.get(i);
                 Envelope searchEnvelope = (Envelope) child.getBounds();
-                if (searchEnvelope.intersects(probeEnvelope)) {
+                if (searchEnvelope.intersects(probeSearchEnvelope)) {
                     visitCandidate((GeometryWithPosition) child.getItem(), searchEnvelope, probePartition);
                 }
             }
@@ -424,7 +411,7 @@ public class PagesRTreeIndex
 
     private boolean testReferencePoint(Envelope searchEnvelope, int partition)
     {
-        Envelope intersection = searchEnvelope.intersection(probeEnvelope);
+        Envelope intersection = searchEnvelope.intersection(probeSearchEnvelope);
         if (intersection.isNull()) {
             return false;
         }

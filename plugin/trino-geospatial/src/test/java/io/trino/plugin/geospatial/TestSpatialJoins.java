@@ -966,6 +966,37 @@ public class TestSpatialJoins
     }
 
     @Test
+    public void testDistributedSpatialJoinNaNEnvelope()
+    {
+        Rectangle left = new Rectangle(0, -10, 10, 10);
+        Rectangle right = new Rectangle(10, -10, 20, 10);
+        KdbTree kdbTree = new KdbTree(newInternal(left.merge(right), newLeaf(left, 0), newLeaf(right, 1)));
+        assertUpdate("CREATE TABLE nan_envelope_partitioning AS SELECT CAST('%s' AS varchar) AS v".formatted(KdbTreeUtils.toJson(kdbTree).toStringUtf8()), 1);
+
+        Session session = Session.builder(getSession())
+                .setSystemProperty(SPATIAL_PARTITIONING_TABLE_NAME, "nan_envelope_partitioning")
+                .build();
+
+        // A first vertex with a NaN ordinate leaves NaN bounds in the envelope. Expected rows are those of the scalar functions.
+        String lines = "VALUES ('LINESTRING (NaN 0, 12 0, 18 0)', 'nan_first'), ('LINESTRING (15 -1, 15 1)', 'crossing'), ('LINESTRING (5 -1, 5 1)', 'apart')";
+        assertQuery(
+                session,
+                "SELECT a.name, b.name FROM (" + lines + ") AS a (wkt, name), (" + lines + ") AS b (wkt, name) " +
+                        "WHERE ST_Intersects(ST_GeometryFromText(a.wkt), ST_GeometryFromText(b.wkt))",
+                "VALUES ('nan_first', 'nan_first'), ('nan_first', 'crossing'), ('crossing', 'nan_first'), ('crossing', 'crossing'), ('apart', 'apart')",
+                TestSpatialJoins::assertPartitionedSpatialJoin);
+        // The segment from the NaN vertex makes the distance between nan_first and apart 0
+        assertQuery(
+                session,
+                "SELECT a.name, b.name FROM (" + lines + ") AS a (wkt, name), (" + lines + ") AS b (wkt, name) " +
+                        "WHERE ST_Distance(ST_GeometryFromText(a.wkt), ST_GeometryFromText(b.wkt)) <= 1e0",
+                "VALUES ('nan_first', 'nan_first'), ('nan_first', 'crossing'), ('nan_first', 'apart'), ('crossing', 'nan_first'), ('crossing', 'crossing'), ('apart', 'nan_first'), ('apart', 'apart')",
+                TestSpatialJoins::assertPartitionedSpatialJoin);
+
+        assertUpdate("DROP TABLE nan_envelope_partitioning");
+    }
+
+    @Test
     public void testSpatialJoinRectangles()
     {
         String rectangles =

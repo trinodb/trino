@@ -34,6 +34,7 @@ import static io.trino.geospatial.GeometryUtils.jsonFromJtsGeometry;
 import static io.trino.geospatial.GeometryUtils.normalizeSignedZeros;
 import static io.trino.geospatial.GeometryUtils.parseLegacyLenientOverlay;
 import static io.trino.geospatial.GeometryUtils.safeUnion;
+import static io.trino.geospatial.GeometryUtils.toFiniteEnvelope;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -244,8 +245,36 @@ final class TestGeometryUtils
         assertThat(infiniteY.getMinY()).isEqualTo(-Double.MAX_VALUE);
         assertThat(infiniteY.getMaxY()).isBetween(2.19, 2.21);
 
+        // A first vertex with a NaN ordinate leaves NaN bounds in the envelope, which widen to the whole axis
+        Envelope nanX = new Envelope();
+        nanX.expandToInclude(Double.NaN, 1);
+        nanX.expandToInclude(2, 3);
+        Envelope expandedNanX = expandByDistance(nanX, 1.2);
+        assertThat(expandedNanX.getMinX()).isEqualTo(-Double.MAX_VALUE);
+        assertThat(expandedNanX.getMaxX()).isEqualTo(Double.MAX_VALUE);
+        assertThat(expandedNanX.getMinY()).isBetween(-0.21, -0.19);
+        assertThat(expandedNanX.getMaxY()).isBetween(4.19, 4.21);
+
         assertThatThrownBy(() -> expandByDistance(envelope, -1)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> expandByDistance(envelope, Double.NaN)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testToFiniteEnvelope()
+    {
+        Envelope finite = new Envelope(1.3, 1.3, -2, 5);
+        assertThat(toFiniteEnvelope(finite)).isSameAs(finite);
+
+        assertThat(toFiniteEnvelope(new Envelope(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 1, 1)))
+                .isEqualTo(new Envelope(-Double.MAX_VALUE, Double.MAX_VALUE, 1, 1));
+        assertThat(toFiniteEnvelope(new Envelope(-5, 5, Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY)))
+                .isEqualTo(new Envelope(-5, 5, Double.MAX_VALUE, Double.MAX_VALUE));
+
+        // A first vertex with a NaN ordinate leaves NaN bounds in the envelope
+        Envelope nanX = new Envelope();
+        nanX.expandToInclude(Double.NaN, 1);
+        nanX.expandToInclude(2, 3);
+        assertThat(toFiniteEnvelope(nanX)).isEqualTo(new Envelope(-Double.MAX_VALUE, Double.MAX_VALUE, 1, 3));
     }
 
     @Test

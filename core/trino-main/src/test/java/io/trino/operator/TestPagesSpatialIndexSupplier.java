@@ -34,6 +34,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalInt;
+import java.util.function.IntFunction;
 import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -208,6 +209,36 @@ final class TestPagesSpatialIndexSupplier
     }
 
     @Test
+    void testNonFiniteBuildEnvelopes()
+    {
+        // Unsorted coordinates make the R-tree build merge sorted runs
+        PagesSpatialIndex spanningX = createSupplier(INTERSECTS, OptionalDouble.empty(), newMemoryContext(), unsortedGeometries(position -> multiPoint(
+                new Coordinate(Double.NEGATIVE_INFINITY, position % 17),
+                new Coordinate(Double.POSITIVE_INFINITY, position % 17)))).get();
+        assertThat(spanningX.findJoinPositions(0, page(point(7, 1)), 0, OptionalInt.empty())).containsExactly(1);
+        assertThat(spanningX.findJoinPositions(0, page(point(Double.POSITIVE_INFINITY, 0)), 0, OptionalInt.empty())).containsExactlyInAnyOrder(0, 170, 340, 510, 680, 850);
+
+        PagesSpatialIndex spanningY = createSupplier(INTERSECTS, OptionalDouble.empty(), newMemoryContext(), unsortedGeometries(position -> multiPoint(
+                new Coordinate((position * 7) % 1000, Double.NEGATIVE_INFINITY),
+                new Coordinate((position * 7) % 1000, Double.POSITIVE_INFINITY)))).get();
+        assertThat(spanningY.findJoinPositions(0, page(point(7, 1)), 0, OptionalInt.empty())).containsExactly(1);
+        assertThat(spanningY.findJoinPositions(0, page(point(70, Double.NEGATIVE_INFINITY)), 0, OptionalInt.empty())).containsExactly(10);
+
+        Geometry[] nanFirstVertex = unsortedGeometries(position -> GEOMETRY_FACTORY.createLineString(new Coordinate[] {
+                new Coordinate(Double.NaN, position % 17),
+                new Coordinate(2000, position % 17),
+                new Coordinate(2000 + position, position % 17),
+        }));
+        PagesSpatialIndex intersects = createSupplier(INTERSECTS, OptionalDouble.empty(), newMemoryContext(), nanFirstVertex).get();
+        assertThat(intersects.findJoinPositions(0, page(point(7, 1)), 0, OptionalInt.empty())).containsExactly(1);
+        assertThat(intersects.findJoinPositions(0, page(point(2100, 0)), 0, OptionalInt.empty())).containsExactlyInAnyOrder(170, 340, 510, 680, 850);
+
+        PagesSpatialIndex distance = createSupplier(DISTANCE_LESS_THAN_OR_EQUAL, OptionalDouble.of(0.5), newMemoryContext(), nanFirstVertex).get();
+        assertThat(distance.findJoinPositions(0, page(point(7, 1)), 0, OptionalInt.empty())).containsExactly(1);
+        assertThat(distance.findJoinPositions(0, page(point(2100, 0.25)), 0, OptionalInt.empty())).containsExactlyInAnyOrder(170, 340, 510, 680, 850);
+    }
+
+    @Test
     void testPartitionChannelAcrossPages()
     {
         Map<Integer, Rectangle> partitions = ImmutableMap.of(
@@ -247,6 +278,25 @@ final class TestPagesSpatialIndexSupplier
     private static Geometry point(double x, double y)
     {
         return GEOMETRY_FACTORY.createPoint(new Coordinate(x, y));
+    }
+
+    private static Geometry multiPoint(Coordinate... coordinates)
+    {
+        return GEOMETRY_FACTORY.createMultiPointFromCoords(coordinates);
+    }
+
+    // Returns 1000 geometries in unsorted order: points, with every tenth position taken from the given function
+    private static Geometry[] unsortedGeometries(IntFunction<Geometry> everyTenth)
+    {
+        int positionCount = 1000;
+        return IntStream.range(0, positionCount)
+                .mapToObj(position -> {
+                    if (position % 10 == 0) {
+                        return everyTenth.apply(position);
+                    }
+                    return point((position * 7) % positionCount, position % 17);
+                })
+                .toArray(Geometry[]::new);
     }
 
     private static LocalMemoryContext newMemoryContext()
