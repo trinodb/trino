@@ -63,7 +63,11 @@ public final class ComparisonStatsCalculator
             OptionalDouble literalValue)
     {
         StatisticRange filterRange;
-        if (literalValue.isPresent()) {
+        if (isNaNLiteral(literalValue)) {
+            // NaN equals no value
+            filterRange = StatisticRange.empty();
+        }
+        else if (literalValue.isPresent()) {
             filterRange = new StatisticRange(literalValue.orElseThrow(), literalValue.orElseThrow(), 1);
         }
         else {
@@ -90,7 +94,10 @@ public final class ComparisonStatsCalculator
         StatisticRange expressionRange = StatisticRange.from(expressionStatistics);
 
         StatisticRange filterRange;
-        if (literalValue.isPresent()) {
+        if (isNaNLiteral(literalValue)) {
+            filterRange = StatisticRange.empty();
+        }
+        else if (literalValue.isPresent()) {
             filterRange = new StatisticRange(literalValue.orElseThrow(), literalValue.orElseThrow(), 1);
         }
         else {
@@ -102,9 +109,14 @@ public final class ComparisonStatsCalculator
         PlanNodeStatsEstimate.Builder estimate = PlanNodeStatsEstimate.buildFrom(inputStatistics);
         estimate.setOutputRowCount(filterFactor * (1 - expressionStatistics.getNullsFraction()) * inputStatistics.getOutputRowCount());
         if (expressionSymbol.isPresent()) {
+            double distinctValuesCount = expressionStatistics.getDistinctValuesCount();
+            // NaN equals no value, so a not-equal comparison with NaN removes no distinct value
+            if (!isNaNLiteral(literalValue)) {
+                distinctValuesCount = max(distinctValuesCount - 1, 0);
+            }
             SymbolStatsEstimate symbolNewEstimate = buildFrom(expressionStatistics)
                     .setNullsFraction(0.0)
-                    .setDistinctValuesCount(max(expressionStatistics.getDistinctValuesCount() - 1, 0))
+                    .setDistinctValuesCount(distinctValuesCount)
                     .build();
             estimate.addSymbolStatistics(expressionSymbol.get(), symbolNewEstimate);
         }
@@ -117,7 +129,14 @@ public final class ComparisonStatsCalculator
             Optional<Symbol> expressionSymbol,
             OptionalDouble literalValue)
     {
-        StatisticRange filterRange = new StatisticRange(NEGATIVE_INFINITY, literalValue.orElse(POSITIVE_INFINITY), NaN);
+        StatisticRange filterRange;
+        if (isNaNLiteral(literalValue)) {
+            // An ordered comparison with NaN matches no rows
+            filterRange = StatisticRange.empty();
+        }
+        else {
+            filterRange = new StatisticRange(NEGATIVE_INFINITY, literalValue.orElse(POSITIVE_INFINITY), NaN);
+        }
         return estimateFilterRange(inputStatistics, expressionStatistics, expressionSymbol, filterRange);
     }
 
@@ -127,8 +146,20 @@ public final class ComparisonStatsCalculator
             Optional<Symbol> expressionSymbol,
             OptionalDouble literalValue)
     {
-        StatisticRange filterRange = new StatisticRange(literalValue.orElse(NEGATIVE_INFINITY), POSITIVE_INFINITY, NaN);
+        StatisticRange filterRange;
+        if (isNaNLiteral(literalValue)) {
+            // An ordered comparison with NaN matches no rows
+            filterRange = StatisticRange.empty();
+        }
+        else {
+            filterRange = new StatisticRange(literalValue.orElse(NEGATIVE_INFINITY), POSITIVE_INFINITY, NaN);
+        }
         return estimateFilterRange(inputStatistics, expressionStatistics, expressionSymbol, filterRange);
+    }
+
+    private static boolean isNaNLiteral(OptionalDouble literalValue)
+    {
+        return literalValue.isPresent() && isNaN(literalValue.orElseThrow());
     }
 
     private static PlanNodeStatsEstimate estimateFilterRange(
