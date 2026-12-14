@@ -170,7 +170,8 @@ public abstract class BaseTrinoCatalogTest
                     newDirectExecutorService(),
                     0,
                     ZERO,
-                    ConnectorExpressionEvaluator.NO_OP);
+                    ConnectorExpressionEvaluator.NO_OP,
+                    TableMetadataReader.uncached());
             assertThat(icebergMetadata.schemaExists(SESSION, namespace)).as("icebergMetadata.schemaExists(namespace)")
                     .isFalse();
             assertThat(icebergMetadata.schemaExists(SESSION, schema)).as("icebergMetadata.schemaExists(schema)")
@@ -215,7 +216,8 @@ public abstract class BaseTrinoCatalogTest
                     newDirectExecutorService(),
                     0,
                     ZERO,
-                    ConnectorExpressionEvaluator.NO_OP);
+                    ConnectorExpressionEvaluator.NO_OP,
+                    TableMetadataReader.uncached());
 
             assertThat(icebergMetadata.getSchemaProperties(SESSION, namespace))
                     .doesNotContainKey("invalid_property");
@@ -293,10 +295,11 @@ public abstract class BaseTrinoCatalogTest
                             ImmutableMap.of())
                     .commitTransaction();
 
-            // Each catalog instance serves one transaction
+            // Each catalog instance serves one transaction. A catalog can wrap the shared copy, as the Nessie catalog
+            // does to add its commit, so compare a part that is parsed from the metadata file.
             TableMetadata first = createTrinoCatalog(false).loadTable(SESSION, schemaTableName).operations().current();
             TableMetadata second = createTrinoCatalog(false).loadTable(SESSION, schemaTableName).operations().current();
-            assertThat(second).isSameAs(first);
+            assertThat(second.schema()).isSameAs(first.schema());
 
             // A commit writes a new metadata file, which later transactions load instead of the shared copy
             createTrinoCatalog(false).loadTable(SESSION, schemaTableName).newFastAppend().commit();
@@ -318,7 +321,7 @@ public abstract class BaseTrinoCatalogTest
 
     protected boolean supportsSharedTableMetadata()
     {
-        return false;
+        return true;
     }
 
     @Test

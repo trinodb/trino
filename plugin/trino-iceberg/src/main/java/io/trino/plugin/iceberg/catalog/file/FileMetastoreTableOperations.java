@@ -19,7 +19,7 @@ import io.trino.metastore.PrincipalPrivileges;
 import io.trino.metastore.Table;
 import io.trino.metastore.cache.CachingHiveMetastore;
 import io.trino.plugin.hive.metastore.MetastoreUtil;
-import io.trino.plugin.iceberg.catalog.TableMetadataCache;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.hms.AbstractMetastoreTableOperations;
 import io.trino.plugin.iceberg.encryption.EncryptionManagerFactory;
 import io.trino.spi.TrinoException;
@@ -52,9 +52,9 @@ public class FileMetastoreTableOperations
             Optional<String> owner,
             Optional<String> location,
             EncryptionManagerFactory encryptionManagerFactory,
-            TableMetadataCache tableMetadataCache)
+            TableMetadataReader tableMetadataReader)
     {
-        super(fileIo, metastore, session, database, table, owner, location, encryptionManagerFactory, tableMetadataCache);
+        super(fileIo, metastore, session, database, table, owner, location, encryptionManagerFactory, tableMetadataReader);
     }
 
     @Override

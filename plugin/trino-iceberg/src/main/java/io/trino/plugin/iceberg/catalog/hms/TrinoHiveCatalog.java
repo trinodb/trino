@@ -39,7 +39,7 @@ import io.trino.plugin.iceberg.UnknownTableTypeException;
 import io.trino.plugin.iceberg.catalog.AbstractTrinoCatalog;
 import io.trino.plugin.iceberg.catalog.IcebergTableOperations;
 import io.trino.plugin.iceberg.catalog.IcebergTableOperationsProvider;
-import io.trino.plugin.iceberg.catalog.TableMetadataCache;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.fileio.ForwardingFileIoFactory;
 import io.trino.spi.TrinoException;
 import io.trino.spi.catalog.CatalogName;
@@ -63,7 +63,6 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.TableMetadata;
-import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.exceptions.NotFoundException;
 
@@ -148,7 +147,7 @@ public class TrinoHiveCatalog
     private final boolean hideMaterializedViewStorageTable;
     private final Executor metadataFetchingExecutor;
     private final ExecutorService icebergScanExecutor;
-    private final TableMetadataCache sharedTableMetadataCache;
+    private final TableMetadataReader tableMetadataReader;
 
     private final Cache<SchemaTableName, TableMetadata> tableMetadataCache = EvictableCacheBuilder.newBuilder()
             .maximumSize(PER_QUERY_CACHE_SIZE)
@@ -168,7 +167,7 @@ public class TrinoHiveCatalog
             boolean hideMaterializedViewStorageTable,
             Executor metadataFetchingExecutor,
             ExecutorService icebergScanExecutor,
-            TableMetadataCache sharedTableMetadataCache)
+            TableMetadataReader tableMetadataReader)
     {
         super(catalogName, useUniqueTableLocation, typeManager, tableOperationsProvider, fileSystemFactory, fileIoFactory);
         this.metastore = requireNonNull(metastore, "metastore is null");
@@ -178,7 +177,7 @@ public class TrinoHiveCatalog
         this.hideMaterializedViewStorageTable = hideMaterializedViewStorageTable;
         this.metadataFetchingExecutor = requireNonNull(metadataFetchingExecutor, "metadataFetchingExecutor is null");
         this.icebergScanExecutor = requireNonNull(icebergScanExecutor, "icebergScanExecutor is null");
-        this.sharedTableMetadataCache = requireNonNull(sharedTableMetadataCache, "sharedTableMetadataCache is null");
+        this.tableMetadataReader = requireNonNull(tableMetadataReader, "tableMetadataReader is null");
     }
 
     public CachingHiveMetastore getMetastore()
@@ -893,10 +892,8 @@ public class TrinoHiveCatalog
             if (storageMetadataLocation == null) {
                 throw new TrinoException(ICEBERG_INVALID_METADATA, "Storage location missing in definition of materialized view " + materializedView.getTableName());
             }
-            return sharedTableMetadataCache.get(storageMetadataLocation, location -> {
-                TrinoFileSystem fileSystem = fileSystemFactory.create(session);
-                return TableMetadataParser.read(fileIoFactory.create(fileSystem, isUseFileSizeFromMetadata(session)), location);
-            });
+            TrinoFileSystem fileSystem = fileSystemFactory.create(session);
+            return tableMetadataReader.read(storageTableName, fileIoFactory.create(fileSystem, isUseFileSizeFromMetadata(session)), storageMetadataLocation);
         });
     }
 

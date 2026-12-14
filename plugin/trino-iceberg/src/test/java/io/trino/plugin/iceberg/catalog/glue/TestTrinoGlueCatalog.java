@@ -16,7 +16,6 @@ package io.trino.plugin.iceberg.catalog.glue;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.log.Logger;
-import io.airlift.units.DataSize;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.metastore.TableInfo;
 import io.trino.plugin.hive.FlociS3AndGlue;
@@ -28,7 +27,7 @@ import io.trino.plugin.iceberg.IcebergConfig;
 import io.trino.plugin.iceberg.IcebergMetadata;
 import io.trino.plugin.iceberg.TableStatisticsWriter;
 import io.trino.plugin.iceberg.catalog.BaseTrinoCatalogTest;
-import io.trino.plugin.iceberg.catalog.TableMetadataCache;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.catalog.CatalogName;
@@ -57,7 +56,6 @@ import java.util.Optional;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.airlift.json.JsonCodec.jsonCodec;
-import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.airlift.units.Duration.ZERO;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_FACTORY;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
@@ -82,7 +80,7 @@ public class TestTrinoGlueCatalog
 {
     private static final Logger LOG = Logger.get(TestTrinoGlueCatalog.class);
     private FlociS3AndGlue floci;
-    private final TableMetadataCache tableMetadataCache = new TableMetadataCache(DataSize.of(10, MEGABYTE));
+    private final TableMetadataReader tableMetadataReader = new TableMetadataReader(new IcebergConfig());
 
     @BeforeAll
     public void startFloci()
@@ -94,12 +92,6 @@ public class TestTrinoGlueCatalog
     public void stopFloci()
     {
         floci.close();
-    }
-
-    @Override
-    protected boolean supportsSharedTableMetadata()
-    {
-        return true;
     }
 
     @Override
@@ -135,7 +127,7 @@ public class TestTrinoGlueCatalog
                         new GlueMetastoreStats(),
                         glueClient,
                         ENCRYPTION_MANAGER_FACTORY,
-                        tableMetadataCache),
+                        tableMetadataReader),
                 "test",
                 new StatsRecordingGlueClient(glueClient, new GlueMetastoreStats()),
                 useSystemSecurity,
@@ -144,7 +136,7 @@ public class TestTrinoGlueCatalog
                 new IcebergConfig().isHideMaterializedViewStorageTable(),
                 directExecutor(),
                 newDirectExecutorService(),
-                tableMetadataCache);
+                tableMetadataReader);
     }
 
     /**
@@ -196,7 +188,8 @@ public class TestTrinoGlueCatalog
                     newDirectExecutorService(),
                     0,
                     ZERO,
-                    ConnectorExpressionEvaluator.NO_OP);
+                    ConnectorExpressionEvaluator.NO_OP,
+                    TableMetadataReader.uncached());
             assertThat(icebergMetadata.schemaExists(SESSION, databaseName)).as("icebergMetadata.schemaExists(databaseName)")
                     .isFalse();
             assertThat(icebergMetadata.schemaExists(SESSION, trinoSchemaName)).as("icebergMetadata.schemaExists(trinoSchemaName)")
@@ -287,7 +280,7 @@ public class TestTrinoGlueCatalog
                         new GlueMetastoreStats(),
                         glueClient,
                         ENCRYPTION_MANAGER_FACTORY,
-                        TableMetadataCache.disabled()),
+                        TableMetadataReader.uncached()),
                 "test",
                 new StatsRecordingGlueClient(glueClient, new GlueMetastoreStats()),
                 false,
@@ -296,7 +289,7 @@ public class TestTrinoGlueCatalog
                 new IcebergConfig().isHideMaterializedViewStorageTable(),
                 directExecutor(),
                 newDirectExecutorService(),
-                TableMetadataCache.disabled());
+                TableMetadataReader.uncached());
 
         String namespace = "test_default_location_" + randomNameSuffix();
         String table = "tableName";

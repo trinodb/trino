@@ -23,7 +23,7 @@ import io.trino.plugin.iceberg.ForIcebergMetadata;
 import io.trino.plugin.iceberg.ForIcebergSplitManager;
 import io.trino.plugin.iceberg.IcebergConfig;
 import io.trino.plugin.iceberg.catalog.IcebergTableOperationsProvider;
-import io.trino.plugin.iceberg.catalog.TableMetadataCache;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.catalog.TrinoCatalogFactory;
 import io.trino.plugin.iceberg.fileio.ForwardingFileIoFactory;
@@ -60,7 +60,7 @@ public class TrinoGlueCatalogFactory
     private final boolean isUsingSystemSecurity;
     private final Executor metadataFetchingExecutor;
     private final ExecutorService icebergScanExecutor;
-    private final TableMetadataCache tableMetadataCache;
+    private final TableMetadataReader tableMetadataReader;
 
     @Inject
     public TrinoGlueCatalogFactory(
@@ -78,7 +78,7 @@ public class TrinoGlueCatalogFactory
             GlueClient glueClient,
             @ForIcebergMetadata ExecutorService metadataExecutorService,
             @ForIcebergSplitManager ExecutorService icebergScanExecutor,
-            TableMetadataCache tableMetadataCache)
+            TableMetadataReader tableMetadataReader)
     {
         this.catalogName = requireNonNull(catalogName, "catalogName is null");
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
@@ -100,7 +100,7 @@ public class TrinoGlueCatalogFactory
             this.metadataFetchingExecutor = new BoundedExecutor(metadataExecutorService, icebergConfig.getMetadataParallelism());
         }
         this.icebergScanExecutor = requireNonNull(icebergScanExecutor, "icebergScanExecutor is null");
-        this.tableMetadataCache = requireNonNull(tableMetadataCache, "tableMetadataCache is null");
+        this.tableMetadataReader = requireNonNull(tableMetadataReader, "tableMetadataReader is null");
     }
 
     @Managed
@@ -128,6 +128,6 @@ public class TrinoGlueCatalogFactory
                 hideMaterializedViewStorageTable,
                 metadataFetchingExecutor,
                 icebergScanExecutor,
-                tableMetadataCache);
+                tableMetadataReader);
     }
 }

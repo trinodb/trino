@@ -18,7 +18,7 @@ import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.plugin.iceberg.catalog.AbstractTrinoCatalog;
 import io.trino.plugin.iceberg.catalog.IcebergTableOperations;
 import io.trino.plugin.iceberg.catalog.IcebergTableOperationsProvider;
-import io.trino.plugin.iceberg.catalog.TableMetadataCache;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.catalog.hms.TrinoHiveCatalog;
 import io.trino.plugin.iceberg.encryption.EncryptionManagerFactory;
@@ -36,19 +36,19 @@ public class FileMetastoreTableOperationsProvider
     private final TrinoFileSystemFactory fileSystemFactory;
     private final ForwardingFileIoFactory fileIoFactory;
     private final EncryptionManagerFactory encryptionManagerFactory;
-    private final TableMetadataCache tableMetadataCache;
+    private final TableMetadataReader tableMetadataReader;
 
     @Inject
     public FileMetastoreTableOperationsProvider(
             TrinoFileSystemFactory fileSystemFactory,
             ForwardingFileIoFactory fileIoFactory,
             EncryptionManagerFactory encryptionManagerFactory,
-            TableMetadataCache tableMetadataCache)
+            TableMetadataReader tableMetadataReader)
     {
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
         this.fileIoFactory = requireNonNull(fileIoFactory, "fileIoFactory is null");
         this.encryptionManagerFactory = requireNonNull(encryptionManagerFactory, "encryptionManagerFactory is null");
-        this.tableMetadataCache = requireNonNull(tableMetadataCache, "tableMetadataCache is null");
+        this.tableMetadataReader = requireNonNull(tableMetadataReader, "tableMetadataReader is null");
     }
 
     @Override
@@ -69,6 +69,6 @@ public class FileMetastoreTableOperationsProvider
                 owner,
                 location,
                 encryptionManagerFactory,
-                tableMetadataCache);
+                tableMetadataReader);
     }
 }

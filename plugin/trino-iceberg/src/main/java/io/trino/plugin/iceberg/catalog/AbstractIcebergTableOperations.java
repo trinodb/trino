@@ -95,7 +95,7 @@ public abstract class AbstractIcebergTableOperations
     protected final Optional<String> location;
     private final FileIO fileIo;
     private final EncryptionManagerFactory encryptionManagerFactory;
-    private final TableMetadataCache tableMetadataCache;
+    private final TableMetadataReader tableMetadataReader;
 
     protected TableMetadata currentMetadata;
     protected String currentMetadataLocation;
@@ -114,20 +114,8 @@ public abstract class AbstractIcebergTableOperations
             String table,
             Optional<String> owner,
             Optional<String> location,
-            EncryptionManagerFactory encryptionManagerFactory)
-    {
-        this(fileIo, session, database, table, owner, location, encryptionManagerFactory, TableMetadataCache.disabled());
-    }
-
-    protected AbstractIcebergTableOperations(
-            FileIO fileIo,
-            ConnectorSession session,
-            String database,
-            String table,
-            Optional<String> owner,
-            Optional<String> location,
             EncryptionManagerFactory encryptionManagerFactory,
-            TableMetadataCache tableMetadataCache)
+            TableMetadataReader tableMetadataReader)
     {
         this.fileIo = requireNonNull(fileIo, "fileIo is null");
         this.session = requireNonNull(session, "session is null");
@@ -136,7 +124,7 @@ public abstract class AbstractIcebergTableOperations
         this.owner = requireNonNull(owner, "owner is null");
         this.location = requireNonNull(location, "location is null");
         this.encryptionManagerFactory = requireNonNull(encryptionManagerFactory, "encryptionManagerFactory is null");
-        this.tableMetadataCache = requireNonNull(tableMetadataCache, "tableMetadataCache is null");
+        this.tableMetadataReader = requireNonNull(tableMetadataReader, "tableMetadataReader is null");
         this.effectiveFileIo = fileIo;
     }
 
@@ -372,9 +360,12 @@ public abstract class AbstractIcebergTableOperations
 
     protected void refreshFromMetadataLocation(String newLocation)
     {
-        refreshFromMetadataLocation(
-                newLocation,
-                metadataLocation -> tableMetadataCache.get(metadataLocation, location -> TableMetadataParser.read(io().newInputFile(location))));
+        refreshFromMetadataLocation(newLocation, this::readMetadata);
+    }
+
+    protected TableMetadata readMetadata(String metadataLocation)
+    {
+        return tableMetadataReader.read(getSchemaTableName(), io(), metadataLocation);
     }
 
     protected void refreshFromMetadataLocation(String newLocation, Function<String, TableMetadata> metadataLoader)

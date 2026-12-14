@@ -19,7 +19,7 @@ import io.trino.plugin.hive.metastore.glue.GlueMetastoreStats;
 import io.trino.plugin.iceberg.catalog.AbstractTrinoCatalog;
 import io.trino.plugin.iceberg.catalog.IcebergTableOperations;
 import io.trino.plugin.iceberg.catalog.IcebergTableOperationsProvider;
-import io.trino.plugin.iceberg.catalog.TableMetadataCache;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.encryption.EncryptionManagerFactory;
 import io.trino.plugin.iceberg.fileio.ForwardingFileIoFactory;
@@ -41,7 +41,7 @@ public class GlueIcebergTableOperationsProvider
     private final boolean cacheTableMetadata;
     private final StatsRecordingGlueClient glueClient;
     private final EncryptionManagerFactory encryptionManagerFactory;
-    private final TableMetadataCache tableMetadataCache;
+    private final TableMetadataReader tableMetadataReader;
 
     @Inject
     public GlueIcebergTableOperationsProvider(
@@ -52,7 +52,7 @@ public class GlueIcebergTableOperationsProvider
             GlueMetastoreStats stats,
             GlueClient glueClient,
             EncryptionManagerFactory encryptionManagerFactory,
-            TableMetadataCache tableMetadataCache)
+            TableMetadataReader tableMetadataReader)
     {
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
         this.fileIoFactory = requireNonNull(fileIoFactory, "fileIoFactory is null");
@@ -60,7 +60,7 @@ public class GlueIcebergTableOperationsProvider
         this.cacheTableMetadata = catalogConfig.isCacheTableMetadata();
         this.glueClient = new StatsRecordingGlueClient(glueClient, stats);
         this.encryptionManagerFactory = requireNonNull(encryptionManagerFactory, "encryptionManagerFactory is null");
-        this.tableMetadataCache = requireNonNull(tableMetadataCache, "tableMetadataCache is null");
+        this.tableMetadataReader = requireNonNull(tableMetadataReader, "tableMetadataReader is null");
     }
 
     @Override
@@ -86,6 +86,6 @@ public class GlueIcebergTableOperationsProvider
                 owner,
                 location,
                 encryptionManagerFactory,
-                tableMetadataCache);
+                tableMetadataReader);
     }
 }
