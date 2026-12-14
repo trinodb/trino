@@ -153,6 +153,31 @@ public class TestEvictableCache
 
     @Test
     @Timeout(TEST_TIMEOUT_SECONDS)
+    public void testEvictByAccessTime()
+            throws Exception
+    {
+        TestingTicker ticker = new TestingTicker();
+        Cache<Integer, String> cache = EvictableCacheBuilder.newBuilder()
+                .ticker(ticker)
+                .expireAfterAccess(Duration.ofMillis(100))
+                .maximumSize(10)
+                .build();
+
+        assertThat(cache.get(1, () -> "1 ala ma kota")).isEqualTo("1 ala ma kota");
+        assertThat(cache.get(2, () -> "2 ala ma kota")).isEqualTo("2 ala ma kota");
+        ticker.increment(60, MILLISECONDS);
+        // Reading the first entry keeps it from expiring
+        assertThat(cache.getIfPresent(1)).isEqualTo("1 ala ma kota");
+        ticker.increment(60, MILLISECONDS);
+        cache.cleanUp();
+
+        // Second entry should be expired and its token removed
+        assertThat(cache.asMap().keySet()).as("keySet").containsExactly(1);
+        assertThat(((EvictableCache<?, ?>) cache).tokensCount()).as("tokensCount").isEqualTo(1);
+    }
+
+    @Test
+    @Timeout(TEST_TIMEOUT_SECONDS)
     public void testPreserveValueLoadedAfterTimeExpiration()
             throws Exception
     {
