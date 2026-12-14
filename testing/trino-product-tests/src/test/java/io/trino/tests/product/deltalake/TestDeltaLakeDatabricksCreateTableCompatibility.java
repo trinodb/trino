@@ -27,6 +27,7 @@ import java.util.List;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
 import static io.trino.testing.containers.environment.Row.row;
+import static io.trino.tests.product.ConfiguredFeatures.assertDefaultConnectors;
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.DATABRICKS_COMMUNICATION_FAILURE_ISSUE;
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.DATABRICKS_COMMUNICATION_FAILURE_MATCH;
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.GLUE_METASTORE_RESOURCE;
@@ -45,21 +46,26 @@ import static org.junit.jupiter.api.parallel.ResourceAccessMode.READ;
 class TestDeltaLakeDatabricksCreateTableCompatibility
 {
     @Test
+    void testConfiguredConnectors(DeltaLakeDatabricksEnvironment env)
+    {
+        assertDefaultConnectors(env, "hive", "delta_lake");
+    }
+
+    @Test
     @Flaky(issue = DATABRICKS_COMMUNICATION_FAILURE_ISSUE, match = DATABRICKS_COMMUNICATION_FAILURE_MATCH)
     void testDatabricksCanReadInitialCreatePartitionedTable(DeltaLakeDatabricksEnvironment env)
     {
         String tableName = "test_dl_create_table_compat_" + randomNameSuffix();
         String tableDirectory = "databricks-compatibility-test-" + tableName;
 
-        env.executeTrinoSql(
-                format(
-                        """
-                        CREATE TABLE delta.default.%s (integer int, string varchar, timetz timestamp with time zone)
-                        WITH (location = 's3://%s/%s', partitioned_by = ARRAY['string'])
-                        """,
-                        tableName,
-                        env.getBucketName(),
-                        tableDirectory));
+        env.executeTrinoSql(format(
+                """
+                CREATE TABLE delta.default.%s (integer int, string varchar, timetz timestamp with time zone)
+                WITH (location = 's3://%s/%s', partitioned_by = ARRAY['string'])
+                """,
+                tableName,
+                env.getBucketName(),
+                tableDirectory));
 
         try {
             assertThat(env.executeDatabricksSql("SHOW TABLES LIKE '" + tableName + "'")).contains(row("default", tableName, false));
@@ -131,6 +137,16 @@ class TestDeltaLakeDatabricksCreateTableCompatibility
                             row(5, "five", "2025-01-01T01:00:00.000000Z"),
                             row(null, null, null)),
                     env);
+
+            env.executeDatabricksSql("UPDATE default." + tableName + " SET integer = integer + 10 WHERE string = 'four'");
+            assertThat(env.executeTrinoSql("SELECT integer, string, to_iso8601(timetz) FROM delta.default." + tableName))
+                    .containsOnly(
+                            row(14, "four", "2020-01-01T01:00:00.000000Z"),
+                            row(5, "five", "2025-01-01T01:00:00.000000Z"),
+                            row(null, null, null),
+                            row(1, "one", "2960-10-31T01:00:00.000000Z"),
+                            row(2, "two", "2020-10-31T01:00:00.000000Z"),
+                            row(3, "three", "1900-10-31T01:00:00.000000Z"));
         }
         finally {
             dropDeltaTableWithRetry(env, "default." + tableName);

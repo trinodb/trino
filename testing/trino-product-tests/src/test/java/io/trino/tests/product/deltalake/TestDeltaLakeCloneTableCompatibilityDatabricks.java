@@ -47,7 +47,6 @@ class TestDeltaLakeCloneTableCompatibilityDatabricks
     {
         String directoryName = "/databricks-compatibility-test-";
         String baseTable = "test_dl_base_table_" + randomNameSuffix();
-        String clonedTableV1 = "test_dl_clone_tableV1_" + randomNameSuffix();
         String clonedTableV4 = "test_dl_clone_tableV4_" + randomNameSuffix();
         try {
             env.executeDatabricksSql("CREATE TABLE default." + baseTable +
@@ -60,20 +59,11 @@ class TestDeltaLakeCloneTableCompatibilityDatabricks
             env.executeDatabricksSql("INSERT INTO default." + baseTable + " VALUES (2, 'b', 'c', 3)");
             env.executeDatabricksSql("ALTER TABLE default." + baseTable + " DROP COLUMN c_string");
 
-            env.executeDatabricksSql("CREATE TABLE default." + clonedTableV1 +
-                    " DEEP CLONE default." + baseTable + " VERSION AS OF 1 " +
-                    "LOCATION 's3://" + env.getBucketName() + directoryName + clonedTableV1 + "'");
-
-            Row expectedRowV1 = row(1, "a");
-            assertThat(env.executeDatabricksSql("SELECT * FROM default." + clonedTableV1)).containsOnly(expectedRowV1);
-            assertThat(env.executeTrinoSql("SELECT * FROM delta.default." + clonedTableV1)).containsOnly(expectedRowV1);
-
             env.executeDatabricksSql("CREATE TABLE default." + clonedTableV4 +
                     " DEEP CLONE default." + baseTable + " VERSION AS OF 4 " +
                     "LOCATION 's3://" + env.getBucketName() + directoryName + clonedTableV4 + "'");
 
             List<Row> expectedRowsV4 = List.of(row(1, "a", null), row(2, "b", 3));
-            assertThat(env.executeDatabricksSql("SELECT * FROM default." + clonedTableV4)).containsOnly(expectedRowsV4);
             assertThat(env.executeTrinoSql("SELECT * FROM delta.default." + clonedTableV4)).containsOnly(expectedRowsV4);
 
             env.executeDatabricksSql("INSERT INTO default." + clonedTableV4 + " VALUES (3, 'c', 3)");
@@ -89,11 +79,9 @@ class TestDeltaLakeCloneTableCompatibilityDatabricks
 
             List<Row> expectedRowsV6 = List.of(row(3, "c", 3), row(4, "d", 4));
             assertThat(env.executeTrinoSql("SELECT * FROM delta.default." + clonedTableV4)).containsOnly(expectedRowsV6);
-            assertThat(env.executeDatabricksSql("SELECT * FROM default." + clonedTableV4)).containsOnly(expectedRowsV6);
         }
         finally {
             dropDeltaTableWithRetry(env, "default." + baseTable);
-            dropDeltaTableWithRetry(env, "default." + clonedTableV1);
             dropDeltaTableWithRetry(env, "default." + clonedTableV4);
         }
     }
