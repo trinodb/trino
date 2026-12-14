@@ -21,12 +21,14 @@ import io.trino.Session;
 import io.trino.connector.CatalogServiceProvider;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.FunctionPreimages;
+import io.trino.metadata.FunctionPreimages.BoundPreimage;
 import io.trino.metadata.GlobalFunctionCatalog;
 import io.trino.metadata.LanguageFunctionProvider;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.spi.function.DomainProjection;
 import io.trino.spi.function.InvocationConvention;
+import io.trino.spi.function.PreimageResult;
 import io.trino.spi.function.ScalarFunctionImplementation;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.FloatingPointValueSet;
@@ -51,6 +53,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.concat;
 import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.tracing.Tracing.noopTracer;
@@ -59,6 +62,7 @@ import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.operator.scalar.CharToVarcharCast.charToVarcharCast;
 import static io.trino.operator.scalar.CharacterStringCasts.varcharToCharCast;
+import static io.trino.spi.function.PreimageResult.Exactness.EXACT;
 import static io.trino.spi.predicate.Domain.multipleValues;
 import static io.trino.spi.predicate.Range.greaterThan;
 import static io.trino.spi.predicate.Range.greaterThanOrEqual;
@@ -711,9 +715,19 @@ public class TestDomainPreimages
     @Test
     public void testCharToVarcharContainsEveryCastInput()
     {
-        List<Slice> inputs = strings(3);
         CharType source = createCharType(3);
         VarcharType target = createVarcharType(5);
+        List<Slice> inputs = strings(4).stream()
+                .filter(input -> countCodePoints(input) <= source.getLength())
+                .collect(toImmutableList());
+        // The legacy preimage is exact, so it gives nothing for a constant the char length cuts before a byte above ASCII
+        List<Domain> withoutLegacyPreimage = ImmutableList.of(
+                rangesDomain(range(target, utf8Slice("a"), true, utf8Slice("aabé"), true)),
+                rangesDomain(range(target, utf8Slice("aabé"), false, utf8Slice("b"), true)),
+                rangesDomain(lessThanOrEqual(target, utf8Slice("aabé"))),
+                rangesDomain(lessThan(target, utf8Slice("aééé"))),
+                rangesDomain(lessThanOrEqual(target, utf8Slice("a\u007f\u007fé"))),
+                rangesDomain(lessThanOrEqual(target, utf8Slice("a\0bé"))));
         List<Domain> results = ImmutableList.of(
                 rangesDomain(lessThan(target, utf8Slice("b"))),
                 rangesDomain(greaterThan(target, utf8Slice("a"))),
@@ -733,9 +747,11 @@ public class TestDomainPreimages
                 .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
                 .build();
         for (Session session : ImmutableList.of(TEST_SESSION, legacySession)) {
-            for (Domain result : results) {
+            for (Domain result : concat(results, withoutLegacyPreimage)) {
                 Domain preimage = castPreimage(session, result, source);
-                assertThat(preimage.getValues().isAll()).describedAs("%s %s", getCharVarcharCoercion(session), result).isFalse();
+                assertThat(preimage.getValues().isAll())
+                        .describedAs("%s %s", getCharVarcharCoercion(session), result)
+                        .isEqualTo(session == legacySession && withoutLegacyPreimage.contains(result));
                 for (Slice input : inputs) {
                     Slice value = trimTrailingSpaces(input);
                     if (result.includesNullableValue(charToVarcharCast(session.toConnectorSession(), source.getLength(), target.getBoundedLength(), value))) {
@@ -746,6 +762,47 @@ public class TestDomainPreimages
                 }
             }
         }
+    }
+
+    @Test
+    public void testLegacyCharToVarcharInvalidUtf8()
+    {
+        Session legacySession = Session.builder(TEST_SESSION)
+                .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
+                .build();
+        CharType source = createCharType(2);
+        VarcharType target = createVarcharType(10);
+        BoundPreimage preimage = new FunctionPreimages(PLANNER_CONTEXT.getMetadata(), PLANNER_CONTEXT.getFunctionManager(), PLANNER_CONTEXT.getTypeManager())
+                .bindCast(legacySession, source, target, EXACT)
+                .orElseThrow();
+        List<Slice> inputs = ImmutableList.of(utf8Slice("a"), utf8Slice("aa"), utf8Slice("ab"), Slices.wrappedBuffer((byte) 'a', (byte) 'a', (byte) 0x80));
+        // A constant cut before a byte above ASCII has no exact preimage
+        for (Domain result : comparisons(target, utf8Slice("aaé"))) {
+            assertThat(preimage.project(result)).describedAs("preimage of %s", result).isEmpty();
+        }
+        // A value longer than the char length never matches
+        assertThat(preimage.project(multipleValues(target, ImmutableList.of(utf8Slice("aaé"), utf8Slice("ab")))))
+                .contains(new PreimageResult(Domain.singleValue(source, utf8Slice("ab")), EXACT));
+        // A constant cut before an ASCII byte keeps an exact preimage
+        for (Domain result : comparisons(target, utf8Slice("aab"))) {
+            PreimageResult projected = preimage.project(result).orElseThrow();
+            assertThat(projected.exactness()).isEqualTo(EXACT);
+            for (Slice input : inputs) {
+                boolean castIncluded = result.includesNullableValue(charToVarcharCast(legacySession.toConnectorSession(), source.getLength(), target.getBoundedLength(), input));
+                assertThat(projected.inputDomain().includesNullableValue(input))
+                        .describedAs("%s in exact preimage of %s", escaped(input), result)
+                        .isEqualTo(castIncluded);
+            }
+        }
+    }
+
+    private static List<Domain> comparisons(Type type, Slice constant)
+    {
+        return ImmutableList.of(
+                rangesDomain(lessThanOrEqual(type, constant)),
+                rangesDomain(lessThan(type, constant)),
+                rangesDomain(greaterThanOrEqual(type, constant)),
+                rangesDomain(greaterThan(type, constant)));
     }
 
     @Test
