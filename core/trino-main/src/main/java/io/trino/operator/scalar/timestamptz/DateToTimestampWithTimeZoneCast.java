@@ -27,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 
 import static io.trino.spi.function.OperatorType.CAST;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
+import static io.trino.type.DateTimes.localMillisToUtc;
 import static io.trino.util.DateTimeZoneIndex.getDateTimeZone;
 
 @FunctionPreimage(TimestampWithTimeZoneCastPreimage.class)
@@ -56,6 +57,6 @@ public final class DateToTimestampWithTimeZoneCast
         // date is encoded as milliseconds at midnight in UTC
         // convert to midnight in the session timezone
         DateTimeZone zone = getDateTimeZone(session.getTimeZoneKey());
-        return epochMillis - zone.getOffset(epochMillis);
+        return localMillisToUtc(zone, epochMillis);
     }
 }

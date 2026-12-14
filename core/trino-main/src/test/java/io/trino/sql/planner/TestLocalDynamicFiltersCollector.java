@@ -254,7 +254,7 @@ public class TestLocalDynamicFiltersCollector
                     DATE,
                     createTimestampWithTimeZoneType(precision),
                     inputs,
-                    parseTimestampWithTimeZone(precision, "2011-04-02 23:00:00" + fraction + " UTC"));
+                    parseTimestampWithTimeZone(precision, "2011-04-03 00:00:00" + fraction + " UTC"));
         }
     }
 
