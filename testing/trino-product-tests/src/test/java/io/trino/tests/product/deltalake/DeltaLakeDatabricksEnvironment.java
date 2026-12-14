@@ -37,11 +37,18 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.regex.Pattern;
 
+import static com.google.common.base.Preconditions.checkState;
 import static io.trino.testing.SystemEnvironmentUtils.requireEnv;
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.DATABRICKS_COMMUNICATION_FAILURE_MATCH;
 import static java.time.temporal.ChronoUnit.SECONDS;
@@ -57,6 +64,12 @@ public class DeltaLakeDatabricksEnvironment
     private static final Logger log = Logger.get(DeltaLakeDatabricksEnvironment.class);
 
     private static final Pattern DATABRICKS_COMMUNICATION_FAILURE = Pattern.compile(DATABRICKS_COMMUNICATION_FAILURE_MATCH);
+    // Failures known to reject a statement before execution because the pooled session or cluster is already gone
+    private static final Pattern STALE_DATABRICKS_SESSION = Pattern.compile(
+            "Invalid SessionHandle" +
+                    "|Session is closed" +
+                    "|The current cluster state is Terminated",
+            Pattern.CASE_INSENSITIVE);
 
     // Opening a session is safe to repeat, and outages of the Databricks cluster last up to a few minutes
     private static final RetryPolicy<Connection> OPEN_CONNECTION_RETRY_POLICY = RetryPolicy.<Connection>builder()
@@ -67,12 +80,7 @@ public class DeltaLakeDatabricksEnvironment
             .onRetry(event -> log.warn(event.getLastException(), "Failed to connect to Databricks on attempt %d, will retry", event.getAttemptCount()))
             .build();
 
-    @FunctionalInterface
-    protected interface ConnectionFactory
-    {
-        Connection create()
-                throws SQLException;
-    }
+    private record PooledConnection(Connection connection, boolean reused) {}
 
     static {
         try {
@@ -83,6 +91,11 @@ public class DeltaLakeDatabricksEnvironment
         }
     }
 
+    private final Object databricksConnectionLock = new Object();
+    private final Deque<Connection> idleDatabricksConnections = new ArrayDeque<>();
+    private final Set<Connection> openDatabricksConnections = Collections.newSetFromMap(new IdentityHashMap<>());
+    private boolean closed;
+
     private Network network;
     private TrinoContainer trino;
 
@@ -91,6 +104,10 @@ public class DeltaLakeDatabricksEnvironment
     {
         if (trino != null && trino.isRunning()) {
             return;
+        }
+
+        synchronized (databricksConnectionLock) {
+            closed = false;
         }
 
         String awsRegion = requireEnv("AWS_REGION");
@@ -157,12 +174,22 @@ public class DeltaLakeDatabricksEnvironment
 
     public QueryResult executeTrinoSql(@Language("SQL") String sql)
     {
-        return executeSql(this::createTrinoConnection, sql, "Trino");
+        try (Connection connection = createTrinoConnection()) {
+            return executeStatement(connection, sql);
+        }
+        catch (SQLException e) {
+            throw new RuntimeException("Failed to execute Trino query: " + sql + " (" + e.getMessage() + ")", e);
+        }
     }
 
     public QueryResult executeDatabricksSql(@Language("SQL") String sql)
     {
-        return executeSql(this::createDatabricksConnection, sql, "Databricks");
+        try {
+            return executeDatabricksStatement(sql);
+        }
+        catch (SQLException e) {
+            throw new RuntimeException("Failed to execute Databricks query: " + sql + " (" + e.getMessage() + ")", e);
+        }
     }
 
     public GlueClient createGlueClient()
@@ -225,6 +252,17 @@ public class DeltaLakeDatabricksEnvironment
     @Override
     protected void doClose()
     {
+        List<Connection> connectionsToClose;
+        synchronized (databricksConnectionLock) {
+            closed = true;
+            connectionsToClose = List.copyOf(openDatabricksConnections);
+            openDatabricksConnections.clear();
+            idleDatabricksConnections.clear();
+        }
+        for (Connection connection : connectionsToClose) {
+            closeQuietly(connection);
+        }
+
         if (trino != null) {
             trino.close();
             trino = null;
@@ -235,26 +273,165 @@ public class DeltaLakeDatabricksEnvironment
         }
     }
 
-    private static QueryResult executeSql(ConnectionFactory connectionFactory, String sql, String engine)
+    private QueryResult executeDatabricksStatement(String sql)
+            throws SQLException
     {
-        try (Connection connection = connectionFactory.create();
-                Statement statement = connection.createStatement()) {
+        PooledConnection pooled = borrowDatabricksConnection();
+        Statement statement = null;
+        boolean executed = false;
+        try {
+            statement = pooled.connection().createStatement();
             boolean hasResultSet = statement.execute(sql);
-            if (hasResultSet) {
-                try (ResultSet resultSet = statement.getResultSet()) {
-                    return QueryResult.forResultSet(resultSet);
-                }
-            }
-
-            int updateCount = statement.getUpdateCount();
-            if (updateCount < 0) {
-                updateCount = 0;
-            }
-            return QueryResult.forRows(List.of(List.of(updateCount)));
+            executed = true;
+            QueryResult result = readStatementResult(statement, hasResultSet);
+            Statement toClose = statement;
+            statement = null;
+            toClose.close();
+            releaseDatabricksConnection(pooled.connection(), true);
+            return result;
         }
         catch (SQLException e) {
-            throw new RuntimeException("Failed to execute " + engine + " query: " + sql + " (" + e.getMessage() + ")", e);
+            closeQuietly(statement);
+            releaseDatabricksConnection(pooled.connection(), false);
+            if (pooled.reused() && !executed && isPreExecutionStaleSessionFailure(e)) {
+                log.warn(e, "Retrying Databricks operation on a fresh connection after stale session failure");
+                Connection fresh = openTrackedDatabricksConnection();
+                try {
+                    QueryResult result = executeStatement(fresh, sql);
+                    releaseDatabricksConnection(fresh, true);
+                    return result;
+                }
+                catch (Throwable retryFailure) {
+                    releaseDatabricksConnection(fresh, false);
+                    throw retryFailure;
+                }
+            }
+            throw e;
         }
+        catch (Throwable t) {
+            closeQuietly(statement);
+            releaseDatabricksConnection(pooled.connection(), false);
+            throw t;
+        }
+    }
+
+    private PooledConnection borrowDatabricksConnection()
+            throws SQLException
+    {
+        List<Connection> discarded = new ArrayList<>();
+        PooledConnection borrowed = null;
+        synchronized (databricksConnectionLock) {
+            checkState(!closed, "Environment is closed");
+            while (!idleDatabricksConnections.isEmpty()) {
+                Connection connection = idleDatabricksConnections.pollLast();
+                if (!isClosedQuietly(connection)) {
+                    borrowed = new PooledConnection(connection, true);
+                    break;
+                }
+                openDatabricksConnections.remove(connection);
+                discarded.add(connection);
+            }
+        }
+        for (Connection connection : discarded) {
+            closeQuietly(connection);
+        }
+        if (borrowed != null) {
+            return borrowed;
+        }
+        return new PooledConnection(openTrackedDatabricksConnection(), false);
+    }
+
+    private Connection openTrackedDatabricksConnection()
+            throws SQLException
+    {
+        Connection connection = createDatabricksConnection();
+        boolean closeConnection = false;
+        synchronized (databricksConnectionLock) {
+            if (closed) {
+                closeConnection = true;
+            }
+            else {
+                openDatabricksConnections.add(connection);
+            }
+        }
+        if (closeConnection) {
+            closeQuietly(connection);
+            throw new IllegalStateException("Environment is closed");
+        }
+        return connection;
+    }
+
+    private void releaseDatabricksConnection(Connection connection, boolean healthy)
+    {
+        boolean closeConnection = !healthy || isClosedQuietly(connection);
+        synchronized (databricksConnectionLock) {
+            if (!closeConnection && !closed) {
+                idleDatabricksConnections.addLast(connection);
+                return;
+            }
+            openDatabricksConnections.remove(connection);
+        }
+        closeQuietly(connection);
+    }
+
+    private static boolean isPreExecutionStaleSessionFailure(Throwable throwable)
+    {
+        for (Throwable cause : Throwables.getCausalChain(throwable)) {
+            String message = cause.getMessage();
+            if (message != null && STALE_DATABRICKS_SESSION.matcher(message).find()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isClosedQuietly(Connection connection)
+    {
+        try {
+            return connection.isClosed();
+        }
+        catch (SQLException e) {
+            log.debug(e, "Failed to check if Databricks connection is closed");
+            return true;
+        }
+    }
+
+    private static void closeQuietly(AutoCloseable closeable)
+    {
+        if (closeable == null) {
+            return;
+        }
+        try {
+            closeable.close();
+        }
+        catch (Exception e) {
+            log.debug(e, "Failed to close Databricks JDBC resource");
+        }
+    }
+
+    private static QueryResult executeStatement(Connection connection, String sql)
+            throws SQLException
+    {
+        try (Statement statement = connection.createStatement()) {
+            boolean hasResultSet = statement.execute(sql);
+            return readStatementResult(statement, hasResultSet);
+        }
+    }
+
+    private static QueryResult readStatementResult(Statement statement, boolean hasResultSet)
+            throws SQLException
+    {
+        if (hasResultSet) {
+            try (ResultSet resultSet = statement.getResultSet()) {
+                return QueryResult.forResultSet(resultSet);
+            }
+        }
+
+        int updateCount = statement.getUpdateCount();
+        if (updateCount < 0) {
+            updateCount = 0;
+        }
+        return QueryResult.forRows(List.of(List.of(updateCount)));
     }
 
     protected static String appendJdbcOption(String jdbcUrl, String option)
