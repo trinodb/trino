@@ -221,6 +221,8 @@
         Since 1.1.0, the default behaviour for such conflicts changed from overwriting the artifact to failing the build.
         -->
         <provisio.fallbackTargetFileNameMode>GA</provisio.fallbackTargetFileNameMode>
+        <!-- CI-only flag for build-pt: overrides Provisio gzip level (0 skips recompressing JARs) -->
+        <trino.ci.provisio.gzip-compression-level>6</trino.ci.provisio.gzip-compression-level>
         <!-- CI-only flag for build-pt: skips test compilation (except trino-product-tests) and test-helper module compilation -->
         <trino.ci.pt-build>false</trino.ci.pt-build>
         <!-- Enabled by the gib profile, see the gitflow-incremental-builder plugin declaration below. -->

@@ -929,8 +929,24 @@ jobs:
     needs: path-filters
     if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.path-filters.outputs.non_docs == 'true'
     runs-on: ubuntu-latest
+    env:
+      # Modules outside the trino-server / trino-cli / trino-product-tests closure
+      NON_PT_MODULES: |
+        trino-benchmark-queries
+        trino-benchto-benchmarks
+        trino-example-http
+        trino-example-jdbc
+        trino-faulttolerant-tests
+        trino-http-server-event-listener
+        trino-proxy
+        trino-server-dev
+        trino-test-jdbc-compatibility-old-driver
+        trino-test-jdbc-compatibility-old-server
+        trino-tests
+        trino-verifier
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      base-image-cache-key: ${{ steps.base-image-key.outputs.key }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -945,12 +961,12 @@ jobs:
         with:
           cache: restore
           cleanup-node: true
-          bun-cache: true
-      - name: Maven Install
+      - name: Test product-test scripts
         run: |
-          export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} -P product-test-distribution -pl '!:trino-docs'
+          .github/bin/build-pt-matrix.py --test
+          .github/bin/build-pt-image.py --test
       - name: Determine changed Maven modules
+        id: changed-modules
         if: >-
           (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
           !contains(github.event.pull_request.labels.*.name, 'tests:all') &&
@@ -960,35 +976,38 @@ jobs:
           # Only modules with non-test changes, except product tests, whose tests are the product tests themselves.
           # Changes outside any module are logged as trino-root. GIB writes no file when it is disabled.
           $MAVEN validate ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -pl '!:trino-docs' \
+            -P disable-check-spi-dependencies \
             -Dgib.buildDownstream=false -Dgib.buildUpstream=false \
             '-Dgib.excludePathsMatching=(?!testing/trino-product-tests/).*/src/test/.*' \
             -Dgib.logImpactedGavTo=gib-changed.log
-      - name: Build Trino Docker image for product tests
+          if [ -f gib-changed.log ]; then
+            # Skip build if no modules changed, or if changes are exclusively in non-server/non-PT modules
+            non_pt_modules=$(printf '%s\n' "${NON_PT_MODULES}" | sed '/^$/d' | paste -sd'|' -)
+            non_pt_pattern="^($|io\.trino:(${non_pt_modules}):)"
+            grep_status=0
+            grep -vqE "${non_pt_pattern}" gib-changed.log || grep_status=$?
+            if [ "${grep_status}" -eq 1 ]; then
+              echo "No server or product-test modules changed; skipping product-test build"
+              echo "skip_build=true" >> "$GITHUB_OUTPUT"
+            elif [ "${grep_status}" -gt 1 ]; then
+              exit "${grep_status}"
+            fi
+          fi
+      - name: Maven Install
+        if: steps.changed-modules.outputs.skip_build != 'true'
         run: |
-          cd core/docker
-          ./build.sh -a amd64 -t product-tests-trino -x
-          version=$(../../mvnw -f ../../pom.xml --quiet help:evaluate -Dexpression=project.version -DforceStdout --raw-streams)
-          docker save "product-tests-trino:${version}-amd64" | gzip > ../../product-tests-trino-image.tar.gz
-      - name: Product tests artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: product tests image and CLI
-          path: |
-            client/trino-cli/target/*-executable.jar
-            product-tests-trino-image.tar.gz
-          retention-days: 1
-      - name: Product test distribution
-        uses: actions/upload-artifact@v7
-        with:
-          name: product test distribution
-          path: |
-            testing/trino-product-tests/target/product-test-distribution
-            testing/trino-product-tests/target/downloaded-jars
-          retention-days: 1
-      - name: Test product-test matrix script
-        run: .github/bin/build-pt-matrix.py --test
+          export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
+          # Skip non-PT test compilation (ci-pt-build profile), Web UI frontend bundling,
+          # Provisio gzip CPU overhead, and modules outside the server/CLI/product-tests closure.
+          excluded_modules=$(printf '%s\n' "${NON_PT_MODULES}" | sed '/^$/d; s/^/!:/' | paste -sd',' -)
+          $MAVEN install ${MAVEN_FAST_INSTALL} \
+            -P ci-pt-build,product-test-distribution \
+            -Dskip.installbun=true -Dskip.bun=true \
+            -Dtrino.ci.provisio.gzip-compression-level=0 \
+            -pl "!:trino-docs,${excluded_modules}"
       - name: Build product-test matrix from changed modules
         if: >-
+          steps.changed-modules.outputs.skip_build != 'true' &&
           (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
           !contains(github.event.pull_request.labels.*.name, 'tests:all') &&
           !contains(github.event.pull_request.labels.*.name, 'tests:all-product')
@@ -1004,9 +1023,10 @@ jobs:
             > matrix.json
       - name: Build full product-test matrix
         if: >-
-          (github.event_name != 'pull_request' && github.event_name != 'merge_group') ||
+          steps.changed-modules.outputs.skip_build != 'true' &&
+          ((github.event_name != 'pull_request' && github.event_name != 'merge_group') ||
           contains(github.event.pull_request.labels.*.name, 'tests:all') ||
-          contains(github.event.pull_request.labels.*.name, 'tests:all-product')
+          contains(github.event.pull_request.labels.*.name, 'tests:all-product'))
         env:
           # Whether the secrets of the secret-suites in product-test-suites.yaml are available, not their values
           ABFS_ACCESS_KEY: ${{ secrets.AZURE_ABFS_HIERARCHICAL_ACCESS_KEY != '' && 'present' || '' }}
@@ -1015,8 +1035,59 @@ jobs:
         run: .github/bin/build-pt-matrix.py -v --server core/trino-server/target/trino-server-*.tar.gz > matrix.json
       - id: set-matrix
         run: |
+          if [ ! -f matrix.json ]; then
+            echo '{}' > matrix.json
+          fi
           echo "PT matrix: $(jq '.' matrix.json)"
           echo "matrix=$(jq -c '.' matrix.json)" >> $GITHUB_OUTPUT
+      # Base image staleness bound: changes to Dockerfile, build scripts, or corretto.release
+      # invalidate the cache immediately; floating :latest upstream images refresh at least weekly
+      # (at most 7 days stale via the UTC ISO week in the cache key).
+      - name: Compute product-test base image cache key
+        id: base-image-key
+        if: steps.set-matrix.outputs.matrix != '{}'
+        run: |
+          key=$(.github/bin/build-pt-image.py --base-cache-key)
+          echo "key=${key}" >> "$GITHUB_OUTPUT"
+      - name: Check product-test base image cache
+        id: base-image-cache
+        # Skip lookup/build/save on repository_dispatch, which runs PR code with default-branch cache scope
+        if: >-
+          steps.set-matrix.outputs.matrix != '{}' &&
+          github.event_name != 'repository_dispatch'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/trino-pt-base.tar
+          key: ${{ steps.base-image-key.outputs.key }}
+          lookup-only: true
+      - name: Build product-test base image
+        if: >-
+          steps.set-matrix.outputs.matrix != '{}' &&
+          steps.base-image-cache.outputs.cache-hit != 'true' &&
+          github.event_name != 'repository_dispatch'
+        run: .github/bin/build-pt-image.py --build-base "${RUNNER_TEMP}/trino-pt-base.tar"
+      - name: Save product-test base image cache
+        if: >-
+          steps.set-matrix.outputs.matrix != '{}' &&
+          steps.base-image-cache.outputs.cache-hit != 'true' &&
+          github.event_name != 'repository_dispatch'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/trino-pt-base.tar
+          key: ${{ steps.base-image-key.outputs.key }}
+      - name: Product tests artifact
+        if: steps.set-matrix.outputs.matrix != '{}'
+        uses: actions/upload-artifact@v7
+        with:
+          name: product tests
+          compression-level: 0
+          path: |
+            client/trino-cli/target/*-executable.jar
+            core/trino-server/target/trino-server-*.tar.gz
+            testing/trino-product-tests/target/product-test-distribution
+            testing/trino-product-tests/target/downloaded-jars
+          retention-days: 1
       - name: Cancel merge queue workflow
         if: ${{ failure() && github.event_name == 'merge_group' }}
         env:
@@ -1053,6 +1124,11 @@ jobs:
         with:
           cache: 'false'
           maven: 'false'
+      - name: Restore product-test base image cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/trino-pt-base.tar
+          key: ${{ needs.build-pt.outputs.base-image-cache-key }}
       - name: Product tests artifact
         id: product-tests-artifact
         uses: actions/download-artifact@v8
@@ -1061,22 +1137,21 @@ jobs:
         timeout-minutes: 5
         continue-on-error: true
         with:
-          name: product tests image and CLI
+          name: product tests
       - name: Product tests artifact (retry)
         if: steps.product-tests-artifact.outcome != 'success'
         uses: actions/download-artifact@v8
         timeout-minutes: 10
         with:
-          name: product tests image and CLI
-      - name: Product test distribution
-        uses: actions/download-artifact@v8
-        with:
-          name: product test distribution
-          path: testing/trino-product-tests/target
-      - name: Load Trino Docker image for product tests
+          name: product tests
+      - name: Build Trino Docker image for product tests
         run: |
-          image=$(gzip -dc product-tests-trino-image.tar.gz | docker load | sed -n 's/^Loaded image: //p')
-          docker tag "${image}" trino:for-product-tests
+          .github/bin/build-pt-image.py \
+            --build-image trino:for-product-tests \
+            --base-tar "${RUNNER_TEMP}/trino-pt-base.tar" \
+            --suites "${MATRIX_SUITE}"
+          rm -f core/trino-server/target/trino-server-*.tar.gz
+          docker builder prune -af
       - name: Product Tests (JUnit suites)
         id: tests
         env:

@@ -61,9 +61,17 @@ def main():
         action="store_true",
         help="Test this script instead of executing it",
     )
+    parser.add_argument(
+        "--plugins",
+        nargs="+",
+        metavar="SUITE",
+        help="Print the comma-separated server plugins needed by the given suite(s), or ALL for the smoke suite",
+    )
     args = parser.parse_args()
     if args.changed is not None and args.classpath is None:
         parser.error("--changed requires --classpath")
+    if args.plugins is not None and (args.changed is not None or args.server is not None or args.classpath is not None):
+        parser.error("--plugins cannot be combined with --changed, --server, or --classpath")
     logging.basicConfig(level=args.loglevel, format="%(levelname)s: %(message)s")
 
     if args.test:
@@ -72,6 +80,10 @@ def main():
         return
 
     config = load_config(SUITES_FILE)
+    if args.plugins is not None:
+        plugins = suite_plugins(config, args.plugins)
+        print("ALL" if plugins is None else ",".join(plugins))
+        return
     with tarfile.open(args.server or server_tarball(Path())) as server:
         server_files = server.getnames()
     validate_config(config, {path.stem for path in SUITE_DIR.glob("Suite*.java")} - SUITE_HELPERS, server_plugins(server_files))
@@ -120,6 +132,23 @@ def enabled_suites(config):
 def all_suites(config):
     """The smoke suite first, as it runs for every change, then the other suites."""
     return [config["smoke-suite"]] + enabled_suites(config)
+
+
+def suite_plugins(config, requested):
+    """Return sorted server plugins needed by requested suites, or None when the smoke suite requires all plugins."""
+    if not requested:
+        raise ValueError("At least one suite must be specified")
+    smoke = config["smoke-suite"]
+    suites = config["suites"]
+    unknown = sorted({suite for suite in requested if suite != smoke and suite not in suites})
+    if unknown:
+        raise ValueError(f"Unknown suite(s) in {SUITES_FILE}: {unknown}")
+    if smoke in requested:
+        return None
+    keep = set(config["installed-by-default"])
+    for suite in requested:
+        keep.update(suites[suite])
+    return sorted(keep)
 
 
 def server_plugins(server_files):
@@ -356,6 +385,17 @@ class TestBuildMatrix(unittest.TestCase):
             validate_config(self.CONFIG, suites, plugins - {"opa"})
         with self.assertRaisesRegex(ValueError, r"Secret suites not declared in .*\['SuiteNew'\]"):
             validate_config({**self.CONFIG, "secret-suites": {"SuiteNew": "SECRET"}}, suites, plugins)
+
+    def test_suite_plugins(self):
+        self.assertEqual(suite_plugins(self.CONFIG, ["SuiteMysql"]), ["mariadb", "mysql", "tpch"])
+        self.assertEqual(suite_plugins(self.CONFIG, ["SuiteTls"]), ["tpch"])
+        self.assertEqual(suite_plugins(self.CONFIG, ["SuiteMysql", "SuiteHive"]), ["hive", "mariadb", "mysql", "tpch"])
+        self.assertIsNone(suite_plugins(self.CONFIG, ["SuiteSmoke"]))
+        self.assertIsNone(suite_plugins(self.CONFIG, ["SuiteMysql", "SuiteSmoke"]))
+        with self.assertRaisesRegex(ValueError, r"Unknown suite\(s\) .*\['SuiteUnknown'\]"):
+            suite_plugins(self.CONFIG, ["SuiteUnknown"])
+        with self.assertRaisesRegex(ValueError, r"At least one suite"):
+            suite_plugins(self.CONFIG, [])
 
 
 if __name__ == "__main__":

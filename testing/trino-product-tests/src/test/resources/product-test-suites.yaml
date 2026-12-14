@@ -1,6 +1,7 @@
 # The server plugins each product test suite uses. A suite runs with only the declared plugins installed,
 # so it fails when it uses a plugin it does not declare. CI runs a suite when one of its plugins changes,
-# see .github/bin/build-pt-matrix.py, which also checks that every server plugin is declared.
+# and prunes undeclared plugins when building each suite's image; see .github/bin/build-pt-matrix.py
+# (which also checks that every server plugin is declared) and .github/bin/build-pt-image.py.
 
 # Runs with all plugins installed, for every change, to catch conflicts between plugins,
 # for example two plugins registering the same function
