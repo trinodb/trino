@@ -19,6 +19,7 @@ import io.trino.testing.containers.environment.Row;
 import io.trino.testing.services.junit.Flaky;
 import io.trino.tests.product.TestGroup;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -30,15 +31,18 @@ import static io.trino.testing.containers.environment.QueryResultAssert.assertTh
 import static io.trino.testing.containers.environment.Row.row;
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.DATABRICKS_COMMUNICATION_FAILURE_ISSUE;
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.DATABRICKS_COMMUNICATION_FAILURE_MATCH;
+import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.GLUE_METASTORE_RESOURCE;
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.dropDeltaTableWithRetry;
 import static io.trino.tests.product.utils.ParquetPageIndexTestUtils.assertPageIndexReads;
 import static java.lang.String.format;
+import static org.junit.jupiter.api.parallel.ResourceAccessMode.READ;
 
 @ProductTest
 @RequiresEnvironment(DeltaLakeDatabricksEnvironment.class)
 @TestGroup.ConfiguredFeatures
 @TestGroup.DeltaLakeDatabricks
 @TestGroup.ProfileSpecificTests
+@ResourceLock(value = GLUE_METASTORE_RESOURCE, mode = READ)
 class TestDeltaLakeWriteDatabricksCompatibilityDatabricks
 {
     @Test

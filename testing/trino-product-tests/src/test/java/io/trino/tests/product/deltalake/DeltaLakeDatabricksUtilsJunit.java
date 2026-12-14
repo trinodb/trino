@@ -34,6 +34,7 @@ public final class DeltaLakeDatabricksUtilsJunit
 {
     private static final Logger log = Logger.get(DeltaLakeDatabricksUtilsJunit.class);
 
+    public static final String GLUE_METASTORE_RESOURCE = "delta-lake-databricks-glue-metastore";
     public static final String DATABRICKS_COMMUNICATION_FAILURE_ISSUE = "https://github.com/trinodb/trino/issues/14391, https://github.com/trinodb/trino/issues/27642";
     @Language("RegExp")
     public static final String DATABRICKS_COMMUNICATION_FAILURE_MATCH =
