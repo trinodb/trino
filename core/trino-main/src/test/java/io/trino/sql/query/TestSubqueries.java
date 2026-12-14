@@ -97,6 +97,19 @@ public class TestSubqueries
     }
 
     @Test
+    public void testSubqueriesDifferingInClause()
+    {
+        // a global aggregation returns a row when WHERE removes all input, but not when HAVING removes it
+        assertThat(assertions.query(
+                "SELECT (SELECT count(*) FROM (VALUES 1) t(x) WHERE false), (SELECT count(*) FROM (VALUES 1) t(x) HAVING false)"))
+                .matches("VALUES (BIGINT '0', CAST(NULL AS bigint))");
+
+        assertThat(assertions.query(
+                "SELECT (SELECT count(*) FROM (VALUES 1) t(x) HAVING false), (SELECT count(*) FROM (VALUES 1) t(x) WHERE false)"))
+                .matches("VALUES (CAST(NULL AS bigint), BIGINT '0')");
+    }
+
+    @Test
     public void testCorrelatedExistsSubqueriesWithOrPredicateAndNull()
     {
         assertions.assertQueryAndPlan(
@@ -1554,31 +1567,6 @@ public class TestSubqueries
                 "SELECT ROW(1) = ALL (SELECT BIGINT '1')"))
                 .describedAs("Explicit row type for value side w/ coercion on value side")
                 .matches("VALUES true");
-
-        assertThat(assertions.query(
-                "SELECT ROW(1, 2) = ALL (SELECT 1, 2)"))
-                .describedAs("Multi-column row type")
-                .matches("VALUES true");
-
-        assertThat(assertions.query(
-                "SELECT ROW(1, 2) = ALL (SELECT BIGINT '1', BIGINT '2')"))
-                .describedAs("Multi-column row type with coercion on value side")
-                .matches("VALUES true");
-
-        assertThat(assertions.query(
-                "SELECT ROW(BIGINT '1', BIGINT '2') = ALL (SELECT 1, 2)"))
-                .describedAs("Multi-column row type with coercion on subquery side")
-                .matches("VALUES true");
-
-        assertThat(assertions.query(
-                "SELECT ROW(BIGINT '1', 2) = ALL (SELECT 1, BIGINT '2')"))
-                .describedAs("Multi-column row type with coercion on both sides")
-                .matches("VALUES true");
-
-        assertThat(assertions.query(
-                "SELECT NULL = ALL (SELECT 1, BIGINT '2')"))
-                .describedAs("Multi-column row type, null value")
-                .matches("VALUES CAST(NULL AS boolean)");
     }
 
     @Test
@@ -1703,6 +1691,325 @@ public class TestSubqueries
                 "SELECT NULL IN (SELECT 1, BIGINT '2')"))
                 .describedAs("Multi-column row type, null value")
                 .matches("VALUES CAST(NULL AS boolean)");
+    }
+
+    @Test
+    public void testQuantifiedComparisonWithRow()
+    {
+        assertThat(assertions.query(
+                "SELECT ROW(1, 2) = ALL (SELECT 1, 2)"))
+                .describedAs("Multi-column row type")
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT ROW(1, 2) = ALL (SELECT BIGINT '1', BIGINT '2')"))
+                .describedAs("Multi-column row type with coercion on value side")
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT ROW(BIGINT '1', BIGINT '2') = ALL (SELECT 1, 2)"))
+                .describedAs("Multi-column row type with coercion on subquery side")
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT ROW(BIGINT '1', 2) = ALL (SELECT 1, BIGINT '2')"))
+                .describedAs("Multi-column row type with coercion on both sides")
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT NULL = ALL (SELECT 1, BIGINT '2')"))
+                .describedAs("Multi-column row type, null value")
+                .matches("VALUES CAST(NULL AS boolean)");
+    }
+
+    @Test
+    public void testQuantifiedComparisonWithRowContainingNull()
+    {
+        // TODO https://github.com/trinodb/trino/issues/32480 should be NULL
+        assertThat(assertions.query(
+                "SELECT ROW(1, CAST(NULL AS integer)) = ALL (VALUES (1, 2), (1, 3))"))
+                .matches("VALUES false");
+
+        assertThat(assertions.query(
+                "SELECT ROW(1, CAST(NULL AS integer)) = ALL (VALUES (1, 2), (2, 3))"))
+                .matches("VALUES false");
+
+        // TODO https://github.com/trinodb/trino/issues/32480 should be NULL
+        assertThat(assertions.query(
+                "SELECT ROW(1, CAST(NULL AS integer)) <> ANY (VALUES (1, 2), (1, 3))"))
+                .matches("VALUES true");
+
+        // TODO https://github.com/trinodb/trino/issues/32480 should be NULL
+        assertThat(assertions.query(
+                "SELECT ROW(1, 5) = ALL (VALUES (1, 5), (1, CAST(NULL AS integer)))"))
+                .matches("VALUES true");
+
+        // TODO https://github.com/trinodb/trino/issues/32480 should be NULL
+        assertThat(assertions.query(
+                "SELECT ROW(1, 3) < ALL (VALUES (1, 5), (1, CAST(NULL AS integer)))"))
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT ROW(1, CAST(NULL AS integer)) < ALL (VALUES (1, 2), (0, 0))"))
+                .matches("VALUES false");
+
+        assertThat(assertions.query(
+                "SELECT ROW(1, CAST(NULL AS integer)) < ANY (VALUES (1, 2), (2, 0))"))
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT ROW(1, CAST(NULL AS integer)) < ANY (VALUES (1, 2), (0, 0))"))
+                .matches("VALUES CAST(NULL AS boolean)");
+
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS row(integer, integer)) < ALL (VALUES (1, 2))"))
+                .matches("VALUES CAST(NULL AS boolean)");
+
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS row(integer, integer)) < ALL (SELECT 1, 2 WHERE false)"))
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT ROW(1, CAST(NULL AS integer)) < ANY (SELECT 1, 2 WHERE false)"))
+                .matches("VALUES false");
+
+        assertThat(assertions.query(
+                "SELECT x < ALL (VALUES (1, 5), (1, 5), (2, 0)) FROM (VALUES ROW(ROW(0, 0)), ROW(ROW(1, 5)), ROW(CAST(NULL AS row(integer, integer))), ROW(ROW(0, CAST(NULL AS integer)))) t(x)"))
+                .matches("VALUES true, false, CAST(NULL AS boolean), true");
+
+        assertThat(assertions.query(
+                "SELECT k, x < ALL (SELECT a, b FROM (VALUES (1, 1, 5), (1, 2, CAST(NULL AS integer)), (2, 0, 0)) u(k, a, b) WHERE u.k = t.k) " +
+                        "FROM (VALUES (1, ROW(1, 0)), (2, ROW(1, 0)), (3, ROW(1, 0))) t(k, x)"))
+                .matches("VALUES (1, true), (2, false), (3, true)");
+
+        assertThat(assertions.query(
+                "SELECT k, x > ANY (SELECT a, b FROM (VALUES (1, 1, CAST(NULL AS integer)), (2, 0, 0)) u(k, a, b) WHERE u.k = t.k) " +
+                        "FROM (VALUES (1, ROW(1, 0)), (2, ROW(1, 0)), (3, ROW(1, 0))) t(k, x)"))
+                .matches("VALUES (1, CAST(NULL AS boolean)), (2, true), (3, false)");
+
+        // TODO https://github.com/trinodb/trino/issues/7798 should be NULL
+        assertThat(assertions.query(
+                "SELECT ROW(1, CAST(NULL AS integer)) = ANY (VALUES (1, 2), (1, 3))"))
+                .matches("VALUES false");
+
+        // TODO https://github.com/trinodb/trino/issues/7798 should be NULL
+        assertThat(assertions.query(
+                "SELECT ROW(1, CAST(NULL AS integer)) <> ALL (VALUES (1, 2), (1, 3))"))
+                .matches("VALUES true");
+    }
+
+    @Test
+    public void testQuantifiedComparisonWithArray()
+    {
+        assertThat(assertions.query(
+                "SELECT ARRAY[1] > ANY (VALUES ARRAY[0], ARRAY[2])"))
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT ARRAY[1] > ALL (VALUES ARRAY[0], ARRAY[2])"))
+                .matches("VALUES false");
+
+        assertThat(assertions.query(
+                "SELECT ARRAY[1, 2] < ALL (VALUES ARRAY[1, 3], ARRAY[2])"))
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT ARRAY[1] = ALL (VALUES ARRAY[1], ARRAY[1])"))
+                .matches("VALUES true");
+
+        // TODO https://github.com/trinodb/trino/issues/32480 should be NULL
+        assertThat(assertions.query(
+                "SELECT ARRAY[CAST(NULL AS integer)] = ALL (VALUES ARRAY[2], ARRAY[3])"))
+                .matches("VALUES false");
+
+        // TODO https://github.com/trinodb/trino/issues/32480 should be NULL
+        assertThat(assertions.query(
+                "SELECT ARRAY[CAST(NULL AS integer)] <> ANY (VALUES ARRAY[2], ARRAY[3])"))
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT ARRAY[1, CAST(NULL AS integer)] = ALL (VALUES ARRAY[1, 2], ARRAY[2, 2])"))
+                .matches("VALUES false");
+
+        assertThat(assertions.query(
+                "SELECT x FROM (VALUES ARRAY[1], ARRAY[2]) t(x) WHERE x <> ANY (SELECT ARRAY[2] WHERE cardinality(t.x) > 0)"))
+                .matches("VALUES ARRAY[1]");
+
+        assertThat(assertions.query(
+                "SELECT ARRAY[1] <> ALL (VALUES ARRAY[2], ARRAY[3]), ARRAY[2] <> ALL (VALUES ARRAY[2], ARRAY[3])"))
+                .matches("VALUES (true, false)");
+
+        assertThat(assertions.query(
+                "SELECT x, ARRAY[x] < ALL (SELECT DISTINCT ARRAY[y] FROM (VALUES 1, 2, 2, 3) u(y) WHERE u.y > t.x), ARRAY[x] < ANY (SELECT DISTINCT ARRAY[y] FROM (VALUES 1, 2, 2, 3) u(y) WHERE u.y > t.x) " +
+                        "FROM (VALUES 1, 2, 3) t(x)"))
+                .matches("VALUES (1, true, true), (2, true, true), (3, true, false)");
+
+        assertThat(assertions.query(
+                "SELECT cardinality(h), ARRAY[x] < ALL (SELECT ARRAY[y] FROM (VALUES 1, 2) u(y)) " +
+                        "FROM (SELECT approx_set(x) h, x FROM (VALUES 1, 2) v(x) GROUP BY x)"))
+                .matches("VALUES (BIGINT '1', false), (BIGINT '1', false)");
+
+        // TODO https://github.com/trinodb/trino/issues/7798 should be NULL
+        assertThat(assertions.query(
+                "SELECT ARRAY[CAST(NULL AS integer)] = ANY (VALUES ARRAY[2], ARRAY[3])"))
+                .matches("VALUES false");
+    }
+
+    @Test
+    public void testQuantifiedComparisonWithArrayOverCorrelatedUnnest()
+    {
+        assertThat(assertions.query(
+                "SELECT ARRAY[a] > ALL (SELECT ARRAY[x] FROM UNNEST(arr) u(x)) FROM (VALUES (5, ARRAY[1, 2, 2]), (2, ARRAY[1, 2])) t(a, arr)"))
+                .matches("VALUES true, false");
+
+        assertThat(assertions.query(
+                "SELECT ARRAY[a] > ALL (SELECT DISTINCT ARRAY[x] FROM UNNEST(arr) u(x)) FROM (VALUES (5, ARRAY[1, 2, 2]), (2, ARRAY[1, 2])) t(a, arr)"))
+                .matches("VALUES true, false");
+
+        assertThat(assertions.query(
+                "SELECT ARRAY[a] > ALL (SELECT ARRAY[max(x)] FROM UNNEST(arr) u(x) GROUP BY x % 2) FROM (VALUES (5, ARRAY[1, 2, 2]), (2, ARRAY[1, 2])) t(a, arr)"))
+                .matches("VALUES true, false");
+    }
+
+    @Test
+    public void testQuantifiedComparisonWithMap()
+    {
+        // TODO https://github.com/trinodb/trino/issues/32504 should be true
+        assertThat(assertions.query(
+                "SELECT MAP(ARRAY[1], ARRAY[2]) = ALL (VALUES MAP(ARRAY[1], ARRAY[2]))"))
+                .nonTrinoExceptionFailure().hasMessage("Subquery result type must be orderable");
+
+        // TODO https://github.com/trinodb/trino/issues/32504 should be false
+        assertThat(assertions.query(
+                "SELECT MAP(ARRAY[1], ARRAY[2]) = ALL (VALUES MAP(ARRAY[1], ARRAY[2]), MAP(ARRAY[1], ARRAY[3]))"))
+                .nonTrinoExceptionFailure().hasMessage("Subquery result type must be orderable");
+
+        // TODO https://github.com/trinodb/trino/issues/32504 should be true
+        assertThat(assertions.query(
+                "SELECT MAP(ARRAY[1], ARRAY[2]) <> ANY (VALUES MAP(ARRAY[1], ARRAY[3]))"))
+                .nonTrinoExceptionFailure().hasMessage("Subquery result type must be orderable");
+
+        // TODO https://github.com/trinodb/trino/issues/32504 should be NULL
+        assertThat(assertions.query(
+                "SELECT MAP(ARRAY[1], ARRAY[CAST(NULL AS integer)]) = ALL (VALUES MAP(ARRAY[1], ARRAY[2]))"))
+                .nonTrinoExceptionFailure().hasMessage("Subquery result type must be orderable");
+
+        assertThat(assertions.query(
+                "SELECT MAP(ARRAY[1], ARRAY[2]) = ANY (VALUES MAP(ARRAY[1], ARRAY[2])), MAP(ARRAY[1], ARRAY[2]) <> ALL (VALUES MAP(ARRAY[1], ARRAY[2]))"))
+                .matches("VALUES (true, false)");
+    }
+
+    @Test
+    public void testQuantifiedComparisonWithNan()
+    {
+        assertThat(assertions.query(
+                "SELECT 1e0 < ALL (VALUES 2e0, nan()), 1e0 <= ALL (VALUES 2e0, nan()), 3e0 > ALL (VALUES 2e0, nan()), 3e0 >= ALL (VALUES 2e0, nan())"))
+                .matches("VALUES (false, false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT 2e0 = ALL (VALUES 2e0, nan()), 2e0 <> ANY (VALUES 2e0, nan())"))
+                .matches("VALUES (false, true)");
+
+        assertThat(assertions.query(
+                "SELECT 1e0 < ALL (VALUES nan()), nan() < ALL (VALUES 2e0), nan() = ALL (VALUES nan())"))
+                .matches("VALUES (false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT 1e0 < ANY (VALUES 2e0, nan()), 3e0 < ANY (VALUES 2e0, nan())"))
+                .matches("VALUES (true, false)");
+
+        assertThat(assertions.query(
+                "SELECT 1e0 < ALL (VALUES nan(), NULL), 3e0 < ANY (VALUES nan(), NULL)"))
+                .matches("VALUES (false, CAST(NULL AS boolean))");
+
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS double) < ALL (VALUES 2e0, nan()), CAST(NULL AS double) < ALL (VALUES nan())"))
+                .matches("VALUES (CAST(NULL AS boolean), CAST(NULL AS boolean))");
+
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS double) = ALL (VALUES 2e0, nan()), CAST(NULL AS double) <> ANY (VALUES 2e0, nan())"))
+                .matches("VALUES (CAST(NULL AS boolean), CAST(NULL AS boolean))");
+
+        assertThat(assertions.query(
+                "SELECT 1e0 < ALL (SELECT nan() WHERE false)"))
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT REAL '1' < ALL (VALUES REAL '2', CAST(nan() AS real)), REAL '2' = ALL (VALUES REAL '2', CAST(nan() AS real))"))
+                .matches("VALUES (false, false)");
+
+        assertThat(assertions.query(
+                "SELECT x < ALL (VALUES 2e0, nan()) FROM (VALUES 1e0, nan(), NULL) t(x)"))
+                .matches("VALUES false, false, CAST(NULL AS boolean)");
+
+        assertThat(assertions.query(
+                "SELECT k, 1e0 < ALL (SELECT v FROM (VALUES (1, 2e0), (1, nan()), (2, 2e0)) u(k, v) WHERE u.k = t.k) FROM (VALUES 1, 2, 3) t(k)"))
+                .matches("VALUES (1, false), (2, true), (3, true)");
+
+        assertThat(assertions.query(
+                "SELECT 1e0 > ALL (VALUES 0e0, nan()), 1e0 >= ALL (VALUES 0e0, nan()), 1e0 <= ALL (VALUES 2e0, nan())"))
+                .matches("VALUES (false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT 1e0 < ANY (VALUES nan()), 1e0 > ANY (VALUES nan()), CAST(NULL AS double) < ANY (VALUES nan())"))
+                .matches("VALUES (false, false, CAST(NULL AS boolean))");
+
+        assertThat(assertions.query(
+                "SELECT nan() < ANY (VALUES 2e0, nan()), nan() > ANY (VALUES 2e0), nan() = ALL (VALUES 2e0), nan() < ALL (VALUES 2e0, nan())"))
+                .matches("VALUES (false, false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT " +
+                        "NUMBER '1' < ALL (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '1' <= ALL (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '3' > ALL (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '3' >= ALL (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '2' = ALL (VALUES NUMBER '2', NUMBER 'NaN')"))
+                .matches("VALUES (false, false, false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT " +
+                        "NUMBER '1' < ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '1' <= ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '3' > ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '3' >= ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '2' <> ANY (VALUES NUMBER '2', NUMBER 'NaN')"))
+                .matches("VALUES (true, true, true, true, true)");
+
+        assertThat(assertions.query(
+                "SELECT " +
+                        "NUMBER '3' < ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '3' <= ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '1' > ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '1' >= ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER '2' <> ANY (VALUES NUMBER '2', NUMBER '2')"))
+                .matches("VALUES (false, false, false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT " +
+                        "NUMBER '1' < ALL (VALUES NUMBER 'NaN'), " +
+                        "NUMBER '1' > ALL (VALUES NUMBER 'NaN'), " +
+                        "NUMBER '1' < ANY (VALUES NUMBER 'NaN'), " +
+                        "NUMBER '1' > ANY (VALUES NUMBER 'NaN'), " +
+                        "NUMBER 'NaN' = ALL (VALUES NUMBER 'NaN')"))
+                .matches("VALUES (false, false, false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT " +
+                        "NUMBER 'NaN' < ANY (VALUES NUMBER '2', NUMBER 'NaN'), " +
+                        "NUMBER 'NaN' > ANY (VALUES NUMBER '2'), " +
+                        "NUMBER 'NaN' = ALL (VALUES NUMBER '2'), " +
+                        "NUMBER 'NaN' < ALL (VALUES NUMBER '2', NUMBER 'NaN')"))
+                .matches("VALUES (false, false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT NUMBER '1' < ALL (VALUES NUMBER 'NaN', NULL), NUMBER '3' < ANY (VALUES NUMBER 'NaN', NULL), CAST(NULL AS number) < ANY (VALUES NUMBER 'NaN')"))
+                .matches("VALUES (false, CAST(NULL AS boolean), CAST(NULL AS boolean))");
+
+        // TODO https://github.com/trinodb/trino/issues/32480 should be (false, false)
+        assertThat(assertions.query(
+                "SELECT ROW(1e0) < ALL (VALUES ROW(2e0), ROW(nan())), ARRAY[1e0] < ALL (VALUES ARRAY[2e0], ARRAY[nan()])"))
+                .matches("VALUES (false, true)");
     }
 
     @Test

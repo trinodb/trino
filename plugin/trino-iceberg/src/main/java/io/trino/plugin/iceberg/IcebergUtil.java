@@ -70,6 +70,7 @@ import org.apache.iceberg.IcebergManifestUtils;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestReader;
+import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Partitioning;
@@ -90,6 +91,9 @@ import org.apache.iceberg.types.Type.PrimitiveType;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types.NestedField;
 import org.apache.iceberg.types.Types.StructType;
+import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.schema.LogicalTypeAnnotation.VariantLogicalTypeAnnotation;
+import org.apache.parquet.schema.MessageType;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -99,6 +103,7 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -240,6 +245,7 @@ import static org.apache.iceberg.TableProperties.ORC_BLOOM_FILTER_FPP;
 import static org.apache.iceberg.TableProperties.ORC_COMPRESSION;
 import static org.apache.iceberg.TableProperties.PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX;
 import static org.apache.iceberg.TableProperties.PARQUET_COMPRESSION;
+import static org.apache.iceberg.TableProperties.PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX;
 import static org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES;
 import static org.apache.iceberg.TableProperties.WRITE_DATA_LOCATION;
 import static org.apache.iceberg.TableProperties.WRITE_LOCATION_PROVIDER_IMPL;
@@ -265,6 +271,14 @@ public final class IcebergUtil
     private static final String BROKEN_ORC_BLOOM_FILTER_FPP_KEY = "orc.bloom.filter.fpp";
     // For backward compatibility only. DO NOT USE.
     private static final String BROKEN_ORC_BLOOM_FILTER_COLUMNS_KEY = "orc.bloom.filter.columns";
+    // Iceberg v3 row lineage field names
+    private static final Set<String> ROW_LINEAGE_FIELD_NAMES = ImmutableSet.of(MetadataColumns.ROW_ID.name(), MetadataColumns.LAST_UPDATED_SEQUENCE_NUMBER.name());
+    // Row lineage field names and the hidden columns Trino exposes them as
+    private static final Set<String> RESERVED_ROW_LINEAGE_COLUMN_NAMES = ImmutableSet.<String>builder()
+            .addAll(ROW_LINEAGE_FIELD_NAMES)
+            .add(IcebergMetadataColumn.ROW_ID.getColumnName())
+            .add(IcebergMetadataColumn.LAST_UPDATED_SEQUENCE_NUMBER.getColumnName())
+            .build();
     private static final Pattern SIMPLE_NAME = Pattern.compile("[a-z][a-z0-9]*");
     // Metadata file name examples
     //  - 00001-409702ba-4735-4645-8f14-09537cc0b2c8.metadata.json
@@ -469,6 +483,41 @@ public final class IcebergUtil
                 .filter(entry -> entry.getKey().startsWith(PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX) && "true".equals(entry.getValue()))
                 .map(entry -> entry.getKey().substring(PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX.length()))
                 .collect(toImmutableSet());
+    }
+
+    public static Set<String> getParquetDictionaryDisabledColumnNames(Map<String, String> properties)
+    {
+        return properties.entrySet().stream()
+                .filter(entry -> entry.getKey().startsWith(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX) && !parseBoolean(entry.getValue()))
+                .map(entry -> entry.getKey().substring(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX.length()))
+                .collect(toImmutableSet());
+    }
+
+    public static Set<String> resolveParquetDictionaryDisabledColumns(Schema schema, MessageType messageType, Set<String> columnNames)
+    {
+        if (columnNames.isEmpty()) {
+            return ImmutableSet.of();
+        }
+        // The property names Iceberg columns, so match primitive columns by field id as Iceberg does;
+        // VARIANT leaves have no field id and resolve through their parent group's id.
+        return messageType.getColumns().stream()
+                .filter(column -> isParquetDictionaryDisabled(schema, messageType, column, columnNames))
+                .map(column -> String.join(".", column.getPath()))
+                .collect(toImmutableSet());
+    }
+
+    private static boolean isParquetDictionaryDisabled(Schema schema, MessageType messageType, ColumnDescriptor column, Set<String> columnNames)
+    {
+        if (column.getPrimitiveType().getId() != null) {
+            return columnNames.contains(schema.findColumnName(column.getPrimitiveType().getId().intValue()));
+        }
+
+        String[] path = column.getPath();
+        org.apache.parquet.schema.Type parentType = messageType.getType(Arrays.copyOf(path, path.length - 1));
+        if (!(parentType.getLogicalTypeAnnotation() instanceof VariantLogicalTypeAnnotation)) {
+            return false;
+        }
+        return columnNames.contains(schema.findColumnName(parentType.getId().intValue()));
     }
 
     public static Optional<String> getOrcBloomFilterFpp(Map<String, String> properties)
@@ -740,6 +789,14 @@ public final class IcebergUtil
         io.trino.spi.type.Type type = range.getType();
         if (!type.isOrderable()) {
             return false;
+        }
+        if (transform.type() instanceof VarcharType || transform.type() instanceof VarbinaryType) {
+            // Iceberg prunes partitions with an inclusive projection, which may keep extra partitions. `d > v` becomes `truncate(d) >= truncate(v)`
+            // and `d < v` becomes `truncate(d) <= truncate(v)`, so the partition of v may still be read regardless of the length of v.
+            // Inclusive bounds are handled by the adjacent value check below.
+            if ((!range.isLowUnbounded() && !range.isLowInclusive()) || (!range.isHighUnbounded() && !range.isHighInclusive())) {
+                return false;
+            }
         }
         if (!range.isLowUnbounded()) {
             Object boundedValue = range.getLowBoundedValue();
@@ -1290,6 +1347,25 @@ public final class IcebergUtil
                 .max(comparing(HistoryEntry::timestampMillis))
                 .orElseThrow(() -> new TrinoException(INVALID_ARGUMENTS, format("No version history table %s at or before %s", table.name(), Instant.ofEpochMilli(epochMillis))))
                 .snapshotId();
+    }
+
+    public static void checkColumnNameNotReserved(int formatVersion, String columnName)
+    {
+        checkColumnNameNotReserved(formatVersion, columnName, RESERVED_ROW_LINEAGE_COLUMN_NAMES);
+    }
+
+    // A materialized view may carry its source's row lineage in the hidden column names, which shadow the storage table's own lineage columns
+    public static void checkMaterializedViewColumnNameNotReserved(int formatVersion, String columnName)
+    {
+        checkColumnNameNotReserved(formatVersion, columnName, ROW_LINEAGE_FIELD_NAMES);
+    }
+
+    private static void checkColumnNameNotReserved(int formatVersion, String columnName, Set<String> reservedColumnNames)
+    {
+        // Row lineage exists only from format version 3
+        if (formatVersion >= 3 && reservedColumnNames.contains(columnName.toLowerCase(ENGLISH))) {
+            throw new TrinoException(NOT_SUPPORTED, "Column name %s is reserved for Iceberg row lineage in format version 3".formatted(columnName));
+        }
     }
 
     public static void checkFormatForProperty(FileFormat actualStorageFormat, FileFormat expectedStorageFormat, String propertyName)

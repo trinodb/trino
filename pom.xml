@@ -5,7 +5,7 @@
     <parent>
         <groupId>io.airlift</groupId>
         <artifactId>airbase</artifactId>
-        <version>427</version>
+        <version>430</version>
     </parent>
 
     <groupId>io.trino</groupId>
@@ -183,7 +183,7 @@
         <air.test.jvm.additional-arguments>${air.test.jvm.additional-arguments.default}</air.test.jvm.additional-arguments>
 
         <!-- keep dependency properties sorted -->
-        <dep.airlift.version>462</dep.airlift.version>
+        <dep.airlift.version>465</dep.airlift.version>
         <dep.alluxio.version>2.9.6</dep.alluxio.version>
         <dep.antlr.version>4.13.2</dep.antlr.version>
         <dep.avro.version>1.12.2</dep.avro.version>
@@ -193,27 +193,27 @@
         <dep.docker.images.version>133</dep.docker.images.version>
         <dep.drift.version>1.24</dep.drift.version>
         <dep.frontend-maven-plugin.version>2.0.2</dep.frontend-maven-plugin.version>
-        <dep.frontend-bun.version>v1.4.4</dep.frontend-bun.version>
+        <dep.frontend-bun.version>v1.4.5</dep.frontend-bun.version>
         <dep.geoapi.version>3.0.2</dep.geoapi.version>
-        <dep.httpcore5.version>5.5</dep.httpcore5.version>
+        <dep.httpcore5.version>5.5.1</dep.httpcore5.version>
         <dep.iceberg.version>1.12.0</dep.iceberg.version>
         <dep.jna.version>5.19.1</dep.jna.version>
         <dep.jsonwebtoken.version>0.13.0</dep.jsonwebtoken.version>
         <dep.jts.version>1.20.0</dep.jts.version>
         <dep.lucene.version>10.6.0</dep.lucene.version>
-        <dep.netty.version>4.2.21.Final</dep.netty.version>
+        <dep.netty.version>4.2.22.Final</dep.netty.version>
         <dep.okhttp.version>5.5.1</dep.okhttp.version>
         <dep.okio.version>3.18.2</dep.okio.version>
         <dep.parquet.version>1.18.2</dep.parquet.version>
         <dep.protobuf.version>4.36.2</dep.protobuf.version>
         <dep.sis.version>1.7</dep.sis.version>
-        <dep.snowflake.version>4.4.1</dep.snowflake.version>
+        <dep.snowflake.version>4.4.2</dep.snowflake.version>
         <dep.swagger.version>3.0.0</dep.swagger.version>
         <dep.takari.version>2.4.0</dep.takari.version>
-        <dep.tcnative.version>2.0.86.Final</dep.tcnative.version>
+        <dep.tcnative.version>2.0.87.Final</dep.tcnative.version>
         <dep.testng.version>7.8.0</dep.testng.version>
-        <dep.zookeeper.version>3.9.7</dep.zookeeper.version>
-        <dep.zstd-jni.version>1.5.7-28</dep.zstd-jni.version>
+        <dep.zookeeper.version>3.10.0</dep.zookeeper.version>
+        <dep.zstd-jni.version>1.6.0-1</dep.zstd-jni.version>
         <extraJavaVectorArgs>--add-modules=jdk.incubator.vector</extraJavaVectorArgs>
         <!--
         Instructs Provisio to write runtime dependencies in the format groupId_artifactId-version.jar.
@@ -246,7 +246,7 @@
             <dependency>
                 <groupId>com.google.cloud</groupId>
                 <artifactId>libraries-bom</artifactId>
-                <version>26.94.0</version>
+                <version>26.95.0</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
@@ -334,7 +334,7 @@
             <dependency>
                 <groupId>software.amazon.awssdk</groupId>
                 <artifactId>bom</artifactId>
-                <version>2.59.7</version>
+                <version>2.60.4</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
@@ -344,7 +344,7 @@
                 <!-- https://github.com/ClickHouse/clickhouse-docs/pull/2408/files -->
                 <groupId>at.yawk.lz4</groupId>
                 <artifactId>lz4-java</artifactId>
-                <version>1.14.1</version>
+                <version>1.15.0</version>
             </dependency>
 
             <dependency>
@@ -356,7 +356,7 @@
             <dependency>
                 <groupId>com.azure</groupId>
                 <artifactId>azure-core-tracing-opentelemetry</artifactId>
-                <version>1.0.0-beta.68</version>
+                <version>1.0.0-beta.69</version>
                 <exclusions>
                     <exclusion>
                         <groupId>com.azure</groupId>
@@ -380,7 +380,7 @@
             <dependency>
                 <groupId>com.exasol</groupId>
                 <artifactId>exasol-jdbc</artifactId>
-                <version>26.2.10</version>
+                <version>26.2.11</version>
             </dependency>
 
             <dependency>
@@ -417,7 +417,7 @@
             <dependency>
                 <groupId>com.google.api</groupId>
                 <artifactId>api-common</artifactId>
-                <version>2.74.0</version>
+                <version>2.75.0</version>
                 <exclusions>
                     <exclusion>
                         <groupId>javax.annotation</groupId>
@@ -435,7 +435,7 @@
             <dependency>
                 <groupId>com.google.cloud.bigdataoss</groupId>
                 <artifactId>gcs-connector</artifactId>
-                <version>4.0.11</version>
+                <version>4.0.12</version>
                 <classifier>shaded</classifier>
                 <exclusions>
                     <exclusion>
@@ -492,7 +492,7 @@
             <dependency>
                 <groupId>com.google.re2j</groupId>
                 <artifactId>re2j</artifactId>
-                <version>1.8</version>
+                <version>1.9</version>
             </dependency>
 
             <dependency>
@@ -504,7 +504,7 @@
             <dependency>
                 <groupId>com.microsoft.sqlserver</groupId>
                 <artifactId>mssql-jdbc</artifactId>
-                <version>13.6.2.jre11</version>
+                <version>13.6.3.jre11</version>
             </dependency>
 
             <dependency>
@@ -522,13 +522,13 @@
             <dependency>
                 <groupId>com.nimbusds</groupId>
                 <artifactId>nimbus-jose-jwt</artifactId>
-                <version>10.10</version>
+                <version>10.11</version>
             </dependency>
 
             <dependency>
                 <groupId>com.nimbusds</groupId>
                 <artifactId>oauth2-oidc-sdk</artifactId>
-                <version>11.39</version>
+                <version>11.39.1</version>
             </dependency>
 
             <dependency>
@@ -586,6 +586,12 @@
             </dependency>
 
             <dependency>
+                <groupId>dnsjava</groupId>
+                <artifactId>dnsjava</artifactId>
+                <version>3.7.1</version>
+            </dependency>
+
+            <dependency>
                 <groupId>eu.rekawek.toxiproxy</groupId>
                 <artifactId>toxiproxy-java</artifactId>
                 <version>2.1.11</version>
@@ -607,19 +613,13 @@
             <dependency>
                 <groupId>io.airlift</groupId>
                 <artifactId>aircompressor-v3</artifactId>
-                <version>3.16</version>
+                <version>3.17</version>
             </dependency>
 
             <dependency>
                 <groupId>io.airlift</groupId>
                 <artifactId>bytecode</artifactId>
-                <version>1.7</version>
-            </dependency>
-
-            <dependency>
-                <groupId>io.airlift</groupId>
-                <artifactId>guice</artifactId>
-                <version>${dep.airlift.guice.version}</version>
+                <version>1.9</version>
             </dependency>
 
             <dependency>
@@ -658,7 +658,13 @@
             <dependency>
                 <groupId>io.airlift</groupId>
                 <artifactId>units</artifactId>
-                <version>1.13</version>
+                <version>1.14</version>
+            </dependency>
+
+            <dependency>
+                <groupId>io.airlift</groupId>
+                <artifactId>zest</artifactId>
+                <version>${dep.zest.version}</version>
             </dependency>
 
             <dependency>
@@ -666,7 +672,7 @@
                 <artifactId>discovery-server</artifactId>
                 <version>1.37</version>
                 <exclusions>
-                    <!-- exclude shaded guice dependency as we use the io.airlift:guice fork -->
+                    <!-- exclude shaded guice dependency as we use the io.airlift:zest fork -->
                     <exclusion>
                         <groupId>com.google.inject</groupId>
                         <artifactId>guice</artifactId>
@@ -735,7 +741,7 @@
             <dependency>
                 <groupId>io.azam.ulidj</groupId>
                 <artifactId>ulidj</artifactId>
-                <version>2.0.0</version>
+                <version>2.0.1</version>
             </dependency>
 
             <dependency>
@@ -1822,7 +1828,7 @@
             <dependency>
                 <groupId>org.apache.httpcomponents.client5</groupId>
                 <artifactId>httpclient5</artifactId>
-                <version>5.6.5</version>
+                <version>5.6.6</version>
             </dependency>
 
             <dependency>
@@ -2073,13 +2079,13 @@
             <dependency>
                 <groupId>org.codehaus.plexus</groupId>
                 <artifactId>plexus-utils</artifactId>
-                <version>4.2.0</version>
+                <version>4.3.0</version>
             </dependency>
 
             <dependency>
                 <groupId>org.codehaus.plexus</groupId>
                 <artifactId>plexus-xml</artifactId>
-                <version>4.2.1</version>
+                <version>4.2.2</version>
             </dependency>
 
             <dependency>
@@ -2134,7 +2140,7 @@
             <dependency>
                 <groupId>org.mariadb.jdbc</groupId>
                 <artifactId>mariadb-java-client</artifactId>
-                <version>3.5.11</version>
+                <version>4.0.0</version>
             </dependency>
 
             <dependency>
@@ -2158,7 +2164,7 @@
             <dependency>
                 <groupId>org.roaringbitmap</groupId>
                 <artifactId>RoaringBitmap</artifactId>
-                <version>1.6.30</version>
+                <version>1.6.32</version>
             </dependency>
 
             <dependency>
@@ -2267,7 +2273,7 @@
                 <plugin>
                     <groupId>org.codehaus.mojo</groupId>
                     <artifactId>exec-maven-plugin</artifactId>
-                    <version>3.6.4</version>
+                    <version>3.7.0</version>
                 </plugin>
 
                 <plugin>
@@ -2301,7 +2307,7 @@
                                     <exclude>org.apache.logging.log4j:log4j-core</exclude>
                                     <!-- 1.x versions are banned due to https://www.cve.org/CVERecord?id=CVE-2022-1471 -->
                                     <exclude>org.yaml:snakeyaml</exclude>
-                                    <!-- use the io.airlift:guice fork -->
+                                    <!-- use the io.airlift:zest fork -->
                                     <exclude>com.google.inject:guice</exclude>
                                     <exclude>aopalliance:aopalliance</exclude>
                                     <!-- use Guice version -->
@@ -2613,7 +2619,7 @@
             <plugin>
                 <groupId>io.github.gitflow-incremental-builder</groupId>
                 <artifactId>gitflow-incremental-builder</artifactId>
-                <version>4.8.1</version>
+                <version>5.0.0</version>
                 <extensions>${gib-extension.enabled}</extensions>
                 <configuration>
                     <compareToMergeBase>true</compareToMergeBase>

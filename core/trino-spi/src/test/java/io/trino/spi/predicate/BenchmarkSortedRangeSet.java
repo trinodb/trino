@@ -323,6 +323,61 @@ public class BenchmarkSortedRangeSet
         return result;
     }
 
+    @Benchmark
+    public boolean containsFirst(RangeOperationsData data)
+    {
+        return data.largeDisjointRanges.contains(data.firstPoint);
+    }
+
+    @Benchmark
+    public boolean containsLast(RangeOperationsData data)
+    {
+        return data.largeDisjointRanges.contains(data.lastPoint);
+    }
+
+    @Benchmark
+    public boolean containsDense(RangeOperationsData data)
+    {
+        return data.largeDisjointRanges.contains(data.denseSetPoints);
+    }
+
+    @Benchmark
+    public boolean containsClusteredPrefix(RangeOperationsData data)
+    {
+        return data.largeDisjointRanges.contains(data.clusteredPrefixPoints);
+    }
+
+    @Benchmark
+    public ValueSet unionDiscreteSetsAndRange(RangeOperationsData data)
+    {
+        return data.discreteSetsAndRange.getFirst().union(data.discreteSetsAndRange.subList(1, data.discreteSetsAndRange.size()));
+    }
+
+    @State(Scope.Thread)
+    public static class RangeOperationsData
+    {
+        // 10,000 disjoint ranges, a point inside each of them, and the first and last value
+        public SortedRangeSet largeDisjointRanges = SortedRangeSet.copyOf(BIGINT, LongStream.range(0, 10_000)
+                .mapToObj(index -> range(BIGINT, index * 4, true, index * 4 + 2, true)).toList());
+        public SortedRangeSet denseSetPoints = SortedRangeSet.of(BIGINT, LongStream.range(0, 10_000).map(index -> index * 4 + 1).boxed().toList());
+        public SortedRangeSet clusteredPrefixPoints = SortedRangeSet.of(BIGINT, LongStream.range(0, 100).map(index -> index * 4 + 1).boxed().toList());
+        public SortedRangeSet firstPoint = SortedRangeSet.of(BIGINT, 0L);
+        public SortedRangeSet lastPoint = SortedRangeSet.of(BIGINT, 9_999L * 4);
+        // 99 discrete sets of 100 points each and one range
+        public List<ValueSet> discreteSetsAndRange = generateDiscreteSetsAndRange();
+
+        private static List<ValueSet> generateDiscreteSetsAndRange()
+        {
+            List<ValueSet> sets = new ArrayList<>(100);
+            sets.add(SortedRangeSet.of(range(BIGINT, 0L, true, 1_000L, true)));
+            for (int setIndex = 0; setIndex < 99; setIndex++) {
+                int offset = setIndex;
+                sets.add(SortedRangeSet.of(BIGINT, LongStream.range(0, 100).map(index -> 2_000 + index * 99 + offset).boxed().toList()));
+            }
+            return sets;
+        }
+    }
+
     @State(Scope.Thread)
     public static class Data
     {
@@ -409,6 +464,13 @@ public class BenchmarkSortedRangeSet
         unionTwoSmallDiscrete(data);
         unionManySmallDiscrete(data);
         linearUnionDiscreteOnLarge(data);
+
+        RangeOperationsData rangeOperationsData = new RangeOperationsData();
+        containsFirst(rangeOperationsData);
+        containsLast(rangeOperationsData);
+        containsDense(rangeOperationsData);
+        containsClusteredPrefix(rangeOperationsData);
+        unionDiscreteSetsAndRange(rangeOperationsData);
 
         overlapsSmall(data);
         overlapsLarge(data);

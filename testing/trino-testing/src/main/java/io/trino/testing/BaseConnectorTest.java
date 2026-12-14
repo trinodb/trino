@@ -90,6 +90,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.concurrent.MoreFutures.tryGetFutureValue;
 import static io.trino.SystemSessionProperties.IGNORE_STATS_CALCULATOR_FAILURES;
+import static io.trino.SystemSessionProperties.ITERATIVE_OPTIMIZER_TIMEOUT;
 import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static io.trino.connector.informationschema.InformationSchemaTable.INFORMATION_SCHEMA;
 import static io.trino.server.testing.TestingTrinoServer.SESSION_START_TIME_PROPERTY;
@@ -428,6 +429,26 @@ public abstract class BaseConnectorTest
             assertQuery(
                     "SELECT k, v FROM " + table.getName() + " WHERE v = CAST('x ' AS char(2))",
                     "VALUES (4, 'x')");
+        }
+    }
+
+    @Test
+    public void testDerivedConstraintAboveCompactionThreshold()
+    {
+        skipTestUnless(hasBehavior(SUPPORTS_CREATE_TABLE) && hasBehavior(SUPPORTS_INSERT));
+
+        String evenValues = IntStream.rangeClosed(1, 1001)
+                .mapToObj(value -> String.valueOf(2 * value))
+                .collect(joining(", "));
+        Session session = Session.builder(getSession())
+                .setSystemProperty(ITERATIVE_OPTIMIZER_TIMEOUT, "10s")
+                .build();
+        try (TestTable table = newTrinoTable("test_derived_constraint_compaction", "(a integer)")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1), (2), (5), (10)", 4);
+            assertQuery(
+                    session,
+                    "SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE a IN (" + evenValues + ")) WHERE e = 2 OR e BETWEEN 4 AND 2002",
+                    "VALUES 2, 10");
         }
     }
 

@@ -117,6 +117,15 @@ public final class WindowSpecification
     @Override
     public boolean shallowEquals(Node other)
     {
-        return sameClass(this, other);
+        if (!sameClass(this, other)) {
+            return false;
+        }
+
+        // getChildren() flattens the optional parts into one list, so their presence must
+        // match for the children to line up
+        WindowSpecification otherSpecification = (WindowSpecification) other;
+        return existingWindowName.isPresent() == otherSpecification.existingWindowName.isPresent() &&
+                orderBy.isPresent() == otherSpecification.orderBy.isPresent() &&
+                frame.isPresent() == otherSpecification.frame.isPresent();
     }
 }

@@ -15,6 +15,7 @@ package io.trino.plugin.druid;
 
 import com.google.common.io.Closer;
 import com.google.common.io.MoreFiles;
+import io.trino.plugin.base.util.Closables;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
@@ -36,21 +37,24 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static java.lang.String.format;
 import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.testcontainers.utility.MountableFile.forClasspathResource;
-import static org.testcontainers.utility.MountableFile.forHostPath;
 
 public class TestingDruidServer
         implements Closeable
 {
+    private final Closer closer = Closer.create();
     private final String hostWorkingDirectory;
     private final GenericContainer<?> broker;
     private final GenericContainer<?> coordinator;
@@ -80,6 +84,7 @@ public class TestingDruidServer
             hostWorkingDirectory = Files.createDirectory(
                             Path.of("/tmp/docker-tests-files-" + randomUUID().toString()))
                     .toAbsolutePath().toString();
+            closer.register(() -> MoreFiles.deleteRecursively(Path.of(hostWorkingDirectory), ALLOW_INSECURE));
             File f = new File(hostWorkingDirectory);
             // Enable read/write/exec access for the services running in containers
             f.setWritable(true, false);
@@ -87,11 +92,13 @@ public class TestingDruidServer
             f.setExecutable(true, false);
             this.httpClient = new OkHttpClient();
             network = Network.newNetwork();
+            closer.register(network::close);
             this.zookeeper = new GenericContainer<>("zookeeper")
                     .withNetwork(network)
                     .withNetworkAliases("zookeeper")
                     .withStartupCheckStrategy(new IsRunningStartupCheckStrategy())
                     .waitingFor(Wait.forListeningPort());
+            closer.register(zookeeper::stop);
             zookeeper.start();
 
             this.coordinator = new GenericContainer<>(dockerImageName)
@@ -112,6 +119,7 @@ public class TestingDruidServer
                             forClasspathResource("druid-coordinator-jvm.config"),
                             "/opt/druid/conf/druid/cluster/master/coordinator-overlord/jvm.config")
                     .waitingFor(Wait.forHttp("/status/selfDiscovered"));
+            closer.register(coordinator::stop);
             coordinator.start();
 
             this.broker = new GenericContainer<>(dockerImageName)
@@ -132,7 +140,7 @@ public class TestingDruidServer
                             forClasspathResource("broker-jvm.config"),
                             "/opt/druid/conf/druid/cluster/query/broker/jvm.config")
                     .waitingFor(Wait.forHttp("/status/selfDiscovered"));
-            broker.start();
+            closer.register(broker::stop);
 
             this.historical = new GenericContainer<>(dockerImageName)
                     .withExposedPorts(DRUID_HISTORICAL_PORT)
@@ -152,7 +160,7 @@ public class TestingDruidServer
                             forClasspathResource("historical-jvm.config"),
                             "/opt/druid/conf/druid/cluster/data/historical/jvm.config")
                     .waitingFor(Wait.forHttp("/status/selfDiscovered"));
-            historical.start();
+            closer.register(historical::stop);
 
             this.middleManager = new GenericContainer<>(dockerImageName)
                     .withExposedPorts(DRUID_MIDDLE_MANAGER_PORT)
@@ -172,9 +180,16 @@ public class TestingDruidServer
                             forClasspathResource("middleManager-jvm.config"),
                             "/opt/druid/conf/druid/cluster/data/middleManager/jvm.config")
                     .waitingFor(Wait.forHttp("/status/selfDiscovered"));
-            middleManager.start();
+            closer.register(middleManager::stop);
+
+            CompletableFuture.allOf(
+                            CompletableFuture.runAsync(broker::start),
+                            CompletableFuture.runAsync(historical::start),
+                            CompletableFuture.runAsync(middleManager::start))
+                    .join();
         }
         catch (Exception e) {
+            Closables.closeAllSuppress(e, closer);
             throw new RuntimeException(e);
         }
     }
@@ -187,14 +202,8 @@ public class TestingDruidServer
     @Override
     public void close()
     {
-        try (Closer closer = Closer.create()) {
-            closer.register(() -> MoreFiles.deleteRecursively(Path.of(hostWorkingDirectory), ALLOW_INSECURE));
-            closer.register(broker::stop);
-            closer.register(historical::stop);
-            closer.register(middleManager::stop);
-            closer.register(coordinator::stop);
-            closer.register(zookeeper::stop);
-            closer.register(network::close);
+        try {
+            closer.close();
         }
         catch (FileSystemException e) {
             // Unfortunately, on CI environment, the user running file deletion runs into
@@ -240,13 +249,9 @@ public class TestingDruidServer
         return format("jdbc:avatica:remote:url=http://localhost:%s/druid/v2/sql/avatica/", port);
     }
 
-    void ingestData(String datasource, Optional<String> fileName, String indexTask, String dataFilePath)
+    void ingestData(String datasource, Optional<String> fileName, String indexTask)
             throws IOException, InterruptedException
     {
-        middleManager.withCopyFileToContainer(
-                forHostPath(dataFilePath),
-                getMiddleManagerContainerPathForDataFile(dataFilePath));
-
         indexTask = getReplacedIndexTask(datasource, fileName, indexTask);
         Request.Builder requestBuilder = new Request.Builder();
         requestBuilder.addHeader("content-type", "application/json;charset=utf-8")
@@ -280,7 +285,7 @@ public class TestingDruidServer
     {
         Map<String, Double> datasourceAvailabilityDetails;
         boolean datasourceNotLoaded = true;
-        int attempts = 10;
+        int attempts = 300;
         while (datasourceNotLoaded && attempts > 0) {
             Request.Builder requestBuilder = new Request.Builder();
             requestBuilder.url("http://localhost:" + getCoordinatorOverlordPort() + "/druid/coordinator/v1/loadstatus")
@@ -293,15 +298,34 @@ public class TestingDruidServer
                 if (datasourceNotLoaded) {
                     attempts--;
                     // Wait for some time since it can take a while for coordinator to load the ingested segments
-                    Thread.sleep(15000);
+                    Thread.sleep(500);
                 }
             }
         }
-        return !datasourceNotLoaded;
+        if (datasourceNotLoaded) {
+            return false;
+        }
+        while (attempts > 0) {
+            if (isTableVisibleOnBroker(datasource)) {
+                return true;
+            }
+            attempts--;
+            Thread.sleep(500);
+        }
+        return false;
     }
 
-    private static String getMiddleManagerContainerPathForDataFile(String dataFilePath)
+    private boolean isTableVisibleOnBroker(String datasource)
     {
-        return "/opt/druid/var/" + dataFilePath;
+        try (Connection connection = getConnection();
+                PreparedStatement statement = connection.prepareStatement("SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'druid' AND TABLE_NAME = ?")) {
+            statement.setString(1, datasource);
+            try (ResultSet resultSet = statement.executeQuery()) {
+                return resultSet.next();
+            }
+        }
+        catch (SQLException e) {
+            return false;
+        }
     }
 }

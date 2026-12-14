@@ -88,18 +88,31 @@ public class TestGeoFunctions
         assertSpatialPartitions(kdbTreeJson, "POINT (1 2.5)", ImmutableList.of(1));
         // point at the corner of three partitions
         assertSpatialPartitions(kdbTreeJson, "POINT (4.5 2.5)", ImmutableList.of(4));
-        // points outside
-        assertSpatialPartitions(kdbTreeJson, "POINT (2 6)", ImmutableList.of());
-        assertSpatialPartitions(kdbTreeJson, "POINT (3 -1)", ImmutableList.of());
-        assertSpatialPartitions(kdbTreeJson, "POINT (10 3)", ImmutableList.of());
+        // points on the right and upper sides of the tree extent
+        assertSpatialPartitions(kdbTreeJson, "POINT (9 2)", ImmutableList.of(5));
+        assertSpatialPartitions(kdbTreeJson, "POINT (2 4)", ImmutableList.of(1));
+        assertSpatialPartitions(kdbTreeJson, "POINT (9 4)", ImmutableList.of(5));
+        // points outside the tree extent
+        assertSpatialPartitions(kdbTreeJson, "POINT (2 6)", ImmutableList.of(1));
+        assertSpatialPartitions(kdbTreeJson, "POINT (3 -1)", ImmutableList.of(2));
+        assertSpatialPartitions(kdbTreeJson, "POINT (10 3)", ImmutableList.of(5));
+        assertSpatialPartitions(kdbTreeJson, "POINT (-5 -5)", ImmutableList.of(0));
+        assertSpatialPartitions(kdbTreeJson, "POINT (20 20)", ImmutableList.of(5));
+        // points with an infinite ordinate on the border between two partitions
+        assertSpatialPartitions(kdbTreeJson, "POINT (-Infinity 2.5)", ImmutableList.of(1));
+        assertSpatialPartitions(kdbTreeJson, "POINT (4.5 Infinity)", ImmutableList.of(4));
 
         // geometry within a partition
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (5 0.1, 6 2)", ImmutableList.of(3));
         // geometries spanning multiple partitions
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (5 0.1, 5.5 3, 6 2)", ImmutableList.of(3, 4));
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (3 2, 8 3)", ImmutableList.of(2, 3, 4, 5));
-        // geometry outside
-        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", ImmutableList.of());
+        // geometries outside the tree extent
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", ImmutableList.of(1, 2));
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (10 5, 11 6)", ImmutableList.of(5));
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (10 1, 11 3)", ImmutableList.of(5));
+        // geometry partly outside the tree extent
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (7 3, 12 6)", ImmutableList.of(4, 5));
 
         // with distance
         assertSpatialPartitions(kdbTreeJson, "POINT EMPTY", 1.2, null);
@@ -107,7 +120,22 @@ public class TestGeoFunctions
         assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", 2.3, ImmutableList.of(0, 1, 2));
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (5 0.1, 6 2)", 0.2, ImmutableList.of(3));
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (5 0.1, 6 2)", 1.2, ImmutableList.of(2, 3, 4));
-        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", 1.2, ImmutableList.of());
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", 1.2, ImmutableList.of(1, 2));
+        assertSpatialPartitions(kdbTreeJson, "POINT (12 2)", 1.2, ImmutableList.of(5));
+        assertSpatialPartitions(kdbTreeJson, "POINT (Infinity 1)", 1.2, ImmutableList.of(5));
+        assertSpatialPartitions(kdbTreeJson, "POINT (-Infinity 1)", 1.2, ImmutableList.of(0));
+        // zero distance on the border between partitions
+        assertSpatialPartitions(kdbTreeJson, "POINT (1 2.5)", 0, ImmutableList.of(0, 1));
+        assertSpatialPartitions(kdbTreeJson, "POINT (4.5 2.5)", 0, ImmutableList.of(2, 3, 4));
+
+        // distance that matches no geometry
+        assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", "nan()", ImmutableList.of());
+        assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", -1.2, ImmutableList.of());
+        assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", "-infinity()", ImmutableList.of());
+        // distance that matches every geometry
+        assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", "infinity()", ImmutableList.of(0, 1, 2, 3, 4, 5));
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", "infinity()", ImmutableList.of(0, 1, 2, 3, 4, 5));
+        assertSpatialPartitions(kdbTreeJson, "POINT (Infinity 1)", "infinity()", ImmutableList.of(0, 1, 2, 3, 4, 5));
     }
 
     @Test
@@ -144,7 +172,12 @@ public class TestGeoFunctions
 
     private void assertSpatialPartitions(String kdbTreeJson, String wkt, double distance, List<Integer> expectedPartitions)
     {
-        assertThat(assertions.function("spatial_partitions", "cast('%s' as KdbTree)".formatted(kdbTreeJson), "ST_GeometryFromText('%s')".formatted(wkt), Double.toString(distance)))
+        assertSpatialPartitions(kdbTreeJson, wkt, Double.toString(distance), expectedPartitions);
+    }
+
+    private void assertSpatialPartitions(String kdbTreeJson, String wkt, String distance, List<Integer> expectedPartitions)
+    {
+        assertThat(assertions.function("spatial_partitions", "cast('%s' as KdbTree)".formatted(kdbTreeJson), "ST_GeometryFromText('%s')".formatted(wkt), distance))
                 .hasType(new ArrayType(INTEGER))
                 .isEqualTo(expectedPartitions);
     }
@@ -1909,6 +1942,31 @@ public class TestGeoFunctions
 
         assertThat(assertions.function("ST_Equals", "ST_GeometryFromText('MULTIPOLYGON (((1 1, 1 3, 3 3, 3 1, 1 1)), ((0 0, 0 2, 2 2, 2 0, 0 0)))')", "ST_GeometryFromText('POLYGON ((0 1, 3 1, 3 3, 0 3, 0 1))')"))
                 .isEqualTo(false);
+    }
+
+    @Test
+    public void testRelateNegativeZero()
+    {
+        assertThat(assertions.function("ST_Intersects", "ST_Point(-DOUBLE '0', 1)", "ST_Point(0, 1)"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Equals", "ST_Point(-DOUBLE '0', 1)", "ST_Point(0, 1)"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Contains", "ST_GeometryFromText('MULTIPOINT ((0 1), (3 3))')", "ST_Point(-DOUBLE '0', 1)"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Contains", "ST_GeometryFromText('LINESTRING (0 1, 5 5)')", "ST_Point(-DOUBLE '0', 1)"))
+                .isEqualTo(false);
+        assertThat(assertions.function("ST_Touches", "ST_GeometryFromText('LINESTRING (0 1, 5 5)')", "ST_Point(-DOUBLE '0', 1)"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Relate", "ST_Point(-DOUBLE '0', 1)", "ST_Point(0, 1)", "'0FFFFFFF2'"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Disjoint", "ST_Point(-DOUBLE '0', 1)", "ST_Point(0, 1)"))
+                .isEqualTo(false);
+        assertThat(assertions.function("ST_Within", "ST_Point(-DOUBLE '0', 1)", "ST_GeometryFromText('MULTIPOINT ((0 1), (3 3))')"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Crosses", "ST_GeometryFromText('MULTIPOINT ((-0.0 1), (9 9))')", "ST_GeometryFromText('LINESTRING (0 0, 0 2)')"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Overlaps", "ST_GeometryFromText('MULTIPOINT ((-0.0 1), (9 9))')", "ST_GeometryFromText('MULTIPOINT ((0 1), (5 5))')"))
+                .isEqualTo(true);
     }
 
     @Test

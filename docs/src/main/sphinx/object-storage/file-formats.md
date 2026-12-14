@@ -62,14 +62,24 @@ with Parquet files performed by supported object storage connectors:
     `parquet_optimized_writer_validation_percentage`. Validation can be turned
     off by setting this property to `0`.
   - `5`
+* - `parquet.writer.page-index-enabled`
+  - Write column and offset indexes in new Parquet files so readers can skip
+    pages for selective filters. The equivalent catalog session property is
+    `parquet_writer_page_index_enabled`.
+  - `true`
 * - `parquet.writer.page-size`
   - Maximum size of pages written by Parquet writer. The equivalent catalog 
     session property is `parquet_writer_page_size`.
   - `1 MB`
+* - `parquet.writer.dictionary-page-size`
+  - Maximum uncompressed size of a column's dictionary in a row group before
+    the Parquet writer falls back to non-dictionary encoding. The equivalent
+    catalog session property is `parquet_writer_dictionary_page_size`.
+  - `1 MB`
 * - `parquet.writer.page-value-count`
   - Maximum values count of pages written by Parquet writer. The equivalent 
     catalog session property is `parquet_writer_page_value_count`.
-  - `80000`
+  - `60000`
 * - `parquet.writer.row-group-size`
   - Maximum size of row groups written by Parquet writer. The equivalent 
     catalog session property is `parquet_writer_row_group_size`.

@@ -29,9 +29,11 @@ import org.junit.jupiter.api.Test;
 import java.util.Optional;
 
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
+import static io.trino.sql.ir.IrExpressions.ifExpression;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregation;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.assignUniqueId;
@@ -95,9 +97,11 @@ public class TestTransformCorrelatedDistinctAggregationWithProjection
                 .matches(
                         project(ImmutableMap.of(
                                         "corr", expression(new Reference(BIGINT, "corr")),
-                                        "x", expression(new Call(ADD_INTEGER, ImmutableList.of(new Reference(INTEGER, "a"), new Constant(INTEGER, 100L))))),
+                                        "x", expression(ifExpression(
+                                                new Reference(BOOLEAN, "right_matched"),
+                                                new Call(ADD_INTEGER, ImmutableList.of(new Reference(INTEGER, "a"), new Constant(INTEGER, 100L)))))),
                                 aggregation(
-                                        singleGroupingSet("corr", "unique", "a"),
+                                        singleGroupingSet("corr", "unique", "a", "right_matched"),
                                         ImmutableMap.of(),
                                         Optional.empty(),
                                         SINGLE,
@@ -107,8 +111,59 @@ public class TestTransformCorrelatedDistinctAggregationWithProjection
                                                         assignUniqueId(
                                                                 "unique",
                                                                 values("corr")))
-                                                .right(filter(
-                                                        TRUE,
-                                                        values("a", "b")))))));
+                                                .right(project(
+                                                        ImmutableMap.of(
+                                                                "a", expression(new Reference(BIGINT, "a")),
+                                                                "right_matched", expression(TRUE)),
+                                                        filter(
+                                                                TRUE,
+                                                                values("a", "b"))))))));
+    }
+
+    @Test
+    public void rewritesReferenceToCorrelationSymbol()
+    {
+        tester().assertThat(new TransformCorrelatedDistinctAggregationWithProjection(tester().getPlannerContext()))
+                .on(p -> p.correlatedJoin(
+                        ImmutableList.of(p.symbol("corr")),
+                        p.values(p.symbol("corr")),
+                        JoinType.LEFT,
+                        TRUE,
+                        p.project(
+                                Assignments.of(
+                                        p.symbol("x"),
+                                        new Reference(BIGINT, "a"),
+                                        p.symbol("y"),
+                                        new Reference(BIGINT, "corr")),
+                                p.aggregation(innerBuilder -> innerBuilder
+                                        .singleGroupingSet(p.symbol("a"))
+                                        .source(p.filter(
+                                                comparison(GREATER_THAN, new Reference(BIGINT, "b"), new Reference(BIGINT, "corr")),
+                                                p.values(p.symbol("a"), p.symbol("b"))))))))
+                .matches(
+                        project(ImmutableMap.of(
+                                        "corr", expression(new Reference(BIGINT, "corr")),
+                                        "x", expression(new Reference(BIGINT, "a")),
+                                        "y", expression(ifExpression(
+                                                new Reference(BOOLEAN, "right_matched"),
+                                                new Reference(BIGINT, "corr")))),
+                                aggregation(
+                                        singleGroupingSet("corr", "unique", "a", "right_matched"),
+                                        ImmutableMap.of(),
+                                        Optional.empty(),
+                                        SINGLE,
+                                        join(LEFT, builder -> builder
+                                                .filter(comparison(GREATER_THAN, new Reference(BIGINT, "b"), new Reference(BIGINT, "corr")))
+                                                .left(
+                                                        assignUniqueId(
+                                                                "unique",
+                                                                values("corr")))
+                                                .right(project(
+                                                        ImmutableMap.of(
+                                                                "a", expression(new Reference(BIGINT, "a")),
+                                                                "right_matched", expression(TRUE)),
+                                                        filter(
+                                                                TRUE,
+                                                                values("a", "b"))))))));
     }
 }

@@ -78,6 +78,7 @@ import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.util.Comparator.comparingLong;
+import static java.util.Objects.checkFromIndexSize;
 import static java.util.Objects.checkIndex;
 import static java.util.Objects.requireNonNull;
 
@@ -574,6 +575,7 @@ public class OrcRecordReader
         public void selectPositions(int[] positions, int offset, int size)
         {
             selectedPositions = selectedPositions.selectPositions(positions, offset, size);
+            sizeInBytes = 0;
             retainedSizeInBytes = shallowRetainedSizeInBytes();
             for (int i = 0; i < blocks.length; i++) {
                 Block block = blocks[i];
@@ -581,6 +583,7 @@ public class OrcRecordReader
                     // loaded blocks already reflect the previous selection, so the incoming
                     // positions apply to them directly
                     block = block.getPositions(positions, offset, size);
+                    sizeInBytes += block.getSizeInBytes();
                     retainedSizeInBytes += block.getRetainedSizeInBytes();
                     blocks[i] = block;
                 }
@@ -619,16 +622,19 @@ public class OrcRecordReader
         @CheckReturnValue
         public SelectedPositions selectPositions(int[] positions, int offset, int size)
         {
+            checkFromIndexSize(offset, size, positions.length);
             if (this.positions == null) {
                 for (int i = 0; i < size; i++) {
-                    checkIndex(offset + i, positionCount);
+                    checkIndex(positions[offset + i], positionCount);
                 }
                 return new SelectedPositions(size, Arrays.copyOfRange(positions, offset, offset + size));
             }
 
             int[] newPositions = new int[size];
             for (int i = 0; i < size; i++) {
-                newPositions[i] = this.positions[positions[offset + i]];
+                int selectedPosition = positions[offset + i];
+                checkIndex(selectedPosition, positionCount);
+                newPositions[i] = this.positions[selectedPosition];
             }
             return new SelectedPositions(size, newPositions);
         }

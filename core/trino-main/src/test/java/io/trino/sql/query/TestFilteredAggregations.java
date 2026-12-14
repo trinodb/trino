@@ -64,6 +64,19 @@ public class TestFilteredAggregations
     }
 
     @Test
+    public void testFilterMatchingArgumentOfOtherAggregation()
+    {
+        // count(b) counts non-null values, while count(*) FILTER (WHERE b) counts true values
+        assertThat(assertions.query(
+                "SELECT count(b), count(*) FILTER (WHERE b) FROM (VALUES true, false, false, CAST(NULL AS boolean), true, false) t(b)"))
+                .matches("VALUES (BIGINT '5', BIGINT '2')");
+
+        assertThat(assertions.query(
+                "SELECT count(*) FILTER (WHERE b), count(b) FROM (VALUES true, false, false, CAST(NULL AS boolean), true, false) t(b)"))
+                .matches("VALUES (BIGINT '2', BIGINT '5')");
+    }
+
+    @Test
     public void testGroupAll()
     {
         assertThat(assertions.query(

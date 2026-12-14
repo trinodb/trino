@@ -40,7 +40,8 @@ public class TestingMariaDbServer
     public TestingMariaDbServer(String tag)
     {
         container = new MariaDBContainer(DockerImageName.parse("mariadb").withTag(tag))
-                .withDatabaseName("tpch");
+                .withDatabaseName("tpch")
+                .withUrlParam("sslMode", "disable");
         // character-set-server：the default character set is latin1
         // explicit-defaults-for-timestamp: 1 is ON, the default set is 0 (OFF)
         container.withCommand("--character-set-server", "utf8mb4", "--explicit-defaults-for-timestamp=1");
@@ -78,7 +79,7 @@ public class TestingMariaDbServer
 
     public String getJdbcUrl()
     {
-        return format("jdbc:mariadb://%s:%s", container.getHost(), container.getMappedPort(MARIADB_PORT));
+        return format("jdbc:mariadb://%s:%s?sslMode=disable", container.getHost(), container.getMappedPort(MARIADB_PORT));
     }
 
     @Override

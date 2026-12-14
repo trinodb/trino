@@ -23,6 +23,7 @@ runs:
     - uses: $/.github/actions/setup
       with:
         cleanup-node: true
+        bun-cache: true
       if: steps.check-compile-commit-success.outputs.cache-hit != 'true'
     - name: Check if a specified commit compiles
       shell: bash

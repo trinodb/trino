@@ -120,6 +120,7 @@ import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.SystemSessionProperties.ALLOW_PUSHDOWN_INTO_CONNECTORS;
 import static io.trino.SystemSessionProperties.COLOCATED_JOIN;
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
 import static io.trino.SystemSessionProperties.FAULT_TOLERANT_EXECUTION_ARBITRARY_DISTRIBUTION_COMPUTE_TASK_TARGET_SIZE_MAX;
@@ -5678,6 +5679,118 @@ public abstract class BaseHiveConnectorTest
         finally {
             assertUpdate("DROP TABLE test_partition_pruning");
         }
+    }
+
+    private static final String DERIVED_CONSTRAINT_QUERY = "SELECT a FROM (SELECT a, CAST(%s AS bigint) AS e FROM %s) WHERE e = 2 OR e BETWEEN 4 AND 7";
+    private static final String DERIVED_CONSTRAINT_WITH_RESIDUAL_FILTER_QUERY = "SELECT a FROM (SELECT a, CAST(%s AS bigint) AS e FROM %s WHERE b > 0) WHERE e = 2 OR e BETWEEN 4 AND 7";
+    private static final String EVEN_VALUES_ABOVE_COMPACTION_THRESHOLD = IntStream.rangeClosed(1, 1001)
+            .mapToObj(value -> String.valueOf(2 * value))
+            .collect(joining(", "));
+
+    @Test
+    public void testDerivedConstraintThroughProjectionWithResidualFilter()
+    {
+        // a derived constraint and a residual filter are both applied
+        try (TestTable table = newTrinoTable("test_derived_constraint_data_column", "AS SELECT * FROM (VALUES (1, 10), (2, 5), (3, NULL), (7, 3)) v(a, b)")) {
+            assertThat(query(shortOptimizerTimeoutSession(), format(DERIVED_CONSTRAINT_WITH_RESIDUAL_FILTER_QUERY, "a", table.getName())))
+                    .matches("VALUES 2, 7");
+        }
+
+        // a constraint derived for a partition column is enforced, so partitions are still pruned
+        try (TestTable table = newTrinoTable("test_derived_constraint_partition_column", "WITH (partitioned_by = ARRAY['p']) AS SELECT * FROM (VALUES (1, 10, 1), (2, 5, 2), (3, NULL, 3), (7, 3, 7)) v(a, b, p)")) {
+            assertPhysicalInputPositions(format(DERIVED_CONSTRAINT_WITH_RESIDUAL_FILTER_QUERY, "p", table.getName()), 2);
+        }
+    }
+
+    @Test
+    public void testDerivedConstraintPrunesFilesWithResidualFilter()
+    {
+        for (HiveStorageFormat storageFormat : List.of(ORC, PARQUET)) {
+            try (TestTable table = newTrinoTable("test_derived_constraint_file_pruning_" + storageFormat.name().toLowerCase(ENGLISH), "(a integer, b integer) WITH (format = '" + storageFormat + "')")) {
+                for (int a : List.of(1, 2, 5, 10)) {
+                    assertUpdate("INSERT INTO " + table.getName() + " VALUES (" + a + ", 1)", 1);
+                }
+                assertPhysicalInputPositions(format(DERIVED_CONSTRAINT_QUERY, "a", table.getName()), 2);
+                assertPhysicalInputPositions(format(DERIVED_CONSTRAINT_WITH_RESIDUAL_FILTER_QUERY, "a", table.getName()), 2);
+
+                // the residual filter has more values than the domain compaction threshold
+                assertPhysicalInputPositions("SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE a IN (" + EVEN_VALUES_ABOVE_COMPACTION_THRESHOLD + ")) WHERE e = 2 OR e BETWEEN 4 AND 2002", 3);
+            }
+        }
+    }
+
+    @Test
+    public void testDerivedConstraintPrunesBucketsWithResidualFilter()
+    {
+        try (TestTable table = newTrinoTable("test_derived_constraint_bucket_pruning", "(a integer, b integer) WITH (bucketed_by = ARRAY['a'], bucket_count = 16, bucketing_version = 1)")) {
+            assertUpdate(singleWriterSession(), "INSERT INTO " + table.getName() + " VALUES (1, 1), (17, 1), (2, 1), (18, 1), (5, 1), (21, 1)", 6);
+            assertPhysicalInputPositions(format(DERIVED_CONSTRAINT_QUERY, "a", table.getName()), 4);
+            assertPhysicalInputPositions(format(DERIVED_CONSTRAINT_WITH_RESIDUAL_FILTER_QUERY, "a", table.getName()), 4);
+
+            // the residual filter and the derived constraint both select buckets
+            assertPhysicalInputPositions("SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE a IN (2, 17)) WHERE e = 2 OR e BETWEEN 4 AND 7", 2);
+        }
+
+        // the derived constraint's 2000 values cover all 512 buckets, so it produces no bucket filter and the residual's is kept
+        // they do not cover 4096 buckets, so it produces a bucket filter that is intersected with the residual's
+        for (int bucketCount : ImmutableList.of(512, 4096)) {
+            try (TestTable table = newTrinoTable("test_derived_constraint_bucket_pruning_wide", "(a integer, b integer) WITH (bucketed_by = ARRAY['a'], bucket_count = " + bucketCount + ", bucketing_version = 1)")) {
+                assertUpdate(singleWriterSession(), "INSERT INTO " + table.getName() + " VALUES (1, 1), (17, 1), (2, 1), (18, 1), (5, 1), (21, 1)", 6);
+                assertPhysicalInputPositions("SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE a IN (" + EVEN_VALUES_ABOVE_COMPACTION_THRESHOLD + ")) WHERE e = 2 OR e BETWEEN 4 AND 2002", 2);
+            }
+        }
+    }
+
+    @Test
+    public void testDerivedConstraintPrunesBucketsOfMultipleColumnsWithResidualFilter()
+    {
+        try (TestTable table = newTrinoTable("test_derived_constraint_multi_column_bucket_pruning", "(a integer, b integer) WITH (bucketed_by = ARRAY['a', 'b'], bucket_count = 16, bucketing_version = 1)")) {
+            assertUpdate(singleWriterSession(), "INSERT INTO " + table.getName() + " SELECT a, b FROM UNNEST(sequence(1, 8)) x(a) CROSS JOIN UNNEST(ARRAY[5, 6]) y(b)", 16);
+            assertPhysicalInputPositions("SELECT a FROM " + table.getName() + " WHERE b = 5 AND a IN (2, 4, 5)", 6);
+            assertPhysicalInputPositions("SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE b = 5) WHERE e = 2 OR e BETWEEN 4 AND 5", 6);
+        }
+    }
+
+    @Test
+    public void testDerivedConstraintContradictingResidualFilter()
+    {
+        try (TestTable table = newTrinoTable("test_derived_constraint_contradiction", "AS SELECT * FROM (VALUES (1, 1), (5, 1), (20, 1)) v(a, b)")) {
+            assertQuery(
+                    shortOptimizerTimeoutSession(),
+                    "SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE a > 10) WHERE e = 2 OR e BETWEEN 4 AND 7",
+                    "SELECT 1 WHERE false",
+                    plan -> assertThat(searchFrom(plan.getRoot()).whereIsInstanceOfAny(TableScanNode.class).findAll()).isEmpty());
+        }
+    }
+
+    private void assertPhysicalInputPositions(@Language("SQL") String query, long expected)
+    {
+        Session session = shortOptimizerTimeoutSession();
+        Session withoutPushdown = Session.builder(session)
+                .setSystemProperty(ALLOW_PUSHDOWN_INTO_CONNECTORS, "false")
+                .build();
+        assertQueryStats(
+                session,
+                query,
+                queryStats -> assertThat(queryStats.getPhysicalInputPositions()).as(query).isEqualTo(expected),
+                results -> assertEqualsIgnoreOrder(results.getMaterializedRows(), computeActual(withoutPushdown, query).getMaterializedRows(), query));
+    }
+
+    private Session shortOptimizerTimeoutSession()
+    {
+        return Session.builder(getSession())
+                .setSystemProperty(ITERATIVE_OPTIMIZER_TIMEOUT, "10s")
+                .build();
+    }
+
+    private Session singleWriterSession()
+    {
+        return Session.builder(getSession())
+                .setSystemProperty(TASK_MIN_WRITER_COUNT, "1")
+                .setSystemProperty(TASK_MAX_WRITER_COUNT, "1")
+                .setSystemProperty(SCALE_WRITERS, "false")
+                .setSystemProperty(TASK_SCALE_WRITERS_ENABLED, "false")
+                .build();
     }
 
     @Test

@@ -56,6 +56,7 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
 import static io.trino.spi.function.OperatorType.HASH_CODE;
@@ -1617,7 +1618,7 @@ public final class MathFunctions
             @OperatorDependency(
                     operator = HASH_CODE,
                     argumentTypes = "varchar",
-                    convention = @Convention(arguments = BLOCK_POSITION, result = FAIL_ON_NULL))
+                    convention = @Convention(arguments = BLOCK_POSITION_NOT_NULL, result = FAIL_ON_NULL))
             BlockPositionHashCode varcharHashCode,
             @SqlType("map(varchar,double)") SqlMap leftMap,
             @SqlType("map(varchar,double)") SqlMap rightMap)
@@ -1647,7 +1648,7 @@ public final class MathFunctions
             @OperatorDependency(
                     operator = HASH_CODE,
                     argumentTypes = "varchar",
-                    convention = @Convention(arguments = BLOCK_POSITION, result = FAIL_ON_NULL))
+                    convention = @Convention(arguments = BLOCK_POSITION_NOT_NULL, result = FAIL_ON_NULL))
             BlockPositionHashCode varcharHashCode,
             @SqlType("map(varchar,double)") SqlMap leftMap,
             @SqlType("map(varchar,double)") SqlMap rightMap)

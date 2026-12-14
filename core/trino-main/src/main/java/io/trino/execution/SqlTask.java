@@ -108,6 +108,7 @@ public class SqlTask
     private final Tracer tracer;
 
     private final SqlTaskExecutionFactory sqlTaskExecutionFactory;
+    private final Consumer<PlanFragment> onPlan;
     private final Executor taskNotificationExecutor;
 
     private final AtomicReference<Instant> lastHeartbeat = new AtomicReference<>(Instant.now());
@@ -131,13 +132,14 @@ public class SqlTask
             Tracer tracer,
             SqlTaskExecutionFactory sqlTaskExecutionFactory,
             ExecutorService taskNotificationExecutor,
+            Consumer<PlanFragment> onPlan,
             Consumer<SqlTask> onDone,
             DataSize maxBufferSize,
             DataSize maxBroadcastBufferSize,
             ExchangeManagerRegistry exchangeManagerRegistry,
             CounterStat failedTasks)
     {
-        SqlTask sqlTask = new SqlTask(taskId, location, nodeId, queryContext, tracer, sqlTaskExecutionFactory, taskNotificationExecutor, maxBufferSize, maxBroadcastBufferSize, exchangeManagerRegistry);
+        SqlTask sqlTask = new SqlTask(taskId, location, nodeId, queryContext, tracer, sqlTaskExecutionFactory, taskNotificationExecutor, onPlan, maxBufferSize, maxBroadcastBufferSize, exchangeManagerRegistry);
         sqlTask.initialize(onDone, failedTasks);
         return sqlTask;
     }
@@ -150,11 +152,13 @@ public class SqlTask
             Tracer tracer,
             SqlTaskExecutionFactory sqlTaskExecutionFactory,
             ExecutorService taskNotificationExecutor,
+            Consumer<PlanFragment> onPlan,
             DataSize maxBufferSize,
             DataSize maxBroadcastBufferSize,
             ExchangeManagerRegistry exchangeManagerRegistry)
     {
         this.taskId = requireNonNull(taskId, "taskId is null");
+        this.onPlan = requireNonNull(onPlan, "onPlan is null");
         this.taskInstanceId = RANDOM_THREAD_LOCAL.get().nextLong();
         this.location = requireNonNull(location, "location is null");
         this.nodeId = requireNonNull(nodeId, "nodeId is null");
@@ -212,7 +216,8 @@ public class SqlTask
                             TaskHolder newHolder = new TaskHolder(
                                     createTaskInfo(taskHolder),
                                     taskHolder.getIoTotals(),
-                                    taskHolder.getDynamicFilterDomains());
+                                    taskHolder.getDynamicFilterDomains(),
+                                    taskHolder.getAbandonedRemoteSources());
                             checkState(taskHolderReference.compareAndSet(taskHolder, newHolder), "unsynchronized concurrent task holder update");
                             finished = true;
                         }
@@ -436,7 +441,8 @@ public class SqlTask
                 fullGcTime,
                 dynamicFiltersVersion,
                 queuedPartitionedSplitsWeight,
-                runningPartitionedSplitsWeight);
+                runningPartitionedSplitsWeight,
+                taskHolder.getAbandonedRemoteSources());
     }
 
     private TaskStats getTaskStats(TaskHolder taskHolder)
@@ -585,6 +591,8 @@ public class SqlTask
                     .setAttribute(TrinoAttributes.TASK_ID, taskId.toString())
                     .startSpan());
 
+            // onPlan never runs after onDone, and repeated calls are safe because registration is idempotent
+            onPlan.accept(fragment);
             execution = sqlTaskExecutionFactory.create(
                     session,
                     taskSpan.get(),
@@ -666,6 +674,7 @@ public class SqlTask
         private final TaskInfo finalTaskInfo;
         private final SqlTaskIoTotals finalIoTotals;
         private final VersionedDynamicFilterDomains finalDynamicFilterDomains;
+        private final Set<PlanNodeId> finalAbandonedRemoteSources;
 
         private TaskHolder()
         {
@@ -673,6 +682,7 @@ public class SqlTask
             this.finalTaskInfo = null;
             this.finalIoTotals = null;
             this.finalDynamicFilterDomains = null;
+            this.finalAbandonedRemoteSources = null;
         }
 
         private TaskHolder(SqlTaskExecution taskExecution)
@@ -681,14 +691,27 @@ public class SqlTask
             this.finalTaskInfo = null;
             this.finalIoTotals = null;
             this.finalDynamicFilterDomains = null;
+            this.finalAbandonedRemoteSources = null;
         }
 
-        private TaskHolder(TaskInfo finalTaskInfo, SqlTaskIoTotals finalIoTotals, VersionedDynamicFilterDomains finalDynamicFilterDomains)
+        private TaskHolder(TaskInfo finalTaskInfo, SqlTaskIoTotals finalIoTotals, VersionedDynamicFilterDomains finalDynamicFilterDomains, Set<PlanNodeId> finalAbandonedRemoteSources)
         {
             this.taskExecution = null;
             this.finalTaskInfo = requireNonNull(finalTaskInfo, "finalTaskInfo is null");
             this.finalIoTotals = requireNonNull(finalIoTotals, "finalIoTotals is null");
             this.finalDynamicFilterDomains = requireNonNull(finalDynamicFilterDomains, "finalDynamicFilterDomains is null");
+            this.finalAbandonedRemoteSources = ImmutableSet.copyOf(finalAbandonedRemoteSources);
+        }
+
+        public Set<PlanNodeId> getAbandonedRemoteSources()
+        {
+            if (finalAbandonedRemoteSources != null) {
+                return finalAbandonedRemoteSources;
+            }
+            if (taskExecution == null) {
+                return ImmutableSet.of();
+            }
+            return taskExecution.getTaskContext().getAbandonedRemoteSources();
         }
 
         public boolean isFinished()

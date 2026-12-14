@@ -25,6 +25,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.trino.connector.CatalogHandle;
 import io.trino.exchange.SpoolingExchangeInput;
 import io.trino.execution.TableExecuteContext;
 import io.trino.execution.TableExecuteContextManager;
@@ -35,6 +36,7 @@ import io.trino.spi.QueryId;
 import io.trino.spi.exchange.Exchange;
 import io.trino.spi.exchange.ExchangeSourceHandle;
 import io.trino.spi.exchange.ExchangeSourceHandleSource;
+import io.trino.split.EmptySplit;
 import io.trino.split.RemoteSplit;
 import io.trino.split.SplitSource;
 import io.trino.split.SplitSource.SplitBatch;
@@ -261,6 +263,8 @@ class EventDrivenTaskSource
         private boolean closed;
         @GuardedBy("this")
         private boolean finished;
+        @GuardedBy("this")
+        private boolean splitsProduced;
 
         private IdempotentSplitSource(
                 QueryId queryId,
@@ -313,10 +317,21 @@ class EventDrivenTaskSource
             splitSource.close();
         }
 
-        private synchronized void advance(boolean lastBatch)
+        private synchronized SplitBatch advance(SplitBatch splitBatch)
         {
-            finished = lastBatch;
+            checkState(!finished, "split source is already finished");
+            finished = splitBatch.isLastBatch();
             future = Optional.empty();
+            if (!splitBatch.getSplits().isEmpty()) {
+                splitsProduced = true;
+                return splitBatch;
+            }
+            if (splitBatch.isLastBatch() && !splitsProduced && sourceFragmentId.isEmpty()) {
+                // Run a driver so a () grouping set still emits its default row
+                CatalogHandle catalogHandle = splitSource.getCatalogHandle();
+                return new SplitBatch(ImmutableList.of(new Split(catalogHandle, new EmptySplit(catalogHandle))), true);
+            }
+            return splitBatch;
         }
 
         @Override
@@ -353,8 +368,7 @@ class EventDrivenTaskSource
 
             public SplitBatch getSplitBatchAndAdvance()
             {
-                advance(splitBatch.isLastBatch());
-                return splitBatch;
+                return advance(splitBatch);
             }
         }
     }

@@ -104,6 +104,7 @@ public class NimbusAirliftHttpClient
         ImmutableMultimap.Builder<HeaderName, String> headers = ImmutableMultimap.builder();
         httpRequest.getHeaderMap().forEach((name, values) -> headers.putAll(HeaderName.of(name), values));
         request.addHeaders(headers.build());
+        request.setHeader(USER_AGENT, userAgent);
 
         if (method.equals(POST) || method.equals(PUT)) {
             String query = httpRequest.getBody();

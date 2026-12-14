@@ -13,10 +13,13 @@
  */
 package io.trino.plugin.iceberg;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableMultiset;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Multiset;
+import io.airlift.slice.Slices;
+import io.opentelemetry.sdk.trace.data.SpanData;
 import io.trino.Session;
 import io.trino.SystemSessionProperties;
 import io.trino.filesystem.Location;
@@ -24,6 +27,9 @@ import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.metastore.HiveMetastore;
 import io.trino.operator.OperatorStats;
+import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.metadata.ParquetMetadata;
+import io.trino.parquet.reader.MetadataReader;
 import io.trino.plugin.iceberg.util.FileOperationUtils.FileOperation;
 import io.trino.plugin.iceberg.util.FileOperationUtils.Scope;
 import io.trino.plugin.tpch.TpchPlugin;
@@ -32,6 +38,7 @@ import io.trino.sql.planner.plan.FilterNode;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.sql.TestTable;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.util.ThreadPools;
@@ -44,7 +51,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.io.IOException;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Optional;
 
 import static com.google.common.collect.ImmutableMultiset.toImmutableMultiset;
@@ -129,6 +138,90 @@ public class TestIcebergFileOperations
     public void initFileSystemFactory()
     {
         fileSystemFactory = getFileSystemFactory(getDistributedQueryRunner());
+    }
+
+    @Test
+    public void testPageIndexReads()
+            throws IOException
+    {
+        try (TestTable table = new TestTable(getQueryRunner()::execute, "test_page_index_reads", "AS SELECT (x * 7919) % 10000 AS key, x AS data FROM UNNEST(sequence(1, 10000)) t(x)")) {
+            String dataFile = (String) computeScalar("SELECT DISTINCT \"$path\" FROM " + table.getName());
+            ParquetMetadata metadata = readParquetMetadata(dataFile);
+            assertThat(metadata.getBlocks())
+                    .isNotEmpty()
+                    .allSatisfy(block -> assertThat(block.columns())
+                            .isNotEmpty()
+                            .allSatisfy(column -> {
+                                assertThat(column.getColumnIndexReference()).isNotNull();
+                                assertThat(column.getOffsetIndexReference()).isNotNull();
+                            }));
+            for (boolean useColumnIndex : ImmutableList.of(false, true)) {
+                Session session = Session.builder(getSession())
+                        .setCatalogSessionProperty("iceberg", "parquet_small_file_threshold", "0B")
+                        .setCatalogSessionProperty("iceberg", "parquet_use_column_index", Boolean.toString(useColumnIndex))
+                        .build();
+                var result = getDistributedQueryRunner().executeWithPlan(session, "SELECT data FROM " + table.getName() + " WHERE key = 5000");
+                assertThat(result.result().getOnlyValue()).isEqualTo(5000L);
+                List<String> reads = getDistributedQueryRunner().getSpans().stream()
+                        .filter(span -> span.getName().startsWith("Input."))
+                        .filter(span -> dataFile.equals(span.getAttributes().get(FILE_LOCATION)))
+                        .map(SpanData::getName)
+                        .toList();
+                if (useColumnIndex) {
+                    // Column and offset indexes share one additional range read.
+                    assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully", "Input.readFully");
+                }
+                else {
+                    assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully");
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testPageIndexWriterDisabled()
+            throws IOException
+    {
+        Session writeSession = Session.builder(getSession())
+                .setCatalogSessionProperty("iceberg", "parquet_writer_page_index_enabled", "false")
+                .build();
+        try (TestTable table = new TestTable(
+                sql -> getQueryRunner().execute(writeSession, sql),
+                "test_page_index_writer_disabled",
+                "AS SELECT (x * 7919) % 10000 AS key, x AS data FROM UNNEST(sequence(1, 10000)) t(x)")) {
+            String dataFile = (String) computeScalar("SELECT DISTINCT \"$path\" FROM " + table.getName());
+            ParquetMetadata metadata = readParquetMetadata(dataFile);
+            assertThat(metadata.getBlocks())
+                    .isNotEmpty()
+                    .allSatisfy(block -> assertThat(block.columns())
+                            .isNotEmpty()
+                            .allSatisfy(column -> {
+                                assertThat(column.getColumnIndexReference()).isNull();
+                                assertThat(column.getOffsetIndexReference()).isNull();
+                            }));
+            Session readSession = Session.builder(getSession())
+                    .setCatalogSessionProperty("iceberg", "parquet_small_file_threshold", "0B")
+                    .setCatalogSessionProperty("iceberg", "parquet_use_column_index", "true")
+                    .build();
+            var result = getDistributedQueryRunner().executeWithPlan(readSession, "SELECT data FROM " + table.getName() + " WHERE key = 5000");
+            assertThat(result.result().getOnlyValue()).isEqualTo(5000L);
+            List<String> reads = getDistributedQueryRunner().getSpans().stream()
+                    .filter(span -> span.getName().startsWith("Input."))
+                    .filter(span -> dataFile.equals(span.getAttributes().get(FILE_LOCATION)))
+                    .map(SpanData::getName)
+                    .toList();
+            assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully");
+        }
+    }
+
+    private ParquetMetadata readParquetMetadata(String dataFile)
+            throws IOException
+    {
+        TrinoInputFile inputFile = fileSystemFactory.create(SESSION).newInputFile(Location.of(dataFile));
+        try (var inputStream = inputFile.newStream()) {
+            byte[] fileBytes = inputStream.readAllBytes();
+            return MetadataReader.parseFooter(new ParquetDataSourceId(dataFile), fileBytes.length, Slices.wrappedBuffer(fileBytes), Optional.empty(), Optional.empty());
+        }
     }
 
     @Test

@@ -13,47 +13,37 @@
  */
 package io.trino.parquet.reader;
 
-import com.google.common.collect.ArrayListMultimap;
-import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ListMultimap;
+import com.google.common.collect.ImmutableListMultimap;
+import com.google.common.collect.ImmutableMap;
 import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetDataSource;
-import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.crypto.ColumnDecryptionContext;
 import io.trino.parquet.crypto.FileDecryptionContext;
 import io.trino.parquet.crypto.ModuleType;
 import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.IndexReference;
-import io.trino.spi.predicate.Domain;
-import io.trino.spi.predicate.TupleDomain;
-import jakarta.annotation.Nullable;
-import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.format.BlockCipher;
 import org.apache.parquet.format.Util;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.internal.column.columnindex.ColumnIndex;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.internal.filter2.columnindex.ColumnIndexStore;
-import org.apache.parquet.schema.PrimitiveType;
 
 import java.io.IOException;
-import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.function.BiFunction;
+import java.util.function.Supplier;
 
-import static com.google.common.collect.ImmutableMap.toImmutableMap;
-import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.base.Suppliers.memoize;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetMetadataConverter.fromParquetColumnIndex;
 import static io.trino.parquet.ParquetMetadataConverter.fromParquetOffsetIndex;
 import static io.trino.parquet.ParquetMetadataConverter.isMinMaxStatsSupported;
 import static io.trino.parquet.crypto.AesCipherUtils.createModuleAAD;
-import static java.util.Objects.requireNonNull;
 
 /**
  * Internal implementation of {@link ColumnIndexStore}.
@@ -62,15 +52,7 @@ import static java.util.Objects.requireNonNull;
 public class TrinoColumnIndexStore
         implements ColumnIndexStore
 {
-    private final ParquetDataSource dataSource;
-    private final List<ColumnIndexMetadata> columnIndexReferences;
-    private final List<ColumnIndexMetadata> offsetIndexReferences;
-    private final Optional<FileDecryptionContext> decryptionContext;
-
-    @Nullable
-    private Map<ColumnPath, ColumnIndex> columnIndexStore;
-    @Nullable
-    private Map<ColumnPath, OffsetIndex> offsetIndexStore;
+    private final Supplier<Indexes> indexes;
 
     /**
      * Creates a column index store which lazily reads column/offset indexes for the columns in paths.
@@ -85,187 +67,104 @@ public class TrinoColumnIndexStore
             Set<ColumnPath> columnsFiltered,
             Optional<FileDecryptionContext> decryptionContext)
     {
-        this.dataSource = requireNonNull(dataSource, "dataSource is null");
-        this.decryptionContext = requireNonNull(decryptionContext, "decryptionContext is null");
-        requireNonNull(block, "block is null");
-        requireNonNull(columnsRead, "columnsRead is null");
-        requireNonNull(columnsFiltered, "columnsFiltered is null");
-
-        ImmutableList.Builder<ColumnIndexMetadata> columnIndexBuilder = ImmutableList.builderWithExpectedSize(columnsFiltered.size());
-        ImmutableList.Builder<ColumnIndexMetadata> offsetIndexBuilder = ImmutableList.builderWithExpectedSize(columnsRead.size());
-        for (ColumnChunkMetadata column : block.columns()) {
-            ColumnPath path = column.getPath();
-            if (column.getColumnIndexReference() != null && columnsFiltered.contains(path) && isMinMaxStatsSupported(column.getPrimitiveType())) {
-                columnIndexBuilder.add(new ColumnIndexMetadata(
-                        column.getColumnIndexReference(),
-                        path,
-                        column.getPrimitiveType(),
-                        column.getRowGroupOrdinal(),
-                        column.getColumnOrdinal()));
-            }
-            if (column.getOffsetIndexReference() != null && columnsRead.contains(path)) {
-                offsetIndexBuilder.add(new ColumnIndexMetadata(
-                        column.getOffsetIndexReference(),
-                        path,
-                        column.getPrimitiveType(),
-                        column.getRowGroupOrdinal(),
-                        column.getColumnOrdinal()));
-            }
-        }
-        this.columnIndexReferences = columnIndexBuilder.build();
-        this.offsetIndexReferences = offsetIndexBuilder.build();
+        indexes = memoize(() -> loadIndexes(dataSource, block, columnsRead, columnsFiltered, decryptionContext));
     }
 
     @Override
     public ColumnIndex getColumnIndex(ColumnPath column)
     {
-        if (columnIndexStore == null) {
-            columnIndexStore = loadIndexes(dataSource, columnIndexReferences, (inputStream, columnMetadata) -> {
-                try {
-                    Optional<ColumnDecryptionContext> columnContext = decryptionContext.flatMap(context -> context.getColumnDecryptionContext(columnMetadata.getPath()));
-                    byte[] aad = columnContext
-                            .map(context -> createModuleAAD(context.fileAad(), ModuleType.ColumnIndex, columnMetadata.getRowGroupOrdinal(), columnMetadata.getColumnOrdinal(), -1))
-                            .orElse(null);
-                    BlockCipher.Decryptor thriftDecryptor = columnContext
-                            .map(ColumnDecryptionContext::metadataDecryptor)
-                            .orElse(null);
-                    return fromParquetColumnIndex(
-                            columnMetadata.getPrimitiveType(),
-                            Util.readColumnIndex(inputStream, thriftDecryptor, aad));
-                }
-                catch (IOException e) {
-                    throw new RuntimeException(e);
-                }
-            });
-        }
-        return columnIndexStore.get(column);
+        return indexes.get().columnIndexes().get(column);
     }
 
     @Override
     public OffsetIndex getOffsetIndex(ColumnPath column)
     {
-        if (offsetIndexStore == null) {
-            offsetIndexStore = loadIndexes(dataSource, offsetIndexReferences, (inputStream, columnMetadata) -> {
-                try {
-                    Optional<ColumnDecryptionContext> columnContext = decryptionContext.flatMap(context -> context.getColumnDecryptionContext(columnMetadata.getPath()));
-                    byte[] aad = columnContext
-                            .map(context -> createModuleAAD(context.fileAad(), ModuleType.OffsetIndex, columnMetadata.getRowGroupOrdinal(), columnMetadata.getColumnOrdinal(), -1))
-                            .orElse(null);
-                    BlockCipher.Decryptor thriftDecryptor = columnContext
-                            .map(ColumnDecryptionContext::metadataDecryptor)
-                            .orElse(null);
-                    return fromParquetOffsetIndex(Util.readOffsetIndex(inputStream, thriftDecryptor, aad));
-                }
-                catch (IOException e) {
-                    throw new RuntimeException(e);
-                }
-            });
-        }
-        return offsetIndexStore.get(column);
+        return indexes.get().offsetIndexes().get(column);
     }
 
     public static Optional<ColumnIndexStore> getColumnIndexStore(
             ParquetDataSource dataSource,
-            BlockMetadata blockMetadata,
-            Map<List<String>, ColumnDescriptor> descriptorsByPath,
-            TupleDomain<ColumnDescriptor> parquetTupleDomain,
-            ParquetReaderOptions options,
+            BlockMetadata block,
+            Set<ColumnPath> columnsRead,
+            Set<ColumnPath> columnsFiltered,
             Optional<FileDecryptionContext> decryptionContext)
     {
-        if (!options.isUseColumnIndex() || parquetTupleDomain.isAll() || parquetTupleDomain.isNone()) {
+        if (columnsFiltered.isEmpty()) {
             return Optional.empty();
         }
-
         boolean hasColumnIndex = false;
-        for (ColumnChunkMetadata column : blockMetadata.columns()) {
-            if (column.getColumnIndexReference() != null && column.getOffsetIndexReference() != null) {
+        Set<ColumnPath> seenPaths = new HashSet<>();
+        for (ColumnChunkMetadata column : block.columns()) {
+            // Same column name may occur more than once when the file is written by case-sensitive tools
+            if (!seenPaths.add(column.getPath())) {
+                continue;
+            }
+            if (columnsRead.contains(column.getPath()) && column.getOffsetIndexReference() == null) {
+                // Pruning requires an offset index for every projected column.
+                return Optional.empty();
+            }
+            if (columnsFiltered.contains(column.getPath()) && column.getColumnIndexReference() != null && isMinMaxStatsSupported(column.getPrimitiveType())) {
                 hasColumnIndex = true;
-                break;
+            }
+        }
+        return hasColumnIndex ? Optional.of(new TrinoColumnIndexStore(dataSource, block, columnsRead, columnsFiltered, decryptionContext)) : Optional.empty();
+    }
+
+    private static Indexes loadIndexes(
+            ParquetDataSource dataSource,
+            BlockMetadata block,
+            Set<ColumnPath> columnsRead,
+            Set<ColumnPath> columnsFiltered,
+            Optional<FileDecryptionContext> decryptionContext)
+    {
+        // Plan column and offset indexes together so adjacent byte ranges share a read.
+        ImmutableListMultimap.Builder<IndexKey, DiskRange> ranges = ImmutableListMultimap.builder();
+        Set<ColumnPath> seenPaths = new HashSet<>();
+        for (ColumnChunkMetadata column : block.columns()) {
+            ColumnPath path = column.getPath();
+            // Same column name may occur more than once when the file is written by case-sensitive tools
+            if (!seenPaths.add(path)) {
+                continue;
+            }
+            IndexReference columnIndex = column.getColumnIndexReference();
+            if (columnIndex != null && columnsFiltered.contains(path) && isMinMaxStatsSupported(column.getPrimitiveType())) {
+                ranges.put(new IndexKey(column, ModuleType.ColumnIndex), new DiskRange(columnIndex.getOffset(), columnIndex.getLength()));
+            }
+            IndexReference offsetIndex = column.getOffsetIndexReference();
+            if (offsetIndex != null && columnsRead.contains(path)) {
+                ranges.put(new IndexKey(column, ModuleType.OffsetIndex), new DiskRange(offsetIndex.getOffset(), offsetIndex.getLength()));
             }
         }
 
-        if (!hasColumnIndex) {
-            return Optional.empty();
-        }
-
-        Set<ColumnPath> columnsReadPaths = new HashSet<>(descriptorsByPath.size());
-        for (List<String> path : descriptorsByPath.keySet()) {
-            columnsReadPaths.add(ColumnPath.get(path.toArray(new String[0])));
-        }
-
-        Map<ColumnDescriptor, Domain> parquetDomains = parquetTupleDomain.getDomains()
-                .orElseThrow(() -> new IllegalStateException("Predicate other than none should have domains"));
-        Set<ColumnPath> columnsFilteredPaths = parquetDomains.keySet().stream()
-                .map(column -> ColumnPath.get(column.getPath()))
-                .collect(toImmutableSet());
-
-        return Optional.of(new TrinoColumnIndexStore(dataSource, blockMetadata, columnsReadPaths, columnsFilteredPaths, decryptionContext));
-    }
-
-    private static <T> Map<ColumnPath, T> loadIndexes(
-            ParquetDataSource dataSource,
-            List<ColumnIndexMetadata> indexMetadata,
-            BiFunction<InputStream, ColumnIndexMetadata, T> deserializer)
-    {
-        // Merge multiple small reads of the file for indexes stored close to each other
-        ListMultimap<ColumnPath, DiskRange> ranges = ArrayListMultimap.create(indexMetadata.size(), 1);
-        for (ColumnIndexMetadata column : indexMetadata) {
-            ranges.put(column.getPath(), column.getDiskRange());
-        }
-
-        Map<ColumnPath, ChunkedInputStream> columnInputStreams = dataSource.planRead(ranges, newSimpleAggregatedMemoryContext());
+        Map<IndexKey, ChunkedInputStream> streams = dataSource.planRead(ranges.build(), newSimpleAggregatedMemoryContext());
         try {
-            return indexMetadata.stream()
-                    .collect(toImmutableMap(
-                            ColumnIndexMetadata::getPath,
-                            column -> deserializer.apply(columnInputStreams.get(column.getPath()), column)));
+            ImmutableMap.Builder<ColumnPath, ColumnIndex> columnIndexes = ImmutableMap.builder();
+            ImmutableMap.Builder<ColumnPath, OffsetIndex> offsetIndexes = ImmutableMap.builder();
+            for (var entry : streams.entrySet()) {
+                IndexKey key = entry.getKey();
+                ColumnChunkMetadata column = key.column();
+                ColumnPath path = column.getPath();
+                Optional<ColumnDecryptionContext> context = decryptionContext.flatMap(file -> file.getColumnDecryptionContext(path));
+                byte[] aad = context.map(ctx -> createModuleAAD(ctx.fileAad(), key.type(), column.getRowGroupOrdinal(), column.getColumnOrdinal(), -1)).orElse(null);
+                BlockCipher.Decryptor decryptor = context.map(ColumnDecryptionContext::metadataDecryptor).orElse(null);
+                if (key.type() == ModuleType.ColumnIndex) {
+                    columnIndexes.put(path, fromParquetColumnIndex(column.getPrimitiveType(), Util.readColumnIndex(entry.getValue(), decryptor, aad)));
+                }
+                else {
+                    offsetIndexes.put(path, fromParquetOffsetIndex(Util.readOffsetIndex(entry.getValue(), decryptor, aad)));
+                }
+            }
+            return new Indexes(columnIndexes.buildOrThrow(), offsetIndexes.buildOrThrow());
+        }
+        catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
         finally {
-            columnInputStreams.values().forEach(ChunkedInputStream::close);
+            streams.values().forEach(ChunkedInputStream::close);
         }
     }
 
-    private static class ColumnIndexMetadata
-    {
-        private final DiskRange diskRange;
-        private final ColumnPath path;
-        private final PrimitiveType primitiveType;
-        private final int rowGroupOrdinal;
-        private final int columnOrdinal;
+    private record IndexKey(ColumnChunkMetadata column, ModuleType type) {}
 
-        private ColumnIndexMetadata(IndexReference indexReference, ColumnPath path, PrimitiveType primitiveType, int rowGroupOrdinal, int columnOrdinal)
-        {
-            requireNonNull(indexReference, "indexReference is null");
-            this.diskRange = new DiskRange(indexReference.getOffset(), indexReference.getLength());
-            this.path = requireNonNull(path, "path is null");
-            this.primitiveType = requireNonNull(primitiveType, "primitiveType is null");
-            this.rowGroupOrdinal = rowGroupOrdinal;
-            this.columnOrdinal = columnOrdinal;
-        }
-
-        private DiskRange getDiskRange()
-        {
-            return diskRange;
-        }
-
-        private ColumnPath getPath()
-        {
-            return path;
-        }
-
-        private PrimitiveType getPrimitiveType()
-        {
-            return primitiveType;
-        }
-
-        private int getRowGroupOrdinal()
-        {
-            return rowGroupOrdinal;
-        }
-
-        private int getColumnOrdinal()
-        {
-            return columnOrdinal;
-        }
-    }
+    private record Indexes(Map<ColumnPath, ColumnIndex> columnIndexes, Map<ColumnPath, OffsetIndex> offsetIndexes) {}
 }

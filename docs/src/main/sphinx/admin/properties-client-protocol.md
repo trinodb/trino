@@ -49,6 +49,19 @@ Determines how the client retrieves the segment. Following are possible values:
   to the client. Uses two client HTTP requests, and requires a worker request to
   the storage.
 
+The JDBC driver and the CLI verify the TLS certificate of every host other than
+the host in the connection URL that they download segments from, also when the
+connection URL uses `http`. `SSLVerification=NONE` turns this off, but it
+requires TLS, so it cannot be used with an `http` connection URL. For segment
+downloads, the `SSLVerification=CA`, `hostnameInCertificate` and certificate
+common name relaxations of these clients apply only to the host in the
+connection URL, which can be a load balancer. With `STORAGE` and
+`COORDINATOR_STORAGE_REDIRECT`, the object storage endpoint must present a
+certificate that the client trusts and that names its hostname in a subject
+alternative name. With `WORKER_PROXY`, clients are redirected to the internal
+address of each worker, so each worker certificate must be trusted by the
+client and name that address in a subject alternative name.
+
 ### `protocol.spooling.encoding.json.enabled`
 
 - **Type:** [](prop-type-boolean)

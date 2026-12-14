@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.operator.WorkProcessor.TransformationState;
 import io.trino.spi.Page;
 import io.trino.spi.type.Type;
@@ -68,7 +69,8 @@ public class TopNOperator
         @Override
         public WorkProcessorOperator create(
                 OperatorContext operatorContext,
-                WorkProcessor<Page> sourcePages)
+                WorkProcessor<Page> sourcePages,
+                ListenableFuture<Void> sourcePagesFinished)
         {
             checkState(!closed, "Factory is already closed");
             return new TopNOperator(

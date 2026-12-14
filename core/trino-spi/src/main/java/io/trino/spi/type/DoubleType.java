@@ -70,12 +70,6 @@ public final class DoubleType
     }
 
     @Override
-    public String getDisplayName()
-    {
-        return NAME;
-    }
-
-    @Override
     public boolean isComparable()
     {
         return true;
@@ -160,6 +154,37 @@ public final class DoubleType
         // The range for double is undefined because NaN is a special value that
         // is *not* in any reasonable definition of a range for this type.
         return Optional.empty();
+    }
+
+    @Override
+    public Optional<Object> getPreviousValue(Object object)
+    {
+        double value = (double) object;
+        // NaN compares greater than every other value, but it is not a bound a range can use
+        if (Double.isNaN(value) || value == Double.NEGATIVE_INFINITY) {
+            return Optional.empty();
+        }
+        // -0.0 and 0.0 compare equal, so nextUp/nextDown of either zero is the same and needs no normalization first
+        return Optional.of(normalizeZero(Math.nextDown(value)));
+    }
+
+    @Override
+    public Optional<Object> getNextValue(Object object)
+    {
+        double value = (double) object;
+        // NaN compares greater than every other value, but it is not a bound a range can use
+        if (Double.isNaN(value) || value == Double.POSITIVE_INFINITY) {
+            return Optional.empty();
+        }
+        // -0.0 and 0.0 compare equal, so nextUp/nextDown of either zero is the same and needs no normalization first
+        return Optional.of(normalizeZero(Math.nextUp(value)));
+    }
+
+    // -0.0 and 0.0 are equal, so keep a single representation of zero
+    @SuppressWarnings("FloatingPointEquality")
+    private static double normalizeZero(double value)
+    {
+        return value == 0 ? 0.0 : value;
     }
 
     @ScalarOperator(READ_VALUE)

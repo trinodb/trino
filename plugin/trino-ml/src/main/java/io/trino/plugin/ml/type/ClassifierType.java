@@ -45,7 +45,7 @@ public class ClassifierType
     @Override
     public String getDisplayName()
     {
-        return ClassifierParametricType.NAME + "(" + labelType.getDisplayName() + "))";
+        return ClassifierParametricType.NAME + "(" + labelType.getDisplayName() + ")";
     }
 
     @Override

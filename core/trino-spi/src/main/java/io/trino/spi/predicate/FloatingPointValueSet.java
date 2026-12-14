@@ -15,6 +15,7 @@ package io.trino.spi.predicate;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import io.trino.spi.block.Block;
 import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.Type;
 
@@ -99,6 +100,21 @@ public final class FloatingPointValueSet
             }
         }
         return new FloatingPointValueSet(SortedRangeSet.of(type, ordered), nan, true);
+    }
+
+    static FloatingPointValueSet copyOf(Type type, Block values)
+    {
+        int[] orderedPositions = new int[values.getPositionCount()];
+        int orderedCount = 0;
+        for (int position = 0; position < values.getPositionCount(); position++) {
+            if (!isFloatingPointNaN(type, values, position)) {
+                orderedPositions[orderedCount] = position;
+                orderedCount++;
+            }
+        }
+        boolean nan = orderedCount < values.getPositionCount();
+        Block ordered = nan ? values.copyPositions(orderedPositions, 0, orderedCount) : values;
+        return new FloatingPointValueSet(SortedRangeSet.copyOfUnorderedValues(type, ordered), nan, true);
     }
 
     @Override

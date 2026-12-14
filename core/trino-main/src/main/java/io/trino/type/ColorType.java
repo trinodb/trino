@@ -33,12 +33,6 @@ public class ColorType
     }
 
     @Override
-    public String getDisplayName()
-    {
-        return NAME;
-    }
-
-    @Override
     public boolean isOrderable()
     {
         return false;

@@ -30,6 +30,7 @@ import io.trino.testing.containers.Floci;
 import io.trino.tpch.TpchTable;
 
 import java.io.File;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -53,6 +54,11 @@ public final class DeltaLakeQueryRunner
         logging.setLevel("org.apache.parquet.filter2.compat.FilterCompat", Level.OFF);
         logging.setLevel("com.amazonaws.util.Base64", Level.OFF);
         logging.setLevel("com.google.cloud", Level.OFF);
+    }
+
+    static Path deltaLakeDataDirectory(QueryRunner queryRunner)
+    {
+        return queryRunner.getCoordinator().getBaseDataDir().resolve("delta_lake_data");
     }
 
     public static final String DELTA_CATALOG = "delta";
@@ -165,7 +171,7 @@ public final class DeltaLakeQueryRunner
                 queryRunner.createCatalog("tpch", "tpch");
 
                 queryRunner.installPlugin(new TestingDeltaLakePlugin(
-                        queryRunner.getCoordinator().getBaseDataDir().resolve("delta_lake_data"),
+                        deltaLakeDataDirectory(queryRunner),
                         () -> metastore.map(TestingDeltaLakeMetastoreModule::new)));
 
                 Map<String, String> deltaProperties = new HashMap<>(this.deltaProperties.buildOrThrow());

@@ -31,6 +31,9 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
@@ -48,6 +51,7 @@ import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.DAT
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.dropDeltaTableWithRetry;
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.getDatabricksRuntimeVersion;
 import static io.trino.tests.product.deltalake.util.DatabricksVersion.DATABRICKS_122_RUNTIME_VERSION;
+import static io.trino.tests.product.utils.ParquetPageIndexTestUtils.assertPageIndexReads;
 import static java.lang.String.format;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.function.Predicate.not;
@@ -508,6 +512,18 @@ class TestDeltaLakeWriteDatabricksCompatibilityDatabricks
         Row toRow()
         {
             return row(lower, upper, partition);
+        }
+    }
+
+    @Test
+    @Flaky(issue = DATABRICKS_COMMUNICATION_FAILURE_ISSUE, match = DATABRICKS_COMMUNICATION_FAILURE_MATCH)
+    void testReadTrinoParquetPageIndexes(DeltaLakeDatabricksEnvironment env)
+            throws SQLException
+    {
+        String tableName = "test_page_indexes_" + randomNameSuffix();
+        try (Connection connection = env.createDatabricksConnection();
+                Statement reader = connection.createStatement()) {
+            assertPageIndexReads(env, reader, "delta", tableName, "location = '" + getBaseLocation(env) + tableName + "'");
         }
     }
 }

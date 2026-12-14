@@ -135,6 +135,16 @@ public class TestDistributedFaultTolerantEngineOnlyQueries
     }
 
     @Test
+    public void testGroupingSetsWithEmptySetOverTableWithoutSplits()
+    {
+        String tableName = "blackhole.default.no_splits_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " (dummy BIGINT) WITH (split_count = 0)");
+        assertThat(query("SELECT dummy, count(*) FROM " + tableName + " GROUP BY GROUPING SETS ((dummy), ())"))
+                .matches("VALUES (CAST(NULL AS BIGINT), BIGINT '0')");
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
     public void testTablesOfStageWhichWasNotCreated()
     {
         // the stage which scans nation is not created, as the stage it reads the other side of the join from fails

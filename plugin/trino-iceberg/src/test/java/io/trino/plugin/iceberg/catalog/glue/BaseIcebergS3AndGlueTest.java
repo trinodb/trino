@@ -20,7 +20,8 @@ import io.trino.plugin.hive.metastore.glue.GlueHiveMetastore;
 import io.trino.plugin.iceberg.IcebergQueryRunner;
 import io.trino.plugin.iceberg.SchemaInitializer;
 import io.trino.testing.QueryRunner;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.Map;
 import java.util.Set;
@@ -112,16 +113,9 @@ public abstract class BaseIcebergS3AndGlueTest
                 .collect(Collectors.toUnmodifiableSet());
     }
 
-    @Test
-    public void testAnalyzeWithProvidedTableLocation()
-    {
-        for (LocationPattern locationPattern : LocationPattern.values()) {
-            testAnalyzeWithProvidedTableLocation(false, locationPattern);
-            testAnalyzeWithProvidedTableLocation(true, locationPattern);
-        }
-    }
-
-    private void testAnalyzeWithProvidedTableLocation(boolean partitioned, LocationPattern locationPattern)
+    @ParameterizedTest
+    @MethodSource("locationPatternsAndPartitioned")
+    public void testAnalyzeWithProvidedTableLocation(LocationPattern locationPattern, boolean partitioned)
     {
         String tableName = "test_analyze_" + randomNameSuffix();
         String location = locationPattern.locationForTable(bucketName, schemaName, tableName);

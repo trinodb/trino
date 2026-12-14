@@ -21,6 +21,9 @@ import io.trino.spi.security.Identity;
 import io.trino.spi.security.SelectedRole;
 import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.HashSet;
 import java.util.Map;
@@ -39,6 +42,7 @@ import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.abort;
 
 public abstract class BaseHiveS3AndGlueTest
         extends BaseS3AndGlueTest
@@ -129,7 +133,7 @@ public abstract class BaseHiveS3AndGlueTest
     }
 
     @Override // Row-level modifications are not supported for Hive tables
-    protected void testBasicOperationsWithProvidedTableLocation(boolean partitioned, LocationPattern locationPattern)
+    protected void verifyBasicOperationsWithProvidedTableLocation(LocationPattern locationPattern, boolean partitioned)
     {
         String tableName = "test_basic_operations_" + randomNameSuffix();
         String location = locationPattern.locationForTable(bucketName, schemaName, tableName);
@@ -157,16 +161,9 @@ public abstract class BaseHiveS3AndGlueTest
         }
     }
 
-    @Test
-    public void testBasicOperationsWithProvidedTableLocationNonCTAS()
-    {
-        for (LocationPattern locationPattern : LocationPattern.values()) {
-            testBasicOperationsWithProvidedTableLocationNonCTAS(false, locationPattern);
-            testBasicOperationsWithProvidedTableLocationNonCTAS(true, locationPattern);
-        }
-    }
-
-    private void testBasicOperationsWithProvidedTableLocationNonCTAS(boolean partitioned, LocationPattern locationPattern)
+    @ParameterizedTest
+    @MethodSource("locationPatternsAndPartitioned")
+    public void testBasicOperationsWithProvidedTableLocationNonCTAS(LocationPattern locationPattern, boolean partitioned)
     {
         // this test needed, because execution path for CTAS and simple create is different
         String tableName = "test_basic_operations_" + randomNameSuffix();
@@ -192,7 +189,7 @@ public abstract class BaseHiveS3AndGlueTest
     }
 
     @Override // Row-level modifications are not supported for Hive tables
-    protected void testBasicOperationsWithProvidedSchemaLocation(boolean partitioned, LocationPattern locationPattern)
+    protected void verifyBasicOperationsWithProvidedSchemaLocation(LocationPattern locationPattern, boolean partitioned)
     {
         String schemaName = "test_basic_operations_schema_" + randomNameSuffix();
         String schemaLocation = locationPattern.locationForSchema(bucketName, schemaName);
@@ -224,33 +221,26 @@ public abstract class BaseHiveS3AndGlueTest
     }
 
     @Override
-    protected void testMergeWithProvidedTableLocation(boolean partitioned, LocationPattern locationPattern)
+    protected void verifyMergeWithProvidedTableLocation(LocationPattern locationPattern, boolean partitioned)
     {
-        // Row-level modifications are not supported for Hive tables
+        abort("Row-level modifications are not supported for Hive tables");
     }
 
     @Override
-    protected void testOptimizeWithProvidedTableLocation(boolean partitioned, LocationPattern locationPattern)
+    protected void verifyOptimizeWithProvidedTableLocation(LocationPattern locationPattern, boolean partitioned)
     {
         if (locationPattern == DOUBLE_SLASH || locationPattern == TRIPLE_SLASH || locationPattern == TWO_TRAILING_SLASHES) {
-            assertThatThrownBy(() -> super.testOptimizeWithProvidedTableLocation(partitioned, locationPattern))
+            assertThatThrownBy(() -> super.verifyOptimizeWithProvidedTableLocation(locationPattern, partitioned))
                     .hasMessageStartingWith("Unsupported location that cannot be internally represented: ")
                     .hasStackTraceContaining("SQL: CREATE TABLE test_optimize_");
             return;
         }
-        super.testOptimizeWithProvidedTableLocation(partitioned, locationPattern);
+        super.verifyOptimizeWithProvidedTableLocation(locationPattern, partitioned);
     }
 
-    @Test
-    public void testAnalyzeWithProvidedTableLocation()
-    {
-        for (LocationPattern locationPattern : LocationPattern.values()) {
-            testAnalyzeWithProvidedTableLocation(false, locationPattern);
-            testAnalyzeWithProvidedTableLocation(true, locationPattern);
-        }
-    }
-
-    private void testAnalyzeWithProvidedTableLocation(boolean partitioned, LocationPattern locationPattern)
+    @ParameterizedTest
+    @MethodSource("locationPatternsAndPartitioned")
+    public void testAnalyzeWithProvidedTableLocation(LocationPattern locationPattern, boolean partitioned)
     {
         String tableName = "test_analyze_" + randomNameSuffix();
         String location = locationPattern.locationForTable(bucketName, schemaName, tableName);
@@ -312,26 +302,14 @@ public abstract class BaseHiveS3AndGlueTest
         }
     }
 
-    @Test
-    public void testPartitionProjectionWithProvidedTableLocation()
-    {
-        for (LocationPattern locationPattern : LocationPattern.values()) {
-            if (locationPattern == DOUBLE_SLASH || locationPattern == TRIPLE_SLASH || locationPattern == TWO_TRAILING_SLASHES) {
-                assertThatThrownBy(() -> testPartitionProjectionWithProvidedTableLocation(locationPattern))
-                        .hasMessageStartingWith("Unsupported location that cannot be internally represented: ")
-                        .hasStackTraceContaining("SQL: CREATE TABLE");
-                continue;
-            }
-            testPartitionProjectionWithProvidedTableLocation(locationPattern);
-        }
-    }
-
-    private void testPartitionProjectionWithProvidedTableLocation(LocationPattern locationPattern)
+    @ParameterizedTest
+    @EnumSource(LocationPattern.class)
+    public void testPartitionProjectionWithProvidedTableLocation(LocationPattern locationPattern)
     {
         String tableName = "test_partition_projection_" + randomNameSuffix();
         String tableLocation = locationPattern.locationForTable(bucketName, schemaName, tableName);
 
-        computeActual(format(
+        String create = format(
                 """
                 CREATE TABLE %s (
                 name varchar(25),
@@ -350,7 +328,12 @@ public abstract class BaseHiveS3AndGlueTest
                 )
                 """,
                 tableName,
-                tableLocation));
+                tableLocation);
+        if (locationPattern == DOUBLE_SLASH || locationPattern == TRIPLE_SLASH || locationPattern == TWO_TRAILING_SLASHES) {
+            assertQueryFails(create, "\\QUnsupported location that cannot be internally represented: " + tableLocation);
+            return;
+        }
+        computeActual(create);
 
         assertUpdate("INSERT INTO " + tableName + " VALUES ('name1', '2001-01-22 00')", 1);
 

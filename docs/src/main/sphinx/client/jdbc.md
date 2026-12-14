@@ -158,12 +158,27 @@ may not be specified using both methods.
 * - `accessToken`
   - [JWT](/security/jwt) access token for token based authentication.
 * - `SSL`
-  - Set `true` to specify using TLS/HTTPS for connections.
+  - Set `true` to specify using TLS/HTTPS for connections. With TLS disabled,
+    any HTTPS connection, for example to spooled segment storage or a redirect
+    target, is fully verified against the default Java TrustStore. A private CA
+    can be trusted with the JVM `-Djavax.net.ssl.trustStore` system property.
+    That TrustStore replaces the default `cacerts` instead of adding to it, so
+    it must contain the private CA and the public root certificates that the
+    storage endpoint, such as S3, GCS or Azure, needs.
 * - `SSLVerification`
   - The method of TLS verification. There are three modes: `FULL`
     (default), `CA` and `NONE`. For `FULL`, the normal TLS verification
     is performed. For `CA`, only the CA is verified but hostname mismatch
-    is allowed. For `NONE`, there is no verification.
+    is allowed. For spooled segment downloads, the mismatch is allowed only
+    for the server host in the connection URL; requests to the server, the
+    redirects it returns and its next URIs allow it for every host. For
+    `NONE`, there is no verification. In all modes except `NONE`, spooled
+    segment downloads from hosts other than the server in the connection URL,
+    for example object storage or the workers that serve segments with the
+    `WORKER_PROXY` retrieval mode, are fully verified, so their certificates
+    must name the host in a subject alternative name. This also applies to
+    `FULL`, where a configured KeyStore or TrustStore used to allow a
+    certificate that names the host only in the common name.
 * - `SSLKeyStorePath`
   - Use only when connecting to a Trino cluster that has [certificate
     authentication](/security/certificate) enabled. Specifies the path to a
@@ -197,7 +212,9 @@ may not be specified using both methods.
     `SSLTrustStoreType`.
 * - `hostnameInCertificate`
   - Expected hostname in the certificate presented by the Trino server. Only
-    applicable with full SSL verification enabled.
+    applicable with full SSL verification enabled. Spooled segment downloads
+    from hosts other than the server in the connection URL, such as object
+    storage or workers, are verified against their own hostname instead.
 * - `KerberosRemoteServiceName`
   - Trino coordinator Kerberos service name. This parameter is required for
     Kerberos authentication.
@@ -236,6 +253,10 @@ may not be specified using both methods.
     list of key-value pairs. For example, `abc:xyz;example.foo:bar` sets the
     system property `abc` to the value `xyz` and the `foo` property for catalog
     `example` to the value `bar`.
+* - `resourceEstimates`
+  - Estimates of the resources used by the queries, specified as a list of
+    key-value pairs. The keys are `EXECUTION_TIME`, `CPU_TIME`, and
+    `PEAK_MEMORY`. For example, `EXECUTION_TIME:10m;PEAK_MEMORY:2GB`.
 * - `extraHeaders`
   - HTTP headers to add to the authenticated HTTP requests, specified as a
     list of key-value pairs. For example, `X-Trino-Foo:xyz;X-Trino-Bar:bar` 
@@ -278,6 +299,12 @@ may not be specified using both methods.
 * - `disallowLocalRedirect`
   -  Whether client should reject redirects to localhost, link or site local
      IP addresses. Defaults to `false`.
+* - `legacySendCredentialsOnAllRequests`
+  - Deprecated, and will be removed in a future release. Whether to send
+    credentials with all HTTP requests, including the requests for query
+    results, heartbeats, cancellation and token polling, and not only with the
+    initial query request. Use it only with a proxy or gateway that requires
+    credentials on every request. Defaults to `false`.
 * - `assumeLiteralUnderscoreInMetadataCallsForNonConformingClients`
   - When enabled, the name patterns passed to `DatabaseMetaData` methods are
     treated as underscores. You can use this as a workaround for applications
@@ -302,6 +329,30 @@ may not be specified using both methods.
   - Defaults to `false`. If set to `true`, connectivity and credentials are validated 
     when the connection is created, and when `java.sql.Connection.isValid(int)` is called.
 :::
+
+## Rows returned by updates
+
+Some statements that modify data or tables return rows in addition to the
+update count. For example, [](/sql/explain-analyze) of an `INSERT` returns the
+query plan, and table procedures like `ALTER TABLE ... EXECUTE optimize` return
+metrics. `execute()` returns `false` for these statements, and
+`getUpdateCount()` returns `0`, because the rows are not the update count. The
+rows are the next result, available after calling `getMoreResults()`. After that
+call, `getUpdateCount()` returns `-1`. Keeping the current result open with
+`getMoreResults(Statement.KEEP_CURRENT_RESULT)` is not supported.
+
+```java
+try (Statement statement = connection.createStatement()) {
+    statement.execute("EXPLAIN ANALYZE INSERT INTO orders SELECT * FROM new_orders");
+    if (statement.getMoreResults()) {
+        try (ResultSet resultSet = statement.getResultSet()) {
+            while (resultSet.next()) {
+                System.out.println(resultSet.getString(1));
+            }
+        }
+    }
+}
+```
 
 (jdbc-spooling-protocol)=
 ## Spooling protocol

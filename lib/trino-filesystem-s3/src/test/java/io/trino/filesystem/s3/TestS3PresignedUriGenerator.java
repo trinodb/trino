@@ -57,8 +57,8 @@ class TestS3PresignedUriGenerator
         try (var generator = new S3PresignedUriGenerator(S3Presigner.builder().region(Region.US_EAST_1).build(), provider)) {
             var signed = generator.presignGetObject(request(Duration.ofMinutes(30)));
             assertThat(signed.url().getQuery()).contains("X-Amz-Credential=access1%2F", "X-Amz-Security-Token=token1");
-            assertThat(generator.presignGetObject(request(Duration.ofMinutes(30))).url().getQuery()).contains("X-Amz-Credential=access1%2F");
-            assertThat(resolutions.get()).isEqualTo(1);
+            // Each URI is signed with the credentials the provider returns for it
+            assertThat(generator.presignGetObject(request(Duration.ofMinutes(30))).url().getQuery()).contains("X-Amz-Credential=access2%2F", "X-Amz-Security-Token=token2");
         }
     }
 
@@ -84,7 +84,7 @@ class TestS3PresignedUriGenerator
     }
 
     @Test
-    void testRequestOverrideCredentialsAreNotCached()
+    void testRequestOverrideCredentialsAreKeptSeparate()
             throws Exception
     {
         AtomicInteger clientResolutions = new AtomicInteger();
@@ -97,12 +97,11 @@ class TestS3PresignedUriGenerator
                     .overrideConfiguration(builder -> builder.credentialsProvider(override))
                     .build()).build();
             assertThat(generator.presignGetObject(overridden).url().getQuery()).contains("X-Amz-Credential=override1%2F");
-            // Override providers are created per file system, so their credentials are resolved for every URI
+            // Each request with an override is signed with the override's credentials
             assertThat(generator.presignGetObject(overridden).url().getQuery()).contains("X-Amz-Credential=override2%2F");
             assertThat(overrideResolutions.get()).isEqualTo(2);
 
-            // The client's own credentials are still reused while they cover the URI lifetime
-            assertThat(generator.presignGetObject(request).url().getQuery()).contains("X-Amz-Credential=client1%2F");
+            // Requests without an override are signed with the client's own credentials
             assertThat(generator.presignGetObject(request).url().getQuery()).contains("X-Amz-Credential=client1%2F");
             assertThat(clientResolutions.get()).isEqualTo(1);
         }

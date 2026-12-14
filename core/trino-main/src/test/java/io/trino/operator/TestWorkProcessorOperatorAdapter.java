@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.spi.Page;
@@ -83,7 +84,7 @@ public class TestWorkProcessorOperatorAdapter
             implements WorkProcessorOperatorFactory
     {
         @Override
-        public WorkProcessorOperator create(OperatorContext operatorContext, WorkProcessor<Page> sourcePages)
+        public WorkProcessorOperator create(OperatorContext operatorContext, WorkProcessor<Page> sourcePages, ListenableFuture<Void> sourcePagesFinished)
         {
             return new TestWorkProcessorOperator();
         }

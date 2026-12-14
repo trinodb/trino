@@ -1010,7 +1010,7 @@ public class TestEventListenerBasic
         // We are comparing java.time.Duration here because its toMillis()
         // rounds differently than the airlift's Duration.
         QueryStatistics statistics = queryCompletedEvent.getStatistics();
-        assertThat(statistics.getCpuTime().toMillis()).isEqualTo(queryStats.getTotalCpuTime().toMillis());
+        assertThat(statistics.getCpuTime()).isEqualTo(queryStats.getTotalCpuTime().toJavaTime());
         assertThat(statistics.getWallTime()).isEqualTo(queryStats.getElapsedTime().toJavaTime());
         assertThat(statistics.getQueuedTime()).isEqualTo(queryStats.getQueuedTime().toJavaTime());
         assertThat(statistics.getScheduledTime().get()).isEqualTo(queryStats.getTotalScheduledTime().toJavaTime());

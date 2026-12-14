@@ -14,7 +14,9 @@
 package io.trino.parquet.reader;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterators;
 import io.airlift.slice.Slice;
 import io.trino.parquet.DataPage;
 import io.trino.parquet.DataPageV1;
@@ -22,6 +24,7 @@ import io.trino.parquet.DataPageV2;
 import io.trino.parquet.DictionaryPage;
 import io.trino.parquet.Page;
 import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.ParquetWriteValidation.OffsetIndexValidation;
 import io.trino.parquet.crypto.AesCipherUtils;
 import io.trino.parquet.crypto.ColumnDecryptionContext;
 import io.trino.parquet.crypto.FileDecryptionContext;
@@ -34,6 +37,7 @@ import org.apache.parquet.format.BlockCipher;
 import org.apache.parquet.format.CompressionCodec;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
+import org.apache.parquet.io.ParquetDecodingException;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -41,6 +45,8 @@ import java.util.ArrayDeque;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -55,7 +61,12 @@ public final class PageReader
     private final CompressionCodec codec;
     private final boolean hasOnlyDictionaryEncodedPages;
     private final boolean hasNoNulls;
-    private final Iterator<? extends Page> compressedPages;
+    private Iterator<? extends Page> compressedPages;
+    // Null when the pages do not come from a column chunk, or are validated while they are read
+    @Nullable
+    private ParquetColumnChunkIterator columnChunkIterator;
+    @Nullable
+    private OffsetIndexValidation offsetIndexValidation;
     private final ArrayDeque<BufferedPage> bufferedPages = new ArrayDeque<>();
     private final Optional<BlockCipher.Decryptor> blockDecryptor;
 
@@ -71,13 +82,23 @@ public final class PageReader
     private byte[] dataPageAad;
     @Nullable
     private byte[] dictionaryPageAad;
+    private final ColumnPath columnPath;
+    @Nullable
+    private final Supplier<OffsetIndex> columnChunkOffsetIndexLoader;
+    private final long rowGroupRowCount;
 
+    /**
+     * @param columnChunkOffsetIndexLoader loads the offset index of the whole column chunk, which allows to skip pages. May return null if the index is not usable
+     * @param rowGroupRowCount the number of rows in the row group of the column chunk
+     */
     public static PageReader createPageReader(
             ParquetDataSourceId dataSourceId,
             ChunkedInputStream columnChunk,
             ColumnChunkMetadata metadata,
             ColumnDescriptor columnDescriptor,
             @Nullable OffsetIndex offsetIndex,
+            @Nullable Supplier<OffsetIndex> columnChunkOffsetIndexLoader,
+            long rowGroupRowCount,
             Optional<String> fileCreatedBy,
             Optional<FileDecryptionContext> decryptionContext,
             long maxPageSizeInBytes)
@@ -88,7 +109,8 @@ public final class PageReader
         Statistics<?> columnStatistics = metadata.getStatistics();
         boolean hasNoNulls = columnStatistics != null && columnStatistics.getNumNulls() == 0;
         boolean hasOnlyDictionaryEncodedPages = isOnlyDictionaryEncodingPages(metadata);
-        Optional<ColumnDecryptionContext> columnDecryptionContext = decryptionContext.flatMap(context -> context.getColumnDecryptionContext(ColumnPath.get(columnDescriptor.getPath())));
+        ColumnPath columnPath = ColumnPath.get(columnDescriptor.getPath());
+        Optional<ColumnDecryptionContext> columnDecryptionContext = decryptionContext.flatMap(context -> context.getColumnDecryptionContext(columnPath));
         ParquetColumnChunkIterator compressedPages = new ParquetColumnChunkIterator(
                 dataSourceId,
                 fileCreatedBy,
@@ -96,6 +118,7 @@ public final class PageReader
                 metadata,
                 columnChunk,
                 offsetIndex,
+                columnChunkOffsetIndexLoader,
                 columnDecryptionContext,
                 maxPageSizeInBytes);
 
@@ -107,7 +130,10 @@ public final class PageReader
                 hasNoNulls,
                 columnDecryptionContext,
                 metadata.getRowGroupOrdinal(),
-                metadata.getColumnOrdinal());
+                metadata.getColumnOrdinal(),
+                columnPath,
+                columnChunkOffsetIndexLoader,
+                rowGroupRowCount);
     }
 
     @VisibleForTesting
@@ -121,16 +147,115 @@ public final class PageReader
             int rowGroupOrdinal,
             int columnOrdinal)
     {
+        this(dataSourceId, codec, compressedPages, hasOnlyDictionaryEncodedPages, hasNoNulls, decryptionContext, rowGroupOrdinal, columnOrdinal, ColumnPath.get("column"), null, 0);
+    }
+
+    @VisibleForTesting
+    PageReader(
+            ParquetDataSourceId dataSourceId,
+            CompressionCodec codec,
+            Iterator<? extends Page> compressedPages,
+            boolean hasOnlyDictionaryEncodedPages,
+            boolean hasNoNulls,
+            Optional<ColumnDecryptionContext> decryptionContext,
+            int rowGroupOrdinal,
+            int columnOrdinal,
+            ColumnPath columnPath,
+            @Nullable Supplier<OffsetIndex> columnChunkOffsetIndexLoader,
+            long rowGroupRowCount)
+    {
         this.dataSourceId = requireNonNull(dataSourceId, "dataSourceId is null");
         this.codec = codec;
         this.compressedPages = requireNonNull(compressedPages, "compressedPages is null");
+        this.columnChunkIterator = compressedPages instanceof ParquetColumnChunkIterator iterator ? iterator : null;
         this.hasOnlyDictionaryEncodedPages = hasOnlyDictionaryEncodedPages;
         this.hasNoNulls = hasNoNulls;
         this.blockDecryptor = decryptionContext.map(ColumnDecryptionContext::dataDecryptor);
+        this.columnPath = requireNonNull(columnPath, "columnPath is null");
+        this.columnChunkOffsetIndexLoader = columnChunkOffsetIndexLoader == null ? null : Suppliers.memoize(columnChunkOffsetIndexLoader::get);
+        this.rowGroupRowCount = rowGroupRowCount;
         if (blockDecryptor.isPresent()) {
             dataPageAad = AesCipherUtils.createModuleAAD(decryptionContext.get().fileAad(), ModuleType.DataPage, rowGroupOrdinal, columnOrdinal, 0);
             dictionaryPageAad = AesCipherUtils.createModuleAAD(decryptionContext.get().fileAad(), ModuleType.DictionaryPage, rowGroupOrdinal, columnOrdinal, -1);
         }
+    }
+
+    void validateOffsetIndex(OffsetIndexValidation validation, ChunkedInputStream input)
+    {
+        checkState(!dictionaryAlreadyRead);
+        offsetIndexValidation = requireNonNull(validation, "validation is null");
+        columnChunkIterator = null;
+        compressedPages = Iterators.transform(compressedPages, page -> {
+            validation.validatePage(page, input.getFilePosition());
+            return page;
+        });
+    }
+
+    void validateRepetitionLevels(int ordinal, int[] levels)
+    {
+        if (offsetIndexValidation != null) {
+            offsetIndexValidation.validateRepetitionLevels(ordinal, levels);
+        }
+    }
+
+    /**
+     * Returns the number of rows that start in the next data page, if the column chunk has a usable offset index.
+     * The row count is the difference between the first row indexes of this and the next page, which holds for
+     * pages starting on a row boundary as well as for pages continuing the last row of the previous page.
+     * The offset index is loaded at most once, when a row count or the location of a page is first needed.
+     * It is empty when there is no usable offset index, or the next page starts no row and so cannot be skipped by its row count.
+     */
+    public OptionalLong getNextPageRowCount()
+    {
+        if (!hasNext()) {
+            return OptionalLong.empty();
+        }
+        OffsetIndex offsetIndex = getColumnChunkOffsetIndex();
+        if (offsetIndex == null) {
+            return OptionalLong.empty();
+        }
+        int pageIndex = getNextDataPageIndex();
+        int pageCount = offsetIndex.getPageCount();
+        if (pageIndex >= pageCount) {
+            throw new ParquetDecodingException("Offset index of column %s in %s has %s pages, but the next data page is %s".formatted(columnPath.toDotString(), dataSourceId, pageCount, pageIndex));
+        }
+        long firstRowIndex = offsetIndex.getFirstRowIndex(pageIndex);
+        long nextFirstRowIndex = pageIndex + 1 < pageCount ? offsetIndex.getFirstRowIndex(pageIndex + 1) : rowGroupRowCount;
+        long rowCount = nextFirstRowIndex - firstRowIndex;
+        return rowCount > 0 ? OptionalLong.of(rowCount) : OptionalLong.empty();
+    }
+
+    /**
+     * Returns the number of values in the next data page of a column which has exactly one value per row, if its offset index allows to skip it.
+     * The value count from the offset index is verified when the header of the page was already read.
+     */
+    public OptionalLong getNextPageValueCountOfFlatColumn()
+    {
+        OptionalLong rowCount = getNextPageRowCount();
+        if (rowCount.isPresent() && (!bufferedPages.isEmpty() || columnChunkIterator == null)) {
+            verifyValueCount(getNextPage(), rowCount.orElseThrow());
+        }
+        return rowCount;
+    }
+
+    /**
+     * Verifies that a data page of a column which has exactly one value per row has as many values as the offset index gives it rows.
+     */
+    public void verifyValueCount(DataPage page, long rowCount)
+    {
+        if (page.getValueCount() != rowCount) {
+            throw new ParquetDecodingException("Offset index of column %s in %s has %s rows in data page %s, but the page has %s values".formatted(columnPath.toDotString(), dataSourceId, rowCount, page.getPageIndex(), page.getValueCount()));
+        }
+    }
+
+    @Nullable
+    private OffsetIndex getColumnChunkOffsetIndex()
+    {
+        if (columnChunkIterator != null) {
+            // The iterator checks the pages it reads against the offset index it was given
+            return columnChunkIterator.getColumnChunkOffsetIndex();
+        }
+        return columnChunkOffsetIndexLoader == null ? null : columnChunkOffsetIndexLoader.get();
     }
 
     public boolean hasNoNulls()
@@ -253,8 +378,27 @@ public final class PageReader
     public void skipNextPage()
     {
         verifyDictionaryPageRead();
+        if (bufferedPages.isEmpty() && columnChunkIterator != null) {
+            releaseCurrentPage();
+            // The page is skipped without reading its bytes, if the offset index is usable
+            if (columnChunkIterator.skipDataPage()) {
+                return;
+            }
+        }
         nextCompressedPage();
         releaseCurrentPage();
+    }
+
+    /**
+     * Returns the index of the next data page, without reading it from the column chunk if possible
+     */
+    private int getNextDataPageIndex()
+    {
+        if (bufferedPages.isEmpty() && columnChunkIterator != null) {
+            verifyDictionaryPageRead();
+            return columnChunkIterator.getNextDataPageIndex();
+        }
+        return getNextPage().getPageIndex();
     }
 
     public List<DataPage> getNextDataPages(int valueCount, int maxPageCount, long maxBufferedBytes)

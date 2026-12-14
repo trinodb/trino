@@ -15,7 +15,7 @@
     <description>Trino - ClickHouse connector</description>
 
     <properties>
-        <dep.clickhouse.version>0.11.2</dep.clickhouse.version>
+        <dep.clickhouse.version>0.11.3</dep.clickhouse.version>
     </properties>
 
     <dependencies>
@@ -67,7 +67,12 @@
 
         <dependency>
             <groupId>io.airlift</groupId>
-            <artifactId>guice</artifactId>
+            <artifactId>units</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>io.airlift</groupId>
+            <artifactId>zest</artifactId>
         </dependency>
 
         <dependency>

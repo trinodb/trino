@@ -24,6 +24,7 @@ import io.trino.metadata.TestingMetadataManager;
 import io.trino.plugin.base.util.JsonTypeUtil;
 import io.trino.security.AllowAllAccessControl;
 import io.trino.spi.function.OperatorType;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.VarcharType;
 import io.trino.sql.PlannerContext;
@@ -48,6 +49,7 @@ import java.util.function.Consumer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.FILTER_CONJUNCTION_INDEPENDENCE_FACTOR;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.block.BlockAssertions.createDoublesBlock;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DecimalType.createDecimalType;
@@ -724,6 +726,29 @@ public class TestFilterStatsCalculator
         assertExpression(new In(new Constant(createVarcharType(1), Slices.utf8Slice("a")), ImmutableList.of(new Constant(createVarcharType(1), Slices.utf8Slice("b")), new Constant(createVarcharType(1), Slices.utf8Slice("c")), new Constant(createVarcharType(1), null)))).outputRowsCount(0);
         assertExpression(new In(new Cast(new Constant(VarcharType.VARCHAR, Slices.utf8Slice("b")), createVarcharType(3)), ImmutableList.of(new Cast(new Constant(VarcharType.VARCHAR, Slices.utf8Slice("a")), createVarcharType(3)), new Cast(new Constant(VarcharType.VARCHAR, Slices.utf8Slice("b")), createVarcharType(3))))).equalTo(standardInputStatistics);
         assertExpression(new In(new Cast(new Constant(VarcharType.VARCHAR, Slices.utf8Slice("c")), createVarcharType(3)), ImmutableList.of(new Cast(new Constant(VarcharType.VARCHAR, Slices.utf8Slice("a")), createVarcharType(3)), new Cast(new Constant(VarcharType.VARCHAR, Slices.utf8Slice("b")), createVarcharType(3))))).outputRowsCount(0);
+    }
+
+    @Test
+    public void testInWithConstantValueAndConstantItem()
+    {
+        assertExpression(new In(new Constant(DOUBLE, 2.0), ImmutableList.of(new Reference(DOUBLE, "x"), new Constant(DOUBLE, 7.0))))
+                .outputRowsCount(18.75);
+        assertExpression(new In(new Constant(DOUBLE, 2.0), ImmutableList.of(new Reference(DOUBLE, "x"), new Constant(DOUBLE, null))))
+                .outputRowsCount(18.75);
+        assertExpression(new In(new Constant(DOUBLE, null), ImmutableList.of(new Reference(DOUBLE, "x"), new Constant(DOUBLE, 7.0))))
+                .outputRowsCount(0);
+        assertExpression(new In(new Constant(BIGINT, 5L), ImmutableList.of(new Cast(new Reference(MEDIUM_VARCHAR_TYPE, "mediumVarchar"), BIGINT), new Constant(BIGINT, 5L))))
+                .outputRowsCount(1000);
+
+        ArrayType arrayType = new ArrayType(DOUBLE);
+        PlanNodeStatsEstimate arrayInput = PlanNodeStatsEstimate.buildFrom(standardInputStatistics)
+                .addSymbolStatistics(new Symbol(arrayType, "a"), SymbolStatsEstimate.builder().setDistinctValuesCount(40).setNullsFraction(0.25).build())
+                .build();
+        assertExpression(
+                new In(new Constant(arrayType, createDoublesBlock((Double) null)),
+                        ImmutableList.of(new Reference(arrayType, "a"), new Constant(arrayType, createDoublesBlock(7.0)))),
+                arrayInput)
+                .outputRowsCount(18.75);
     }
 
     @Test

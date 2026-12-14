@@ -87,12 +87,6 @@ public final class TinyintType
     }
 
     @Override
-    public String getDisplayName()
-    {
-        return NAME;
-    }
-
-    @Override
     public boolean isComparable()
     {
         return true;

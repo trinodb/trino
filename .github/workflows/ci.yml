@@ -76,7 +76,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Run zizmor
-        uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           inputs: .github
           # Version of the zizmor tool to install and run
@@ -125,9 +125,9 @@ jobs:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         include:
-          - { java-distribution: corretto, java-version: 25.0.5.1.2, cache: 'true', cleanup-node: true }
-          - { java-distribution: corretto, java-version: 27, cache: 'restore', cleanup-node: true }
-          - { java-distribution: temurin, java-version: 28-ea, cache: 'restore', cleanup-node: true }
+          - { java-distribution: corretto, java-version: 25.0.5.1.2, cache: 'true', cleanup-node: true, full-checks: true }
+          - { java-distribution: corretto, java-version: 27, cache: 'restore', cleanup-node: true, full-checks: false }
+          - { java-distribution: temurin, java-version: 28-ea, cache: 'restore', cleanup-node: true, full-checks: false }
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7.0.1
@@ -139,6 +139,7 @@ jobs:
                 github.event.client_payload.pull_request.head.sha == github.event.client_payload.slash_command.args.named.sha &&
                 format('refs/pull/{0}/head', github.event.client_payload.pull_request.number) || '' }}
       - name: Check text files end with a newline
+        if: ${{ matrix.full-checks }}
         run: |
           git grep -z -I -l '' |
             grep --null-data -v '\.java$' `# checked by mvn airstyle:check` |
@@ -155,10 +156,28 @@ jobs:
           java-distribution: ${{ matrix.java-distribution }}
           java-version: ${{ matrix.java-version }}
           cleanup-node: true
+          bun-cache: ${{ matrix.full-checks }}
       - name: Maven Checks
+        env:
+          FULL_CHECKS: ${{ matrix.full-checks }}
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean verify -B --strict-checksums -V -T 1C -DskipTests -P ci
+          extra_args=()
+          if [ "${FULL_CHECKS}" != "true" ]; then
+            # Skip checkstyle, airstyle, license, modernizer, duplicate-finder, dependency, Web UI, and Sphinx docs checks on secondary JDKs; keep enforcer and Revapi.
+            extra_args=(
+              -Dair.check.skip-checkstyle=true
+              -Dair.check.skip-airstyle=true
+              -Dair.check.skip-license=true
+              -Dair.check.skip-modernizer=true
+              -Dair.check.skip-duplicate-finder=true
+              -Dair.check.skip-dependency=true
+              -Dskip.installbun=true
+              -Dskip.bun=true
+              -pl '!:trino-docs'
+            )
+          fi
+          $MAVEN clean verify -B --strict-checksums -V -T 1C -DskipTests -P ci "${extra_args[@]}"
       - name: Remove Trino from local Maven repo to avoid caching it
         # Avoid caching artifacts built in this job, cache should only include dependencies
         if: steps.cache.outputs.cache-hit != 'true' && matrix.cache == 'true'
@@ -231,6 +250,7 @@ jobs:
         with:
           cache: 'restore'
           cleanup-node: true
+          bun-cache: true
       - name: Maven Install
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
@@ -340,12 +360,12 @@ jobs:
         run: |
           # build everything to make sure dependencies of impacted modules are present
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -pl '!:trino-docs,!:trino-server,!:trino-server-core'
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -pl '!:trino-docs,!:trino-server,!:trino-server-core'
       - name: Error Prone Checks
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
           # Skip checks, these are run in `maven-checks` job and e.g. checkstyle is expensive.
-          $MAVEN ${MAVEN_TEST} -T 1C clean test-compile -DskipTests -Dair.check.skip-all=true ${MAVEN_GIB} -Dgib.buildUpstream=never -P errorprone-compiler \
+          $MAVEN ${MAVEN_TEST} -T 1C clean test-compile -DskipTests -Dair.check.skip-all=true -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -Dgib.buildUpstream=never -P errorprone-compiler \
             -pl '!:trino-docs,!:trino-server,!:trino-server-core'
       - name: Cancel merge queue workflow
         if: ${{ failure() && github.event_name == 'merge_group' }}
@@ -378,7 +398,7 @@ jobs:
       - name: Maven Install
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -Dgib.logImpactedTo=gib-impacted.log -pl '!:trino-docs,!:trino-server,!:trino-server-core'
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -Dgib.logImpactedTo=gib-impacted.log -pl '!:trino-docs,!:trino-server,!:trino-server-core'
       - name: Test old JDBC vs current server
         id: tests-old
         run: |
@@ -428,7 +448,7 @@ jobs:
       - name: Maven Install
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -pl '!:trino-docs,!:trino-server,!:trino-server-core'
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -pl '!:trino-docs,!:trino-server,!:trino-server-core'
       - name: Maven Tests
         id: tests
         run: |
@@ -581,6 +601,7 @@ jobs:
       MATRIX_MODULES: ${{ matrix.modules }}
       MATRIX_PROFILE: ${{ matrix.profile }}
       MATRIX_JDK: ${{ matrix.jdk }}
+      NEEDS_WEB_UI: ${{ contains(matrix.modules, 'trino-web-ui') || contains(matrix.modules, 'trino-main') }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -595,10 +616,13 @@ jobs:
         with:
           cache: restore
           cleanup-node: ${{ format('{0}', matrix.modules == 'plugin/trino-singlestore' || matrix.modules == 'plugin/trino-exasol' || matrix.modules == 'plugin/trino-oracle' || matrix.modules == 'plugin/trino-iceberg' || matrix.modules == 'plugin/trino-lakehouse') }}
+          bun-cache: ${{ env.NEEDS_WEB_UI }}
       - name: Maven Install
+        env:
+          SKIP_WEB_UI: ${{ env.NEEDS_WEB_UI != 'true' }}
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -am -pl "${MATRIX_MODULES}"
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dskip.installbun="${SKIP_WEB_UI}" -Dskip.bun="${SKIP_WEB_UI}" ${MAVEN_GIB} -am -pl "${MATRIX_MODULES}"
       - name: Maven Tests
         id: tests
         if: >-
@@ -921,6 +945,7 @@ jobs:
         with:
           cache: restore
           cleanup-node: true
+          bun-cache: true
       - name: Maven Install
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"

@@ -19,11 +19,13 @@ import io.airlift.slice.Slice;
 import io.trino.geospatial.KdbTreeUtils;
 import io.trino.geospatial.Rectangle;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.operator.SpatialRTreeBuilder.SpatialRTree;
 import io.trino.spi.Page;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import io.trino.sql.planner.plan.PlanNodeId;
-import org.locationtech.jts.geom.Geometry;
 
 import java.util.HashMap;
 import java.util.List;
@@ -39,10 +41,18 @@ import static java.util.Objects.requireNonNull;
 public class SpatialIndexBuilderOperator
         implements Operator
 {
-    @FunctionalInterface
-    public interface SpatialPredicate
+    public enum SpatialPredicate
     {
-        boolean apply(Geometry probe, Geometry build, OptionalDouble radius);
+        BUILD_CONTAINS_PROBE,
+        BUILD_WITHIN_PROBE,
+        INTERSECTS,
+        DISTANCE_LESS_THAN,
+        DISTANCE_LESS_THAN_OR_EQUAL;
+
+        public boolean isDistance()
+        {
+            return this == DISTANCE_LESS_THAN || this == DISTANCE_LESS_THAN_OR_EQUAL;
+        }
     }
 
     public static final class SpatialIndexBuilderOperatorFactory
@@ -53,10 +63,11 @@ public class SpatialIndexBuilderOperator
         private final PagesSpatialIndexFactory pagesSpatialIndexFactory;
         private final List<Integer> outputChannels;
         private final int indexChannel;
+        private final boolean discardGeometryBlocks;
         private final OptionalInt radiusChannel;
         private final OptionalDouble constantRadius;
         private final OptionalInt partitionChannel;
-        private final SpatialPredicate spatialRelationshipTest;
+        private final SpatialPredicate spatialPredicate;
         private final Optional<JoinFilterFunctionFactory> filterFunctionFactory;
         private final PagesIndex.Factory pagesIndexFactory;
         private final Map<Integer, Rectangle> spatialPartitions = new HashMap<>();
@@ -71,10 +82,11 @@ public class SpatialIndexBuilderOperator
                 List<Type> types,
                 List<Integer> outputChannels,
                 int indexChannel,
+                boolean discardGeometryBlocks,
                 OptionalInt radiusChannel,
                 OptionalDouble constantRadius,
                 OptionalInt partitionChannel,
-                SpatialPredicate spatialRelationshipTest,
+                SpatialPredicate spatialPredicate,
                 Optional<Slice> kdbTreeJson,
                 Optional<JoinFilterFunctionFactory> filterFunctionFactory,
                 int expectedPositions,
@@ -90,10 +102,11 @@ public class SpatialIndexBuilderOperator
             pagesSpatialIndexFactory = new PagesSpatialIndexFactory(types, outputTypes);
 
             this.indexChannel = indexChannel;
+            this.discardGeometryBlocks = discardGeometryBlocks;
             this.radiusChannel = radiusChannel;
             this.constantRadius = constantRadius;
             this.partitionChannel = requireNonNull(partitionChannel, "partitionChannel is null");
-            this.spatialRelationshipTest = spatialRelationshipTest;
+            this.spatialPredicate = spatialPredicate;
             this.filterFunctionFactory = requireNonNull(filterFunctionFactory, "filterFunctionFactory is null");
             this.pagesIndexFactory = pagesIndexFactory;
             this.expectedPositions = expectedPositions;
@@ -115,10 +128,11 @@ public class SpatialIndexBuilderOperator
                     pagesSpatialIndexFactory,
                     outputChannels,
                     indexChannel,
+                    discardGeometryBlocks,
                     radiusChannel,
                     constantRadius,
                     partitionChannel,
-                    spatialRelationshipTest,
+                    spatialPredicate,
                     filterFunctionFactory,
                     expectedPositions,
                     pagesIndexFactory,
@@ -140,18 +154,23 @@ public class SpatialIndexBuilderOperator
 
     private final OperatorContext operatorContext;
     private final LocalMemoryContext localUserMemoryContext;
+    // Point locators that probe operators build and share, which live as long as the index
+    private final LocalMemoryContext pointLocatorMemoryContext;
     private final PagesSpatialIndexFactory pagesSpatialIndexFactory;
 
     private final List<Integer> outputChannels;
     private final int indexChannel;
+    // Set when neither the join output nor the join filter reads the build geometry, so the pages index stores nulls in its place
+    private final boolean discardGeometryBlocks;
+    private final Block nullGeometryBlock;
     private final OptionalInt radiusChannel;
     private final OptionalDouble constantRadius;
-    private final OptionalInt partitionChannel;
-    private final SpatialPredicate spatialRelationshipTest;
+    private final SpatialPredicate spatialPredicate;
     private final Optional<JoinFilterFunctionFactory> filterFunctionFactory;
     private final Map<Integer, Rectangle> partitions;
 
     private final PagesIndex index;
+    private SpatialRTreeBuilder rtreeBuilder;
     private ListenableFuture<Void> indexNotNeeded;
 
     private boolean finishing;
@@ -162,10 +181,11 @@ public class SpatialIndexBuilderOperator
             PagesSpatialIndexFactory pagesSpatialIndexFactory,
             List<Integer> outputChannels,
             int indexChannel,
+            boolean discardGeometryBlocks,
             OptionalInt radiusChannel,
             OptionalDouble constantRadius,
             OptionalInt partitionChannel,
-            SpatialPredicate spatialRelationshipTest,
+            SpatialPredicate spatialPredicate,
             Optional<JoinFilterFunctionFactory> filterFunctionFactory,
             int expectedPositions,
             PagesIndex.Factory pagesIndexFactory,
@@ -173,7 +193,8 @@ public class SpatialIndexBuilderOperator
     {
         this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
         this.localUserMemoryContext = operatorContext.localUserMemoryContext();
-        this.spatialRelationshipTest = requireNonNull(spatialRelationshipTest, "spatialRelationshipTest is null");
+        this.pointLocatorMemoryContext = operatorContext.newLocalUserMemoryContext(SpatialIndexBuilderOperator.class.getSimpleName());
+        this.spatialPredicate = requireNonNull(spatialPredicate, "spatialPredicate is null");
         this.filterFunctionFactory = filterFunctionFactory;
 
         this.pagesSpatialIndexFactory = requireNonNull(pagesSpatialIndexFactory, "pagesSpatialIndexFactory is null");
@@ -181,9 +202,11 @@ public class SpatialIndexBuilderOperator
 
         this.outputChannels = requireNonNull(outputChannels, "outputChannels is null");
         this.indexChannel = indexChannel;
+        this.discardGeometryBlocks = discardGeometryBlocks;
         this.radiusChannel = radiusChannel;
         this.constantRadius = constantRadius;
-        this.partitionChannel = requireNonNull(partitionChannel, "partitionChannel is null");
+        this.rtreeBuilder = new SpatialRTreeBuilder(indexChannel, radiusChannel, constantRadius, partitionChannel);
+        this.nullGeometryBlock = pagesSpatialIndexFactory.getTypes().get(indexChannel).createNullBlock();
 
         this.partitions = requireNonNull(partitions, "partitions is null");
     }
@@ -206,14 +229,32 @@ public class SpatialIndexBuilderOperator
         requireNonNull(page, "page is null");
         checkState(!isFinished(), "Operator is already finished");
 
-        index.addPage(page);
+        rtreeBuilder.addPage(page, index.getPositionCount());
+        if (discardGeometryBlocks) {
+            index.addPage(withNullGeometry(page));
+        }
+        else {
+            index.addPage(page);
+        }
 
-        if (!localUserMemoryContext.trySetBytes(index.getEstimatedSize().toBytes())) {
+        long rtreeItemsSize = rtreeBuilder.itemsSizeInBytes();
+        if (!localUserMemoryContext.trySetBytes(index.getEstimatedSize().toBytes() + rtreeItemsSize)) {
             index.compact();
-            localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes());
+            localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes() + rtreeItemsSize);
         }
 
         operatorContext.recordOutput(page.getSizeInBytes(), page.getPositionCount());
+    }
+
+    // Keeps the channel layout that the output and filter channels refer to
+    private Page withNullGeometry(Page page)
+    {
+        Block[] blocks = new Block[page.getChannelCount()];
+        for (int channel = 0; channel < blocks.length; channel++) {
+            blocks[channel] = page.getBlock(channel);
+        }
+        blocks[indexChannel] = RunLengthEncodedBlock.create(nullGeometryBlock, page.getPositionCount());
+        return new Page(page.getPositionCount(), blocks);
     }
 
     @Override
@@ -239,7 +280,9 @@ public class SpatialIndexBuilderOperator
         }
 
         finishing = true;
-        PagesSpatialIndexSupplier spatialIndex = index.createPagesSpatialIndex(operatorContext.getSession(), indexChannel, radiusChannel, constantRadius, partitionChannel, spatialRelationshipTest, filterFunctionFactory, outputChannels, partitions);
+        SpatialRTree rtree = rtreeBuilder.build();
+        rtreeBuilder = null;
+        PagesSpatialIndexSupplier spatialIndex = index.createPagesSpatialIndex(operatorContext.getSession(), rtree, radiusChannel, constantRadius, spatialPredicate, filterFunctionFactory, outputChannels, partitions, pointLocatorMemoryContext);
         localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes() + spatialIndex.getEstimatedSize().toBytes());
         indexNotNeeded = pagesSpatialIndexFactory.lendPagesSpatialIndex(spatialIndex);
     }
@@ -254,6 +297,7 @@ public class SpatialIndexBuilderOperator
         if (finishing && indexNotNeeded.isDone()) {
             index.clear();
             localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes());
+            pointLocatorMemoryContext.close();
             finished = true;
         }
 
@@ -263,7 +307,9 @@ public class SpatialIndexBuilderOperator
     @Override
     public void close()
     {
+        rtreeBuilder = null;
         index.clear();
         localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes());
+        pointLocatorMemoryContext.close();
     }
 }

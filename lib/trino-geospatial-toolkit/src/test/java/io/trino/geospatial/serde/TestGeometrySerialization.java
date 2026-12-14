@@ -22,6 +22,7 @@ import org.locationtech.jts.geom.CoordinateXYZM;
 import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.GeometryFactory;
+import org.locationtech.jts.io.ByteOrderValues;
 import org.locationtech.jts.io.ParseException;
 import org.locationtech.jts.io.WKBWriter;
 import org.locationtech.jts.io.WKTReader;
@@ -39,6 +40,8 @@ import static io.trino.geospatial.serde.JtsGeometrySerde.deserializeEnvelope;
 import static io.trino.geospatial.serde.JtsGeometrySerde.deserializeType;
 import static io.trino.geospatial.serde.JtsGeometrySerde.ewkbToWkb;
 import static io.trino.geospatial.serde.JtsGeometrySerde.extractSrid;
+import static io.trino.geospatial.serde.JtsGeometrySerde.readPointX;
+import static io.trino.geospatial.serde.JtsGeometrySerde.readPointY;
 import static io.trino.geospatial.serde.JtsGeometrySerde.serialize;
 import static io.trino.geospatial.serde.JtsGeometrySerde.serializeWithoutSrid;
 import static io.trino.geospatial.serde.JtsGeometrySerde.wkbToEwkb;
@@ -353,6 +356,23 @@ public class TestGeometrySerialization
     }
 
     @Test
+    public void testReadPointCoordinates()
+    {
+        Geometry point = createJtsGeometry("POINT (1.5 -2.25)");
+        assertPointCoordinates(serialize(point), 1.5, -2.25);
+        assertPointCoordinates(serializeWithoutSrid(createJtsGeometry("POINT Z (1.5 -2.25 7)")), 1.5, -2.25);
+        assertPointCoordinates(Slices.wrappedBuffer(new WKBWriter(2, ByteOrderValues.BIG_ENDIAN).write(point)), 1.5, -2.25);
+
+        point.setSRID(4326);
+        assertPointCoordinates(serialize(point), 1.5, -2.25);
+        assertPointCoordinates(Slices.wrappedBuffer(new WKBWriter(2, ByteOrderValues.BIG_ENDIAN, true).write(point)), 1.5, -2.25);
+
+        assertThatThrownBy(() -> readPointX(geometryFromText("LINESTRING (0 0, 1 1)")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith("not a point");
+    }
+
+    @Test
     public void testDeserializeTypeRejectsInvalidByteOrder()
     {
         assertThatThrownBy(() -> deserializeType(Slices.wrappedBuffer(new byte[] {2, 1, 0, 0, 0})))
@@ -375,6 +395,12 @@ public class TestGeometrySerialization
         assertThatThrownBy(() -> wkbToEwkb(invalidWkb, 4326))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("invalid WKB endianness: 2");
+    }
+
+    private static void assertPointCoordinates(Slice point, double x, double y)
+    {
+        assertThat(readPointX(point)).isEqualTo(x);
+        assertThat(readPointY(point)).isEqualTo(y);
     }
 
     private static void testSerialization(String wkt)

@@ -50,12 +50,6 @@ public class TDigestType
     }
 
     @Override
-    public String getDisplayName()
-    {
-        return NAME;
-    }
-
-    @Override
     public Object getObjectValue(Block block, int position)
     {
         if (block.isNull(position)) {

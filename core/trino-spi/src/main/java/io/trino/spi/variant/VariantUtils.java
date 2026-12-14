@@ -84,11 +84,7 @@ public final class VariantUtils
         return switch (size) {
             case 1 -> data.getByte(offset) & 0xFF;
             case 2 -> data.getShort(offset) & 0xFFFF;
-            // In all current usages, there is an extra byte at the end, so we can read as int directly
-            // This method is used for field ids and field offsets. In the case of fieldIds, they are
-            // always followed by the offsets, which must have at least one zero offset.  In the case of
-            // offsets, the only way to get 3-byte offsets is to have a lot of data. So reading 4 bytes is safe.
-            case 3 -> data.getInt(offset) & 0xFFFFFF;
+            case 3 -> (data.getShort(offset) & 0xFFFF) | ((data.getByte(offset + 2) & 0xFF) << 16);
             case 4 -> data.getInt(offset);
             default -> throw new IllegalArgumentException("Unsupported offset size: " + size);
         };
@@ -149,13 +145,59 @@ public final class VariantUtils
     public static int findFieldIndex(Slice fieldName, Metadata metadata, Slice object, int fieldCount, int fieldIdsOffset, int fieldIdSize)
     {
         if (fieldCount > BINARY_SEARCH_THRESHOLD) {
+            if (metadata.isSorted()) {
+                int fieldId = metadata.id(fieldName);
+                if (fieldId < 0) {
+                    return -1;
+                }
+                return binarySearchFieldId(object, fieldCount, fieldIdsOffset, fieldIdSize, fieldId);
+            }
             return binarySearchFieldIndexes(fieldName, metadata, object, fieldCount, fieldIdsOffset, fieldIdSize);
         }
 
         // linear search
+        Slice dictionary = metadata.toSlice();
         for (int fieldIndex = 0; fieldIndex < fieldCount; fieldIndex++) {
-            if (metadata.get(readOffset(object, fieldIdsOffset + fieldIndex * fieldIdSize, fieldIdSize)).equals(fieldName)) {
+            int fieldId = readOffset(object, fieldIdsOffset + fieldIndex * fieldIdSize, fieldIdSize);
+            int nameStart = metadata.getFieldNameOffset(fieldId);
+            int nameLength = metadata.getFieldNameEndOffset(fieldId) - nameStart;
+            if (dictionary.equals(nameStart, nameLength, fieldName, 0, fieldName.length())) {
                 return fieldIndex;
+            }
+        }
+        return -1;
+    }
+
+    static int findFieldIndex(int fieldId, Metadata metadata, Slice object, int fieldCount, int fieldIdsOffset, int fieldIdSize)
+    {
+        if (fieldCount > BINARY_SEARCH_THRESHOLD && metadata.isSorted()) {
+            return binarySearchFieldId(object, fieldCount, fieldIdsOffset, fieldIdSize, fieldId);
+        }
+        for (int fieldIndex = 0; fieldIndex < fieldCount; fieldIndex++) {
+            if (readOffset(object, fieldIdsOffset + fieldIndex * fieldIdSize, fieldIdSize) == fieldId) {
+                return fieldIndex;
+            }
+        }
+        return -1;
+    }
+
+    // In conforming data object fields follow unsigned UTF-8 name order, so with a
+    // dictionary sorted the same way an object's field IDs are strictly ascending.
+    private static int binarySearchFieldId(Slice object, int fieldCount, int fieldIdsOffset, int fieldIdSize, int targetFieldId)
+    {
+        int low = 0;
+        int high = fieldCount - 1;
+        while (low <= high) {
+            int mid = (low + high) >>> 1;
+            int midFieldId = readOffset(object, fieldIdsOffset + mid * fieldIdSize, fieldIdSize);
+            if (midFieldId < targetFieldId) {
+                low = mid + 1;
+            }
+            else if (midFieldId > targetFieldId) {
+                high = mid - 1;
+            }
+            else {
+                return mid;
             }
         }
         return -1;
@@ -163,13 +205,16 @@ public final class VariantUtils
 
     private static int binarySearchFieldIndexes(Slice fieldName, Metadata metadata, Slice object, int fieldCount, int fieldIdsOffset, int fieldIdSize)
     {
-        // fieldIds are sorted, use binary search
+        // fieldIds are sorted by field name, use binary search
+        Slice dictionary = metadata.toSlice();
         int low = 0;
         int high = fieldCount - 1;
         while (low <= high) {
             int mid = (low + high) >>> 1;
             int midFieldId = readOffset(object, fieldIdsOffset + mid * fieldIdSize, fieldIdSize);
-            int compare = metadata.get(midFieldId).compareTo(fieldName);
+            int nameStart = metadata.getFieldNameOffset(midFieldId);
+            int nameLength = metadata.getFieldNameEndOffset(midFieldId) - nameStart;
+            int compare = dictionary.compareTo(nameStart, nameLength, fieldName, 0, fieldName.length());
             if (compare < 0) {
                 low = mid + 1;
             }

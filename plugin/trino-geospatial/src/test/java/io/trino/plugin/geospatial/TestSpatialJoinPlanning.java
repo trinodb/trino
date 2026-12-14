@@ -49,6 +49,7 @@ import java.util.Optional;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Strings.nullToEmpty;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.SPATIAL_PARTITIONING_TABLE_NAME;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.geospatial.KdbTree.Node.newLeaf;
@@ -67,6 +68,7 @@ import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
 import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.ir.TestingIr.comparison;
+import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.PARTITIONED;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.any;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.exchange;
@@ -260,6 +262,18 @@ public class TestSpatialJoinPlanning
 
         assertInvalidSpatialPartitioning(
                 withSpatialPartitioning("invalid_kdb_tree"),
+                "SELECT b.name, a.name " +
+                        "FROM points a, polygons b " +
+                        "WHERE ST_Contains(ST_GeometryFromText(wkt), ST_Point(lng, lat))",
+                "Invalid JSON string for KDB tree: .*");
+
+        // tree with a gap between the partitions
+        getPlanTester().executeStatement("CREATE TABLE gap_kdb_tree AS SELECT '{\"root\":{\"extent\":{\"xmin\":0.0,\"ymin\":0.0,\"xmax\":9.0,\"ymax\":4.0}," +
+                "\"left\":{\"extent\":{\"xmin\":0.0,\"ymin\":0.0,\"xmax\":4.0,\"ymax\":4.0},\"leafId\":0}," +
+                "\"right\":{\"extent\":{\"xmin\":5.0,\"ymin\":0.0,\"xmax\":9.0,\"ymax\":4.0},\"leafId\":1}}}' AS v");
+
+        assertInvalidSpatialPartitioning(
+                withSpatialPartitioning("gap_kdb_tree"),
                 "SELECT b.name, a.name " +
                         "FROM points a, polygons b " +
                         "WHERE ST_Contains(ST_GeometryFromText(wkt), ST_Point(lng, lat))",
@@ -494,7 +508,10 @@ public class TestSpatialJoinPlanning
                 "SELECT a.name, b.name " +
                         "FROM (SELECT name FROM tpch.tiny.region UNION ALL SELECT name FROM tpch.tiny.nation) a, tpch.tiny.customer b " +
                         "WHERE ST_Contains(ST_GeometryFromText(a.name), ST_GeometryFromText(b.name))",
-                withSpatialPartitioning("kdb_tree"),
+                // Non-automatic join distribution keeps the written order, so the union stays on the probe side
+                Session.builder(withSpatialPartitioning("kdb_tree"))
+                        .setSystemProperty(JOIN_DISTRIBUTION_TYPE, PARTITIONED.name())
+                        .build(),
                 anyTree(
                         spatialJoin(new Call(ST_CONTAINS, ImmutableList.of(new Reference(GEOMETRY, "g1"), new Reference(GEOMETRY, "g3"))),
                                 Optional.of(KDB_TREE_JSON),

@@ -113,7 +113,8 @@ public final class Table
         }
 
         Table otherTable = (Table) other;
-        return name.equals(otherTable.name);
+        return name.equals(otherTable.name) &&
+                branch.equals(otherTable.branch);
     }
 
     public Optional<QueryPeriod> getQueryPeriod()

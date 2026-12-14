@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSetMultimap;
 import com.google.common.collect.ListMultimap;
 import com.google.common.collect.Multimaps;
 import com.google.common.collect.SetMultimap;
@@ -41,6 +42,7 @@ import io.trino.spi.exchange.ExchangeSinkInstanceHandle;
 import io.trino.spi.exchange.ExchangeSourceHandle;
 import io.trino.spi.exchange.ExchangeSourceHandleSource;
 import io.trino.spi.metrics.Metrics;
+import io.trino.split.EmptySplit;
 import io.trino.split.RemoteSplit;
 import io.trino.split.SplitSource;
 import io.trino.sql.planner.plan.PlanFragmentId;
@@ -48,6 +50,7 @@ import io.trino.sql.planner.plan.PlanNodeId;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.RepeatedTest;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Execution;
@@ -73,6 +76,7 @@ import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableSetMultimap.toImmutableSetMultimap;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.operator.ExchangeOperator.REMOTE_CATALOG_HANDLE;
@@ -98,6 +102,7 @@ public class TestEventDrivenTaskSource
     private static final PlanNodeId PLAN_NODE_2 = new PlanNodeId("plan-node-2");
     private static final PlanNodeId PLAN_NODE_3 = new PlanNodeId("plan-node-3");
     private static final PlanNodeId PLAN_NODE_4 = new PlanNodeId("plan-node-3");
+    private static final PlanNodeId PLAN_NODE_EMPTY_LAST_BATCH = new PlanNodeId("plan-node-empty-last-batch");
 
     private static final PlanFragmentId FRAGMENT_1 = new PlanFragmentId("fragment-1");
     private static final PlanFragmentId FRAGMENT_2 = new PlanFragmentId("fragment-2");
@@ -278,6 +283,47 @@ public class TestEventDrivenTaskSource
         testStageTaskSourceSuccess(sourceHandles, remoteSources, splits);
     }
 
+    @Test
+    @Timeout(TIMEOUT)
+    public void testEmptySplitForTableSourceWithoutSplits()
+            throws Exception
+    {
+        Map<PlanNodeId, SplitSource> splitSources = ImmutableMap.of(
+                PLAN_NODE_1, new TestingSplitSource(executor, ImmutableList.of()),
+                PLAN_NODE_2, new TestingSplitSource(executor, ImmutableList.of(createSplit(0))),
+                PLAN_NODE_EMPTY_LAST_BATCH, new TestingSplitSource(executor, ImmutableList.of(createSplit(0)), true));
+        SplitAssignerTester tester = new SplitAssignerTester();
+        try (EventDrivenTaskSource taskSource = new EventDrivenTaskSource(
+                new QueryId("query"),
+                new TableExecuteContextManager(),
+                ImmutableMap.of(FRAGMENT_1, new TestingExchange(new TestingExchangeSourceHandleSource(executor, ImmutableList.of()))),
+                ImmutableSetMultimap.of(PLAN_NODE_3, FRAGMENT_1),
+                () -> splitSources,
+                new TestingSplitAssigner(ImmutableSet.of(PLAN_NODE_1, PLAN_NODE_2, PLAN_NODE_3, PLAN_NODE_EMPTY_LAST_BATCH)),
+                executor,
+                1,
+                1,
+                new FaultTolerantPartitioningScheme(1, Optional.empty(), Optional.empty(), Optional.empty()),
+                (_, _, _) -> {})) {
+            while (tester.getTaskDescriptors().isEmpty()) {
+                tester.update(taskSource.process().orElseThrow().get(10, SECONDS));
+            }
+        }
+
+        ListMultimap<PlanNodeId, Split> splits = getOnlyElement(tester.getTaskDescriptors().orElseThrow()).getSplits().getSplitsFlat();
+        assertThat(splits.get(PLAN_NODE_1)).singleElement().satisfies(split -> {
+            assertThat(split.getCatalogHandle()).isEqualTo(TEST_CATALOG_HANDLE);
+            assertThat(split.getConnectorSplit()).isInstanceOf(EmptySplit.class);
+        });
+        assertThat(splits.get(PLAN_NODE_2)).singleElement()
+                .extracting(Split::getConnectorSplit)
+                .isInstanceOf(TestingConnectorSplit.class);
+        assertThat(splits.get(PLAN_NODE_EMPTY_LAST_BATCH)).singleElement()
+                .extracting(Split::getConnectorSplit)
+                .isInstanceOf(TestingConnectorSplit.class);
+        assertThat(splits.get(PLAN_NODE_3)).isEmpty();
+    }
+
     private void testStageTaskSourceSuccess(
             ListMultimap<PlanFragmentId, ExchangeSourceHandle> sourceHandles,
             Map<PlanFragmentId, PlanNodeId> remoteSources,
@@ -426,6 +472,7 @@ public class TestEventDrivenTaskSource
         private final ScheduledExecutorService executor;
         @GuardedBy("this")
         private final Queue<ConnectorSplit> remainingSplits;
+        private final boolean emptyLastBatch;
         @GuardedBy("this")
         private SettableFuture<SplitBatch> currentFuture;
         @GuardedBy("this")
@@ -435,8 +482,14 @@ public class TestEventDrivenTaskSource
 
         public TestingSplitSource(ScheduledExecutorService executor, List<ConnectorSplit> splits)
         {
+            this(executor, splits, false);
+        }
+
+        public TestingSplitSource(ScheduledExecutorService executor, List<ConnectorSplit> splits, boolean emptyLastBatch)
+        {
             this.executor = requireNonNull(executor, "executor is null");
             remainingSplits = new LinkedList<>(splits);
+            this.emptyLastBatch = emptyLastBatch;
         }
 
         @Override
@@ -468,7 +521,13 @@ public class TestEventDrivenTaskSource
             synchronized (this) {
                 future = currentFuture;
                 ConnectorSplit split = remainingSplits.poll();
-                boolean lastBatch = remainingSplits.isEmpty();
+                boolean lastBatch;
+                if (emptyLastBatch) {
+                    lastBatch = split == null;
+                }
+                else {
+                    lastBatch = remainingSplits.isEmpty();
+                }
                 batch = new SplitBatch(split == null ? ImmutableList.of() : ImmutableList.of(new Split(TEST_CATALOG_HANDLE, split)), lastBatch);
                 if (lastBatch) {
                     finished = true;

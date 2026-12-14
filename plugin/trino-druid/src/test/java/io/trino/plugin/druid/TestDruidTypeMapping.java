@@ -121,7 +121,7 @@ public class TestDruidTypeMapping
                     .addColumn("float_nan", "float")
                     .addColumn("float_positive_infinity", "float")
                     .addColumn("float_negative_infinity", "float");
-            druidServer.ingestData(testTable.getName(), Optional.empty(), builder.build(), dataFilePath);
+            druidServer.ingestData(testTable.getName(), Optional.empty(), builder.build());
 
             for (String column : ImmutableList.of(
                     "double_nan",
@@ -202,7 +202,7 @@ public class TestDruidTypeMapping
             TimestampSpec timestampSpec = new TimestampSpec("dummy_druid_ts", "auto");
             builder.setTimestampSpec(timestampSpec);
             builder.addColumn("id", "long");
-            druidServer.ingestData(testTable.getName(), Optional.empty(), builder.build(), dataFilePath);
+            druidServer.ingestData(testTable.getName(), Optional.empty(), builder.build());
 
             for (TimestampCase row : rows) {
                 assertThat(query("SELECT __time FROM druid.druid." + testTable.getName() + " WHERE id = " + row.id))

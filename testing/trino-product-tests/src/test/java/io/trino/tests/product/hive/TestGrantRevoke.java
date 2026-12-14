@@ -17,7 +17,6 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import io.trino.testing.containers.environment.ProductTest;
 import io.trino.testing.containers.environment.RequiresEnvironment;
-import io.trino.testing.services.junit.Flaky;
 import io.trino.tests.product.TestGroup;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -102,7 +101,6 @@ class TestGrantRevoke
     }
 
     @Test
-    @Flaky(issue = "https://github.com/trinodb/trino/issues/XXXXX", match = ".*")
     void testGrantRevoke(HiveKerberosImpersonationEnvironment env)
     {
         // test GRANT
@@ -126,7 +124,6 @@ class TestGrantRevoke
     }
 
     @Test
-    @Flaky(issue = "https://github.com/trinodb/trino/issues/XXXXX", match = ".*")
     void testGrantOptionsOnGrantedPrivilege(HiveKerberosImpersonationEnvironment env)
     {
         env.executeTrinoUpdateAs("alice", format("GRANT SELECT ON hive.default.%s TO bob", TABLE_NAME));
@@ -136,7 +133,6 @@ class TestGrantRevoke
     }
 
     @Test
-    @Flaky(issue = "https://github.com/trinodb/trino/issues/XXXXX", match = ".*")
     void testGrantRevokeWithGrantOption(HiveKerberosImpersonationEnvironment env)
     {
         env.executeTrinoUpdate("CREATE ROLE role1 IN hive");
@@ -165,7 +161,6 @@ class TestGrantRevoke
     }
 
     @Test
-    @Flaky(issue = "https://github.com/trinodb/trino/issues/XXXXX", match = ".*")
     void testShowGrants(HiveKerberosImpersonationEnvironment env)
     {
         env.executeTrinoUpdate("CREATE ROLE role1 IN hive");
@@ -182,7 +177,6 @@ class TestGrantRevoke
     }
 
     @Test
-    @Flaky(issue = "https://github.com/trinodb/trino/issues/XXXXX", match = ".*")
     void testAll(HiveKerberosImpersonationEnvironment env)
     {
         env.executeTrinoUpdateAs("alice", format("GRANT ALL PRIVILEGES ON hive.default.%s TO USER bob", TABLE_NAME));
@@ -199,7 +193,6 @@ class TestGrantRevoke
     }
 
     @Test
-    @Flaky(issue = "https://github.com/trinodb/trino/issues/XXXXX", match = ".*")
     void testPublic(HiveKerberosImpersonationEnvironment env)
     {
         env.executeTrinoUpdateAs("alice", format("GRANT SELECT ON hive.default.%s TO ROLE PUBLIC", TABLE_NAME));
@@ -211,7 +204,6 @@ class TestGrantRevoke
     }
 
     @Test
-    @Flaky(issue = "https://github.com/trinodb/trino/issues/XXXXX", match = ".*")
     void testCustomRole(HiveKerberosImpersonationEnvironment env)
     {
         env.executeTrinoUpdate("CREATE ROLE role1 IN hive");
@@ -225,7 +217,6 @@ class TestGrantRevoke
     }
 
     @Test
-    @Flaky(issue = "https://github.com/trinodb/trino/issues/XXXXX", match = ".*")
     void testTransitiveRole(HiveKerberosImpersonationEnvironment env)
     {
         env.executeTrinoUpdate("CREATE ROLE role1 IN hive");
@@ -241,7 +232,6 @@ class TestGrantRevoke
     }
 
     @Test
-    @Flaky(issue = "https://github.com/trinodb/trino/issues/XXXXX", match = ".*")
     void testDropRoleWithPermissionsGranted(HiveKerberosImpersonationEnvironment env)
     {
         env.executeTrinoUpdate("CREATE ROLE role1 IN hive");
@@ -255,7 +245,6 @@ class TestGrantRevoke
     }
 
     @Test
-    @Flaky(issue = "https://github.com/trinodb/trino/issues/XXXXX", match = ".*")
     void testTableOwnerPrivileges(HiveKerberosImpersonationEnvironment env)
     {
         assertThat(env.executeTrino(format("SHOW GRANTS ON hive.default.%s", TABLE_NAME))
@@ -268,7 +257,6 @@ class TestGrantRevoke
     }
 
     @Test
-    @Flaky(issue = "https://github.com/trinodb/trino/issues/XXXXX", match = ".*")
     void testViewOwnerPrivileges(HiveKerberosImpersonationEnvironment env)
     {
         // Create view as alice
@@ -288,7 +276,6 @@ class TestGrantRevoke
     }
 
     @Test
-    @Flaky(issue = "https://github.com/trinodb/trino/issues/XXXXX", match = ".*")
     void testTablePrivilegesWithHiveOnlyViews(HiveKerberosImpersonationEnvironment env)
     {
         String hiveOnlyViewName = "hive_only_view";

@@ -117,6 +117,10 @@ public class TestTransactionLogParser
                 .containsEntry("delta.checkpointInterval", "1")
                 .hasSize(1);
         assertThat(checksum.protocol()).hasValue(new ProtocolEntry(1, 2, Optional.empty(), Optional.empty()));
+        assertThat(checksum.tableSizeBytes()).hasValue(475);
+        assertThat(checksum.numFiles()).hasValue(1);
+        assertThat(checksum.numMetadata()).hasValue(1);
+        assertThat(checksum.numProtocol()).hasValue(1);
     }
 
     /**

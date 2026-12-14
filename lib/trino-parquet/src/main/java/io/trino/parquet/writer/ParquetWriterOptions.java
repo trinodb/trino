@@ -28,8 +28,7 @@ public class ParquetWriterOptions
     private static final DataSize DEFAULT_MAX_ROW_GROUP_SIZE = DataSize.of(128, MEGABYTE);
     public static final int DEFAULT_MAX_ROW_GROUP_ROW_COUNT = Integer.MAX_VALUE;
     private static final DataSize DEFAULT_MAX_PAGE_SIZE = DataSize.ofBytes(ParquetProperties.DEFAULT_PAGE_SIZE);
-    // org.apache.parquet.column.DEFAULT_PAGE_ROW_COUNT_LIMIT is 20_000 to improve selectivity of page indexes
-    // This value should be revisited when TODO https://github.com/trinodb/trino/issues/9359 is implemented
+    public static final DataSize DEFAULT_MAX_DICTIONARY_PAGE_SIZE = DataSize.ofBytes(ParquetProperties.DEFAULT_DICTIONARY_PAGE_SIZE);
     public static final int DEFAULT_MAX_PAGE_VALUE_COUNT = 60_000;
     public static final int DEFAULT_BATCH_SIZE = 10_000;
     public static final DataSize DEFAULT_MAX_BLOOM_FILTER_SIZE = DataSize.of(1, MEGABYTE);
@@ -44,35 +43,46 @@ public class ParquetWriterOptions
     private final int maxRowGroupSize;
     private final int maxRowGroupRowCount;
     private final int maxPageSize;
+    private final int maxDictionaryPageSize;
     private final int maxPageValueCount;
+    private final boolean pageIndexEnabled;
     private final int batchSize;
     private final int maxBloomFilterSize;
     private final double bloomFilterFpp;
     // Set of column dot paths to columns with bloom filters
     private final Set<String> bloomFilterColumns;
+    // Set of column dot paths to columns written without dictionary encoding
+    private final Set<String> dictionaryDisabledColumns;
     private final boolean useDeltaLengthByteArrayEncoding;
 
     private ParquetWriterOptions(
             DataSize maxBlockSize,
             int maxRowGroupRowCount,
             DataSize maxPageSize,
+            DataSize maxDictionaryPageSize,
             int maxPageValueCount,
+            boolean pageIndexEnabled,
             int batchSize,
             DataSize maxBloomFilterSize,
             double bloomFilterFpp,
             Set<String> bloomFilterColumns,
+            Set<String> dictionaryDisabledColumns,
             boolean useDeltaLengthByteArrayEncoding)
     {
         this.maxRowGroupSize = Ints.saturatedCast(maxBlockSize.toBytes());
         this.maxRowGroupRowCount = maxRowGroupRowCount;
         this.maxPageSize = Ints.saturatedCast(maxPageSize.toBytes());
+        this.maxDictionaryPageSize = Ints.saturatedCast(maxDictionaryPageSize.toBytes());
         this.maxPageValueCount = maxPageValueCount;
+        this.pageIndexEnabled = pageIndexEnabled;
         this.batchSize = batchSize;
         this.maxBloomFilterSize = Ints.saturatedCast(maxBloomFilterSize.toBytes());
         this.bloomFilterFpp = bloomFilterFpp;
         this.bloomFilterColumns = ImmutableSet.copyOf(bloomFilterColumns);
+        this.dictionaryDisabledColumns = ImmutableSet.copyOf(dictionaryDisabledColumns);
         this.useDeltaLengthByteArrayEncoding = useDeltaLengthByteArrayEncoding;
         checkArgument(this.maxRowGroupRowCount >= 1, "maxRowGroupRowCount must be at least 1");
+        checkArgument(this.maxDictionaryPageSize >= 1, "maxDictionaryPageSize must be at least 1");
         checkArgument(this.bloomFilterFpp > 0.0 && this.bloomFilterFpp < 1.0, "bloomFilterFpp should be > 0.0 & < 1.0");
     }
 
@@ -91,9 +101,19 @@ public class ParquetWriterOptions
         return maxPageSize;
     }
 
+    public int getMaxDictionaryPageSize()
+    {
+        return maxDictionaryPageSize;
+    }
+
     public int getMaxPageValueCount()
     {
         return maxPageValueCount;
+    }
+
+    public boolean isPageIndexEnabled()
+    {
+        return pageIndexEnabled;
     }
 
     public int getBatchSize()
@@ -111,6 +131,11 @@ public class ParquetWriterOptions
         return bloomFilterColumns;
     }
 
+    public Set<String> getDictionaryDisabledColumns()
+    {
+        return dictionaryDisabledColumns;
+    }
+
     public double getBLoomFilterFpp()
     {
         return bloomFilterFpp;
@@ -126,10 +151,13 @@ public class ParquetWriterOptions
         private DataSize maxBlockSize = DEFAULT_MAX_ROW_GROUP_SIZE;
         private int maxRowGroupRowCount = DEFAULT_MAX_ROW_GROUP_ROW_COUNT;
         private DataSize maxPageSize = DEFAULT_MAX_PAGE_SIZE;
+        private DataSize maxDictionaryPageSize = DEFAULT_MAX_DICTIONARY_PAGE_SIZE;
         private int maxPageValueCount = DEFAULT_MAX_PAGE_VALUE_COUNT;
+        private boolean pageIndexEnabled = true;
         private int batchSize = DEFAULT_BATCH_SIZE;
         private DataSize maxBloomFilterSize = DEFAULT_MAX_BLOOM_FILTER_SIZE;
         private Set<String> bloomFilterColumns = ImmutableSet.of();
+        private Set<String> dictionaryDisabledColumns = ImmutableSet.of();
         private double bloomFilterFpp = DEFAULT_BLOOM_FILTER_FPP;
         private boolean useDeltaLengthByteArrayEncoding = DEFAULT_USE_DELTA_LENGTH_BYTE_ARRAY_ENCODING;
 
@@ -151,9 +179,21 @@ public class ParquetWriterOptions
             return this;
         }
 
+        public Builder setMaxDictionaryPageSize(DataSize maxDictionaryPageSize)
+        {
+            this.maxDictionaryPageSize = maxDictionaryPageSize;
+            return this;
+        }
+
         public Builder setMaxPageValueCount(int maxPageValueCount)
         {
             this.maxPageValueCount = maxPageValueCount;
+            return this;
+        }
+
+        public Builder setPageIndexEnabled(boolean pageIndexEnabled)
+        {
+            this.pageIndexEnabled = pageIndexEnabled;
             return this;
         }
 
@@ -169,6 +209,12 @@ public class ParquetWriterOptions
             return this;
         }
 
+        public Builder setDictionaryDisabledColumns(Set<String> columns)
+        {
+            this.dictionaryDisabledColumns = columns;
+            return this;
+        }
+
         public Builder setUseDeltaLengthByteArrayEncoding(boolean useDeltaLengthByteArrayEncoding)
         {
             this.useDeltaLengthByteArrayEncoding = useDeltaLengthByteArrayEncoding;
@@ -181,11 +227,14 @@ public class ParquetWriterOptions
                     maxBlockSize,
                     maxRowGroupRowCount,
                     maxPageSize,
+                    maxDictionaryPageSize,
                     maxPageValueCount,
+                    pageIndexEnabled,
                     batchSize,
                     maxBloomFilterSize,
                     bloomFilterFpp,
                     bloomFilterColumns,
+                    dictionaryDisabledColumns,
                     useDeltaLengthByteArrayEncoding);
         }
     }

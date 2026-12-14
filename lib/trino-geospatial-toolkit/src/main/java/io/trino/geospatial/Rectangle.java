@@ -23,6 +23,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
+import static java.lang.Math.nextDown;
 import static java.util.Objects.requireNonNull;
 
 public final class Rectangle
@@ -81,6 +82,22 @@ public final class Rectangle
     public double getHeight()
     {
         return yMax - yMin;
+    }
+
+    /**
+     * Returns x clamped to [xMin, xMax), or xMin when the rectangle has no width.
+     */
+    public double clampX(double x)
+    {
+        return max(xMin, min(x, nextDown(xMax)));
+    }
+
+    /**
+     * Returns y clamped to [yMin, yMax), or yMin when the rectangle has no height.
+     */
+    public double clampY(double y)
+    {
+        return max(yMin, min(y, nextDown(yMax)));
     }
 
     public boolean intersects(Rectangle other)

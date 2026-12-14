@@ -55,11 +55,21 @@ final class S3PresigningCredentials
     public AwsCredentials resolve(Duration requiredTtl)
             throws IOException
     {
+        AwsCredentials credentials = provider.resolveCredentials();
+        if (!(credentials instanceof AwsSessionCredentialsIdentity) && credentials.expirationTime().isEmpty()) {
+            // Static keys do not expire. They can be rotated or revoked at any time, so they are never cached.
+            return credentials;
+        }
+        // Temporary credentials without an expiration cannot provide a lifetime guarantee.
+        requireKnownExpiration(credentials);
+        if (isValidAtLeastUntil(credentials, clock.instant().plus(requiredTtl))) {
+            return credentials;
+        }
         Optional<AwsCredentials> reusable = reusableCredentials(requiredTtl);
         if (reusable.isPresent()) {
             return reusable.orElseThrow();
         }
-        return resolveAndCache(requiredTtl);
+        return refreshAndCache(requiredTtl);
     }
 
     private Optional<AwsCredentials> reusableCredentials(Duration requiredTtl)
@@ -67,7 +77,7 @@ final class S3PresigningCredentials
         return cached.filter(credentials -> isValidAtLeastUntil(credentials, clock.instant().plus(requiredTtl)));
     }
 
-    private synchronized AwsCredentials resolveAndCache(Duration requiredTtl)
+    private synchronized AwsCredentials refreshAndCache(Duration requiredTtl)
             throws IOException
     {
         // Another thread may have refreshed the credentials while this one was waiting for the lock
@@ -76,15 +86,9 @@ final class S3PresigningCredentials
             return reusable.orElseThrow();
         }
 
-        AwsCredentials credentials = provider.resolveCredentials();
-        if (!isValidAtLeastUntil(credentials, clock.instant().plus(requiredTtl))) {
-            // Temporary credentials without an expiration cannot provide a lifetime guarantee.
-            requireKnownExpiration(credentials);
-            credentials = refresh();
-        }
+        AwsCredentials credentials = refresh();
         validate(credentials, clock.instant().plus(requiredTtl));
-        // Credentials without expiration, such as static keys, can be revoked at any time without notice, so don't reuse them.
-        cached = credentials.expirationTime().isPresent() ? Optional.of(credentials) : Optional.empty();
+        cached = Optional.of(credentials);
         return credentials;
     }
 

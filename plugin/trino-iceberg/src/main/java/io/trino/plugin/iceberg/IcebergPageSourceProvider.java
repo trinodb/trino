@@ -1401,7 +1401,7 @@ public class IcebergPageSourceProvider
                     memoryContext,
                     options,
                     exception -> handleException(dataSourceId, exception),
-                    Optional.of(parquetPredicate),
+                    ImmutableList.of(parquetPredicate),
                     Optional.empty(),
                     parquetMetadata.getDecryptionContext());
 

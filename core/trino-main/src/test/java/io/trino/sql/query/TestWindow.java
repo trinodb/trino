@@ -76,6 +76,27 @@ public class TestWindow
     }
 
     @Test
+    public void testNamedWindowMatchingPartitionColumn()
+    {
+        // OVER (w) refers to the named window, while OVER (PARTITION BY w) partitions by column w
+        assertThat(assertions.query(
+                """
+                SELECT count(*) OVER (PARTITION BY w), count(*) OVER (w)
+                FROM (VALUES (1, 1), (1, 2), (2, 2), (2, 2)) t(g, w)
+                WINDOW w AS (PARTITION BY g)
+                """))
+                .matches("VALUES (BIGINT '1', BIGINT '2'), (BIGINT '3', BIGINT '2'), (BIGINT '3', BIGINT '2'), (BIGINT '3', BIGINT '2')");
+
+        assertThat(assertions.query(
+                """
+                SELECT count(*) OVER (w), count(*) OVER (PARTITION BY w)
+                FROM (VALUES (1, 1), (1, 2), (2, 2), (2, 2)) t(g, w)
+                WINDOW w AS (PARTITION BY g)
+                """))
+                .matches("VALUES (BIGINT '2', BIGINT '1'), (BIGINT '2', BIGINT '3'), (BIGINT '2', BIGINT '3'), (BIGINT '2', BIGINT '3')");
+    }
+
+    @Test
     public void testWindowWithOrderBy()
     {
         // window and aggregate ordering on different columns

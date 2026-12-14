@@ -151,7 +151,7 @@ public abstract class BaseTestParquetPageSkipping
         assertUpdate("DROP TABLE " + tableName);
     }
 
-    protected void verifyFilteringWithColumnIndex(@Language("SQL") String query)
+    protected int verifyFilteringWithColumnIndex(@Language("SQL") String query)
     {
         QueryRunner queryRunner = getDistributedQueryRunner();
         MaterializedResultWithPlan resultWithoutColumnIndex = queryRunner.executeWithPlan(
@@ -172,6 +172,7 @@ public abstract class BaseTestParquetPageSkipping
         assertThat(getColumnIndexRowsFiltered(resultWithColumnIndex.queryId())).isGreaterThan(0);
 
         assertEqualsIgnoreOrder(resultWithColumnIndex.result(), resultWithoutColumnIndex.result());
+        return resultWithColumnIndex.result().getRowCount();
     }
 
     protected int assertColumnIndexResults(String query)
