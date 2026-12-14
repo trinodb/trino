@@ -24,6 +24,7 @@ import io.trino.spi.type.TimeWithTimeZoneType;
 import io.trino.spi.type.TimeZoneKey;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
+import org.joda.time.DateTimeZone;
 
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -44,6 +45,7 @@ import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.spi.type.TimestampType.MAX_SHORT_PRECISION;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_SECOND;
+import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_DAY;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
@@ -801,6 +803,27 @@ public final class DateTimes
                 .getRules()
                 .getOffset(instant)
                 .getTotalSeconds() / 60;
+    }
+
+    /// Returns the instant at which the wall clock in `zone` shows `localMillis`.
+    /// An ambiguous local time resolves to the earlier instant, like in a `TIMESTAMP WITH TIME ZONE` literal.
+    /// A local time in a gap is shifted forward by the gap length.
+    public static long localMillisToUtc(DateTimeZone zone, long localMillis)
+    {
+        // Similar to DateTimeZone#adjustOffset(instant, false), which detects only overlaps
+        // within 3 hours of the instant. This checks for an offset drop over the past two days,
+        // assuming no zone raises its offset within two days before a drop (see TestDateTimes).
+        long instant = zone.convertLocalToUTC(localMillis, false);
+        if (zone.getOffset(instant - 2 * MILLISECONDS_PER_DAY) <= zone.getOffset(instant)) {
+            return instant;
+        }
+        // previousTransition returns the last millisecond before the transition
+        long transition = zone.previousTransition(instant + 1) + 1;
+        long earlierInstant = localMillis - zone.getOffset(transition - 1);
+        if (earlierInstant < transition) {
+            return earlierInstant;
+        }
+        return instant;
     }
 
     public static boolean isValidOffset(int hour, int minute)
