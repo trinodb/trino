@@ -54,4 +54,58 @@ public class TestHiveConnectorTest
             assertUpdate("DROP TABLE " + table);
         }
     }
+
+    @Test
+    public void testRegisterAndUnregisterPartitionValidation()
+    {
+        String schema = getSession().getSchema().orElseThrow();
+        String location = "local:///non_existing_partition_" + randomNameSuffix();
+        String tableName = "test_register_validation_" + randomNameSuffix();
+        String unpartitionedTable = "test_unpartitioned_for_register_" + randomNameSuffix();
+        String viewName = "test_view_for_register_" + randomNameSuffix();
+        try {
+            assertUpdate("CREATE TABLE %s (val int, part varchar) WITH (partitioned_by = ARRAY['part'])".formatted(tableName));
+            assertUpdate("INSERT INTO %s VALUES (1, 'first')".formatted(tableName), 1);
+
+            assertQueryFails(
+                    "CALL system.unregister_partition('%s', 'missing_table_%s', ARRAY['part'], ARRAY['first'])".formatted(schema, randomNameSuffix()),
+                    "Table '.*' not found");
+            assertQueryFails(
+                    "CALL system.register_partition('%s', 'missing_table_%s', ARRAY['part'], ARRAY['first'], '%s')".formatted(schema, randomNameSuffix(), location),
+                    "Table '.*' not found");
+            assertQueryFails(
+                    "CALL system.unregister_partition('%s', '%s', ARRAY['wrong_col'], ARRAY['first'])".formatted(schema, tableName),
+                    "Provided partition column names do not match actual partition column names: \\[part\\]");
+            assertQueryFails(
+                    "CALL system.register_partition('%s', '%s', ARRAY['wrong_col'], ARRAY['first'], '%s')".formatted(schema, tableName, location),
+                    "Provided partition column names do not match actual partition column names: \\[part\\]");
+            assertQueryFails(
+                    "CALL system.register_partition('%s', '%s', ARRAY['part'], ARRAY['first'], '%s')".formatted(schema, tableName, location),
+                    "Partition \\[part=first\\] is already registered with location .*");
+            assertQueryFails(
+                    "CALL system.register_partition('%s', '%s', ARRAY['part'], ARRAY['missing'], '%s')".formatted(schema, tableName, location),
+                    "Partition location does not exist: .*");
+
+            assertUpdate("CREATE TABLE " + unpartitionedTable + " (val int)");
+            assertUpdate("CREATE VIEW " + viewName + " AS SELECT val, part FROM " + tableName);
+
+            assertQueryFails(
+                    "CALL system.unregister_partition('%s', '%s', ARRAY['part'], ARRAY['first'])".formatted(schema, unpartitionedTable),
+                    "Table is not partitioned: .*");
+            assertQueryFails(
+                    "CALL system.register_partition('%s', '%s', ARRAY['part'], ARRAY['first'], '%s')".formatted(schema, unpartitionedTable, location),
+                    "Table is not partitioned: .*");
+            assertQueryFails(
+                    "CALL system.unregister_partition('%s', '%s', ARRAY['part'], ARRAY['first'])".formatted(schema, viewName),
+                    "Table is a view: .*");
+            assertQueryFails(
+                    "CALL system.register_partition('%s', '%s', ARRAY['part'], ARRAY['first'], '%s')".formatted(schema, viewName, location),
+                    "Table is a view: .*");
+        }
+        finally {
+            assertUpdate("DROP VIEW IF EXISTS " + viewName);
+            assertUpdate("DROP TABLE IF EXISTS " + unpartitionedTable);
+            assertUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
+    }
 }

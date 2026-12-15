@@ -25,12 +25,6 @@ public enum TransactionalTableType
         {
             return ImmutableList.of("'transactional'='true'");
         }
-
-        @Override
-        List<String> getTrinoTableProperties()
-        {
-            return ImmutableList.of("transactional = true");
-        }
     },
     INSERT_ONLY {
         @Override
@@ -38,16 +32,8 @@ public enum TransactionalTableType
         {
             return ImmutableList.of("'transactional'='true'", "'transactional_properties'='insert_only'");
         }
-
-        @Override
-        List<String> getTrinoTableProperties()
-        {
-            throw new RuntimeException("insert_only tables not supported");
-        }
     },
     /**/;
 
     abstract List<String> getHiveTableProperties();
-
-    abstract List<String> getTrinoTableProperties();
 }
