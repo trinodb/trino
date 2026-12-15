@@ -42,6 +42,7 @@ import io.trino.testing.QueryFailedException;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.testing.TestingConnectorBehavior;
+import io.trino.testing.TestingTrinoClient;
 import io.trino.testing.sql.SqlExecutor;
 import io.trino.testing.sql.TestTable;
 import io.trino.testing.sql.TestView;
@@ -57,6 +58,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -1581,7 +1583,9 @@ public abstract class BaseJdbcConnectorTest
             abort("Cancellation is not supported by given connector");
         }
 
+        // The sleeping query holds the query runner's shared lock, so later statements issued through the runner would wait behind any test queued for the exclusive lock
         try (TestView sleepingView = createSleepingView(new Duration(1, MINUTES))) {
+            TestingTrinoClient client = getDistributedQueryRunner().getClient();
             String tableNameToScan = sleepingView.getName().toLowerCase(ENGLISH);
 
             RemoteLogTracingEvent runningTracingEvent = new RemoteLogTracingEvent(event -> isScanOf(event, tableNameToScan) && event.getStatus() == RUNNING);
@@ -1589,13 +1593,13 @@ public abstract class BaseJdbcConnectorTest
 
             String query = "SELECT * FROM " + sleepingView.getName();
             Future<?> future = executor.submit(() -> assertQueryFails(query, "Query killed by user '.*'\\. Message: Killed by test"));
-            QueryId queryId = getQueryId(getQueryRunner(), query);
+            QueryId queryId = getQueryId(sql -> client.execute(sql).getResult(), query);
             assertEventually(() -> assertThat(runningTracingEvent.hasHappened()).isTrue());
             stopTracingDatabaseEvent(runningTracingEvent);
 
             RemoteLogTracingEvent cancelledTracingEvent = new RemoteLogTracingEvent(event -> isScanOf(event, tableNameToScan) && event.getStatus() == CANCELLED);
             startTracingDatabaseEvent(cancelledTracingEvent);
-            assertUpdate(format("CALL system.runtime.kill_query(query_id => '%s', message => '%s')", queryId, "Killed by test"));
+            client.execute(format("CALL system.runtime.kill_query(query_id => '%s', message => '%s')", queryId, "Killed by test"));
             future.get();
             assertEventually(() -> assertThat(cancelledTracingEvent.hasHappened()).isTrue());
             stopTracingDatabaseEvent(cancelledTracingEvent);
@@ -1622,8 +1626,14 @@ public abstract class BaseJdbcConnectorTest
     public static QueryId getQueryId(QueryRunner queryRunner, String query)
             throws Exception
     {
+        return getQueryId(queryRunner::execute, query);
+    }
+
+    private static QueryId getQueryId(Function<String, MaterializedResult> queryExecutor, String query)
+            throws Exception
+    {
         for (int i = 0; i < 100; i++) {
-            MaterializedResult queriesResult = queryRunner.execute(format(
+            MaterializedResult queriesResult = queryExecutor.apply(format(
                     "SELECT query_id FROM system.runtime.queries WHERE query = '%s' AND query NOT LIKE '%%system.runtime.queries%%'",
                     query.replaceAll("'", "''")));
             int rowCount = queriesResult.getRowCount();
