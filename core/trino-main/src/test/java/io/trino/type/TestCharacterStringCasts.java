@@ -13,14 +13,29 @@
  */
 package io.trino.type;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
 import io.trino.Session;
 import io.trino.metadata.FunctionPreimages;
+import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.project.PageProcessor;
+import io.trino.operator.project.PageProjection;
+import io.trino.spi.Page;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.CharType;
+import io.trino.spi.type.Type;
 import io.trino.sql.InterpretedFunctionInvoker;
+import io.trino.sql.gen.ColumnarProjectionAssertions;
+import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
+import io.trino.sql.ir.Reference;
+import io.trino.sql.planner.Symbol;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -28,12 +43,19 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.Iterator;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.function.IntPredicate;
+
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
+import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.scalar.CharacterStringCasts.varcharToVarcharSaturatedFloorCast;
 import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.varcharBlock;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.testing.TestingSession.testSession;
 import static io.trino.type.CharVarcharCoercion.LEGACY;
@@ -46,6 +68,8 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 public class TestCharacterStringCasts
 {
     private static final String NON_BMP_CHARACTER = new String(Character.toChars(0x1F50D));
+    private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
+    private static final ColumnarProjectionAssertions COLUMNAR = new ColumnarProjectionAssertions(FUNCTION_RESOLUTION);
 
     private QueryAssertions assertions;
 
@@ -294,5 +318,148 @@ public class TestCharacterStringCasts
         Domain expected = roundTrip.compareTo(value) > 0 ? Domain.none(source) : Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(source, expectedBound)), false);
         assertThat(new FunctionPreimages(PLANNER_CONTEXT.getMetadata(), PLANNER_CONTEXT.getFunctionManager(), PLANNER_CONTEXT.getTypeManager()).castPreimage(session, result, source))
                 .isEqualTo(expected);
+    }
+
+    @Test
+    public void testColumnarCharacterStringCasts()
+    {
+        Type varchar4 = createVarcharType(4);
+        Type varchar10 = createVarcharType(10);
+        Type char4 = createCharType(4);
+        Type char10 = createCharType(10);
+
+        // Values of at most 10 code points, including trailing spaces, multibyte, non-BMP, and empty strings
+        String[] varchar10Values = {
+                "0123456789",
+                "abc   ",
+                "héllo wörl",
+                "a  b  c   ",
+                "",
+                "   ",
+                "1234" + NON_BMP_CHARACTER + "67890",
+                "xy",
+                "  ab  ",
+                "😀😁😂😃😄",
+        };
+        Block varchar10Block = varcharBlock(varchar10Values.length, position -> position == 4, position -> varchar10Values[position]);
+        Block shortVarcharBlock = varcharBlock(varchar10Values.length, position -> position == 4, position -> "ab" + (position % 3));
+        Block char10Block = charBlock(char10, varchar10Values, position -> position == 4);
+        Block char4Block = charBlock(char4, new String[] {"a", "ab", "hé", "1234", "", "xy", NON_BMP_CHARACTER + "a", "z", "cd", "😀😁"}, position -> position == 4);
+        Block varchar4Block = varcharBlock(10, position -> position == 4, position -> position % 2 == 0 ? "ab  " : "hé" + (position % 3));
+
+        // varchar(10) -> varchar(4): truncating and unchanged zero-copy cases
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(varchar10, "x"), varchar4),
+                new Input("x", varchar10, varchar10Block));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(varchar10, "x"), varchar4),
+                new Input("x", varchar10, shortVarcharBlock));
+
+        // varchar(4) -> varchar(10): widening REINTERPRET
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(varchar4, "x"), varchar10),
+                new Input("x", varchar4, varchar4Block));
+
+        // char(10) -> char(4) and char(4) -> char(10)
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(char10, "x"), char4),
+                new Input("x", char10, char10Block));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(char4, "x"), char10),
+                new Input("x", char4, char4Block));
+
+        // varchar -> char: both narrowing and widening (trims trailing spaces)
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(varchar10, "x"), char4),
+                new Input("x", varchar10, varchar10Block));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(varchar4, "x"), char10),
+                new Input("x", varchar4, varchar4Block));
+
+        // char -> varchar under SQL_STANDARD
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(char10, "x"), varchar4),
+                new Input("x", char10, char10Block));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(char10, "x"), varchar10),
+                new Input("x", char10, char10Block));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(char10, "x"), VARCHAR),
+                new Input("x", char10, char10Block));
+
+        // char -> varchar under LEGACY (pads with trailing spaces to min(x, y) code points)
+        Session legacySession = Session.builder(testSession())
+                .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
+                .build();
+        ColumnarProjectionAssertions legacyColumnar = COLUMNAR.withSession(legacySession);
+        legacyColumnar.assertEquivalent(
+                legacyColumnar.cast(new Reference(char10, "x"), varchar4),
+                new Input("x", char10, char10Block));
+        legacyColumnar.assertEquivalent(
+                legacyColumnar.cast(new Reference(char10, "x"), varchar10),
+                new Input("x", char10, char10Block));
+        legacyColumnar.assertEquivalent(
+                legacyColumnar.cast(new Reference(char10, "x"), VARCHAR),
+                new Input("x", char10, char10Block));
+
+        // Verify legacy output is actually padded and survives null runs through one PageProcessor
+        // (pages [NULL, NULL], ['x'], [NULL, NULL] trigger DictionaryAwarePageProjection fallback)
+        PageProjection legacyUnbounded = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(
+                        legacyColumnar.cast(new Reference(char10, "x"), VARCHAR),
+                        ImmutableMap.of(new Symbol(char10, "x"), 0),
+                        LEGACY,
+                        Optional.empty())
+                .get();
+        PageProcessor processor = new PageProcessor(Optional.empty(), Optional.empty(), ImmutableList.of(legacyUnbounded), OptionalInt.empty());
+        Block nullRun = RunLengthEncodedBlock.create(char10.createNullBlock(), 2);
+        BlockBuilder singleValue = char10.createBlockBuilder(null, 1);
+        char10.writeSlice(singleValue, utf8Slice("x"));
+
+        Block firstResult = processSinglePage(processor, legacySession, new Page(nullRun));
+        assertThat(firstResult.getPositionCount()).isEqualTo(2);
+        assertThat(firstResult.isNull(0)).isTrue();
+        assertThat(firstResult.isNull(1)).isTrue();
+
+        Block secondResult = processSinglePage(processor, legacySession, new Page(singleValue.build()));
+        assertThat(secondResult.getPositionCount()).isEqualTo(1);
+        assertThat(VARCHAR.getSlice(secondResult, 0)).isEqualTo(utf8Slice("x         "));
+
+        Block thirdResult = processSinglePage(processor, legacySession, new Page(nullRun));
+        assertThat(thirdResult.getPositionCount()).isEqualTo(2);
+        assertThat(thirdResult.isNull(0)).isTrue();
+        assertThat(thirdResult.isNull(1)).isTrue();
+    }
+
+    private static Block charBlock(Type charType, String[] values, IntPredicate isNull)
+    {
+        BlockBuilder builder = charType.createBlockBuilder(null, values.length);
+        for (int position = 0; position < values.length; position++) {
+            if (isNull.test(position)) {
+                builder.appendNull();
+            }
+            else {
+                // Store canonical CHAR values without trailing spaces
+                String trimmed = values[position].stripTrailing();
+                charType.writeSlice(builder, utf8Slice(trimmed));
+            }
+        }
+        return builder.build();
+    }
+
+    private static Block processSinglePage(PageProcessor processor, Session session, Page page)
+    {
+        Iterator<Optional<Page>> output = processor.process(
+                session.toConnectorSession(),
+                newSimpleAggregatedMemoryContext().newLocalMemoryContext("test"),
+                SourcePage.create(page));
+        BlockBuilder builder = VARCHAR.createBlockBuilder(null, page.getPositionCount());
+        while (output.hasNext()) {
+            output.next().ifPresent(outputPage -> {
+                Block block = outputPage.getBlock(0);
+                builder.appendBlockRange(block, 0, block.getPositionCount());
+            });
+        }
+        return builder.build();
     }
 }

@@ -18,11 +18,14 @@ import io.airlift.slice.SliceUtf8;
 import io.airlift.slice.Slices;
 import io.trino.operator.scalar.preimage.OrderPreservingCastPreimage;
 import io.trino.operator.scalar.preimage.VarcharToCharPreimage;
+import io.trino.spi.block.Block;
+import io.trino.spi.function.ColumnarScalar;
 import io.trino.spi.function.FunctionPreimage;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.function.ScalarOperator;
+import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.SqlType;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntList;
@@ -31,6 +34,8 @@ import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.airlift.slice.SliceUtf8.getCodePointAt;
 import static io.airlift.slice.SliceUtf8.lengthOfCodePoint;
 import static io.airlift.slice.SliceUtf8.setCodePointAt;
+import static io.trino.operator.scalar.TruncateBlockProjection.Mode.TRIM_TRAILING_SPACES;
+import static io.trino.operator.scalar.TruncateBlockProjection.Mode.TRUNCATE;
 import static io.trino.spi.type.Chars.truncateToLengthAndTrimSpaces;
 import static io.trino.spi.type.Varchars.truncateToLength;
 
@@ -50,6 +55,15 @@ public final class CharacterStringCasts
         return slice;
     }
 
+    @ColumnarScalar
+    @ScalarOperator(value = OperatorType.CAST, neverFails = true)
+    @SqlType("varchar(y)")
+    @LiteralParameters({"x", "y"})
+    public static Block varcharToVarcharCastColumnar(@LiteralParameter("y") int y, SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return TruncateBlockProjection.project(selectedPositions, column, y, TRUNCATE);
+    }
+
     @FunctionPreimage(OrderPreservingCastPreimage.class)
     @ScalarOperator(value = OperatorType.CAST, neverFails = true)
     @SqlType("char(y)")
@@ -62,6 +76,18 @@ public final class CharacterStringCasts
         return slice;
     }
 
+    @ColumnarScalar
+    @ScalarOperator(value = OperatorType.CAST, neverFails = true)
+    @SqlType("char(y)")
+    @LiteralParameters({"x", "y"})
+    public static Block charToCharCastColumnar(@LiteralParameter("x") long x, @LiteralParameter("y") int y, SelectedPositions selectedPositions, @SqlType("char(x)") Block column)
+    {
+        if (x <= y) {
+            return selectedPositions.select(column);
+        }
+        return TruncateBlockProjection.project(selectedPositions, column, y, TRIM_TRAILING_SPACES);
+    }
+
     @FunctionPreimage(VarcharToCharPreimage.class)
     @ScalarOperator(value = OperatorType.CAST, neverFails = true)
     @SqlType("char(y)")
@@ -69,6 +95,15 @@ public final class CharacterStringCasts
     public static Slice varcharToCharCast(@LiteralParameter("y") int y, @SqlType("varchar(x)") Slice slice)
     {
         return truncateToLengthAndTrimSpaces(slice, y);
+    }
+
+    @ColumnarScalar
+    @ScalarOperator(value = OperatorType.CAST, neverFails = true)
+    @SqlType("char(y)")
+    @LiteralParameters({"x", "y"})
+    public static Block varcharToCharCastColumnar(@LiteralParameter("y") int y, SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return TruncateBlockProjection.project(selectedPositions, column, y, TRIM_TRAILING_SPACES);
     }
 
     @ScalarOperator(OperatorType.SATURATED_FLOOR_CAST)
