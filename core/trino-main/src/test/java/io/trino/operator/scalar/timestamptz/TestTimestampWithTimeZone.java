@@ -2166,6 +2166,20 @@ public class TestTimestampWithTimeZone
     }
 
     @Test
+    public void testRoundUpOverflow()
+    {
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '73326-09-11 20:14:45.247 UTC' AS TIMESTAMP(2) WITH TIME ZONE)")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Out of range for timestamp with time zone: 2251799813685250");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '73326-09-11 20:14:45.2475 UTC' AS TIMESTAMP(3) WITH TIME ZONE)")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Out of range for timestamp with time zone: 2251799813685248");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '73326-09-11 20:14:45.247999999999 UTC' AS TIMESTAMP(9) WITH TIME ZONE)")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Out of range for timestamp with time zone: 2251799813685248");
+    }
+
+    @Test
     public void testToIso8601()
     {
         assertThat(assertions.expression("to_iso8601(TIMESTAMP '2020-05-01 12:34:56 Asia/Kathmandu')"))
