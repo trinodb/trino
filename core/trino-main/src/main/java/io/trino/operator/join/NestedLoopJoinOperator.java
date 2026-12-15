@@ -132,6 +132,7 @@ public class NestedLoopJoinOperator
 
     private final ListenableFuture<NestedLoopJoinPages> nestedLoopJoinPagesFuture;
     private final ListenableFuture<Void> blockedFutureView;
+    private final ListenableFuture<Void> stateChange;
 
     private final OperatorContext operatorContext;
     private final Runnable afterClose;
@@ -157,10 +158,8 @@ public class NestedLoopJoinOperator
         this.buildChannels = Ints.toArray(requireNonNull(buildChannels, "buildChannels is null"));
         this.finishOnEmptyBuild = finishOnEmptyBuild;
         this.waitForBuild = waitForBuild;
-        if (finishOnEmptyBuild && !waitForBuild) {
-            // wake up the driver, which may be blocked on the probe input, once the build is ready
-            operatorContext.setMayHaveFinishedFuture(blockedFutureView);
-        }
+        // wake up the driver, which may be blocked on the probe input, once the build is ready
+        stateChange = finishOnEmptyBuild && !waitForBuild ? blockedFutureView : NOT_BLOCKED;
         this.afterClose = requireNonNull(afterClose, "afterClose is null");
     }
 
@@ -194,6 +193,12 @@ public class NestedLoopJoinOperator
             close();
         }
         return finished;
+    }
+
+    @Override
+    public ListenableFuture<Void> stateChange()
+    {
+        return stateChange;
     }
 
     @Override

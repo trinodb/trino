@@ -116,6 +116,12 @@ public class WorkProcessorSourceOperatorAdapter
     }
 
     @Override
+    public ListenableFuture<Void> stateChange()
+    {
+        return sourceOperator.stateChange();
+    }
+
+    @Override
     public boolean needsInput()
     {
         return false;

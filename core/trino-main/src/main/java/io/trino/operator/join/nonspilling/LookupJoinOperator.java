@@ -35,6 +35,7 @@ import static com.google.common.util.concurrent.Futures.transform;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.getDone;
 import static io.airlift.concurrent.MoreFutures.whenAnyComplete;
+import static io.trino.operator.Operator.NOT_BLOCKED;
 import static io.trino.operator.join.JoinType.INNER;
 import static io.trino.operator.join.JoinType.LOOKUP_OUTER;
 import static java.util.Objects.requireNonNull;
@@ -48,6 +49,7 @@ public class LookupJoinOperator
 {
     private final ListenableFuture<LookupSource> lookupSourceFuture;
     private final WorkProcessor<Page> pages;
+    private final ListenableFuture<Void> stateChange;
     private final JoinStatisticsCounter statisticsCounter;
     private final Runnable afterClose;
     private final PageJoiner sourcePagesJoiner;
@@ -83,7 +85,10 @@ public class LookupJoinOperator
             // no probe row matches an empty build, so stop reading the probe input
             probePages = sourcePages.finishWhen(() -> lookupSourceFuture.isDone() && getDone(lookupSourceFuture).isEmpty());
             // wake up the driver, which may be blocked on the probe input, once the build is ready
-            operatorContext.setMayHaveFinishedFuture(transform(lookupSourceFuture, _ -> null, directExecutor()));
+            stateChange = transform(lookupSourceFuture, _ -> null, directExecutor());
+        }
+        else {
+            stateChange = NOT_BLOCKED;
         }
         WorkProcessor<Page> pages = probePages.transform(sourcePagesJoiner);
         if (waitForBuild) {
@@ -99,6 +104,12 @@ public class LookupJoinOperator
     public WorkProcessor<Page> getOutputPages()
     {
         return pages;
+    }
+
+    @Override
+    public ListenableFuture<Void> stateChange()
+    {
+        return stateChange;
     }
 
     @Override

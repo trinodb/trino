@@ -16,6 +16,7 @@ package io.trino.operator;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.MoreExecutors;
+import com.google.common.util.concurrent.SettableFuture;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.spi.Page;
 import io.trino.spi.metrics.Metrics;
@@ -40,6 +41,8 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 @Execution(CONCURRENT)
 public class TestWorkProcessorOperatorAdapter
 {
+    private static final ListenableFuture<Void> STATE_CHANGE = SettableFuture.create();
+
     private ScheduledExecutorService scheduledExecutor;
 
     @BeforeAll
@@ -77,6 +80,20 @@ public class TestWorkProcessorOperatorAdapter
             assertThat(context.getOperatorStats().getMetrics().getMetrics())
                     .hasSize(5)
                     .containsEntry("testOperatorMetric", new LongCount(2));
+        }
+    }
+
+    @Test
+    public void testStateChangeFuture()
+            throws Exception
+    {
+        DriverContext driverContext = TestingTaskContext.builder(MoreExecutors.directExecutor(), scheduledExecutor, TEST_SESSION)
+                .build()
+                .addPipelineContext(0, true, true, false)
+                .addDriverContext();
+        OperatorFactory factory = createAdapterOperatorFactory(new TestWorkProcessorOperatorFactory());
+        try (Operator operator = factory.createOperator(driverContext)) {
+            assertThat(operator.stateChange()).isSameAs(STATE_CHANGE);
         }
     }
 
@@ -118,6 +135,12 @@ public class TestWorkProcessorOperatorAdapter
             implements WorkProcessorOperator
     {
         private long count;
+
+        @Override
+        public ListenableFuture<Void> stateChange()
+        {
+            return STATE_CHANGE;
+        }
 
         @Override
         public Metrics getMetrics()

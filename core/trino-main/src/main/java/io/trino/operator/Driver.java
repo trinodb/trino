@@ -34,12 +34,10 @@ import io.trino.spi.TrinoException;
 import java.io.Closeable;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
@@ -56,7 +54,6 @@ import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.trino.operator.Operator.NOT_BLOCKED;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static java.lang.Boolean.TRUE;
-import static java.util.Collections.newSetFromMap;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
@@ -383,8 +380,8 @@ public class Driver
 
         processNewSources();
 
-        // these operators could already finish, which the loops below check
-        Set<Operator> operatorsThatMayHaveFinished = getOperatorsThatMayHaveFinished();
+        // state changes that already happened are observed by the loops below
+        List<ListenableFuture<Void>> pendingStateChanges = getPendingStateChanges();
 
         // One of the operators is already finished (and removed from activeOperators list). Finish bottommost operator.
         // Some operators (LookupJoinOperator and HashBuildOperator) are broken and requires finish to be called continuously
@@ -470,12 +467,8 @@ public class Driver
             }
 
             if (!blockedFutures.isEmpty()) {
-                // allow for operators to unblock drivers when they become finished
-                for (Operator operator : activeOperators) {
-                    if (!operatorsThatMayHaveFinished.contains(operator)) {
-                        operator.getOperatorContext().getMayHaveFinishedFuture().ifPresent(blockedFutures::add);
-                    }
-                }
+                // allow operators to unblock the driver when their state changes
+                blockedFutures.addAll(pendingStateChanges);
 
                 // unblock when the first future is complete
                 ListenableFuture<Void> blocked = firstFinishedFuture(blockedFutures);
@@ -502,21 +495,22 @@ public class Driver
     }
 
     @GuardedBy("exclusiveLock")
-    private Set<Operator> getOperatorsThatMayHaveFinished()
+    private List<ListenableFuture<Void>> getPendingStateChanges()
     {
-        Set<Operator> operators = null;
+        List<ListenableFuture<Void>> pendingStateChanges = null;
         for (Operator operator : activeOperators) {
-            if (operator.getOperatorContext().getMayHaveFinishedFuture().map(Future::isDone).orElse(false)) {
-                if (operators == null) {
-                    operators = newSetFromMap(new IdentityHashMap<>());
+            ListenableFuture<Void> stateChange = operator.stateChange();
+            if (!stateChange.isDone()) {
+                if (pendingStateChanges == null) {
+                    pendingStateChanges = new ArrayList<>();
                 }
-                operators.add(operator);
+                pendingStateChanges.add(stateChange);
             }
         }
-        if (operators == null) {
-            return ImmutableSet.of();
+        if (pendingStateChanges == null) {
+            return ImmutableList.of();
         }
-        return operators;
+        return pendingStateChanges;
     }
 
     @GuardedBy("exclusiveLock")

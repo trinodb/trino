@@ -53,6 +53,12 @@ public class OutputValidatingSourceOperator
     }
 
     @Override
+    public ListenableFuture<Void> stateChange()
+    {
+        return delegate.stateChange();
+    }
+
+    @Override
     public boolean needsInput()
     {
         return delegate.needsInput();

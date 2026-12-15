@@ -67,6 +67,7 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
 import static io.trino.testing.TestingHandles.TEST_TABLE_HANDLE;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
+import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -301,7 +302,7 @@ public class TestDriver
     }
 
     @Test
-    public void testCompletedFinishedFutureDoesNotUnblock()
+    public void testCompletedStateChangeDoesNotUnblock()
     {
         List<Type> types = ImmutableList.of(VARCHAR, BIGINT, BIGINT);
         TableScanOperator source = new AlwaysBlockedTableScanOperator(
@@ -315,8 +316,8 @@ public class TestDriver
                 TEST_TABLE_HANDLE,
                 ImmutableList.of());
 
-        Operator sink = createSinkOperator(types, 1, "sink");
-        sink.getOperatorContext().setMayHaveFinishedFuture(immediateVoidFuture());
+        MaterializedResult.Builder resultBuilder = MaterializedResult.resultBuilder(types);
+        Operator sink = new StateChangingSinkOperator(driverContext.addOperatorContext(1, new PlanNodeId("test"), "sink"), resultBuilder::page, immediateVoidFuture());
         Driver driver = Driver.createDriver(driverContext, source, sink);
 
         ListenableFuture<Void> blocked = driver.processForDuration(new Duration(100, TimeUnit.MILLISECONDS));
@@ -324,7 +325,7 @@ public class TestDriver
     }
 
     @Test
-    public void testFinishedFutureCompletedWhileProcessingUnblocks()
+    public void testStateChangeWhileProcessingUnblocks()
     {
         List<Type> types = ImmutableList.of(VARCHAR, BIGINT, BIGINT);
         TableScanOperator source = new AlwaysBlockedTableScanOperator(
@@ -636,6 +637,24 @@ public class TestDriver
         }
     }
 
+    private static class StateChangingSinkOperator
+            extends PageConsumerOperator
+    {
+        private final ListenableFuture<Void> stateChange;
+
+        public StateChangingSinkOperator(OperatorContext operatorContext, Consumer<Page> pageConsumer, ListenableFuture<Void> stateChange)
+        {
+            super(operatorContext, pageConsumer, Function.identity());
+            this.stateChange = requireNonNull(stateChange, "stateChange is null");
+        }
+
+        @Override
+        public ListenableFuture<Void> stateChange()
+        {
+            return stateChange;
+        }
+    }
+
     private static class FinishingWhenBlockCheckedSinkOperator
             extends PageConsumerOperator
     {
@@ -644,7 +663,12 @@ public class TestDriver
         public FinishingWhenBlockCheckedSinkOperator(OperatorContext operatorContext, Consumer<Page> pageConsumer)
         {
             super(operatorContext, pageConsumer, Function.identity());
-            operatorContext.setMayHaveFinishedFuture(finished);
+        }
+
+        @Override
+        public ListenableFuture<Void> stateChange()
+        {
+            return finished;
         }
 
         @Override
@@ -673,7 +697,12 @@ public class TestDriver
                 Function<Page, Page> pagePreprocessor)
         {
             super(operatorContext, pageConsumer, pagePreprocessor);
-            operatorContext.setMayHaveFinishedFuture(finished);
+        }
+
+        @Override
+        public ListenableFuture<Void> stateChange()
+        {
+            return finished;
         }
 
         @Override

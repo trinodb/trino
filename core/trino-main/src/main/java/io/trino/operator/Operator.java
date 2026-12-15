@@ -35,6 +35,19 @@ public interface Operator
         return NOT_BLOCKED;
     }
 
+    /// Returns a future that completes when the state of this operator changes other than during a call
+    /// to one of its methods, for example when another thread makes it finished. Returns a completed
+    /// future when there is no such change to wait for.
+    ///
+    /// Unlike with [#isBlocked()], a future that is not done does not mean the operator is blocked.
+    ///
+    /// A state change is visible by the time the future completes. The future may also complete without
+    /// any change in the state.
+    default ListenableFuture<Void> stateChange()
+    {
+        return NOT_BLOCKED;
+    }
+
     /**
      * Returns true if and only if this operator can accept an input page.
      */
