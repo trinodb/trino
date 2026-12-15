@@ -64,9 +64,11 @@ import io.trino.sql.planner.plan.EnforceSingleRowNode;
 import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.ExplainAnalyzeNode;
 import io.trino.sql.planner.plan.FilterNode;
+import io.trino.sql.planner.plan.GroupIdNode;
 import io.trino.sql.planner.plan.IndexJoinNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.LimitNode;
+import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.SemiJoinNode.DistributionType;
@@ -1963,11 +1965,25 @@ public class TestLogicalPlanner
                                                         tableScan("orders", ImmutableMap.of(
                                                                 "ORDERKEY", "orderkey"))))))));
 
-        // task-level retries may run stages independently, which distributed sort does not support
+        // task-level retries may run stages independently, which the remote distributed sort does not support,
+        // but the sort within the single task of the final stage still runs in parallel
         assertDistributedPlan(
                 "SELECT orderkey FROM orders ORDER BY orderkey DESC",
                 Session.builder(this.getPlanTester().getDefaultSession())
                         .setSystemProperty(RETRY_POLICY, "TASK")
+                        .build(),
+                output(
+                        exchange(LOCAL, GATHER, orderBy,
+                                sort(orderBy,
+                                        exchange(REMOTE, GATHER,
+                                                tableScan("orders", ImmutableMap.of(
+                                                        "ORDERKEY", "orderkey")))))));
+
+        assertDistributedPlan(
+                "SELECT orderkey FROM orders ORDER BY orderkey DESC",
+                Session.builder(this.getPlanTester().getDefaultSession())
+                        .setSystemProperty(RETRY_POLICY, "TASK")
+                        .setSystemProperty(DISTRIBUTED_SORT, Boolean.toString(false))
                         .build(),
                 output(
                         sort(orderBy,
@@ -2325,6 +2341,23 @@ public class TestLogicalPlanner
     }
 
     @Test
+    public void testReorderJoinsOverTopN()
+    {
+        assertDistributedPlan(
+                "SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey " +
+                        "JOIN (SELECT custkey FROM customer ORDER BY acctbal DESC, custkey LIMIT 100) c ON o.custkey = c.custkey",
+                anyTree(
+                        join(INNER, builder -> builder
+                                .equiCriteria("L_ORDERKEY", "O_ORDERKEY")
+                                .left(anyTree(tableScan("lineitem", ImmutableMap.of("L_ORDERKEY", "orderkey"))))
+                                .right(anyTree(
+                                        join(INNER, topCustomers -> topCustomers
+                                                .equiCriteria("O_CUSTKEY", "C_CUSTKEY")
+                                                .left(anyTree(tableScan("orders", ImmutableMap.of("O_ORDERKEY", "orderkey", "O_CUSTKEY", "custkey"))))
+                                                .right(anyTree(tableScan("customer", ImmutableMap.of("C_CUSTKEY", "custkey", "C_ACCTBAL", "acctbal"))))))))));
+    }
+
+    @Test
     public void testRemoveSingleRowSort()
     {
         String query = "SELECT count(*) FROM orders ORDER BY 1";
@@ -2578,6 +2611,29 @@ public class TestLogicalPlanner
                                                                         project(
                                                                                 ImmutableMap.of("CONSTANT", expression(new Constant(INTEGER, 1L))),
                                                                                 tableScan("orders"))))))))));
+    }
+
+    @Test
+    public void testRollupWithDistinctAndNonDistinctAggregationsUsesMarkDistinct()
+    {
+        // custkey has many distinct values, but the () grouping set has a single group, so single-step distinct aggregation would not be parallelized
+        assertDistributedPlan("SELECT custkey, orderstatus, count(DISTINCT orderdate), sum(totalprice) FROM orders GROUP BY ROLLUP (custkey, orderstatus)",
+                anyTree(
+                        node(MarkDistinctNode.class,
+                                anyTree(
+                                        node(GroupIdNode.class,
+                                                tableScan("orders"))))));
+    }
+
+    @Test
+    public void testGroupingSetsWithMultipleDistinctAggregationsUsesPreAggregate()
+    {
+        // custkey has many distinct values, but the () grouping set has a single group, so single-step distinct aggregation would not be parallelized
+        assertDistributedPlan("SELECT custkey, count(DISTINCT orderdate), count(DISTINCT clerk) FROM orders GROUP BY GROUPING SETS ((custkey), ())",
+                anyTree(
+                        node(GroupIdNode.class,
+                                node(GroupIdNode.class,
+                                        tableScan("orders")))));
     }
 
     @Test

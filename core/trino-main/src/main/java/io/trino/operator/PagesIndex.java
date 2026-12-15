@@ -22,7 +22,9 @@ import io.airlift.units.DataSize;
 import io.trino.FeaturesConfig;
 import io.trino.Session;
 import io.trino.geospatial.Rectangle;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate;
+import io.trino.operator.SpatialRTreeBuilder.SpatialRTree;
 import io.trino.operator.join.JoinHashSupplier;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.LookupSourceSupplier;
@@ -85,6 +87,7 @@ public class PagesIndex
 
     private final OrderingCompiler orderingCompiler;
     private final JoinCompiler joinCompiler;
+    private final NullSafeHashCompiler hashCompiler;
     private final BlockTypeOperators blockTypeOperators;
 
     private final List<Type> types;
@@ -103,6 +106,7 @@ public class PagesIndex
     private PagesIndex(
             OrderingCompiler orderingCompiler,
             JoinCompiler joinCompiler,
+            NullSafeHashCompiler hashCompiler,
             BlockTypeOperators blockTypeOperators,
             List<Type> types,
             int expectedPositions,
@@ -110,6 +114,7 @@ public class PagesIndex
     {
         this.orderingCompiler = requireNonNull(orderingCompiler, "orderingCompiler is null");
         this.joinCompiler = requireNonNull(joinCompiler, "joinCompiler is null");
+        this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");
         this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
         this.types = ImmutableList.copyOf(requireNonNull(types, "types is null"));
         this.valueAddresses = new LongArrayList(expectedPositions);
@@ -137,6 +142,7 @@ public class PagesIndex
         public static final TypeOperators TYPE_OPERATORS = new TypeOperators();
         private static final OrderingCompiler ORDERING_COMPILER = new OrderingCompiler(TYPE_OPERATORS);
         private final JoinCompiler joinCompiler;
+        private static final NullSafeHashCompiler NULL_SAFE_HASH_COMPILER = new NullSafeHashCompiler(TYPE_OPERATORS);
         private static final BlockTypeOperators TYPE_OPERATOR_FACTORY = new BlockTypeOperators(TYPE_OPERATORS);
         private final boolean eagerCompact;
 
@@ -154,7 +160,7 @@ public class PagesIndex
         @Override
         public PagesIndex newPagesIndex(List<Type> types, int expectedPositions)
         {
-            return new PagesIndex(ORDERING_COMPILER, joinCompiler, TYPE_OPERATOR_FACTORY, types, expectedPositions, eagerCompact);
+            return new PagesIndex(ORDERING_COMPILER, joinCompiler, NULL_SAFE_HASH_COMPILER, TYPE_OPERATOR_FACTORY, types, expectedPositions, eagerCompact);
         }
     }
 
@@ -163,14 +169,16 @@ public class PagesIndex
     {
         private final OrderingCompiler orderingCompiler;
         private final JoinCompiler joinCompiler;
+        private final NullSafeHashCompiler hashCompiler;
         private final boolean eagerCompact;
         private final BlockTypeOperators blockTypeOperators;
 
         @Inject
-        public DefaultFactory(OrderingCompiler orderingCompiler, JoinCompiler joinCompiler, FeaturesConfig featuresConfig, BlockTypeOperators blockTypeOperators)
+        public DefaultFactory(OrderingCompiler orderingCompiler, JoinCompiler joinCompiler, NullSafeHashCompiler hashCompiler, FeaturesConfig featuresConfig, BlockTypeOperators blockTypeOperators)
         {
             this.orderingCompiler = requireNonNull(orderingCompiler, "orderingCompiler is null");
             this.joinCompiler = requireNonNull(joinCompiler, "joinCompiler is null");
+            this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");
             this.eagerCompact = featuresConfig.isPagesIndexEagerCompactionEnabled();
             this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
         }
@@ -178,7 +186,7 @@ public class PagesIndex
         @Override
         public PagesIndex newPagesIndex(List<Type> types, int expectedPositions)
         {
-            return new PagesIndex(orderingCompiler, joinCompiler, blockTypeOperators, types, expectedPositions, eagerCompact);
+            return new PagesIndex(orderingCompiler, joinCompiler, hashCompiler, blockTypeOperators, types, expectedPositions, eagerCompact);
         }
     }
 
@@ -411,11 +419,6 @@ public class PagesIndex
         return decodePosition(pageAddress);
     }
 
-    public void sort(List<Integer> sortChannels, List<SortOrder> sortOrders)
-    {
-        sort(createPagesIndexComparator(sortChannels, sortOrders), 0, getPositionCount());
-    }
-
     public void sort(PagesIndexOrdering pagesIndexOrdering)
     {
         sort(pagesIndexOrdering, 0, getPositionCount());
@@ -426,6 +429,43 @@ public class PagesIndex
         requireNonNull(pagesIndexOrdering, "pagesIndexOrdering is null");
         modificationCount++;
         pagesIndexOrdering.sort(this, startPosition, endPosition);
+    }
+
+    public void sort(List<Integer> sortChannels, List<SortOrder> sortOrders, LocalMemoryContext memoryContext)
+    {
+        sort(createPagesIndexComparator(sortChannels, sortOrders), memoryContext);
+    }
+
+    public void sort(PagesIndexOrdering pagesIndexOrdering, LocalMemoryContext memoryContext)
+    {
+        sort(pagesIndexOrdering, 0, getPositionCount(), memoryContext);
+    }
+
+    /**
+     * Sorts the given range of positions. Attempts to reserve transient working memory for sort
+     * key prefixes in {@code memoryContext}, falling back to comparator-only sorting if there is
+     * no room.
+     */
+    public void sort(PagesIndexOrdering pagesIndexOrdering, int startPosition, int endPosition, LocalMemoryContext memoryContext)
+    {
+        requireNonNull(pagesIndexOrdering, "pagesIndexOrdering is null");
+        modificationCount++;
+        pagesIndexOrdering.sort(this, startPosition, endPosition, memoryContext);
+    }
+
+    /**
+     * Sorts each contiguous presorted group defined by {@code groupHashStrategy}, reserving and
+     * reusing a single sort key prefix buffer sized to the largest group.
+     */
+    public void sortPresortedGroups(PagesIndexOrdering pagesIndexOrdering, PagesHashStrategy groupHashStrategy, LocalMemoryContext memoryContext)
+    {
+        requireNonNull(pagesIndexOrdering, "pagesIndexOrdering is null");
+        requireNonNull(groupHashStrategy, "groupHashStrategy is null");
+        if (getPositionCount() <= 1) {
+            return;
+        }
+        modificationCount++;
+        pagesIndexOrdering.sortPresortedGroups(this, groupHashStrategy, memoryContext);
     }
 
     public boolean positionIdenticalToPosition(PagesHashStrategy partitionHashStrategy, int leftPosition, int rightPosition)
@@ -506,18 +546,18 @@ public class PagesIndex
 
     public PagesSpatialIndexSupplier createPagesSpatialIndex(
             Session session,
-            int geometryChannel,
+            SpatialRTree rtree,
             OptionalInt radiusChannel,
             OptionalDouble constantRadius,
-            OptionalInt partitionChannel,
-            SpatialPredicate spatialRelationshipTest,
+            SpatialPredicate spatialPredicate,
             Optional<JoinFilterFunctionFactory> filterFunctionFactory,
             List<Integer> outputChannels,
-            Map<Integer, Rectangle> partitions)
+            Map<Integer, Rectangle> partitions,
+            LocalMemoryContext pointLocatorMemoryContext)
     {
         // TODO probably shouldn't copy to reduce memory and for memory accounting's sake
         List<ObjectArrayList<Block>> channels = ImmutableList.copyOf(this.channels);
-        return new PagesSpatialIndexSupplier(session, valueAddresses, outputChannels, channels, geometryChannel, radiusChannel, constantRadius, partitionChannel, spatialRelationshipTest, filterFunctionFactory, partitions);
+        return new PagesSpatialIndexSupplier(session, valueAddresses, outputChannels, channels, rtree, radiusChannel, constantRadius, spatialPredicate, filterFunctionFactory, partitions, pointLocatorMemoryContext);
     }
 
     public LookupSourceSupplier createLookupSourceSupplier(
@@ -531,14 +571,21 @@ public class PagesIndex
     {
         List<ObjectArrayList<Block>> channels = ImmutableList.copyOf(this.channels);
         LookupSourceSupplierFactory lookupSourceFactory = joinCompiler.compileLookupSourceFactory(types, joinChannels, sortChannel, outputChannels);
+        int[] joinChannelsArray = joinChannels.stream().mapToInt(Integer::intValue).toArray();
+        List<Type> joinChannelTypes = joinChannels.stream().map(types::get).collect(toImmutableList());
+        InterpretedHashGenerator hashGenerator = InterpretedHashGenerator.createChannelsHashGenerator(
+                joinChannelTypes, joinChannelsArray, hashCompiler);
         return lookupSourceFactory.createLookupSourceSupplier(
                 session,
                 valueAddresses,
                 channels,
+                positionCounts,
                 filterFunctionFactory,
                 sortChannel,
                 searchFunctionFactories,
-                hashArraySizeSupplier);
+                hashArraySizeSupplier,
+                joinChannels,
+                hashGenerator);
     }
 
     private static List<Integer> rangeList(int endExclusive)

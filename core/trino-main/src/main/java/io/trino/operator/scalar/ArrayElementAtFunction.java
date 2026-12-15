@@ -15,8 +15,12 @@ package io.trino.operator.scalar;
 
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
+import io.trino.spi.function.BoundSignature;
+import io.trino.spi.function.ColumnarScalarFunction;
+import io.trino.spi.function.ColumnarScalarSpecializer;
 import io.trino.spi.function.Convention;
 import io.trino.spi.function.Description;
+import io.trino.spi.function.FunctionDependencies;
 import io.trino.spi.function.OperatorDependency;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlNullable;
@@ -24,7 +28,9 @@ import io.trino.spi.function.SqlType;
 import io.trino.spi.function.TypeParameter;
 
 import java.lang.invoke.MethodHandle;
+import java.util.Optional;
 
+import static io.trino.operator.scalar.ArrayElementBlockProjection.Selection.INDEX;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
@@ -36,6 +42,12 @@ import static java.lang.Math.toIntExact;
 public final class ArrayElementAtFunction
 {
     private ArrayElementAtFunction() {}
+
+    @ColumnarScalarSpecializer
+    public static Optional<ColumnarScalarFunction> specializeColumnar(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+    {
+        return ArrayElementBlockProjection.specialize(boundSignature, INDEX);
+    }
 
     @TypeParameter("E")
     @SqlNullable
@@ -66,7 +78,7 @@ public final class ArrayElementAtFunction
         if (index == 0) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "SQL array indices start at 1");
         }
-        if (Math.abs(index) > arrayLength) {
+        if (index < -arrayLength || index > arrayLength) {
             return -1; // -1 indicates that the element is out of range and "ELEMENT_AT" should return null
         }
         if (index > 0) {

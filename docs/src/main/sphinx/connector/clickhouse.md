@@ -80,6 +80,14 @@ If the server in `connection-url` belongs to a ClickHouse cluster, set
 clickhouse.cluster-name=example_cluster
 ```
 
+(clickhouse-socket-timeout)=
+### Socket timeout
+
+`clickhouse.socket-timeout` limits how long the connector waits for data from
+ClickHouse on an open connection, including the request sent to cancel a
+running query. If ClickHouse sends no data within this time, the operation
+fails. The default is `10m`.
+
 ### Multiple ClickHouse servers
 
 If you have multiple ClickHouse servers you need to configure one

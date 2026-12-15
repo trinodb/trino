@@ -84,8 +84,7 @@ public class FixedSourcePartitionedScheduler
         scheduledTasks = new HashMap<>();
         for (PlanNodeId planNodeId : schedulingOrder) {
             SplitSource splitSource = splitSources.get(planNodeId);
-            // TODO : change anySourceTaskBlocked to accommodate the correct blocked status of source tasks
-            //  (ref : https://github.com/trinodb/trino/issues/4713)
+            // the stage creates all tasks before scheduling splits, so blocked source tasks need no unblocking
             SourceScheduler sourceScheduler = newSourcePartitionedSchedulerAsSourceScheduler(
                     stageExecution,
                     planNodeId,
@@ -94,7 +93,7 @@ public class FixedSourcePartitionedScheduler
                     splitBatchSize,
                     dynamicFilterService,
                     tableExecuteContextManager,
-                    () -> true,
+                    () -> false,
                     partitionIdAllocator,
                     scheduledTasks);
 
@@ -118,6 +117,8 @@ public class FixedSourcePartitionedScheduler
                 }
             }
             newTasks = newTasksBuilder.build();
+            // the stage has all its tasks, so listeners can learn the task count before splits are scheduled
+            stageExecution.transitionToSchedulingSplits();
         }
 
         ListenableFuture<Void> blocked = immediateFuture(null);

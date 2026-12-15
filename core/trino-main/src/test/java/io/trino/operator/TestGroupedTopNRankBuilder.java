@@ -14,9 +14,12 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.RowPagesBuilder;
 import io.trino.spi.Page;
+import io.trino.spi.connector.SortOrder;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import io.trino.sql.gen.OrderingCompiler;
 import io.trino.type.BlockTypeOperators;
 import org.junit.jupiter.api.Test;
 
@@ -30,21 +33,29 @@ import static io.trino.RowPageBuilder.rowPageBuilder;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.operator.PageAssertions.assertPageEquals;
 import static io.trino.operator.UpdateMemory.NOOP;
+import static io.trino.spi.connector.SortOrder.ASC_NULLS_FIRST;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestGroupedTopNRankBuilder
 {
+    private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
+    private static final BlockTypeOperators BLOCK_TYPE_OPERATORS = new BlockTypeOperators(TYPE_OPERATORS);
+    private static final OrderingCompiler ORDERING_COMPILER = new OrderingCompiler(TYPE_OPERATORS);
+
     @Test
     public void testEmptyInput()
     {
         GroupedTopNBuilder groupedTopNBuilder = new GroupedTopNRankBuilder(
                 ImmutableList.of(BIGINT),
-                (_, _, _, _) -> {
+                PageOrdering.comparatorOnly((_, _, _, _) -> {
                     throw new UnsupportedOperationException();
-                },
+                }),
                 new PageWithPositionEqualsAndHash()
                 {
                     @Override
@@ -69,11 +80,13 @@ public class TestGroupedTopNRankBuilder
     @Test
     public void testSingleGroupTopN()
     {
-        testSingleGroupTopN(true);
-        testSingleGroupTopN(false);
+        testSingleGroupTopN(true, false);
+        testSingleGroupTopN(false, false);
+        testSingleGroupTopN(true, true);
+        testSingleGroupTopN(false, true);
     }
 
-    private void testSingleGroupTopN(boolean produceRanking)
+    private void testSingleGroupTopN(boolean produceRanking, boolean useCompiledPrefixes)
     {
         TypeOperators typeOperators = new TypeOperators();
         BlockTypeOperators blockTypeOperators = new BlockTypeOperators(typeOperators);
@@ -81,7 +94,7 @@ public class TestGroupedTopNRankBuilder
 
         GroupedTopNBuilder groupedTopNBuilder = new GroupedTopNRankBuilder(
                 types,
-                new SimplePageWithPositionComparator(ImmutableList.of(types.get(0)), ImmutableList.of(0), ImmutableList.of(ASC_NULLS_LAST), typeOperators),
+                createOrdering(ImmutableList.of(types.get(0)), ImmutableList.of(0), ImmutableList.of(ASC_NULLS_LAST), typeOperators, useCompiledPrefixes),
                 new SimplePageWithPositionEqualsAndHash(ImmutableList.of(types.get(0)), ImmutableList.of(0), blockTypeOperators),
                 3,
                 produceRanking,
@@ -134,11 +147,13 @@ public class TestGroupedTopNRankBuilder
     @Test
     public void testMultiGroupTopN()
     {
-        testMultiGroupTopN(true);
-        testMultiGroupTopN(false);
+        testMultiGroupTopN(true, false);
+        testMultiGroupTopN(false, false);
+        testMultiGroupTopN(true, true);
+        testMultiGroupTopN(false, true);
     }
 
-    private void testMultiGroupTopN(boolean produceRanking)
+    private void testMultiGroupTopN(boolean produceRanking, boolean useCompiledPrefixes)
     {
         TypeOperators typeOperators = new TypeOperators();
         BlockTypeOperators blockTypeOperators = new BlockTypeOperators(typeOperators);
@@ -147,7 +162,7 @@ public class TestGroupedTopNRankBuilder
         GroupByHash groupByHash = createGroupByHash(types.get(0), NOOP, typeOperators);
         GroupedTopNBuilder groupedTopNBuilder = new GroupedTopNRankBuilder(
                 types,
-                new SimplePageWithPositionComparator(ImmutableList.of(types.get(1)), ImmutableList.of(1), ImmutableList.of(ASC_NULLS_LAST), typeOperators),
+                createOrdering(ImmutableList.of(types.get(1)), ImmutableList.of(1), ImmutableList.of(ASC_NULLS_LAST), typeOperators, useCompiledPrefixes),
                 new SimplePageWithPositionEqualsAndHash(ImmutableList.of(types.get(1)), ImmutableList.of(1), blockTypeOperators),
                 3,
                 produceRanking,
@@ -228,7 +243,7 @@ public class TestGroupedTopNRankBuilder
         GroupByHash groupByHash = createGroupByHash(types.get(0), unblock::get, typeOperators);
         GroupedTopNBuilder groupedTopNBuilder = new GroupedTopNRankBuilder(
                 types,
-                new SimplePageWithPositionComparator(ImmutableList.of(types.get(1)), ImmutableList.of(1), ImmutableList.of(ASC_NULLS_LAST), typeOperators),
+                createOrdering(ImmutableList.of(types.get(1)), ImmutableList.of(1), ImmutableList.of(ASC_NULLS_LAST), typeOperators, true),
                 new SimplePageWithPositionEqualsAndHash(ImmutableList.of(types.get(1)), ImmutableList.of(1), blockTypeOperators),
                 5,
                 false,
@@ -249,6 +264,125 @@ public class TestGroupedTopNRankBuilder
                 .row(1L, 0.9)
                 .buildPage();
         assertPageEquals(types, getOnlyElement(output), expected);
+    }
+
+    @Test
+    public void testSignedZeroPeerGroup()
+    {
+        // -0.0 and 0.0 compare equal, so rank TopN with N = 1 must keep both as rank 1 peers
+        List<Type> types = ImmutableList.of(DOUBLE);
+
+        GroupedTopNBuilder groupedTopNBuilder = new GroupedTopNRankBuilder(
+                types,
+                ORDERING_COMPILER.compilePageOrdering(types, ImmutableList.of(0), ImmutableList.of(ASC_NULLS_LAST)),
+                new SimplePageWithPositionEqualsAndHash(types, ImmutableList.of(0), BLOCK_TYPE_OPERATORS),
+                1,
+                true,
+                new int[0],
+                new NoChannelGroupByHash());
+
+        assertThat(groupedTopNBuilder.processPage(rowPageBuilder(types).row(0.0).build()).process()).isTrue();
+        assertThat(groupedTopNBuilder.processPage(rowPageBuilder(types).row(-0.0).build()).process()).isTrue();
+
+        List<Page> output = ImmutableList.copyOf(groupedTopNBuilder.buildResult());
+        assertThat(output).hasSize(1);
+        Page result = getOnlyElement(output);
+        assertThat(result.getPositionCount()).isEqualTo(2);
+        assertThat(BIGINT.getLong(result.getBlock(1), 0)).isEqualTo(1L);
+        assertThat(BIGINT.getLong(result.getBlock(1), 1)).isEqualTo(1L);
+    }
+
+    @Test
+    public void testLowCardinalityPrefixBailOut()
+    {
+        List<Type> types = ImmutableList.of(VARCHAR);
+        GroupedTopNBuilder groupedTopNBuilder = new GroupedTopNRankBuilder(
+                types,
+                ORDERING_COMPILER.compilePageOrdering(types, ImmutableList.of(0), ImmutableList.of(ASC_NULLS_LAST)),
+                new SimplePageWithPositionEqualsAndHash(types, ImmutableList.of(0), BLOCK_TYPE_OPERATORS),
+                2,
+                true,
+                new int[0],
+                new NoChannelGroupByHash());
+
+        RowPagesBuilder firstPage = rowPagesBuilder(types);
+        for (int i = 100; i > 80; i--) {
+            firstPage.row("https://example.com/item/%04d".formatted(i));
+        }
+        assertThat(groupedTopNBuilder.processPage(firstPage.buildPage()).process()).isTrue();
+        long sizeWithPrefixes = groupedTopNBuilder.getEstimatedSizeInBytes();
+
+        for (int start = 80; start >= 1; start -= 20) {
+            RowPagesBuilder pageBuilder = rowPagesBuilder(types);
+            for (int i = start; i > Math.max(0, start - 20); i--) {
+                pageBuilder.row("https://example.com/item/%04d".formatted(i));
+            }
+            if (start == 20) {
+                pageBuilder.row("https://example.com/item/0001");
+            }
+            assertThat(groupedTopNBuilder.processPage(pageBuilder.buildPage()).process()).isTrue();
+        }
+        assertThat(groupedTopNBuilder.getEstimatedSizeInBytes()).isLessThan(sizeWithPrefixes);
+
+        List<Page> output = ImmutableList.copyOf(groupedTopNBuilder.buildResult());
+        Page expected = rowPageBuilder(VARCHAR, BIGINT)
+                .row("https://example.com/item/0001", 1L)
+                .row("https://example.com/item/0001", 1L)
+                .build();
+        assertPageEquals(ImmutableList.of(VARCHAR, BIGINT), getOnlyElement(output), expected);
+    }
+
+    @Test
+    public void testExactMultiChannelPrefixDecidesTies()
+    {
+        List<Type> types = ImmutableList.of(BOOLEAN, TINYINT);
+        PageOrdering ordering = ORDERING_COMPILER.compilePageOrdering(types, ImmutableList.of(0, 1), ImmutableList.of(ASC_NULLS_LAST, ASC_NULLS_FIRST));
+        assertThat(ordering.sortKeyPrefixDecidesTies()).isTrue();
+
+        GroupedTopNBuilder groupedTopNBuilder = new GroupedTopNRankBuilder(
+                types,
+                ordering,
+                new SimplePageWithPositionEqualsAndHash(types, ImmutableList.of(0, 1), BLOCK_TYPE_OPERATORS),
+                2,
+                true,
+                new int[0],
+                new NoChannelGroupByHash());
+
+        RowPagesBuilder firstPage = rowPagesBuilder(types);
+        for (int i = 0; i < 20; i++) {
+            firstPage.row(true, (byte) 2);
+        }
+        assertThat(groupedTopNBuilder.processPage(firstPage.buildPage()).process()).isTrue();
+        long sizeAfterFirstPage = groupedTopNBuilder.getEstimatedSizeInBytes();
+
+        RowPagesBuilder secondPage = rowPagesBuilder(types);
+        for (int i = 0; i < 80; i++) {
+            secondPage.row(i % 2 == 0, (byte) (i % 3));
+        }
+        secondPage.row(false, null);
+        secondPage.row(false, null);
+        assertThat(groupedTopNBuilder.processPage(secondPage.buildPage()).process()).isTrue();
+        assertThat(groupedTopNBuilder.getEstimatedSizeInBytes()).isGreaterThanOrEqualTo(sizeAfterFirstPage);
+
+        List<Page> output = ImmutableList.copyOf(groupedTopNBuilder.buildResult());
+        Page expected = rowPageBuilder(BOOLEAN, TINYINT, BIGINT)
+                .row(false, null, 1L)
+                .row(false, null, 1L)
+                .build();
+        assertPageEquals(ImmutableList.of(BOOLEAN, TINYINT, BIGINT), getOnlyElement(output), expected);
+    }
+
+    private static PageOrdering createOrdering(
+            List<Type> sortTypes,
+            List<Integer> sortChannels,
+            List<SortOrder> sortOrders,
+            TypeOperators typeOperators,
+            boolean useCompiledPrefixes)
+    {
+        if (useCompiledPrefixes) {
+            return ORDERING_COMPILER.compilePageOrdering(sortTypes, sortChannels, sortOrders);
+        }
+        return PageOrdering.comparatorOnly(new SimplePageWithPositionComparator(sortTypes, sortChannels, sortOrders, typeOperators));
     }
 
     private GroupByHash createGroupByHash(Type partitionType, UpdateMemory updateMemory, TypeOperators typeOperators)

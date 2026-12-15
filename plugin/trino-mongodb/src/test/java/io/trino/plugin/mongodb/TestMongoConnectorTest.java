@@ -1262,11 +1262,16 @@ public class TestMongoConnectorTest
     public void testListTablesFromSchemaWithBigAmountOfTables()
     {
         MongoDatabase database = client.getDatabase("huge_schema");
-        for (int i = 0; i < 10_000; i++) {
-            database.createCollection("table_" + i);
-        }
+        try {
+            for (int i = 0; i < 10_000; i++) {
+                database.createCollection("table_" + i);
+            }
 
-        assertThat(getQueryRunner().execute("SHOW TABLES FROM mongodb.huge_schema").getRowCount()).isEqualTo(10_000);
+            assertThat(getQueryRunner().execute("SHOW TABLES FROM mongodb.huge_schema").getRowCount()).isEqualTo(10_000);
+        }
+        finally {
+            database.drop();
+        }
     }
 
     @Test
@@ -1938,6 +1943,48 @@ public class TestMongoConnectorTest
                 .isNotFullyPushedDown(FilterNode.class);
 
         assertUpdate("DROP TABLE test." + tableName);
+    }
+
+    @Test
+    void testEmptyCollection()
+    {
+        String tableName = "test_empty" + randomNameSuffix();
+
+        MongoDatabase database = client.getDatabase("test");
+        database.createCollection(tableName);
+        try {
+            assertQueryReturnsEmptyResult("DESCRIBE test." + tableName);
+            assertThat(database.getCollection("_schema").find(new Document("table", tableName)))
+                    .as("Empty collection should not be added to _schema")
+                    .isEmpty();
+        }
+        finally {
+            database.getCollection(tableName).drop();
+        }
+    }
+
+    @Test
+    void testListColumnsSkipsDeniedCollections()
+    {
+        String schema = "test_denied_columns_" + randomNameSuffix();
+        MongoDatabase database = client.getDatabase(schema);
+        executeExclusively(() -> {
+            try {
+                database.getCollection("visible_table").insertOne(new Document("x", 1));
+                database.getCollection("hidden_table").insertOne(new Document("x", 1));
+                getQueryRunner().getAccessControl().denyTables(schemaTableName -> !schemaTableName.getTableName().equals("hidden_table"));
+
+                assertQuery(
+                        "SELECT table_name, column_name FROM information_schema.columns WHERE table_catalog = 'mongodb' AND table_schema = '" + schema + "'",
+                        "VALUES ('visible_table', 'x')");
+                assertThat(database.getCollection("_schema").find(new Document("table", "visible_table")).first()).isNotNull();
+                assertThat(database.getCollection("_schema").find(new Document("table", "hidden_table")).first()).isNull();
+            }
+            finally {
+                getQueryRunner().getAccessControl().reset();
+                database.drop();
+            }
+        });
     }
 
     @Test

@@ -14,6 +14,7 @@
 package io.trino.plugin.clickhouse;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.TimeZoneKey;
@@ -60,6 +61,7 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
+import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.type.IpAddressType.IPADDRESS;
 import static java.lang.String.format;
@@ -662,6 +664,28 @@ public abstract class BaseClickHouseTypeMapping
     }
 
     @Test
+    public void testClickHouseFixedStringMappedToVarcharByConfig()
+    {
+        String catalog = "clickhouse_fixed_string_as_varchar_" + randomNameSuffix();
+        getQueryRunner().createCatalog(catalog, "clickhouse", ImmutableMap.of(
+                "connection-url", clickhouseServer.getJdbcUrl(),
+                "connection-user", clickhouseServer.getUsername(),
+                "connection-password", clickhouseServer.getPassword(),
+                "jdbc-types-mapped-to-varchar", "FixedString(10)"));
+        Session session = testSessionBuilder()
+                .setCatalog(catalog)
+                .setSchema(TPCH_SCHEMA)
+                .build();
+
+        SqlDataTypeTest.create()
+                .addRoundTrip("FixedString(10)", "'c12345678b'", VARCHAR, "CAST('c12345678b' AS varchar)")
+                .addRoundTrip("FixedString(10)", "'c123'", VARCHAR, "CAST('c123\0\0\0\0\0\0' AS varchar)")
+                .addRoundTrip("FixedString(10)", "'\\x68\\x65\\x6C\\x6C\\x6F'", VARCHAR, "CAST('hello\0\0\0\0\0' AS varchar)")
+                .addRoundTrip("FixedString(10)", "'\\x00\\x00\\x00\\x00\\x00\\x00'", VARCHAR, "CAST('\0\0\0\0\0\0\0\0\0\0' AS varchar)")
+                .execute(getQueryRunner(), session, clickhouseCreateAndInsert("tpch.test_fixed_string_forced_varchar"));
+    }
+
+    @Test
     public void testTrinoChar()
     {
         SqlDataTypeTest.create()
@@ -1102,7 +1126,7 @@ public abstract class BaseClickHouseTypeMapping
         testUnsupportedTimestamp("2106-02-07 06:28:16"); // MAX_SUPPORTED_DATETIME_VALUE + 1 second
     }
 
-    public void testUnsupportedTimestamp(String unsupportedTimestamp)
+    private void testUnsupportedTimestamp(String unsupportedTimestamp)
     {
         try (TestTable table = newTrinoTable("test_unsupported_timestamp", "(dt timestamp(0))")) {
             assertQueryFails(

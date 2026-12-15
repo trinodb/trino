@@ -3976,6 +3976,25 @@ public abstract class BaseIcebergConnectorTest
     }
 
     @Test
+    public void testTruncateVarcharStrictRange()
+    {
+        assertUpdate("CREATE TABLE test_truncate_varchar_strict_range (d VARCHAR, b BIGINT) WITH (partitioning = ARRAY['truncate(d, 30)'])");
+        assertUpdate("INSERT INTO test_truncate_varchar_strict_range VALUES ('abcdefghijklmnopqrst', 1), ('abcdefghijklmnopqrstu', 2), ('x', 3)", 3);
+
+        assertThat(query("SELECT b FROM test_truncate_varchar_strict_range WHERE d > 'abcdefghijklmnopqrst'"))
+                .isNotFullyPushedDown(FilterNode.class)
+                .matches("VALUES BIGINT '2', BIGINT '3'");
+        assertThat(query("SELECT b FROM test_truncate_varchar_strict_range WHERE d < 'abcdefghijklmnopqrstu'"))
+                .isNotFullyPushedDown(FilterNode.class)
+                .matches("VALUES BIGINT '1'");
+        assertThat(query("SELECT b FROM test_truncate_varchar_strict_range WHERE d <= 'abcdefghijklmnopqrst'"))
+                .isFullyPushedDown()
+                .matches("VALUES BIGINT '1'");
+
+        assertUpdate("DROP TABLE test_truncate_varchar_strict_range");
+    }
+
+    @Test
     public void testTruncateTextTransform()
     {
         assertUpdate("CREATE TABLE test_truncate_text_transform (d VARCHAR, b BIGINT) WITH (partitioning = ARRAY['truncate(d, 2)'])");
@@ -4047,7 +4066,7 @@ public abstract class BaseIcebergConnectorTest
         testTruncateIntegerTransform("bigint");
     }
 
-    public void testTruncateIntegerTransform(String dataType)
+    private void testTruncateIntegerTransform(String dataType)
     {
         String table = format("test_truncate_%s_transform", dataType);
         assertUpdate(format("CREATE TABLE %s (d %s, b BIGINT) WITH (partitioning = ARRAY['truncate(d, 10)'])", table, dataType));
@@ -4420,6 +4439,21 @@ public abstract class BaseIcebergConnectorTest
         assertQuery("SELECT sum(col2) FROM test_metadata_delete_simple", "SELECT 701");
         assertQuery("SELECT count(*) FROM \"test_metadata_delete_simple$partitions\"", "SELECT 2");
         assertUpdate("DROP TABLE test_metadata_delete_simple");
+    }
+
+    @Test
+    void testPartitionPredicateExcludesNullPartition()
+    {
+        try (TestTable table = newTrinoTable("test_null_partition_predicate", "(id integer, region varchar) WITH (partitioning = ARRAY['region'])", ImmutableList.of("1, 'EU'", "2, 'US'", "3, NULL"))) {
+            assertQuery("SELECT id FROM " + table.getName() + " WHERE region <> 'US'", "VALUES 1");
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE region <> 'US'", 1);
+            assertQuery("SELECT id FROM " + table.getName(), "VALUES 2, 3");
+        }
+        try (TestTable table = newTrinoTable("test_null_partition_predicate", "(id integer, ts timestamp(6) with time zone) WITH (partitioning = ARRAY['day(ts)'])", ImmutableList.of("1, TIMESTAMP '2024-06-01 10:00 UTC'", "2, TIMESTAMP '2023-01-01 10:00 UTC'", "3, NULL"))) {
+            assertQuery("SELECT id FROM " + table.getName() + " WHERE ts < TIMESTAMP '2024-01-01 00:00 UTC'", "VALUES 2");
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE ts < TIMESTAMP '2024-01-01 00:00 UTC'", 1);
+            assertQuery("SELECT id FROM " + table.getName(), "VALUES 1, 3");
+        }
     }
 
     @Test
@@ -5529,6 +5563,19 @@ public abstract class BaseIcebergConnectorTest
                 " WHERE p BETWEEN 5 AND 15 OR p BETWEEN 25 AND 35", 2);
 
         assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    public void testSplitPruningOnDataColumnForFilterThroughProjection()
+    {
+        try (TestTable table = newTrinoTable("test_split_pruning_data_column_through_projection", "(a integer, b integer)")) {
+            for (int a : List.of(1, 2, 5, 10)) {
+                assertUpdate("INSERT INTO " + table.getName() + " VALUES (" + a + ", 1)", 1);
+            }
+            int expectedSplitCount = supportsIcebergFileStatistics("integer") ? 2 : 4;
+            verifySplitCount("SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + ") WHERE e = 2 OR e BETWEEN 4 AND 7", expectedSplitCount);
+            verifySplitCount("SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE b > 0) WHERE e = 2 OR e BETWEEN 4 AND 7", expectedSplitCount);
+        }
     }
 
     @Test
@@ -9861,6 +9908,33 @@ public abstract class BaseIcebergConnectorTest
                     .matches("VALUES CAST(1 AS %1$s), CAST(2 AS %1$s)".formatted(newType));
             assertThat(query("SELECT * FROM %s WHERE x = CAST(1 AS %s)".formatted(table.getName(), newType)))
                     .matches("VALUES CAST(1 AS %s)".formatted(newType));
+        }
+    }
+
+    @Test // regression test for https://github.com/trinodb/trino/issues/32466
+    public void testColumnTypeEvolutionTimeTravelWithStatistics()
+    {
+        testColumnTypeEvolutionTimeTravelWithStatistics("INT", "BIGINT", "1", "2");
+        testColumnTypeEvolutionTimeTravelWithStatistics("DECIMAL(5, 3)", "DECIMAL(38, 3)", "1.0", "2.0");
+        testColumnTypeEvolutionTimeTravelWithStatistics("REAL", "DOUBLE", "1.0", "2.0");
+    }
+
+    private void testColumnTypeEvolutionTimeTravelWithStatistics(String initialType, String newType, String lowValue, String highValue)
+    {
+        try (TestTable table = newTrinoTable("test_stats_type_change_time_travel", "(x %s)".formatted(initialType), List.of("1", "2"))) {
+            String snapshot = table.getName() + " FOR VERSION AS OF " + getCurrentSnapshotId(table.getName());
+            assertUpdate("ALTER TABLE " + table.getName() + " ALTER COLUMN x SET DATA TYPE " + newType);
+
+            // Avro files have no column bounds
+            assertThat(query("SHOW STATS FOR (SELECT * FROM " + snapshot + ")"))
+                    .result()
+                    .projected("column_name", "low_value", "high_value")
+                    .skippingTypesCheck()
+                    .matches(format == AVRO ?
+                            "VALUES ('x', NULL, NULL), (NULL, NULL, NULL)" :
+                            "VALUES ('x', '%s', '%s'), (NULL, NULL, NULL)".formatted(lowValue, highValue));
+            assertThat(query("SELECT a.x FROM " + snapshot + " a JOIN " + snapshot + " b ON a.x = b.x"))
+                    .matches("VALUES CAST(1 AS %1$s), CAST(2 AS %1$s)".formatted(initialType));
         }
     }
 

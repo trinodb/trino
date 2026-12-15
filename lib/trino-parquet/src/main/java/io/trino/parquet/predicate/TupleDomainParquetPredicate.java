@@ -64,6 +64,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
@@ -289,15 +290,21 @@ public class TupleDomainParquetPredicate
         return true;
     }
 
-    /**
-     * Convert Predicate to Parquet filter if possible.
-     *
-     * @param timeZone current Parquet timezone
-     * @return Converted Parquet filter or null if conversion not possible
-     */
-    public Optional<FilterPredicate> toParquetFilter(DateTimeZone timeZone)
+    public static Optional<FilterPredicate> toParquetFilter(List<TupleDomainParquetPredicate> disjuncts, Set<ColumnPath> projectedPaths)
     {
-        return Optional.ofNullable(convertToParquetFilter(timeZone));
+        FilterPredicate filter = null;
+        for (TupleDomainParquetPredicate disjunct : disjuncts) {
+            if (disjunct.effectivePredicate.isNone()) {
+                continue;
+            }
+            FilterPredicate clause = disjunct.convertToParquetFilter(projectedPaths);
+            if (clause == null) {
+                // An unconstrained disjunct can match any page.
+                return Optional.empty();
+            }
+            filter = (filter == null) ? clause : FilterApi.or(filter, clause);
+        }
+        return Optional.ofNullable(filter);
     }
 
     private boolean effectivePredicateMatches(Domain effectivePredicateDomain, DictionaryDescriptor dictionary)
@@ -785,7 +792,7 @@ public class TupleDomainParquetPredicate
         return Optional.of(valueSet.getDiscreteSet());
     }
 
-    private FilterPredicate convertToParquetFilter(DateTimeZone timeZone)
+    private FilterPredicate convertToParquetFilter(Set<ColumnPath> projectedPaths)
     {
         FilterPredicate filter = null;
 
@@ -804,8 +811,12 @@ public class TupleDomainParquetPredicate
                 continue;
             }
 
+            ColumnPath path = ColumnPath.get(column.getPath());
+            if (!projectedPaths.contains(path)) {
+                continue;
+            }
             FilterPredicate columnFilter = FilterApi.userDefined(
-                    new TrinoIntColumn(ColumnPath.get(column.getPath())),
+                    new TrinoIntColumn(path),
                     new DomainUserDefinedPredicate<>(column, domain, timeZone));
             if (filter == null) {
                 filter = columnFilter;

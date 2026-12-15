@@ -74,7 +74,6 @@ import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.time.temporal.ChronoUnit.DAYS;
 import static java.time.temporal.ChronoUnit.MINUTES;
-import static java.util.regex.Pattern.quote;
 import static java.util.stream.Collectors.joining;
 import static java.util.stream.Collectors.toSet;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -636,12 +635,10 @@ abstract class BaseTestHiveOnDataLake
                         "  partition_projection_enabled=true " +
                         ")");
 
-        assertThat(
-                hiveFlociDataLake
-                        .runOnHive("SHOW TBLPROPERTIES " + getHiveTestTableName(tableName)))
-                .containsPattern("[ |]+projection\\.enabled[ |]+true[ |]+")
-                .containsPattern("[ |]+projection\\.short name\\.type[ |]+enum[ |]+")
-                .containsPattern("[ |]+projection\\.short name\\.values[ |]+PL1,CZ1[ |]+");
+        assertThat(getTableProperties(tableName))
+                .containsEntry("projection.enabled", "true")
+                .containsEntry("projection.short name.type", "enum")
+                .containsEntry("projection.short name.values", "PL1,CZ1");
 
         computeActual(createInsertStatement(
                 fullyQualifiedTestTableName,
@@ -713,15 +710,13 @@ abstract class BaseTestHiveOnDataLake
                         "  partition_projection_enabled=true, " +
                         "  partition_projection_location_template='" + storageFormat + "' " +
                         ")");
-        assertThat(
-                hiveFlociDataLake
-                        .runOnHive("SHOW TBLPROPERTIES " + getHiveTestTableName(schemaName, tableName)))
-                .containsPattern("[ |]+projection\\.enabled[ |]+true[ |]+")
-                .containsPattern("[ |]+storage\\.location\\.template[ |]+" + quote(storageFormat) + "[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.type[ |]+enum[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.values[ |]+PL1,CZ1[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.type[ |]+enum[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.values[ |]+PL2,CZ2[ |]+");
+        assertThat(getTableProperties(schemaName, tableName))
+                .containsEntry("projection.enabled", "true")
+                .containsEntry("storage.location.template", storageFormat)
+                .containsEntry("projection.short_name1.type", "enum")
+                .containsEntry("projection.short_name1.values", "PL1,CZ1")
+                .containsEntry("projection.short_name2.type", "enum")
+                .containsEntry("projection.short_name2.values", "PL2,CZ2");
         testEnumPartitionProjectionOnVarcharColumnWithStorageLocationTemplate(schemaName, tableName);
     }
 
@@ -808,14 +803,12 @@ abstract class BaseTestHiveOnDataLake
                         "  partition_projection_enabled=true " +
                         ")");
 
-        assertThat(
-                hiveFlociDataLake
-                        .runOnHive("SHOW TBLPROPERTIES " + getHiveTestTableName(tableName)))
-                .containsPattern("[ |]+projection\\.enabled[ |]+true[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.type[ |]+enum[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.values[ |]+PL1,CZ1[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.type[ |]+enum[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.values[ |]+PL2,CZ2[ |]+");
+        assertThat(getTableProperties(tableName))
+                .containsEntry("projection.enabled", "true")
+                .containsEntry("projection.short_name1.type", "enum")
+                .containsEntry("projection.short_name1.values", "PL1,CZ1")
+                .containsEntry("projection.short_name2.type", "enum")
+                .containsEntry("projection.short_name2.values", "PL2,CZ2");
 
         computeActual(createInsertStatement(
                 fullyQualifiedTestTableName,
@@ -865,15 +858,13 @@ abstract class BaseTestHiveOnDataLake
                         "  partitioned_by=ARRAY['short_name1', 'short_name2'], " +
                         "  partition_projection_enabled=true " +
                         ")");
-        assertThat(
-                hiveFlociDataLake
-                        .runOnHive("SHOW TBLPROPERTIES " + getHiveTestTableName(tableName)))
-                .containsPattern("[ |]+projection\\.enabled[ |]+true[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.type[ |]+enum[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.values[ |]+PL1,CZ1[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.type[ |]+integer[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.range[ |]+1,4[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.digits[ |]+3[ |]+");
+        assertThat(getTableProperties(tableName))
+                .containsEntry("projection.enabled", "true")
+                .containsEntry("projection.short_name1.type", "enum")
+                .containsEntry("projection.short_name1.values", "PL1,CZ1")
+                .containsEntry("projection.short_name2.type", "integer")
+                .containsEntry("projection.short_name2.range", "1,4")
+                .containsEntry("projection.short_name2.digits", "3");
         testIntegerPartitionProjectionOnVarcharColumnWithDigitsAlign(tableName);
     }
 
@@ -963,15 +954,13 @@ abstract class BaseTestHiveOnDataLake
                         "  partition_projection_enabled=true " +
                         ")");
 
-        assertThat(
-                hiveFlociDataLake
-                        .runOnHive("SHOW TBLPROPERTIES " + getHiveTestTableName(tableName)))
-                .containsPattern("[ |]+projection\\.enabled[ |]+true[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.type[ |]+enum[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.values[ |]+PL1,CZ1[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.type[ |]+integer[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.range[ |]+0,10[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.interval[ |]+3[ |]+");
+        assertThat(getTableProperties(tableName))
+                .containsEntry("projection.enabled", "true")
+                .containsEntry("projection.short_name1.type", "enum")
+                .containsEntry("projection.short_name1.values", "PL1,CZ1")
+                .containsEntry("projection.short_name2.type", "integer")
+                .containsEntry("projection.short_name2.range", "0,10")
+                .containsEntry("projection.short_name2.interval", "3");
 
         computeActual(createInsertStatement(
                 fullyQualifiedTestTableName,
@@ -1023,14 +1012,12 @@ abstract class BaseTestHiveOnDataLake
                         "  partition_projection_enabled=true " +
                         ")");
 
-        assertThat(
-                hiveFlociDataLake
-                        .runOnHive("SHOW TBLPROPERTIES " + getHiveTestTableName(tableName)))
-                .containsPattern("[ |]+projection\\.enabled[ |]+true[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.type[ |]+enum[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.values[ |]+PL1,CZ1[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.type[ |]+integer[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.range[ |]+1,4[ |]+");
+        assertThat(getTableProperties(tableName))
+                .containsEntry("projection.enabled", "true")
+                .containsEntry("projection.short_name1.type", "enum")
+                .containsEntry("projection.short_name1.values", "PL1,CZ1")
+                .containsEntry("projection.short_name2.type", "integer")
+                .containsEntry("projection.short_name2.range", "1,4");
 
         computeActual(createInsertStatement(
                 fullyQualifiedTestTableName,
@@ -1087,18 +1074,16 @@ abstract class BaseTestHiveOnDataLake
                         "  partition_projection_enabled=true, " +
                         "  format='TEXTFILE')");
 
-        assertThat(
-                hiveFlociDataLake
-                        .runOnHive("SHOW TBLPROPERTIES " + getHiveTestTableName(tableName)))
-                .containsPattern("[ |]+projection\\.enabled[ |]+true[ |]+")
-                .containsPattern("[ |]+projection\\.dt\\.type[ |]+date[ |]+")
-                .containsPattern("[ |]+projection\\.dt\\.format[ |]+yyyy/MM/dd[ |]+")
-                .containsPattern("[ |]+projection\\.dt\\.interval.unit[ |]+days[ |]+")
-                .containsPattern("[ |]+projection\\.dt\\.range[ |]+2025/01/01,2025/01/30[ |]+")
-                .containsPattern("[ |]+projection\\.ts\\.type[ |]+date[ |]+")
-                .containsPattern("[ |]+projection\\.ts\\.format[ |]+yyyy/M/dd HH@mm@ss[ |]+")
-                .containsPattern("[ |]+projection\\.ts\\.interval.unit[ |]+hours[ |]+")
-                .containsPattern("[ |]+projection\\.ts\\.range[ |]+2025/1/20 00@00@00,2025/1/21 00@00@00[ |]+");
+        assertThat(getTableProperties(tableName))
+                .containsEntry("projection.enabled", "true")
+                .containsEntry("projection.dt.type", "date")
+                .containsEntry("projection.dt.format", "yyyy/MM/dd")
+                .containsEntry("projection.dt.interval.unit", "days")
+                .containsEntry("projection.dt.range", "2025/01/01,2025/01/30")
+                .containsEntry("projection.ts.type", "date")
+                .containsEntry("projection.ts.format", "yyyy/M/dd HH@mm@ss")
+                .containsEntry("projection.ts.interval.unit", "hours")
+                .containsEntry("projection.ts.range", "2025/1/20 00@00@00,2025/1/21 00@00@00");
 
         byte[] row1 = "POLAND_1\u0001Comment".getBytes(UTF_8);
         byte[] row2 = "POLAND_2\u0001Comment".getBytes(UTF_8);
@@ -1156,18 +1141,16 @@ abstract class BaseTestHiveOnDataLake
                         "  partition_projection_location_template='%s',".formatted(projectionLocationTemplate) +
                         "  format='TEXTFILE')");
 
-        assertThat(
-                hiveFlociDataLake
-                        .runOnHive("SHOW TBLPROPERTIES " + getHiveTestTableName(tableName)))
-                .containsPattern("[ |]+projection\\.enabled[ |]+true[ |]+")
-                .containsPattern("[ |]+projection\\.dt\\.type[ |]+date[ |]+")
-                .containsPattern("[ |]+projection\\.dt\\.format[ |]+yyyy/MM/dd[ |]+")
-                .containsPattern("[ |]+projection\\.dt\\.interval.unit[ |]+days[ |]+")
-                .containsPattern("[ |]+projection\\.dt\\.range[ |]+2025/01/01,2025/01/30[ |]+")
-                .containsPattern("[ |]+projection\\.ts\\.type[ |]+date[ |]+")
-                .containsPattern("[ |]+projection\\.ts\\.format[ |]+yyyy/M/dd HH@mm@ss[ |]+")
-                .containsPattern("[ |]+projection\\.ts\\.interval.unit[ |]+hours[ |]+")
-                .containsPattern("[ |]+projection\\.ts\\.range[ |]+2025/1/20 00@00@00,2025/1/21 00@00@00[ |]+");
+        assertThat(getTableProperties(tableName))
+                .containsEntry("projection.enabled", "true")
+                .containsEntry("projection.dt.type", "date")
+                .containsEntry("projection.dt.format", "yyyy/MM/dd")
+                .containsEntry("projection.dt.interval.unit", "days")
+                .containsEntry("projection.dt.range", "2025/01/01,2025/01/30")
+                .containsEntry("projection.ts.type", "date")
+                .containsEntry("projection.ts.format", "yyyy/M/dd HH@mm@ss")
+                .containsEntry("projection.ts.interval.unit", "hours")
+                .containsEntry("projection.ts.range", "2025/1/20 00@00@00,2025/1/21 00@00@00");
 
         byte[] row1 = "POLAND_1\u0001Comment".getBytes(UTF_8);
         byte[] row2 = "POLAND_2\u0001Comment".getBytes(UTF_8);
@@ -1308,15 +1291,13 @@ abstract class BaseTestHiveOnDataLake
                         "  partition_projection_enabled=true " +
                         ")");
 
-        assertThat(
-                hiveFlociDataLake
-                        .runOnHive("SHOW TBLPROPERTIES " + getHiveTestTableName(tableName)))
-                .containsPattern("[ |]+projection\\.enabled[ |]+true[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.type[ |]+enum[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.values[ |]+PL1,CZ1[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.type[ |]+date[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.format[ |]+yyyy-MM-dd[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.range[ |]+2001-01-22,2001-01-25[ |]+");
+        assertThat(getTableProperties(tableName))
+                .containsEntry("projection.enabled", "true")
+                .containsEntry("projection.short_name1.type", "enum")
+                .containsEntry("projection.short_name1.values", "PL1,CZ1")
+                .containsEntry("projection.short_name2.type", "date")
+                .containsEntry("projection.short_name2.format", "yyyy-MM-dd")
+                .containsEntry("projection.short_name2.range", "2001-01-22,2001-01-25");
 
         computeActual(createInsertStatement(
                 fullyQualifiedTestTableName,
@@ -1385,17 +1366,15 @@ abstract class BaseTestHiveOnDataLake
                         "  partition_projection_enabled=true " +
                         ")");
 
-        assertThat(
-                hiveFlociDataLake
-                        .runOnHive("SHOW TBLPROPERTIES " + getHiveTestTableName(tableName)))
-                .containsPattern("[ |]+projection\\.enabled[ |]+true[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.type[ |]+enum[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.values[ |]+PL1,CZ1[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.type[ |]+date[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.format[ |]+yyyy-MM-dd HH:mm:ss[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.range[ |]+2001-01-22 00:00:00,2001-01-22 00:00:06[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.interval[ |]+2[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.interval\\.unit[ |]+seconds[ |]+");
+        assertThat(getTableProperties(tableName))
+                .containsEntry("projection.enabled", "true")
+                .containsEntry("projection.short_name1.type", "enum")
+                .containsEntry("projection.short_name1.values", "PL1,CZ1")
+                .containsEntry("projection.short_name2.type", "date")
+                .containsEntry("projection.short_name2.format", "yyyy-MM-dd HH:mm:ss")
+                .containsEntry("projection.short_name2.range", "2001-01-22 00:00:00,2001-01-22 00:00:06")
+                .containsEntry("projection.short_name2.interval", "2")
+                .containsEntry("projection.short_name2.interval.unit", "seconds");
 
         computeActual(createInsertStatement(
                 fullyQualifiedTestTableName,
@@ -1459,16 +1438,14 @@ abstract class BaseTestHiveOnDataLake
                         "  partitioned_by=ARRAY['short_name1', 'short_name2'], " +
                         "  partition_projection_enabled=true " +
                         ")");
-        assertThat(
-                hiveFlociDataLake
-                        .runOnHive("SHOW TBLPROPERTIES " + getHiveTestTableName(tableName)))
-                .containsPattern("[ |]+projection\\.enabled[ |]+true[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.type[ |]+enum[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.values[ |]+PL1,CZ1[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.format[ |]+" + quote(dateProjectionFormat) + "[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.range[ |]+NOW-5MINUTES,NOW[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.interval[ |]+1[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.interval\\.unit[ |]+seconds[ |]+");
+        assertThat(getTableProperties(tableName))
+                .containsEntry("projection.enabled", "true")
+                .containsEntry("projection.short_name1.type", "enum")
+                .containsEntry("projection.short_name1.values", "PL1,CZ1")
+                .containsEntry("projection.short_name2.format", dateProjectionFormat)
+                .containsEntry("projection.short_name2.range", "NOW-5MINUTES,NOW")
+                .containsEntry("projection.short_name2.interval", "1")
+                .containsEntry("projection.short_name2.interval.unit", "seconds");
         testDatePartitionProjectionOnTimestampColumnWithIntervalExpression(tableName, dateProjectionFormat);
     }
 
@@ -1558,17 +1535,15 @@ abstract class BaseTestHiveOnDataLake
                         "  partition_projection_enabled=true " +
                         ")");
 
-        assertThat(
-                hiveFlociDataLake
-                        .runOnHive("SHOW TBLPROPERTIES " + getHiveTestTableName(tableName)))
-                .containsPattern("[ |]+projection\\.enabled[ |]+true[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.type[ |]+enum[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.values[ |]+PL1,CZ1[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.type[ |]+date[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.format[ |]+yyyy-MM-dd HH[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.range[ |]+2001-01-22 00,2001-01-22 06[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.interval[ |]+2[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.interval\\.unit[ |]+hours[ |]+");
+        assertThat(getTableProperties(tableName))
+                .containsEntry("projection.enabled", "true")
+                .containsEntry("projection.short_name1.type", "enum")
+                .containsEntry("projection.short_name1.values", "PL1,CZ1")
+                .containsEntry("projection.short_name2.type", "date")
+                .containsEntry("projection.short_name2.format", "yyyy-MM-dd HH")
+                .containsEntry("projection.short_name2.range", "2001-01-22 00,2001-01-22 06")
+                .containsEntry("projection.short_name2.interval", "2")
+                .containsEntry("projection.short_name2.interval.unit", "hours");
 
         computeActual(createInsertStatement(
                 fullyQualifiedTestTableName,
@@ -1632,17 +1607,15 @@ abstract class BaseTestHiveOnDataLake
                         "  partition_projection_enabled=true " +
                         ")");
 
-        assertThat(
-                hiveFlociDataLake
-                        .runOnHive("SHOW TBLPROPERTIES " + getHiveTestTableName(tableName)))
-                .containsPattern("[ |]+projection\\.enabled[ |]+true[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.type[ |]+enum[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.values[ |]+PL1,CZ1[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.type[ |]+date[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.format[ |]+yyyy-MM-dd[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.range[ |]+2001-01-01,2001-01-07[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.interval[ |]+2[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.interval\\.unit[ |]+days[ |]+");
+        assertThat(getTableProperties(tableName))
+                .containsEntry("projection.enabled", "true")
+                .containsEntry("projection.short_name1.type", "enum")
+                .containsEntry("projection.short_name1.values", "PL1,CZ1")
+                .containsEntry("projection.short_name2.type", "date")
+                .containsEntry("projection.short_name2.format", "yyyy-MM-dd")
+                .containsEntry("projection.short_name2.range", "2001-01-01,2001-01-07")
+                .containsEntry("projection.short_name2.interval", "2")
+                .containsEntry("projection.short_name2.interval.unit", "days");
 
         computeActual(createInsertStatement(
                 fullyQualifiedTestTableName,
@@ -1804,15 +1777,13 @@ abstract class BaseTestHiveOnDataLake
                         "  partition_projection_enabled=true " +
                         ")");
 
-        assertThat(
-                hiveFlociDataLake
-                        .runOnHive("SHOW TBLPROPERTIES " + getHiveTestTableName(tableName)))
-                .containsPattern("[ |]+projection\\.enabled[ |]+true[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.type[ |]+enum[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.values[ |]+PL1,CZ1[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.type[ |]+date[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.format[ |]+" + quote(dateProjectionFormat) + "[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.range[ |]+NOW-3DAYS,NOW[ |]+");
+        assertThat(getTableProperties(tableName))
+                .containsEntry("projection.enabled", "true")
+                .containsEntry("projection.short_name1.type", "enum")
+                .containsEntry("projection.short_name1.values", "PL1,CZ1")
+                .containsEntry("projection.short_name2.type", "date")
+                .containsEntry("projection.short_name2.format", dateProjectionFormat)
+                .containsEntry("projection.short_name2.range", "NOW-3DAYS,NOW");
 
         Instant dayToday = Instant.now();
         DateFormat dateFormat = new SimpleDateFormat(dateProjectionFormat);
@@ -1908,13 +1879,11 @@ abstract class BaseTestHiveOnDataLake
                         "  partition_projection_enabled=true " +
                         ")");
 
-        assertThat(
-                hiveFlociDataLake
-                        .runOnHive("SHOW TBLPROPERTIES " + getHiveTestTableName(tableName)))
-                .containsPattern("[ |]+projection\\.enabled[ |]+true[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.type[ |]+enum[ |]+")
-                .containsPattern("[ |]+projection\\.short_name1\\.values[ |]+PL1,CZ1[ |]+")
-                .containsPattern("[ |]+projection\\.short_name2\\.type[ |]+injected[ |]+");
+        assertThat(getTableProperties(tableName))
+                .containsEntry("projection.enabled", "true")
+                .containsEntry("projection.short_name1.type", "enum")
+                .containsEntry("projection.short_name1.values", "PL1,CZ1")
+                .containsEntry("projection.short_name2.type", "injected");
 
         computeActual(createInsertStatement(
                 fullyQualifiedTestTableName,
@@ -2793,12 +2762,17 @@ abstract class BaseTestHiveOnDataLake
 
     protected String getHiveTestTableName(String tableName)
     {
-        return getHiveTestTableName(HIVE_TEST_SCHEMA, tableName);
+        return "%s.%s".formatted(HIVE_TEST_SCHEMA, tableName);
     }
 
-    protected String getHiveTestTableName(String schemaName, String tableName)
+    private Map<String, String> getTableProperties(String tableName)
     {
-        return "%s.%s".formatted(schemaName, tableName);
+        return getTableProperties(HIVE_TEST_SCHEMA, tableName);
+    }
+
+    private Map<String, String> getTableProperties(String schemaName, String tableName)
+    {
+        return metastoreClient.getTable(schemaName, tableName).orElseThrow().getParameters();
     }
 
     protected String getCreateTableStatement(String tableName, String... propertiesEntries)

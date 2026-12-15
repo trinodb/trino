@@ -238,6 +238,10 @@ The following table describes {ref}`catalog session properties
 * - `parquet_writer_page_size`
   - The maximum page size created by the Parquet writer.
   - `1MB`
+* - `parquet_writer_dictionary_page_size`
+  - Maximum uncompressed size of a column's dictionary in a row group before
+    the Parquet writer falls back to non-dictionary encoding.
+  - `1MB`
 * - `parquet_writer_page_value_count`
   - The maximum value count of pages created by the Parquet writer.
   - `60000`

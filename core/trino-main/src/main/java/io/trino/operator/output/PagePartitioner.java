@@ -13,6 +13,7 @@
  */
 package io.trino.operator.output;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Ints;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
@@ -31,7 +32,6 @@ import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.type.Type;
 import io.trino.util.Ciphers;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
-import it.unimi.dsi.fastutil.ints.IntList;
 import jakarta.annotation.Nullable;
 
 import java.io.Closeable;
@@ -45,10 +45,10 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static io.trino.execution.buffer.PageSplitterUtil.splitAndSerializePage;
+import static io.trino.operator.output.PositionsAppenderPageBuilder.isFullPage;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
-import static java.lang.Math.max;
+import static java.lang.Math.clamp;
 import static java.lang.Math.min;
-import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
 public class PagePartitioner
@@ -62,6 +62,10 @@ public class PagePartitioner
     @Nullable
     private final Block[] partitionConstantBlocks; // when null, no constants are present. Only non-null elements are constants
     private final PageSerializer serializer;
+    private final List<Type> sourceTypes;
+    private final PositionsAppenderFactory positionsAppenderFactory;
+    private final int maxPageSizeInBytes;
+    // A partition has no page builder until it receives its first row.
     private final PositionsAppenderPageBuilder[] positionsAppenders;
     private final boolean replicatesAnyRow;
     private final boolean partitionProcessRleAndDictionaryBlocks;
@@ -89,7 +93,8 @@ public class PagePartitioner
     {
         this.partitionFunction = requireNonNull(partitionFunction, "partitionFunction is null");
         this.partitionChannels = Ints.toArray(requireNonNull(partitionChannels, "partitionChannels is null"));
-        requireNonNull(positionsAppenderFactory, "positionsAppenderFactory is null");
+        this.sourceTypes = ImmutableList.copyOf(requireNonNull(sourceTypes, "sourceTypes is null"));
+        this.positionsAppenderFactory = requireNonNull(positionsAppenderFactory, "positionsAppenderFactory is null");
         Block[] partitionConstantBlocks = partitionConstants.stream()
                 .map(constant -> constant.map(NullableValue::asBlock).orElse(null))
                 .toArray(Block[]::new);
@@ -115,15 +120,20 @@ public class PagePartitioner
         }
 
         int partitionCount = partitionFunction.partitionCount();
-        int pageSize = toIntExact(min(DEFAULT_MAX_PAGE_SIZE_IN_BYTES, maxMemory.toBytes() / partitionCount));
-        pageSize = max(1, pageSize);
-
+        this.maxPageSizeInBytes = clamp(maxMemory.toBytes() / partitionCount, 1, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
         this.positionsAppenders = new PositionsAppenderPageBuilder[partitionCount];
-        for (int i = 0; i < partitionCount; i++) {
-            positionsAppenders[i] = PositionsAppenderPageBuilder.withMaxPageSize(pageSize, requireNonNull(sourceTypes, "sourceTypes is null"), positionsAppenderFactory);
-        }
         this.memoryContext = aggregatedMemoryContext.newLocalMemoryContext(PagePartitioner.class.getSimpleName());
         updateMemoryUsage();
+    }
+
+    private PositionsAppenderPageBuilder getOrCreatePageBuilder(int partition)
+    {
+        PositionsAppenderPageBuilder pageBuilder = positionsAppenders[partition];
+        if (pageBuilder == null) {
+            pageBuilder = PositionsAppenderPageBuilder.withMaxPageSize(maxPageSizeInBytes, sourceTypes, positionsAppenderFactory);
+            positionsAppenders[partition] = pageBuilder;
+        }
+        return pageBuilder;
     }
 
     public PartitionFunction getPartitionFunction()
@@ -140,13 +150,13 @@ public class PagePartitioner
         int outputPositionCount = replicatesAnyRow && !hasAnyRowBeenReplicated ? page.getPositionCount() + positionsAppenders.length - 1 : page.getPositionCount();
         long outputSizeInBytes = flushBeforeFlattening(page);
         if (positionsAppenders.length == 1) {
-            // single output partition, skip partition calculation and append the entire page to the output partition
+            // single output partition, skip partition calculation
             checkState(partitionFunction.partitionCount() == 1, "partitionFunction must be single partition");
             // Any output rows are by definition "replicated" when only a single output partition exists
             if (replicatesAnyRow && !hasAnyRowBeenReplicated) {
                 hasAnyRowBeenReplicated = true;
             }
-            positionsAppenders[0].appendToOutputPartition(page);
+            outputSizeInBytes += appendOrEnqueuePage(page, 0, isFullPage(page, maxPageSizeInBytes));
         }
         else if (page.getPositionCount() < partitionFunction.partitionCount() * COLUMNAR_STRATEGY_COEFFICIENT) {
             // Partition will have on average less than COLUMNAR_STRATEGY_COEFFICIENT rows.
@@ -156,7 +166,7 @@ public class PagePartitioner
             partitionPageByRow(page);
         }
         else {
-            partitionPageByColumn(page);
+            outputSizeInBytes += partitionPageByColumn(page);
         }
         outputSizeInBytes += flushPositionsAppenders(false);
         updateMemoryUsage();
@@ -208,6 +218,9 @@ public class PagePartitioner
         long outputSizeInBytes = 0;
         for (int partition = 0; partition < positionsAppenders.length; partition++) {
             PositionsAppenderPageBuilder positionsAppender = positionsAppenders[partition];
+            if (positionsAppender == null) {
+                continue;
+            }
             Optional<Page> flushedPage = positionsAppender.flushOrFlattenBeforeRelease();
             if (flushedPage.isPresent()) {
                 Page page = flushedPage.get();
@@ -228,6 +241,40 @@ public class PagePartitioner
         return serializer.getAndResetMetrics();
     }
 
+    /**
+     * Moves the rows buffered in {@code source} into this partitioner and enqueues the partitions that become full.
+     * Both partitioners have been prepared for release, so their buffered bytes are already reported as output.
+     */
+    void mergeFrom(PagePartitioner source)
+    {
+        checkArgument(source != this && source.positionsAppenders.length == positionsAppenders.length, "source is not a sibling partitioner");
+        outputSizeReportedBeforeRelease += source.outputSizeReportedBeforeRelease;
+        source.outputSizeReportedBeforeRelease = 0;
+        for (int partition = 0; partition < positionsAppenders.length; partition++) {
+            PositionsAppenderPageBuilder sourcePageBuilder = source.positionsAppenders[partition];
+            if (sourcePageBuilder == null || sourcePageBuilder.isEmpty()) {
+                continue;
+            }
+            PositionsAppenderPageBuilder targetPageBuilder = positionsAppenders[partition];
+            // the smaller builder is appended into the larger one to limit how often a row is copied
+            if (targetPageBuilder == null || targetPageBuilder.getSizeInBytes() < sourcePageBuilder.getSizeInBytes()) {
+                positionsAppenders[partition] = sourcePageBuilder;
+                source.positionsAppenders[partition] = targetPageBuilder;
+                if (targetPageBuilder != null && !targetPageBuilder.isEmpty()) {
+                    sourcePageBuilder.appendToOutputPartition(targetPageBuilder.build());
+                }
+            }
+            else {
+                targetPageBuilder.appendToOutputPartition(sourcePageBuilder.build());
+            }
+        }
+        // the source releases the moved rows before the target reserves them
+        source.updateMemoryUsage();
+        // output size of both partitioners was reported when they were prepared for release
+        flushPositionsAppenders(false);
+        updateMemoryUsage();
+    }
+
     public void partitionPageByRow(Page page)
     {
         requireNonNull(page, "page is null");
@@ -238,9 +285,7 @@ public class PagePartitioner
         int position;
         // Handle "any row" replication outside of the inner loop processing
         if (replicatesAnyRow && !hasAnyRowBeenReplicated) {
-            for (PositionsAppenderPageBuilder pageBuilder : positionsAppenders) {
-                pageBuilder.appendToOutputPartition(page, 0);
-            }
+            appendToAllPartitions(page, 0);
             hasAnyRowBeenReplicated = true;
             position = 1;
         }
@@ -254,76 +299,165 @@ public class PagePartitioner
             Block nullsBlock = page.getBlock(nullChannel);
             for (; position < page.getPositionCount(); position++) {
                 if (nullsBlock.isNull(position)) {
-                    for (PositionsAppenderPageBuilder pageBuilder : positionsAppenders) {
-                        pageBuilder.appendToOutputPartition(page, position);
-                    }
+                    appendToAllPartitions(page, position);
                 }
                 else {
                     int partition = partitionFunction.getPartition(partitionFunctionArgs, position);
-                    positionsAppenders[partition].appendToOutputPartition(page, position);
+                    getOrCreatePageBuilder(partition).appendToOutputPartition(page, position);
                 }
             }
         }
         else {
             for (; position < page.getPositionCount(); position++) {
                 int partition = partitionFunction.getPartition(partitionFunctionArgs, position);
-                positionsAppenders[partition].appendToOutputPartition(page, position);
+                getOrCreatePageBuilder(partition).appendToOutputPartition(page, position);
             }
         }
     }
 
-    public void partitionPageByColumn(Page page)
+    private void appendToAllPartitions(Page page, int position)
     {
-        IntArrayList[] partitionedPositions = partitionPositions(page);
-
-        for (int i = 0; i < partitionFunction.partitionCount(); i++) {
-            IntArrayList partitionPositions = partitionedPositions[i];
-            if (!partitionPositions.isEmpty()) {
-                positionsAppenders[i].appendToOutputPartition(page, partitionPositions);
-                partitionPositions.clear();
-            }
+        for (int partition = 0; partition < positionsAppenders.length; partition++) {
+            getOrCreatePageBuilder(partition).appendToOutputPartition(page, position);
         }
     }
 
-    private IntArrayList[] partitionPositions(Page page)
+    public long partitionPageByColumn(Page page)
     {
         verify(page.getPositionCount() > 0, "position count is 0");
-        IntArrayList[] partitionPositions = initPositions(page);
-        int startPosition;
-        // Handle "any row" replication outside the inner loop processing
-        if (replicatesAnyRow && !hasAnyRowBeenReplicated) {
-            for (IntList partitionPosition : partitionPositions) {
-                partitionPosition.add(0);
-            }
+        boolean replicateFirstRow = replicatesAnyRow && !hasAnyRowBeenReplicated;
+        if (replicateFirstRow) {
             hasAnyRowBeenReplicated = true;
-            startPosition = 1;
         }
-        else {
-            startPosition = 0;
-        }
-
         Page partitionFunctionArgs = getPartitionFunctionArguments(page);
 
         if (partitionProcessRleAndDictionaryBlocks && partitionFunctionArgs.getChannelCount() > 0 && onlyRleBlocks(partitionFunctionArgs)) {
             // we need at least one Rle block since with no blocks partition function
             // can return a different value per invocation (e.g. RoundRobinBucketFunction)
-            partitionBySingleRleValue(page, startPosition, partitionFunctionArgs, partitionPositions);
+            if (nullChannel != -1 && page.getBlock(nullChannel).isNull(0)) {
+                verify(page.getBlock(nullChannel) instanceof RunLengthEncodedBlock, "null channel is not RunLengthEncodedBlock, found instead: %s", page.getBlock(nullChannel));
+                return appendOrEnqueuePageToAllPartitions(page);
+            }
+            // extract rle page to prevent JIT profile pollution
+            Page rlePage = extractRlePage(partitionFunctionArgs);
+            int targetPartition = partitionFunction.getPartition(rlePage, 0);
+            return appendOrEnqueueSingleTargetPage(page, targetPartition, replicateFirstRow);
         }
-        else {
-            partitionGeneric(partitionFunctionArgs, startPosition, nullChannel != -1 ? Optional.of(page.getBlock(nullChannel)) : Optional.empty(), partitionPositions);
+
+        if (nullChannel == -1 || !page.getBlock(nullChannel).mayHaveNull()) {
+            int startPosition = replicateFirstRow ? 1 : 0;
+            int length = page.getPositionCount() - startPosition;
+            if (length == 0) {
+                return appendOrEnqueuePageToAllPartitions(page);
+            }
+            int[] partitionPerPosition = new int[length];
+            partitionFunction.getPartitions(partitionFunctionArgs, startPosition, length, partitionPerPosition);
+            if (allEqual(partitionPerPosition)) {
+                return appendOrEnqueueSingleTargetPage(page, partitionPerPosition[0], replicateFirstRow);
+            }
+            IntArrayList[] partitionedPositions = initPositions(page, replicateFirstRow);
+            for (int i = 0; i < length; i++) {
+                partitionedPositions[partitionPerPosition[i]].add(i + startPosition);
+            }
+            return appendPartitionedPositions(page, partitionedPositions);
         }
-        return partitionPositions;
+
+        IntArrayList[] partitionedPositions = initPositions(page, replicateFirstRow);
+        partitionNullablePositions(partitionFunctionArgs, replicateFirstRow ? 1 : 0, page.getBlock(nullChannel), partitionedPositions);
+        return appendPartitionedPositions(page, partitionedPositions);
     }
 
-    private IntArrayList[] initPositions(Page page)
+    private long appendOrEnqueueSingleTargetPage(Page page, int targetPartition, boolean replicateFirstRow)
+    {
+        if (replicateFirstRow) {
+            for (int partition = 0; partition < positionsAppenders.length; partition++) {
+                if (partition != targetPartition) {
+                    getOrCreatePageBuilder(partition).appendToOutputPartition(page, 0);
+                }
+            }
+        }
+        return appendOrEnqueuePage(page, targetPartition, isFullPage(page, maxPageSizeInBytes));
+    }
+
+    private long appendOrEnqueuePageToAllPartitions(Page page)
+    {
+        boolean fullPage = isFullPage(page, maxPageSizeInBytes);
+        long outputSizeInBytes = 0;
+        for (int partition = 0; partition < positionsAppenders.length; partition++) {
+            outputSizeInBytes += appendOrEnqueuePage(page, partition, fullPage);
+        }
+        return outputSizeInBytes;
+    }
+
+    private long appendPartitionedPositions(Page page, IntArrayList[] partitionedPositions)
+    {
+        int positionCount = page.getPositionCount();
+        long outputSizeInBytes = 0;
+        boolean fullPageComputed = false;
+        boolean fullPage = false;
+
+        for (int i = 0; i < partitionFunction.partitionCount(); i++) {
+            IntArrayList partitionPositions = partitionedPositions[i];
+            if (partitionPositions.size() == positionCount) {
+                if (!fullPageComputed) {
+                    fullPage = isFullPage(page, maxPageSizeInBytes);
+                    fullPageComputed = true;
+                }
+                outputSizeInBytes += appendOrEnqueuePage(page, i, fullPage);
+                partitionPositions.clear();
+            }
+            else if (!partitionPositions.isEmpty()) {
+                getOrCreatePageBuilder(i).appendToOutputPartition(page, partitionPositions);
+                partitionPositions.clear();
+            }
+        }
+        return outputSizeInBytes;
+    }
+
+    private long appendOrEnqueuePage(Page page, int partition, boolean fullPage)
+    {
+        if (fullPage) {
+            long outputSizeInBytes = flushPartition(partition);
+            enqueuePage(page, partition);
+            return outputSizeInBytes + page.getSizeInBytes();
+        }
+        getOrCreatePageBuilder(partition).appendToOutputPartition(page);
+        return 0;
+    }
+
+    private long flushPartition(int partition)
+    {
+        PositionsAppenderPageBuilder partitionPageBuilder = positionsAppenders[partition];
+        if (partitionPageBuilder == null || partitionPageBuilder.isEmpty()) {
+            return 0;
+        }
+        Page pagePartition = partitionPageBuilder.build();
+        enqueuePage(pagePartition, partition);
+        return adjustFlushedOutputSizeWithEagerlyReportedBytes(pagePartition.getSizeInBytes());
+    }
+
+    private static boolean allEqual(int[] values)
+    {
+        int first = values[0];
+        for (int i = 1; i < values.length; i++) {
+            if (values[i] != first) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private IntArrayList[] initPositions(Page page, boolean replicateFirstRow)
     {
         // We allocate new arrays for every page (instead of caching them) because we don't
-        // want memory to explode in case there are input pages with many positions, where each page
-        // is assigned to a single partition entirely.
-        // For example this can happen for partition columns if they are represented by RLE blocks.
+        // want memory to explode in case there are skewed input pages with many positions.
         IntArrayList[] partitionPositions = new IntArrayList[partitionFunction.partitionCount()];
         for (int i = 0; i < partitionPositions.length; i++) {
-            partitionPositions[i] = new IntArrayList(initialPartitionSize(page.getPositionCount() / partitionFunction.partitionCount()));
+            IntArrayList positions = new IntArrayList(initialPartitionSize(page.getPositionCount() / partitionFunction.partitionCount()));
+            if (replicateFirstRow) {
+                positions.add(0);
+            }
+            partitionPositions[i] = positions;
         }
         return partitionPositions;
     }
@@ -347,29 +481,6 @@ public class PagePartitioner
         return true;
     }
 
-    private void partitionBySingleRleValue(Page page, int position, Page partitionFunctionArgs, IntArrayList[] partitionPositions)
-    {
-        // copy all positions because all hash function args are the same for every position
-        if (nullChannel != -1 && page.getBlock(nullChannel).isNull(0)) {
-            verify(page.getBlock(nullChannel) instanceof RunLengthEncodedBlock, "null channel is not RunLengthEncodedBlock, found instead: %s", page.getBlock(nullChannel));
-            // all positions are null
-            int[] allPositions = integersInRange(position, page.getPositionCount());
-            for (IntList partitionPosition : partitionPositions) {
-                partitionPosition.addElements(position, allPositions);
-            }
-        }
-        else {
-            // extract rle page to prevent JIT profile pollution
-            Page rlePage = extractRlePage(partitionFunctionArgs);
-
-            int partition = partitionFunction.getPartition(rlePage, 0);
-            IntArrayList positions = partitionPositions[partition];
-            for (int i = position; i < page.getPositionCount(); i++) {
-                positions.add(i);
-            }
-        }
-    }
-
     private static Page extractRlePage(Page page)
     {
         Block[] valueBlocks = new Block[page.getChannelCount()];
@@ -377,27 +488,6 @@ public class PagePartitioner
             valueBlocks[channel] = ((RunLengthEncodedBlock) page.getBlock(channel)).getValue();
         }
         return new Page(valueBlocks);
-    }
-
-    private static int[] integersInRange(int start, int endExclusive)
-    {
-        int[] array = new int[endExclusive - start];
-        int current = start;
-        for (int i = 0; i < array.length; i++) {
-            array[i] = current++;
-        }
-        return array;
-    }
-
-    private void partitionGeneric(Page partitionFunctionArgs, int startPosition, Optional<Block> nullsBlock, IntArrayList[] partitionPositions)
-    {
-        // Skip null block checks if mayHaveNull reports that no positions will be null
-        if (nullsBlock.isPresent() && nullsBlock.get().mayHaveNull()) {
-            partitionNullablePositions(partitionFunctionArgs, startPosition, nullsBlock.get(), partitionPositions);
-        }
-        else {
-            partitionNotNullPositions(partitionFunctionArgs, startPosition, partitionPositions);
-        }
     }
 
     private void partitionNullablePositions(Page partitionFunctionArgs, int startPosition, Block nullsBlock, IntArrayList[] partitionPositions)
@@ -420,17 +510,6 @@ public class PagePartitioner
             int nonNullPosition = nonNullPositions[i];
             int partition = partitionFunction.getPartition(partitionFunctionArgs, nonNullPosition);
             partitionPositions[partition].add(nonNullPosition);
-        }
-    }
-
-    private void partitionNotNullPositions(Page partitionFunctionArgs, int startPosition, IntArrayList[] partitionPositions)
-    {
-        int length = partitionFunctionArgs.getPositionCount() - startPosition;
-        int[] partitionPerPosition = new int[length];
-        partitionFunction.getPartitions(partitionFunctionArgs, startPosition, length, partitionPerPosition);
-
-        for (int i = 0; i < length; i++) {
-            partitionPositions[partitionPerPosition[i]].add(i + startPosition);
         }
     }
 
@@ -477,13 +556,11 @@ public class PagePartitioner
         long outputSizeInBytes = 0;
         for (int partition = 0; partition < positionsAppenders.length; partition++) {
             PositionsAppenderPageBuilder partitionPageBuilder = positionsAppenders[partition];
-            if (partitionPageBuilder.requiresFlushBeforeFlattening(page)) {
-                Page pagePartition = partitionPageBuilder.build();
-                outputSizeInBytes += pagePartition.getSizeInBytes();
-                enqueuePage(pagePartition, partition);
+            if (partitionPageBuilder != null && partitionPageBuilder.requiresFlushBeforeFlattening(page)) {
+                outputSizeInBytes += flushPartition(partition);
             }
         }
-        return adjustFlushedOutputSizeWithEagerlyReportedBytes(outputSizeInBytes);
+        return outputSizeInBytes;
     }
 
     private long flushPositionsAppenders(boolean force)
@@ -492,13 +569,11 @@ public class PagePartitioner
         // add all full pages to output buffer
         for (int partition = 0; partition < positionsAppenders.length; partition++) {
             PositionsAppenderPageBuilder partitionPageBuilder = positionsAppenders[partition];
-            if (!partitionPageBuilder.isEmpty() && (force || partitionPageBuilder.isFull())) {
-                Page pagePartition = partitionPageBuilder.build();
-                outputSizeInBytes += pagePartition.getSizeInBytes();
-                enqueuePage(pagePartition, partition);
+            if (partitionPageBuilder != null && !partitionPageBuilder.isEmpty() && (force || partitionPageBuilder.isFull())) {
+                outputSizeInBytes += flushPartition(partition);
             }
         }
-        return adjustFlushedOutputSizeWithEagerlyReportedBytes(outputSizeInBytes);
+        return outputSizeInBytes;
     }
 
     private void enqueuePage(Page pagePartition, int partition)
@@ -510,7 +585,9 @@ public class PagePartitioner
     {
         long retainedSizeInBytes = 0;
         for (PositionsAppenderPageBuilder pageBuilder : positionsAppenders) {
-            retainedSizeInBytes += pageBuilder.getRetainedSizeInBytes();
+            if (pageBuilder != null) {
+                retainedSizeInBytes += pageBuilder.getRetainedSizeInBytes();
+            }
         }
         retainedSizeInBytes += serializer.getRetainedSizeInBytes();
         memoryContext.setBytes(retainedSizeInBytes);

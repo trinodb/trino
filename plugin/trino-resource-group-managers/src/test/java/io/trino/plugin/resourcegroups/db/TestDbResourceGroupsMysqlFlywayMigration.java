@@ -13,17 +13,13 @@
  */
 package io.trino.plugin.resourcegroups.db;
 
-import org.testcontainers.containers.JdbcDatabaseContainer;
-import org.testcontainers.mysql.MySQLContainer;
+import static io.trino.plugin.resourcegroups.db.TestingResourceGroupsDatabase.DatabaseType.MYSQL;
 
 public class TestDbResourceGroupsMysqlFlywayMigration
         extends BaseTestDbResourceGroupsFlywayMigration
 {
-    @Override
-    protected final JdbcDatabaseContainer<?> startContainer()
+    public TestDbResourceGroupsMysqlFlywayMigration()
     {
-        JdbcDatabaseContainer<?> container = new MySQLContainer("mysql:8.0.36");
-        container.start();
-        return container;
+        super(MYSQL);
     }
 }

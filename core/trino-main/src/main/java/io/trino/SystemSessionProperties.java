@@ -220,10 +220,12 @@ public final class SystemSessionProperties
     public static final String USE_COST_BASED_PARTITIONING = "use_cost_based_partitioning";
     public static final String PUSH_FILTER_INTO_VALUES_MAX_ROW_COUNT = "push_filter_into_values_max_row_count";
     public static final String FORCE_SPILLING_JOIN = "force_spilling_join";
+    public static final String JOIN_SHORT_CIRCUIT_ENABLED = "join_short_circuit_enabled";
     public static final String PAGE_PARTITIONING_BUFFER_POOL_SIZE = "page_partitioning_buffer_pool_size";
     public static final String IDLE_WRITER_MIN_DATA_SIZE_THRESHOLD = "idle_writer_min_data_size_threshold";
     public static final String CLOSE_IDLE_WRITERS_TRIGGER_DURATION = "close_idle_writers_trigger_duration";
     public static final String COLUMNAR_FILTER_EVALUATION_ENABLED = "columnar_filter_evaluation_enabled";
+    public static final String COLUMNAR_PROJECTION_ENABLED = "columnar_projection_enabled";
     public static final String ADAPTIVE_FILTER_REORDERING_ENABLED = "adaptive_filter_reordering_enabled";
     public static final String SPOOLING_ENABLED = "spooling_enabled";
     public static final String DEBUG_ADAPTIVE_PLANNER = "debug_adaptive_planner";
@@ -1140,9 +1142,19 @@ public final class SystemSessionProperties
                         featuresConfig.isForceSpillingJoin(),
                         false),
                 booleanProperty(
+                        JOIN_SHORT_CIRCUIT_ENABLED,
+                        "Stop reading one side of a join once the other side turns out to be empty",
+                        featuresConfig.isJoinShortCircuitEnabled(),
+                        true),
+                booleanProperty(
                         COLUMNAR_FILTER_EVALUATION_ENABLED,
                         "Enables columnar evaluation of filters",
                         featuresConfig.isColumnarFilterEvaluationEnabled(),
+                        false),
+                booleanProperty(
+                        COLUMNAR_PROJECTION_ENABLED,
+                        "Enables columnar evaluation of projections",
+                        featuresConfig.isColumnarProjectionEnabled(),
                         false),
                 booleanProperty(
                         ADAPTIVE_FILTER_REORDERING_ENABLED,
@@ -1525,13 +1537,6 @@ public final class SystemSessionProperties
 
     public static boolean isDistributedSortEnabled(Session session)
     {
-        if (getRetryPolicy(session) == RetryPolicy.TASK) {
-            // distributed sort requires all stages of the query to run concurrently, which
-            // task-level retries do not guarantee (stages may run independently). Query-level
-            // retries re-run the whole query with pipelined execution, so they are compatible.
-            return false;
-        }
-
         return session.getSystemProperty(DISTRIBUTED_SORT, Boolean.class);
     }
 
@@ -2065,6 +2070,11 @@ public final class SystemSessionProperties
         return session.getSystemProperty(FORCE_SPILLING_JOIN, Boolean.class);
     }
 
+    public static boolean isJoinShortCircuitEnabled(Session session)
+    {
+        return session.getSystemProperty(JOIN_SHORT_CIRCUIT_ENABLED, Boolean.class);
+    }
+
     public static int getPagePartitioningBufferPoolSize(Session session)
     {
         return session.getSystemProperty(PAGE_PARTITIONING_BUFFER_POOL_SIZE, Integer.class);
@@ -2083,6 +2093,11 @@ public final class SystemSessionProperties
     public static boolean isColumnarFilterEvaluationEnabled(Session session)
     {
         return session.getSystemProperty(COLUMNAR_FILTER_EVALUATION_ENABLED, Boolean.class);
+    }
+
+    public static boolean isColumnarProjectionEnabled(Session session)
+    {
+        return session.getSystemProperty(COLUMNAR_PROJECTION_ENABLED, Boolean.class);
     }
 
     public static boolean isAdaptiveFilterReorderingEnabled(Session session)

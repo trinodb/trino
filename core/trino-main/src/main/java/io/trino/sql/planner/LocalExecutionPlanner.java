@@ -318,6 +318,7 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Range.closedOpen;
 import static com.google.common.collect.Sets.difference;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.trino.SystemSessionProperties.getAdaptivePartialAggregationUniqueRowsRatioThreshold;
 import static io.trino.SystemSessionProperties.getAggregationOperatorUnspillMemoryLimit;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
@@ -325,6 +326,7 @@ import static io.trino.SystemSessionProperties.getDynamicRowFilterSelectivityThr
 import static io.trino.SystemSessionProperties.getFilterAndProjectMinOutputPageRowCount;
 import static io.trino.SystemSessionProperties.getFilterAndProjectMinOutputPageSize;
 import static io.trino.SystemSessionProperties.getPagePartitioningBufferPoolSize;
+import static io.trino.SystemSessionProperties.getRetryPolicy;
 import static io.trino.SystemSessionProperties.getSkewedPartitionMinDataProcessedRebalanceThreshold;
 import static io.trino.SystemSessionProperties.getTaskConcurrency;
 import static io.trino.SystemSessionProperties.getTaskMaxWriterCount;
@@ -333,8 +335,10 @@ import static io.trino.SystemSessionProperties.getWriterScalingMinDataProcessed;
 import static io.trino.SystemSessionProperties.isAdaptiveFilterReorderingEnabled;
 import static io.trino.SystemSessionProperties.isAdaptivePartialAggregationEnabled;
 import static io.trino.SystemSessionProperties.isColumnarFilterEvaluationEnabled;
+import static io.trino.SystemSessionProperties.isColumnarProjectionEnabled;
 import static io.trino.SystemSessionProperties.isEnableDynamicRowFiltering;
 import static io.trino.SystemSessionProperties.isForceSpillingOperator;
+import static io.trino.SystemSessionProperties.isJoinShortCircuitEnabled;
 import static io.trino.SystemSessionProperties.isSpillEnabled;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
@@ -344,6 +348,7 @@ import static io.trino.operator.HashArraySizeSupplier.incrementalLoadFactorHashA
 import static io.trino.operator.OperatorFactories.join;
 import static io.trino.operator.OperatorFactories.spillingJoin;
 import static io.trino.operator.RetryPolicy.NONE;
+import static io.trino.operator.RetryPolicy.TASK;
 import static io.trino.operator.TableWriterOperator.FRAGMENT_CHANNEL;
 import static io.trino.operator.TableWriterOperator.ROW_COUNT_CHANNEL;
 import static io.trino.operator.TableWriterOperator.STATS_START_CHANNEL;
@@ -1086,7 +1091,7 @@ public class LocalExecutionPlanner
                     1000,
                     maxPartialTopNMemorySize,
                     hashStrategyCompiler,
-                    orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrder),
+                    orderingCompiler.compilePageOrdering(sortTypes, sortChannels, sortOrder),
                     blockTypeOperators);
 
             return new PhysicalOperation(operatorFactory, makeLayout(node), source);
@@ -1582,7 +1587,7 @@ public class LocalExecutionPlanner
             }
 
             // compile expression using input layout and input types
-            return pageFunctionCompiler.compileProjection(rewritten, inputLayout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty());
+            return pageFunctionCompiler.compileProjection(rewritten, inputLayout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty(), isColumnarProjectionEnabled(session));
         }
 
         private ValueAccessors preparePhysicalValuePointers(
@@ -1728,7 +1733,7 @@ public class LocalExecutionPlanner
             }
 
             // compile expression using input layout and input types
-            return pageFunctionCompiler.compileProjection(argument, inputLayout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty());
+            return pageFunctionCompiler.compileProjection(argument, inputLayout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty(), isColumnarProjectionEnabled(session));
         }
 
         @Override
@@ -1854,7 +1859,7 @@ public class LocalExecutionPlanner
                     node.getId(),
                     source.getTypes(),
                     (int) node.getCount(),
-                    orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrders));
+                    orderingCompiler.compilePageOrdering(sortTypes, sortChannels, sortOrders));
 
             return new PhysicalOperation(operator, source.getLayout(), source);
         }
@@ -2108,6 +2113,7 @@ public class LocalExecutionPlanner
             try {
                 boolean columnarFilterEvaluationEnabled = isColumnarFilterEvaluationEnabled(session);
                 boolean filterReorderingEnabled = isAdaptiveFilterReorderingEnabled(session);
+                boolean columnarProjectionEnabled = isColumnarProjectionEnabled(session);
                 Optional<DynamicPageFilter> dynamicPageFilterFactory = Optional.empty();
                 if (dynamicFilter != DynamicFilter.EMPTY && isEnableDynamicRowFiltering(session)) {
                     dynamicPageFilterFactory = Optional.of(new DynamicPageFilter(
@@ -2122,6 +2128,7 @@ public class LocalExecutionPlanner
                         getCharVarcharCoercion(session),
                         columnarFilterEvaluationEnabled,
                         filterReorderingEnabled,
+                        columnarProjectionEnabled,
                         staticFilters,
                         dynamicPageFilterFactory,
                         projections,
@@ -2491,6 +2498,7 @@ public class LocalExecutionPlanner
             indexLookupSourceFactory.setTaskContext(context.taskContext);
             JoinBridgeManager<LookupSourceFactory> lookupSourceFactoryManager = new JoinBridgeManager<>(
                     false,
+                    false,
                     indexLookupSourceFactory,
                     indexLookupSourceFactory.getOutputTypes());
 
@@ -2511,6 +2519,7 @@ public class LocalExecutionPlanner
             lookupJoinOperatorFactory = switch (node.getType()) {
                 case INNER -> spillingJoin(
                         JoinOperatorType.innerJoin(false, false),
+                        false,
                         context.getNextOperatorId(),
                         node.getId(),
                         lookupSourceFactoryManager,
@@ -2522,6 +2531,7 @@ public class LocalExecutionPlanner
                         hashCompiler);
                 case SOURCE_OUTER -> spillingJoin(
                         JoinOperatorType.probeOuterJoin(false),
+                        false,
                         context.getNextOperatorId(),
                         node.getId(),
                         lookupSourceFactoryManager,
@@ -2665,26 +2675,26 @@ public class LocalExecutionPlanner
         {
             CatalogSchemaFunctionName functionName = call.function().name();
             if (functionName.equals(builtinFunctionName(ST_CONTAINS))) {
-                if (probeFirst) {
-                    return (buildGeometry, probeGeometry, _) -> probeGeometry.contains(buildGeometry);
-                }
-                return (buildGeometry, probeGeometry, _) -> buildGeometry.contains(probeGeometry);
+                return probeFirst ? SpatialPredicate.BUILD_WITHIN_PROBE : SpatialPredicate.BUILD_CONTAINS_PROBE;
             }
             if (functionName.equals(builtinFunctionName(ST_WITHIN))) {
-                if (probeFirst) {
-                    return (buildGeometry, probeGeometry, _) -> probeGeometry.within(buildGeometry);
-                }
-                return (buildGeometry, probeGeometry, _) -> buildGeometry.within(probeGeometry);
+                return probeFirst ? SpatialPredicate.BUILD_CONTAINS_PROBE : SpatialPredicate.BUILD_WITHIN_PROBE;
             }
             if (functionName.equals(builtinFunctionName(ST_INTERSECTS))) {
-                return (buildGeometry, probeGeometry, _) -> buildGeometry.intersects(probeGeometry);
+                return SpatialPredicate.INTERSECTS;
             }
             if (functionName.equals(builtinFunctionName(ST_DISTANCE))) {
                 if (comparisonOperator.orElseThrow() == LESS_THAN) {
-                    return (buildGeometry, probeGeometry, radius) -> buildGeometry.distance(probeGeometry) < radius.orElseThrow();
+                    if (probeFirst) {
+                        return SpatialPredicate.DISTANCE_FROM_PROBE_LESS_THAN;
+                    }
+                    return SpatialPredicate.DISTANCE_FROM_BUILD_LESS_THAN;
                 }
                 if (comparisonOperator.get() == LESS_THAN_OR_EQUAL) {
-                    return (buildGeometry, probeGeometry, radius) -> buildGeometry.distance(probeGeometry) <= radius.orElseThrow();
+                    if (probeFirst) {
+                        return SpatialPredicate.DISTANCE_FROM_PROBE_LESS_THAN_OR_EQUAL;
+                    }
+                    return SpatialPredicate.DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL;
                 }
                 throw new UnsupportedOperationException("Unsupported comparison operator: " + comparisonOperator.get());
             }
@@ -2707,6 +2717,7 @@ public class LocalExecutionPlanner
 
             JoinBridgeManager<NestedLoopJoinBridge> nestedLoopJoinBridgeManager = new JoinBridgeManager<>(
                     false,
+                    isJoinShortCircuitEnabled(session),
                     new NestedLoopJoinPagesSupplier(),
                     buildSource.getTypes());
             NestedLoopBuildOperatorFactory nestedLoopBuildOperatorFactory = new NestedLoopBuildOperatorFactory(
@@ -2728,6 +2739,7 @@ public class LocalExecutionPlanner
                         partitioned,
                         buildContext.getDriverInstanceCount().orElse(1) == 1,
                         buildSource);
+                abandonDynamicFilterWhenBuildNotNeeded(localDynamicFilter.get(), partitioned, nestedLoopJoinBridgeManager);
             }
 
             context.addDriverFactory(
@@ -2746,7 +2758,16 @@ public class LocalExecutionPlanner
             List<Integer> probeChannels = getChannelsForSymbols(node.getLeftOutputSymbols(), probeSource.getLayout());
             List<Integer> buildChannels = getChannelsForSymbols(node.getRightOutputSymbols(), buildSource.getLayout());
 
-            OperatorFactory operatorFactory = new NestedLoopJoinOperatorFactory(context.getNextOperatorId(), node.getId(), nestedLoopJoinBridgeManager, probeChannels, buildChannels);
+            OperatorFactory operatorFactory = new NestedLoopJoinOperatorFactory(
+                    context.getNextOperatorId(),
+                    node.getId(),
+                    nestedLoopJoinBridgeManager,
+                    probeChannels,
+                    buildChannels,
+                    isJoinShortCircuitEnabled(session),
+                    // Wait for build side to be collected before local dynamic filters are consumed by table scan.
+                    // Without the short-circuit, there is no benefit from reading the probe early.
+                    !localDynamicFilters.isEmpty() || !isJoinShortCircuitEnabled(session));
             return new PhysicalOperation(operatorFactory, outputMappings.buildOrThrow(), probeSource);
         }
 
@@ -2758,7 +2779,7 @@ public class LocalExecutionPlanner
                 Symbol buildSymbol,
                 Optional<Symbol> radiusSymbol,
                 OptionalDouble constantRadius,
-                SpatialPredicate spatialRelationshipTest,
+                SpatialPredicate spatialPredicate,
                 Optional<Expression> joinFilter,
                 LocalExecutionPlanContext context)
         {
@@ -2773,7 +2794,7 @@ public class LocalExecutionPlanner
                     radiusSymbol,
                     constantRadius,
                     probeSource.getLayout(),
-                    spatialRelationshipTest,
+                    spatialPredicate,
                     joinFilter,
                     context);
 
@@ -2827,7 +2848,7 @@ public class LocalExecutionPlanner
                 Optional<Symbol> radiusSymbol,
                 OptionalDouble constantRadius,
                 Map<Symbol, Integer> probeLayout,
-                SpatialPredicate spatialRelationshipTest,
+                SpatialPredicate spatialPredicate,
                 Optional<Expression> joinFilter,
                 LocalExecutionPlanContext context)
         {
@@ -2839,7 +2860,7 @@ public class LocalExecutionPlanner
             Map<Symbol, Integer> buildLayout = buildSource.getLayout();
             List<Integer> buildOutputChannels = ImmutableList.copyOf(getChannelsForSymbols(buildOutputSymbols, buildLayout));
             Function<Symbol, OptionalInt> buildChannelGetter = channelGetter(buildSource);
-            OptionalInt buildChannel = buildChannelGetter.apply(buildSymbol);
+            int geometryChannel = buildChannelGetter.apply(buildSymbol).orElseThrow();
             OptionalInt radiusChannel = radiusSymbol.map(buildChannelGetter)
                     .orElse(OptionalInt.empty());
 
@@ -2853,16 +2874,23 @@ public class LocalExecutionPlanner
                     .map(buildChannelGetter)
                     .orElse(OptionalInt.empty());
 
+            boolean filterReadsGeometry = joinFilter.map(SymbolsExtractor::extractUnique).orElse(ImmutableSet.of()).stream()
+                    .filter(buildLayout::containsKey)
+                    .map(buildLayout::get)
+                    .anyMatch(channel -> channel == geometryChannel);
+            boolean discardGeometryBlocks = !buildOutputChannels.contains(geometryChannel) && !filterReadsGeometry;
+
             SpatialIndexBuilderOperatorFactory builderOperatorFactory = new SpatialIndexBuilderOperatorFactory(
                     buildContext.getNextOperatorId(),
                     node.getId(),
                     buildSource.getTypes(),
                     buildOutputChannels,
-                    buildChannel.orElseThrow(),
+                    geometryChannel,
+                    discardGeometryBlocks,
                     radiusChannel,
                     constantRadius,
                     partitionChannel,
-                    spatialRelationshipTest,
+                    spatialPredicate,
                     node.getKdbTree(),
                     filterFunctionFactory,
                     10_000,
@@ -2974,6 +3002,7 @@ public class LocalExecutionPlanner
             if (useSpillingJoinOperator(spillEnabled, session)) {
                 JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = new JoinBridgeManager<>(
                         buildOuter,
+                        isJoinShortCircuitEnabled(session),
                         new PartitionedLookupSourceFactory(
                                 buildTypes,
                                 buildOutputTypes,
@@ -2984,6 +3013,8 @@ public class LocalExecutionPlanner
                                 buildOuter,
                                 hashCompiler),
                         buildOutputTypes);
+
+                localDynamicFilter.ifPresent(filter -> abandonDynamicFilterWhenBuildNotNeeded(filter, partitioned, lookupSourceFactory));
 
                 OperatorFactory hashBuilderOperatorFactory = new HashBuilderOperatorFactory(
                         buildContext.getNextOperatorId(),
@@ -3012,6 +3043,7 @@ public class LocalExecutionPlanner
                 JoinOperatorType joinType = JoinOperatorType.ofJoinNodeType(node.getType(), outputSingleMatch, waitForBuild);
                 operator = spillingJoin(
                         joinType,
+                        isJoinShortCircuitEnabled(session),
                         context.getNextOperatorId(),
                         node.getId(),
                         lookupSourceFactory,
@@ -3025,6 +3057,7 @@ public class LocalExecutionPlanner
             else {
                 JoinBridgeManager<io.trino.operator.join.nonspilling.PartitionedLookupSourceFactory> lookupSourceFactory = new JoinBridgeManager<>(
                         buildOuter,
+                        isJoinShortCircuitEnabled(session),
                         new io.trino.operator.join.nonspilling.PartitionedLookupSourceFactory(
                                 buildTypes,
                                 buildOutputTypes,
@@ -3035,6 +3068,8 @@ public class LocalExecutionPlanner
                                 buildOuter,
                                 hashCompiler),
                         buildOutputTypes);
+
+                localDynamicFilter.ifPresent(filter -> abandonDynamicFilterWhenBuildNotNeeded(filter, partitioned, lookupSourceFactory));
 
                 OperatorFactory hashBuilderOperatorFactory = new HashBuilderOperator.HashBuilderOperatorFactory(
                         buildContext.getNextOperatorId(),
@@ -3061,13 +3096,15 @@ public class LocalExecutionPlanner
                 JoinOperatorType joinType = JoinOperatorType.ofJoinNodeType(node.getType(), outputSingleMatch, waitForBuild);
                 operator = join(
                         joinType,
+                        isJoinShortCircuitEnabled(session),
                         context.getNextOperatorId(),
                         node.getId(),
                         lookupSourceFactory,
                         node.getFilter().isPresent(),
                         probeTypes,
                         probeJoinChannels,
-                        Optional.of(probeOutputChannels));
+                        Optional.of(probeOutputChannels),
+                        hashCompiler);
             }
 
             ImmutableMap.Builder<Symbol, Integer> outputMappings = ImmutableMap.builder();
@@ -3161,6 +3198,17 @@ public class LocalExecutionPlanner
         private DataSize multipleIf(DataSize value, int multiplier, boolean shouldMultiply)
         {
             return shouldMultiply ? DataSize.ofBytes(value.toBytes() * multiplier) : value;
+        }
+
+        private void abandonDynamicFilterWhenBuildNotNeeded(LocalDynamicFilterConsumer dynamicFilter, boolean partitioned, JoinBridgeManager<?> joinBridgeManager)
+        {
+            // A partitioned dynamic filter needs the domain of every task. When the build of this task stops early,
+            // because the probe finished, this task reads no more probe rows, so it contributes no values. A retried
+            // task could read probe rows again, but with task retries the filters are collected by the build source.
+            if (partitioned && joinBridgeManager.isBuildNotNeededAfterProbe()) {
+                verify(getRetryPolicy(session) != TASK, "Join collects dynamic filters with task retries");
+                joinBridgeManager.whenDestroyed().addListener(dynamicFilter::abandonCollection, directExecutor());
+            }
         }
 
         private Optional<LocalDynamicFilterConsumer> createDynamicFilter(

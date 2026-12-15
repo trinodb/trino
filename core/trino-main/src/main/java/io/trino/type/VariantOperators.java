@@ -340,11 +340,7 @@ public final class VariantOperators
         @SqlType(StandardTypes.VARIANT)
         public static Variant castFromTimestamp(@LiteralParameter("p") long precision, @SqlType("timestamp(p)") LongTimestamp timestamp)
         {
-            long nanosFromMicros = multiplyExact(timestamp.getEpochMicros(), 1_000L);
-            long extraNanos = timestamp.getPicosOfMicro() / 1_000; // 1000 ps = 1 ns
-            long nanos = Math.addExact(nanosFromMicros, extraNanos);
-
-            return Variant.ofTimestampNanosNtz(nanos);
+            return VariantUtil.fromLongTimestamp(timestamp);
         }
     }
 
@@ -385,19 +381,9 @@ public final class VariantOperators
 
         @LiteralParameters("p")
         @SqlType(StandardTypes.VARIANT)
-        public static Variant castFromTimestampWithTimeZone(@LiteralParameter("p") long precision, @SqlType("timestamp(p) with time zone") LongTimestampWithTimeZone timestamp)
+        public static Variant castFromTimestampWithTimeZone(@LiteralParameter("p") int precision, @SqlType("timestamp(p) with time zone") LongTimestampWithTimeZone timestamp)
         {
-            if (precision <= 6) {
-                long millisFromMillis = multiplyExact(timestamp.getEpochMillis(), 1000L);
-                int extraMillis = timestamp.getPicosOfMilli() / 1_000_000;
-                long epochMicros = Math.addExact(millisFromMillis, extraMillis);
-                return Variant.ofTimestampMicrosUtc(epochMicros);
-            }
-
-            long nanosFromMillis = multiplyExact(timestamp.getEpochMillis(), 1_000_000L);
-            int extraNanos = timestamp.getPicosOfMilli() / 1_000;
-            long nanos = Math.addExact(nanosFromMillis, extraNanos);
-            return Variant.ofTimestampNanosUtc(nanos);
+            return VariantUtil.fromLongTimestampWithTimeZone(precision, timestamp);
         }
     }
 }

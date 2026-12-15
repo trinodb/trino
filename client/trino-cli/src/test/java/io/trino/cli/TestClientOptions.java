@@ -14,6 +14,7 @@
 package io.trino.cli;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.net.HostAndPort;
 import io.airlift.units.Duration;
 import io.trino.cli.ClientOptions.ClientResourceEstimate;
@@ -277,6 +278,8 @@ public class TestClientOptions
         assertThat(options.resourceEstimates).isEqualTo(ImmutableList.of(
                 new ClientResourceEstimate("resource1", "1B"),
                 new ClientResourceEstimate("resource2", "2.2h")));
+        assertThat(options.toClientSession(options.getTrinoUri()).getResourceEstimates())
+                .isEqualTo(ImmutableMap.of("resource1", "1B", "resource2", "2.2h"));
     }
 
     @Test
@@ -357,6 +360,13 @@ public class TestClientOptions
 
         ClientSession session = options.toClientSession(options.getTrinoUri());
         assertThat(session.isCompressionDisabled()).isTrue();
+    }
+
+    @Test
+    public void testLegacySendCredentialsOnAllRequests()
+    {
+        assertThat(createConsole().clientOptions.getTrinoUri().isLegacySendCredentialsOnAllRequests()).isFalse();
+        assertThat(createConsole("trino://localhost:8080?legacySendCredentialsOnAllRequests=true").clientOptions.getTrinoUri().isLegacySendCredentialsOnAllRequests()).isTrue();
     }
 
     @Test

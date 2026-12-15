@@ -25,9 +25,10 @@ public final class HadoopTestUtils
      *     <li><a href="https://github.com/trinodb/trino/issues/7535">#7535</a></li>
      *     <li><a href="https://github.com/trinodb/trino/issues/4936">#4936</a></li>
      *     <li><a href="https://github.com/trinodb/trino/issues/5427">#5427</a></li>
+     *     <li><a href="https://github.com/trinodb/trino/issues/32649">#32649</a></li>
      * </ol>
      */
-    public static final String RETRYABLE_FAILURES_ISSUES = "https://github.com/trinodb/trino/issues?q=is%3Aissue+issue%3A+4936+5427";
+    public static final String RETRYABLE_FAILURES_ISSUES = "https://github.com/trinodb/trino/issues?q=is%3Aissue+issue%3A+4936+5427+32649";
     @Language("RegExp")
     public static final String RETRYABLE_FAILURES_MATCH =
             // "Error committing write to Hive" is present depending on when the exception is thrown.
@@ -37,7 +38,7 @@ public final class HadoopTestUtils
                     "|could only be written to 0 of the 1 minReplication" +
                     // "Error while processing statement: FAILED: Execution Error, return code 1 from org.apache.hadoop.hive.ql.exec.mr.MapRedTask. Error caching map.xml: java.nio.channels.ClosedByInterruptException"
                     "|return code [12] from \\Qorg.apache.hadoop.hive.ql.exec.mr.MapRedTask\\E" +
-                    // HiveServer2 occasionally closes a fresh JDBC connection during the SASL handshake
-                    "|Could not establish connection to jdbc:hive2://hadoop-master:10000" +
+                    // HiveServer2 occasionally closes a fresh JDBC connection before answering OpenSession
+                    "|Could not establish connection to jdbc:hive2://" +
                     ")";
 }

@@ -64,12 +64,13 @@ public class MariaDbEnvironment
                 .withDatabaseName("test")
                 .withUsername("test")
                 .withPassword("test")
+                .withUrlParam("sslMode", "disable")
                 .withCommand("--character-set-server", "utf8mb4", "--explicit-defaults-for-timestamp=1");
         mariadb.start();
 
         // Grant privileges to the test user
         try (Connection connection = DriverManager.getConnection(
-                format("jdbc:mariadb://%s:%s", mariadb.getHost(), mariadb.getMappedPort(MARIADB_PORT)),
+                format("jdbc:mariadb://%s:%s?sslMode=disable", mariadb.getHost(), mariadb.getMappedPort(MARIADB_PORT)),
                 "root",
                 mariadb.getPassword());
                 Statement statement = connection.createStatement()) {
@@ -83,7 +84,7 @@ public class MariaDbEnvironment
                 .withNetwork(network)
                 .withCatalog("mariadb", Map.of(
                         "connector.name", "mariadb",
-                        "connection-url", "jdbc:mariadb://mariadb:3306",
+                        "connection-url", "jdbc:mariadb://mariadb:3306?sslMode=disable",
                         "connection-user", "test",
                         "connection-password", "test"))
                 .build();

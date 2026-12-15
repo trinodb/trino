@@ -65,6 +65,7 @@ import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.collect.Sets.union;
 import static io.trino.plugin.deltalake.DeltaLakeCdfPageSink.CHANGE_DATA_FOLDER_NAME;
 import static io.trino.plugin.deltalake.DeltaLakeMetadata.CHANGE_DATA_FEED_COLUMN_NAMES;
@@ -518,7 +519,7 @@ public class TestDeltaLakeConnectorTest
         testDropPartitionColumn(ColumnMappingMode.NAME);
     }
 
-    public void testDropPartitionColumn(ColumnMappingMode mode)
+    private void testDropPartitionColumn(ColumnMappingMode mode)
     {
         String tableName = "test_drop_partition_column_" + randomNameSuffix();
         assertUpdate("CREATE TABLE " + tableName + "(data int, part int) WITH (partitioned_by = ARRAY['part'], column_mapping_mode = '" + mode + "')");
@@ -1859,6 +1860,19 @@ public class TestDeltaLakeConnectorTest
     }
 
     @Test
+    public void testEnableChangeDataFeedOnTableFeaturesProtocol()
+    {
+        try (TestTable table = newTrinoTable("test_cdf_table_features", "(x int) WITH (deletion_vectors_enabled = true)")) {
+            assertThat(getTableProperties(table.getName())).doesNotContainKey("delta.feature.changeDataFeed");
+
+            assertUpdate("ALTER TABLE " + table.getName() + " SET PROPERTIES change_data_feed_enabled = true");
+            assertThat(getTableProperties(table.getName()))
+                    .containsEntry("delta.minWriterVersion", "7")
+                    .containsEntry("delta.feature.changeDataFeed", "supported");
+        }
+    }
+
+    @Test
     public void testChangeDataFeedWithDeletionVectors()
     {
         try (TestTable table = newTrinoTable(
@@ -1963,7 +1977,7 @@ public class TestDeltaLakeConnectorTest
         testCreateTableWithColumnMappingMode(ColumnMappingMode.NONE);
     }
 
-    public void testCreateTableWithColumnMappingMode(ColumnMappingMode mode)
+    private void testCreateTableWithColumnMappingMode(ColumnMappingMode mode)
     {
         testCreateTableColumnMappingMode(mode, tableName -> {
             assertUpdate("CREATE TABLE " + tableName + "(a_int integer, a_row row(x integer)) WITH (column_mapping_mode='" + mode + "')");
@@ -2810,7 +2824,7 @@ public class TestDeltaLakeConnectorTest
         testTableOperationWithChangeInColumnMappingMode("name");
     }
 
-    public void testTableOperationWithChangeInColumnMappingMode(String columnMappingMode)
+    private void testTableOperationWithChangeInColumnMappingMode(String columnMappingMode)
     {
         try (TestTable table = newTrinoTable(
                 "create_or_replace_with_change_column_mapping_",
@@ -4011,13 +4025,30 @@ public class TestDeltaLakeConnectorTest
     }
 
     @Test
+    public void testTableChangesReportsMemoryUsage()
+    {
+        try (TestTable table = newTrinoTable("test_table_changes_memory_", "(id integer, value varchar) WITH (change_data_feed_enabled = true)")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 'a'), (2, 'b')", 2);
+            assertQueryStats(
+                    getSession(),
+                    "SELECT * FROM TABLE(system.table_changes(CURRENT_SCHEMA, '" + table.getName() + "'))",
+                    queryStats -> assertThat(queryStats.getOperatorSummaries().stream()
+                            .filter(summary -> summary.getOperatorType().equals("LeafTableFunctionOperator"))
+                            .collect(onlyElement())
+                            .getPeakUserMemoryReservation().toBytes())
+                            .isGreaterThan(0),
+                    _ -> {});
+        }
+    }
+
+    @Test
     public void testTableWithTrailingSlashLocation()
     {
         testTableWithTrailingSlashLocation(true);
         testTableWithTrailingSlashLocation(false);
     }
 
-    public void testTableWithTrailingSlashLocation(boolean partitioned)
+    private void testTableWithTrailingSlashLocation(boolean partitioned)
     {
         String tableName = "test_table_with_trailing_slash_location_" + randomNameSuffix();
         String location = format("s3://%s/%s/", bucketName, tableName);
@@ -4682,12 +4713,16 @@ public class TestDeltaLakeConnectorTest
 
             assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN ts TIMESTAMP");
 
-            // CDF is enabled in this table. 'delta.feature.changeDataFeed' must be added when updating the table to versions supporting table features
+            // Features implied by writer version 4 must be added when updating the table to versions supporting table features
             assertThat(getTableProperties(table.getName()))
                     .containsExactlyInAnyOrderEntriesOf(ImmutableMap.<String, String>builder()
                             .put("delta.enableChangeDataFeed", "true")
                             .put("delta.enableDeletionVectors", "false")
+                            .put("delta.feature.appendOnly", "supported")
+                            .put("delta.feature.invariants", "supported")
+                            .put("delta.feature.checkConstraints", "supported")
                             .put("delta.feature.changeDataFeed", "supported")
+                            .put("delta.feature.generatedColumns", "supported")
                             .put("delta.feature.timestampNtz", "supported")
                             .put("delta.minReaderVersion", "3")
                             .put("delta.minWriterVersion", "7")
@@ -5761,7 +5796,7 @@ public class TestDeltaLakeConnectorTest
 
         // precision 0
         DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-        assertQuery("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timeAfterInsert.plusSeconds(1).format(formatter) + "'", "VALUES (1, 'aa'), (2, 'bb'), (3, 'bb')");
+        assertQuery("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timeAfterInsert.plusSeconds(1).withZoneSameInstant(getSession().getTimeZoneKey().getZoneId()).format(formatter) + "'", "VALUES (1, 'aa'), (2, 'bb'), (3, 'bb')");
 
         // precision 10
         String timestampWithPrecision10 = timeAfterInsert.plusSeconds(1).format(formatter) + "." + "0".repeat(10) + " UTC";
@@ -5803,6 +5838,35 @@ public class TestDeltaLakeConnectorTest
     }
 
     @Test
+    public void testMissingFieldNameInRowType()
+    {
+        String tableName = "test_missing_field_name_" + randomNameSuffix();
+
+        // Unnamed row field
+        assertQueryFails(
+                "CREATE TABLE " + tableName + "(col row(int))",
+                "\\QRow type field does not have a name: row(integer)");
+
+        // Unnamed field nested inside array, map and row types
+        assertQueryFails(
+                "CREATE TABLE " + tableName + "(col array(row(int)))",
+                "\\QRow type field does not have a name: row(integer)");
+        assertQueryFails(
+                "CREATE TABLE " + tableName + "(col map(int, row(int)))",
+                "\\QRow type field does not have a name: row(integer)");
+        assertQueryFails(
+                "CREATE TABLE " + tableName + "(col row(a row(int)))",
+                "\\QRow type field does not have a name: row(integer)");
+
+        // Add an unnamed row field
+        try (TestTable table = newTrinoTable("test_missing_field_name_add_column_", "(id int)")) {
+            assertQueryFails(
+                    "ALTER TABLE " + table.getName() + " ADD COLUMN c3 row(int)",
+                    "\\QRow type field does not have a name: row(integer)");
+        }
+    }
+
+    @Test
     public void testDuplicatedFieldNames()
     {
         String tableName = "test_duplicated_field_names" + randomNameSuffix();
@@ -5820,7 +5884,7 @@ public class TestDeltaLakeConnectorTest
         assertQueryFails("CREATE TABLE " + tableName + " AS SELECT cast(NULL AS row(a row(x int, \"X\" int))) col", "Field name 'x' specified more than once");
 
         try (TestTable table = newTrinoTable("test_duplicated_field_names_", "(id int)")) {
-            assertQueryFails("ALTER TABLE " + table.getName() + " ADD COLUMN col row(x int, \"X\" int)", ".* Field name 'x' specified more than once");
+            assertQueryFails("ALTER TABLE " + table.getName() + " ADD COLUMN col row(x int, \"X\" int)", "Field name 'x' specified more than once");
 
             assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN col row(\"X\" int)");
             assertQueryFails("ALTER TABLE " + table.getName() + " ADD COLUMN col.x int", "line 1:1: Field 'x' already exists");

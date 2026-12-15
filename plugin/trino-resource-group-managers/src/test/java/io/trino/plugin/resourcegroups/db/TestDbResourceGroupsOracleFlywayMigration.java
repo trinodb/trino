@@ -13,71 +13,13 @@
  */
 package io.trino.plugin.resourcegroups.db;
 
-import org.jdbi.v3.core.Handle;
-import org.testcontainers.containers.JdbcDatabaseContainer;
-import org.testcontainers.oracle.OracleContainer;
-
-import java.sql.DatabaseMetaData;
-import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.util.Locale;
+import static io.trino.plugin.resourcegroups.db.TestingResourceGroupsDatabase.DatabaseType.ORACLE;
 
 public class TestDbResourceGroupsOracleFlywayMigration
         extends BaseTestDbResourceGroupsFlywayMigration
 {
-    @Override
-    protected final JdbcDatabaseContainer<?> startContainer()
+    public TestDbResourceGroupsOracleFlywayMigration()
     {
-        JdbcDatabaseContainer<?> container = new OracleContainer("gvenzl/oracle-free:23.9-slim")
-                .withPassword("trino")
-                .withEnv("ORACLE_PASSWORD", "trino");
-        container.start();
-        return container;
-    }
-
-    @Override
-    protected void dropAllTables()
-    {
-        String propertiesTable = "resource_groups_global_properties".toUpperCase(Locale.ENGLISH);
-        String resourceGroupsTable = "resource_groups".toUpperCase(Locale.ENGLISH);
-        String selectorsTable = "selectors".toUpperCase(Locale.ENGLISH);
-        String exactMatchTable = "exact_match_source_selectors".toUpperCase(Locale.ENGLISH);
-        String flywayHistoryTable = "flyway_schema_history";
-        Handle jdbiHandle = jdbi.open();
-        if (tableExists(jdbiHandle, propertiesTable)) {
-            jdbiHandle.execute("DROP TABLE " + propertiesTable);
-        }
-        if (tableExists(jdbiHandle, selectorsTable)) {
-            jdbiHandle.execute("DROP TABLE " + selectorsTable);
-        }
-        if (tableExists(jdbiHandle, resourceGroupsTable)) {
-            jdbiHandle.execute("DROP TABLE " + resourceGroupsTable);
-        }
-        if (tableExists(jdbiHandle, exactMatchTable)) {
-            jdbiHandle.execute("DROP TABLE " + exactMatchTable);
-        }
-        if (tableExists(jdbiHandle, flywayHistoryTable)) {
-            jdbiHandle.execute("DROP TABLE \"" + flywayHistoryTable + "\"");
-        }
-        jdbiHandle.close();
-    }
-
-    private boolean tableExists(Handle jdbiHandle, String tableName)
-    {
-        try {
-            DatabaseMetaData metaData = jdbiHandle.getConnection().getMetaData();
-            try (ResultSet resultSet = metaData.getTables(null, null, tableName, null)) {
-                while (resultSet.next()) {
-                    String table = resultSet.getString("TABLE_NAME");
-                    if (tableName.equalsIgnoreCase(table)) {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-        catch (SQLException e) {
-            return false;
-        }
+        super(ORACLE);
     }
 }

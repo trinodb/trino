@@ -25,10 +25,14 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Queue;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static java.util.Objects.requireNonNull;
+import static java.util.Objects.requireNonNullElseGet;
 
 public class PagePartitionerPool
 {
@@ -48,6 +52,9 @@ public class PagePartitionerPool
     private final Queue<PagePartitioner> free = new ArrayDeque<>();
     @GuardedBy("this")
     private boolean closed;
+    // polled and not yet returned to free or closed
+    @GuardedBy("this")
+    private int outstanding;
 
     public PagePartitionerPool(int maxFree, Supplier<PagePartitioner> pagePartitionerSupplier)
     {
@@ -58,11 +65,16 @@ public class PagePartitionerPool
     public synchronized PagePartitioner poll()
     {
         checkArgument(!closed, "The pool is already closed");
-        return free.isEmpty() ? pagePartitionerSupplier.get() : free.poll();
+        PagePartitioner pagePartitioner = requireNonNullElseGet(free.poll(), pagePartitionerSupplier);
+        outstanding++;
+        return pagePartitioner;
     }
 
     /**
-     * Returns the {@link PagePartitioner} to the pool or closes it. It is closed if preparing it for release fails.
+     * Returns the {@link PagePartitioner} to the pool. When the pool is closed or already holds {@code maxFree} free
+     * partitioners, its buffered rows move into a free partitioner. After {@link #close()}, rows of returned partitioners
+     * stay buffered until the last outstanding partitioner is returned and flushes them. It is closed if preparing it
+     * for release fails.
      */
     public Metrics release(PagePartitioner pagePartitioner, OperatorContext operatorContext)
     {
@@ -71,21 +83,42 @@ public class PagePartitionerPool
             metrics = pagePartitioner.prepareForRelease(operatorContext);
         }
         catch (Throwable e) {
-            closeAllSuppress(e, pagePartitioner);
+            closeAfterFailure(e, pagePartitioner);
             throw e;
         }
 
-        // pagePartitioner.close can take a long time (flush->serialization), we want to keep it out of the synchronized block
-        boolean shouldRetain;
+        PagePartitioner mergeTarget;
         synchronized (this) {
-            shouldRetain = !closed && free.size() < maxFree;
-            if (shouldRetain) {
+            if (free.size() < maxFree && (!closed || (free.isEmpty() && outstanding > 1))) {
                 free.add(pagePartitioner);
+                checkState(outstanding > 0, "No partitioner is outstanding");
+                outstanding--;
+                return metrics;
             }
+            mergeTarget = free.poll();
         }
-        if (!shouldRetain) {
+
+        // merging and closing can take a long time (flush->serialization), we want to keep them out of the synchronized block
+        try {
+            if (mergeTarget != null) {
+                mergeTarget.mergeFrom(pagePartitioner);
+            }
             pagePartitioner.close();
         }
+        catch (Throwable e) {
+            closeAfterFailure(e, mergeTarget, pagePartitioner);
+            throw e;
+        }
+        Collection<PagePartitioner> toClose;
+        synchronized (this) {
+            // other releases may have filled the free partitioners during the merge
+            if (mergeTarget != null && free.size() < maxFree) {
+                free.add(mergeTarget);
+                mergeTarget = null;
+            }
+            toClose = markReleased();
+        }
+        closeSafely(Stream.concat(Stream.ofNullable(mergeTarget), toClose.stream()).collect(toImmutableList()));
         return metrics;
     }
 
@@ -106,9 +139,31 @@ public class PagePartitionerPool
         }
     }
 
+    private void closeAfterFailure(Throwable failure, PagePartitioner... pagePartitioners)
+    {
+        closeAllSuppress(failure, pagePartitioners);
+        closeAllSuppress(failure, markReleased().toArray(new AutoCloseable[0]));
+    }
+
     private synchronized Collection<PagePartitioner> markClosed()
     {
         closed = true;
+        return drainFreeIfAllReleased();
+    }
+
+    private synchronized Collection<PagePartitioner> markReleased()
+    {
+        checkState(outstanding > 0, "No partitioner is outstanding");
+        outstanding--;
+        return drainFreeIfAllReleased();
+    }
+
+    @GuardedBy("this")
+    private List<PagePartitioner> drainFreeIfAllReleased()
+    {
+        if (!closed || outstanding > 0) {
+            return ImmutableList.of();
+        }
         List<PagePartitioner> toClose = ImmutableList.copyOf(free);
         free.clear();
         return toClose;

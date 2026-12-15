@@ -37,18 +37,24 @@ public final class OperatorFactories
 
     public static OperatorFactory join(
             JoinOperatorType joinType,
+            boolean finishOnEmptyBuild,
             int operatorId,
             PlanNodeId planNodeId,
             JoinBridgeManager<? extends PartitionedLookupSourceFactory> lookupSourceFactory,
             boolean hasFilter,
             List<Type> probeTypes,
             List<Integer> probeJoinChannel,
-            Optional<List<Integer>> probeOutputChannelsOptional)
+            Optional<List<Integer>> probeOutputChannelsOptional,
+            NullSafeHashCompiler hashCompiler)
     {
         List<Integer> probeOutputChannels = probeOutputChannelsOptional.orElseGet(() -> rangeList(probeTypes.size()));
         List<Type> probeOutputChannelTypes = probeOutputChannels.stream()
                 .map(probeTypes::get)
                 .collect(toImmutableList());
+        List<Type> hashTypes = probeJoinChannel.stream()
+                .map(probeTypes::get)
+                .collect(toImmutableList());
+        InterpretedHashGenerator hashGenerator = InterpretedHashGenerator.createPagePrefixHashGenerator(hashTypes, hashCompiler);
 
         return createAdapterOperatorFactory(new io.trino.operator.join.nonspilling.LookupJoinOperatorFactory(
                 operatorId,
@@ -58,11 +64,13 @@ public final class OperatorFactories
                 probeOutputChannelTypes,
                 lookupSourceFactory.getBuildOutputTypes(),
                 joinType,
-                new JoinProbe.JoinProbeFactory(probeOutputChannels, probeJoinChannel, hasFilter)));
+                finishOnEmptyBuild,
+                new JoinProbe.JoinProbeFactory(probeOutputChannels, probeJoinChannel, hasFilter, hashGenerator)));
     }
 
     public static OperatorFactory spillingJoin(
             JoinOperatorType joinType,
+            boolean finishOnEmptyBuild,
             int operatorId,
             PlanNodeId planNodeId,
             JoinBridgeManager<? extends LookupSourceFactory> lookupSourceFactory,
@@ -86,6 +94,7 @@ public final class OperatorFactories
                 probeOutputChannelTypes,
                 lookupSourceFactory.getBuildOutputTypes(),
                 joinType,
+                finishOnEmptyBuild,
                 new JoinProbeFactory(probeOutputChannels.stream().mapToInt(i -> i).toArray(), probeJoinChannel),
                 hashCompiler,
                 totalOperatorsCount,

@@ -15,6 +15,7 @@ package io.trino.geospatial;
 
 import io.trino.spi.TrinoException;
 import org.junit.jupiter.api.Test;
+import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.GeometryFactory;
 import org.locationtech.jts.geom.LinearRing;
@@ -27,10 +28,13 @@ import java.util.List;
 
 import static io.trino.geospatial.GeometryUtils.contains;
 import static io.trino.geospatial.GeometryUtils.estimateMemorySize;
+import static io.trino.geospatial.GeometryUtils.expandByDistance;
 import static io.trino.geospatial.GeometryUtils.invalidInputGeometryException;
 import static io.trino.geospatial.GeometryUtils.jsonFromJtsGeometry;
+import static io.trino.geospatial.GeometryUtils.normalizeSignedZeros;
 import static io.trino.geospatial.GeometryUtils.parseLegacyLenientOverlay;
 import static io.trino.geospatial.GeometryUtils.safeUnion;
+import static io.trino.geospatial.GeometryUtils.toFiniteEnvelope;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -207,5 +211,96 @@ final class TestGeometryUtils
             }
             return super.getFactory();
         }
+    }
+
+    @Test
+    void testExpandByDistance()
+            throws ParseException
+    {
+        WKTReader reader = new WKTReader();
+        Geometry line = reader.read("LINESTRING (1.3 -2, 1.3 5)");
+        Envelope envelope = line.getEnvelopeInternal();
+
+        // 1.3 - 1 rounds to a value above 0.3
+        Envelope expanded = expandByDistance(line, 1);
+        assertThat(expanded.getMinX()).isStrictlyBetween(0.3 - 1e-11, 0.3);
+        assertThat(expanded.getMaxX()).isStrictlyBetween(2.3, 2.3 + 1e-11);
+        assertThat(expanded.getMinY()).isStrictlyBetween(-3 - 1e-11, -3.0);
+        assertThat(expanded.getMaxY()).isStrictlyBetween(6.0, 6 + 1e-11);
+
+        assertThat(expandByDistance(line, 0).contains(envelope)).isTrue();
+        assertThat(new Envelope(1.3 - 1e-11, 1.3 + 1e-11, -2 - 1e-11, 5 + 1e-11).contains(expandByDistance(line, 0))).isTrue();
+
+        assertThat(expandByDistance(reader.read("LINESTRING (-1e308 -1e308, 1e308 1e308)"), 1e308))
+                .isEqualTo(new Envelope(-Double.MAX_VALUE, Double.MAX_VALUE, -Double.MAX_VALUE, Double.MAX_VALUE));
+        assertThat(expandByDistance(reader.read("LINESTRING (1e308 -2, 1e308 5)"), Double.POSITIVE_INFINITY))
+                .isEqualTo(new Envelope(-Double.MAX_VALUE, Double.MAX_VALUE, -Double.MAX_VALUE, Double.MAX_VALUE));
+
+        // infinite ordinates clamp to the finite range and leave the other axis unwidened
+        Envelope infiniteX = expandByDistance(reader.read("POINT (Infinity 1)"), 1.2);
+        assertThat(infiniteX.getMinX()).isEqualTo(Double.MAX_VALUE);
+        assertThat(infiniteX.getMaxX()).isEqualTo(Double.MAX_VALUE);
+        assertThat(infiniteX.getMinY()).isBetween(-0.21, -0.19);
+        assertThat(infiniteX.getMaxY()).isBetween(2.19, 2.21);
+        Envelope infiniteY = expandByDistance(reader.read("LINESTRING (-5 -Infinity, 5 1)"), 1.2);
+        assertThat(infiniteY.getMinX()).isBetween(-6.21, -6.19);
+        assertThat(infiniteY.getMaxX()).isBetween(6.19, 6.21);
+        assertThat(infiniteY.getMinY()).isEqualTo(-Double.MAX_VALUE);
+        assertThat(infiniteY.getMaxY()).isBetween(2.19, 2.21);
+
+        // A first vertex with a NaN ordinate leaves NaN bounds in the envelope, which widen to the whole axis
+        Envelope expandedNanX = expandByDistance(reader.read("LINESTRING (NaN 1, 2 3)"), 1.2);
+        assertThat(expandedNanX.getMinX()).isEqualTo(-Double.MAX_VALUE);
+        assertThat(expandedNanX.getMaxX()).isEqualTo(Double.MAX_VALUE);
+        assertThat(expandedNanX.getMinY()).isBetween(-0.21, -0.19);
+        assertThat(expandedNanX.getMaxY()).isBetween(4.19, 4.21);
+
+        // The margin covers the finite ordinates that an infinite or NaN bound hides
+        Envelope hiddenByInfinity = expandByDistance(reader.read("LINESTRING (-Infinity -Infinity, -1e6 2, 3 4)"), 0);
+        assertThat(hiddenByInfinity.getMaxX()).isBetween(3 + 1e-7, 3 + 1e-5);
+        assertThat(hiddenByInfinity.getMaxY()).isBetween(4 + 1e-7, 4 + 1e-5);
+        Envelope hiddenByNan = expandByDistance(reader.read("LINESTRING (NaN 1, -1e6 2, 3 4)"), 0);
+        assertThat(hiddenByNan.getMinY()).isBetween(1 - 1e-5, 1 - 1e-7);
+        assertThat(hiddenByNan.getMaxY()).isBetween(4 + 1e-7, 4 + 1e-5);
+
+        assertThatThrownBy(() -> expandByDistance(line, -1)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> expandByDistance(line, Double.NaN)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testToFiniteEnvelope()
+    {
+        Envelope finite = new Envelope(1.3, 1.3, -2, 5);
+        assertThat(toFiniteEnvelope(finite)).isSameAs(finite);
+
+        assertThat(toFiniteEnvelope(new Envelope(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 1, 1)))
+                .isEqualTo(new Envelope(-Double.MAX_VALUE, Double.MAX_VALUE, 1, 1));
+        assertThat(toFiniteEnvelope(new Envelope(-5, 5, Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY)))
+                .isEqualTo(new Envelope(-5, 5, Double.MAX_VALUE, Double.MAX_VALUE));
+
+        // A first vertex with a NaN ordinate leaves NaN bounds in the envelope
+        Envelope nanX = new Envelope();
+        nanX.expandToInclude(Double.NaN, 1);
+        nanX.expandToInclude(2, 3);
+        assertThat(toFiniteEnvelope(nanX)).isEqualTo(new Envelope(-Double.MAX_VALUE, Double.MAX_VALUE, 1, 3));
+    }
+
+    @Test
+    void testNormalizeSignedZeros()
+            throws ParseException
+    {
+        WKTReader reader = new WKTReader();
+        Geometry withoutNegativeZero = reader.read("LINESTRING (0 1, 2 3)");
+        assertThat(normalizeSignedZeros(withoutNegativeZero)).isSameAs(withoutNegativeZero);
+
+        Geometry withNegativeZero = reader.read("LINESTRING (-0.0 1, 2 -0.0)");
+        withNegativeZero.setSRID(4326);
+        Geometry normalized = normalizeSignedZeros(withNegativeZero);
+        assertThat(normalized).isNotSameAs(withNegativeZero);
+        assertThat(normalized.getSRID()).isEqualTo(4326);
+        assertThat(Double.doubleToRawLongBits(normalized.getCoordinates()[0].getX())).isZero();
+        assertThat(Double.doubleToRawLongBits(normalized.getCoordinates()[1].getY())).isZero();
+        // the input may be shared, so it must stay unchanged
+        assertThat(Double.doubleToRawLongBits(withNegativeZero.getCoordinates()[0].getX())).isEqualTo(Long.MIN_VALUE);
     }
 }

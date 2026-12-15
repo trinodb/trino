@@ -84,12 +84,12 @@ import static java.util.Objects.requireNonNull;
  * <pre>{@code
  * - Project (a <- a, count <- count, agg <- agg)
  *      - Aggregation (group by [a, c, unique])
- *        count <- count(*) mask(non_null)
- *        agg <- agg(b) mask(non_null)
+ *        count <- count(*) mask(right_matched)
+ *        agg <- agg(b) mask(right_matched)
  *           - LEFT join (filter: b > c)
  *                - UniqueId (unique)
  *                     - Input (a, c)
- *                - Project (non_null <- TRUE)
+ *                - Project (right_matched <- TRUE)
  *                     - Source (b) decorrelated
  * }</pre>
  * <p>
@@ -107,13 +107,13 @@ import static java.util.Objects.requireNonNull;
  * <pre>{@code
  * - Project (a <- a, count <- count, agg <- agg)
  *      - Aggregation (group by [a, c, unique])
- *        count <- count(*) mask(non_null)
- *        agg <- agg(b) mask(non_null)
- *           - Aggregation "distinct operator" group by [a, c, unique, non_null, b]
+ *        count <- count(*) mask(right_matched)
+ *        agg <- agg(b) mask(right_matched)
+ *           - Aggregation "distinct operator" group by [a, c, unique, right_matched, b]
  *                - LEFT join (filter: b > c)
  *                     - UniqueId (unique)
  *                          - Input (a, c)
- *                     - Project (non_null <- TRUE)
+ *                     - Project (right_matched <- TRUE)
  *                          - Source (b) decorrelated
  * }</pre>
  */
@@ -171,20 +171,20 @@ public class TransformCorrelatedGlobalAggregationWithoutProjection
 
         source = decorrelatedSource.get().node();
         AggregationNode globalAggregation = captures.get(AGGREGATION);
-        Optional<Symbol> nonNull = Optional.empty();
+        Optional<Symbol> rightMatched = Optional.empty();
 
         // Some aggregations don't need a mask symbol. This is when result of aggregation function over empty input is the same as result of aggregating
         // single row with all input arguments being null.
         // For example, count(*) needs a mask as otherwise it would return 0 for an empty input before decorrelation and 1 after decorrelation.
         // On the other hand, min, max, bool_or, and few others do not need a mask symbol.
         if (!isNullRowInsensitiveAggregation(globalAggregation)) {
-            nonNull = Optional.of(context.getSymbolAllocator().newSymbol("non_null", BOOLEAN));
+            rightMatched = Optional.of(context.getSymbolAllocator().newSymbol("right_matched", BOOLEAN));
             source = new ProjectNode(
                     context.getIdAllocator().getNextId(),
                     source,
                     Assignments.builder()
                             .putIdentities(source.getOutputSymbols())
-                            .put(nonNull.get(), TRUE)
+                            .put(rightMatched.get(), TRUE)
                             .build());
         }
 
@@ -215,7 +215,7 @@ public class TransformCorrelatedGlobalAggregationWithoutProjection
         if (distinct != null) {
             ImmutableList.Builder<Symbol> distinctSymbols = ImmutableList.<Symbol>builder()
                     .addAll(join.getLeftOutputSymbols());
-            nonNull.ifPresent(distinctSymbols::add);
+            rightMatched.ifPresent(distinctSymbols::add);
             distinctSymbols.addAll(distinct.getGroupingKeys());
 
             root = restoreDistinctAggregation(
@@ -225,22 +225,22 @@ public class TransformCorrelatedGlobalAggregationWithoutProjection
         }
 
         Map<Symbol, Aggregation> aggregations = globalAggregation.getAggregations();
-        if (nonNull.isPresent()) {
+        if (rightMatched.isPresent()) {
             // prepare mask symbols for aggregations
-            // Every original aggregation agg() will be rewritten to agg() mask(non_null). If the aggregation
-            // already has a mask, it will be replaced with conjunction of the existing mask and non_null.
+            // Every original aggregation agg() will be rewritten to agg() mask(right_matched). If the aggregation
+            // already has a mask, it will be replaced with conjunction of the existing mask and right_matched.
             ImmutableMap.Builder<Symbol, Symbol> masks = ImmutableMap.builder();
             Assignments.Builder assignmentsBuilder = Assignments.builder();
             for (Entry<Symbol, Aggregation> entry : globalAggregation.getAggregations().entrySet()) {
                 Aggregation aggregation = entry.getValue();
                 if (aggregation.getMask().isPresent()) {
                     Symbol newMask = context.getSymbolAllocator().newSymbol("mask", BOOLEAN);
-                    Expression expression = and(aggregation.getMask().get().toSymbolReference(), nonNull.get().toSymbolReference());
+                    Expression expression = and(aggregation.getMask().get().toSymbolReference(), rightMatched.get().toSymbolReference());
                     assignmentsBuilder.put(newMask, expression);
                     masks.put(entry.getKey(), newMask);
                 }
                 else {
-                    masks.put(entry.getKey(), nonNull.get());
+                    masks.put(entry.getKey(), rightMatched.get());
                 }
             }
             Assignments maskAssignments = assignmentsBuilder.build();

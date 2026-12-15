@@ -46,11 +46,6 @@
 
         <dependency>
             <groupId>io.airlift</groupId>
-            <artifactId>guice</artifactId>
-        </dependency>
-
-        <dependency>
-            <groupId>io.airlift</groupId>
             <artifactId>http-server</artifactId>
         </dependency>
 
@@ -97,6 +92,11 @@
         <dependency>
             <groupId>io.airlift</groupId>
             <artifactId>units</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>io.airlift</groupId>
+            <artifactId>zest</artifactId>
         </dependency>
 
         <dependency>
@@ -213,7 +213,7 @@
     <build>
         <plugins>
             <plugin>
-                <groupId>ca.vanzyl.provisio.maven.plugins</groupId>
+                <groupId>io.airlift</groupId>
                 <artifactId>provisio-maven-plugin</artifactId>
                 <executions>
                     <execution>

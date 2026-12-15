@@ -14,8 +14,12 @@
 package io.trino.operator.scalar;
 
 import io.trino.spi.block.Block;
+import io.trino.spi.function.BoundSignature;
+import io.trino.spi.function.ColumnarScalarFunction;
+import io.trino.spi.function.ColumnarScalarSpecializer;
 import io.trino.spi.function.Convention;
 import io.trino.spi.function.Description;
+import io.trino.spi.function.FunctionDependencies;
 import io.trino.spi.function.OperatorDependency;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlNullable;
@@ -23,8 +27,10 @@ import io.trino.spi.function.SqlType;
 import io.trino.spi.function.TypeParameter;
 
 import java.lang.invoke.MethodHandle;
+import java.util.Optional;
 
 import static io.trino.operator.scalar.ArrayElementAtFunction.elementAt;
+import static io.trino.operator.scalar.ArrayElementBlockProjection.Selection.LAST;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.OperatorType.READ_VALUE;
@@ -34,6 +40,12 @@ import static io.trino.spi.function.OperatorType.READ_VALUE;
 public final class ArrayLastFunction
 {
     private ArrayLastFunction() {}
+
+    @ColumnarScalarSpecializer
+    public static Optional<ColumnarScalarFunction> specializeColumnar(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+    {
+        return ArrayElementBlockProjection.specialize(boundSignature, LAST);
+    }
 
     @TypeParameter("E")
     @SqlNullable

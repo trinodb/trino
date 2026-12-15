@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.operator.WorkProcessor.TransformationState;
 import io.trino.spi.Page;
 import io.trino.spi.type.Type;
@@ -36,9 +37,9 @@ public class TopNOperator
             PlanNodeId planNodeId,
             List<? extends Type> types,
             int n,
-            PageWithPositionComparator comparator)
+            PageOrdering ordering)
     {
-        return createAdapterOperatorFactory(new Factory(operatorId, planNodeId, types, n, comparator));
+        return createAdapterOperatorFactory(new Factory(operatorId, planNodeId, types, n, ordering));
     }
 
     private static class Factory
@@ -48,7 +49,7 @@ public class TopNOperator
         private final PlanNodeId planNodeId;
         private final List<Type> sourceTypes;
         private final int n;
-        private final PageWithPositionComparator comparator;
+        private final PageOrdering ordering;
         private boolean closed;
 
         private Factory(
@@ -56,19 +57,20 @@ public class TopNOperator
                 PlanNodeId planNodeId,
                 List<? extends Type> types,
                 int n,
-                PageWithPositionComparator comparator)
+                PageOrdering ordering)
         {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
             this.sourceTypes = ImmutableList.copyOf(requireNonNull(types, "types is null"));
             this.n = n;
-            this.comparator = requireNonNull(comparator, "comparator is null");
+            this.ordering = requireNonNull(ordering, "ordering is null");
         }
 
         @Override
         public WorkProcessorOperator create(
                 OperatorContext operatorContext,
-                WorkProcessor<Page> sourcePages)
+                WorkProcessor<Page> sourcePages,
+                ListenableFuture<Void> sourcePagesFinished)
         {
             checkState(!closed, "Factory is already closed");
             return new TopNOperator(
@@ -76,7 +78,7 @@ public class TopNOperator
                     sourcePages,
                     sourceTypes,
                     n,
-                    comparator);
+                    ordering);
         }
 
         @Override
@@ -106,7 +108,7 @@ public class TopNOperator
         @Override
         public Factory duplicate()
         {
-            return new Factory(operatorId, planNodeId, sourceTypes, n, comparator);
+            return new Factory(operatorId, planNodeId, sourceTypes, n, ordering);
         }
     }
 
@@ -117,7 +119,7 @@ public class TopNOperator
             WorkProcessor<Page> sourcePages,
             List<Type> types,
             int n,
-            PageWithPositionComparator comparator)
+            PageOrdering ordering)
     {
         if (n == 0) {
             pages = WorkProcessor.of();
@@ -129,7 +131,7 @@ public class TopNOperator
                                     operatorContext.aggregateUserMemoryContext(),
                                     types,
                                     n,
-                                    comparator)));
+                                    ordering)));
         }
     }
 

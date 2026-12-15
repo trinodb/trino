@@ -66,6 +66,17 @@ public class TestDeltaLakeTableStatistics
     }
 
     @Test
+    public void testShowStatsForProjectedPartitioningColumn()
+    {
+        assertQuery(
+                "SHOW STATS FOR (SELECT age FROM person)",
+                "VALUES " +
+                        //  column_name | data_size | distinct_values_count | nulls_fraction | row_count | low_value | high_value
+                        "('age', null, 6.0, 0.0, null, null, null)," +
+                        "(null, null, null, null, 12.0, null, null)");
+    }
+
+    @Test
     public void testShowStatsForTableWithNullsInPartitioningColumn()
     {
         assertUpdate(

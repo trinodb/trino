@@ -58,11 +58,6 @@
 
         <dependency>
             <groupId>io.airlift</groupId>
-            <artifactId>guice</artifactId>
-        </dependency>
-
-        <dependency>
-            <groupId>io.airlift</groupId>
             <artifactId>json</artifactId>
         </dependency>
 
@@ -74,6 +69,11 @@
         <dependency>
             <groupId>io.airlift</groupId>
             <artifactId>units</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>io.airlift</groupId>
+            <artifactId>zest</artifactId>
         </dependency>
 
         <dependency>
@@ -397,20 +397,6 @@
                         <!-- generated protobuf code -->
                         <ignoreClassNamePattern>io/trino/plugin/kafka/protobuf/UnsupportedRecursiveTypes.*</ignoreClassNamePattern>
                     </ignoreClassNamePatterns>
-                </configuration>
-            </plugin>
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-enforcer-plugin</artifactId>
-                <configuration>
-                    <rules>
-                        <requireUpperBoundDeps>
-                            <excludes combine.children="append">
-                                <!-- Version pinned by kafka-clients; newer one comes only from test dependencies -->
-                                <exclude>com.github.luben:zstd-jni</exclude>
-                            </excludes>
-                        </requireUpperBoundDeps>
-                    </rules>
                 </configuration>
             </plugin>
             <plugin>

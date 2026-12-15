@@ -50,7 +50,6 @@ import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.RetryMode;
 import io.trino.spi.connector.SaveMode;
 import io.trino.spi.connector.SchemaTableName;
-import io.trino.spi.connector.SchemaTablePrefix;
 import io.trino.spi.connector.SortingProperty;
 import io.trino.spi.connector.TableFunctionApplicationResult;
 import io.trino.spi.connector.TableNotFoundException;
@@ -220,30 +219,19 @@ public class MongoMetadata
     @Override
     public Iterator<RelationColumnsMetadata> streamRelationColumns(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
     {
-        Map<SchemaTableName, RelationColumnsMetadata> relationColumns = new HashMap<>();
+        ImmutableList.Builder<RelationColumnsMetadata> relationColumns = ImmutableList.builder();
 
-        SchemaTablePrefix prefix = schemaName.map(SchemaTablePrefix::new)
-                .orElseGet(SchemaTablePrefix::new);
-        for (SchemaTableName tableName : listTables(session, prefix)) {
+        Set<SchemaTableName> tables = relationFilter.apply(ImmutableSet.copyOf(listTables(session, schemaName)));
+        for (SchemaTableName tableName : tables) {
             try {
-                relationColumns.put(tableName, forTable(tableName, getTableMetadata(tableName).getColumns()));
+                relationColumns.add(forTable(tableName, getTableMetadata(tableName).getColumns()));
             }
             catch (NotFoundException e) {
                 // table disappeared during listing operation
             }
         }
 
-        return relationFilter.apply(relationColumns.keySet()).stream()
-                .map(relationColumns::get)
-                .iterator();
-    }
-
-    private List<SchemaTableName> listTables(ConnectorSession session, SchemaTablePrefix prefix)
-    {
-        if (prefix.getTable().isEmpty()) {
-            return listTables(session, prefix.getSchema());
-        }
-        return ImmutableList.of(prefix.toSchemaTableName());
+        return relationColumns.build().iterator();
     }
 
     @Override

@@ -133,22 +133,31 @@ public class TestExpressions
     }
 
     @Test
+    public void testInSelfMatchWithNaN()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT x IN (x, y), a IN (a, b)
+                FROM UNNEST(
+                    ARRAY[1e0, nan()],
+                    ARRAY[2e0, 2e0],
+                    ARRAY[ARRAY[1e0], ARRAY[nan()]],
+                    ARRAY[ARRAY[2e0], ARRAY[2e0]]) t(x, y, a, b)
+                """))
+                .matches("VALUES (true, true), (false, false)");
+    }
+
+    @Test
     public void testInShortCircuit()
     {
-        // Because of the failing in-list item 5 / 0, the in-predicate cannot be simplified.
-        // Also, because of the non-deterministic expression `rand()` referenced twice in
-        // the in-predicate (`x + x`), the in-predicate cannot be inlined into Values.
+        // Because of the non-deterministic expression `rand()` referenced twice
+        // in the projection (`x + x`), the in-predicate cannot be inlined into Values.
         // It is instead processed with the use of generated code which applies the short-circuit
         // logic and finds a match without evaluating the failing item.
-        // According to in-predicate semantics, this query should fail, as all the in-list items
-        // should be successfully evaluated before a check for the match is performed.
-        // However, the execution of in-predicate is optimized for efficiency at the cost of
-        // correctness in this edge case.
-        assertThat(assertions.query("SELECT IF(3 IN (2, 4, 3, 5 / 0), 1e0, x + x) FROM (VALUES rand()) t(x)")).matches("VALUES 1e0");
+        assertThat(assertions.query("SELECT IF(y IN (2, 4, 3, 5 / 0), 1e0, x + x) FROM (VALUES (rand(), 3)) t(x, y)")).matches("VALUES 1e0");
 
-        // the in-predicate is inlined into Values and evaluated by the ExpressionInterpreter: eager evaluation, failure.
-        assertThat(assertions.query("SELECT 3 IN (2, 4, 3, 5 / 0)"))
-                .failure().hasMessage("Division by zero");
+        assertThat(assertions.query("SELECT 3 IN (2, 4, 3, 5 / 0)")).matches("VALUES true");
+        assertThat(assertions.query("SELECT NULL IN (5 / 0, 1)")).matches("VALUES CAST(NULL AS boolean)");
     }
 
     @Test
@@ -244,9 +253,118 @@ public class TestExpressions
     }
 
     @Test
+    public void testNegatedArrayComparisonWithNaN()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT id, NOT (a < b), NOT (a <= b), NOT (a > b), NOT (a >= b)
+                FROM (VALUES (1, ARRAY[nan()], ARRAY[1e0]), (2, ARRAY[1e0], ARRAY[2e0])) t(id, a, b)
+                """))
+                .matches("VALUES (1, true, true, true, true), (2, false, false, true, true)");
+    }
+
+    @Test
+    public void testNegatedRowComparisonWithNaN()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT id, NOT (a < b), NOT (a <= b), NOT (a > b), NOT (a >= b)
+                FROM (VALUES (1, ROW(nan()), ROW(1e0)), (2, ROW(1e0), ROW(2e0))) t(id, a, b)
+                """))
+                .matches("VALUES (1, true, true, true, true), (2, false, false, true, true)");
+    }
+
+    @Test
+    public void testFilterOnNegatedComparisonWithNaN()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT id FROM (VALUES (1, ARRAY[nan()], ARRAY[1e0]), (2, ARRAY[1e0], ARRAY[2e0]), (3, ARRAY[2e0], ARRAY[1e0])) t(id, a, b)
+                WHERE NOT (a < b)
+                """))
+                .matches("VALUES 1, 3");
+        assertThat(assertions.query(
+                """
+                SELECT id FROM (VALUES (1, ROW(nan()), ROW(1e0)), (2, ROW(1e0), ROW(2e0)), (3, ROW(2e0), ROW(1e0))) t(id, a, b)
+                WHERE NOT (a < b)
+                """))
+                .matches("VALUES 1, 3");
+        assertThat(assertions.query(
+                """
+                SELECT id FROM (VALUES (1, ROW(nan())), (2, ROW(1e0)), (3, ROW(2e0))) t(id, a)
+                WHERE NOT (a < ROW(1.5e0))
+                """))
+                .matches("VALUES 1, 3");
+    }
+
+    @Test
     public void testNullableIfConditionInFilter()
     {
         assertThat(assertions.query("SELECT x FROM UNNEST(ARRAY[true, false, NULL]) t(x) WHERE IF(x, false, true)"))
                 .matches("VALUES false, CAST(NULL AS boolean)");
+    }
+
+    @Test
+    public void testNestedIfSkipsInnerConditionOnNullOuterCondition()
+    {
+        assertThat(assertions.query("SELECT IF(x > 0 AND 10 / z > 1, 'v') FROM (VALUES (CAST(NULL AS integer), 0)) t(x, z)"))
+                .failure().hasMessage("Division by zero");
+        // 10 / z in the inner condition would fail if evaluated eagerly (e.g. by flattening IF)
+        assertThat(assertions.query("SELECT IF(x > 0, IF(10 / z > 1, 'v')) FROM (VALUES (CAST(NULL AS integer), 0)) t(x, z)"))
+                .matches("VALUES CAST(NULL AS varchar(1))");
+    }
+
+    @Test
+    public void testIsNullOfComparisonWithNestedNull()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT
+                    (r = ROW(1, 2)) IS NULL,
+                    (r <> ROW(1, 2)) IS NULL,
+                    (r IN (ROW(1, 2))) IS NULL,
+                    (r = ROW(1, 2)) IS NOT DISTINCT FROM NULL,
+                    (r = ROW(1, 2)) IS NOT NULL,
+                    (a = ARRAY[2]) IS NULL,
+                    (a <> ARRAY[2]) IS NULL,
+                    (a IN (ARRAY[2])) IS NULL,
+                    (a = ARRAY[2]) IS NOT DISTINCT FROM NULL,
+                    (a = ARRAY[2]) IS NOT NULL,
+                    (m = MAP(ARRAY[1], ARRAY[2])) IS NULL,
+                    (m <> MAP(ARRAY[1], ARRAY[2])) IS NULL,
+                    (m IN (MAP(ARRAY[1], ARRAY[2]))) IS NULL,
+                    (m = MAP(ARRAY[1], ARRAY[2])) IS NOT DISTINCT FROM NULL,
+                    (m = MAP(ARRAY[1], ARRAY[2])) IS NOT NULL
+                FROM (VALUES (ROW(1, CAST(NULL AS integer)), ARRAY[CAST(NULL AS integer)], MAP(ARRAY[1], ARRAY[CAST(NULL AS integer)]))) t(r, a, m)
+                """))
+                .matches("VALUES (true, true, true, true, false, true, true, true, true, false, true, true, true, true, false)");
+    }
+
+    @Test
+    public void testFilterOnIsNullOfComparisonWithNestedNull()
+    {
+        assertThat(assertions.query("SELECT x FROM (VALUES (1, ROW(1, CAST(NULL AS integer)))) t(x, r) WHERE (r = ROW(1, 2)) IS NULL"))
+                .matches("VALUES 1");
+        assertThat(assertions.query("SELECT x FROM (VALUES (1, ARRAY[CAST(NULL AS integer)])) t(x, a) WHERE (a = ARRAY[2]) IS NULL"))
+                .matches("VALUES 1");
+        assertThat(assertions.query("SELECT x FROM (VALUES (1, MAP(ARRAY[1], ARRAY[CAST(NULL AS integer)]))) t(x, m) WHERE (m = MAP(ARRAY[1], ARRAY[2])) IS NULL"))
+                .matches("VALUES 1");
+    }
+
+    @Test
+    public void testCoalesceOfComparisonWithNestedNull()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT
+                    coalesce(ROW(x, y) = ROW(1, 2), true),
+                    coalesce(ROW(x, y) IN (ROW(1, 2), ROW(3, 4)), true),
+                    coalesce(ARRAY[x, y] = ARRAY[1, 2], true),
+                    coalesce(ARRAY[x, y] IN (ARRAY[1, 2], ARRAY[3, 4]), true),
+                    coalesce(MAP(ARRAY[x], ARRAY[y]) = MAP(ARRAY[1], ARRAY[2]), true),
+                    coalesce(MAP(ARRAY[x], ARRAY[y]) IN (MAP(ARRAY[1], ARRAY[2]), MAP(ARRAY[3], ARRAY[4])), true)
+                FROM (VALUES (1, CAST(NULL AS integer))) t(x, y)
+                """))
+                .matches("VALUES (true, true, true, true, true, true)");
     }
 }

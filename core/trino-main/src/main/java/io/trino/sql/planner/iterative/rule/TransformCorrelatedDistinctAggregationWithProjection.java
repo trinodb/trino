@@ -15,10 +15,12 @@ package io.trino.sql.planner.iterative.rule;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.matching.Capture;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
 import io.trino.sql.PlannerContext;
+import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.optimizations.PlanNodeDecorrelator;
@@ -42,7 +44,9 @@ import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.matching.Capture.newCapture;
 import static io.trino.matching.Pattern.nonEmpty;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.ir.Booleans.TRUE;
+import static io.trino.sql.ir.IrExpressions.ifExpression;
 import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
 import static io.trino.sql.planner.plan.Patterns.CorrelatedJoin.filter;
@@ -67,12 +71,13 @@ import static java.util.Objects.requireNonNull;
  * }</pre>
  * Into:
  * <pre>{@code
- * - Project (a <- a, x <- b + 100)
- *      - Aggregation "distinct operator" group by [a, c, unique, b]
+ * - Project (a <- a, x <- IF(right_matched, b + 100))
+ *      - Aggregation "distinct operator" group by [a, c, unique, b, right_matched]
  *           - LEFT join (filter: b > c)
  *                - UniqueId (unique)
  *                     - Input (a, c)
- *                - Source (b) decorrelated
+ *                - Project (b, right_matched <- true)
+ *                     - Source (b) decorrelated
  * }</pre>
  */
 public class TransformCorrelatedDistinctAggregationWithProjection
@@ -114,7 +119,16 @@ public class TransformCorrelatedDistinctAggregationWithProjection
             return Result.empty();
         }
 
-        PlanNode source = decorrelatedSource.get().node();
+        // mark the subquery rows, to distinguish them from the nulls the join appends for unmatched input rows
+        PlanNode decorrelatedNode = decorrelatedSource.get().node();
+        Symbol rightMatched = context.getSymbolAllocator().newSymbol("right_matched", BOOLEAN);
+        PlanNode source = new ProjectNode(
+                context.getIdAllocator().getNextId(),
+                decorrelatedNode,
+                Assignments.builder()
+                        .putIdentities(decorrelatedNode.getOutputSymbols())
+                        .put(rightMatched, TRUE)
+                        .build());
 
         // assign unique id on correlated join's input. It will be used to distinguish between original input rows after join
         PlanNode inputWithUniqueId = new AssignUniqueId(
@@ -146,6 +160,7 @@ public class TransformCorrelatedDistinctAggregationWithProjection
                 singleGroupingSet(ImmutableList.<Symbol>builder()
                         .addAll(join.getLeftOutputSymbols())
                         .addAll(aggregation.getGroupingKeys())
+                        .add(rightMatched)
                         .build()),
                 ImmutableList.of(),
                 aggregation.getStep(),
@@ -158,14 +173,29 @@ public class TransformCorrelatedDistinctAggregationWithProjection
                 .filter(outputSymbols::contains)
                 .collect(toImmutableList());
 
-        Assignments assignments = Assignments.builder()
-                .putIdentities(expectedAggregationOutputs)
-                .putAll(captures.get(PROJECTION).getAssignments())
-                .build();
+        // the projection is evaluated after the join, so it must yield nulls for unmatched input rows
+        Assignments.Builder assignments = Assignments.builder();
+        assignments.putIdentities(expectedAggregationOutputs);
+        Set<Symbol> inputSymbols = ImmutableSet.copyOf(correlatedJoinNode.getInput().getOutputSymbols());
+        Set<Symbol> subquerySymbols = ImmutableSet.copyOf(join.getRightOutputSymbols());
+        captures.get(PROJECTION).getAssignments().forEach((symbol, expression) -> {
+            if (inputSymbols.contains(symbol)) {
+                // TODO (https://github.com/trinodb/trino/issues/32519) the plan above uses this input symbol for the subquery output too, so it cannot be made null
+                assignments.put(symbol, expression);
+            }
+            else if (expression instanceof Reference reference && subquerySymbols.contains(Symbol.from(reference))) {
+                // TODO: it would be sufficient to add the IF(...) wrapper only if expression can produce non-null result on null input
+                //  we could use IrExpressionOptimizer here.
+                assignments.put(symbol, expression);
+            }
+            else {
+                assignments.put(symbol, ifExpression(rightMatched.toSymbolReference(), expression));
+            }
+        });
 
         return Result.ofPlanNode(new ProjectNode(
                 context.getIdAllocator().getNextId(),
                 aggregation,
-                assignments));
+                assignments.build()));
     }
 }

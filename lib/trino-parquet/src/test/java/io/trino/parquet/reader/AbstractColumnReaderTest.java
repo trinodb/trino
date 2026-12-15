@@ -39,6 +39,8 @@ import org.apache.parquet.column.values.ValuesWriter;
 import org.apache.parquet.column.values.bitpacking.DevNullValuesWriter;
 import org.apache.parquet.column.values.dictionary.DictionaryValuesWriter;
 import org.apache.parquet.column.values.rle.RunLengthBitPackingHybridValuesWriter;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
+import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.apache.parquet.schema.Types.PrimitiveBuilder;
@@ -49,6 +51,7 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.function.Supplier;
 
 import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
@@ -665,6 +668,31 @@ public abstract class AbstractColumnReaderTest
             int[] definition)
             throws IOException
     {
+        return createDataPage(version, encoding, writer, field, repetition, definition, 0);
+    }
+
+    protected static DataPage createDataPage(
+            DataPageVersion version,
+            ValuesWriter writer,
+            PrimitiveField field,
+            int[] repetition,
+            int[] definition,
+            int pageIndex)
+            throws IOException
+    {
+        return createDataPage(version, getParquetEncoding(writer.getEncoding()), writer, field, repetition, definition, pageIndex);
+    }
+
+    protected static DataPage createDataPage(
+            DataPageVersion version,
+            ParquetEncoding encoding,
+            ValuesWriter writer,
+            PrimitiveField field,
+            int[] repetition,
+            int[] definition,
+            int pageIndex)
+            throws IOException
+    {
         int valueCount = Math.max(repetition.length, definition.length);
         ValuesWriter repetitionWriter = getLevelsWriter(field.getRepetitionLevel(), valueCount);
         ValuesWriter definitionWriter = getLevelsWriter(field.getDefinitionLevel(), valueCount);
@@ -698,7 +726,7 @@ public abstract class AbstractColumnReaderTest
                     getParquetEncoding(repetitionWriter.getEncoding()),
                     getParquetEncoding(definitionWriter.getEncoding()),
                     encoding,
-                    0);
+                    pageIndex);
         }
         return new DataPageV2(
                 valueCount,
@@ -712,7 +740,7 @@ public abstract class AbstractColumnReaderTest
                 OptionalLong.empty(),
                 null,
                 false,
-                0);
+                pageIndex);
     }
 
     protected static PageReader getPageReaderMock(List<DataPage> dataPages, @Nullable DictionaryPage dictionaryPage)
@@ -721,6 +749,16 @@ public abstract class AbstractColumnReaderTest
     }
 
     protected static PageReader getPageReaderMock(List<DataPage> dataPages, @Nullable DictionaryPage dictionaryPage, boolean hasNoNulls)
+    {
+        return getPageReaderMock(dataPages, dictionaryPage, hasNoNulls, null, 0);
+    }
+
+    protected static PageReader getPageReaderMock(List<DataPage> dataPages, @Nullable DictionaryPage dictionaryPage, @Nullable Supplier<OffsetIndex> offsetIndexLoader, long rowGroupRowCount)
+    {
+        return getPageReaderMock(dataPages, dictionaryPage, false, offsetIndexLoader, rowGroupRowCount);
+    }
+
+    private static PageReader getPageReaderMock(List<DataPage> dataPages, @Nullable DictionaryPage dictionaryPage, boolean hasNoNulls, @Nullable Supplier<OffsetIndex> offsetIndexLoader, long rowGroupRowCount)
     {
         ImmutableList.Builder<Page> pagesBuilder = ImmutableList.builder();
         if (dictionaryPage != null) {
@@ -741,7 +779,10 @@ public abstract class AbstractColumnReaderTest
                 hasNoNulls,
                 Optional.empty(),
                 -1,
-                -1);
+                -1,
+                ColumnPath.get("column"),
+                offsetIndexLoader,
+                rowGroupRowCount);
     }
 
     private DataPage createDataPage(DataPageVersion version, ValuesWriter writer, int valueCount)

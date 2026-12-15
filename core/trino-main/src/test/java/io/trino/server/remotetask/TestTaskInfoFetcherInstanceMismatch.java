@@ -213,7 +213,8 @@ public class TestTaskInfoFetcherInstanceMismatch
                 new Duration(0, MILLISECONDS),
                 0,
                 0,
-                0);
+                0,
+                ImmutableSet.of());
 
         return new TaskInfo(
                 status,
@@ -253,7 +254,7 @@ public class TestTaskInfoFetcherInstanceMismatch
                 _ -> {},
                 TASK_ID,
                 TASK_URI,
-                "node-instance",
+                new RemoteTaskNodeInstance(TASK_ID, "node-instance"),
                 new Duration(10, SECONDS),
                 JsonCodec.jsonCodec(VersionedDynamicFilterDomains.class),
                 executor,
@@ -271,7 +272,7 @@ public class TestTaskInfoFetcherInstanceMismatch
         return new ContinuousTaskStatusFetcher(
                 onFail,
                 initialStatus,
-                "node-instance",
+                new RemoteTaskNodeInstance(TASK_ID, "node-instance"),
                 new Duration(10, SECONDS),
                 JsonCodec.jsonCodec(TaskStatus.class),
                 dynamicFiltersFetcher,
@@ -292,7 +293,7 @@ public class TestTaskInfoFetcherInstanceMismatch
                 _ -> {},
                 statusFetcher,
                 initialTask,
-                "node-instance",
+                new RemoteTaskNodeInstance(TASK_ID, "node-instance"),
                 new TestingHttpClient(_ -> { throw new UnsupportedOperationException(); }),
                 () -> noopTracer().spanBuilder("test"),
                 new Duration(10, SECONDS),

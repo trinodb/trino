@@ -62,10 +62,13 @@ final class Reservation<T>
         return semaphore.tryAcquire();
     }
 
+    /// A slot that cannot be registered is returned.
     public synchronized void register(T entry)
     {
-        checkArgument(!reservations.contains(entry), "Already acquired: %s", entry);
-        reservations.add(entry);
+        if (!reservations.add(entry)) {
+            semaphore.release();
+            throw new IllegalArgumentException("Already acquired: " + entry);
+        }
     }
 
     public synchronized void release(T entry)

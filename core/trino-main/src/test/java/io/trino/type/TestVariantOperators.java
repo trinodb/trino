@@ -23,6 +23,7 @@ import io.trino.spi.type.SqlTime;
 import io.trino.spi.type.SqlTimestamp;
 import io.trino.spi.type.SqlTimestampWithTimeZone;
 import io.trino.spi.type.SqlVarbinary;
+import io.trino.spi.variant.Header.PrimitiveType;
 import io.trino.spi.variant.Metadata;
 import io.trino.spi.variant.ObjectFieldIdValue;
 import io.trino.spi.variant.Variant;
@@ -55,6 +56,10 @@ import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.variant.Header.PrimitiveType.TIMESTAMP_NTZ_MICROS;
+import static io.trino.spi.variant.Header.PrimitiveType.TIMESTAMP_NTZ_NANOS;
+import static io.trino.spi.variant.Header.PrimitiveType.TIMESTAMP_UTC_MICROS;
+import static io.trino.spi.variant.Header.PrimitiveType.TIMESTAMP_UTC_NANOS;
 import static io.trino.spi.variant.VariantEncoder.encodeObject;
 import static io.trino.spi.variant.VariantEncoder.encodedObjectSize;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
@@ -673,6 +678,196 @@ class TestVariantOperators
     }
 
     @Test
+    void testCastWithTimestampNanosBoundariesAndFallback()
+    {
+        // In-range values
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2024-10-24 12:34:56.123456789'",
+                TIMESTAMP_NTZ_NANOS,
+                LocalDateTime.parse("2024-10-24T12:34:56.123456789"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1969-12-31 23:59:59.999999999'",
+                TIMESTAMP_NTZ_NANOS,
+                LocalDateTime.parse("1969-12-31T23:59:59.999999999"));
+
+        // Exact Long.MIN_VALUE and Long.MAX_VALUE nanos boundaries
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1677-09-21 00:12:43.145224192'",
+                TIMESTAMP_NTZ_NANOS,
+                LocalDateTime.parse("1677-09-21T00:12:43.145224192"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2262-04-11 23:47:16.854775807'",
+                TIMESTAMP_NTZ_NANOS,
+                LocalDateTime.parse("2262-04-11T23:47:16.854775807"));
+
+        // Picosecond rounding (TIMESTAMP(12)), including carry and boundary crossings
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2024-10-24 12:34:56.123456789499'",
+                TIMESTAMP_NTZ_NANOS,
+                LocalDateTime.parse("2024-10-24T12:34:56.123456789"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2024-10-24 12:34:56.123456789500'",
+                TIMESTAMP_NTZ_NANOS,
+                LocalDateTime.parse("2024-10-24T12:34:56.123456790"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2024-10-24 12:34:56.123999999500'",
+                TIMESTAMP_NTZ_NANOS,
+                LocalDateTime.parse("2024-10-24T12:34:56.124"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1677-09-21 00:12:43.145224191500'",
+                TIMESTAMP_NTZ_NANOS,
+                LocalDateTime.parse("1677-09-21T00:12:43.145224192"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2262-04-11 23:47:16.854775807500'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.parse("2262-04-11T23:47:16.854776"));
+
+        // 1 ns beyond Long.MIN_VALUE / Long.MAX_VALUE nanos
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1677-09-21 00:12:43.145224191'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.parse("1677-09-21T00:12:43.145224"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2262-04-11 23:47:16.854775808'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.parse("2262-04-11T23:47:16.854776"));
+
+        // Far-past and far-future sentinels (half-down, half-up, rollover, whole second)
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1600-01-01 00:00:00.123456789'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.parse("1600-01-01T00:00:00.123457"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.123456499'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.parse("9999-12-31T23:59:59.123456"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.123456500'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.parse("9999-12-31T23:59:59.123457"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.999999999'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.of(10_000, 1, 1, 0, 0));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.000000000'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.parse("9999-12-31T23:59:59"));
+
+        // Fallback values render with 6 fractional digits as VARCHAR
+        assertThat(assertions.expression("CAST(CAST(a AS VARIANT) AS VARCHAR)")
+                .binding("a", "TIMESTAMP '9999-12-31 23:59:59.123456789'"))
+                .isEqualTo("9999-12-31 23:59:59.123457");
+
+        // Top of signed 64-bit microsecond range
+        assertTimestampCastToVariant(
+                "TIMESTAMP '294247-01-10 04:00:54.775807499'",
+                TIMESTAMP_NTZ_MICROS,
+                LocalDateTime.of(294_247, 1, 10, 4, 0, 54, 775_807_000));
+        for (String literal : List.of(
+                "TIMESTAMP '294247-01-10 04:00:54.775807500'",
+                "TIMESTAMP '294247-01-10 04:00:54.775807999500'")) {
+            assertTrinoExceptionThrownBy(() -> assertions.expression("CAST(a AS VARIANT)")
+                    .binding("a", literal)
+                    .evaluate())
+                    .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                    .hasMessage("Timestamp out of range");
+            assertTrinoExceptionThrownBy(() -> assertions.expression("CAST(a AS VARIANT)")
+                    .binding("a", "ARRAY[%s]".formatted(literal))
+                    .evaluate())
+                    .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                    .hasMessage("Timestamp out of range");
+        }
+    }
+
+    @Test
+    void testCastWithTimestampWithTimeZoneNanosBoundariesAndFallback()
+    {
+        // In-range values
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2024-10-24 12:34:56.123456789 UTC'",
+                TIMESTAMP_UTC_NANOS,
+                Instant.parse("2024-10-24T12:34:56.123456789Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1969-12-31 23:59:59.999999999 UTC'",
+                TIMESTAMP_UTC_NANOS,
+                Instant.parse("1969-12-31T23:59:59.999999999Z"));
+
+        // Exact Long.MIN_VALUE and Long.MAX_VALUE nanos boundaries
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1677-09-21 00:12:43.145224192 UTC'",
+                TIMESTAMP_UTC_NANOS,
+                Instant.parse("1677-09-21T00:12:43.145224192Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2262-04-11 23:47:16.854775807 UTC'",
+                TIMESTAMP_UTC_NANOS,
+                Instant.parse("2262-04-11T23:47:16.854775807Z"));
+
+        // Picosecond rounding (TIMESTAMP(12) WITH TIME ZONE), including carry and boundary crossings
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2024-10-24 12:34:56.123456789499 UTC'",
+                TIMESTAMP_UTC_NANOS,
+                Instant.parse("2024-10-24T12:34:56.123456789Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2024-10-24 12:34:56.123456789500 UTC'",
+                TIMESTAMP_UTC_NANOS,
+                Instant.parse("2024-10-24T12:34:56.123456790Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2024-10-24 12:34:56.123999999500 UTC'",
+                TIMESTAMP_UTC_NANOS,
+                Instant.parse("2024-10-24T12:34:56.124Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1677-09-21 00:12:43.145224191500 UTC'",
+                TIMESTAMP_UTC_NANOS,
+                Instant.parse("1677-09-21T00:12:43.145224192Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2262-04-11 23:47:16.854775807500 UTC'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("2262-04-11T23:47:16.854776Z"));
+
+        // 1 ns beyond Long.MIN_VALUE / Long.MAX_VALUE nanos
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1677-09-21 00:12:43.145224191 UTC'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("1677-09-21T00:12:43.145224Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '2262-04-11 23:47:16.854775808 UTC'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("2262-04-11T23:47:16.854776Z"));
+
+        // Far-past and far-future sentinels (half-down, half-up, rollover, whole second, offset)
+        assertTimestampCastToVariant(
+                "TIMESTAMP '1600-01-01 00:00:00.123456789 UTC'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("1600-01-01T00:00:00.123457Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.123456499 UTC'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("9999-12-31T23:59:59.123456Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.123456500 UTC'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("9999-12-31T23:59:59.123457Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.999999999 UTC'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("+10000-01-01T00:00:00Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.000000000 UTC'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("9999-12-31T23:59:59Z"));
+        assertTimestampCastToVariant(
+                "TIMESTAMP '9999-12-31 23:59:59.123456789 +02:00'",
+                TIMESTAMP_UTC_MICROS,
+                Instant.parse("9999-12-31T21:59:59.123457Z"));
+
+        // Fallback values render with 6 fractional digits as VARCHAR
+        assertThat(assertions.expression("CAST(CAST(a AS VARIANT) AS VARCHAR)")
+                .binding("a", "TIMESTAMP '9999-12-31 23:59:59.123456789 UTC'"))
+                .isEqualTo("9999-12-31 23:59:59.123457 UTC");
+    }
+
+    @Test
     void testCastWithUuid()
     {
         UUID uuid = UUID.fromString("123e4567-e89b-12d3-a456-426655440000");
@@ -1044,6 +1239,110 @@ class TestVariantOperators
         assertThat(assertions.expression("cast(cast(a as ARRAY<JSON>) as JSON)")
                 .binding("a", toVariantLiteral(jsonArrayVariant)))
                 .isEqualTo("[1,\"two\"]");
+
+        Variant jsonArrayWithObjectAndNull = Variant.ofArray(List.of(
+                Variant.ofObject(Map.of(utf8Slice("k"), Variant.ofInt(1))),
+                Variant.NULL_VALUE));
+        assertThat(assertions.expression("CAST(a AS ARRAY(JSON))")
+                .binding("a", toVariantLiteral(jsonArrayWithObjectAndNull)))
+                .asInstanceOf(list(String.class))
+                .containsExactly("{\"k\":1}", null);
+
+        // Off-spec Java-string-ordered small object remapped under a sorted dictionary
+        assertThat(assertions.expression("CAST(CAST(ARRAY[decode_variant(X'0102000307EFBDB1F09F9880', X'0202010000020405610562')] AS VARIANT)[1][U&'\\FF71'] AS VARCHAR)"))
+                .isEqualTo("b");
+    }
+
+    @Test
+    void testVariantToRowCast()
+    {
+        // Field names match the lowercase form of the variant field name, and unknown fields are ignored
+        Variant object = Variant.ofObject(Map.of(
+                utf8Slice("Name"), Variant.ofString("alice"),
+                utf8Slice("ÉTAT"), Variant.ofInt(7),
+                utf8Slice("extra"), Variant.ofBoolean(true)));
+        assertThat(assertions.expression("CAST(a AS ROW(name VARCHAR, \"état\" INTEGER, missing BIGINT))")
+                .binding("a", toVariantLiteral(object)))
+                .asInstanceOf(list(Object.class))
+                .containsExactly("alice", 7, null);
+
+        Variant array = Variant.ofArray(Arrays.asList(
+                Variant.ofObject(Map.of(utf8Slice("KEY"), Variant.ofString("a"), utf8Slice("value"), Variant.ofString("x"))),
+                Variant.ofObject(Map.of(utf8Slice("key"), Variant.ofString("b"))),
+                Variant.NULL_VALUE));
+        assertThat(assertions.expression("CAST(a AS ARRAY(ROW(key VARCHAR, value VARCHAR)))")
+                .binding("a", toVariantLiteral(array)))
+                .asInstanceOf(list(List.class))
+                .containsExactly(
+                        Arrays.asList("a", "x"),
+                        Arrays.asList("b", null),
+                        null);
+
+        assertCastFromVariantThrows(Variant.ofObject(Map.of(utf8Slice("Name"), Variant.ofString("a"), utf8Slice("NAME"), Variant.ofString("b"))), "ROW(name VARCHAR)")
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Duplicate field: name");
+        assertCastFromVariantThrows(Variant.ofObject(Map.of(utf8Slice("état"), Variant.ofString("a"), utf8Slice("ÉTAT"), Variant.ofString("b"))), "ROW(\"état\" VARCHAR)")
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Duplicate field: état");
+        // The Kelvin sign lowercases to an ASCII k, so duplicates are detected across the ASCII and Unicode paths
+        assertCastFromVariantThrows(Variant.ofObject(Map.of(utf8Slice("K"), Variant.ofString("a"), utf8Slice("\u212A"), Variant.ofString("b"))), "ROW(k VARCHAR)")
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Duplicate field: k");
+
+        // More than 255 fields need a 4-byte count and 2-byte field ids
+        assertThat(assertions.expression("CAST(a AS ROW(a299 INTEGER))")
+                .binding("a", toVariantLiteral(objectVariantWithManyFields(300, "a"))))
+                .asInstanceOf(list(Object.class))
+                .containsExactly(299);
+
+        assertThat(assertions.expression("CAST(a AS ROW(a ARRAY(INTEGER)))")
+                .binding("a", toVariantLiteral(Variant.ofObject(Map.of(utf8Slice("a"), Variant.ofArray(List.of(Variant.ofInt(1), Variant.ofInt(2))))))))
+                .asInstanceOf(list(Object.class))
+                .containsExactly(List.of(1, 2));
+
+        // An empty array with 3-byte offsets is the last value, so its offset ends the data
+        assertThat(assertions.expression("CAST(decode_variant(X'1101000161', X'02010000050B00000000') AS ROW(a ARRAY(INTEGER)))"))
+                .asInstanceOf(list(Object.class))
+                .containsExactly(List.of());
+
+        // Long ASCII field names (> 8 bytes), shared 8-byte prefix collision, and non-ASCII byte after the first 8 bytes
+        Variant longNames = Variant.ofObject(Map.of(
+                utf8Slice("LongField9"), Variant.ofInt(9),
+                utf8Slice("LongFieldX"), Variant.ofInt(99),
+                utf8Slice("SixteenByteName!"), Variant.ofInt(16),
+                utf8Slice("SeventeenByteName"), Variant.ofInt(17),
+                utf8Slice("Prefix12É"), Variant.ofInt(20)));
+        assertThat(assertions.expression("CAST(a AS ROW(longfield9 INTEGER, \"sixteenbytename!\" INTEGER, seventeenbytename INTEGER, \"prefix12é\" INTEGER))")
+                .binding("a", toVariantLiteral(longNames)))
+                .asInstanceOf(list(Object.class))
+                .containsExactly(9, 16, 17, 20);
+
+        // Cached field-id lookup across elements in ARRAY(ROW(...)) with known, unknown, missing, and long names
+        Variant cachedArray = Variant.ofArray(List.of(
+                Variant.ofObject(Map.of(
+                        utf8Slice("LongField9"), Variant.ofInt(1),
+                        utf8Slice("extra"), Variant.ofString("skip"),
+                        utf8Slice("Name"), Variant.ofString("first"))),
+                Variant.ofObject(Map.of(
+                        utf8Slice("LongField9"), Variant.ofInt(2),
+                        utf8Slice("extra"), Variant.ofString("skip2"))),
+                Variant.ofObject(Map.of(
+                        utf8Slice("Name"), Variant.ofString("a".repeat(80))))));
+        assertThat(assertions.expression("CAST(a AS ARRAY(ROW(longfield9 INTEGER, name VARCHAR)))")
+                .binding("a", toVariantLiteral(cachedArray)))
+                .asInstanceOf(list(List.class))
+                .containsExactly(
+                        Arrays.asList(1, "first"),
+                        Arrays.asList(2, null),
+                        Arrays.asList(null, "a".repeat(80)));
+
+        // Duplicate detection via cached field-id lookup in a later array element
+        Variant duplicateInSecondElement = Variant.ofArray(List.of(
+                Variant.ofObject(Map.of(utf8Slice("K"), Variant.ofString("ok"))),
+                Variant.ofObject(Map.of(utf8Slice("K"), Variant.ofString("a"), utf8Slice("\u212A"), Variant.ofString("b")))));
+        assertCastFromVariantThrows(duplicateInSecondElement, "ARRAY(ROW(k VARCHAR))")
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Duplicate field: k");
     }
 
     @Test
@@ -1514,6 +1813,23 @@ class TestVariantOperators
                             MAP(ARRAY[CAST(1 AS VARIANT), CAST(2 AS VARIANT)], ARRAY[BIGINT '2', BIGINT '1']),
                             MAP(ARRAY[CAST('three' AS VARIANT)], ARRAY[BIGINT '2'])
                         """);
+    }
+
+    private void assertTimestampCastToVariant(String sqlLiteral, PrimitiveType expectedType, Object expectedValue)
+    {
+        assertCastToVariant(sqlLiteral, expectedValue);
+
+        assertThat(assertions.expression("CAST(a AS VARIANT)")
+                .binding("a", sqlLiteral))
+                .asInstanceOf(type(Variant.class))
+                .extracting(Variant::primitiveType)
+                .isEqualTo(expectedType);
+
+        assertThat(assertions.expression("CAST(a AS VARIANT)")
+                .binding("a", "ARRAY[%s]".formatted(sqlLiteral)))
+                .asInstanceOf(type(Variant.class))
+                .extracting(variant -> variant.getArrayElement(0).primitiveType())
+                .isEqualTo(expectedType);
     }
 
     private void assertCastToVariant(String sqlLiteral, Object expected)

@@ -30,7 +30,7 @@ import java.util.List;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
-import static io.trino.spi.type.TypeUtils.typeHasNaN;
+import static io.trino.spi.type.TypeUtils.containsTypeWithNaN;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
 import static io.trino.sql.ir.IrExpressions.comparison;
@@ -73,7 +73,7 @@ public final class PushDownNegationsExpressionRewriter
                     Expression right = comparison.right();
                     Type leftType = left.type();
                     Type rightType = right.type();
-                    if ((typeHasNaN(leftType) || typeHasNaN(rightType)) && (
+                    if ((containsTypeWithNaN(leftType) || containsTypeWithNaN(rightType)) && (
                             operator == LESS_THAN_OR_EQUAL ||
                                     operator == LESS_THAN)) {
                         return new Call(function, ImmutableList.of(comparison(metadata, charVarcharCoercion, operator, treeRewriter.rewrite(left, context), treeRewriter.rewrite(right, context))));

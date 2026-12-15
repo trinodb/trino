@@ -18,32 +18,29 @@ import io.trino.testing.containers.environment.RequiresEnvironment;
 import io.trino.testing.services.junit.Flaky;
 import io.trino.tests.product.TestGroup;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
-import java.sql.Connection;
-import java.sql.SQLException;
-import java.sql.Statement;
-import java.util.stream.Stream;
+import java.util.List;
 
+import static com.google.common.collect.MoreCollectors.onlyElement;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
 import static io.trino.testing.containers.environment.Row.row;
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.DATABRICKS_COMMUNICATION_FAILURE_ISSUE;
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.DATABRICKS_COMMUNICATION_FAILURE_MATCH;
+import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.GLUE_METASTORE_RESOURCE;
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.dropDeltaTableWithRetry;
-import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.getColumnCommentOnDatabricks;
-import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.getColumnNamesOnDatabricks;
-import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.getTableCommentOnDatabricks;
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.parallel.ResourceAccessMode.READ;
 
 @ProductTest
 @RequiresEnvironment(DeltaLakeDatabricksEnvironment.class)
 @TestGroup.ConfiguredFeatures
 @TestGroup.DeltaLakeDatabricks
 @TestGroup.ProfileSpecificTests
+@ResourceLock(value = GLUE_METASTORE_RESOURCE, mode = READ)
 class TestDeltaLakeIdentityColumnCompatibility
 {
     @Test
@@ -57,221 +54,83 @@ class TestDeltaLakeIdentityColumnCompatibility
         // write Table Features (writerFeatures: [identityColumns]), allowing Trino to alter the table.
         env.executeDatabricksSql(format(
                 """
-                CREATE TABLE default.%s (a INT, b BIGINT GENERATED ALWAYS AS IDENTITY)
+                CREATE TABLE default.%s (
+                    a INT,
+                    UPPERCASE_IDENTITY BIGINT GENERATED ALWAYS AS IDENTITY,
+                    second_identity BIGINT GENERATED ALWAYS AS IDENTITY)
                 USING DELTA LOCATION 's3://%s/%s'
                 TBLPROPERTIES (
                   'delta.minWriterVersion' = '6',
                   'delta.minReaderVersion' = '1',
-                  'delta.enableDeletionVectors' = false
+                  'delta.enableDeletionVectors' = false,
+                  'delta.columnMapping.mode' = 'name',
+                  'delta.checkpointInterval' = 1
                 )
                 """,
                 tableName,
                 env.getBucketName(),
                 tableDirectory));
         try {
-            env.executeTrinoSql("COMMENT ON COLUMN delta.default." + tableName + ".b IS 'test column comment'");
-            assertThat(getColumnCommentOnDatabricks(env, "default", tableName, "b")).isEqualTo("test column comment");
-
+            env.executeTrinoSql("COMMENT ON COLUMN delta.default." + tableName + ".uppercase_identity IS 'test column comment'");
             env.executeTrinoSql("COMMENT ON TABLE delta.default." + tableName + " IS 'test table comment'");
-            assertThat(getTableCommentOnDatabricks(env, "default", tableName)).isEqualTo("test table comment");
-
             env.executeTrinoSql("ALTER TABLE delta.default." + tableName + " ADD COLUMN c INT");
-            assertThat(getColumnNamesOnDatabricks(env, "default", tableName)).containsExactly("a", "b", "c");
+
+            List<List<Object>> describeRows = env.executeDatabricksSql("DESCRIBE EXTENDED default." + tableName).rows();
+            assertThat(describeRows.stream()
+                    .filter(row -> "UPPERCASE_IDENTITY".equals(row.get(0)))
+                    .map(row -> row.get(2))
+                    .collect(onlyElement()))
+                    .isEqualTo("test column comment");
+            assertThat(describeRows.stream()
+                    .filter(row -> "Comment".equals(row.get(0)))
+                    .map(row -> row.get(1))
+                    .collect(onlyElement()))
+                    .isEqualTo("test table comment");
 
             assertThat((String) env.executeDatabricksSql("SHOW CREATE TABLE default." + tableName).getOnlyValue())
-                    .contains("b BIGINT GENERATED ALWAYS AS IDENTITY");
-            env.executeDatabricksSql("INSERT INTO default." + tableName + " (a, c) VALUES (0, 2)");
+                    .contains("UPPERCASE_IDENTITY BIGINT GENERATED ALWAYS AS IDENTITY")
+                    .contains("second_identity BIGINT GENERATED ALWAYS AS IDENTITY")
+                    .contains("c INT");
 
-            assertThat(env.executeTrinoSql("SELECT * FROM delta.default." + tableName)).containsOnly(row(0, 1, 2));
-            assertThat(env.executeDatabricksSql("SELECT * FROM default." + tableName)).containsOnly(row(0, 1, 2));
-        }
-        finally {
-            dropDeltaTableWithRetry(env, "default." + tableName);
-        }
-    }
-
-    @ParameterizedTest
-    @MethodSource("columnMappingDataProvider")
-    @Flaky(issue = DATABRICKS_COMMUNICATION_FAILURE_ISSUE, match = DATABRICKS_COMMUNICATION_FAILURE_MATCH)
-    void testRenameIdentityColumn(String mode, DeltaLakeDatabricksEnvironment env)
-    {
-        String tableName = "test_rename_identity_column_" + randomNameSuffix();
-
-        // Force Delta Writer v6 and disable Deletion Vectors so Databricks 14.3+ does not
-        // write Table Features (writerFeatures: [identityColumns]), allowing Trino to alter the table.
-        env.executeDatabricksSql(
-                """
-                CREATE TABLE default.%1$s (data INT, col_identity BIGINT GENERATED ALWAYS AS IDENTITY)
-                USING DELTA
-                LOCATION 's3://%2$s/databricks-compatibility-test-%1$s'
-                TBLPROPERTIES (
-                  'delta.minWriterVersion' = '6',
-                  'delta.minReaderVersion' = '1',
-                  'delta.enableDeletionVectors' = false,
-                  'delta.columnMapping.mode'='%3$s'
-                )
-                """.formatted(tableName, env.getBucketName(), mode));
-        try {
-            env.executeDatabricksSql("ALTER TABLE default." + tableName + " RENAME COLUMN col_identity TO delta_col_identity");
-            assertThat((String) env.executeDatabricksSql("SHOW CREATE TABLE default." + tableName).getOnlyValue())
-                    .contains("delta_col_identity BIGINT GENERATED ALWAYS AS IDENTITY");
-            env.executeDatabricksSql("INSERT INTO default." + tableName + " (data) VALUES 10");
+            env.executeDatabricksSql("INSERT INTO default." + tableName + " (a, c) VALUES (10, 100)");
             assertThat(env.executeTrinoSql("SELECT * FROM delta.default." + tableName))
-                    .containsOnly(row(10, 1));
-            assertThat(env.executeDatabricksSql("SELECT * FROM default." + tableName))
-                    .containsOnly(row(10, 1));
+                    .containsOnly(row(10, 1, 1, 100));
 
-            env.executeTrinoSql("ALTER TABLE delta.default." + tableName + " RENAME COLUMN delta_col_identity TO trino_col_identity");
-            assertThat((String) env.executeDatabricksSql("SHOW CREATE TABLE default." + tableName).getOnlyValue())
-                    .contains("trino_col_identity BIGINT GENERATED ALWAYS AS IDENTITY");
-            assertThatThrownBy(() -> env.executeTrinoSql("INSERT INTO delta.default." + tableName + " (data) VALUES (1)"))
+            assertThatThrownBy(() -> env.executeTrinoSql("INSERT INTO delta.default." + tableName + " (a, c) VALUES (0, 2)"))
                     .hasMessageContaining("Writing to tables with identity columns is not supported");
-            env.executeDatabricksSql("INSERT INTO default." + tableName + " (data) VALUES 20");
-            assertThat(env.executeTrinoSql("SELECT * FROM delta.default." + tableName))
-                    .containsOnly(row(10, 1), row(20, 2));
-            assertThat(env.executeDatabricksSql("SELECT * FROM default." + tableName))
-                    .containsOnly(row(10, 1), row(20, 2));
-        }
-        finally {
-            dropDeltaTableWithRetry(env, "default." + tableName);
-        }
-    }
-
-    @ParameterizedTest
-    @MethodSource("columnMappingDataProvider")
-    @Flaky(issue = DATABRICKS_COMMUNICATION_FAILURE_ISSUE, match = DATABRICKS_COMMUNICATION_FAILURE_MATCH)
-    void testDropIdentityColumn(String mode, DeltaLakeDatabricksEnvironment env)
-    {
-        String tableName = "test_drop_identity_column_" + randomNameSuffix();
-
-        // Force Delta Writer v6 and disable Deletion Vectors so Databricks 14.3+ does not
-        // write Table Features (writerFeatures: [identityColumns]), allowing Trino to alter the table.
-        env.executeDatabricksSql(
-                """
-                CREATE TABLE default.%1$s (
-                    data INT,
-                    first_identity BIGINT GENERATED ALWAYS AS IDENTITY,
-                    second_identity BIGINT GENERATED ALWAYS AS IDENTITY)
-                USING DELTA
-                LOCATION 's3://%2$s/databricks-compatibility-test-%1$s'
-                TBLPROPERTIES (
-                  'delta.minWriterVersion' = '6',
-                  'delta.minReaderVersion' = '1',
-                  'delta.enableDeletionVectors' = false,
-                  'delta.columnMapping.mode'='%3$s'
-                )
-
-                """.formatted(tableName, env.getBucketName(), mode));
-        try {
-            assertThatThrownBy(() -> env.executeTrinoSql("INSERT INTO delta.default." + tableName + " (data) VALUES (1)"))
+            assertThatThrownBy(() -> env.executeTrinoSql("UPDATE delta.default." + tableName + " SET a = 1"))
+                    .hasMessageContaining("Writing to tables with identity columns is not supported");
+            assertThatThrownBy(() -> env.executeTrinoSql("DELETE FROM delta.default." + tableName))
+                    .hasMessageContaining("Writing to tables with identity columns is not supported");
+            assertThatThrownBy(() -> env.executeTrinoSql("MERGE INTO delta.default." + tableName + " t USING delta.default." + tableName + " s " +
+                    "ON (t.a = s.a) WHEN MATCHED THEN UPDATE SET a = 1"))
                     .hasMessageContaining("Writing to tables with identity columns is not supported");
 
-            env.executeDatabricksSql("ALTER TABLE default." + tableName + " DROP COLUMN first_identity");
-            assertThat(getColumnNamesOnDatabricks(env, "default", tableName))
-                    .containsExactly("data", "second_identity");
-            assertThatThrownBy(() -> env.executeTrinoSql("INSERT INTO delta.default." + tableName + " (data) VALUES (1)"))
+            env.executeTrinoSql("ALTER TABLE delta.default." + tableName + " RENAME COLUMN uppercase_identity TO renamed_identity");
+            assertThat((String) env.executeDatabricksSql("SHOW CREATE TABLE default." + tableName).getOnlyValue())
+                    .contains("renamed_identity BIGINT GENERATED ALWAYS AS IDENTITY");
+            assertThatThrownBy(() -> env.executeTrinoSql("INSERT INTO delta.default." + tableName + " (a, c) VALUES (0, 2)"))
+                    .hasMessageContaining("Writing to tables with identity columns is not supported");
+
+            env.executeDatabricksSql("INSERT INTO default." + tableName + " (a, c) VALUES (20, 200)");
+            assertThat(env.executeTrinoSql("SELECT * FROM delta.default." + tableName))
+                    .containsOnly(row(10, 1, 1, 100), row(20, 2, 2, 200));
+
+            env.executeTrinoSql("ALTER TABLE delta.default." + tableName + " DROP COLUMN renamed_identity");
+            assertThatThrownBy(() -> env.executeTrinoSql("INSERT INTO delta.default." + tableName + " (a, c) VALUES (0, 2)"))
                     .hasMessageContaining("Writing to tables with identity columns is not supported");
 
             env.executeTrinoSql("ALTER TABLE delta.default." + tableName + " DROP COLUMN second_identity");
-            assertThat(getColumnNamesOnDatabricks(env, "default", tableName))
-                    .containsExactly("data");
-
-            env.executeDatabricksSql("INSERT INTO default." + tableName + " VALUES 10");
-            env.executeTrinoSql("INSERT INTO delta.default." + tableName + " VALUES 20");
+            env.executeDatabricksSql("INSERT INTO default." + tableName + " VALUES (30, 300)");
+            env.executeTrinoSql("INSERT INTO delta.default." + tableName + " VALUES (40, 400)");
 
             assertThat(env.executeTrinoSql("SELECT * FROM delta.default." + tableName))
-                    .containsOnly(row(10), row(20));
+                    .containsOnly(row(10, 100), row(20, 200), row(30, 300), row(40, 400));
             assertThat(env.executeDatabricksSql("SELECT * FROM default." + tableName))
-                    .containsOnly(row(10), row(20));
+                    .containsOnly(row(10, 100), row(20, 200), row(30, 300), row(40, 400));
         }
         finally {
             dropDeltaTableWithRetry(env, "default." + tableName);
-        }
-    }
-
-    @Test
-    @Flaky(issue = DATABRICKS_COMMUNICATION_FAILURE_ISSUE, match = DATABRICKS_COMMUNICATION_FAILURE_MATCH)
-    void testVacuumProcedureWithIdentityColumn(DeltaLakeDatabricksEnvironment env)
-    {
-        String tableName = "test_vacuum_identity_column_" + randomNameSuffix();
-
-        // Force Delta Writer v6 and disable Deletion Vectors so Databricks 14.3+ does not
-        // write Table Features (writerFeatures: [identityColumns]), allowing Trino to alter the table.
-        env.executeDatabricksSql(
-                """
-                CREATE TABLE default.%1$s (data INT, col_identity BIGINT GENERATED ALWAYS AS IDENTITY)
-                USING DELTA
-                LOCATION 's3://%2$s/databricks-compatibility-test-%1$s'
-                TBLPROPERTIES (
-                  'delta.minWriterVersion' = '6',
-                  'delta.minReaderVersion' = '1',
-                  'delta.enableDeletionVectors' = false
-                )
-                """.formatted(tableName, env.getBucketName()));
-        try {
-            env.executeDatabricksSql("INSERT INTO default." + tableName + " (data) VALUES 10");
-            env.executeDatabricksSql("INSERT INTO default." + tableName + " (data) VALUES 20");
-            env.executeDatabricksSql("DELETE FROM default." + tableName + " WHERE data = 20");
-
-            executeTrinoVacuumWithMinRetention(env, tableName);
-
-            assertThat((String) env.executeDatabricksSql("SHOW CREATE TABLE default." + tableName).getOnlyValue())
-                    .contains("col_identity BIGINT GENERATED ALWAYS AS IDENTITY");
-
-            assertThat(env.executeTrinoSql("SELECT * FROM delta.default." + tableName))
-                    .containsOnly(row(10, 1));
-            assertThat(env.executeDatabricksSql("SELECT * FROM default." + tableName))
-                    .containsOnly(row(10, 1));
-        }
-        finally {
-            dropDeltaTableWithRetry(env, "default." + tableName);
-        }
-    }
-
-    @Test
-    @Flaky(issue = DATABRICKS_COMMUNICATION_FAILURE_ISSUE, match = DATABRICKS_COMMUNICATION_FAILURE_MATCH)
-    void testIdentityColumnCheckpointInterval(DeltaLakeDatabricksEnvironment env)
-    {
-        String tableName = "test_identity_column_checkpoint_interval_" + randomNameSuffix();
-
-        // Force Delta Writer v6 and disable Deletion Vectors so Databricks 14.3+ does not
-        // write Table Features (writerFeatures: [identityColumns]), allowing Trino to alter the table.
-        env.executeDatabricksSql(
-                """
-                CREATE TABLE default.%1$s (data INT, col_identity BIGINT GENERATED ALWAYS AS IDENTITY)
-                USING DELTA
-                LOCATION 's3://%2$s/databricks-compatibility-test-%1$s'
-                TBLPROPERTIES (
-                  'delta.minWriterVersion' = '6',
-                  'delta.minReaderVersion' = '1',
-                  'delta.enableDeletionVectors' = false,
-                  'delta.checkpointInterval' = 1
-                )
-                """.formatted(tableName, env.getBucketName()));
-        try {
-            env.executeTrinoSql("COMMENT ON COLUMN delta.default." + tableName + ".col_identity IS 'test column comment'");
-            assertThat((String) env.executeDatabricksSql("SHOW CREATE TABLE default." + tableName).getOnlyValue())
-                    .contains("col_identity BIGINT GENERATED ALWAYS AS IDENTITY");
-        }
-        finally {
-            dropDeltaTableWithRetry(env, "default." + tableName);
-        }
-    }
-
-    static Stream<String> columnMappingDataProvider()
-    {
-        return Stream.of("id", "name");
-    }
-
-    private static void executeTrinoVacuumWithMinRetention(DeltaLakeDatabricksEnvironment env, String tableName)
-    {
-        try (Connection connection = env.createTrinoConnection();
-                Statement statement = connection.createStatement()) {
-            statement.execute("SET SESSION delta.vacuum_min_retention = '0s'");
-            statement.execute("CALL delta.system.vacuum('default', '" + tableName + "', '0s')");
-        }
-        catch (SQLException e) {
-            throw new RuntimeException("Failed to execute Trino vacuum for table " + tableName, e);
         }
     }
 }

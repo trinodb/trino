@@ -207,4 +207,25 @@ public class TestPriorityQueue
         assertThat(queue.poll()).isEqualTo("hello");
         assertThat(queue.poll()).isEqualTo("world");
     }
+
+    @Test
+    public void testAddOrReplace()
+    {
+        PriorityQueue<String> queue = new PriorityQueue<>();
+
+        queue.add("a", 1);
+        queue.add("b", 2);
+        queue.add("c", 2);
+
+        queue.addOrReplace("a", 3);
+        // a replaced value goes behind values of equal priority
+        queue.addOrReplace("b", 2);
+        queue.addOrReplace("d", 2);
+
+        assertThat(queue.poll()).isEqualTo("c");
+        assertThat(queue.poll()).isEqualTo("b");
+        assertThat(queue.poll()).isEqualTo("d");
+        assertThat(queue.poll()).isEqualTo("a");
+        assertThat(queue.poll()).isNull();
+    }
 }

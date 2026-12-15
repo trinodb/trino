@@ -721,16 +721,24 @@ specified partition count.
 
 :::{function} spatial_partitions(KdbTree, Geometry) -> array(integer)
 Returns the IDs of spatial partitions whose extents intersect the
-two-dimensional envelope of the input geometry. Returns `NULL` if the input
-geometry is empty.
+two-dimensional envelope of the input geometry. For the part of the envelope
+outside the extent of the KDB tree, returns the IDs of the closest partitions.
+If a bound of the envelope is `NaN`, the envelope covers the whole of that axis.
+Returns `NULL` if the input geometry is empty.
 :::
 
 :::{function} spatial_partitions(KdbTree, Geometry, distance) -> array(integer)
 :noindex: true
 
 Returns the IDs of spatial partitions whose extents intersect the
-two-dimensional envelope of the input geometry expanded by `distance`. Returns
-`NULL` if the input geometry is empty.
+two-dimensional envelope of the input geometry expanded by `distance`. The
+expansion includes a small margin for rounding, which can add a neighboring
+partition even if `distance` is `0`. For the part of the expanded envelope
+outside the extent of the KDB tree, returns the IDs of the closest partitions.
+If a bound of the envelope is `NaN`, the envelope covers the whole of that axis.
+Returns `NULL` if the input geometry is empty. Returns an empty array if
+`distance` is negative or `NaN`. Returns the IDs of all partitions if
+`distance` is positive infinity.
 :::
 
 ## Bing tiles

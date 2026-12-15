@@ -319,7 +319,7 @@ public final class ColumnReaderFactory
                 memoryContext);
     }
 
-    private static boolean isFlatColumn(PrimitiveField field)
+    static boolean isFlatColumn(PrimitiveField field)
     {
         return field.getDescriptor().getPath().length == 1 && field.getRepetitionLevel() == 0;
     }

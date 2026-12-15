@@ -583,7 +583,7 @@ public final class GlueConverter
         return Optional.empty();
     }
 
-    // Glue will accept null as min/max values, but return 0 when reading
+    // Glue will accept null as min/max values or invalid average lengths, but return 0 when reading
     // to avoid incorrect statistics we skip writes for columns that have min/max null
     // this can be removed once Glue fixes this behavior
     private static boolean isGlueWritable(HiveColumnStatistics columnStatistics)
@@ -603,6 +603,12 @@ public final class GlueConverter
         if (columnStatistics.getIntegerStatistics().isPresent()) {
             IntegerStatistics integerStatistics = columnStatistics.getIntegerStatistics().get();
             return integerStatistics.getMin().isPresent() && integerStatistics.getMax().isPresent();
+        }
+        if (columnStatistics.getAverageColumnLength().isPresent()) {
+            double averageLength = columnStatistics.getAverageColumnLength().orElseThrow();
+            return Double.isFinite(averageLength)
+                    && averageLength >= 0
+                    && (columnStatistics.getMaxValueSizeInBytes().isEmpty() || averageLength <= columnStatistics.getMaxValueSizeInBytes().orElseThrow());
         }
         return true;
     }

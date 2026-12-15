@@ -29,7 +29,6 @@ import okhttp3.Interceptor;
 import okhttp3.JavaNetCookieJar;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
-import okhttp3.internal.tls.LegacyHostnameVerifier;
 import okhttp3.logging.HttpLoggingInterceptor;
 import okhttp3.logging.HttpLoggingInterceptor.Level;
 import org.ietf.jgss.GSSCredential;
@@ -104,9 +103,14 @@ public final class OkHttpUtil
         }
 
         String credential = Credentials.basic(user, password);
-        return chain -> chain.proceed(chain.request().newBuilder()
-                .header(AUTHORIZATION, credential)
-                .build());
+        return chain -> {
+            if (isCredentialsExcluded(chain.request())) {
+                return chain.proceed(chain.request());
+            }
+            return chain.proceed(chain.request().newBuilder()
+                    .header(AUTHORIZATION, credential)
+                    .build());
+        };
     }
 
     public static Interceptor tokenAuth(String accessToken)
@@ -114,8 +118,39 @@ public final class OkHttpUtil
         requireNonNull(accessToken, "accessToken is null");
         checkArgument(CharMatcher.inRange((char) 33, (char) 126).matchesAllOf(accessToken));
 
+        return chain -> {
+            if (isCredentialsExcluded(chain.request())) {
+                return chain.proceed(chain.request());
+            }
+            return chain.proceed(chain.request().newBuilder()
+                    .addHeader(AUTHORIZATION, "Bearer " + accessToken)
+                    .build());
+        };
+    }
+
+    /**
+     * Marks the request so that the built-in authentication interceptors and authenticators don't add credentials to it.
+     * Extra headers are still added.
+     */
+    public static Request.Builder excludeCredentials(Request.Builder builder)
+    {
+        return builder.tag(CredentialsExcluded.class, CredentialsExcluded.INSTANCE);
+    }
+
+    public static boolean isCredentialsExcluded(Request request)
+    {
+        return request.tag(CredentialsExcluded.class) != null;
+    }
+
+    /**
+     * Restores sending credentials with requests marked by {@link #excludeCredentials}, for proxies or gateways
+     * that require them on every request. It must be an application interceptor, so it runs before the authentication
+     * interceptors, and before following redirects and answering authentication challenges.
+     */
+    public static Interceptor includeExcludedCredentials()
+    {
         return chain -> chain.proceed(chain.request().newBuilder()
-                .addHeader(AUTHORIZATION, "Bearer " + accessToken)
+                .tag(CredentialsExcluded.class, null)
                 .build());
     }
 
@@ -235,7 +270,7 @@ public final class OkHttpUtil
             Optional<String> trustStoreType,
             boolean useSystemTrustStore)
     {
-        if (!keyStorePath.isPresent() && !useSystemKeyStore && !trustStorePath.isPresent() && !useSystemTrustStore) {
+        if (!isSslStoreConfigured(keyStorePath, useSystemKeyStore, trustStorePath, useSystemTrustStore)) {
             return;
         }
 
@@ -297,11 +332,18 @@ public final class OkHttpUtil
             sslContext.init(keyManagers, new TrustManager[] {trustManager}, null);
 
             clientBuilder.sslSocketFactory(new SingleLabelDomainSNISSLSocketFactory(sslContext.getSocketFactory()), trustManager);
-            clientBuilder.hostnameVerifier(LegacyHostnameVerifier.INSTANCE);
         }
         catch (GeneralSecurityException | IOException e) {
             throw new ClientException("Error setting up SSL: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * Whether {@link #setupSsl} installs its own trust manager.
+     */
+    public static boolean isSslStoreConfigured(Optional<String> keyStorePath, boolean useSystemKeyStore, Optional<String> trustStorePath, boolean useSystemTrustStore)
+    {
+        return keyStorePath.isPresent() || useSystemKeyStore || trustStorePath.isPresent() || useSystemTrustStore;
     }
 
     private static void validateCertificates(KeyStore keyStore)
@@ -408,11 +450,6 @@ public final class OkHttpUtil
         clientBuilder.authenticator(handler);
     }
 
-    public static void setupAlternateHostnameVerification(OkHttpClient.Builder clientBuilder, String alternativeHostname)
-    {
-        clientBuilder.hostnameVerifier((hostname, session) -> LegacyHostnameVerifier.INSTANCE.verify(alternativeHostname, session));
-    }
-
     private static GSSContextProvider getDelegatedGSSContextProvider(Optional<GSSCredential> gssCredential)
     {
         return gssCredential.map(DelegatedConstrainedContextProvider::new)
@@ -507,5 +544,10 @@ public final class OkHttpUtil
                 ((SSLSocket) socket).setSSLParameters(params);
             }
         }
+    }
+
+    private enum CredentialsExcluded
+    {
+        INSTANCE
     }
 }

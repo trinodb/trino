@@ -17,12 +17,20 @@ import io.trino.spi.block.BlockBuilder;
 import org.junit.jupiter.api.Test;
 
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.plugin.ml.type.ClassifierType.BIGINT_CLASSIFIER;
 import static io.trino.plugin.ml.type.ClassifierType.VARCHAR_CLASSIFIER;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class TestModelType
 {
+    @Test
+    void testClassifierDisplayName()
+    {
+        assertThat(BIGINT_CLASSIFIER.getDisplayName()).isEqualTo("Classifier(bigint)");
+        assertThat(VARCHAR_CLASSIFIER.getDisplayName()).isEqualTo("Classifier(varchar)");
+    }
+
     @Test
     void testClassifierDisplayValue()
     {

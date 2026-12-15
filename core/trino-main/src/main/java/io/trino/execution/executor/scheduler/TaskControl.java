@@ -125,17 +125,6 @@ final class TaskControl
         return true;
     }
 
-    public void markNotReady()
-    {
-        lock.lock();
-        try {
-            ready = false;
-        }
-        finally {
-            lock.unlock();
-        }
-    }
-
     public boolean isReady()
     {
         lock.lock();
@@ -181,17 +170,6 @@ final class TaskControl
         }
     }
 
-    public void markBlocked()
-    {
-        lock.lock();
-        try {
-            blocked = true;
-        }
-        finally {
-            lock.unlock();
-        }
-    }
-
     public void awaitUnblock()
     {
         lock.lock();
@@ -214,13 +192,17 @@ final class TaskControl
      */
     public boolean transitionToBlocked()
     {
-        boolean success = transitionTo(State.BLOCKED);
-
-        if (success) {
-            markBlocked();
+        lock.lock();
+        try {
+            boolean success = transitionToLocked(State.BLOCKED);
+            if (success) {
+                blocked = true;
+            }
+            return success;
         }
-
-        return success;
+        finally {
+            lock.unlock();
+        }
     }
 
     public void transitionToFinished()
@@ -233,13 +215,17 @@ final class TaskControl
      */
     public boolean transitionToWaiting()
     {
-        boolean success = transitionTo(State.WAITING);
-
-        if (success) {
-            markNotReady();
+        lock.lock();
+        try {
+            boolean success = transitionToLocked(State.WAITING);
+            if (success) {
+                ready = false;
+            }
+            return success;
         }
-
-        return success;
+        finally {
+            lock.unlock();
+        }
     }
 
     /**
@@ -254,19 +240,25 @@ final class TaskControl
     {
         lock.lock();
         try {
-            recordPeriodEnd(this.state);
-
-            if (cancelled) {
-                this.state = State.INTERRUPTED;
-                return false;
-            }
-            else {
-                this.state = state;
-                return true;
-            }
+            return transitionToLocked(state);
         }
         finally {
             lock.unlock();
+        }
+    }
+
+    @GuardedBy("lock")
+    private boolean transitionToLocked(State state)
+    {
+        recordPeriodEnd(this.state);
+
+        if (cancelled) {
+            this.state = State.INTERRUPTED;
+            return false;
+        }
+        else {
+            this.state = state;
+            return true;
         }
     }
 

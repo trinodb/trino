@@ -869,11 +869,19 @@ public class TestSortedRangeSet
     }
 
     @Test
-    public void testUnionManyDictionaryBackedDiscreteSets()
+    public void testUnionManyVarcharDiscreteSets()
+            throws Exception
     {
-        SortedRangeSet first = SortedRangeSet.of(VARCHAR, utf8Slice("a"), utf8Slice("c"));
-        assertThat(first.getSortedRanges()).isInstanceOf(DictionaryBlock.class);
-        ValueSet result = first.union(List.of(SortedRangeSet.of(VARCHAR, utf8Slice("b")), SortedRangeSet.of(VARCHAR, utf8Slice("c"), utf8Slice("d"))));
+        SortedRangeSet compact = SortedRangeSet.of(VARCHAR, utf8Slice("a"), utf8Slice("c"));
+        assertThat(compact.getSortedRanges()).isInstanceOf(DictionaryBlock.class);
+
+        JsonMapper mapper = createJsonMapper();
+        ObjectNode json = mapper.valueToTree(compact);
+        json.put("discreteSetMarker", "UNKNOWN");
+        SortedRangeSet pairForm = mapper.treeToValue(json, SortedRangeSet.class);
+        assertThat(pairForm.isDiscreteSet()).isTrue();
+
+        ValueSet result = pairForm.union(List.of(SortedRangeSet.of(VARCHAR, utf8Slice("b")), SortedRangeSet.of(VARCHAR, utf8Slice("c"), utf8Slice("d"))));
         assertThat(result).isEqualTo(SortedRangeSet.of(VARCHAR, utf8Slice("a"), utf8Slice("b"), utf8Slice("c"), utf8Slice("d")));
         assertThat(result.isDiscreteSet()).isTrue();
     }
@@ -885,8 +893,10 @@ public class TestSortedRangeSet
         JsonMapper mapper = createJsonMapper();
         ObjectNode json = mapper.valueToTree(SortedRangeSet.of(BIGINT, 7L));
         json.set("sortedRanges", mapper.valueToTree(RunLengthEncodedBlock.create(BIGINT, 7L, 2)));
+        json.put("discreteSetMarker", "UNKNOWN");
         SortedRangeSet runLengthEncoded = mapper.treeToValue(json, SortedRangeSet.class);
         assertThat(runLengthEncoded.getSortedRanges()).isInstanceOf(RunLengthEncodedBlock.class);
+        assertThat(runLengthEncoded.isDiscreteSet()).isTrue();
 
         ValueSet result = runLengthEncoded.union(List.of(SortedRangeSet.of(BIGINT, 5L, 9L), runLengthEncoded));
         assertThat(result).isEqualTo(SortedRangeSet.of(BIGINT, 5L, 7L, 9L));

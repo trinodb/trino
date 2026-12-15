@@ -22,6 +22,7 @@ import io.airlift.units.DataSize;
 import io.trino.ExceededMemoryLimitException;
 import io.trino.RowPagesBuilder;
 import io.trino.connector.CatalogServiceProvider;
+import io.trino.operator.Driver;
 import io.trino.operator.DriverContext;
 import io.trino.operator.JoinOperatorType;
 import io.trino.operator.NullSafeHashCompiler;
@@ -34,6 +35,7 @@ import io.trino.operator.join.JoinOperatorInfo;
 import io.trino.operator.join.nonspilling.JoinTestUtils.BuildSideSetup;
 import io.trino.operator.join.nonspilling.JoinTestUtils.TestInternalJoinFilterFunction;
 import io.trino.spi.Page;
+import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
@@ -59,6 +61,7 @@ import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.JoinOperatorType.fullOuterJoin;
 import static io.trino.operator.JoinOperatorType.innerJoin;
 import static io.trino.operator.JoinOperatorType.probeOuterJoin;
@@ -74,7 +77,6 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
-import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -212,6 +214,53 @@ public class TestHashJoinOperator
         assertThat(actual).containsExactlyElementsOf(expected);
     }
 
+    @Test
+    public void testInnerJoinWithNullableRunLengthEncodedAndDictionaryProbe()
+    {
+        TaskContext taskContext = createTaskContext();
+
+        // build factory
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(VARCHAR, BIGINT))
+                .row("20", 1L)
+                .row("21", 2L)
+                .row("21", 3L);
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, false, taskContext, buildPages, Ints.asList(0), Optional.empty(), true);
+        JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = buildSideSetup.getLookupSourceFactoryManager();
+
+        // probe factory
+        RowPagesBuilder probePagesBuilder = rowPagesBuilder(ImmutableList.of(VARCHAR, BIGINT))
+                .addBlocksPage(
+                        RunLengthEncodedBlock.create(VARCHAR, null, 2),
+                        createLongsBlock(42, 43))
+                .addBlocksPage(
+                        DictionaryBlock.create(2, createStringsBlock("-1", null), new int[] {0, 0}),
+                        createLongsBlock(52, 53))
+                .addBlocksPage(
+                        createStringsBlock("21", null),
+                        createLongsBlock(62, 63));
+        OperatorFactory joinOperatorFactory = innerJoinOperatorFactory(lookupSourceFactory, probePagesBuilder, Ints.asList(0), true);
+
+        // build drivers and operators
+        instantiateBuildDrivers(buildSideSetup, taskContext);
+        buildLookupSource(executor, buildSideSetup);
+
+        DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
+        List<Page> pages = toPages(joinOperatorFactory, driverContext, probePagesBuilder.build(), true, true);
+
+        assertThat(pages).hasSize(1);
+        assertThat(pages.get(0).getBlock(2)).isInstanceOf(VariableWidthBlock.class);
+        assertThat(pages.get(0).getBlock(3)).isInstanceOf(LongArrayBlock.class);
+        assertThat(getJoinOperatorInfo(driverContext).getTotalProbes()).isEqualTo(3);
+
+        // expected
+        MaterializedResult expected = MaterializedResult.resultBuilder(concat(probePagesBuilder.getTypes(), buildPages.getTypes()))
+                .row("21", 62L, "21", 3L)
+                .row("21", 62L, "21", 2L)
+                .build();
+        MaterializedResult actual = toMaterializedResult(expected.getTypes(), pages);
+        assertThat(actual).containsExactlyElementsOf(expected);
+    }
+
     private JoinOperatorInfo getJoinOperatorInfo(DriverContext driverContext)
     {
         return (JoinOperatorInfo) getOnlyElement(driverContext.getOperatorStats()).getInfo();
@@ -255,13 +304,15 @@ public class TestHashJoinOperator
         Page probeInput = probePages.addSequencePage(100, 0).buildPage();
         OperatorFactory joinOperatorFactory = join(
                 innerJoin(false, false),
+                true,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactory,
                 true,
                 probePages.getTypes(),
                 Ints.asList(0),
-                Optional.empty());
+                Optional.empty(),
+                HASH_COMPILER);
 
         instantiateBuildDrivers(buildSideSetup, taskContext);
         buildLookupSource(executor, buildSideSetup);
@@ -272,23 +323,19 @@ public class TestHashJoinOperator
 
             // we will yield 40 times due to filterFunction
             for (int i = 0; i < entries; i++) {
-                driverContext.getYieldSignal().setWithDelay(5 * SECONDS.toNanos(1), driverContext.getYieldExecutor());
                 filterFunctionCalls.set(0);
                 assertThat(operator.getOutput()).isNull();
                 assertThat(filterFunctionCalls.get())
                         .describedAs("Expected join to stop processing (yield) after calling filter function once")
                         .isEqualTo(1);
-                driverContext.getYieldSignal().reset();
+                driverContext.getYieldSignal().resetYieldForTesting();
             }
-            // delayed yield is not going to prevent operator from producing a page now (yield won't be forced because filter function won't be called anymore)
-            driverContext.getYieldSignal().setWithDelay(5 * SECONDS.toNanos(1), driverContext.getYieldExecutor());
             // expect output page to be produced within few calls to getOutput(), e.g. to facilitate spill
             Page output = null;
             for (int i = 0; output == null && i < 5; i++) {
                 output = operator.getOutput();
             }
             assertThat(output).isNotNull();
-            driverContext.getYieldSignal().reset();
 
             // make sure we have all 4 entries
             assertThat(output.getPositionCount()).isEqualTo(entries);
@@ -475,6 +522,209 @@ public class TestHashJoinOperator
                 .row(1L, 1L)
                 .row(1L, 1L)
                 .row(2L, 2L)
+                .build();
+
+        assertOperatorEquals(joinOperatorFactory, taskContext.addPipelineContext(0, true, true, false).addDriverContext(), probeInput, expected, true);
+    }
+
+    @Test
+    public void testInnerJoinWithVarcharNullBuild()
+    {
+        testInnerJoinWithVarcharNullBuild(false);
+        testInnerJoinWithVarcharNullBuild(true);
+    }
+
+    private void testInnerJoinWithVarcharNullBuild(boolean parallelBuild)
+    {
+        TaskContext taskContext = createTaskContext();
+
+        // Single VARCHAR hash channel routes through DefaultPagesHash (not BigintPagesHash).
+        // Multiple pages exercise the per-page offset accumulation in the constructor.
+        List<Type> buildTypes = ImmutableList.of(VARCHAR);
+        RowPagesBuilder buildPages = rowPagesBuilder(buildTypes)
+                .row("a")
+                .row((String) null)
+                .pageBreak()
+                .row("b")
+                .row((String) null)
+                .row("a")
+                .pageBreak()
+                .row("c");
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, buildPages, Ints.asList(0), Optional.empty());
+        JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = buildSideSetup.getLookupSourceFactoryManager();
+
+        List<Type> probeTypes = ImmutableList.of(VARCHAR);
+        RowPagesBuilder probePages = rowPagesBuilder(probeTypes);
+        List<Page> probeInput = probePages
+                .row("a")
+                .row("b")
+                .row("c")
+                .row("d")
+                .build();
+        OperatorFactory joinOperatorFactory = innerJoinOperatorFactory(lookupSourceFactory, probePages, Ints.asList(0), false);
+
+        instantiateBuildDrivers(buildSideSetup, taskContext);
+        buildLookupSource(executor, buildSideSetup);
+
+        MaterializedResult expected = MaterializedResult.resultBuilder(concat(probeTypes, buildTypes))
+                .row("a", "a")
+                .row("a", "a")
+                .row("b", "b")
+                .row("c", "c")
+                .build();
+
+        assertOperatorEquals(joinOperatorFactory, taskContext.addPipelineContext(0, true, true, false).addDriverContext(), probeInput, expected, true);
+    }
+
+    @Test
+    public void testInnerJoinWithMultiColumnBuildHash()
+    {
+        testInnerJoinWithMultiColumnBuildHash(false);
+        testInnerJoinWithMultiColumnBuildHash(true);
+    }
+
+    private void testInnerJoinWithMultiColumnBuildHash(boolean parallelBuild)
+    {
+        TaskContext taskContext = createTaskContext();
+
+        // Multi-column hashChannels exercise DefaultPagesHash with joinBlocks.length > 1.
+        // No nulls on the build side: every page hits the all-non-null fast path.
+        List<Type> buildTypes = ImmutableList.of(VARCHAR, BIGINT);
+        RowPagesBuilder buildPages = rowPagesBuilder(buildTypes)
+                .row("a", 1L)
+                .row("b", 2L)
+                .pageBreak()
+                .row("a", 1L)
+                .row("a", 2L)
+                .pageBreak()
+                .row("c", 3L);
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, buildPages, Ints.asList(0, 1), Optional.empty());
+        JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = buildSideSetup.getLookupSourceFactoryManager();
+
+        List<Type> probeTypes = ImmutableList.of(VARCHAR, BIGINT);
+        RowPagesBuilder probePages = rowPagesBuilder(probeTypes);
+        List<Page> probeInput = probePages
+                .row("a", 1L)
+                .row("b", 1L)
+                .row("c", 3L)
+                .row("a", 2L)
+                .build();
+        OperatorFactory joinOperatorFactory = innerJoinOperatorFactory(lookupSourceFactory, probePages, Ints.asList(0, 1), false);
+
+        instantiateBuildDrivers(buildSideSetup, taskContext);
+        buildLookupSource(executor, buildSideSetup);
+
+        MaterializedResult expected = MaterializedResult.resultBuilder(concat(probeTypes, buildTypes))
+                .row("a", 1L, "a", 1L)
+                .row("a", 1L, "a", 1L)
+                .row("c", 3L, "c", 3L)
+                .row("a", 2L, "a", 2L)
+                .build();
+
+        assertOperatorEquals(joinOperatorFactory, taskContext.addPipelineContext(0, true, true, false).addDriverContext(), probeInput, expected, true);
+    }
+
+    @Test
+    public void testInnerJoinWithMultiColumnBuildHashAndNullBuild()
+    {
+        testInnerJoinWithMultiColumnBuildHashAndNullBuild(false);
+        testInnerJoinWithMultiColumnBuildHashAndNullBuild(true);
+    }
+
+    private void testInnerJoinWithMultiColumnBuildHashAndNullBuild(boolean parallelBuild)
+    {
+        TaskContext taskContext = createTaskContext();
+
+        // Multi-column hashChannels with nulls in either column exercise DefaultPagesHash with
+        // multiple nullableBlocks and getNonNullPositions returning a non-empty result.
+        List<Type> buildTypes = ImmutableList.of(VARCHAR, BIGINT);
+        RowPagesBuilder buildPages = rowPagesBuilder(buildTypes)
+                .row("a", 1L)
+                .row(null, 1L)
+                .row("a", null)
+                .pageBreak()
+                .row("b", 2L)
+                .row("a", 1L)
+                .pageBreak()
+                .row(null, null)
+                .row("c", 3L);
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, buildPages, Ints.asList(0, 1), Optional.empty());
+        JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = buildSideSetup.getLookupSourceFactoryManager();
+
+        List<Type> probeTypes = ImmutableList.of(VARCHAR, BIGINT);
+        RowPagesBuilder probePages = rowPagesBuilder(probeTypes);
+        List<Page> probeInput = probePages
+                .row("a", 1L)
+                .row("a", 2L)
+                .row("b", 2L)
+                .row("c", 3L)
+                .row(null, 1L)
+                .build();
+        OperatorFactory joinOperatorFactory = innerJoinOperatorFactory(lookupSourceFactory, probePages, Ints.asList(0, 1), false);
+
+        instantiateBuildDrivers(buildSideSetup, taskContext);
+        buildLookupSource(executor, buildSideSetup);
+
+        // Build rows with nulls in any hash column do not match probe rows.
+        MaterializedResult expected = MaterializedResult.resultBuilder(concat(probeTypes, buildTypes))
+                .row("a", 1L, "a", 1L)
+                .row("a", 1L, "a", 1L)
+                .row("b", 2L, "b", 2L)
+                .row("c", 3L, "c", 3L)
+                .build();
+
+        assertOperatorEquals(joinOperatorFactory, taskContext.addPipelineContext(0, true, true, false).addDriverContext(), probeInput, expected, true);
+    }
+
+    @Test
+    public void testInnerJoinWithEncodedNullBuild()
+    {
+        testInnerJoinWithEncodedNullBuild(false);
+        testInnerJoinWithEncodedNullBuild(true);
+    }
+
+    private void testInnerJoinWithEncodedNullBuild(boolean parallelBuild)
+    {
+        TaskContext taskContext = createTaskContext();
+
+        // Build pages with dictionary and RLE hash blocks holding nulls, including pages where every row is null.
+        List<Type> buildTypes = ImmutableList.of(VARCHAR, BIGINT);
+        RowPagesBuilder buildPages = rowPagesBuilder(buildTypes)
+                .addBlocksPage(
+                        DictionaryBlock.create(5, createStringsBlock("a", null, "b"), new int[] {0, 1, 2, 0, 1}),
+                        RunLengthEncodedBlock.create(BIGINT, 1L, 5))
+                .addBlocksPage(
+                        RunLengthEncodedBlock.create(VARCHAR, null, 2),
+                        createLongsBlock(1L, 2L))
+                .addBlocksPage(
+                        createStringsBlock("c", "a"),
+                        RunLengthEncodedBlock.create(BIGINT, null, 2))
+                .addBlocksPage(
+                        createStringsBlock("c", "c", "b"),
+                        DictionaryBlock.create(3, createLongsBlock(3L, null, 2L), new int[] {0, 1, 2}));
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, buildPages, Ints.asList(0, 1), Optional.empty());
+        JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = buildSideSetup.getLookupSourceFactoryManager();
+
+        List<Type> probeTypes = ImmutableList.of(VARCHAR, BIGINT);
+        RowPagesBuilder probePages = rowPagesBuilder(probeTypes);
+        List<Page> probeInput = probePages
+                .row("a", 1L)
+                .row("b", 1L)
+                .row("b", 2L)
+                .row("c", 3L)
+                .row(null, 1L)
+                .build();
+        OperatorFactory joinOperatorFactory = innerJoinOperatorFactory(lookupSourceFactory, probePages, Ints.asList(0, 1), false);
+
+        instantiateBuildDrivers(buildSideSetup, taskContext);
+        buildLookupSource(executor, buildSideSetup);
+
+        MaterializedResult expected = MaterializedResult.resultBuilder(concat(probeTypes, buildTypes))
+                .row("a", 1L, "a", 1L)
+                .row("a", 1L, "a", 1L)
+                .row("b", 1L, "b", 1L)
+                .row("b", 2L, "b", 2L)
+                .row("c", 3L, "c", 3L)
                 .build();
 
         assertOperatorEquals(joinOperatorFactory, taskContext.addPipelineContext(0, true, true, false).addDriverContext(), probeInput, expected, true);
@@ -910,6 +1160,7 @@ public class TestHashJoinOperator
         RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(VARCHAR, BIGINT, BIGINT))
                 .addSequencePage(10, 20, 30, 40);
         BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, buildPages, Ints.asList(0), Optional.empty());
+        innerJoinOperatorFactory(buildSideSetup.getLookupSourceFactoryManager(), buildPages, Ints.asList(0), false);
         instantiateBuildDrivers(buildSideSetup, taskContext);
 
         assertThatThrownBy(() -> buildLookupSource(executor, buildSideSetup))
@@ -943,13 +1194,15 @@ public class TestHashJoinOperator
         RowPagesBuilder probePages = rowPagesBuilder(probeTypes);
         OperatorFactory joinOperatorFactory = join(
                 innerJoin(false, false),
+                true,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactoryManager,
                 false,
                 probePages.getTypes(),
                 Ints.asList(0),
-                Optional.empty());
+                Optional.empty(),
+                HASH_COMPILER);
 
         // drivers and operators
         instantiateBuildDrivers(buildSideSetup, taskContext);
@@ -987,13 +1240,15 @@ public class TestHashJoinOperator
         RowPagesBuilder probePages = rowPagesBuilder(probeTypes);
         OperatorFactory joinOperatorFactory = join(
                 JoinOperatorType.lookupOuterJoin(false),
+                true,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactoryManager,
                 false,
                 probePages.getTypes(),
                 Ints.asList(0),
-                Optional.empty());
+                Optional.empty(),
+                HASH_COMPILER);
 
         // drivers and operators
         instantiateBuildDrivers(buildSideSetup, taskContext);
@@ -1035,13 +1290,15 @@ public class TestHashJoinOperator
                 .build();
         OperatorFactory joinOperatorFactory = join(
                 probeOuterJoin(false),
+                true,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactoryManager,
                 false,
                 probePages.getTypes(),
                 Ints.asList(0),
-                Optional.empty());
+                Optional.empty(),
+                HASH_COMPILER);
 
         // build drivers and operators
         instantiateBuildDrivers(buildSideSetup, taskContext);
@@ -1087,13 +1344,15 @@ public class TestHashJoinOperator
                 .build();
         OperatorFactory joinOperatorFactory = join(
                 fullOuterJoin(),
+                true,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactoryManager,
                 false,
                 probePages.getTypes(),
                 Ints.asList(0),
-                Optional.empty());
+                Optional.empty(),
+                HASH_COMPILER);
 
         // build drivers and operators
         instantiateBuildDrivers(buildSideSetup, taskContext);
@@ -1138,13 +1397,15 @@ public class TestHashJoinOperator
         List<Page> probeInput = probePages.build();
         OperatorFactory joinOperatorFactory = join(
                 innerJoin(false, false),
+                true,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactoryManager,
                 false,
                 probePages.getTypes(),
                 Ints.asList(0),
-                Optional.empty());
+                Optional.empty(),
+                HASH_COMPILER);
 
         // build drivers and operators
         instantiateBuildDrivers(buildSideSetup, taskContext);
@@ -1175,8 +1436,20 @@ public class TestHashJoinOperator
             assertThat(joinOperator.needsInput()).isFalse();
             joinOperator.finish();
             assertThat(joinOperator.getOutput()).isNull();
+            assertThat(joinOperator.getOutput()).isNull();
+            assertThat(joinOperator.isBlocked().isDone()).isTrue();
+            assertThat(joinOperator.isFinished()).isTrue();
+        }
 
-            // lookup join operator got blocked waiting for build side
+        // join that waits for build side to be collected, without short-circuit
+        taskContext = createTaskContext();
+        joinOperatorFactory = createJoinOperatorFactoryWithBlockingLookupSource(taskContext, parallelBuild, true, false);
+        driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
+        try (Operator joinOperator = joinOperatorFactory.createOperator(driverContext)) {
+            joinOperatorFactory.noMoreOperators();
+            assertThat(joinOperator.needsInput()).isFalse();
+            joinOperator.finish();
+            assertThat(joinOperator.getOutput()).isNull();
             assertThat(joinOperator.isBlocked().isDone()).isFalse();
             assertThat(joinOperator.isFinished()).isFalse();
         }
@@ -1249,6 +1522,11 @@ public class TestHashJoinOperator
 
     private OperatorFactory createJoinOperatorFactoryWithBlockingLookupSource(TaskContext taskContext, boolean parallelBuild, boolean waitForBuild)
     {
+        return createJoinOperatorFactoryWithBlockingLookupSource(taskContext, parallelBuild, waitForBuild, true);
+    }
+
+    private OperatorFactory createJoinOperatorFactoryWithBlockingLookupSource(TaskContext taskContext, boolean parallelBuild, boolean waitForBuild, boolean shortCircuit)
+    {
         // build factory
         List<Type> buildTypes = ImmutableList.of(VARCHAR);
         RowPagesBuilder buildPages = rowPagesBuilder(buildTypes);
@@ -1260,13 +1538,15 @@ public class TestHashJoinOperator
         RowPagesBuilder probePages = rowPagesBuilder(probeTypes);
         OperatorFactory joinOperatorFactory = join(
                 innerJoin(false, waitForBuild),
+                shortCircuit,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactoryManager,
                 false,
                 probePages.getTypes(),
                 Ints.asList(0),
-                Optional.empty());
+                Optional.empty(),
+                HASH_COMPILER);
 
         // build drivers and operators
         instantiateBuildDrivers(buildSideSetup, taskContext);
@@ -1279,6 +1559,69 @@ public class TestHashJoinOperator
         return TestingTaskContext.createTaskContext(executor, scheduledExecutor, TEST_SESSION);
     }
 
+    @Test
+    public void testEmptyBuildFinishesProbe()
+            throws Exception
+    {
+        for (boolean parallelBuild : ImmutableList.of(false, true)) {
+            assertEmptyBuildFinishesProbe(parallelBuild, innerJoin(false, false), true, true);
+            assertEmptyBuildFinishesProbe(parallelBuild, JoinOperatorType.lookupOuterJoin(false), true, true);
+            assertEmptyBuildFinishesProbe(parallelBuild, JoinOperatorType.probeOuterJoin(false), true, false);
+            assertEmptyBuildFinishesProbe(parallelBuild, JoinOperatorType.fullOuterJoin(), true, false);
+            assertEmptyBuildFinishesProbe(parallelBuild, innerJoin(false, false), false, false);
+        }
+    }
+
+    private void assertEmptyBuildFinishesProbe(boolean parallelBuild, JoinOperatorType joinType, boolean finishOnEmptyBuild, boolean expectFinished)
+            throws Exception
+    {
+        TaskContext taskContext = createTaskContext();
+
+        List<Type> types = ImmutableList.of(BIGINT);
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, rowPagesBuilder(types), Ints.asList(0), Optional.empty());
+        JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager = buildSideSetup.getLookupSourceFactoryManager();
+        OperatorFactory joinOperatorFactory = join(joinType, finishOnEmptyBuild, 0, new PlanNodeId("test"), lookupSourceFactoryManager, false, types, Ints.asList(0), Optional.empty(), HASH_COMPILER);
+
+        instantiateBuildDrivers(buildSideSetup, taskContext);
+        buildLookupSource(executor, buildSideSetup);
+        try (Operator operator = joinOperatorFactory.createOperator(taskContext.addPipelineContext(0, true, true, false).addDriverContext())) {
+            for (int i = 0; i < 3 && !operator.isFinished(); i++) {
+                assertThat(operator.getOutput()).isNull();
+            }
+            assertThat(operator.isFinished()).isEqualTo(expectFinished);
+            assertThat(operator.needsInput()).isEqualTo(!expectFinished);
+        }
+    }
+
+    @Test
+    public void testBuildFinishesWhenProbeFinishes()
+    {
+        testBuildFinishesWhenProbeFinishes(false);
+        testBuildFinishesWhenProbeFinishes(true);
+    }
+
+    private void testBuildFinishesWhenProbeFinishes(boolean parallelBuild)
+    {
+        TaskContext taskContext = createTaskContext();
+
+        List<Type> types = ImmutableList.of(BIGINT);
+        RowPagesBuilder buildPages = rowPagesBuilder(types)
+                .addSequencePage(10, 20);
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, buildPages, Ints.asList(0), Optional.empty());
+        JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager = buildSideSetup.getLookupSourceFactoryManager();
+        OperatorFactory joinOperatorFactory = innerJoinOperatorFactory(lookupSourceFactoryManager, buildPages, Ints.asList(0), false);
+        instantiateBuildDrivers(buildSideSetup, taskContext);
+
+        // the probe side finishes without creating any operator
+        joinOperatorFactory.noMoreOperators();
+
+        assertThat(lookupSourceFactoryManager.getJoinBridge().isDestroyed().isDone()).isTrue();
+        for (Driver buildDriver : buildSideSetup.getBuildDrivers()) {
+            buildDriver.processForNumberOfIterations(1);
+            assertThat(buildDriver.isFinished()).isTrue();
+        }
+    }
+
     private OperatorFactory probeOuterJoinOperatorFactory(
             JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager,
             RowPagesBuilder probePages,
@@ -1286,13 +1629,15 @@ public class TestHashJoinOperator
     {
         return join(
                 probeOuterJoin(false),
+                true,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactoryManager,
                 hasFilter,
                 probePages.getTypes(),
                 Ints.asList(0),
-                Optional.empty());
+                Optional.empty(),
+                HASH_COMPILER);
     }
 
     private static <T> List<T> concat(List<T> initialElements, List<T> moreElements)

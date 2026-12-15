@@ -45,6 +45,7 @@ import static io.trino.plugin.clickhouse.ClickHouseClient.DEFAULT_DOMAIN_COMPACT
 import static io.trino.plugin.jdbc.DecimalModule.MappingToNumber.ON_BY_DEFAULT;
 import static io.trino.plugin.jdbc.JdbcModule.bindSessionPropertiesProvider;
 import static io.trino.plugin.jdbc.JdbcModule.bindTablePropertiesProvider;
+import static java.lang.Math.toIntExact;
 
 public class ClickHouseClientModule
         implements Module
@@ -65,7 +66,7 @@ public class ClickHouseClientModule
     @Provides
     @Singleton
     @ForBaseJdbc
-    public static ConnectionFactory createConnectionFactory(BaseJdbcConfig config, CredentialProvider credentialProvider, OpenTelemetry openTelemetry)
+    public static ConnectionFactory createConnectionFactory(BaseJdbcConfig config, ClickHouseConfig clickHouseConfig, CredentialProvider credentialProvider, OpenTelemetry openTelemetry)
     {
         Properties properties = new Properties();
         // The connector expects raw bytes for String and FixedString columns; without this,
@@ -74,6 +75,9 @@ public class ClickHouseClientModule
         properties.setProperty(ClientConfigProperties.BINARY_STRING_SUPPORT.getKey(), "true");
         // SHOW statements based metadata returns null table comments
         properties.setProperty(DriverProperties.METADATA_USE_SHOW_STATEMENTS.getKey(), "false");
+        // The driver default is no timeout, so a read from an unresponsive server never returns.
+        // This includes the request sent by Statement.cancel(), which blocks closing the page source.
+        properties.setProperty(ClientConfigProperties.SOCKET_OPERATION_TIMEOUT.getKey(), String.valueOf(toIntExact(clickHouseConfig.getSocketTimeout().toMillis())));
         return new ClickHouseConnectionFactory(DriverConnectionFactory.builder(new Driver(), config.getConnectionUrl(), credentialProvider)
                 .setConnectionProperties(properties)
                 .setOpenTelemetry(openTelemetry)

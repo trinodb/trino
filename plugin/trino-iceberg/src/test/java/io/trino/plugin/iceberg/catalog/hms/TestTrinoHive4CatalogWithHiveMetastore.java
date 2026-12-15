@@ -20,8 +20,8 @@ public class TestTrinoHive4CatalogWithHiveMetastore
         extends TestTrinoHiveCatalogWithHiveMetastore
 {
     @Override
-    HiveFlociDataLake hiveFlociDataLake()
+    protected HiveFlociDataLake hiveFlociDataLake()
     {
-        return new Hive4FlociDataLake(bucketName);
+        return Hive4FlociDataLake.builder(bucketName).build();
     }
 }

@@ -80,11 +80,23 @@ public class TestDeltaLakeFlociAndLockBasedSynchronizerSmokeTest
     }
 
     @Test
-    public void testWritesLocked()
+    public void testInsertLocked()
             throws Exception
     {
         testWritesLocked("INSERT INTO %s VALUES (3, 'kota'), (4, 'psa')");
+    }
+
+    @Test
+    public void testUpdateLocked()
+            throws Exception
+    {
         testWritesLocked("UPDATE %s SET a_string = 'kota' WHERE a_number = 2");
+    }
+
+    @Test
+    public void testDeleteLocked()
+            throws Exception
+    {
         testWritesLocked("DELETE FROM %s WHERE a_number = 1");
     }
 

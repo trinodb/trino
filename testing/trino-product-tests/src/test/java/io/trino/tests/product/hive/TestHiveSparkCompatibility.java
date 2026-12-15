@@ -25,8 +25,10 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.math.BigDecimal;
+import java.sql.Connection;
 import java.sql.Date;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -39,6 +41,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
 import static io.trino.testing.containers.environment.Row.row;
+import static io.trino.tests.product.utils.ParquetPageIndexTestUtils.assertPageIndexReads;
 import static java.lang.String.format;
 import static java.lang.String.join;
 import static java.util.Collections.nCopies;
@@ -1077,6 +1080,17 @@ class TestHiveSparkCompatibility
             assertThat(env.executeSpark("SELECT COUNT(*) FROM " + sparkTable + " WHERE testString IN ('fdsvxxbv33cb', 'cxxx322', 'cxxx323')")).containsOnly(List.of(row(1L)));
             assertThat(env.executeSpark("SELECT COUNT(*) FROM " + sparkTable + " WHERE testDouble IN (97662.2D, -97221.2D, -88777.22233D)")).containsOnly(List.of(row(1L)));
             assertThat(env.executeSpark("SELECT COUNT(*) FROM " + sparkTable + " WHERE testFloat IN (-65496.1F, 98211862.2F, 6761111555.1222F)")).containsOnly(List.of(row(1L)));
+        }
+    }
+
+    @Test
+    void testReadTrinoParquetPageIndexes(HiveSparkEnvironment env)
+            throws SQLException
+    {
+        String tableName = "test_page_indexes_" + randomNameSuffix();
+        try (Connection connection = env.createSparkConnection();
+                Statement reader = connection.createStatement()) {
+            assertPageIndexReads(env, reader, "hive", tableName, "format = 'PARQUET'");
         }
     }
 }

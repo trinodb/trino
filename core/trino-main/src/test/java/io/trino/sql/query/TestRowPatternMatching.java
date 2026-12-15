@@ -36,6 +36,27 @@ public class TestRowPatternMatching
     }
 
     @Test
+    public void testSubqueriesDifferingInAnchor()
+    {
+        // only the partition start anchor can precede the first row of a match
+        assertThat(assertions.query(
+                """
+                SELECT
+                    (SELECT max(m) FROM (VALUES 1, 2, 3) t(v) MATCH_RECOGNIZE (ORDER BY v MEASURES A.v AS m PATTERN (^ A) DEFINE A AS true)),
+                    (SELECT max(m) FROM (VALUES 1, 2, 3) t(v) MATCH_RECOGNIZE (ORDER BY v MEASURES A.v AS m PATTERN ($ A) DEFINE A AS true))
+                """))
+                .matches("VALUES (1, CAST(NULL AS integer))");
+
+        assertThat(assertions.query(
+                """
+                SELECT
+                    (SELECT max(m) FROM (VALUES 1, 2, 3) t(v) MATCH_RECOGNIZE (ORDER BY v MEASURES A.v AS m PATTERN ($ A) DEFINE A AS true)),
+                    (SELECT max(m) FROM (VALUES 1, 2, 3) t(v) MATCH_RECOGNIZE (ORDER BY v MEASURES A.v AS m PATTERN (^ A) DEFINE A AS true))
+                """))
+                .matches("VALUES (CAST(NULL AS integer), 1)");
+    }
+
+    @Test
     public void testSimpleQuery()
     {
         assertThat(assertions.query("SELECT m.id, m.match, m.val, m.label " +

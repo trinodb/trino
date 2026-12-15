@@ -94,6 +94,7 @@ import static io.trino.execution.scheduler.ScheduleResult.BlockedReason.SPLIT_QU
 import static io.trino.execution.scheduler.SourcePartitionedScheduler.newSourcePartitionedSchedulerAsStageScheduler;
 import static io.trino.execution.scheduler.StageExecution.State.PLANNED;
 import static io.trino.execution.scheduler.StageExecution.State.SCHEDULING;
+import static io.trino.execution.scheduler.StageExecution.State.SCHEDULING_SPLITS;
 import static io.trino.metadata.AbstractMockMetadata.dummyMetadata;
 import static io.trino.metadata.FunctionManager.createTestingFunctionManager;
 import static io.trino.metadata.TestingMetadataManager.createTestingMetadataManager;
@@ -628,6 +629,35 @@ public class TestSourcePartitionedScheduler
 
         // no new probe splits should be scheduled
         assertThat(scheduleResult.getSplitsScheduled()).isEqualTo(0);
+    }
+
+    @Test
+    public void testFixedSourcePartitionedSchedulerStopsTaskCreationBeforeSplitsAreScheduled()
+    {
+        PlanFragment plan = createFragment();
+        NodeTaskMap nodeTaskMap = new NodeTaskMap(finalizerService);
+        StageExecution stage = createStageExecution(plan, nodeTaskMap);
+        NodeScheduler nodeScheduler = new NodeScheduler(new UniformNodeSelectorFactory(CURRENT_NODE, nodeManager, new NodeSchedulerConfig().setIncludeCoordinator(false), nodeTaskMap, new StableHostAddressProvider(new DefaultNodeManager(CURRENT_NODE, nodeManager, false), new StableHostAddressProviderConfig())));
+        List<InternalNode> nodes = ImmutableList.copyOf(nodeManager.getAllNodes().activeNodes());
+        StageScheduler scheduler = new FixedSourcePartitionedScheduler(
+                stage,
+                ImmutableMap.of(TABLE_SCAN_NODE_ID, new ConnectorAwareSplitSource(TEST_CATALOG_HANDLE, createBlockedSplitSource(), DynamicFilter.EMPTY)),
+                ImmutableList.of(TABLE_SCAN_NODE_ID),
+                nodes,
+                new BucketNodeMap(_ -> 0, nodes),
+                1,
+                nodeScheduler.createNodeSelector(session),
+                new DynamicFilterService(metadata, functionManager, PLANNER_CONTEXT.getTypeManager(), new DynamicFilterConfig()),
+                new TableExecuteContextManager());
+
+        stage.beginScheduling();
+        ScheduleResult scheduleResult = scheduler.schedule();
+
+        assertThat(scheduleResult.getNewTasks()).hasSize(nodes.size());
+        assertThat(scheduleResult.isFinished()).isFalse();
+        assertThat(stage.getState()).isEqualTo(SCHEDULING_SPLITS);
+
+        stage.abort();
     }
 
     private static void assertPartitionedSplitCount(StageExecution stage, int expectedPartitionedSplitCount)

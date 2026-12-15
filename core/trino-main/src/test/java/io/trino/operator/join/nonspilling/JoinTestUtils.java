@@ -84,13 +84,15 @@ public final class JoinTestUtils
     {
         return join(
                 innerJoin(outputSingleMatch, false),
+                true,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactoryManager,
                 hasFilter,
                 probePages.getTypes(),
                 hashChannels,
-                Optional.empty());
+                Optional.empty(),
+                HASH_COMPILER);
     }
 
     public static void instantiateBuildDrivers(BuildSideSetup buildSideSetup, TaskContext taskContext)
@@ -182,6 +184,7 @@ public final class JoinTestUtils
                 HASH_COMPILER);
         JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager = new JoinBridgeManager<PartitionedLookupSourceFactory>(
                 false,
+                true,
                 factory,
                 factory.getOutputTypes());
 

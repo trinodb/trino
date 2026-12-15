@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import io.trino.Session;
 import io.trino.SystemSessionProperties;
@@ -681,7 +682,13 @@ public final class PropertyDerivations
                 Map<Symbol, Symbol> inputToOutput = exchangeInputToOutput(node, sourceIndex);
                 ActualProperties translated = inputProperties.get(sourceIndex).translate(symbol -> Optional.ofNullable(inputToOutput.get(symbol)));
 
-                entries = (entries == null) ? translated.getConstants().entrySet() : Sets.intersection(entries, translated.getConstants().entrySet());
+                Map<Symbol, NullableValue> sourceConstants = translated.getConstants();
+                if (node.getSources().size() > 1) {
+                    // Whether the sources agree on a constant can only be told for comparable types
+                    sourceConstants = Maps.filterValues(sourceConstants, value -> value.getType().isComparable());
+                }
+
+                entries = (entries == null) ? sourceConstants.entrySet() : Sets.intersection(entries, sourceConstants.entrySet());
             }
             checkState(entries != null);
 

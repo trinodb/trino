@@ -21,6 +21,8 @@ import io.trino.testing.containers.environment.RequiresEnvironment;
 import io.trino.testing.services.junit.Flaky;
 import io.trino.tests.product.TestGroup;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import software.amazon.awssdk.services.glue.GlueClient;
 import software.amazon.awssdk.services.glue.model.Database;
 import software.amazon.awssdk.services.glue.model.EntityNotFoundException;
@@ -35,17 +37,22 @@ import java.util.stream.Collectors;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.DATABRICKS_COMMUNICATION_FAILURE_ISSUE;
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.DATABRICKS_COMMUNICATION_FAILURE_MATCH;
+import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.GLUE_METASTORE_RESOURCE;
 import static java.lang.String.format;
 import static java.lang.System.currentTimeMillis;
 import static java.util.Locale.ENGLISH;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.stream.Collectors.toUnmodifiableList;
+import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
+import static org.junit.jupiter.api.parallel.ResourceAccessMode.READ_WRITE;
 
 @ProductTest
 @RequiresEnvironment(DeltaLakeDatabricksEnvironment.class)
 @TestGroup.ConfiguredFeatures
 @TestGroup.DeltaLakeDatabricks
 @TestGroup.ProfileSpecificTests
+@Execution(SAME_THREAD)
+@ResourceLock(value = GLUE_METASTORE_RESOURCE, mode = READ_WRITE)
 class TestDatabricksWithGlueMetastoreCleanUp
 {
     private static final Logger log = Logger.get(TestDatabricksWithGlueMetastoreCleanUp.class);
@@ -56,16 +63,16 @@ class TestDatabricksWithGlueMetastoreCleanUp
     @Flaky(issue = DATABRICKS_COMMUNICATION_FAILURE_ISSUE, match = DATABRICKS_COMMUNICATION_FAILURE_MATCH)
     void testCleanUpOldTablesUsingDelta(DeltaLakeDatabricksEnvironment env)
     {
-        GlueClient glueClient = env.createGlueClient();
-        long startTime = currentTimeMillis();
-        List<String> schemas = env.executeTrinoSql("SELECT DISTINCT(table_schema) FROM hive.information_schema.tables")
-                .rows().stream()
-                .map(row -> (String) row.get(0))
-                .filter(schema -> schema.toLowerCase(ENGLISH).startsWith("test") || schema.equals("default"))
-                .collect(toUnmodifiableList());
+        try (GlueClient glueClient = env.createGlueClient()) {
+            long startTime = currentTimeMillis();
+            List<String> schemas = env.executeTrinoSql("SELECT DISTINCT(table_schema) FROM hive.information_schema.tables")
+                    .rows().stream()
+                    .map(row -> (String) row.get(0))
+                    .filter(schema -> schema.toLowerCase(ENGLISH).startsWith("test") || schema.equals("default"))
+                    .collect(toUnmodifiableList());
 
-        env.executeTrinoSql("SET SESSION hive.hive_views_legacy_translation = true");
-        schemas.forEach(schema -> cleanSchema(env, schema, startTime, glueClient));
+            schemas.forEach(schema -> cleanSchema(env, schema, startTime, glueClient));
+        }
     }
 
     private void cleanSchema(DeltaLakeDatabricksEnvironment env, String schema, long startTime, GlueClient glueClient)

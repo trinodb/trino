@@ -19,12 +19,16 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableMultiset;
 import com.google.common.collect.Multiset;
 import com.google.common.io.Resources;
+import io.airlift.slice.Slices;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.trino.Session;
 import io.trino.SystemSessionProperties;
 import io.trino.metastore.HiveMetastore;
 import io.trino.metastore.HiveMetastoreFactory;
 import io.trino.metastore.Table;
+import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.metadata.ParquetMetadata;
+import io.trino.parquet.reader.MetadataReader;
 import io.trino.plugin.deltalake.metastore.DeltaLakeTableMetadataScheduler;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
@@ -36,6 +40,7 @@ import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import java.io.File;
+import java.io.IOException;
 import java.net.URI;
 import java.net.URL;
 import java.nio.file.Files;
@@ -73,6 +78,7 @@ import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
 import static java.util.stream.Collectors.toCollection;
+import static org.assertj.core.api.Assertions.assertThat;
 
 // single-threaded as DistributedQueryRunner.spans is shared mutable state
 @Execution(ExecutionMode.SAME_THREAD)
@@ -105,6 +111,87 @@ public class TestDeltaLakeFileOperations
         metastore = getConnectorService(queryRunner, HiveMetastoreFactory.class).createMetastore(Optional.empty());
         metadataScheduler = getConnectorService(queryRunner, DeltaLakeTableMetadataScheduler.class);
         return queryRunner;
+    }
+
+    @Test
+    public void testPageIndexReads()
+            throws IOException
+    {
+        try (TestTable table = new TestTable(getQueryRunner()::execute, "test_page_index_reads", "AS SELECT (x * 7919) % 10000 AS key, x AS data FROM UNNEST(sequence(1, 10000)) t(x)")) {
+            String dataFile = (String) computeScalar("SELECT DISTINCT \"$path\" FROM " + table.getName());
+            ParquetMetadata metadata = readParquetMetadata(dataFile);
+            assertThat(metadata.getBlocks())
+                    .isNotEmpty()
+                    .allSatisfy(block -> assertThat(block.columns())
+                            .isNotEmpty()
+                            .allSatisfy(column -> {
+                                assertThat(column.getColumnIndexReference()).isNotNull();
+                                assertThat(column.getOffsetIndexReference()).isNotNull();
+                            }));
+            for (boolean useColumnIndex : ImmutableList.of(false, true)) {
+                Session session = Session.builder(getSession())
+                        .setCatalogSessionProperty("delta", "parquet_small_file_threshold", "0B")
+                        .setCatalogSessionProperty("delta", "parquet_use_column_index", Boolean.toString(useColumnIndex))
+                        .build();
+                var result = getDistributedQueryRunner().executeWithPlan(session, "SELECT data FROM " + table.getName() + " WHERE key = 5000");
+                assertThat(result.result().getOnlyValue()).isEqualTo(5000L);
+                List<String> reads = getDistributedQueryRunner().getSpans().stream()
+                        .filter(span -> span.getName().startsWith("Input."))
+                        .filter(span -> dataFile.equals(span.getAttributes().get(FILE_LOCATION)))
+                        .map(SpanData::getName)
+                        .toList();
+                if (useColumnIndex) {
+                    // Column and offset indexes share one additional range read.
+                    assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully", "Input.readFully");
+                }
+                else {
+                    assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully");
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testPageIndexWriterDisabled()
+            throws IOException
+    {
+        Session writeSession = Session.builder(getSession())
+                .setCatalogSessionProperty("delta", "parquet_writer_page_index_enabled", "false")
+                .build();
+        try (TestTable table = new TestTable(
+                sql -> getQueryRunner().execute(writeSession, sql),
+                "test_page_index_writer_disabled",
+                "AS SELECT (x * 7919) % 10000 AS key, x AS data FROM UNNEST(sequence(1, 10000)) t(x)")) {
+            String dataFile = (String) computeScalar("SELECT DISTINCT \"$path\" FROM " + table.getName());
+            ParquetMetadata metadata = readParquetMetadata(dataFile);
+            assertThat(metadata.getBlocks())
+                    .isNotEmpty()
+                    .allSatisfy(block -> assertThat(block.columns())
+                            .isNotEmpty()
+                            .allSatisfy(column -> {
+                                assertThat(column.getColumnIndexReference()).isNull();
+                                assertThat(column.getOffsetIndexReference()).isNull();
+                            }));
+            Session readSession = Session.builder(getSession())
+                    .setCatalogSessionProperty("delta", "parquet_small_file_threshold", "0B")
+                    .setCatalogSessionProperty("delta", "parquet_use_column_index", "true")
+                    .build();
+            var result = getDistributedQueryRunner().executeWithPlan(readSession, "SELECT data FROM " + table.getName() + " WHERE key = 5000");
+            assertThat(result.result().getOnlyValue()).isEqualTo(5000L);
+            List<String> reads = getDistributedQueryRunner().getSpans().stream()
+                    .filter(span -> span.getName().startsWith("Input."))
+                    .filter(span -> dataFile.equals(span.getAttributes().get(FILE_LOCATION)))
+                    .map(SpanData::getName)
+                    .toList();
+            assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully");
+        }
+    }
+
+    private static ParquetMetadata readParquetMetadata(String dataFile)
+            throws IOException
+    {
+        byte[] fileBytes = Files.readAllBytes(Path.of(URI.create(dataFile)));
+        return MetadataReader.parseFooter(new ParquetDataSourceId(dataFile), fileBytes.length, Slices.wrappedBuffer(fileBytes), Optional.empty(), Optional.empty());
     }
 
     @Test
@@ -1317,6 +1404,117 @@ public class TestDeltaLakeFileOperations
         assertUpdate(session, "DROP TABLE " + tableName);
     }
 
+    // Writes a commit without file actions, so the table content stays the same as in the version 1 checksum file
+    private static void writeNoOpCommit(Path transactionLogDirectory, int version, long timestamp)
+            throws IOException
+    {
+        String versionName = "%020d".formatted(version);
+        Files.writeString(
+                transactionLogDirectory.resolve(versionName + ".json"),
+                """
+                {"commitInfo":{"timestamp":%d,"operation":"MANUAL UPDATE","operationParameters":{},"readVersion":%d,"isolationLevel":"Serializable","isBlindAppend":false,"operationMetrics":{}}}
+                """.formatted(timestamp, version - 1));
+        Files.copy(transactionLogDirectory.resolve("00000000000000000001.crc"), transactionLogDirectory.resolve(versionName + ".crc"));
+    }
+
+    /**
+     * @see deltalake.checksum
+     */
+    @Test
+    public void testLoadMetadataFromChecksumFileReusesCachedSnapshot()
+            throws Exception
+    {
+        testReadReusesCachedSnapshot(true);
+    }
+
+    /**
+     * @see deltalake.checksum
+     */
+    @Test
+    public void testLoadMetadataWithFromChecksumFileDisabledReusesCachedSnapshot()
+            throws Exception
+    {
+        testReadReusesCachedSnapshot(false);
+    }
+
+    private void testReadReusesCachedSnapshot(boolean loadMetadataFromChecksumFile)
+            throws Exception
+    {
+        String catalog = getSession().getCatalog().orElseThrow();
+        Session session = Session.builder(getSession())
+                .setCatalogSessionProperty(catalog, "load_metadata_from_checksum_file", Boolean.toString(loadMetadataFromChecksumFile))
+                .build();
+
+        String tableName = "test_read_reuses_cached_snapshot_" + randomNameSuffix();
+        Path tableLocation = Files.createTempFile(tableName, null);
+        copyDirectoryContents(new File(Resources.getResource("deltalake/checksum").toURI()).toPath(), tableLocation);
+        // Add a commit after the checkpoint, together with its checksum file
+        Path transactionLogDirectory = tableLocation.resolve("_delta_log");
+        writeNoOpCommit(transactionLogDirectory, 2, 1771884422000L);
+
+        assertUpdate(session, "CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+        assertUpdate("CALL system.flush_metadata_cache()");
+        assertQuery(session, "SELECT * FROM " + tableName, "VALUES 1");
+
+        // The first query cached the table snapshot, so a repeated query does not read the transaction log entries again
+        assertFileSystemAccessesWithoutFlush(session, "SELECT * FROM " + tableName,
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.length"))
+                        .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.newInput"))
+                        .add(new FileOperation(DATA, "no partition", "InputFile.newInput"))
+                        .build());
+
+        // Time travel reads the requested version, not the cached latest snapshot
+        assertQueryReturnsEmptyResult(session, "SELECT * FROM " + tableName + " FOR VERSION AS OF 0");
+        // Reading version 1 needs no transaction log entry after the checkpoint and does not look for newer commits
+        ImmutableMultiset.Builder<FileOperation> timeTravelAccesses = ImmutableMultiset.<FileOperation>builder()
+                .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000001.json", "InputFile.exists"))
+                .add(new FileOperation(DATA, "no partition", "InputFile.newInput"));
+        if (loadMetadataFromChecksumFile) {
+            timeTravelAccesses
+                    .add(new FileOperation(CHECKSUM, "00000000000000000001.crc", "InputFile.newStream"))
+                    .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.length"))
+                    .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.newInput"));
+        }
+        else {
+            timeTravelAccesses
+                    .addCopies(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.length"), 2)
+                    .addCopies(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.newInput"), 2);
+        }
+        assertFileSystemAccessesWithoutFlush(session, "SELECT * FROM " + tableName + " FOR VERSION AS OF 1", timeTravelAccesses.build());
+
+        // A new commit with a checksum file updates the cached snapshot by reading only the new transaction log entry
+        writeNoOpCommit(transactionLogDirectory, 3, 1771884423000L);
+        ImmutableMultiset.Builder<FileOperation> newCommitAccesses = ImmutableMultiset.<FileOperation>builder()
+                .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.newStream"))
+                .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000004.json", "InputFile.length"))
+                .add(new FileOperation(DATA, "no partition", "InputFile.newInput"));
+        if (loadMetadataFromChecksumFile) {
+            newCommitAccesses
+                    .add(new FileOperation(CHECKSUM, "00000000000000000003.crc", "InputFile.newStream"))
+                    .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.length"))
+                    .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.newInput"));
+        }
+        else {
+            newCommitAccesses
+                    .addCopies(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.length"), 2)
+                    .addCopies(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.parquet", "InputFile.newInput"), 2);
+        }
+        assertFileSystemAccessesWithoutFlush(session, "SELECT * FROM " + tableName, newCommitAccesses.build());
+
+        // A commit written by Trino is visible to the next query
+        assertUpdate(session, "INSERT INTO " + tableName + " VALUES 2", 1);
+        assertQuery(session, "SELECT * FROM " + tableName, "VALUES 1, 2");
+
+        assertUpdate(session, "DROP TABLE " + tableName);
+    }
+
     /**
      * @see deltalake.checksum_missing_latest
      */
@@ -1748,7 +1946,11 @@ public class TestDeltaLakeFileOperations
     private void assertFileSystemAccesses(Session session, @Language("SQL") String query, Multiset<FileOperation> expectedAccesses)
     {
         assertUpdate("CALL system.flush_metadata_cache()");
+        assertFileSystemAccessesWithoutFlush(session, query, expectedAccesses);
+    }
 
+    private void assertFileSystemAccessesWithoutFlush(Session session, @Language("SQL") String query, Multiset<FileOperation> expectedAccesses)
+    {
         getDistributedQueryRunner().executeWithPlan(session, query);
         List<SpanData> spanData = getDistributedQueryRunner().getSpans();
         assertMultisetsEqual(getOperations(spanData), expectedAccesses);

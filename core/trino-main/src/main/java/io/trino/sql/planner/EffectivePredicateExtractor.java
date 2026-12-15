@@ -244,7 +244,7 @@ public class EffectivePredicateExtractor
                     .collect(toImmutableList());
 
             List<Expression> projectionEqualities = nonIdentityAssignments.stream()
-                    .filter(assignment -> assignment.getKey().type().isComparable() || assignment.getKey().type().isOrderable())
+                    .filter(assignment -> assignment.getKey().type().isComparable())
                     .filter(assignment -> Sets.intersection(SymbolsExtractor.extractUnique(assignment.getValue()), newlyAssignedSymbols).isEmpty())
                     .map(this::entryToEquality)
                     .collect(toImmutableList());
@@ -541,6 +541,7 @@ public class EffectivePredicateExtractor
 
                 List<Expression> equalities = mapping.apply(i).stream()
                         .filter(SYMBOL_MATCHES_EXPRESSION.negate())
+                        .filter(entry -> entry.getKey().type().isComparable())
                         .map(this::entryToEquality)
                         .collect(toImmutableList());
 

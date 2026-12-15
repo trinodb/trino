@@ -43,8 +43,10 @@ import static io.trino.plugin.base.session.PropertyMetadataUtil.durationProperty
 import static io.trino.plugin.base.session.PropertyMetadataUtil.validateMaxDataSize;
 import static io.trino.plugin.base.session.PropertyMetadataUtil.validateMinDataSize;
 import static io.trino.plugin.hive.parquet.ParquetReaderConfig.PARQUET_READER_MAX_SMALL_FILE_THRESHOLD;
+import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MAX_DICTIONARY_PAGE_SIZE;
 import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MAX_PAGE_SIZE;
 import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MAX_PAGE_VALUE_COUNT;
+import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MIN_DICTIONARY_PAGE_SIZE;
 import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MIN_PAGE_SIZE;
 import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MIN_PAGE_VALUE_COUNT;
 import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MIN_ROW_GROUP_ROW_COUNT;
@@ -89,7 +91,9 @@ public final class IcebergSessionProperties
     private static final String PARQUET_IGNORE_STATISTICS = "parquet_ignore_statistics";
     private static final String PARQUET_VECTORIZED_DECODING_ENABLED = "parquet_vectorized_decoding_enabled";
     private static final String PARQUET_WRITER_ROW_GROUP_MAX_ROW_COUNT = "parquet_writer_row_group_max_row_count";
+    private static final String PARQUET_WRITER_PAGE_INDEX_ENABLED = "parquet_writer_page_index_enabled";
     private static final String PARQUET_WRITER_PAGE_SIZE = "parquet_writer_page_size";
+    private static final String PARQUET_WRITER_DICTIONARY_PAGE_SIZE = "parquet_writer_dictionary_page_size";
     private static final String PARQUET_WRITER_PAGE_VALUE_COUNT = "parquet_writer_page_value_count";
     private static final String PARQUET_WRITER_BATCH_SIZE = "parquet_writer_batch_size";
     private static final String PARQUET_WRITER_DELTA_LENGTH_BYTE_ARRAY_ENCODING_ENABLED = "parquet_writer_delta_length_byte_array_encoding_enabled";
@@ -285,6 +289,20 @@ public final class IcebergSessionProperties
                             validateMinDataSize(PARQUET_WRITER_PAGE_SIZE, value, DataSize.valueOf(PARQUET_WRITER_MIN_PAGE_SIZE));
                             validateMaxDataSize(PARQUET_WRITER_PAGE_SIZE, value, DataSize.valueOf(PARQUET_WRITER_MAX_PAGE_SIZE));
                         },
+                        false))
+                .add(dataSizeProperty(
+                        PARQUET_WRITER_DICTIONARY_PAGE_SIZE,
+                        "Parquet: Writer dictionary page size",
+                        parquetWriterConfig.getDictionaryPageSize(),
+                        value -> {
+                            validateMinDataSize(PARQUET_WRITER_DICTIONARY_PAGE_SIZE, value, DataSize.valueOf(PARQUET_WRITER_MIN_DICTIONARY_PAGE_SIZE));
+                            validateMaxDataSize(PARQUET_WRITER_DICTIONARY_PAGE_SIZE, value, DataSize.valueOf(PARQUET_WRITER_MAX_DICTIONARY_PAGE_SIZE));
+                        },
+                        false))
+                .add(booleanProperty(
+                        PARQUET_WRITER_PAGE_INDEX_ENABLED,
+                        "Write Parquet column and offset indexes for data pages",
+                        parquetWriterConfig.isPageIndexEnabled(),
                         false))
                 .add(integerProperty(
                         PARQUET_WRITER_PAGE_VALUE_COUNT,
@@ -545,9 +563,19 @@ public final class IcebergSessionProperties
         return session.getProperty(PARQUET_VECTORIZED_DECODING_ENABLED, Boolean.class);
     }
 
+    public static boolean isParquetWriterPageIndexEnabled(ConnectorSession session)
+    {
+        return session.getProperty(PARQUET_WRITER_PAGE_INDEX_ENABLED, Boolean.class);
+    }
+
     public static DataSize getParquetWriterPageSize(ConnectorSession session)
     {
         return session.getProperty(PARQUET_WRITER_PAGE_SIZE, DataSize.class);
+    }
+
+    public static DataSize getParquetWriterDictionaryPageSize(ConnectorSession session)
+    {
+        return session.getProperty(PARQUET_WRITER_DICTIONARY_PAGE_SIZE, DataSize.class);
     }
 
     public static int getParquetWriterPageValueCount(ConnectorSession session)

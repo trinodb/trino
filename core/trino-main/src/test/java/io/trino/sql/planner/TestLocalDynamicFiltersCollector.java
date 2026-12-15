@@ -166,7 +166,7 @@ public class TestLocalDynamicFiltersCollector
                     collector,
                     ImmutableList.of(new DynamicFilters.Descriptor(filterId, new Cast(symbol.toSymbolReference(), DOUBLE), EQUAL, nullAllowed)),
                     ImmutableMap.of(symbol, column));
-            collector.collectDynamicFilterDomains(ImmutableMap.of(filterId, Domain.multipleValues(DOUBLE, List.of(Double.NaN, 2.0))));
+            collector.collectDynamicFilterDomains(ImmutableMap.of(filterId, Domain.multipleValues(DOUBLE, List.of(Double.NaN, 2.0), nullAllowed)));
             assertThat(filter.isComplete()).isTrue();
             Domain expected = preimagesEnabled
                     ? Domain.multipleValues(REAL, List.of(toReal(Float.NaN), toReal(2)), nullAllowed)
@@ -485,23 +485,30 @@ public class TestLocalDynamicFiltersCollector
         LocalDynamicFiltersCollector collector = new LocalDynamicFiltersCollector(TEST_SESSION);
         DynamicFilterId filterId1 = new DynamicFilterId("filter1");
         DynamicFilterId filterId2 = new DynamicFilterId("filter2");
-        collector.register(ImmutableSet.of(filterId1, filterId2));
+        DynamicFilterId filterId3 = new DynamicFilterId("filter3");
+        collector.register(ImmutableSet.of(filterId1, filterId2, filterId3));
         SymbolAllocator symbolAllocator = emptySymbolAllocator();
 
         Symbol symbol1 = symbolAllocator.newSymbol("symbol1", BIGINT);
         Symbol symbol2 = symbolAllocator.newSymbol("symbol2", BIGINT);
+        Symbol symbol3 = symbolAllocator.newSymbol("symbol3", BIGINT);
+        Symbol symbol4 = symbolAllocator.newSymbol("symbol4", BIGINT);
         ColumnHandle column1 = new TestingColumnHandle("column1");
         ColumnHandle column2 = new TestingColumnHandle("column2");
+        ColumnHandle column3 = new TestingColumnHandle("column3");
+        ColumnHandle column4 = new TestingColumnHandle("column4");
         DynamicFilter filter = createDynamicFilter(
                 collector,
                 ImmutableList.of(
                         new DynamicFilters.Descriptor(filterId1, symbol1.toSymbolReference(), EQUAL, true),
-                        new DynamicFilters.Descriptor(filterId2, symbol2.toSymbolReference(), EQUAL, true)),
-                ImmutableMap.of(symbol1, column1, symbol2, column2));
+                        new DynamicFilters.Descriptor(filterId2, symbol2.toSymbolReference(), EQUAL, true),
+                        new DynamicFilters.Descriptor(filterId3, symbol3.toSymbolReference(), EQUAL, true),
+                        new DynamicFilters.Descriptor(filterId2, symbol4.toSymbolReference(), EQUAL, false)),
+                ImmutableMap.of(symbol1, column1, symbol2, column2, symbol3, column3, symbol4, column4));
 
         assertThat(filter.getColumnsCovered())
                 .describedAs("columns covered")
-                .isEqualTo(Set.of(column1, column2));
+                .isEqualTo(Set.of(column1, column2, column3, column4));
 
         // Filter is blocked and not completed.
         CompletableFuture<?> isBlocked = filter.isBlocked();
@@ -509,16 +516,21 @@ public class TestLocalDynamicFiltersCollector
         assertThat(isBlocked.isDone()).isFalse();
         assertThat(filter.getCurrentPredicate()).isEqualTo(TupleDomain.all());
 
+        // The collected domains record whether the build side had nulls
         collector.collectDynamicFilterDomains(ImmutableMap.of(
                 filterId1, Domain.multipleValues(BIGINT, ImmutableList.of(4L, 5L, 6L)),
-                filterId2, Domain.none(BIGINT)));
+                filterId2, Domain.multipleValues(BIGINT, ImmutableList.of(4L, 5L, 6L), true),
+                filterId3, Domain.onlyNull(BIGINT)));
 
         // Unblocked and completed.
         assertThat(filter.isComplete()).isTrue();
         assertThat(isBlocked.isDone()).isTrue();
+        // IS NOT DISTINCT FROM matches probe-side nulls only when the build side has nulls, and = never matches them
         assertThat(filter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
-                column1, Domain.create(ValueSet.of(BIGINT, 4L, 5L, 6L), true),
-                column2, Domain.onlyNull(BIGINT))));
+                column1, Domain.multipleValues(BIGINT, ImmutableList.of(4L, 5L, 6L)),
+                column2, Domain.multipleValues(BIGINT, ImmutableList.of(4L, 5L, 6L), true),
+                column3, Domain.onlyNull(BIGINT),
+                column4, Domain.multipleValues(BIGINT, ImmutableList.of(4L, 5L, 6L)))));
     }
 
     @Test

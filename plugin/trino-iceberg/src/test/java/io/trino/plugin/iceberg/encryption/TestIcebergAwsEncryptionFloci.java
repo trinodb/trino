@@ -16,9 +16,6 @@ package io.trino.plugin.iceberg.encryption;
 import com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.aws.AwsKeyManagementClient;
 import org.apache.iceberg.encryption.KeyManagementClient;
-import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
-import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
-import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.kms.KmsClient;
 import software.amazon.awssdk.services.kms.model.CreateKeyRequest;
 
@@ -34,11 +31,7 @@ final class TestIcebergAwsEncryptionFloci
     @Override
     protected String kmsKey()
     {
-        try (KmsClient client = KmsClient.builder()
-                .endpointOverride(hiveFlociDataLake.floci().endpoint())
-                .region(Region.of(FLOCI_REGION))
-                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create(FLOCI_ACCESS_KEY, FLOCI_SECRET_KEY)))
-                .build()) {
+        try (KmsClient client = KmsClient.builder().applyMutation(floci::updateClient).build()) {
             return client.createKey(CreateKeyRequest.builder().build()).keyMetadata().arn();
         }
     }
@@ -48,7 +41,7 @@ final class TestIcebergAwsEncryptionFloci
     {
         KeyManagementClient keyManagementClient = new AwsKeyManagementClient();
         keyManagementClient.initialize(Map.of(
-                "kms.endpoint", hiveFlociDataLake.floci().endpoint().toString(),
+                "kms.endpoint", floci.endpoint().toString(),
                 "client.region", FLOCI_REGION,
                 "client.credentials-provider", StaticAwsCredentialsProvider.class.getName(),
                 "client.credentials-provider.access-key-id", FLOCI_ACCESS_KEY,
@@ -62,7 +55,7 @@ final class TestIcebergAwsEncryptionFloci
         return ImmutableMap.<String, String>builder()
                 .put("iceberg.encryption.kms-type", "AWS")
                 .put("aws.kms.region", FLOCI_REGION)
-                .put("aws.kms.endpoint", hiveFlociDataLake.floci().endpoint().toString())
+                .put("aws.kms.endpoint", floci.endpoint().toString())
                 .put("aws.kms.access-key", FLOCI_ACCESS_KEY)
                 .put("aws.kms.secret-key", FLOCI_SECRET_KEY)
                 .buildOrThrow();

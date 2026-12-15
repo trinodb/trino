@@ -123,7 +123,7 @@ public class TestExtractSpatialLeftJoin
                             p.values(a),
                             p.values(b),
                             comparison(
-                                    ComparisonOperator.GREATER_THAN,
+                                    ComparisonOperator.LESS_THAN,
                                     sphericalDistanceCall(a.toSymbolReference(), b.toSymbolReference()),
                                     new Constant(DOUBLE, 5.0)));
                 })
@@ -138,9 +138,37 @@ public class TestExtractSpatialLeftJoin
                             p.values(wkt),
                             p.values(point),
                             comparison(
-                                    ComparisonOperator.GREATER_THAN,
+                                    ComparisonOperator.LESS_THAN,
                                     sphericalDistanceCall(toSphericalGeographyCall(wkt), point.toSymbolReference()),
                                     new Constant(DOUBLE, 5.0)));
+                })
+                .doesNotFire();
+
+        // non-deterministic radius
+        assertRuleApplication()
+                .on(p -> {
+                    Symbol a = p.symbol("a", GEOMETRY);
+                    Symbol b = p.symbol("b", GEOMETRY);
+                    return p.join(LEFT,
+                            p.values(a),
+                            p.values(b),
+                            comparison(
+                                    ComparisonOperator.LESS_THAN,
+                                    distanceCall(a.toSymbolReference(), b.toSymbolReference()),
+                                    randomCall()));
+                })
+                .doesNotFire();
+
+        // non-deterministic geometry
+        assertRuleApplication()
+                .on(p -> {
+                    Symbol a = p.symbol("a", GEOMETRY);
+                    Symbol y = p.symbol("y", DOUBLE);
+                    return p.join(
+                            LEFT,
+                            p.values(a),
+                            p.values(y),
+                            containsCall(a.toSymbolReference(), toPointCall(randomCall(), y.toSymbolReference())));
                 })
                 .doesNotFire();
     }

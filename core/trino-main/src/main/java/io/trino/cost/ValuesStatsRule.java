@@ -13,12 +13,16 @@
  */
 package io.trino.cost;
 
+import io.airlift.slice.Slice;
 import io.trino.cost.ComposableStatsCalculator.Rule;
 import io.trino.cost.StatsCalculator.Context;
 import io.trino.matching.Pattern;
 import io.trino.spi.block.SqlRow;
+import io.trino.spi.type.CharType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.VarbinaryType;
+import io.trino.spi.type.VarcharType;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Row;
 import io.trino.sql.planner.Symbol;
@@ -117,11 +121,17 @@ public class ValuesStatsRule
         double nonNullValuesCount = nonNullValues.size();
         long distinctValuesCount = nonNullValues.stream().distinct().count();
 
-        return SymbolStatsEstimate.builder()
+        SymbolStatsEstimate.Builder statistics = SymbolStatsEstimate.builder()
                 .setNullsFraction((valuesCount - nonNullValuesCount) / valuesCount)
                 .setLowValue(lowValue)
                 .setHighValue(highValue)
-                .setDistinctValuesCount(distinctValuesCount)
-                .build();
+                .setDistinctValuesCount(distinctValuesCount);
+        if (type instanceof VarcharType || type instanceof CharType || type instanceof VarbinaryType) {
+            statistics.setAverageRowSize(nonNullValues.stream()
+                    .mapToInt(value -> ((Slice) value).length())
+                    .average()
+                    .orElseThrow());
+        }
+        return statistics.build();
     }
 }

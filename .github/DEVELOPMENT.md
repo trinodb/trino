@@ -34,7 +34,7 @@ the client protocol, writing tests and other lower level details.
 
 ## Code Style
 
-We recommend you use IntelliJ as your IDE. Code style is managed through [airstyle](https://github.com/airlift/airstyle).
+We recommend you use IntelliJ as your IDE. Code style is managed through [airstyle](https://github.com/airlift/airstyle) and the shared [Airlift codestyle](https://github.com/airlift/codestyle) conventions.
 
 To run airstyle and other maven checks before opening a PR, see [Building](#building).
 
@@ -361,8 +361,8 @@ development server:
 
 Open `http://localhost:5173/ui` in your browser. The Vite development server
 provides Hot Module Replacement for quick iteration. By default, requests to
-`/ui/auth` and `/ui/api` are proxied to `http://127.0.0.1:8080/`. To use a
-different backend, update `VITE_BASE_URL` in
+`/ui/auth` and `/ui/api` are proxied to `http://127.0.0.1:8080`. To use a
+different backend, update `VITE_PROXY_TARGET` in
 `core/trino-web-ui/src/main/resources/webapp/.env.development`.
 
 To build the Web UI locally, run:

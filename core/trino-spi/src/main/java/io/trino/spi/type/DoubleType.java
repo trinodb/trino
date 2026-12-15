@@ -42,8 +42,9 @@ import static io.trino.spi.function.OperatorType.IDENTICAL;
 import static io.trino.spi.function.OperatorType.LESS_THAN;
 import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
 import static io.trino.spi.function.OperatorType.READ_VALUE;
+import static io.trino.spi.function.OperatorType.SORT_KEY_PREFIX_UNORDERED_FIRST;
+import static io.trino.spi.function.OperatorType.SORT_KEY_PREFIX_UNORDERED_LAST;
 import static io.trino.spi.function.OperatorType.XX_HASH_64;
-import static io.trino.spi.type.TypeOperatorDeclaration.extractOperatorDeclaration;
 import static java.lang.Double.doubleToLongBits;
 import static java.lang.Double.longBitsToDouble;
 import static java.lang.invoke.MethodHandles.lookup;
@@ -53,7 +54,10 @@ public final class DoubleType
         implements FixedWidthType
 {
     public static final String NAME = "double";
-    private static final TypeOperatorDeclaration TYPE_OPERATOR_DECLARATION = extractOperatorDeclaration(DoubleType.class, lookup(), double.class);
+    private static final TypeOperatorDeclaration TYPE_OPERATOR_DECLARATION = TypeOperatorDeclaration.builder(double.class)
+            .addOperators(DoubleType.class, lookup())
+            .sortKeyPrefixExact(true)
+            .build();
     private static final VarHandle DOUBLE_HANDLE = MethodHandles.byteArrayViewVarHandle(double[].class, ByteOrder.LITTLE_ENDIAN);
 
     public static final DoubleType DOUBLE = new DoubleType();
@@ -67,12 +71,6 @@ public final class DoubleType
     public int getFixedSize()
     {
         return Double.BYTES;
-    }
-
-    @Override
-    public String getDisplayName()
-    {
-        return NAME;
     }
 
     @Override
@@ -162,6 +160,37 @@ public final class DoubleType
         return Optional.empty();
     }
 
+    @Override
+    public Optional<Object> getPreviousValue(Object object)
+    {
+        double value = (double) object;
+        // NaN compares greater than every other value, but it is not a bound a range can use
+        if (Double.isNaN(value) || value == Double.NEGATIVE_INFINITY) {
+            return Optional.empty();
+        }
+        // -0.0 and 0.0 compare equal, so nextUp/nextDown of either zero is the same and needs no normalization first
+        return Optional.of(normalizeZero(Math.nextDown(value)));
+    }
+
+    @Override
+    public Optional<Object> getNextValue(Object object)
+    {
+        double value = (double) object;
+        // NaN compares greater than every other value, but it is not a bound a range can use
+        if (Double.isNaN(value) || value == Double.POSITIVE_INFINITY) {
+            return Optional.empty();
+        }
+        // -0.0 and 0.0 compare equal, so nextUp/nextDown of either zero is the same and needs no normalization first
+        return Optional.of(normalizeZero(Math.nextUp(value)));
+    }
+
+    // -0.0 and 0.0 are equal, so keep a single representation of zero
+    @SuppressWarnings("FloatingPointEquality")
+    private static double normalizeZero(double value)
+    {
+        return value == 0 ? 0.0 : value;
+    }
+
     @ScalarOperator(READ_VALUE)
     private static double read(@BlockPosition LongArrayBlock block, @BlockIndex int position)
     {
@@ -226,6 +255,35 @@ public final class DoubleType
             return true;
         }
         return left == right;
+    }
+
+    @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_LAST)
+    private static long sortKeyPrefixUnorderedLastOperator(double value)
+    {
+        if (Double.isNaN(value)) {
+            // above every non-NaN key; no non-NaN double encodes to this key
+            return -1;
+        }
+        return sortKeyPrefix(value);
+    }
+
+    @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_FIRST)
+    private static long sortKeyPrefixUnorderedFirstOperator(double value)
+    {
+        if (Double.isNaN(value)) {
+            // below every non-NaN key; no non-NaN double encodes to this key
+            return 0;
+        }
+        return sortKeyPrefix(value);
+    }
+
+    private static long sortKeyPrefix(double value)
+    {
+        long bits = doubleToLongBits(normalizeZero(value));
+        if (bits < 0) {
+            return ~bits;
+        }
+        return bits ^ Long.MIN_VALUE;
     }
 
     @ScalarOperator(COMPARISON_UNORDERED_LAST)

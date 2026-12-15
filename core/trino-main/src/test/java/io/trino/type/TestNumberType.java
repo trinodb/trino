@@ -16,9 +16,13 @@ package io.trino.type;
 import com.google.common.math.IntMath;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ValueBlock;
+import io.trino.spi.function.InvocationConvention;
 import io.trino.spi.type.NumberType;
 import io.trino.spi.type.SqlNumber;
 import io.trino.spi.type.TrinoNumber;
+import io.trino.spi.type.TrinoNumber.AsBigDecimal;
+import io.trino.spi.type.TrinoNumber.NotANumber;
+import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import org.junit.jupiter.api.Test;
 
@@ -27,8 +31,10 @@ import java.lang.reflect.Field;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Random;
+import java.util.function.BiFunction;
 
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FLAT;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
@@ -181,6 +187,15 @@ public class TestNumberType
     public void testComparisonOperatorConventionsConsistent()
             throws Throwable
     {
+        assertComparisonOperatorConventionsConsistent(TYPE_OPERATORS::getComparisonUnorderedLastOperator, COMPARE_NAN_LAST);
+        assertComparisonOperatorConventionsConsistent(
+                TYPE_OPERATORS::getComparisonUnorderedFirstOperator,
+                Comparator.<AsBigDecimal, Boolean>comparing(value -> !(value instanceof NotANumber)).thenComparing(COMPARE_NAN_LAST));
+    }
+
+    private static void assertComparisonOperatorConventionsConsistent(BiFunction<Type, InvocationConvention, MethodHandle> comparisonOperator, Comparator<AsBigDecimal> expectedOrder)
+            throws Throwable
+    {
         List<TrinoNumber> values = comparisonTestValues();
 
         List<TrinoNumber> otherValues = values.reversed();
@@ -189,17 +204,17 @@ public class TestNumberType
         FlatValues flat = FlatValues.write(block, 0, 0);
         FlatValues otherFlat = FlatValues.write(otherBlock, 3, 5);
 
-        MethodHandle stackComparison = TYPE_OPERATORS.getComparisonUnorderedLastOperator(NUMBER, simpleConvention(FAIL_ON_NULL, NEVER_NULL, NEVER_NULL));
-        MethodHandle blockBlockComparison = TYPE_OPERATORS.getComparisonUnorderedLastOperator(NUMBER, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, VALUE_BLOCK_POSITION_NOT_NULL));
-        MethodHandle flatFlatComparison = TYPE_OPERATORS.getComparisonUnorderedLastOperator(NUMBER, simpleConvention(FAIL_ON_NULL, FLAT, FLAT));
-        MethodHandle flatBlockComparison = TYPE_OPERATORS.getComparisonUnorderedLastOperator(NUMBER, simpleConvention(FAIL_ON_NULL, FLAT, VALUE_BLOCK_POSITION_NOT_NULL));
-        MethodHandle blockFlatComparison = TYPE_OPERATORS.getComparisonUnorderedLastOperator(NUMBER, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, FLAT));
+        MethodHandle stackComparison = comparisonOperator.apply(NUMBER, simpleConvention(FAIL_ON_NULL, NEVER_NULL, NEVER_NULL));
+        MethodHandle blockBlockComparison = comparisonOperator.apply(NUMBER, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, VALUE_BLOCK_POSITION_NOT_NULL));
+        MethodHandle flatFlatComparison = comparisonOperator.apply(NUMBER, simpleConvention(FAIL_ON_NULL, FLAT, FLAT));
+        MethodHandle flatBlockComparison = comparisonOperator.apply(NUMBER, simpleConvention(FAIL_ON_NULL, FLAT, VALUE_BLOCK_POSITION_NOT_NULL));
+        MethodHandle blockFlatComparison = comparisonOperator.apply(NUMBER, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, FLAT));
 
         for (int left = 0; left < values.size(); left++) {
             for (int right = 0; right < otherValues.size(); right++) {
                 TrinoNumber leftValue = values.get(left);
                 TrinoNumber rightValue = otherValues.get(right);
-                long expected = Long.signum(COMPARE_NAN_LAST.compare(leftValue.toBigDecimal(), rightValue.toBigDecimal()));
+                long expected = Long.signum(expectedOrder.compare(leftValue.toBigDecimal(), rightValue.toBigDecimal()));
                 String description = leftValue + " vs " + rightValue;
 
                 assertThat(Long.signum((long) stackComparison.invoke(leftValue, rightValue))).describedAs(description).isEqualTo(expected);

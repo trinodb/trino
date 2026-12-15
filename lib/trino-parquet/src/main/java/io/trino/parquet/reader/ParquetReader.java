@@ -17,6 +17,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
 import com.google.errorprone.annotations.CheckReturnValue;
 import com.google.errorprone.annotations.FormatMethod;
@@ -32,12 +33,15 @@ import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.ParquetWriteValidation;
+import io.trino.parquet.ParquetWriteValidation.OffsetIndexValidation;
 import io.trino.parquet.ParquetWriteValidation.StatisticsValidation;
 import io.trino.parquet.ParquetWriteValidation.WriteChecksumBuilder;
 import io.trino.parquet.PrimitiveField;
 import io.trino.parquet.VariantField;
 import io.trino.parquet.crypto.FileDecryptionContext;
+import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
+import io.trino.parquet.metadata.IndexReference;
 import io.trino.parquet.metadata.PrunedBlockMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
 import io.trino.parquet.reader.FilteredOffsetIndex.OffsetRange;
@@ -75,6 +79,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -85,6 +90,7 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.function.ObjLongConsumer;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -97,6 +103,7 @@ import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
 import static io.trino.parquet.ParquetValidationUtils.validateParquet;
 import static io.trino.parquet.ParquetWriteValidation.StatisticsValidation.createStatisticsValidationBuilder;
 import static io.trino.parquet.ParquetWriteValidation.WriteChecksumBuilder.createWriteChecksumBuilder;
+import static io.trino.parquet.reader.ColumnReaderFactory.isFlatColumn;
 import static io.trino.parquet.reader.ListColumnReader.calculateCollectionOffsets;
 import static io.trino.parquet.reader.PageReader.createPageReader;
 import static io.trino.spi.block.Bitmap.isSet;
@@ -170,6 +177,7 @@ public class ParquetReader
     private final Map<ChunkKey, ChunkedInputStream> chunkReaders;
     // Each entry is built while planning the reads and taken when its column chunk is opened, or dropped with its row group
     private final Map<ChunkKey, FilteredOffsetIndex> filteredOffsetIndexes = new HashMap<>();
+    private final Map<ChunkKey, Supplier<OffsetIndex>> offsetIndexLoaders;
     private final Optional<ParquetWriteValidation> writeValidation;
     private final Optional<WriteChecksumBuilder> writeChecksumBuilder;
     private final Optional<StatisticsValidation> rowGroupStatisticsValidation;
@@ -196,7 +204,7 @@ public class ParquetReader
             AggregatedMemoryContext memoryContext,
             ParquetReaderOptions options,
             Function<Exception, RuntimeException> exceptionTransform,
-            Optional<TupleDomainParquetPredicate> parquetPredicate,
+            List<TupleDomainParquetPredicate> parquetPredicates,
             Optional<ParquetWriteValidation> writeValidation,
             Optional<FileDecryptionContext> decryptionContext)
             throws IOException
@@ -210,7 +218,7 @@ public class ParquetReader
                 memoryContext,
                 options,
                 exceptionTransform,
-                parquetPredicate,
+                parquetPredicates,
                 writeValidation,
                 decryptionContext,
                 false);
@@ -227,7 +235,7 @@ public class ParquetReader
             AggregatedMemoryContext memoryContext,
             ParquetReaderOptions options,
             Function<Exception, RuntimeException> exceptionTransform,
-            Optional<TupleDomainParquetPredicate> parquetPredicate,
+            List<TupleDomainParquetPredicate> parquetPredicates,
             Optional<ParquetWriteValidation> writeValidation,
             Optional<FileDecryptionContext> decryptionContext,
             boolean forceSelectedPositionsPushdown)
@@ -261,19 +269,22 @@ public class ParquetReader
         this.writeChecksumBuilder = writeValidation.map(validation -> createWriteChecksumBuilder(validation.getTypes()));
         this.rowGroupStatisticsValidation = writeValidation.map(validation -> createStatisticsValidationBuilder(validation.getTypes()));
 
-        requireNonNull(parquetPredicate, "parquetPredicate is null");
-        Optional<FilterPredicate> filter = Optional.empty();
-        if (parquetPredicate.isPresent() && options.isUseColumnIndex()) {
-            filter = parquetPredicate.get().toParquetFilter(timeZone);
-        }
-        this.blockRowRanges = calculateFilteredRowRanges(rowGroups, filter, primitiveFields);
+        requireNonNull(parquetPredicates, "parquetPredicates is null");
+        this.blockRowRanges = calculateFilteredRowRanges(rowGroups, options.isUseColumnIndex() ? parquetPredicates : ImmutableList.of(), primitiveFields);
 
         this.exceptionTransform = exceptionTransform;
         ListMultimap<ChunkKey, DiskRange> ranges = ArrayListMultimap.create();
+        ImmutableMap.Builder<ChunkKey, Supplier<OffsetIndex>> offsetIndexLoaders = ImmutableMap.builder();
+        Set<ColumnPath> readPaths = primitiveFields.stream()
+                .map(field -> ColumnPath.get(field.getDescriptor().getPath()))
+                .collect(toImmutableSet());
         Map<String, LongCount> codecMetrics = new HashMap<>();
         for (int rowGroup = 0; rowGroup < rowGroups.size(); rowGroup++) {
             PrunedBlockMetadata blockMetadata = rowGroups.get(rowGroup).prunedBlockMetadata();
             long rowGroupRowCount = blockMetadata.getRowCount();
+            // Reads the offset indexes of the large column chunks together when the first of them is needed
+            List<ColumnChunkMetadata> largeChunks = new ArrayList<>();
+            ColumnIndexStore largeChunkOffsetIndexes = new TrinoColumnIndexStore(dataSource, new BlockMetadata(0, rowGroupRowCount, largeChunks), readPaths, ImmutableSet.of(), Optional.empty());
             for (PrimitiveField field : primitiveFields) {
                 int columnId = field.getId();
                 ColumnChunkMetadata chunkMetadata = blockMetadata.getColumnChunkMetaData(field.getDescriptor());
@@ -302,6 +313,27 @@ public class ParquetReader
                     // Initialize columnIndexRowsFiltered only when column indexes are found and used
                     columnIndexRowsFiltered = 0;
                 }
+                IndexReference offsetIndexReference = chunkMetadata.getOffsetIndexReference();
+                if (options.isUseColumnIndex() && blockRowRanges[rowGroup] == null && offsetIndexReference != null && offsetIndexReference.getLength() > 0 && decryptionContext.isEmpty()) {
+                    // The offset index avoids decoding the skipped pages of nested columns, and avoids reading them
+                    // for column chunks larger than the buffer, which are read in parts. Other column chunks are read whole,
+                    // and the offset index is not worth an additional read for them.
+                    boolean largerThanBuffer = totalLength > options.getMaxBufferSize().toBytes();
+                    if (!isFlatColumn(field) || largerThanBuffer) {
+                        ChunkKey chunkKey = new ChunkKey(columnId, rowGroup);
+                        OffsetIndex columnIndexStoreOffsetIndex = rowGroups.get(rowGroup).columnIndexStore()
+                                .map(store -> store.getOffsetIndex(columnPath))
+                                .orElse(null);
+                        if (columnIndexStoreOffsetIndex != null) {
+                            // Already read for pruning pages by the column index
+                            offsetIndexLoaders.put(chunkKey, () -> usableOffsetIndex(columnIndexStoreOffsetIndex, chunkMetadata, rowGroupRowCount));
+                        }
+                        else if (largerThanBuffer) {
+                            largeChunks.add(chunkMetadata);
+                            offsetIndexLoaders.put(chunkKey, () -> usableOffsetIndex(largeChunkOffsetIndexes.getOffsetIndex(columnPath), chunkMetadata, rowGroupRowCount));
+                        }
+                    }
+                }
                 // Update the metrics which records the codecs used along with data size
                 codecMetrics.merge(
                         PARQUET_CODEC_METRIC_PREFIX + chunkMetadata.getCodec().name(),
@@ -311,6 +343,7 @@ public class ParquetReader
         }
         this.codecMetrics = ImmutableMap.copyOf(codecMetrics);
         this.chunkReaders = dataSource.planRead(ranges, memoryContext);
+        this.offsetIndexLoaders = offsetIndexLoaders.buildOrThrow();
     }
 
     @Override
@@ -1348,19 +1381,61 @@ public class ParquetReader
             ChunkKey chunkKey = new ChunkKey(fieldId, currentRowGroup);
             OffsetIndex offsetIndex = filteredOffsetIndexes.remove(chunkKey);
             ChunkedInputStream columnChunkInputStream = chunkReaders.get(chunkKey);
-            columnReader.setPageReader(
-                    createPageReader(
-                            dataSource.getId(),
-                            columnChunkInputStream,
-                            metadata,
-                            columnDescriptor,
-                            offsetIndex,
-                            fileCreatedBy,
-                            decryptionContext,
-                            options.getMaxPageReadSize().toBytes()),
-                    Optional.ofNullable(rowRanges));
+            // Allows to skip whole pages without decoding or reading them
+            Supplier<OffsetIndex> offsetIndexLoader = offsetIndexLoaders.get(chunkKey);
+            long rowGroupRowCount = currentBlockMetadata.getRowCount();
+            PageReader pageReader = createPageReader(
+                    dataSource.getId(),
+                    columnChunkInputStream,
+                    metadata,
+                    columnDescriptor,
+                    offsetIndex,
+                    offsetIndexLoader,
+                    rowGroupRowCount,
+                    fileCreatedBy,
+                    decryptionContext,
+                    options.getMaxPageReadSize().toBytes());
+            if (writeValidation.isPresent() && metadata.getOffsetIndexReference() != null) {
+                OffsetIndex validationOffsetIndex = rowGroups.get(currentRowGroup).columnIndexStore()
+                        .map(store -> store.getOffsetIndex(metadata.getPath()))
+                        .orElseThrow(() -> new ParquetCorruptionException(dataSource.getId(), "Write validation failed: missing offset index for column %s", metadata.getPath()));
+                pageReader.validateOffsetIndex(new OffsetIndexValidation(dataSource.getId(), metadata, columnDescriptor, validationOffsetIndex), columnChunkInputStream);
+            }
+            columnReader.setPageReader(pageReader, Optional.ofNullable(rowRanges));
         }
         return columnReader;
+    }
+
+    /**
+     * The pages are skipped based on their locations and first rows, so an offset index which does not match the column chunk is not used.
+     * Pages that continue a row of the previous page have the same first row as the next page, so the first rows are not required to increase.
+     */
+    @VisibleForTesting
+    @Nullable
+    static OffsetIndex usableOffsetIndex(@Nullable OffsetIndex offsetIndex, ColumnChunkMetadata chunkMetadata, long rowGroupRowCount)
+    {
+        // the conversion of an index without pages returns null
+        if (offsetIndex == null || offsetIndex.getPageCount() == 0) {
+            return null;
+        }
+        int pageCount = offsetIndex.getPageCount();
+        long chunkStart = chunkMetadata.getStartingPos();
+        long chunkEnd = chunkStart + chunkMetadata.getTotalSize();
+        long previousOffset = chunkStart - 1;
+        long previousFirstRow = 0;
+        for (int page = 0; page < pageCount; page++) {
+            long offset = offsetIndex.getOffset(page);
+            long firstRow = offsetIndex.getFirstRowIndex(page);
+            if (offset <= previousOffset || offset >= chunkEnd
+                    || offsetIndex.getCompressedPageSize(page) <= 0
+                    || firstRow < previousFirstRow || firstRow > rowGroupRowCount
+                    || (page == 0 && firstRow != 0)) {
+                return null;
+            }
+            previousOffset = offset;
+            previousFirstRow = firstRow;
+        }
+        return offsetIndex;
     }
 
     public List<Column> getColumnFields()
@@ -1464,16 +1539,20 @@ public class ParquetReader
 
     private static FilteredRowRanges[] calculateFilteredRowRanges(
             List<RowGroupInfo> rowGroups,
-            Optional<FilterPredicate> filter,
+            List<TupleDomainParquetPredicate> parquetPredicates,
             List<PrimitiveField> primitiveFields)
     {
         FilteredRowRanges[] blockRowRanges = new FilteredRowRanges[rowGroups.size()];
-        if (filter.isEmpty()) {
+        if (parquetPredicates.isEmpty()) {
             return blockRowRanges;
         }
         Set<ColumnPath> paths = primitiveFields.stream()
                 .map(field -> ColumnPath.get(field.getDescriptor().getPath()))
                 .collect(toImmutableSet());
+        Optional<FilterPredicate> filter = TupleDomainParquetPredicate.toParquetFilter(parquetPredicates, paths);
+        if (filter.isEmpty()) {
+            return blockRowRanges;
+        }
         for (int rowGroup = 0; rowGroup < rowGroups.size(); rowGroup++) {
             RowGroupInfo rowGroupInfo = rowGroups.get(rowGroup);
             Optional<ColumnIndexStore> rowGroupColumnIndexStore = rowGroupInfo.columnIndexStore();

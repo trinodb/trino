@@ -42,6 +42,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -89,7 +90,14 @@ public class FileBasedTableStatisticsProvider
 
         MetadataEntry metadata = tableHandle.getMetadataEntry();
         List<DeltaLakeColumnMetadata> columnMetadata = DeltaLakeSchemaSupport.extractSchema(metadata, tableHandle.getProtocolEntry(), typeManager);
+        Predicate<String> isProjected = tableHandle.getProjectedColumns()
+                .map(projectedColumns -> projectedColumns.stream()
+                        .map(DeltaLakeColumnHandle::baseColumnName)
+                        .collect(toImmutableSet()))
+                .<Predicate<String>>map(names -> names::contains)
+                .orElse(_ -> true);
         List<DeltaLakeColumnHandle> columns = columnMetadata.stream()
+                .filter(columnMeta -> isProjected.test(columnMeta.name()))
                 .map(columnMeta -> new DeltaLakeColumnHandle(
                         columnMeta.name(),
                         columnMeta.type(),

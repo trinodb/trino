@@ -15,6 +15,7 @@ package io.trino.spi.predicate;
 
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
+import io.trino.spi.block.Block;
 import io.trino.spi.type.Type;
 
 import java.util.ArrayList;
@@ -22,6 +23,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
+import static io.trino.spi.predicate.Preconditions.checkArgument;
 import static io.trino.spi.type.TypeUtils.typeHasNaN;
 import static java.util.Arrays.asList;
 import static java.util.Objects.requireNonNull;
@@ -89,6 +91,23 @@ public interface ValueSet
         }
         if (type.isOrderable()) {
             return SortedRangeSet.of(type, values);
+        }
+        if (type.isComparable()) {
+            return EquatableValueSet.copyOf(type, values);
+        }
+        throw new IllegalArgumentException("Cannot create discrete ValueSet with non-comparable type: " + type);
+    }
+
+    /// Same as [#copyOf(Type,Collection)] with a collection of the block's values as native values.
+    /// The block must not contain nulls.
+    static ValueSet copyOf(Type type, Block values)
+    {
+        checkArgument(!values.hasNull(), "values contain null");
+        if (typeHasNaN(type)) {
+            return FloatingPointValueSet.copyOf(type, values);
+        }
+        if (type.isOrderable()) {
+            return SortedRangeSet.copyOfUnorderedValues(type, values);
         }
         if (type.isComparable()) {
             return EquatableValueSet.copyOf(type, values);
