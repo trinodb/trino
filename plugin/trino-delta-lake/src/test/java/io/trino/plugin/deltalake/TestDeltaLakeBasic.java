@@ -2102,6 +2102,153 @@ public class TestDeltaLakeBasic
         assertUpdate("DROP TABLE " + tableName);
     }
 
+    @Test
+    public void testDropAndRenameColumnReferencedByCheckConstraint()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable(
+                "test_check_constraint_column_dependency_",
+                "(a INT, b INT, c INT, \"e.f\" INT, \"g`h\" INT) WITH (column_mapping_mode = 'name')")) {
+            String tableName = table.getName();
+            appendCheckConstraints(
+                    tableName,
+                    ImmutableMap.of(
+                            "delta.constraints.bispositive", "B > 0",
+                            "delta.constraints.specialcharacters", "`e.f` > 0 AND `g``h` > 0"));
+
+            assertQueryFails("ALTER TABLE " + tableName + " DROP COLUMN b", "Cannot drop column 'b' referenced by CHECK constraint 'bispositive'");
+            assertQueryFails("ALTER TABLE " + tableName + " RENAME COLUMN b TO renamed", "Cannot rename column 'b' referenced by CHECK constraint 'bispositive'");
+            assertQueryFails("ALTER TABLE " + tableName + " DROP COLUMN \"e.f\"", "Cannot drop column 'e.f' referenced by CHECK constraint 'specialcharacters'");
+            assertQueryFails("ALTER TABLE " + tableName + " RENAME COLUMN \"g`h\" TO renamed", "Cannot rename column 'g`h' referenced by CHECK constraint 'specialcharacters'");
+
+            assertUpdate("ALTER TABLE " + tableName + " DROP COLUMN c");
+            assertUpdate("ALTER TABLE " + tableName + " RENAME COLUMN a TO renamed");
+        }
+    }
+
+    @Test
+    public void testUnsupportedCheckConstraintDmlAndDdl()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable(
+                "test_unsupported_check_constraint_dml_",
+                "(a INT, b INT, c INT) WITH (column_mapping_mode = 'name')")) {
+            String tableName = table.getName();
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, -1, 10), (2, -2, 20)", 2);
+            appendCheckConstraints(tableName, ImmutableMap.of("delta.constraints.abs_check", "a = abs(b)"));
+
+            assertQueryFails("INSERT INTO " + tableName + " VALUES (3, -3, 30)", "Failed to convert Delta check constraints to Trino expression");
+            assertQueryFails("UPDATE " + tableName + " SET c = 99 WHERE a = 1", "Failed to convert Delta check constraints to Trino expression");
+            assertQueryFails(
+                    "MERGE INTO " + tableName + " t USING (VALUES (1, -1, 99)) s(a, b, c) ON t.a = s.a WHEN MATCHED THEN UPDATE SET c = s.c",
+                    "Failed to convert Delta check constraints to Trino expression");
+
+            // DELETE, ADD COLUMN, and COMMENT statements remain supported
+            assertUpdate("DELETE FROM " + tableName + " WHERE a = 1", 1);
+            assertQuery("SELECT * FROM " + tableName, "VALUES (2, -2, 20)");
+            assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN d INT");
+            assertUpdate("COMMENT ON COLUMN " + tableName + ".c IS 'column comment'");
+            assertUpdate("COMMENT ON TABLE " + tableName + " IS 'table comment'");
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + tableName))
+                    .contains("c integer COMMENT 'column comment'")
+                    .contains("COMMENT 'table comment'");
+            assertQueryFails("INSERT INTO " + tableName + " VALUES (3, -3, 30, 40)", "Failed to convert Delta check constraints to Trino expression");
+        }
+
+        try (TestTable table = newTrinoTable(
+                "test_unsupported_check_constraint_ddl_",
+                "(a INT, b VARCHAR, c INT) WITH (column_mapping_mode = 'name')")) {
+            String tableName = table.getName();
+            appendCheckConstraints(tableName, ImmutableMap.of("delta.constraints.test_constraint", "b RLIKE '^[a-z]+$'"));
+
+            assertQueryFails(
+                    "ALTER TABLE " + tableName + " DROP COLUMN c",
+                    "Cannot drop column 'c' because the columns referenced by CHECK constraint 'test_constraint' cannot be determined");
+            assertQueryFails(
+                    "ALTER TABLE " + tableName + " RENAME COLUMN c TO renamed",
+                    "Cannot rename column 'c' because the columns referenced by CHECK constraint 'test_constraint' cannot be determined");
+        }
+    }
+
+    @Test
+    public void testCommentOnUppercaseNotNullColumnPreservesNotNull()
+            throws Exception
+    {
+        String tableName = "test_comment_uppercase_not_null_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource("deltalake/case_sensitive").toURI()).toPath(), tableLocation);
+
+        // Make only the uppercase physical column non-nullable in the transaction log
+        Path transactionLog = tableLocation.resolve("_delta_log/00000000000000000000.json");
+        String originalLog = Files.readString(transactionLog);
+        String nonNullableLog = originalLog.replace(
+                "\\\"name\\\":\\\"UPPER_CASE\\\",\\\"type\\\":\\\"integer\\\",\\\"nullable\\\":true",
+                "\\\"name\\\":\\\"UPPER_CASE\\\",\\\"type\\\":\\\"integer\\\",\\\"nullable\\\":false");
+        assertThat(nonNullableLog).isNotEqualTo(originalLog);
+        Files.writeString(transactionLog, nonNullableLog);
+
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+        try {
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + tableName))
+                    .contains("upper_case integer NOT NULL");
+
+            assertUpdate("COMMENT ON COLUMN %s.upper_case IS 'uppercase column comment'".formatted(tableName));
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + tableName))
+                    .contains("upper_case integer NOT NULL COMMENT 'uppercase column comment'");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
+    }
+
+    private void appendCheckConstraints(String tableName, Map<String, String> constraints)
+            throws IOException
+    {
+        // Callers must create tables with column_mapping_mode = 'name' so the protocol writer version already supports CHECK constraints
+        Path tableLocation = Path.of(getTableLocation(tableName).replace("file://", ""));
+        Path deltaLogDir = tableLocation.resolve("_delta_log");
+        long latestVersion = -1;
+        try (var stream = Files.list(deltaLogDir)) {
+            for (Path file : stream.toList()) {
+                String name = file.getFileName().toString();
+                if (name.endsWith(".json")) {
+                    latestVersion = Math.max(latestVersion, Long.parseLong(name.substring(0, name.length() - ".json".length())));
+                }
+            }
+        }
+        MetadataEntry metadataEntry = loadLatestMetadataEntry(latestVersion, tableLocation);
+        Map<String, String> configuration = ImmutableMap.<String, String>builder()
+                .putAll(metadataEntry.getConfiguration())
+                .putAll(constraints)
+                .buildOrThrow();
+        Map<String, Object> metadataJson = ImmutableMap.<String, Object>builder()
+                .put("id", metadataEntry.getId())
+                .put("format", ImmutableMap.of("provider", "parquet", "options", ImmutableMap.of()))
+                .put("schemaString", metadataEntry.getSchemaString())
+                .put("partitionColumns", metadataEntry.getOriginalPartitionColumns())
+                .put("configuration", configuration)
+                .put("createdTime", metadataEntry.getCreatedTime())
+                .buildOrThrow();
+        Path nextLog = deltaLogDir.resolve("%020d.json".formatted(latestVersion + 1));
+        Files.writeString(nextLog, JSON_MAPPER.writeValueAsString(ImmutableMap.of("metaData", metadataJson)) + "\n");
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(tableName));
+    }
+
+    private static MetadataEntry loadLatestMetadataEntry(long latestVersion, Path tableLocation)
+            throws IOException
+    {
+        for (long version = latestVersion; version >= 0; version--) {
+            List<MetadataEntry> metadataEntries = getEntriesFromJson(version, tableLocation.resolve("_delta_log").toString()).stream()
+                    .map(DeltaLakeTransactionLogEntry::getMetaData)
+                    .filter(Objects::nonNull)
+                    .toList();
+            if (!metadataEntries.isEmpty()) {
+                return metadataEntries.getLast();
+            }
+        }
+        throw new AssertionError("No metaData entry found up to version " + latestVersion + " in " + tableLocation);
+    }
+
     /**
      * @see databricks122.identity_columns
      * @see deltalake.table_feature_identity_column
