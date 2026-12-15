@@ -17,6 +17,7 @@ import io.airlift.slice.SliceInput;
 import io.airlift.slice.SliceOutput;
 import jakarta.annotation.Nullable;
 import jdk.incubator.vector.ByteVector;
+import jdk.incubator.vector.LongVector;
 import jdk.incubator.vector.VectorMask;
 import jdk.incubator.vector.VectorSpecies;
 
@@ -24,8 +25,13 @@ import static io.trino.spi.block.Bitmap.getBits;
 import static io.trino.spi.block.Bitmap.isSet;
 import static io.trino.spi.block.EncoderUtil.decodeValidityAsLongs;
 import static io.trino.spi.block.EncoderUtil.encodeValidityAsLongs;
+import static io.trino.spi.block.ValidityMasks.ByteLanes.BYTE_LANE_BITS;
+import static io.trino.spi.block.ValidityMasks.ByteLanes.BYTE_LANE_WORD_ELEMENT;
+import static io.trino.spi.block.ValidityMasks.USE_FROM_LONG;
+import static io.trino.spi.block.ValidityMasks.VALIDITY_WORD_SPECIES;
 import static java.lang.Long.bitCount;
 import static java.util.Objects.checkFromIndexSize;
+import static jdk.incubator.vector.VectorOperators.NE;
 
 public class ByteArrayBlockEncoding
         implements BlockEncoding
@@ -105,7 +111,9 @@ public class ByteArrayBlockEncoding
         int compactedIndex = 0;
         for (; valuesIndex < BYTE_SPECIES.loopBound(length); valuesIndex += BYTE_SPECIES.length()) {
             long validBits = getBits(valueIsValid, offset, valuesIndex, BYTE_SPECIES.length());
-            VectorMask<Byte> mask = VectorMask.fromLong(BYTE_SPECIES, validBits);
+            VectorMask<Byte> mask = USE_FROM_LONG
+                    ? VectorMask.fromLong(BYTE_SPECIES, validBits)
+                    : LongVector.broadcast(VALIDITY_WORD_SPECIES, validBits).reinterpretAsBytes().rearrange(BYTE_LANE_WORD_ELEMENT).and(BYTE_LANE_BITS).compare(NE, 0);
             ByteVector.fromArray(BYTE_SPECIES, values, valuesIndex + offset)
                     .compress(mask)
                     .intoArray(compacted, compactedIndex);
@@ -162,7 +170,9 @@ public class ByteArrayBlockEncoding
         for (; position < nonNullIndex && nonNullIndex + BYTE_SPECIES.length() < values.length; position += BYTE_SPECIES.length()) {
             long validBits = getBits(valueIsValid, 0, position, BYTE_SPECIES.length());
             ByteVector nonNullValues = ByteVector.fromArray(BYTE_SPECIES, values, nonNullIndex);
-            VectorMask<Byte> nonNullMask = VectorMask.fromLong(BYTE_SPECIES, validBits);
+            VectorMask<Byte> nonNullMask = USE_FROM_LONG
+                    ? VectorMask.fromLong(BYTE_SPECIES, validBits)
+                    : LongVector.broadcast(VALIDITY_WORD_SPECIES, validBits).reinterpretAsBytes().rearrange(BYTE_LANE_WORD_ELEMENT).and(BYTE_LANE_BITS).compare(NE, 0);
             nonNullIndex += bitCount(validBits);
             nonNullValues
                     .expand(nonNullMask)
