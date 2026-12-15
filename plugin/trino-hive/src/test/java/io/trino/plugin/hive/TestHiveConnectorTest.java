@@ -13,10 +13,32 @@
  */
 package io.trino.plugin.hive;
 
+import com.google.common.collect.ImmutableMap;
+import com.google.common.io.Resources;
+import io.trino.Session;
+import io.trino.filesystem.Location;
+import io.trino.filesystem.TrinoFileSystem;
+import io.trino.metastore.Column;
+import io.trino.metastore.HiveMetastore;
+import io.trino.metastore.HiveMetastoreFactory;
+import io.trino.metastore.HiveType;
+import io.trino.metastore.Table;
 import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
 
+import java.io.OutputStream;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+import static io.trino.metastore.PrincipalPrivileges.NO_PRIVILEGES;
+import static io.trino.plugin.hive.TestingHiveUtils.getConnectorService;
+import static io.trino.plugin.hive.util.HiveUtil.SPARK_TABLE_PROVIDER_KEY;
 import static io.trino.testing.TestingNames.randomNameSuffix;
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestHiveConnectorTest
         extends BaseHiveConnectorTest
@@ -106,6 +128,230 @@ public class TestHiveConnectorTest
             assertUpdate("DROP VIEW IF EXISTS " + viewName);
             assertUpdate("DROP TABLE IF EXISTS " + unpartitionedTable);
             assertUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
+    }
+
+    @Test
+    public void testAvroSchemaLiteral()
+    {
+        HiveMetastore metastore = getConnectorService(getDistributedQueryRunner(), HiveMetastoreFactory.class)
+                .createMetastore(Optional.empty());
+        String schema = getSession().getSchema().orElseThrow();
+        String sourceTable = "test_avro_schema_literal_src_" + randomNameSuffix();
+        String table = "test_avro_schema_literal_" + randomNameSuffix();
+        String likeTable = "test_avro_schema_literal_like_" + randomNameSuffix();
+
+        // Writer schema has only string_col; reader avro_schema_literal adds int_col with default 42
+        String schemaLiteral =
+                """
+                {
+                  "namespace": "io.trino.test",
+                  "name": "avro_literal_table",
+                  "type": "record",
+                  "fields": [
+                    { "name": "string_col", "type": "string" },
+                    { "name": "int_col", "type": "int", "default": 42 }
+                  ]
+                }
+                """;
+        try {
+            assertUpdate("CREATE TABLE %s (string_col varchar) WITH (format = 'AVRO')".formatted(sourceTable));
+            assertUpdate("INSERT INTO %s VALUES ('some text')".formatted(sourceTable), 1);
+            String dataDir = metastore.getTable(schema, sourceTable).orElseThrow().getStorage().getLocation();
+
+            assertUpdate("CREATE TABLE %s (string_col varchar, int_col int) WITH (format = 'AVRO', external_location = '%s', avro_schema_literal = '%s')"
+                    .formatted(table, dataDir, schemaLiteral));
+            // Default value 42 proves avro_schema_literal is actually applied when reading the file
+            assertQuery("SELECT string_col, int_col FROM " + table, "VALUES ('some text', 42)");
+
+            assertUpdate("CREATE TABLE %s (LIKE %s INCLUDING PROPERTIES)".formatted(likeTable, table));
+            assertQuery("SELECT string_col, int_col FROM " + likeTable, "VALUES ('some text', 42)");
+
+            // Incompatible schema evolution (string -> int) must fail when reading
+            String incompatibleTable = "test_avro_incompatible_" + randomNameSuffix();
+            String incompatibleSchema =
+                    """
+                    {
+                      "namespace": "io.trino.test",
+                      "name": "incompatible_schema",
+                      "type": "record",
+                      "fields": [
+                        { "name": "string_col", "type": "int" }
+                      ]
+                    }
+                    """;
+            try {
+                assertUpdate("CREATE TABLE %s (string_col int) WITH (format = 'AVRO', external_location = '%s', avro_schema_literal = '%s')"
+                        .formatted(incompatibleTable, dataDir, incompatibleSchema));
+                assertThatThrownBy(() -> computeActual("SELECT string_col FROM " + incompatibleTable))
+                        .hasStackTraceContaining("Found string, expecting int");
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS " + incompatibleTable);
+            }
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + likeTable);
+            assertUpdate("DROP TABLE IF EXISTS " + table);
+            assertUpdate("DROP TABLE IF EXISTS " + sourceTable);
+        }
+    }
+
+    @Test
+    public void testCsvCustomTableProperties()
+            throws Exception
+    {
+        String insertTable = "test_csv_insert_custom_" + randomNameSuffix();
+        String ctasTable = "test_csv_ctas_custom_" + randomNameSuffix();
+        String partInsertTable = "test_csv_part_insert_custom_" + randomNameSuffix();
+        String partCtasTable = "test_csv_part_ctas_custom_" + randomNameSuffix();
+        String multiCharTable = "test_csv_multichar_" + randomNameSuffix();
+        HiveMetastore metastore = getConnectorService(getDistributedQueryRunner(), HiveMetastoreFactory.class)
+                .createMetastore(Optional.empty());
+        String schema = getSession().getSchema().orElseThrow();
+        TrinoFileSystem fileSystem = getTrinoFileSystem();
+        try {
+            Session uncompressedSession = Session.builder(getSession())
+                    .setCatalogSessionProperty("hive", "compression_codec", "NONE")
+                    .build();
+            assertUpdate(
+                    "CREATE TABLE %s (name varchar, comment varchar) WITH (format = 'CSV', csv_escape = 'e', csv_separator = 's', csv_quote = 'q')"
+                            .formatted(insertTable));
+            assertUpdate(uncompressedSession, "INSERT INTO %s SELECT name, comment FROM tpch.tiny.nation".formatted(insertTable), 25);
+            assertQuery("SELECT max(name), max(comment) FROM " + insertTable, "SELECT max(name), max(comment) FROM nation");
+
+            // Verify custom separator/quote actually serialized to disk across all written files
+            String dataDir = metastore.getTable(schema, insertTable).orElseThrow().getStorage().getLocation();
+            assertThat(readAllVisibleFilesAsUtf8(fileSystem, Location.of(dataDir))).contains("qALGERIAqsq");
+
+            assertUpdate(
+                    """
+                    CREATE TABLE %s WITH (format = 'CSV', csv_escape = 'e', csv_separator = 's', csv_quote = 'q') AS
+                    SELECT CAST(nationkey AS varchar) AS nationkey, CAST(name AS varchar) AS name, CAST(comment AS varchar) AS comment
+                    FROM tpch.tiny.nation
+                    """.formatted(ctasTable),
+                    25);
+            assertQuery("SELECT max(name), max(comment) FROM " + ctasTable, "SELECT max(name), max(comment) FROM nation");
+
+            assertUpdate(
+                    """
+                    CREATE TABLE %s (name varchar, comment varchar, regionkey bigint)
+                    WITH (format = 'CSV', csv_escape = 'e', csv_separator = 's', csv_quote = 'q', partitioned_by = ARRAY['regionkey'])
+                    """.formatted(partInsertTable));
+            assertUpdate("INSERT INTO %s SELECT name, comment, regionkey FROM tpch.tiny.nation".formatted(partInsertTable), 25);
+            assertQuery("SELECT max(name), max(comment), max(regionkey) FROM " + partInsertTable, "SELECT max(name), max(comment), max(regionkey) FROM nation");
+
+            assertUpdate(
+                    """
+                    CREATE TABLE %s WITH (format = 'CSV', partitioned_by = ARRAY['regionkey'], csv_escape = 'e', csv_separator = 's', csv_quote = 'q') AS
+                    SELECT CAST(nationkey AS varchar) AS nationkey, CAST(name AS varchar) AS name, regionkey
+                    FROM tpch.tiny.nation
+                    """.formatted(partCtasTable),
+                    25);
+            assertQuery("SELECT max(name), max(regionkey) FROM " + partCtasTable, "SELECT max(name), max(regionkey) FROM nation");
+
+            // Multi-char OpenCSVSerde properties (legacy Hive tables): Trino reads and writes using the first character
+            assertUpdate("CREATE TABLE %s (a varchar, b varchar, c varchar) WITH (format = 'CSV')".formatted(multiCharTable));
+            Table baseMultiChar = metastore.getTable(schema, multiCharTable).orElseThrow();
+            metastore.replaceTable(
+                    schema,
+                    multiCharTable,
+                    Table.builder(baseMultiChar)
+                            .withStorage(storage -> storage
+                                    .setSerdeParameters(Map.of("escapeChar", "ee", "separatorChar", "ss", "quoteChar", "qq")))
+                            .build(),
+                    NO_PRIVILEGES,
+                    Map.of());
+            assertUpdate(uncompressedSession, "INSERT INTO %s VALUES ('1', 'a', 'A'), ('2', 'b_q_s_e', 'B'), ('3', 'c', 'C')".formatted(multiCharTable), 3);
+            assertQuery("SELECT a, b, c FROM " + multiCharTable, "VALUES ('1', 'a', 'A'), ('2', 'b_q_s_e', 'B'), ('3', 'c', 'C')");
+            String rawMultiCharCsv = readAllVisibleFilesAsUtf8(fileSystem, Location.of(baseMultiChar.getStorage().getLocation()));
+            assertThat(rawMultiCharCsv)
+                    .contains("q1qsqaqsqAq")
+                    .contains("qb_eq_s_eeq");
+        }
+        finally {
+            for (String t : List.of(insertTable, ctasTable, partInsertTable, partCtasTable, multiCharTable)) {
+                assertUpdate("DROP TABLE IF EXISTS " + t);
+            }
+        }
+    }
+
+    private static String readAllVisibleFilesAsUtf8(TrinoFileSystem fileSystem, Location directory)
+            throws Exception
+    {
+        StringBuilder content = new StringBuilder();
+        for (Location file : TestingHiveUtils.listVisibleFiles(fileSystem, directory)) {
+            try (var in = fileSystem.newInputFile(file).newStream()) {
+                content.append(new String(in.readAllBytes(), UTF_8));
+            }
+        }
+        return content.toString();
+    }
+
+    @Test
+    public void testAvroInvalidUnionDefaults()
+            throws Exception
+    {
+        String table = "test_avro_invalid_union_default_" + randomNameSuffix();
+        TrinoFileSystem fileSystem = getTrinoFileSystem();
+        Location tempDir = Location.of("local:///temp_" + UUID.randomUUID());
+        Location tableDir = tempDir.appendPath("data");
+        Location schemaLocation = tempDir.appendPath("invalid_default.avsc");
+        fileSystem.createDirectory(tableDir);
+        try {
+            try (OutputStream out = fileSystem.newOutputFile(tableDir.appendPath("data.avro")).create()) {
+                Resources.copy(Resources.getResource("avro/invalid_default.avro"), out);
+            }
+            try (OutputStream out = fileSystem.newOutputFile(schemaLocation).create()) {
+                Resources.copy(Resources.getResource("avro/invalid_default.avsc"), out);
+            }
+
+            assertUpdate(
+                    """
+                    CREATE TABLE %s (valid varchar, invalid varchar)
+                    WITH (
+                        format = 'AVRO',
+                        avro_schema_url = '%s',
+                        external_location = '%s'
+                    )
+                    """.formatted(table, schemaLocation, tableDir));
+            try {
+                assertQuery("SELECT valid, invalid FROM " + table, "VALUES ('valid', 'invalid'), (NULL, NULL)");
+            }
+            finally {
+                assertUpdate("DROP TABLE " + table);
+            }
+        }
+        finally {
+            fileSystem.deleteDirectory(tempDir);
+        }
+    }
+
+    @Test
+    public void testQueryDeltaLakeTableRejected()
+    {
+        HiveMetastore metastore = getConnectorService(getDistributedQueryRunner(), HiveMetastoreFactory.class)
+                .createMetastore(Optional.empty());
+        String schema = getSession().getSchema().orElseThrow();
+        String tableName = "test_delta_table_rejected_" + randomNameSuffix();
+        metastore.createTable(
+                Table.builder()
+                        .setDatabaseName(schema)
+                        .setTableName(tableName)
+                        .setOwner(Optional.of("hive"))
+                        .setTableType("MANAGED_TABLE")
+                        .setDataColumns(List.of(new Column("id", HiveType.HIVE_INT, Optional.empty(), Map.of())))
+                        .setParameters(ImmutableMap.of(SPARK_TABLE_PROVIDER_KEY, "DELTA"))
+                        .withStorage(storage -> storage
+                                .setStorageFormat(HiveStorageFormat.PARQUET.toStorageFormat())
+                                .setLocation("local:///hive/" + schema + "/" + tableName))
+                        .build(),
+                NO_PRIVILEGES);
+        try {
+            assertQueryFails("SELECT * FROM " + tableName, "Cannot query Delta Lake table '%s\\.%s'".formatted(schema, tableName));
+        }
+        finally {
+            metastore.dropTable(schema, tableName, false);
         }
     }
 }

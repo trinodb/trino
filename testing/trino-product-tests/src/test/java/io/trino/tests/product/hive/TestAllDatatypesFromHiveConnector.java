@@ -58,92 +58,11 @@ import static java.sql.JDBCType.VARCHAR;
 class TestAllDatatypesFromHiveConnector
 {
     @Test
-    void testSelectAllDatatypesTextFile(HiveStorageFormatsEnvironment env)
-    {
-        String tableName = "textfile_all_types_" + randomNameSuffix();
-
-        try {
-            // Create table with TEXTFILE format
-            env.executeHiveUpdate(
-                    """
-                    CREATE TABLE %s (
-                        c_tinyint TINYINT,
-                        c_smallint SMALLINT,
-                        c_int INT,
-                        c_bigint BIGINT,
-                        c_float FLOAT,
-                        c_double DOUBLE,
-                        c_decimal DECIMAL,
-                        c_decimal_w_params DECIMAL(10,5),
-                        c_timestamp TIMESTAMP,
-                        c_date DATE,
-                        c_string STRING,
-                        c_varchar VARCHAR(10),
-                        c_char CHAR(10),
-                        c_boolean BOOLEAN,
-                        c_binary BINARY
-                    )
-                    ROW FORMAT DELIMITED FIELDS TERMINATED BY '|'
-                    STORED AS TEXTFILE
-                    """.formatted(tableName));
-
-            // Insert test data
-            env.executeHiveUpdate(
-                    """
-                    INSERT INTO %s VALUES (
-                        127,
-                        32767,
-                        2147483647,
-                        9223372036854775807,
-                        123.345,
-                        234.567,
-                        346,
-                        345.67800,
-                        '2015-05-10 12:15:35.123',
-                        '2015-05-10',
-                        'ala ma kota',
-                        'ala ma kot',
-                        'ala ma    ',
-                        true,
-                        'kot binarny'
-                    )
-                    """.formatted(tableName));
-
-            assertProperAllDatatypesSchema(env, tableName);
-            QueryResult queryResult = env.executeTrino("SELECT * FROM hive.default.%s".formatted(tableName));
-
-            assertColumnTypes(queryResult);
-            assertThat(queryResult).containsOnly(
-                    row(
-                            127,
-                            32767,
-                            2147483647,
-                            9223372036854775807L,
-                            123.345f,
-                            234.567,
-                            new BigDecimal("346"),
-                            new BigDecimal("345.67800"),
-                            Timestamp.valueOf(LocalDateTime.of(2015, 5, 10, 12, 15, 35, 123_000_000)),
-                            Date.valueOf("2015-05-10"),
-                            "ala ma kota",
-                            "ala ma kot",
-                            "ala ma    ",
-                            true,
-                            "kot binarny".getBytes(UTF_8)));
-        }
-        finally {
-            env.executeHiveUpdate("DROP TABLE IF EXISTS " + tableName);
-        }
-    }
-
-    @Test
     void testSelectAllDatatypesOrc(HiveStorageFormatsEnvironment env)
     {
         String tableName = "orc_all_types_" + randomNameSuffix();
-        String textTableName = "textfile_source_" + randomNameSuffix();
 
         try {
-            // Create ORC table
             env.executeHiveUpdate(
                     """
                     CREATE TABLE %s (
@@ -166,30 +85,6 @@ class TestAllDatatypesFromHiveConnector
                     STORED AS ORC
                     """.formatted(tableName));
 
-            // Create source TextFile table and populate ORC table from it
-            env.executeHiveUpdate(
-                    """
-                    CREATE TABLE %s (
-                        c_tinyint TINYINT,
-                        c_smallint SMALLINT,
-                        c_int INT,
-                        c_bigint BIGINT,
-                        c_float FLOAT,
-                        c_double DOUBLE,
-                        c_decimal DECIMAL,
-                        c_decimal_w_params DECIMAL(10,5),
-                        c_timestamp TIMESTAMP,
-                        c_date DATE,
-                        c_string STRING,
-                        c_varchar VARCHAR(10),
-                        c_char CHAR(10),
-                        c_boolean BOOLEAN,
-                        c_binary BINARY
-                    )
-                    ROW FORMAT DELIMITED FIELDS TERMINATED BY '|'
-                    STORED AS TEXTFILE
-                    """.formatted(textTableName));
-
             env.executeHiveUpdate(
                     """
                     INSERT INTO %s VALUES (
@@ -209,118 +104,8 @@ class TestAllDatatypesFromHiveConnector
                         true,
                         'kot binarny'
                     )
-                    """.formatted(textTableName));
-
-            // Populate ORC from TextFile
-            env.executeHiveUpdate("INSERT INTO TABLE %s SELECT * FROM %s".formatted(tableName, textTableName));
-
-            assertProperAllDatatypesSchema(env, tableName);
-
-            QueryResult queryResult = env.executeTrino("SELECT * FROM hive.default.%s".formatted(tableName));
-            assertColumnTypes(queryResult);
-            assertThat(queryResult).containsOnly(
-                    row(
-                            127,
-                            32767,
-                            2147483647,
-                            9223372036854775807L,
-                            123.345f,
-                            234.567,
-                            new BigDecimal("346"),
-                            new BigDecimal("345.67800"),
-                            Timestamp.valueOf(LocalDateTime.of(2015, 5, 10, 12, 15, 35, 123_000_000)),
-                            Date.valueOf("2015-05-10"),
-                            "ala ma kota",
-                            "ala ma kot",
-                            "ala ma    ",
-                            true,
-                            "kot binarny".getBytes(UTF_8)));
-        }
-        finally {
-            env.executeHiveUpdate("DROP TABLE IF EXISTS " + tableName);
-            env.executeHiveUpdate("DROP TABLE IF EXISTS " + textTableName);
-        }
-    }
-
-    @Test
-    void testSelectAllDatatypesRcfile(HiveStorageFormatsEnvironment env)
-    {
-        String tableName = "rcfile_all_types_" + randomNameSuffix();
-        String textTableName = "textfile_source_" + randomNameSuffix();
-
-        try {
-            // Create RCFILE table
-            env.executeHiveUpdate(
-                    """
-                    CREATE TABLE %s (
-                        c_tinyint TINYINT,
-                        c_smallint SMALLINT,
-                        c_int INT,
-                        c_bigint BIGINT,
-                        c_float FLOAT,
-                        c_double DOUBLE,
-                        c_decimal DECIMAL,
-                        c_decimal_w_params DECIMAL(10,5),
-                        c_timestamp TIMESTAMP,
-                        c_date DATE,
-                        c_string STRING,
-                        c_varchar VARCHAR(10),
-                        c_char CHAR(10),
-                        c_boolean BOOLEAN,
-                        c_binary BINARY
-                    )
-                    ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.columnar.ColumnarSerDe'
-                    STORED AS RCFILE
                     """.formatted(tableName));
 
-            // Create source TextFile table and populate RCFile table from it
-            env.executeHiveUpdate(
-                    """
-                    CREATE TABLE %s (
-                        c_tinyint TINYINT,
-                        c_smallint SMALLINT,
-                        c_int INT,
-                        c_bigint BIGINT,
-                        c_float FLOAT,
-                        c_double DOUBLE,
-                        c_decimal DECIMAL,
-                        c_decimal_w_params DECIMAL(10,5),
-                        c_timestamp TIMESTAMP,
-                        c_date DATE,
-                        c_string STRING,
-                        c_varchar VARCHAR(10),
-                        c_char CHAR(10),
-                        c_boolean BOOLEAN,
-                        c_binary BINARY
-                    )
-                    ROW FORMAT DELIMITED FIELDS TERMINATED BY '|'
-                    STORED AS TEXTFILE
-                    """.formatted(textTableName));
-
-            env.executeHiveUpdate(
-                    """
-                    INSERT INTO %s VALUES (
-                        127,
-                        32767,
-                        2147483647,
-                        9223372036854775807,
-                        123.345,
-                        234.567,
-                        346,
-                        345.67800,
-                        '2015-05-10 12:15:35.123',
-                        '2015-05-10',
-                        'ala ma kota',
-                        'ala ma kot',
-                        'ala ma    ',
-                        true,
-                        'kot binarny'
-                    )
-                    """.formatted(textTableName));
-
-            // Populate RCFile from TextFile
-            env.executeHiveUpdate("INSERT INTO TABLE %s SELECT * FROM %s".formatted(tableName, textTableName));
-
             assertProperAllDatatypesSchema(env, tableName);
 
             QueryResult queryResult = env.executeTrino("SELECT * FROM hive.default.%s".formatted(tableName));
@@ -345,7 +130,6 @@ class TestAllDatatypesFromHiveConnector
         }
         finally {
             env.executeHiveUpdate("DROP TABLE IF EXISTS " + tableName);
-            env.executeHiveUpdate("DROP TABLE IF EXISTS " + textTableName);
         }
     }
 

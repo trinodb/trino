@@ -187,7 +187,7 @@ public class AvroPageSourceFactory
                 }
                 catch (org.apache.avro.AvroTypeException e) {
                     // To maintain backwards compatibility, invalid defaults are mapped to null.
-                    // This behavior defined by io.trino.tests.product.hive.TestAvroSchemaStrictness.testInvalidUnionDefaults.
+                    // This behavior defined by io.trino.plugin.hive.TestHiveConnectorTest#testAvroInvalidUnionDefaults.
                     // The solution is to make the field nullable and default-able to null. Any place default would be used, null will be.
                     if (e.getMessage().contains("Invalid default")) {
                         maskedSchema = maskedSchema
