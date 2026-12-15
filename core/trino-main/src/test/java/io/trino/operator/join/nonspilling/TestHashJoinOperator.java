@@ -56,6 +56,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
@@ -74,8 +75,12 @@ import static io.trino.operator.join.nonspilling.JoinTestUtils.buildLookupSource
 import static io.trino.operator.join.nonspilling.JoinTestUtils.innerJoinOperatorFactory;
 import static io.trino.operator.join.nonspilling.JoinTestUtils.instantiateBuildDrivers;
 import static io.trino.operator.join.nonspilling.JoinTestUtils.setupBuildSide;
+import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
+import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
+import static java.util.Collections.nCopies;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -272,6 +277,165 @@ public class TestHashJoinOperator
                 .build();
         MaterializedResult actual = toMaterializedResult(expected.getTypes(), pages);
         assertThat(actual).containsExactlyElementsOf(expected);
+    }
+
+    @Test
+    public void testOuterJoinWithRunLengthEncodedNullProbeAndWideProbeRows()
+    {
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(VARCHAR, BIGINT))
+                .row("20", 1L);
+
+        // each probe row fills an output page on its own
+        RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(VARCHAR, VARCHAR))
+                .addBlocksPage(
+                        RunLengthEncodedBlock.create(VARCHAR, null, 3),
+                        createStringsBlock(wideValue('a'), wideValue('b'), wideValue('c')));
+
+        MaterializedResult expected = MaterializedResult.resultBuilder(concat(probePages.getTypes(), buildPages.getTypes()))
+                .row(null, wideValue('a'), null, null)
+                .row(null, wideValue('b'), null, null)
+                .row(null, wideValue('c'), null, null)
+                .build();
+        List<Page> pages = assertRunLengthEncodedProbeJoin(probeOuterJoin(false), buildPages, probePages, expected, 1);
+
+        assertThat(pages).hasSize(1);
+        assertThat(pages.get(0).getBlock(2)).isInstanceOf(RunLengthEncodedBlock.class);
+        assertThat(pages.get(0).getBlock(3)).isInstanceOf(RunLengthEncodedBlock.class);
+    }
+
+    @Test
+    public void testInnerJoinWithRunLengthEncodedProbeAndWideBuildRow()
+    {
+        // single match
+        testInnerJoinWithRunLengthEncodedProbeAndWideBuildRow(false, 1);
+        // multiple matches, but only the first one is output
+        testInnerJoinWithRunLengthEncodedProbeAndWideBuildRow(true, 2);
+    }
+
+    private void testInnerJoinWithRunLengthEncodedProbeAndWideBuildRow(boolean outputSingleMatch, int buildRows)
+    {
+        // the output page is full after the first build row
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(VARCHAR, VARCHAR));
+        for (int i = 0; i < buildRows; i++) {
+            buildPages.row("20", wideValue('a'));
+        }
+
+        RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(VARCHAR, BIGINT))
+                .addBlocksPage(
+                        RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice("20"), 3),
+                        createLongsBlock(42, 43, 44));
+
+        MaterializedResult expected = MaterializedResult.resultBuilder(concat(probePages.getTypes(), buildPages.getTypes()))
+                .row("20", 42L, "20", wideValue('a'))
+                .row("20", 43L, "20", wideValue('a'))
+                .row("20", 44L, "20", wideValue('a'))
+                .build();
+        List<Page> pages = assertRunLengthEncodedProbeJoin(innerJoin(outputSingleMatch, false), buildPages, probePages, expected, 1);
+
+        assertThat(pages).hasSize(1);
+        assertThat(pages.get(0).getBlock(2)).isInstanceOf(RunLengthEncodedBlock.class);
+        assertThat(pages.get(0).getBlock(3)).isInstanceOf(RunLengthEncodedBlock.class);
+    }
+
+    @Test
+    public void testRunLengthEncodedProbeWithFirstPositionSpanningOutputPages()
+    {
+        // the output page fills by size after the first match, leaving one match for the next page, or after the last match
+        testRunLengthEncodedProbeWithFirstPositionSpanningOutputPages(ImmutableList.of(wideValue('a'), "b"));
+        testRunLengthEncodedProbeWithFirstPositionSpanningOutputPages(ImmutableList.of("a", wideValue('b')));
+
+        // the output page reaches the maximum position count, leaving either no matches or a single match for the next page
+        testRunLengthEncodedProbeWithFirstPositionSpanningOutputPages(nCopies(MAX_BATCH_SIZE, "x"));
+        testRunLengthEncodedProbeWithFirstPositionSpanningOutputPages(nCopies(MAX_BATCH_SIZE + 1, "x"));
+    }
+
+    private void testRunLengthEncodedProbeWithFirstPositionSpanningOutputPages(List<String> buildValues)
+    {
+        // all build rows match the probe join key
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(VARCHAR, BIGINT, VARCHAR));
+        for (int i = 0; i < buildValues.size(); i++) {
+            buildPages.row("20", (long) i, buildValues.get(i));
+        }
+
+        RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(VARCHAR, BIGINT))
+                .addBlocksPage(
+                        RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice("20"), 3),
+                        createLongsBlock(42, 43, 44));
+
+        MaterializedResult.Builder expected = MaterializedResult.resultBuilder(concat(probePages.getTypes(), buildPages.getTypes()));
+        for (long probeValue : new long[] {42, 43, 44}) {
+            for (int i = 0; i < buildValues.size(); i++) {
+                expected.row("20", probeValue, "20", (long) i, buildValues.get(i));
+            }
+        }
+        assertRunLengthEncodedProbeJoin(innerJoin(false, false), buildPages, probePages, expected.build(), 0);
+    }
+
+    private List<Page> assertRunLengthEncodedProbeJoin(
+            JoinOperatorType joinType,
+            RowPagesBuilder buildPages,
+            RowPagesBuilder probePages,
+            MaterializedResult expected,
+            long expectedRleProbes)
+    {
+        TaskContext taskContext = createTaskContext();
+
+        // build factory
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, false, taskContext, buildPages, Ints.asList(0), Optional.empty());
+        JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = buildSideSetup.getLookupSourceFactoryManager();
+
+        // probe factory
+        OperatorFactory joinOperatorFactory = join(
+                joinType,
+                true,
+                0,
+                new PlanNodeId("test"),
+                lookupSourceFactory,
+                false,
+                probePages.getTypes(),
+                Ints.asList(0),
+                Optional.empty(),
+                HASH_COMPILER);
+
+        // build drivers and operators
+        instantiateBuildDrivers(buildSideSetup, taskContext);
+        buildLookupSource(executor, buildSideSetup);
+
+        DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
+        List<Page> pages = toPages(joinOperatorFactory, driverContext, probePages.build(), true, true);
+
+        assertEqualsIgnoreOrder(compactRows(toMaterializedResult(expected.getTypes(), pages)), compactRows(expected));
+        assertThat(getJoinOperatorInfo(driverContext).getRleProbes()).isEqualTo(expectedRleProbes);
+        assertThat(getJoinOperatorInfo(driverContext).getTotalProbes()).isEqualTo(1);
+        return pages;
+    }
+
+    /**
+     * A value which fills an output page on its own
+     */
+    private static String wideValue(char character)
+    {
+        return String.valueOf(character).repeat(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+    }
+
+    /**
+     * Replaces wide strings with their first character and length to keep assertion failure messages readable
+     */
+    private static List<List<Object>> compactRows(MaterializedResult result)
+    {
+        return result.getMaterializedRows().stream()
+                .map(row -> row.getFields().stream()
+                        .map(TestHashJoinOperator::compactValue)
+                        .toList())
+                .collect(toImmutableList());
+    }
+
+    private static Object compactValue(Object value)
+    {
+        if (value instanceof String string && string.length() > 100) {
+            return string.charAt(0) + "*" + string.length();
+        }
+        return value;
     }
 
     private JoinOperatorInfo getJoinOperatorInfo(DriverContext driverContext)
