@@ -98,6 +98,88 @@ public class TestIcebergPartitionEvolution
     }
 
     @Test
+    public void testDroppedPartitionFieldOnV1Table()
+    {
+        assertDroppedPartitionFieldOnV1Table("a", "b", "'void(a)','b'", "(NULL, 'another', 1, 1)");
+        assertDroppedPartitionFieldOnV1Table("b", "a", "'a','void(b)'", "('yet', NULL, 1, 1)");
+    }
+
+    private void assertDroppedPartitionFieldOnV1Table(String droppedColumn, String keptColumn, String expectedPartitioning, String expectedAppendedPartitionRow)
+    {
+        String tableName = "test_dropped_partition_field_" + randomNameSuffix();
+        try {
+            assertUpdate("CREATE TABLE " + tableName + " (a varchar, b varchar, c varchar) WITH (format_version = 1, partitioning = ARRAY['a', 'b'])");
+            assertUpdate(
+                    "INSERT INTO " + tableName + " VALUES " +
+                            "('one', 'small', 'snake')," +
+                            "('one', 'small', 'rabbit')," +
+                            "('one', 'big', 'rabbit')," +
+                            "('another', 'small', 'snake')," +
+                            "('something', 'completely', 'else')," +
+                            "(NULL, NULL, 'nothing')",
+                    6);
+
+            assertUpdate("ALTER TABLE " + tableName + " SET PROPERTIES partitioning = ARRAY['" + keptColumn + "']");
+
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + tableName))
+                    .contains("format_version = 1")
+                    .contains("partitioning = ARRAY[" + expectedPartitioning + "]");
+
+            assertQuery(
+                    "SELECT * FROM " + tableName,
+                    "VALUES ('one', 'small', 'snake'), ('one', 'small', 'rabbit'), ('one', 'big', 'rabbit'), ('another', 'small', 'snake'), ('something', 'completely', 'else'), (NULL, NULL, 'nothing')");
+
+            assertQuery(
+                    "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = CURRENT_SCHEMA AND table_name = '" + tableName + "$partitions'",
+                    "VALUES " +
+                            "('partition', 'row(\"a\" varchar, \"b\" varchar)')," +
+                            "('record_count', 'bigint')," +
+                            "('file_count', 'bigint')," +
+                            "('total_size', 'bigint')," +
+                            "('data', 'row(\"" + droppedColumn + "\" row(\"min\" varchar, \"max\" varchar, \"null_count\" bigint, \"nan_count\" bigint), \"c\" row(\"min\" varchar, \"max\" varchar, \"null_count\" bigint, \"nan_count\" bigint))')");
+
+            assertQuery(
+                    "SELECT partition.a, partition.b, record_count, file_count FROM \"" + tableName + "$partitions\"",
+                    "VALUES " +
+                            "('one', 'small', 2, 1)," +
+                            "('one', 'big', 1, 1)," +
+                            "('another', 'small', 1, 1)," +
+                            "('something', 'completely', 1, 1)," +
+                            "(NULL, NULL, 1, 1)");
+            assertThat(query(
+                    "SELECT partition.a, partition.b, data." + droppedColumn + ".min, data." + droppedColumn + ".max, data." + droppedColumn + ".null_count FROM \"" + tableName + "$partitions\" WHERE partition.a = 'one' AND partition.b = 'small'"))
+                    .matches(droppedColumn.equals("a")
+                            ? "VALUES (VARCHAR 'one', VARCHAR 'small', VARCHAR 'one', VARCHAR 'one', BIGINT '0')"
+                            : "VALUES (VARCHAR 'one', VARCHAR 'small', VARCHAR 'small', VARCHAR 'small', BIGINT '0')");
+
+            assertQuery(
+                    "SHOW STATS FOR " + tableName,
+                    "VALUES " +
+                            "('a', 621.0, 3.0, 1. / 6, null, null, null)," +
+                            "('b', 623.0, 3.0, 1. / 6, null, null, null)," +
+                            "('c', 602.0, 4.0, 0.0, null, null, null)," +
+                            "(null, null, null, null, 6.0, null, null)");
+
+            assertUpdate("INSERT INTO " + tableName + " VALUES ('yet', 'another', 'row')", 1);
+            assertQuery(
+                    "SELECT * FROM " + tableName,
+                    "VALUES ('one', 'small', 'snake'), ('one', 'small', 'rabbit'), ('one', 'big', 'rabbit'), ('another', 'small', 'snake'), ('something', 'completely', 'else'), (NULL, NULL, 'nothing'), ('yet', 'another', 'row')");
+            assertQuery(
+                    "SELECT partition.a, partition.b, record_count, file_count FROM \"" + tableName + "$partitions\"",
+                    "VALUES " +
+                            "('one', 'small', 2, 1)," +
+                            "('one', 'big', 1, 1)," +
+                            "('another', 'small', 1, 1)," +
+                            "('something', 'completely', 1, 1)," +
+                            "(NULL, NULL, 1, 1)," +
+                            expectedAppendedPartitionRow);
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
+    }
+
+    @Test
     public void testAddPartitionColumn()
     {
         String tableName = "test_add_partition_column_" + randomNameSuffix();
@@ -319,5 +401,24 @@ public class TestIcebergPartitionEvolution
         // In v1 the removed field keeps its id, so the original x and the re-added x both appear; the earlier one is suffixed with its field id
         assertQuery("SELECT partition.x_1000, partition.x FROM \"" + tableName + "$partitions\"", "VALUES (1, NULL), (NULL, 3)");
         assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    public void testReAddPartitionFieldInV2Table()
+    {
+        String tableName = "test_readd_partition_field_v2_" + randomNameSuffix();
+        try {
+            assertUpdate("CREATE TABLE " + tableName + " WITH (format_version = 2, partitioning = ARRAY['x']) AS SELECT 1 x, 10 y", 1);
+            assertUpdate("ALTER TABLE " + tableName + " SET PROPERTIES partitioning = ARRAY[]");
+            assertUpdate("INSERT INTO " + tableName + " VALUES (2, 20)", 1);
+            assertUpdate("ALTER TABLE " + tableName + " SET PROPERTIES partitioning = ARRAY['x']");
+            assertUpdate("INSERT INTO " + tableName + " VALUES (3, 30)", 1);
+
+            assertQuery("SELECT * FROM " + tableName, "VALUES (1, 10), (2, 20), (3, 30)");
+            assertQuery("SELECT partition.x, record_count FROM \"" + tableName + "$partitions\"", "VALUES (1, 1), (NULL, 1), (3, 1)");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
     }
 }

@@ -1126,9 +1126,6 @@ class TestIcebergSparkCompatibility
         env.executeSparkUpdate("DROP TABLE " + sparkTableName);
     }
 
-    /**
-     * @see TestIcebergInsert#testIcebergConcurrentInsert()
-     */
     @TestGroup.IcebergRest
     @TestGroup.IcebergJdbc
     @Test

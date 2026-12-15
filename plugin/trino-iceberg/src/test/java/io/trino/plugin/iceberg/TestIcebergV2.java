@@ -1329,6 +1329,57 @@ public class TestIcebergV2
     }
 
     @Test
+    public void testOptimizeTableAfterDeleteWithSmallSplitSize()
+    {
+        try (TestTable table = newTrinoTable("test_optimize_with_small_split_size_", "(regionkey integer, country varchar, description varchar)")) {
+            String tableName = table.getName();
+            // Cap row-group size so a single Parquet file contains multiple row groups and splits under a small split size
+            Session smallRowGroupSession = Session.builder(getSession())
+                    .setCatalogSessionProperty("iceberg", "parquet_writer_row_group_max_row_count", "1000")
+                    .setSystemProperty("task_min_writer_count", "1")
+                    .build();
+            assertUpdate(
+                    smallRowGroupSession,
+                    "INSERT INTO " + tableName + " SELECT (x % 3) + 1, 'country_' || CAST(x AS varchar), 'desc_' || CAST(x AS varchar) FROM UNNEST(sequence(1, 3000)) t(x)",
+                    3000);
+
+            List<String> initialFiles = getActiveFiles(tableName);
+            assertThat(initialFiles).hasSize(1);
+
+            Session singleWriterSession = Session.builder(getSession())
+                    .setSystemProperty("task_min_writer_count", "1")
+                    .build();
+            assertUpdate(singleWriterSession, "DELETE FROM " + tableName + " WHERE regionkey = 1", 1000);
+            assertUpdate(singleWriterSession, "DELETE FROM " + tableName + " WHERE regionkey = 2", 1000);
+
+            long currentSnapshotId = loadTable(tableName).currentSnapshot().snapshotId();
+            int deleteFilesBeforeOptimize = Integer.parseInt(
+                    (String) computeScalar("SELECT summary['total-delete-files'] FROM \"" + tableName + "$snapshots\" WHERE snapshot_id = " + currentSnapshotId));
+            assertThat(deleteFilesBeforeOptimize).isGreaterThanOrEqualTo(2);
+
+            // Set a small split size so each row group becomes its own scan task when OPTIMIZE reads the file with delete files
+            loadTable(tableName).updateProperties().set(SPLIT_SIZE, "100").commit();
+            assertThat(loadTable(tableName).newScan().planTasks()).hasSizeGreaterThan(1);
+
+            // Use a single writer so OPTIMIZE compacts all surviving rows into one file
+            assertUpdate(singleWriterSession, "ALTER TABLE " + tableName + " EXECUTE OPTIMIZE");
+
+            List<String> updatedFiles = getActiveFiles(tableName);
+            assertThat(updatedFiles)
+                    .hasSize(1)
+                    .isNotEqualTo(initialFiles);
+            long optimizedSnapshotId = loadTable(tableName).currentSnapshot().snapshotId();
+            assertQuery(
+                    "SELECT summary['total-delete-files'] FROM \"" + tableName + "$snapshots\" WHERE snapshot_id = " + optimizedSnapshotId,
+                    "VALUES '0'");
+
+            assertQuery(
+                    "SELECT count(*), count(DISTINCT country), min(regionkey), max(regionkey) FROM " + tableName,
+                    "VALUES (1000, 1000, 3, 3)");
+        }
+    }
+
+    @Test
     public void testMultipleDeletes()
     {
         // Deletes only remove entire data files from the table if the whole file is removed in a single operation
