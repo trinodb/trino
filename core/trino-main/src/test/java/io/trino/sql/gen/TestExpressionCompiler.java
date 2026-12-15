@@ -2208,6 +2208,65 @@ public class TestExpressionCompiler
     }
 
     @Test
+    void testInWithIndeterminateValue()
+    {
+        // the value is compared with every item, so the result is NULL only when some comparison is NULL
+        String smallList = "ARRAY[1, 1], ARRAY[2, 2]";
+        String largeList = "ARRAY[0, 0], ARRAY[1, 1], ARRAY[2, 2], ARRAY[3, 3], ARRAY[4, 4], ARRAY[5, 5], ARRAY[6, 6], ARRAY[7, 7]";
+        for (String list : ImmutableList.of(smallList, largeList)) {
+            assertThat(assertions.expression("a IN (" + list + ")")
+                    .binding("a", "ARRAY[8, null]"))
+                    .hasType(BOOLEAN)
+                    .isEqualTo(false);
+
+            assertThat(assertions.expression("a IN (" + list + ")")
+                    .binding("a", "ARRAY[null]"))
+                    .hasType(BOOLEAN)
+                    .isEqualTo(false);
+
+            assertThat(assertions.expression("a IN (" + list + ")")
+                    .binding("a", "ARRAY[2, null]"))
+                    .isNull(BOOLEAN);
+
+            // a non-constant item does not match, but the comparison with a constant item is NULL
+            assertThat(assertions.expression("a IN (" + list + ", b)")
+                    .binding("a", "ARRAY[2, null]")
+                    .binding("b", "ARRAY[9, 9]"))
+                    .isNull(BOOLEAN);
+
+            assertThat(assertions.expression("a IN (" + list + ", b)")
+                    .binding("a", "ARRAY[8, null]")
+                    .binding("b", "ARRAY[9, 9]"))
+                    .hasType(BOOLEAN)
+                    .isEqualTo(false);
+
+            assertThat(assertions.expression("a IN (" + list + ", b)")
+                    .binding("a", "ARRAY[8, null]")
+                    .binding("b", "ARRAY[8, 8]"))
+                    .isNull(BOOLEAN);
+
+            assertThat(assertions.expression("a IN (" + list + ", null)")
+                    .binding("a", "ARRAY[8, null]"))
+                    .isNull(BOOLEAN);
+        }
+
+        // values with the same hash code, https://github.com/trinodb/trino/issues/11194
+        assertThat(assertions.expression("a IN (" + largeList + ")")
+                .binding("a", "ARRAY[null, 0]"))
+                .isNull(BOOLEAN);
+
+        assertThat(assertions.expression("a IN (ROW(1, 1), ROW(2, 2))")
+                .binding("a", "ROW(3, null)"))
+                .hasType(BOOLEAN)
+                .isEqualTo(false);
+
+        assertThat(assertions.expression("a IN (MAP(ARRAY[1], ARRAY[1]), MAP(ARRAY[2], ARRAY[2]))")
+                .binding("a", "MAP(ARRAY[3], ARRAY[null])"))
+                .hasType(BOOLEAN)
+                .isEqualTo(false);
+    }
+
+    @Test
     public void testInComplexTypes()
     {
         assertThat(assertions.expression("a IN (ARRAY[1])")

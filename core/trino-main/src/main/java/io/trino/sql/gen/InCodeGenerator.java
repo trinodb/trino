@@ -24,6 +24,7 @@ import io.airlift.bytecode.Variable;
 import io.airlift.bytecode.control.IfStatement;
 import io.airlift.bytecode.control.SwitchStatement.SwitchBuilder;
 import io.airlift.bytecode.instruction.LabelNode;
+import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.spi.type.Type;
@@ -55,8 +56,10 @@ import static io.trino.spi.type.TypeUtils.isDirectLongComparisonValidType;
 import static io.trino.sql.gen.BytecodeUtils.ifWasNullPopAndGoto;
 import static io.trino.sql.gen.BytecodeUtils.invoke;
 import static io.trino.sql.gen.BytecodeUtils.loadConstant;
+import static io.trino.sql.ir.IrExpressions.canNonNullValuesCompareNull;
 import static io.trino.util.FastutilSetHelper.toFastutilHashSet;
 import static java.lang.Math.toIntExact;
+import static java.lang.invoke.MethodType.methodType;
 
 public class InCodeGenerator
         implements BytecodeGenerator
@@ -153,6 +156,7 @@ public class InCodeGenerator
         ImmutableListMultimap.Builder<Integer, BytecodeNode> hashBucketsBuilder = ImmutableListMultimap.builder();
         ImmutableList.Builder<BytecodeNode> defaultBucket = ImmutableList.builder();
         ImmutableSet.Builder<Object> constantValuesBuilder = ImmutableSet.builder();
+        ImmutableList.Builder<Object> determinateConstants = ImmutableList.builder();
 
         for (Expression testValue : testExpressions) {
             BytecodeNode testBytecode = generatorContext.generate(testValue);
@@ -160,6 +164,7 @@ public class InCodeGenerator
             if (isDeterminateConstant(testValue, indeterminateMethodHandle)) {
                 Constant constant = (Constant) testValue;
                 Object object = constant.value();
+                determinateConstants.add(object);
                 switch (switchGenerationCase) {
                     case DIRECT_SWITCH, SET_CONTAINS -> constantValuesBuilder.add(object);
                     case HASH_SWITCH -> {
@@ -216,8 +221,7 @@ public class InCodeGenerator
                             value,
                             testValues,
                             false,
-                            caseWasNull,
-                            resolvedIsIndeterminate);
+                            caseWasNull);
                     switchBuilder.addCase(bucket.getKey(), caseBlock);
                 }
                 switchBuilder.defaultCase(jump(defaultLabel));
@@ -250,6 +254,24 @@ public class InCodeGenerator
             default -> throw new IllegalArgumentException("Not supported switch generation case: " + switchGenerationCase);
         }
 
+        if (canNonNullValuesCompareNull(type)) {
+            // The lookup is based on hash codes, so it cannot find the items for which the comparison with an indeterminate value is NULL.
+            // For example, ARRAY[1, null] IN (ARRAY[1, 2]) is NULL, but ARRAY[1, null] IN (ARRAY[2, 2]) is FALSE.
+            // An indeterminate value is never equal to any item, so it is enough to check if any of the comparisons is NULL.
+            Binding constantsBinding = generatorContext.getCallSiteBinder().bind(determinateConstants.build(), List.class);
+            Binding equalsBinding = generatorContext.getCallSiteBinder().bind(equalsMethodHandle.asType(methodType(Boolean.class, Object.class, Object.class)), MethodHandle.class);
+            switchBlock = new IfStatement("if value is indeterminate, compare it with all constants")
+                    .condition(generatorContext.generateCall(resolvedIsIndeterminate, ImmutableList.of(value)))
+                    .ifTrue(caseWasNull.set(invokeStatic(
+                            InCodeGenerator.class,
+                            "isAnyComparisonNull",
+                            boolean.class,
+                            value.cast(Object.class),
+                            loadConstant(constantsBinding),
+                            loadConstant(equalsBinding))))
+                    .ifFalse(switchBlock);
+        }
+
         BytecodeBlock defaultCaseBlock = buildInCase(
                 generatorContext,
                 resolvedEqualsFunction,
@@ -258,8 +280,7 @@ public class InCodeGenerator
                 value,
                 defaultBucket.build(),
                 true,
-                caseWasNull,
-                resolvedIsIndeterminate)
+                caseWasNull)
                 .setDescription("default");
 
         BytecodeBlock block = new BytecodeBlock()
@@ -267,6 +288,7 @@ public class InCodeGenerator
                 .append(generatorContext.generate(valueExpression))
                 .append(ifWasNullPopAndGoto(scope, end, boolean.class, javaType))
                 .putVariable(value)
+                .putVariable(caseWasNull, false)
                 .append(switchBlock)
                 .visitLabel(defaultLabel)
                 .append(defaultCaseBlock);
@@ -300,6 +322,23 @@ public class InCodeGenerator
         return value == (int) value;
     }
 
+    @UsedByGeneratedCode
+    public static boolean isAnyComparisonNull(Object value, List<?> constants, MethodHandle equals)
+    {
+        try {
+            for (Object constant : constants) {
+                if ((Boolean) equals.invokeExact(value, constant) == null) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        catch (Throwable t) {
+            throwIfUnchecked(t);
+            throw new RuntimeException(t);
+        }
+    }
+
     private static BytecodeBlock buildInCase(
             BytecodeGeneratorContext generatorContext,
             ResolvedFunction equals,
@@ -308,14 +347,9 @@ public class InCodeGenerator
             Variable value,
             Collection<BytecodeNode> testValues,
             boolean checkForNulls,
-            Variable caseWasNull, // with checkForNulls, set to true the first time a null in `testValues` is encountered
-            ResolvedFunction isIndeterminateFunction)
+            Variable caseWasNull) // with checkForNulls, set to true the first time a null in `testValues` is encountered
     {
         BytecodeBlock caseBlock = new BytecodeBlock();
-
-        if (checkForNulls) {
-            caseBlock.putVariable(caseWasNull, false);
-        }
 
         LabelNode elseLabel = new LabelNode("else");
         BytecodeBlock elseBlock = new BytecodeBlock()
@@ -323,19 +357,7 @@ public class InCodeGenerator
 
         Variable wasNull = generatorContext.wasNull();
         if (checkForNulls) {
-            // Consider following expression: "ARRAY[null] IN (ARRAY[1], ARRAY[2], ARRAY[3]) => NULL"
-            // All lookup values will go to the SET_CONTAINS, since neither of them is indeterminate.
-            // As ARRAY[null] is not among them, the code will fall through to the defaultCaseBlock.
-            // Since there is no values in the defaultCaseBlock, the defaultCaseBlock will return FALSE.
-            // That is incorrect. Doing an explicit check for indeterminate is required to correctly return NULL.
-            if (testValues.isEmpty()) {
-                elseBlock.append(new BytecodeBlock()
-                        .append(generatorContext.generateCall(isIndeterminateFunction, ImmutableList.of(value)))
-                        .putVariable(wasNull));
-            }
-            else {
-                elseBlock.append(wasNull.set(caseWasNull));
-            }
+            elseBlock.append(wasNull.set(caseWasNull));
         }
 
         elseBlock.gotoLabel(noMatchLabel);
