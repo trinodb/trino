@@ -40,7 +40,7 @@ import static io.trino.testing.containers.TrinoProductTestContainer.configureTri
 /**
  * Three-node TLS environment used by SuiteTls.
  */
-public class TlsEnvironment
+public abstract class TlsEnvironment
         extends ProductTestEnvironment
 {
     protected static final String COORDINATOR_FQDN = "trino-coordinator.docker.cluster";
