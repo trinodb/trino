@@ -492,6 +492,24 @@ public abstract class BaseIcebergConnectorTest
     }
 
     @Test
+    public void testPartitionedByNegativeZero()
+    {
+        String tableName = "test_partitioned_by_negative_zero" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " WITH(partitioning = ARRAY['real_part', 'double_part']) AS SELECT 1 AS id, real '-0.0' AS real_part, double '-0.0' AS double_part", 1);
+
+        // Dividing by negative zero, unlike positive zero, gives negative infinity
+        assertThat(query("SELECT 1 / real_part, 1 / double_part FROM " + tableName))
+                .matches("VALUES (real '-Infinity', double '-Infinity')");
+        assertQuery("SELECT id FROM " + tableName + " WHERE real_part = 0 AND double_part = 0", "VALUES 1");
+
+        assertUpdate("INSERT INTO " + tableName + " VALUES (2, real '-0.0', double '-0.0')", 1);
+        assertUpdate("DELETE FROM " + tableName + " WHERE id = 1", 1);
+        assertQuery("SELECT id FROM " + tableName, "VALUES 2");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
     public void testDecimal()
     {
         testDecimalWithPrecisionAndScale(1, 0);

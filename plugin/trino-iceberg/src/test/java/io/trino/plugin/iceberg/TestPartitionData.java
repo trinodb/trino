@@ -20,6 +20,8 @@ import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 import java.util.UUID;
 
+import static java.lang.Double.doubleToRawLongBits;
+import static java.lang.Float.floatToRawIntBits;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -88,6 +90,17 @@ public class TestPartitionData
 
         assertThat(actual.get(0, Float.class)).isEqualTo(Float.POSITIVE_INFINITY);
         assertThat(actual.get(1, Double.class)).isEqualTo(Double.NEGATIVE_INFINITY);
+    }
+
+    @Test
+    public void testNegativeZero()
+    {
+        PartitionData actual = PartitionData.fromJson(
+                PartitionData.toJson(new PartitionData(new Object[] {-0.0f, -0.0})),
+                new Type[] {Types.FloatType.get(), Types.DoubleType.get()});
+
+        assertThat(floatToRawIntBits(actual.get(0, Float.class))).isEqualTo(floatToRawIntBits(-0.0f));
+        assertThat(doubleToRawLongBits(actual.get(1, Double.class))).isEqualTo(doubleToRawLongBits(-0.0));
     }
 
     @Test
