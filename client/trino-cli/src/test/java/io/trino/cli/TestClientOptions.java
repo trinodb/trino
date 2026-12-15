@@ -32,11 +32,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.ZoneId;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
-import static io.trino.cli.Trino.createCommandLine;
+import static io.trino.cli.Trino.createCommandLineWithoutConfig;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -211,6 +212,17 @@ public class TestClientOptions
     }
 
     @Test
+    public void testPasswordRequiresUsername()
+    {
+        assertThatThrownBy(() -> {
+            Console console = createConsole("--server=https://server.example:443", "--user=", "--password");
+            console.clientOptions.getTrinoUri();
+        })
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Both username and password must be specified");
+    }
+
+    @Test
     public void testOutputFormat()
     {
         Console console = createConsole("--output-format=JSON");
@@ -239,7 +251,7 @@ public class TestClientOptions
         Path configFile = tempDirectory.resolve("agent-config.properties");
         Files.writeString(configFile, "output-format=JSON\nagent=false\n");
         Console console = new Console();
-        CommandLine commandLine = createCommandLine(console);
+        CommandLine commandLine = createCommandLineWithoutConfig(console);
         ValidatingPropertiesDefaultProvider.attach(commandLine, configFile.toFile());
         commandLine.parseArgs();
         assertThat(commandLine.getParseResult().hasMatchedOption("--output-format")).isFalse();
@@ -247,11 +259,79 @@ public class TestClientOptions
         assertThat(console.clientOptions.agent).contains(false);
 
         Console explicit = new Console();
-        CommandLine explicitCommandLine = createCommandLine(explicit);
+        CommandLine explicitCommandLine = createCommandLineWithoutConfig(explicit);
         ValidatingPropertiesDefaultProvider.attach(explicitCommandLine, configFile.toFile());
         explicitCommandLine.parseArgs("--output-format=CSV", "--agent");
         assertThat(explicitCommandLine.getParseResult().hasMatchedOption("--output-format")).isTrue();
         assertThat(explicit.clientOptions.agent).contains(true);
+    }
+
+    @Test
+    public void testConfigurationFileCatalogSchemaAndOverrides()
+            throws Exception
+    {
+        Path configFile = tempDirectory.resolve("catalog-config.properties");
+        Files.writeString(configFile, "catalog=tpch\nschema=tiny\n");
+
+        Console fromConfig = new Console();
+        CommandLine fromConfigCommandLine = createCommandLineWithoutConfig(fromConfig);
+        ValidatingPropertiesDefaultProvider.attach(fromConfigCommandLine, configFile.toFile());
+        fromConfigCommandLine.parseArgs();
+        ClientSession fromConfigSession = fromConfig.clientOptions.toClientSession(fromConfig.clientOptions.getTrinoUri());
+        assertThat(fromConfigSession.getCatalog()).contains("tpch");
+        assertThat(fromConfigSession.getSchema()).contains("tiny");
+
+        Console overridden = new Console();
+        CommandLine overriddenCommandLine = createCommandLineWithoutConfig(overridden);
+        ValidatingPropertiesDefaultProvider.attach(overriddenCommandLine, configFile.toFile());
+        overriddenCommandLine.parseArgs("--catalog", "memory", "--schema", "default");
+        ClientSession overriddenSession = overridden.clientOptions.toClientSession(overridden.clientOptions.getTrinoUri());
+        assertThat(overriddenSession.getCatalog()).contains("memory");
+        assertThat(overriddenSession.getSchema()).contains("default");
+    }
+
+    @Test
+    public void testUnknownPropertyInConfigurationFile()
+            throws Exception
+    {
+        Path configFile = tempDirectory.resolve("invalid-config.properties");
+        Files.writeString(configFile, "catalog=tpch\nunknown_property=value\n");
+
+        Console console = new Console();
+        CommandLine commandLine = createCommandLineWithoutConfig(console);
+        assertThat(ValidatingPropertiesDefaultProvider.findUnknownConfigurationProperties(commandLine.getCommandSpec(), configFile)).containsExactly("unknown_property");
+    }
+
+    @Test
+    public void testConfigFileSearchPrecedence()
+            throws Exception
+    {
+        Path homeDir = Files.createDirectories(tempDirectory.resolve("home"));
+        Path xdgDir = Files.createDirectories(tempDirectory.resolve("xdg"));
+        Path xdgConfig = Files.writeString(Files.createDirectories(xdgDir.resolve("trino")).resolve("config"), "catalog=tpch\n");
+        Path homeConfig = Files.writeString(homeDir.resolve(".trino_config"), "catalog=memory\n");
+        Path envConfig = Files.writeString(tempDirectory.resolve("explicit.config"), "catalog=system\n");
+
+        Map<String, String> envWithAll = ImmutableMap.of("TRINO_CONFIG", envConfig.toString(), "XDG_CONFIG_HOME", xdgDir.toString());
+        assertThat(Trino.getConfigFile(envWithAll::get, homeDir.toString())).contains(envConfig.toFile());
+
+        Map<String, String> envWithXdg = ImmutableMap.of("XDG_CONFIG_HOME", xdgDir.toString());
+        assertThat(Trino.getConfigFile(envWithXdg::get, homeDir.toString())).contains(homeConfig.toFile());
+
+        Files.delete(homeConfig);
+        assertThat(Trino.getConfigFile(envWithXdg::get, homeDir.toString())).contains(xdgConfig.toFile());
+
+        Map<String, String> emptyEnv = ImmutableMap.of();
+        assertThat(Trino.getConfigFile(emptyEnv::get, homeDir.toString())).isEmpty();
+    }
+
+    @Test
+    public void testSessionUser()
+    {
+        Console console = createConsole("--user", "test", "--session-user", "other-user");
+        ClientSession session = console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+        assertThat(session.getUser()).contains("test");
+        assertThat(session.getSessionUser()).contains("other-user");
     }
 
     @Test
@@ -466,7 +546,7 @@ public class TestClientOptions
     private static Console createConsole(String... args)
     {
         Console console = new Console();
-        createCommandLine(console).setDefaultValueProvider(null).parseArgs(args);
+        createCommandLineWithoutConfig(console).parseArgs(args);
         return console;
     }
 }

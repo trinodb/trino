@@ -194,6 +194,9 @@ public class TestTrinoUri
         // legacy url
         assertInvalid("presto://localhost:8080", "Invalid Trino URL: presto://localhost:8080");
 
+        // password without TLS/SSL
+        assertInvalid("trino://localhost:8080?password=secret", "TLS/SSL is required for authentication with username and password");
+
         // cannot set mutually exclusive properties for non-conforming clients to true
         assertInvalid("trino://localhost:8080?assumeLiteralNamesInMetadataCallsForNonConformingClients=true&assumeLiteralUnderscoreInMetadataCallsForNonConformingClients=true",
                 "Provided connection properties are invalid:\n" +

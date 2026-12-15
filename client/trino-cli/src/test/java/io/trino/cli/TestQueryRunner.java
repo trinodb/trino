@@ -152,19 +152,23 @@ public class TestQueryRunner
 
     static String createResults(MockWebServer server)
     {
+        return createResults(server, 123);
+    }
+
+    static String createResults(MockWebServer server, long value)
+    {
         QueryResults queryResults = new QueryResults(
                 "20160128_214710_00012_rk68b",
                 server.url("/query.html?20160128_214710_00012_rk68b").uri(),
                 null,
                 null,
                 ImmutableList.of(new Column("_col0", BIGINT, new ClientTypeSignature(BIGINT))),
-                TypedQueryData.of(ImmutableList.of(ImmutableList.of(123))),
+                TypedQueryData.of(ImmutableList.of(ImmutableList.of(value))),
                 StatementStats.builder()
                         .setState("FINISHED")
                         .setProgressPercentage(OptionalDouble.empty())
                         .setRunningPercentage(OptionalDouble.empty())
                         .build(),
-                // new StatementStats("FINISHED", false, true, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null),
                 null,
                 ImmutableList.of(),
                 null,
