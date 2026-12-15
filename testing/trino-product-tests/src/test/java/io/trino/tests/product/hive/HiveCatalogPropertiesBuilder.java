@@ -64,13 +64,6 @@ public final class HiveCatalogPropertiesBuilder
                 .put("hive.metastore.uri", metastoreUri);
     }
 
-    public static HiveCatalogPropertiesBuilder hudiCatalog(String metastoreUri)
-    {
-        return new HiveCatalogPropertiesBuilder()
-                .put("connector.name", "hudi")
-                .put("hive.metastore.uri", metastoreUri);
-    }
-
     public HiveCatalogPropertiesBuilder withHadoopFileSystem()
     {
         return putAll(HADOOP_FILESYSTEM_PROPERTIES);
