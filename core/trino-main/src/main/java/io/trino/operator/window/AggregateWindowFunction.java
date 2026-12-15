@@ -28,8 +28,10 @@ import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 
 public class AggregateWindowFunction
-        implements SharedFrameWindowFunction
+        implements MemoryTrackingWindowFunction, SharedFrameWindowFunction
 {
+    private static final int MEMORY_UPDATE_POSITIONS = 8192;
+
     private final Supplier<WindowAccumulator> accumulatorFactory;
     private final boolean hasRemoveInput;
     private final WindowSegmentTree segmentTree;
@@ -39,6 +41,8 @@ public class AggregateWindowFunction
     private WindowAccumulator accumulator;
     private int currentStart;
     private int currentEnd;
+    private Runnable memoryUpdater = () -> {};
+    private int positionsSinceMemoryUpdate;
 
     // When a hole is applied to a removable accumulator (see processRow), the accumulator holds the
     // contiguous [currentStart, currentEnd] with these positions removed (the EXCLUDE hole), except for
@@ -74,7 +78,27 @@ public class AggregateWindowFunction
         this.accumulatorFactory = requireNonNull(accumulatorFactory, "accumulatorFactory is null");
         this.hasRemoveInput = hasRemoveInput;
         this.outputType = requireNonNull(outputType, "outputType is null");
-        segmentTree = new WindowSegmentTree(accumulatorFactory);
+        segmentTree = new WindowSegmentTree(accumulatorFactory, this::recordAccumulatedPositions);
+    }
+
+    @Override
+    public void setMemoryUpdater(Runnable memoryUpdater)
+    {
+        this.memoryUpdater = requireNonNull(memoryUpdater, "memoryUpdater is null");
+    }
+
+    @Override
+    public long getEstimatedSize()
+    {
+        return segmentTree.getEstimatedSize() +
+                (accumulator == null ? 0 : accumulator.getEstimatedSize()) +
+                (resultBuilder == null ? 0 : resultBuilder.getRetainedSizeInBytes());
+    }
+
+    @Override
+    public void release()
+    {
+        resetAccumulator();
     }
 
     @Override
@@ -218,14 +242,14 @@ public class AggregateWindowFunction
     {
         if (keptRow >= start && keptRow <= end) {
             if (start <= keptRow - 1) {
-                accumulate(start, keptRow - 1);
+                accumulator.addInput(windowIndex, start, keptRow - 1);
             }
             if (keptRow + 1 <= end) {
-                accumulate(keptRow + 1, end);
+                accumulator.addInput(windowIndex, keptRow + 1, end);
             }
         }
         else {
-            accumulate(start, end);
+            accumulator.addInput(windowIndex, start, end);
         }
     }
 
@@ -317,7 +341,21 @@ public class AggregateWindowFunction
 
     private void accumulate(int start, int end)
     {
-        accumulator.addInput(windowIndex, start, end);
+        while (start <= end) {
+            int chunkSize = min(end - start + 1, MEMORY_UPDATE_POSITIONS - positionsSinceMemoryUpdate);
+            accumulator.addInput(windowIndex, start, start + chunkSize - 1);
+            recordAccumulatedPositions(chunkSize);
+            start += chunkSize;
+        }
+    }
+
+    private void recordAccumulatedPositions(int positions)
+    {
+        positionsSinceMemoryUpdate += positions;
+        if (positionsSinceMemoryUpdate >= MEMORY_UPDATE_POSITIONS) {
+            positionsSinceMemoryUpdate = 0;
+            memoryUpdater.run();
+        }
     }
 
     private boolean remove(int start, int end)

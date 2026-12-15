@@ -18,6 +18,7 @@ import io.trino.RowPagesBuilder;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.PagesIndex;
+import io.trino.operator.aggregation.CountAggregation.CountWindowAccumulator;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.BoundSignature;
@@ -239,6 +240,79 @@ public class TestWindowSegmentTree
     }
 
     @Test
+    public void testMemoryUsage()
+    {
+        int rows = 20_000;
+        AtomicLong addedRows = new AtomicLong();
+        AtomicLong combines = new AtomicLong();
+        AggregateWindowFunction function = new AggregateWindowFunction(() -> new CountingAccumulator(addedRows, combines), false, BIGINT);
+        AtomicLong reportedSize = new AtomicLong();
+        function.setMemoryUpdater(() -> reportedSize.set(function.getEstimatedSize()));
+        function.reset(new PagesWindowIndex(createPagesIndex(rows, new Column(BIGINT, row -> (long) row)), 0, rows));
+        BlockBuilder output = BIGINT.createBlockBuilder(null, rows);
+
+        // the first frame does not use the tree, and the next two build a leaf each
+        processRow(function, output, 0, new Frame(1, 1));
+        processRow(function, output, 1, new Frame(0, 15));
+        long sizeWithLeaf = function.getEstimatedSize();
+        processRow(function, output, 2, new Frame(16, 31));
+        assertThat(function.getEstimatedSize()).isEqualTo(sizeWithLeaf + CountingAccumulator.ESTIMATED_SIZE);
+        processRow(function, output, 3, new Frame(0, 31));
+        assertThat(function.getEstimatedSize()).isEqualTo(sizeWithLeaf + 2 * CountingAccumulator.ESTIMATED_SIZE);
+
+        processRow(function, output, 4, new Frame(4, rows - 1));
+        assertThat(reportedSize.get()).isGreaterThan(rows / 16 * CountingAccumulator.ESTIMATED_SIZE / 2);
+
+        for (int row = 5; row < rows; row++) {
+            processRow(function, output, row, new Frame(row, rows - 1));
+        }
+        assertThat(function.getEstimatedSize()).isEqualTo(CountingAccumulator.ESTIMATED_SIZE);
+    }
+
+    private static void processRow(WindowFunction function, BlockBuilder output, int row, Frame frame)
+    {
+        function.processRow(output, row, row, frame.start(), frame.end(), 0, -1, -1);
+    }
+
+    @Test
+    public void testMemoryUsageOfSharedResult()
+    {
+        int rows = 1000;
+        ResolvedFunction arrayAgg = resolveFunction("array_agg", BIGINT);
+        AggregateWindowFunction function = (AggregateWindowFunction) createSupplier(arrayAgg, arrayAgg.signature()).createWindowFunction(false, ImmutableList.of());
+        function.reset(new PagesWindowIndex(createPagesIndex(rows, new Column(BIGINT, row -> (long) row)), 0, rows));
+        BlockBuilder output = arrayAgg.signature().getReturnType().createBlockBuilder(null, rows);
+
+        Frame frame = new Frame(0, rows - 1);
+        processRow(function, output, 0, frame);
+        long sizeWithoutResult = function.getEstimatedSize();
+        processRow(function, output, 1, frame);
+        assertThat(function.getEstimatedSize()).isGreaterThanOrEqualTo(sizeWithoutResult + (long) rows * Long.BYTES);
+
+        for (int row = 2; row < rows; row++) {
+            processRow(function, output, row, frame);
+        }
+        assertThat(function.getEstimatedSize()).isEqualTo(sizeWithoutResult);
+    }
+
+    @Test
+    public void testRestoringExcludedRowsDoesNotUpdateMemory()
+    {
+        int rows = 20_000;
+        AggregateWindowFunction function = new AggregateWindowFunction(CountWindowAccumulator::new, true, BIGINT);
+        AtomicLong memoryUpdates = new AtomicLong();
+        function.setMemoryUpdater(memoryUpdates::incrementAndGet);
+        function.reset(new PagesWindowIndex(createPagesIndex(rows, new Column(BIGINT, row -> (long) row)), 0, rows));
+        BlockBuilder output = BIGINT.createBlockBuilder(null, 3);
+
+        function.processRow(output, 0, rows - 1, 0, rows - 1, 0, rows - 1, -1);
+        long updates = memoryUpdates.get();
+        function.processRow(output, 0, rows - 1, 0, rows - 1, 0, rows - 1, 10_000);
+        function.processRow(output, 0, rows - 1, 0, rows - 1, 0, rows - 1, -1);
+        assertThat(memoryUpdates.get()).isEqualTo(updates);
+    }
+
+    @Test
     public void testCombinableAggregations()
     {
         assertThat(isCombinable("min_by", VARCHAR, BIGINT)).isTrue();
@@ -399,10 +473,12 @@ public class TestWindowSegmentTree
     private record CountingAccumulator(AtomicLong addedRows, AtomicLong combines)
             implements CombinableWindowAccumulator
     {
+        private static final long ESTIMATED_SIZE = 100;
+
         @Override
         public long getEstimatedSize()
         {
-            return 0;
+            return ESTIMATED_SIZE;
         }
 
         @Override

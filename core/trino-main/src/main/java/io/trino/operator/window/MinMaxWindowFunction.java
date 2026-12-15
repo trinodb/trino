@@ -16,7 +16,6 @@ package io.trino.operator.window;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ValueBlock;
-import io.trino.spi.function.WindowFunction;
 import io.trino.spi.function.WindowIndex;
 import io.trino.spi.type.Type;
 import io.trino.type.BlockTypeOperators;
@@ -24,6 +23,8 @@ import io.trino.type.BlockTypeOperators.ValueBlockPositionComparison;
 import it.unimi.dsi.fastutil.ints.IntArrayFIFOQueue;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static java.util.Objects.requireNonNull;
 
 /// Computes `min` or `max` over the window frame in amortized constant time per row while both frame
@@ -33,8 +34,10 @@ import static java.util.Objects.requireNonNull;
 /// the same way, advancing those trackers only on rows where the frame's best row is excluded. All row
 /// ranges are inclusive.
 public class MinMaxWindowFunction
-        implements WindowFunction
+        implements MemoryTrackingWindowFunction
 {
+    private static final int CANDIDATES_INSTANCE_SIZE = instanceSize(IntArrayFIFOQueue.class);
+
     private final ValueBlockPositionComparison comparison;
     private final boolean min;
 
@@ -62,6 +65,20 @@ public class MinMaxWindowFunction
             return blockTypeOperators.getValueBlockComparisonUnorderedLastOperator(type);
         }
         return blockTypeOperators.getValueBlockComparisonUnorderedFirstOperator(type);
+    }
+
+    @Override
+    public long getEstimatedSize()
+    {
+        return frameBest.getEstimatedSize() + beforeExcluded.getEstimatedSize() + afterExcluded.getEstimatedSize();
+    }
+
+    @Override
+    public void release()
+    {
+        frameBest.reset();
+        beforeExcluded.reset();
+        afterExcluded.reset();
     }
 
     @Override
@@ -171,8 +188,12 @@ public class MinMaxWindowFunction
         // The best row of the current range, followed by the rows that become the best row as the rows before
         // them leave the range. Maintaining this is not free, so it starts only once a best row leaves the
         // range, which never happens for a range that only grows. Null or empty when not in use.
-        // TODO: report the size to the memory context, as it can grow with the number of rows in the frame
         private IntArrayFIFOQueue candidates;
+
+        public long getEstimatedSize()
+        {
+            return candidates == null ? 0 : CANDIDATES_INSTANCE_SIZE + sizeOfIntArray(candidates.capacity());
+        }
 
         public void reset()
         {
