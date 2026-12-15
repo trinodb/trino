@@ -156,6 +156,7 @@ public final class KafkaQueryRunner
                     tableNames.add(new SchemaTableName("write_test", "all_datatypes_csv"));
                     tableNames.add(new SchemaTableName("write_test", "all_datatypes_raw"));
                     tableNames.add(new SchemaTableName("write_test", "all_datatypes_json"));
+                    tableNames.add(new SchemaTableName("write_test", "all_datatypes_protobuf"));
                     JsonCodec<KafkaTopicDescription> topicDescriptionJsonCodec = new CodecSupplier<>(KafkaTopicDescription.class, queryRunner.getPlannerContext().getTypeManager()).get();
                     for (SchemaTableName tableName : tableNames) {
                         topicDescriptions.put(tableName, createTable(tableName, topicDescriptionJsonCodec));

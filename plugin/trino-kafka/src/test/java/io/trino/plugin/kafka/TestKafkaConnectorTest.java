@@ -15,9 +15,13 @@ package io.trino.plugin.kafka;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.io.Resources;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.MapType;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperators;
 import io.trino.testing.BaseConnectorTest;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.TestingConnectorBehavior;
@@ -28,6 +32,7 @@ import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -48,10 +53,15 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.TimeType.TIME_MILLIS;
 import static io.trino.spi.type.TimeWithTimeZoneType.TIME_TZ_MILLIS;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.testing.TestingConnectorBehavior.SUPPORTS_CREATE_TABLE_WITH_DATA;
 import static io.trino.testing.TestingNames.randomNameSuffix;
@@ -64,6 +74,7 @@ import static org.apache.kafka.clients.producer.ProducerConfig.BOOTSTRAP_SERVERS
 import static org.apache.kafka.clients.producer.ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG;
 import static org.apache.kafka.clients.producer.ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.abort;
 
 public class TestKafkaConnectorTest
@@ -87,6 +98,8 @@ public class TestKafkaConnectorTest
     private static final SchemaTableName TABLE_INSERT_UNICODE_3 = new SchemaTableName("write_test", "test_unicode_3_" + randomNameSuffix());
     private static final SchemaTableName TABLE_INSERT_HIGHEST_UNICODE = new SchemaTableName("write_test", "test_highest_unicode_" + randomNameSuffix());
     private static final SchemaTableName TABLE_INTERNAL_FIELD_PREFIX = new SchemaTableName("write_test", "test_internal_fields_prefix_" + randomNameSuffix());
+    private static final SchemaTableName TABLE_STRUCTURAL_PROTOBUF = new SchemaTableName("write_test", "test_structural_protobuf_" + randomNameSuffix());
+    private static final SchemaTableName TABLE_STRUCTURAL_AVRO = new SchemaTableName("write_test", "test_structural_avro_" + randomNameSuffix());
 
     @Override
     protected QueryRunner createQueryRunner()
@@ -147,6 +160,21 @@ public class TestKafkaConnectorTest
                         TABLE_INTERNAL_FIELD_PREFIX,
                         createOneFieldDescription("_key", createVarcharType(15)),
                         ImmutableList.of(createOneFieldDescription("custkey", BIGINT), createOneFieldDescription("acctbal", DOUBLE))))
+                .put(TABLE_STRUCTURAL_PROTOBUF, createStructuralProtobufDescription())
+                .put(TABLE_STRUCTURAL_AVRO, new KafkaTopicDescription(
+                        TABLE_STRUCTURAL_AVRO.getTableName(),
+                        Optional.of(TABLE_STRUCTURAL_AVRO.getSchemaName()),
+                        TABLE_STRUCTURAL_AVRO.getTableName(),
+                        Optional.of(new KafkaTopicFieldGroup(
+                                "avro",
+                                Optional.of(Path.of(Resources.getResource("write_test/all_datatypes_avro_key_schema.avsc").toURI()).toString()),
+                                Optional.empty(),
+                                ImmutableList.of(createOneFieldDescription("kafka_key", BIGINT)))),
+                        Optional.of(new KafkaTopicFieldGroup(
+                                "avro",
+                                Optional.of(Path.of(Resources.getResource("write_test/structural_datatypes_avro_schema.avsc").toURI()).toString()),
+                                Optional.empty(),
+                                ImmutableList.of(createOneFieldDescription("a_array", new ArrayType(BIGINT)))))))
                 .buildOrThrow();
 
         QueryRunner queryRunner = KafkaQueryRunner.builder(testingKafka)
@@ -703,14 +731,18 @@ public class TestKafkaConnectorTest
                 ImmutableList.of("f_bigint", "f_float", "f_double", "f_boolean", "f_varchar"),
                 ImmutableList.of(
                         ImmutableList.of(100000, 999.999f, 1000.001, true, "'test'"),
-                        ImmutableList.of(123456, -123.456f, 1234.123, false, "'abcd'")));
+                        ImmutableList.of(123456, -123.456f, 1234.123, false, "'abcd'"),
+                        ImmutableList.of("NULL", "NULL", "NULL", "NULL", "NULL"),
+                        ImmutableList.of(200000, "NULL", 2000.002, "NULL", "'partial'")));
 
         testRoundTripAllFormats(
                 "all_datatypes_csv",
                 ImmutableList.of("f_bigint", "f_int", "f_smallint", "f_tinyint", "f_double", "f_boolean", "f_varchar"),
                 ImmutableList.of(
                         ImmutableList.of(100000, 1000, 100, 10, 1000.001, true, "'test'"),
-                        ImmutableList.of(123456, 1234, 123, 12, 12345.123, false, "'abcd'")));
+                        ImmutableList.of(123456, 1234, 123, 12, 12345.123, false, "'abcd'"),
+                        ImmutableList.of("NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL"),
+                        ImmutableList.of(200000, 2000, 200, "NULL", "NULL", "NULL", "'partial'")));
 
         testRoundTripAllFormats(
                 "all_datatypes_raw",
@@ -725,6 +757,84 @@ public class TestKafkaConnectorTest
                 ImmutableList.of(
                         ImmutableList.of(100000, 1000, 100, 10, 1000.001, true, "'test'"),
                         ImmutableList.of(123748, 1234, 123, 12, 12345.123, false, "'abcd'")));
+
+        testRoundTripAllFormats(
+                "all_datatypes_protobuf",
+                ImmutableList.of("kafka_key", "f_bigint", "f_int", "f_float", "f_double", "f_boolean", "f_varchar"),
+                ImmutableList.of(
+                        ImmutableList.of(1, 100000, 1000, 999.999f, 1000.001, true, "'test'"),
+                        ImmutableList.of(2, 123456, 1234, -123.456f, 1234.123, false, "'abcd'")));
+        assertQueryFails(
+                "INSERT INTO write_test.all_datatypes_protobuf (kafka_key, f_bigint, f_int, f_float, f_double, f_boolean, f_varchar) " +
+                        "VALUES (3, NULL, 1000, REAL '999.999', 1000.001, true, 'test')",
+                "Protobuf doesn't support serializing null values");
+    }
+
+    @Test
+    public void testStructuralProtobufRoundTripAndAvroWriteRejection()
+    {
+        assertUpdate(
+                "INSERT INTO write_test." + TABLE_STRUCTURAL_PROTOBUF.getTableName() + " (kafka_key, list, map, row, nested_row) VALUES (1, " +
+                        "ARRAY['Entry1', 'Entry2'], " +
+                        "MAP(ARRAY['key1'], ARRAY['value1']), " +
+                        "CAST(ROW('Chennai', 314, BIGINT '9223372036854775807', DOUBLE '1234567890.1234567', REAL '3.14', true, 'ONE', TIMESTAMP '2020-12-21 15:45:00.012345', X'6162') " +
+                        "AS ROW(string_column varchar, integer_column integer, long_column bigint, double_column double, float_column real, boolean_column boolean, number_column varchar, timestamp_column timestamp(6), bytes_column varbinary)), " +
+                        "CAST(ROW(" +
+                        "ARRAY[CAST(ROW('Nested1', 1, BIGINT '2', DOUBLE '1.5', REAL '2.5', false, 'TWO', TIMESTAMP '2021-01-02 03:04:05.000001', X'6364') AS ROW(string_column varchar, integer_column integer, long_column bigint, double_column double, float_column real, boolean_column boolean, number_column varchar, timestamp_column timestamp(6), bytes_column varbinary))], " +
+                        "MAP(ARRAY['k'], ARRAY[CAST(ROW('MapVal', 3, BIGINT '4', DOUBLE '3.5', REAL '4.5', true, 'ZERO', TIMESTAMP '2021-01-02 03:04:05.000002', X'6566') AS ROW(string_column varchar, integer_column integer, long_column bigint, double_column double, float_column real, boolean_column boolean, number_column varchar, timestamp_column timestamp(6), bytes_column varbinary))]), " +
+                        "CAST(ROW('Inner', 5, BIGINT '6', DOUBLE '5.5', REAL '6.5', true, 'ONE', TIMESTAMP '2021-01-02 03:04:05.000003', X'6768') AS ROW(string_column varchar, integer_column integer, long_column bigint, double_column double, float_column real, boolean_column boolean, number_column varchar, timestamp_column timestamp(6), bytes_column varbinary))" +
+                        ") AS ROW(" +
+                        "nested_list array(row(string_column varchar, integer_column integer, long_column bigint, double_column double, float_column real, boolean_column boolean, number_column varchar, timestamp_column timestamp(6), bytes_column varbinary)), " +
+                        "nested_map map(varchar, row(string_column varchar, integer_column integer, long_column bigint, double_column double, float_column real, boolean_column boolean, number_column varchar, timestamp_column timestamp(6), bytes_column varbinary)), " +
+                        "row row(string_column varchar, integer_column integer, long_column bigint, double_column double, float_column real, boolean_column boolean, number_column varchar, timestamp_column timestamp(6), bytes_column varbinary))))",
+                1);
+
+        assertThat(query(
+                "SELECT list[1], list[2], map['key1'], " +
+                        "row.string_column, row.integer_column, row.long_column, row.double_column, row.float_column, row.boolean_column, row.number_column, row.timestamp_column, row.bytes_column, " +
+                        "nested_row.nested_list[1].string_column, nested_row.nested_map['k'].number_column, nested_row.row.integer_column " +
+                        "FROM write_test." + TABLE_STRUCTURAL_PROTOBUF.getTableName()))
+                .matches("VALUES (VARCHAR 'Entry1', VARCHAR 'Entry2', VARCHAR 'value1', VARCHAR 'Chennai', 314, BIGINT '9223372036854775807', DOUBLE '1234567890.1234567', REAL '3.14', true, VARCHAR 'ONE', TIMESTAMP '2020-12-21 15:45:00.012345', X'6162', VARCHAR 'Nested1', VARCHAR 'ZERO', 5)");
+
+        assertThatThrownBy(() -> assertUpdate("INSERT INTO write_test." + TABLE_STRUCTURAL_AVRO.getTableName() + " (kafka_key, a_array) VALUES (1, ARRAY[BIGINT '1', BIGINT '2'])"))
+                .hasMessageContaining("Unsupported column type 'array(bigint)' for column 'a_array'");
+    }
+
+    private static KafkaTopicDescription createStructuralProtobufDescription()
+            throws Exception
+    {
+        RowType innerRowType = RowType.from(ImmutableList.of(
+                RowType.field("string_column", VARCHAR),
+                RowType.field("integer_column", INTEGER),
+                RowType.field("long_column", BIGINT),
+                RowType.field("double_column", DOUBLE),
+                RowType.field("float_column", REAL),
+                RowType.field("boolean_column", BOOLEAN),
+                RowType.field("number_column", VARCHAR),
+                RowType.field("timestamp_column", TIMESTAMP_MICROS),
+                RowType.field("bytes_column", VARBINARY)));
+        RowType nestedRowType = RowType.from(ImmutableList.of(
+                RowType.field("nested_list", new ArrayType(innerRowType)),
+                RowType.field("nested_map", new MapType(VARCHAR, innerRowType, new TypeOperators())),
+                RowType.field("row", innerRowType)));
+        return new KafkaTopicDescription(
+                TABLE_STRUCTURAL_PROTOBUF.getTableName(),
+                Optional.of(TABLE_STRUCTURAL_PROTOBUF.getSchemaName()),
+                TABLE_STRUCTURAL_PROTOBUF.getTableName(),
+                Optional.of(new KafkaTopicFieldGroup(
+                        "protobuf",
+                        Optional.of(Path.of(Resources.getResource("write_test/all_datatypes_protobuf_key_schema.proto").toURI()).toString()),
+                        Optional.empty(),
+                        ImmutableList.of(createOneFieldDescription("kafka_key", BIGINT)))),
+                Optional.of(new KafkaTopicFieldGroup(
+                        "protobuf",
+                        Optional.of(Path.of(Resources.getResource("protobuf/structural_datatypes.proto").toURI()).toString()),
+                        Optional.empty(),
+                        ImmutableList.of(
+                                createOneFieldDescription("list", new ArrayType(VARCHAR)),
+                                createOneFieldDescription("map", new MapType(VARCHAR, VARCHAR, new TypeOperators())),
+                                createOneFieldDescription("row", innerRowType),
+                                createOneFieldDescription("nested_row", nestedRowType)))));
     }
 
     private void testRoundTripAllFormats(String tableName, List<String> fieldNames, List<List<Object>> rowValues)
@@ -741,7 +851,7 @@ public class TestKafkaConnectorTest
                 rowValues.size());
 
         assertQuery(
-                "SELECT " + fields + " FROM write_test." + tableName + " WHERE f_bigint > 1",
+                "SELECT " + fields + " FROM write_test." + tableName,
                 "VALUES " + rows);
     }
 }

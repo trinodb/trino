@@ -1,0 +1,10 @@
+syntax = "proto3";
+
+message schema {
+  int64 f_bigint = 1;
+  int32 f_int = 2;
+  float f_float = 3;
+  double f_double = 4;
+  bool f_boolean = 5;
+  string f_varchar = 6;
+}
