@@ -663,19 +663,7 @@ jobs:
           contains(matrix.modules, 'trino-filesystem-s3') && contains(matrix.profile, 'cloud-tests') &&
           (env.CI_SKIP_SECRETS_PRESENCE_CHECKS != '' || env.AWS_SECRET_ACCESS_KEY != '')
         run: |
-          # Create an empty S3 bucket for S3 filesystem cloud tests and add the bucket name to GitHub environment variables
-          .github/bin/s3/setup-empty-s3-bucket.sh
-          EMPTY_S3_BUCKET=$(cat .github/bin/s3/.bucket-identifier)
-          export EMPTY_S3_BUCKET
           $MAVEN test ${MAVEN_TEST} -pl "${MATRIX_MODULES}" -P "${MATRIX_PROFILE}"
-      - name: Cleanup ephemeral S3 buckets
-        env:
-          AWS_REGION: ${{ vars.TRINO_AWS_REGION }}
-          AWS_ACCESS_KEY_ID: ${{ vars.TRINO_AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.TRINO_AWS_SECRET_ACCESS_KEY }}
-        # Cancelled workflows may not have cleaned up the ephemeral bucket
-        if: always()
-        run: .github/bin/s3/delete-s3-bucket.sh || true
       - name: Azure FileSystem Cloud Tests
         id: tests-azure
         env:
