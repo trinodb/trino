@@ -14,9 +14,6 @@
 package io.trino.filesystem.s3;
 
 import io.opentelemetry.api.OpenTelemetry;
-import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
-import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
-import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.DelegatingS3Client;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.S3Request;
@@ -26,42 +23,23 @@ import java.util.function.Function;
 import static io.trino.filesystem.s3.S3FileSystemConfig.S3SseType.CUSTOMER;
 import static io.trino.filesystem.s3.SseCustomerKeyUtil.generateCustomerKey;
 import static io.trino.filesystem.s3.SseCustomerKeyUtil.invokeOperationWithCustomerKey;
-import static io.trino.testing.SystemEnvironmentUtils.requireEnv;
 
 public class TestS3FileSystemAwsS3WithSseCustomerKey
-        extends AbstractTestS3FileSystem
+        extends AbstractTestAwsS3FileSystem
 {
-    private String accessKey;
-    private String secretKey;
-    private String region;
-    private String bucket;
     private S3SseCustomerKey s3SseCustomerKey;
 
     @Override
     protected void initEnvironment()
     {
-        accessKey = requireEnv("AWS_ACCESS_KEY_ID");
-        secretKey = requireEnv("AWS_SECRET_ACCESS_KEY");
-        region = requireEnv("AWS_REGION");
-        bucket = requireEnv("EMPTY_S3_BUCKET");
         s3SseCustomerKey = generateCustomerKey();
-    }
-
-    @Override
-    protected String bucket()
-    {
-        return bucket;
+        super.initEnvironment();
     }
 
     @Override
     protected S3Client createS3Client()
     {
-        S3Client s3Client = S3Client.builder()
-                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create(accessKey, secretKey)))
-                .region(Region.of(region))
-                .build();
-
-        return new DelegatingS3Client(s3Client)
+        return new DelegatingS3Client(createBaseS3Client())
         {
             @Override
             protected <T extends S3Request, V> V invokeOperation(T request, Function<T, V> operation)
@@ -76,13 +54,9 @@ public class TestS3FileSystemAwsS3WithSseCustomerKey
     {
         return new S3FileSystemFactory(
                 OpenTelemetry.noop(),
-                new S3FileSystemConfig()
-                        .setAwsAccessKey(accessKey)
-                        .setAwsSecretKey(secretKey)
-                        .setRegion(region)
+                createS3FileSystemConfig()
                         .setSseType(CUSTOMER)
-                        .setSseCustomerKey(s3SseCustomerKey.key())
-                        .setStreamingPartSize(STREAMING_PART_SIZE),
+                        .setSseCustomerKey(s3SseCustomerKey.key()),
                 new S3FileSystemStats());
     }
 }
