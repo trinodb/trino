@@ -13,7 +13,6 @@
  */
 package io.trino.sql.planner.iterative.rule;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
@@ -52,9 +51,7 @@ import io.trino.type.TypeCoercion;
 
 import java.lang.invoke.MethodHandle;
 import java.time.Instant;
-import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
-import java.time.zone.ZoneOffsetTransition;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -64,6 +61,7 @@ import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.isFunctionPreimagesEnabled;
+import static io.trino.operator.scalar.preimage.TimestampWithTimeZoneCastPreimage.isTimestampToTimestampWithTimeZoneInjectiveAt;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
@@ -862,17 +860,6 @@ public class UnwrapCastInComparison
             return unpackZoneKey(((long) value));
         }
         return TimeZoneKey.getTimeZoneKey(((LongTimestampWithTimeZone) value).getTimeZoneKey());
-    }
-
-    @VisibleForTesting
-    static boolean isTimestampToTimestampWithTimeZoneInjectiveAt(ZoneId zone, Instant instant)
-    {
-        ZoneOffsetTransition transition = zone.getRules().previousTransition(instant.plusNanos(1));
-        if (transition != null) {
-            // DST change forward and the instant is ambiguous, being within the 'gap' area non-monotonic remapping
-            return transition.getDuration().isNegative() || transition.getDateTimeAfter().minusNanos(1).atZone(zone).toInstant().isBefore(instant);
-        }
-        return true;
     }
 
     private static Instant getInstantWithTruncation(TimestampWithTimeZoneType type, Object value)
