@@ -25,17 +25,22 @@ import io.trino.spi.function.FunctionNullability;
 import io.trino.spi.function.Signature;
 import io.trino.spi.function.TypeVariableConstraint;
 import io.trino.spi.type.StandardTypes;
+import io.trino.spi.type.TemplateParameter;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.TypeParameter;
 import io.trino.spi.type.TypeSyntax;
+import io.trino.spi.type.TypeTemplate;
 import io.trino.sql.analyzer.TypeDescriptorProvider;
 import io.trino.type.CharVarcharCoercion;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
@@ -45,6 +50,7 @@ import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.spi.StandardErrorCode.AMBIGUOUS_FUNCTION_CALL;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_MISSING;
@@ -183,6 +189,12 @@ class FunctionBinder
             applicableFunctions = selectMostSpecificFunctions(charVarcharCoercion, applicableFunctions, parameters);
             checkState(!applicableFunctions.isEmpty(), "at least single function must be left");
         }
+        else if (applicableFunctions.size() > 1) {
+            // generic declarations can each bind the arguments exactly, as f(T) and f(array(E)) do
+            // for an array: one strictly more specific than the others is chosen, and the call is
+            // ambiguous without one, whatever the order of the candidates
+            applicableFunctions = selectStrictlyMostSpecificFunctions(charVarcharCoercion, applicableFunctions);
+        }
 
         if (applicableFunctions.size() == 1) {
             ApplicableFunction applicableFunction = getOnlyElement(applicableFunctions);
@@ -267,7 +279,8 @@ class FunctionBinder
     {
         // Provided `isMoreSpecificThan` is a partial order relation, this finds all the minimum values among candidates.
         // TODO Warning: `isMoreSpecificThan` compares bound signature of the left with declared signature of the right (asymmetric) and it is *not* proper partial order relation.
-        //  the result depends on candidates order, and order in which `isMoreSpecificThan` is applied.
+        //  the result depends on candidates order, and order in which `isMoreSpecificThan` is applied, except where
+        //  two candidates bind each other and one declaration is more specific than the other.
 
         List<ApplicableFunction> representatives = new ArrayList<>();
 
@@ -284,6 +297,21 @@ class FunctionBinder
         }
 
         return representatives;
+    }
+
+    // the candidates that no other candidate is strictly more specific than, which does not depend
+    // on the order of the candidates
+    private List<ApplicableFunction> selectStrictlyMostSpecificFunctions(CharVarcharCoercion charVarcharCoercion, List<ApplicableFunction> candidates)
+    {
+        return candidates.stream()
+                .filter(candidate -> candidates.stream()
+                        .noneMatch(other -> other != candidate && isStrictlyMoreSpecificThan(charVarcharCoercion, other, candidate)))
+                .collect(toImmutableList());
+    }
+
+    private boolean isStrictlyMoreSpecificThan(CharVarcharCoercion charVarcharCoercion, ApplicableFunction left, ApplicableFunction right)
+    {
+        return isMoreSpecificThan(charVarcharCoercion, left, right) && !isMoreSpecificThan(charVarcharCoercion, right, left);
     }
 
     private static boolean someParameterIsUnknown(List<Type> parameters)
@@ -361,9 +389,193 @@ class FunctionBinder
      */
     private boolean isMoreSpecificThan(CharVarcharCoercion charVarcharCoercion, ApplicableFunction left, ApplicableFunction right)
     {
+        if (!bindsDeclaredSignature(charVarcharCoercion, left, right)) {
+            return false;
+        }
+        if (bindsDeclaredSignature(charVarcharCoercion, right, left)) {
+            // each binds the other, as a declaration over a type variable and one over a type it
+            // accepts do, such as f(T) and f(varchar) for a varchar argument: the declarations decide
+            // when one is more specific, so that choice does not depend on the order of the
+            // candidates; otherwise each counts as more specific than the other, as before, so this
+            // comparison never makes a call ambiguous that was not
+            return compareDeclarations(left.declaredSignature(), right.declaredSignature()) != Specificity.LESS_SPECIFIC;
+        }
+        return true;
+    }
+
+    private boolean bindsDeclaredSignature(CharVarcharCoercion charVarcharCoercion, ApplicableFunction left, ApplicableFunction right)
+    {
         List<TypeDescriptorProvider> resolvedTypes = fromTypeDescriptors(left.boundSignature().argumentTypes());
         return new SignatureBinder(metadata, typeManager, right.declaredSignature(), true, charVarcharCoercion)
                 .canBind(resolvedTypes);
+    }
+
+    private enum Specificity
+    {
+        MORE_SPECIFIC,
+        LESS_SPECIFIC,
+        EQUIVALENT,
+        INCOMPARABLE;
+
+        // a partial order: declarations that each are more specific in some respect are incomparable
+
+        Specificity combine(Specificity other)
+        {
+            if (this == INCOMPARABLE || other == INCOMPARABLE) {
+                return INCOMPARABLE;
+            }
+            if (this == EQUIVALENT) {
+                return other;
+            }
+            if (other == EQUIVALENT || other == this) {
+                return this;
+            }
+            return INCOMPARABLE;
+        }
+    }
+
+    // Whether one declaration accepts a subset of the argument lists the other accepts, following
+    // the type solver's structural specificity: a declaration is more specific where it names a type
+    // that the other declares as a type variable. Arguments the other requires to agree, as
+    // f(T, T) requires of its arguments, constrain it in a way that naming a type does not, so a
+    // declaration that does not require them to agree, such as f(bigint, U), is incomparable to
+    // it. Requiring agreement alone does not make a declaration more specific: f(T, T) and
+    // f(T, U) remain ambiguous, as they are without this comparison.
+    private static Specificity compareDeclarations(Signature left, Signature right)
+    {
+        List<TypeTemplate> leftTypes = left.getArgumentTypes();
+        List<TypeTemplate> rightTypes = right.getArgumentTypes();
+        if (leftTypes.size() != rightTypes.size()) {
+            return Specificity.INCOMPARABLE;
+        }
+        Set<String> leftVariables = typeVariables(left);
+        Set<String> rightVariables = typeVariables(right);
+        if (constrained(left) || constrained(right)) {
+            // a constraint on a variable, such as orderable, restricts it in a way that naming a type
+            // elsewhere does not, so f(bigint, T) and f(U, V) with V orderable are not ordered;
+            // the comparison decides only between unconstrained variables
+            return Specificity.INCOMPARABLE;
+        }
+        Specificity result = Specificity.EQUIVALENT;
+        for (int i = 0; i < leftTypes.size() && result != Specificity.INCOMPARABLE; i++) {
+            result = result.combine(compareTypes(leftTypes.get(i), rightTypes.get(i), leftVariables, rightVariables));
+        }
+        if (result == Specificity.EQUIVALENT) {
+            return Specificity.INCOMPARABLE;
+        }
+        // a declaration more specific in its types must also require every agreement the other does
+        Specificity agreement = compareEqualityPatterns(equalityPatterns(leftTypes, leftVariables), equalityPatterns(rightTypes, rightVariables));
+        if (agreement == Specificity.EQUIVALENT || agreement == result) {
+            return result;
+        }
+        return Specificity.INCOMPARABLE;
+    }
+
+    private static Specificity compareTypes(TypeTemplate left, TypeTemplate right, Set<String> leftVariables, Set<String> rightVariables)
+    {
+        boolean leftVariable = left instanceof TypeTemplate.TypeVariable(String name) && leftVariables.contains(name);
+        boolean rightVariable = right instanceof TypeTemplate.TypeVariable(String name) && rightVariables.contains(name);
+        if (leftVariable && rightVariable) {
+            return Specificity.EQUIVALENT;
+        }
+        if (leftVariable) {
+            return Specificity.LESS_SPECIFIC;
+        }
+        if (rightVariable) {
+            return Specificity.MORE_SPECIFIC;
+        }
+        if (!(left instanceof TypeTemplate.TypeApplication(String leftBase, List<TemplateParameter> leftParameters))
+                || !(right instanceof TypeTemplate.TypeApplication(String rightBase, List<TemplateParameter> rightParameters))
+                || !leftBase.equalsIgnoreCase(rightBase)
+                || leftParameters.size() != rightParameters.size()) {
+            return left.equals(right) ? Specificity.EQUIVALENT : Specificity.INCOMPARABLE;
+        }
+        Specificity result = Specificity.EQUIVALENT;
+        for (int i = 0; i < leftParameters.size() && result != Specificity.INCOMPARABLE; i++) {
+            if (leftParameters.get(i) instanceof TemplateParameter.TypeArgument(_, TypeTemplate leftType)
+                    && rightParameters.get(i) instanceof TemplateParameter.TypeArgument(_, TypeTemplate rightType)) {
+                result = result.combine(compareTypes(leftType, rightType, leftVariables, rightVariables));
+            }
+            else if (!leftParameters.get(i).equals(rightParameters.get(i))) {
+                // numeric and text parameters are not compared, so different ones leave the
+                // declarations undecided rather than ordered by their type parameters alone
+                result = Specificity.INCOMPARABLE;
+            }
+        }
+        return result;
+    }
+
+    // a declaration whose arguments must agree wherever the other's must, and somewhere else too,
+    // accepts fewer argument lists
+    private static Specificity compareEqualityPatterns(Set<Set<List<Integer>>> left, Set<Set<List<Integer>>> right)
+    {
+        boolean leftImpliesRight = implies(left, right);
+        boolean rightImpliesLeft = implies(right, left);
+        if (leftImpliesRight && rightImpliesLeft) {
+            return Specificity.EQUIVALENT;
+        }
+        if (leftImpliesRight) {
+            return Specificity.MORE_SPECIFIC;
+        }
+        if (rightImpliesLeft) {
+            return Specificity.LESS_SPECIFIC;
+        }
+        return Specificity.INCOMPARABLE;
+    }
+
+    // whether the positions each of the other's variables ties together are also tied together
+    private static boolean implies(Set<Set<List<Integer>>> patterns, Set<Set<List<Integer>>> other)
+    {
+        return other.stream().allMatch(positions -> patterns.stream().anyMatch(tied -> tied.containsAll(positions)));
+    }
+
+    // the sets of positions, as paths from an argument through nested type parameters, that each
+    // type variable occurring more than once ties together
+    private static Set<Set<List<Integer>>> equalityPatterns(List<TypeTemplate> types, Set<String> variables)
+    {
+        Map<String, Set<List<Integer>>> occurrences = new HashMap<>();
+        for (int i = 0; i < types.size(); i++) {
+            collectOccurrences(types.get(i), ImmutableList.of(i), variables, occurrences);
+        }
+        return occurrences.values().stream()
+                .filter(positions -> positions.size() > 1)
+                .collect(toImmutableSet());
+    }
+
+    private static void collectOccurrences(TypeTemplate type, List<Integer> path, Set<String> variables, Map<String, Set<List<Integer>>> occurrences)
+    {
+        switch (type) {
+            case TypeTemplate.TypeVariable(String name) -> {
+                if (variables.contains(name)) {
+                    occurrences.computeIfAbsent(name, _ -> new HashSet<>()).add(path);
+                }
+            }
+            case TypeTemplate.TypeApplication(String _, List<TemplateParameter> parameters) -> {
+                for (int i = 0; i < parameters.size(); i++) {
+                    if (parameters.get(i) instanceof TemplateParameter.TypeArgument(_, TypeTemplate nested)) {
+                        collectOccurrences(nested, ImmutableList.<Integer>builder().addAll(path).add(i).build(), variables, occurrences);
+                    }
+                }
+            }
+        }
+    }
+
+    // whether a declaration constrains a type variable beyond binding it
+    private static boolean constrained(Signature signature)
+    {
+        return signature.getTypeVariableConstraints().stream()
+                .anyMatch(constraint -> constraint.isComparableRequired()
+                        || constraint.isOrderableRequired()
+                        || constraint.isRowType()
+                        || !constraint.getCastableTo().isEmpty()
+                        || !constraint.getCastableFrom().isEmpty());
+    }
+
+    private static Set<String> typeVariables(Signature signature)
+    {
+        return signature.getTypeVariableConstraints().stream()
+                .map(TypeVariableConstraint::getName)
+                .collect(toImmutableSet());
     }
 
     private CatalogFunctionBinding toFunctionBinding(CatalogFunctionMetadata functionMetadata, GroundSignature signature)

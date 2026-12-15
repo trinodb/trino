@@ -62,6 +62,7 @@ import static io.trino.spi.function.TypeVariableConstraint.typeVariable;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.HyperLogLogType.HYPER_LOG_LOG;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypeDescriptors;
 import static io.trino.sql.analyzer.TypeDescriptorTranslator.parseTypeTemplate;
@@ -198,6 +199,116 @@ public class TestGlobalFunctionCatalog
                 .among(functionSignature(ImmutableList.of("T", "T"), "boolean", ImmutableList.of(typeVariable("T"))))
                 .forParameters(BIGINT, BIGINT)
                 .returns(functionSignature("bigint", "bigint"));
+    }
+
+    @Test
+    public void testResolveFunctionPrefersDeclaredTypeOverTypeVariable()
+    {
+        // each generic declaration binds the argument exactly, and each binds the other's declared
+        // argument, so the one declaring a type where the other declares a variable is chosen,
+        // whatever the order of the candidates
+        assertThatResolveFunction()
+                .among(
+                        functionSignature(ImmutableList.of("T"), "bigint", ImmutableList.of(typeVariable("T"))),
+                        functionSignature(ImmutableList.of("array(E)"), "boolean", ImmutableList.of(typeVariable("E"))))
+                .forParameters(new ArrayType(BIGINT))
+                .returns(functionSignature(ImmutableList.of("array(bigint)"), "boolean"));
+        assertThatResolveFunction()
+                .among(
+                        functionSignature(ImmutableList.of("array(E)"), "boolean", ImmutableList.of(typeVariable("E"))),
+                        functionSignature(ImmutableList.of("T"), "bigint", ImmutableList.of(typeVariable("T"))))
+                .forParameters(new ArrayType(BIGINT))
+                .returns(functionSignature(ImmutableList.of("array(bigint)"), "boolean"));
+        // other arguments still choose the declaration over the variable
+        assertThatResolveFunction()
+                .among(
+                        functionSignature(ImmutableList.of("T"), "bigint", ImmutableList.of(typeVariable("T"))),
+                        functionSignature(ImmutableList.of("array(E)"), "boolean", ImmutableList.of(typeVariable("E"))))
+                .forParameters(BIGINT)
+                .returns(functionSignature(ImmutableList.of("bigint"), "bigint"));
+    }
+
+    @Test
+    public void testResolveFunctionAmbiguousWithRecurringTypeVariable()
+    {
+        // f(bigint, U) names a type where f(T, T) declares T, but T also requires the arguments to
+        // agree, so neither is more specific, in either order of the candidates
+        for (boolean reversed : new boolean[] {false, true}) {
+            Signature.Builder same = functionSignature(ImmutableList.of("T", "T"), "bigint", ImmutableList.of(typeVariable("T")));
+            Signature.Builder first = functionSignature(ImmutableList.of("bigint", "U"), "boolean", ImmutableList.of(typeVariable("U")));
+            assertThatThrownBy(() -> assertThatResolveFunction()
+                    .among(reversed ? new Signature.Builder[] {first, same} : new Signature.Builder[] {same, first})
+                    .forParameters(BIGINT, BIGINT)
+                    .returns(functionSignature(ImmutableList.of("bigint", "bigint"), "bigint")))
+                    .hasMessageContaining("Could not choose a best candidate operator");
+        }
+    }
+
+    @Test
+    public void testResolveFunctionAmbiguousWithConstrainedVariable()
+    {
+        // f(U, V) requires V to be orderable, which f(bigint, T) does not, while f(bigint, T) names a
+        // type where f(U, V) declares U: neither is more specific, in either order of the candidates
+        for (boolean reversed : new boolean[] {false, true}) {
+            Signature.Builder named = functionSignature(ImmutableList.of("bigint", "T"), "bigint", ImmutableList.of(typeVariable("T")));
+            Signature.Builder orderable = functionSignature(
+                    ImmutableList.of("U", "V"),
+                    "boolean",
+                    ImmutableList.of(typeVariable("U"), TypeVariableConstraint.builder("V").orderableRequired().build()));
+            assertThatThrownBy(() -> assertThatResolveFunction()
+                    .among(reversed ? new Signature.Builder[] {orderable, named} : new Signature.Builder[] {named, orderable})
+                    .forParameters(BIGINT, BIGINT)
+                    .returns(functionSignature(ImmutableList.of("bigint", "bigint"), "bigint")))
+                    .hasMessageContaining("Could not choose a best candidate operator");
+        }
+    }
+
+    @Test
+    public void testResolveFunctionAmbiguousWithAgreementElsewhere()
+    {
+        // f(bigint, U, W) names a type where f(T, V, V) declares T, but f(T, V, V) requires its last
+        // two arguments to agree, which f(bigint, U, W) does not, so neither is more specific
+        for (boolean reversed : new boolean[] {false, true}) {
+            Signature.Builder agreeing = functionSignature(ImmutableList.of("T", "V", "V"), "bigint", ImmutableList.of(typeVariable("T"), typeVariable("V")));
+            Signature.Builder first = functionSignature(ImmutableList.of("bigint", "U", "W"), "boolean", ImmutableList.of(typeVariable("U"), typeVariable("W")));
+            assertThatThrownBy(() -> assertThatResolveFunction()
+                    .among(reversed ? new Signature.Builder[] {first, agreeing} : new Signature.Builder[] {agreeing, first})
+                    .forParameters(BIGINT, BIGINT, BIGINT)
+                    .returns(functionSignature(ImmutableList.of("bigint", "bigint", "bigint"), "bigint")))
+                    .hasMessageContaining("Could not choose a best candidate operator");
+        }
+    }
+
+    @Test
+    public void testResolveFunctionKeepsChoiceAmongIncomparableCoercedCandidates()
+    {
+        // f(bigint, bigint) and f(T, T) each bind the other once the integer is coerced, and their
+        // declarations are incomparable by the structural rule, so the comparison does not make
+        // the call ambiguous: the candidates are chosen among as without it
+        for (boolean reversed : new boolean[] {false, true}) {
+            Signature.Builder declared = functionSignature(ImmutableList.of("bigint", "bigint"), "boolean");
+            Signature.Builder same = functionSignature(ImmutableList.of("T", "T"), "boolean", ImmutableList.of(typeVariable("T")));
+            assertThatResolveFunction()
+                    .among(reversed ? new Signature.Builder[] {same, declared} : new Signature.Builder[] {declared, same})
+                    .forParameters(INTEGER, BIGINT)
+                    .returns(functionSignature(ImmutableList.of("bigint", "bigint"), "boolean"));
+        }
+    }
+
+    @Test
+    public void testResolveFunctionAmbiguousWithoutStrictlyMoreSpecific()
+    {
+        // each declaration binds the other's arguments and neither declares a type where the other
+        // declares a variable, so the call is ambiguous in either order of the candidates
+        for (boolean reversed : new boolean[] {false, true}) {
+            Signature.Builder pair = functionSignature(ImmutableList.of("T", "U"), "bigint", ImmutableList.of(typeVariable("T"), typeVariable("U")));
+            Signature.Builder same = functionSignature(ImmutableList.of("T", "T"), "boolean", ImmutableList.of(typeVariable("T")));
+            assertThatThrownBy(() -> assertThatResolveFunction()
+                    .among(reversed ? new Signature.Builder[] {same, pair} : new Signature.Builder[] {pair, same})
+                    .forParameters(BIGINT, BIGINT)
+                    .returns(functionSignature(ImmutableList.of("bigint", "bigint"), "bigint")))
+                    .hasMessageContaining("Could not choose a best candidate operator");
+        }
     }
 
     @Test
