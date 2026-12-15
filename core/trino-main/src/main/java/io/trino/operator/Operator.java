@@ -28,7 +28,7 @@ public interface Operator
     /**
      * Returns a future that will be completed when the operator becomes
      * unblocked.  If the operator is not blocked, this method should return
-     * {@code NOT_BLOCKED}.
+     * a completed future.
      */
     default ListenableFuture<Void> isBlocked()
     {
