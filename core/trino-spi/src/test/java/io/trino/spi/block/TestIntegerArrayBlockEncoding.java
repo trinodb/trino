@@ -28,6 +28,7 @@ import static io.trino.spi.block.IntArrayBlockEncoding.expandIntsWithNulls;
 import static io.trino.spi.block.IntArrayBlockEncoding.expandIntsWithNullsVectorized;
 import static io.trino.spi.block.TestEncoderUtil.assertBlockEquals;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestIntegerArrayBlockEncoding
         extends BaseBlockEncodingTest<Integer>
@@ -67,6 +68,7 @@ final class TestIntegerArrayBlockEncoding
                     assertBlockEquals(INTEGER, actualBlock, expectedBlock);
 
                     byte[] vectorizedCompactedValues = compactIntsVectorized(values, validity, offset, length);
+                    assertThat(vectorizedCompactedValues).isEqualTo(compactedValues);
                     IntArrayBlock vectorizedActualBlock = expandIntsWithNullsVectorized(Slices.wrappedBuffer(vectorizedCompactedValues).getInput(), length, compactedValidity);
                     assertBlockEquals(INTEGER, vectorizedActualBlock, expectedBlock);
                 }
