@@ -19,6 +19,7 @@ import io.trino.testing.containers.environment.QueryResult;
 import io.trino.testing.containers.environment.RequiresEnvironment;
 import io.trino.testing.containers.environment.TpchTableResults;
 import io.trino.tests.product.TestGroup;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
@@ -28,13 +29,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
-import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * OAuth2 authentication tests using JDBC.
- * <p>
- * Tests basic OAuth2 authentication, the client credentials flow and re-authentication after token expiry.
- * This tests the flow without refresh tokens enabled.
+ * Smoke tests for OAuth2/OIDC authentication using JDBC.
  */
 @ProductTest
 @RequiresEnvironment(JdbcOAuth2BasicEnvironment.class)
@@ -43,6 +41,14 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 @Isolated  // These tests use TestingRedirectHandlerInjector which sets global state, so they cannot run in parallel
 class TestExternalAuthorizerOAuth2
 {
+    @AfterEach
+    void resetRedirectHandler()
+    {
+        TestingRedirectHandlerInjector.setRedirectHandler(uri -> {
+            throw new AssertionError("Unexpected redirect: " + uri);
+        });
+    }
+
     @Test
     void shouldAuthenticateAndExecuteQuery(JdbcOAuth2BasicEnvironment env)
             throws SQLException
@@ -55,41 +61,24 @@ class TestExternalAuthorizerOAuth2
             QueryResult result = QueryResult.forResultSet(results);
             assertThat(result).containsOnly(TpchTableResults.NATION_ROWS);
         }
+
+        if (env instanceof JdbcOAuth2AuthenticatedHttpsProxyEnvironment proxyEnv) {
+            assertThat(proxyEnv.proxyLogs()).contains("connecting hydra:4444 to hydra:4444");
+        }
     }
 
     @Test
     void shouldAuthenticateWithClientCredentials(JdbcOAuth2BasicEnvironment env)
             throws SQLException
     {
-        // No redirect handler is installed: the client credentials flow must not need a browser
+        TestingRedirectHandlerInjector.setRedirectHandler(uri -> {
+            throw new AssertionError("Client credentials flow must not redirect: " + uri);
+        });
         try (Connection connection = env.createClientCredentialsConnection("openid");
                 PreparedStatement statement = connection.prepareStatement("SELECT * FROM tpch.tiny.nation");
                 ResultSet results = statement.executeQuery()) {
             QueryResult result = QueryResult.forResultSet(results);
             assertThat(result).containsOnly(TpchTableResults.NATION_ROWS);
-        }
-    }
-
-    @Test
-    void shouldAuthenticateAfterTokenExpires(JdbcOAuth2BasicEnvironment env)
-            throws SQLException, InterruptedException
-    {
-        TestingRedirectHandlerInjector.setRedirectHandler(env.createRedirectHandler());
-
-        try (Connection connection = env.createTrinoConnection();
-                PreparedStatement statement = connection.prepareStatement("SELECT * FROM tpch.tiny.nation");
-                ResultSet results = statement.executeQuery()) {
-            QueryResult result = QueryResult.forResultSet(results);
-            assertThat(result).containsOnly(TpchTableResults.NATION_ROWS);
-
-            // Wait until the token expires. See: JdbcOAuth2Environment.TTL_ACCESS_TOKEN_IN_SECONDS
-            SECONDS.sleep(10);
-
-            try (PreparedStatement repeatedStatement = connection.prepareStatement("SELECT * FROM tpch.tiny.nation");
-                    ResultSet repeatedResults = repeatedStatement.executeQuery()) {
-                QueryResult repeatedResult = QueryResult.forResultSet(repeatedResults);
-                assertThat(repeatedResult).containsOnly(TpchTableResults.NATION_ROWS);
-            }
         }
     }
 }

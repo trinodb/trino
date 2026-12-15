@@ -71,8 +71,7 @@ public abstract class JdbcOAuth2Environment
         extends ProductTestEnvironment
 {
     protected static final String HYDRA_IMAGE = "oryd/hydra:v1.11.10";
-    protected static final int TTL_ACCESS_TOKEN_IN_SECONDS = 5;
-    protected static final int TTL_REFRESH_TOKEN_IN_SECONDS = 15;
+    protected static final int DEFAULT_ACCESS_TOKEN_TTL_SECONDS = 300;
     protected static final int HTTPS_PORT = 7778;
     private static final String DEFAULT_TRINO_IMAGE = "trinodb/trino:latest";
     private static final String TRINO_IMAGE_PROPERTY = "trino.product-tests.image";
@@ -96,7 +95,6 @@ public abstract class JdbcOAuth2Environment
     protected GenericContainer<?> hydraClientCredentialsClientPreparation;
     protected GenericContainer<?> trinoContainer;
     protected Path truststorePath;
-    private OkHttpClient httpClient;
 
     @Override
     public void start()
@@ -159,8 +157,7 @@ public abstract class JdbcOAuth2Environment
                     .withEnv("SERVE_TLS_KEY_PATH", "/tmp/certs/hydra.pem")
                     .withEnv("SERVE_TLS_CERT_PATH", "/tmp/certs/hydra.pem")
                     .withEnv("STRATEGIES_ACCESS_TOKEN", "jwt")
-                    .withEnv("TTL_ACCESS_TOKEN", TTL_ACCESS_TOKEN_IN_SECONDS + "s")
-                    .withEnv("TTL_REFRESH_TOKEN", TTL_REFRESH_TOKEN_IN_SECONDS + "s")
+                    .withEnv("TTL_ACCESS_TOKEN", accessTokenTtlSeconds() + "s")
                     .withEnv("OAUTH2_ALLOWED_TOP_LEVEL_CLAIMS", "groups")
                     .withCommand("serve", "all")
                     .withCopyFileToContainer(MountableFile.forHostPath(hydraPemPath), "/tmp/certs/hydra.pem")
@@ -174,7 +171,7 @@ public abstract class JdbcOAuth2Environment
             // Start Trino with OAuth2 authentication using GenericContainer
             // We use GenericContainer instead of TrinoContainer because we need custom HTTPS config
             trinoContainer = configureTrinoContainer(new FixedHttpsPortTrinoContainer(DockerImageName.parse(getDefaultTrinoImage())))
-                    .withNetwork(network)
+                    .withNetwork(getTrinoNetwork())
                     .withNetworkAliases(TRINO_HOST)
                     .withExposedPorts(8080, HTTPS_PORT)
                     .withCopyFileToContainer(
@@ -250,9 +247,6 @@ public abstract class JdbcOAuth2Environment
             hydraClientCredentialsClientPreparation.start();
 
             trinoContainer.start();
-
-            // Setup HTTP client with trust store
-            setupHttpClient();
         }
         catch (IOException e) {
             throw new UncheckedIOException("Failed to setup OAuth2 environment", e);
@@ -265,6 +259,11 @@ public abstract class JdbcOAuth2Environment
     private String getDsn()
     {
         return "postgres://hydra:mysecretpassword@hydra-db:5432/hydra?sslmode=disable";
+    }
+
+    protected Network getTrinoNetwork()
+    {
+        return network;
     }
 
     protected void startAdditionalServices(Path hydraPemPath, Path trinoPemPath)
@@ -368,10 +367,14 @@ public abstract class JdbcOAuth2Environment
                """.formatted(HTTPS_PORT, CLIENT_ID, CLIENT_SECRET);
     }
 
-    private void setupHttpClient()
-            throws Exception
+    protected int accessTokenTtlSeconds()
     {
-        httpClient = createStrictHttpClient();
+        return DEFAULT_ACCESS_TOKEN_TTL_SECONDS;
+    }
+
+    public String hydraLogs()
+    {
+        return hydra.getLogs();
     }
 
     private OkHttpClient createStrictHttpClient()
@@ -617,11 +620,6 @@ public abstract class JdbcOAuth2Environment
                 throw new UncheckedIOException(e);
             }
         };
-    }
-
-    public OkHttpClient getHttpClient()
-    {
-        return httpClient;
     }
 
     public String getTrinoHostName()
