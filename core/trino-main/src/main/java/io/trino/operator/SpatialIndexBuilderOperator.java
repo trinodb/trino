@@ -46,12 +46,18 @@ public class SpatialIndexBuilderOperator
         BUILD_CONTAINS_PROBE,
         BUILD_WITHIN_PROBE,
         INTERSECTS,
-        DISTANCE_LESS_THAN,
-        DISTANCE_LESS_THAN_OR_EQUAL;
+        // The computed distance depends on which geometry it starts from
+        DISTANCE_FROM_PROBE_LESS_THAN,
+        DISTANCE_FROM_PROBE_LESS_THAN_OR_EQUAL,
+        DISTANCE_FROM_BUILD_LESS_THAN,
+        DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL;
 
         public boolean isDistance()
         {
-            return this == DISTANCE_LESS_THAN || this == DISTANCE_LESS_THAN_OR_EQUAL;
+            return switch (this) {
+                case DISTANCE_FROM_PROBE_LESS_THAN, DISTANCE_FROM_PROBE_LESS_THAN_OR_EQUAL, DISTANCE_FROM_BUILD_LESS_THAN, DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL -> true;
+                case BUILD_CONTAINS_PROBE, BUILD_WITHIN_PROBE, INTERSECTS -> false;
+            };
         }
     }
 

@@ -535,6 +535,24 @@ public class TestSpatialJoins
                         "WHERE ST_Distance(ST_Point(b.x, b.y), ST_Point(a.x, a.y)) <= 1.5",
                 "VALUES ('0_0', '0_1'), ('0_0', '1_1'), ('1_0', '0_1'), ('1_0', '1_1'), ('3_0', '3_1'), ('10_0', '10_1')");
 
+        // The distance between these geometries rounds to either side of the radius, depending on the argument order
+        String longLines = "ST_GeometryFromText('MULTILINESTRING ((18 -7e-5, 9.99998e-10 -1.000000000005e-9), (-22 -9e-5, 2e-15 -1.000000000005e-9))')";
+        String shortLines = "ST_GeometryFromText('MULTILINESTRING ((0 0, 0 1e-9), (1e-9 0, 1e-9 1e-9))')";
+        assertQuery(
+                "SELECT ST_Distance(" + longLines + ", " + shortLines + ") <= 1e-9, ST_Distance(" + shortLines + ", " + longLines + ") <= 1e-9",
+                "VALUES (false, true)");
+        String roundingGeometries = "(VALUES (" + longLines + ", 'long'), (" + shortLines + ", 'short'))";
+        assertQuery(
+                session,
+                "SELECT a.name, b.name FROM " + roundingGeometries + " AS a (geometry, name), " + roundingGeometries + " AS b (geometry, name) " +
+                        "WHERE ST_Distance(a.geometry, b.geometry) <= 1e-9",
+                "VALUES ('long', 'long'), ('short', 'short'), ('short', 'long')");
+        assertQuery(
+                session,
+                "SELECT a.name, b.name FROM " + roundingGeometries + " AS a (geometry, name), " + roundingGeometries + " AS b (geometry, name) " +
+                        "WHERE ST_Distance(b.geometry, a.geometry) <= 1e-9",
+                "VALUES ('long', 'long'), ('short', 'short'), ('long', 'short')");
+
         // radius expression
         assertQuery(
                 session,

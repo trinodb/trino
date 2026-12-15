@@ -2685,10 +2685,16 @@ public class LocalExecutionPlanner
             }
             if (functionName.equals(builtinFunctionName(ST_DISTANCE))) {
                 if (comparisonOperator.orElseThrow() == LESS_THAN) {
-                    return SpatialPredicate.DISTANCE_LESS_THAN;
+                    if (probeFirst) {
+                        return SpatialPredicate.DISTANCE_FROM_PROBE_LESS_THAN;
+                    }
+                    return SpatialPredicate.DISTANCE_FROM_BUILD_LESS_THAN;
                 }
                 if (comparisonOperator.get() == LESS_THAN_OR_EQUAL) {
-                    return SpatialPredicate.DISTANCE_LESS_THAN_OR_EQUAL;
+                    if (probeFirst) {
+                        return SpatialPredicate.DISTANCE_FROM_PROBE_LESS_THAN_OR_EQUAL;
+                    }
+                    return SpatialPredicate.DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL;
                 }
                 throw new UnsupportedOperationException("Unsupported comparison operator: " + comparisonOperator.get());
             }
