@@ -1232,7 +1232,7 @@ public final class StringFunctions
 
     static OptionalInt parseFromUtf8CodePointReplacement(long replacementCodePoint)
     {
-        if (replacementCodePoint > MAX_CODE_POINT || Character.getType((int) replacementCodePoint) == SURROGATE) {
+        if (replacementCodePoint < 0 || replacementCodePoint > MAX_CODE_POINT || Character.getType((int) replacementCodePoint) == SURROGATE) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid replacement character");
         }
         return OptionalInt.of((int) replacementCodePoint);
