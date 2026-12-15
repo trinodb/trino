@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.SystemSessionProperties.FUNCTION_PREIMAGES_ENABLED;
 import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static java.lang.Math.max;
 import static java.lang.String.format;
@@ -575,6 +576,23 @@ public class TestUnwrapCastInComparison
         String to = "ROW(MAP(ARRAY['foo', 'bar'], ARRAY[bigint '1', bigint '3']))";
         for (String operator : asList("=", "!=", "<>", "IS DISTINCT FROM", "IS NOT DISTINCT FROM")) {
             validate(operator, "ROW(MAP(VARCHAR(3),INTEGER))", from, "ROW(MAP(VARCHAR(3),BIGINT))", to);
+        }
+    }
+
+    @Test
+    public void testCastTimestampToTimestampWithTimeZoneInOverlapWithoutPreimages()
+    {
+        Session warsaw = Session.builder(assertions.getDefaultSession())
+                .setTimeZoneKey(TimeZoneKey.getTimeZoneKey("Europe/Warsaw"))
+                .setSystemProperty(FUNCTION_PREIMAGES_ENABLED, "false")
+                .build();
+        Session newYork = Session.builder(warsaw)
+                .setTimeZoneKey(TimeZoneKey.getTimeZoneKey("America/New_York"))
+                .build();
+
+        for (String operator : COMPARISON_OPERATORS) {
+            validate(warsaw, operator, "timestamp(3)", "TIMESTAMP '2021-10-31 02:45:00'", "timestamp(3) with time zone", "TIMESTAMP '2021-10-31 02:30:00 +01:00'");
+            validate(newYork, operator, "timestamp(3)", "TIMESTAMP '2021-11-07 01:45:00'", "timestamp(3) with time zone", "TIMESTAMP '2021-11-07 01:30:00 -05:00'");
         }
     }
 
