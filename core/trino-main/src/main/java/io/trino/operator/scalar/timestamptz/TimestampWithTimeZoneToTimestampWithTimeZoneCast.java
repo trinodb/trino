@@ -13,12 +13,14 @@
  */
 package io.trino.operator.scalar.timestamptz;
 
+import io.trino.spi.TrinoException;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarOperator;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 
+import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.function.OperatorType.CAST;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
@@ -47,7 +49,12 @@ public final class TimestampWithTimeZoneToTimestampWithTimeZoneCast
 
         long epochMillis = unpackMillisUtc(packedEpochMillis);
         epochMillis = round(epochMillis, (int) (MAX_SHORT_PRECISION - targetPrecision));
-        return packDateTimeWithZone(epochMillis, unpackZoneKey(packedEpochMillis));
+        try {
+            return packDateTimeWithZone(epochMillis, unpackZoneKey(packedEpochMillis));
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Out of range for timestamp with time zone: " + epochMillis, e);
+        }
     }
 
     @LiteralParameters({"sourcePrecision", "targetPrecision"})
@@ -72,7 +79,12 @@ public final class TimestampWithTimeZoneToTimestampWithTimeZoneCast
             epochMillis++;
         }
 
-        return packDateTimeWithZone(epochMillis, timestamp.getTimeZoneKey());
+        try {
+            return packDateTimeWithZone(epochMillis, timestamp.getTimeZoneKey());
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Out of range for timestamp with time zone: " + epochMillis, e);
+        }
     }
 
     @LiteralParameters({"sourcePrecision", "targetPrecision"})
@@ -87,9 +99,14 @@ public final class TimestampWithTimeZoneToTimestampWithTimeZoneCast
             epochMillis++;
             picosOfMilli = 0;
         }
-        return LongTimestampWithTimeZone.fromEpochMillisAndFraction(
-                epochMillis,
-                picosOfMilli,
-                timestamp.getTimeZoneKey());
+        try {
+            return LongTimestampWithTimeZone.fromEpochMillisAndFraction(
+                    epochMillis,
+                    picosOfMilli,
+                    timestamp.getTimeZoneKey());
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Out of range for timestamp with time zone: " + epochMillis, e);
+        }
     }
 }
