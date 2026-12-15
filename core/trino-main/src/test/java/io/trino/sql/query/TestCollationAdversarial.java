@@ -302,8 +302,10 @@ public class TestCollationAdversarial
         // GRP-03
         assertThat(assertions.query("SELECT k IS NULL, count(*) FROM (SELECT x COLLATE unicode_ci k FROM (VALUES 'a', 'A', 'b') t(x)) GROUP BY ROLLUP (k)"))
                 .matches("VALUES (false, BIGINT '2'), (false, BIGINT '1'), (true, BIGINT '3')");
-        // GRP-04: a collated key does not make the uncollated column a grouping column
-        assertThat(assertions.query("SELECT x, count(*) FROM (VALUES 'a', 'A') t(x) GROUP BY x COLLATE unicode_ci")).failure().hasErrorCode(EXPRESSION_NOT_AGGREGATE);
+        // GRP-04: a column grouped under a collation is a grouping column, with one value per group,
+        // but an expression over it that is not a grouping key is not
+        assertThat(assertions.query("SELECT lower(x), count(*) FROM (VALUES 'a', 'A') t(x) GROUP BY x COLLATE unicode_ci")).matches("VALUES ('a', BIGINT '2')");
+        assertThat(assertions.query("SELECT y, count(*) FROM (VALUES ('a', 1), ('A', 2)) t(x, y) GROUP BY x COLLATE unicode_ci")).failure().hasErrorCode(EXPRESSION_NOT_AGGREGATE);
         // GRP-05
         assertThat(assertions.query(ci, "SELECT count(*) FROM (VALUES 'a', 'A', 'b') t(x) GROUP BY x HAVING x = 'A'")).matches("VALUES BIGINT '2'");
         // GRP-04 control: the ordinal of an explicit key groups under it
