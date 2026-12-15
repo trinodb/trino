@@ -18,6 +18,7 @@ import io.trino.plugin.base.ldap.JdkLdapClient;
 import io.trino.plugin.base.ldap.LdapClientConfig;
 import io.trino.spi.security.AccessDeniedException;
 import io.trino.spi.security.BasicPrincipal;
+import io.trino.spi.security.PasswordAuthenticator;
 import io.trino.testing.containers.TestingOpenLdapServer;
 import io.trino.testing.containers.TestingOpenLdapServer.DisposableSubContext;
 import org.junit.jupiter.api.AfterAll;
@@ -25,6 +26,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 import org.testcontainers.containers.Network;
+
+import java.util.Map;
 
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -143,6 +146,31 @@ public class TestLdapAuthenticator
     }
 
     @Test
+    public void testMultipleBindPatternsGroupMembership()
+            throws Exception
+    {
+        try (DisposableSubContext organization = openLdapServer.createOrganization();
+                DisposableSubContext alternativeOrganization = openLdapServer.createOrganization();
+                DisposableSubContext group = openLdapServer.createGroup(organization);
+                DisposableSubContext bob = openLdapServer.createUser(alternativeOrganization, "bob", "bob-pass")) {
+            LdapAuthenticator ldapAuthenticator = new LdapAuthenticator(
+                    client,
+                    new LdapAuthenticatorConfig()
+                            .setUserBindSearchPatterns(format("uid=${USER},%s:uid=${USER},%s", organization.getDistinguishedName(), alternativeOrganization.getDistinguishedName()))
+                            .setUserBaseDistinguishedName(organization.getDistinguishedName())
+                            .setGroupAuthorizationSearchPattern(format("(&(objectClass=groupOfNames)(cn=group_*)(member=uid=${USER},%s))", alternativeOrganization.getDistinguishedName())));
+
+            assertThatThrownBy(() -> ldapAuthenticator.createAuthenticatedPrincipal("bob", "bob-pass"))
+                    .isInstanceOf(AccessDeniedException.class)
+                    .hasMessageMatching("Access Denied: User \\[bob] not a member of an authorized group");
+
+            openLdapServer.addUserToGroup(bob, group);
+            ldapAuthenticator.invalidateCache();
+            assertThat(ldapAuthenticator.createAuthenticatedPrincipal("bob", "bob-pass")).isEqualTo(new BasicPrincipal("bob"));
+        }
+    }
+
+    @Test
     public void testInvalidBindPassword()
             throws Exception
     {
@@ -211,6 +239,79 @@ public class TestLdapAuthenticator
                     .isInstanceOf(AccessDeniedException.class)
                     .hasMessageMatching("Access Denied: Multiple group membership results for user \\[alice].*");
             ldapAuthenticator.invalidateCache();
+        }
+    }
+
+    @Test
+    public void testNestedGroupsMultipleGroupsAndSpecialCharacters()
+            throws Exception
+    {
+        try (DisposableSubContext organization = openLdapServer.createOrganization();
+                DisposableSubContext parentGroup = openLdapServer.createGroup(organization, "parent_group");
+                DisposableSubContext allowedGroup = openLdapServer.createGroup(organization, "allowed_group");
+                DisposableSubContext childGroup = openLdapServer.createGroup(organization, "child_group");
+                DisposableSubContext otherGroup = openLdapServer.createGroup(organization, "other_group");
+                DisposableSubContext parentUser = openLdapServer.createUser(organization, "parent_user", "parent-pass");
+                DisposableSubContext childUser = openLdapServer.createUser(organization, "child_user", "child-pass");
+                DisposableSubContext multiGroupUser = openLdapServer.createUser(organization, "multi_user", "multi-pass");
+                DisposableSubContext specialPassUser = openLdapServer.createUser(organization, "special_user", "p@ss!#$%^&*()_+-=word")) {
+            openLdapServer.addUserToGroup(allowedGroup, parentGroup);
+            openLdapServer.addUserToGroup(childGroup, allowedGroup);
+            openLdapServer.addUserToGroup(parentUser, parentGroup);
+            openLdapServer.addUserToGroup(childUser, childGroup);
+            openLdapServer.addUserToGroup(multiGroupUser, allowedGroup);
+            openLdapServer.addUserToGroup(multiGroupUser, otherGroup);
+            openLdapServer.addUserToGroup(specialPassUser, allowedGroup);
+
+            LdapAuthenticator ldapAuthenticator = new LdapAuthenticator(
+                    client,
+                    new LdapAuthenticatorConfig()
+                            .setUserBindSearchPatterns("uid=${USER}," + organization.getDistinguishedName())
+                            .setUserBaseDistinguishedName(organization.getDistinguishedName())
+                            .setGroupAuthorizationSearchPattern(format("(&(objectClass=groupOfNames)(cn=allowed_group)(member=uid=${USER},%s))", organization.getDistinguishedName())));
+
+            // Users in sibling/parent/child groups are not authorized unless directly matching the group filter
+            assertThatThrownBy(() -> ldapAuthenticator.createAuthenticatedPrincipal("parent_user", "parent-pass"))
+                    .isInstanceOf(AccessDeniedException.class)
+                    .hasMessageMatching("Access Denied: User \\[parent_user] not a member of an authorized group");
+            assertThatThrownBy(() -> ldapAuthenticator.createAuthenticatedPrincipal("child_user", "child-pass"))
+                    .isInstanceOf(AccessDeniedException.class)
+                    .hasMessageMatching("Access Denied: User \\[child_user] not a member of an authorized group");
+
+            // User belonging to multiple groups including the authorized group succeeds
+            assertThat(ldapAuthenticator.createAuthenticatedPrincipal("multi_user", "multi-pass"))
+                    .isEqualTo(new BasicPrincipal("multi_user"));
+
+            // Credentials with special characters in password authenticate cleanly
+            assertThat(ldapAuthenticator.createAuthenticatedPrincipal("special_user", "p@ss!#$%^&*()_+-=word"))
+                    .isEqualTo(new BasicPrincipal("special_user"));
+        }
+    }
+
+    @Test
+    public void testAllowInsecurePlainLdap()
+            throws Exception
+    {
+        try (DisposableSubContext organization = openLdapServer.createOrganization();
+                DisposableSubContext ignored = openLdapServer.createUser(organization, "alice", "alice-pass")) {
+            LdapAuthenticatorFactory factory = new LdapAuthenticatorFactory();
+            String bindPattern = "uid=${USER}," + organization.getDistinguishedName();
+
+            // Plain ldap:// URL without ldap.allow-insecure=true must be rejected by Bootstrap config validation
+            assertThatThrownBy(() -> factory.create(Map.of(
+                    "ldap.url", openLdapServer.getLdapUrl(),
+                    "ldap.user-bind-pattern", bindPattern)))
+                    .hasMessageContaining("Connecting to the LDAP server without SSL enabled requires `ldap.allow-insecure=true`");
+
+            // Enabling ldap.allow-insecure=true passes validation and authenticates against plain ldap://
+            PasswordAuthenticator ldapAuthenticator = factory.create(Map.of(
+                    "ldap.url", openLdapServer.getLdapUrl(),
+                    "ldap.allow-insecure", "true",
+                    "ldap.user-bind-pattern", bindPattern));
+            assertThat(ldapAuthenticator.createAuthenticatedPrincipal("alice", "alice-pass"))
+                    .isEqualTo(new BasicPrincipal("alice"));
+            assertThatThrownBy(() -> ldapAuthenticator.createAuthenticatedPrincipal("alice", "wrong-pass"))
+                    .isInstanceOf(AccessDeniedException.class);
         }
     }
 

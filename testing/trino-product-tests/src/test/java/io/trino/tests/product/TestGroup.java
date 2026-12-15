@@ -89,11 +89,6 @@ public @interface TestGroup
     @Tag("jdbc_kerberos_constrained_delegation")
     @interface JdbcKerberosConstrainedDelegation {}
 
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("trino_jdbc")
-    @interface TrinoJdbc {}
-
     // Authentication
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
@@ -109,26 +104,6 @@ public @interface TestGroup
     @Retention(RUNTIME)
     @Tag("ldap")
     @interface Ldap {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("ldap_and_file")
-    @interface LdapAndFile {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("ldap_cli")
-    @interface LdapCli {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("ldap_and_file_cli")
-    @interface LdapAndFileCli {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("ldap_multiple_binds")
-    @interface LdapMultipleBinds {}
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
