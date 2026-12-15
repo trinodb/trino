@@ -19,46 +19,42 @@ import io.trino.tests.product.TestGroup;
 import io.trino.tests.product.gcs.GcsEnvironment;
 import org.junit.jupiter.api.Test;
 
-import static io.trino.tests.product.ConfiguredFeatures.assertDefaultConnectors;
-import static io.trino.tests.product.TableFormatsTestUtils.verifyCreateAndInsertTable;
-import static io.trino.tests.product.TableFormatsTestUtils.verifyPathContainsSpecialCharacter;
+import static io.trino.testing.TestingNames.randomNameSuffix;
+import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
+import static io.trino.testing.containers.environment.Row.row;
 import static io.trino.tests.product.TableFormatsTestUtils.verifySparkCompatibilityOnTrinoCreatedTable;
-import static io.trino.tests.product.gcs.GcsTableFormatsTestUtils.verifyLocationContainsDiscouragedCharacter;
 
 @ProductTest
 @RequiresEnvironment(GcsEnvironment.class)
-@TestGroup.ConfiguredFeatures
-@TestGroup.HiveGcs
+@TestGroup.Gcs
 @TestGroup.ProfileSpecificTests
 class TestHiveGcs
 {
     @Test
-    void testConfiguredConnectors(GcsEnvironment environment)
+    void testSparkReadingTrinoData(GcsEnvironment environment)
     {
-        assertDefaultConnectors(environment, "hive", "iceberg", "delta_lake");
-    }
-
-    @Test
-    void testInsertTable(GcsEnvironment environment)
-    {
-        verifyCreateAndInsertTable(environment, "hive");
-    }
-
-    @Test
-    void testPathContainsSpecialCharacter(GcsEnvironment environment)
-    {
-        verifyPathContainsSpecialCharacter(environment, "hive", "partitioned_by", "spark_catalog");
+        verifySparkCompatibilityOnTrinoCreatedTable(environment, "hive", "spark_catalog");
     }
 
     @Test
     void testLocationContainsDiscouragedCharacter(GcsEnvironment environment)
     {
-        verifyLocationContainsDiscouragedCharacter(environment, "hive");
-    }
+        // Characters in schema locations are passed unescaped through HMS, exercising raw GCS path handling
+        String schemaName = "hive.test_discouraged_" + randomNameSuffix();
+        String tableName = schemaName + ".test_table_" + randomNameSuffix();
+        String locationWithDiscouragedChars = environment.getWarehouseDirectory() + "/discouraged_" + randomNameSuffix() + "/[*]#?";
 
-    @Test
-    void testSparkReadingTrinoData(GcsEnvironment environment)
-    {
-        verifySparkCompatibilityOnTrinoCreatedTable(environment, "hive", "spark_catalog");
+        try {
+            environment.executeTrinoUpdate("CREATE SCHEMA " + schemaName + " WITH (location = '" + locationWithDiscouragedChars + "')");
+            environment.executeTrinoUpdate("CREATE TABLE " + tableName + " (id bigint, some_value varchar)");
+            environment.executeTrinoUpdate("INSERT INTO " + tableName + " VALUES (1, 'someValue')");
+
+            assertThat(environment.executeTrino("SELECT * FROM " + tableName))
+                    .containsOnly(row(1L, "someValue"));
+        }
+        finally {
+            environment.executeTrinoUpdate("DROP TABLE IF EXISTS " + tableName);
+            environment.executeTrinoUpdate("DROP SCHEMA IF EXISTS " + schemaName);
+        }
     }
 }

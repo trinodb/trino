@@ -33,7 +33,6 @@ import static io.trino.tests.product.utils.HadoopTestUtils.RETRYABLE_FAILURES_MA
 
 @ProductTest
 @RequiresEnvironment(AzureEnvironment.class)
-@TestGroup.ConfiguredFeatures
 @TestGroup.Azure
 class TestAzureBlobFileSystem
 {
@@ -96,6 +95,58 @@ class TestAzureBlobFileSystem
         }
         finally {
             env.executeHiveUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
+    }
+
+    @Test
+    @Flaky(issue = RETRYABLE_FAILURES_ISSUES, match = RETRYABLE_FAILURES_MATCH)
+    void testSyncPartitionMetadataWithUrlEncodedPartitions(AzureEnvironment env)
+    {
+        String tableName = "test_abfs_sync_part_" + randomNameSuffix();
+        String mirrorTableName = "test_abfs_sync_part_mirror_" + randomNameSuffix();
+        String tableLocation = env.getSchemaLocation() + "/" + tableName;
+
+        try {
+            env.executeTrinoUpdate(
+                    """
+                    CREATE TABLE hive.default.%s (payload bigint, col_date varchar, col_time varchar)
+                    WITH (external_location = '%s', format = 'ORC', partitioned_by = ARRAY['col_date', 'col_time'])
+                    """.formatted(tableName, tableLocation));
+            env.executeTrinoUpdate("INSERT INTO hive.default.%s VALUES (1024, '2022-02-01', '19:00:15'), (2048, '2022-01-17', '20:00:12')".formatted(tableName));
+
+            env.executeTrinoUpdate(
+                    """
+                    CREATE TABLE hive.default.%s (payload bigint, col_date varchar, col_time varchar)
+                    WITH (external_location = '%s', format = 'ORC', partitioned_by = ARRAY['col_date', 'col_time'])
+                    """.formatted(mirrorTableName, tableLocation));
+            env.executeTrinoUpdate("CALL hive.system.sync_partition_metadata('default', '" + mirrorTableName + "', 'ADD')");
+
+            assertThat(env.executeTrino("SELECT col_date, col_time FROM hive.default.\"" + mirrorTableName + "$partitions\""))
+                    .containsOnly(row("2022-01-17", "20:00:12"), row("2022-02-01", "19:00:15"));
+            assertThat(env.executeTrino("SELECT payload, col_date, col_time FROM hive.default." + mirrorTableName))
+                    .containsOnly(row(1024L, "2022-02-01", "19:00:15"), row(2048L, "2022-01-17", "20:00:12"));
+
+            // Verify DROP mode removes URL-encoded partitions whose directories were deleted
+            env.executeHiveCommand("dfs -rm -f -r " + tableLocation + "/col_date=2022-01-17");
+            env.executeTrinoUpdate("CALL hive.system.sync_partition_metadata('default', '" + mirrorTableName + "', 'DROP')");
+            assertThat(env.executeTrino("SELECT col_date, col_time FROM hive.default.\"" + mirrorTableName + "$partitions\""))
+                    .containsOnly(row("2022-02-01", "19:00:15"));
+            assertThat(env.executeTrino("SELECT payload, col_date, col_time FROM hive.default." + mirrorTableName))
+                    .containsOnly(row(1024L, "2022-02-01", "19:00:15"));
+
+            // Verify FULL mode both adds new and drops removed URL-encoded partitions
+            env.executeTrinoUpdate("INSERT INTO hive.default.%s VALUES (4096, '2022-03-03', '21:30:45')".formatted(tableName));
+            env.executeHiveCommand("dfs -rm -f -r " + tableLocation + "/col_date=2022-02-01");
+            env.executeTrinoUpdate("CALL hive.system.sync_partition_metadata('default', '" + mirrorTableName + "', 'FULL')");
+            assertThat(env.executeTrino("SELECT col_date, col_time FROM hive.default.\"" + mirrorTableName + "$partitions\""))
+                    .containsOnly(row("2022-03-03", "21:30:45"));
+            assertThat(env.executeTrino("SELECT payload, col_date, col_time FROM hive.default." + mirrorTableName))
+                    .containsOnly(row(4096L, "2022-03-03", "21:30:45"));
+        }
+        finally {
+            env.executeTrinoUpdate("DROP TABLE IF EXISTS hive.default." + mirrorTableName);
+            env.executeTrinoUpdate("DROP TABLE IF EXISTS hive.default." + tableName);
+            env.executeHiveCommand("dfs -rm -f -r " + tableLocation);
         }
     }
 }

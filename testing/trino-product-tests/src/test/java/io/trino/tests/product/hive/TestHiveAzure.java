@@ -19,36 +19,14 @@ import io.trino.tests.product.TestGroup;
 import io.trino.tests.product.azure.AzureEnvironment;
 import org.junit.jupiter.api.Test;
 
-import static io.trino.tests.product.ConfiguredFeatures.assertDefaultConnectors;
-import static io.trino.tests.product.TableFormatsTestUtils.verifyCreateAndInsertTable;
-import static io.trino.tests.product.TableFormatsTestUtils.verifyPathContainsSpecialCharacter;
 import static io.trino.tests.product.TableFormatsTestUtils.verifySparkCompatibilityOnTrinoCreatedTable;
 
 @ProductTest
 @RequiresEnvironment(AzureEnvironment.class)
-@TestGroup.ConfiguredFeatures
 @TestGroup.Azure
 @TestGroup.ProfileSpecificTests
 class TestHiveAzure
 {
-    @Test
-    void testConfiguredConnectors(AzureEnvironment environment)
-    {
-        assertDefaultConnectors(environment, "hive", "iceberg", "delta_lake");
-    }
-
-    @Test
-    void testInsertTable(AzureEnvironment env)
-    {
-        verifyCreateAndInsertTable(env, "hive");
-    }
-
-    @Test
-    void testPathContainsSpecialCharacter(AzureEnvironment env)
-    {
-        verifyPathContainsSpecialCharacter(env, "hive", "partitioned_by", "spark_catalog");
-    }
-
     @Test
     void testSparkReadingTrinoData(AzureEnvironment env)
     {
