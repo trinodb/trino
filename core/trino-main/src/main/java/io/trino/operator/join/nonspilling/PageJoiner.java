@@ -147,11 +147,11 @@ public class PageJoiner
                 statisticsCounter.recordProbe(joinSourcePositions);
             }
 
-            if (handleRleProbe()) {
+            if (!advanceProbePosition()) {
                 break;
             }
 
-            if (!advanceProbePosition()) {
+            if (handleRleProbe(lookupSource)) {
                 break;
             }
         }
@@ -159,37 +159,51 @@ public class PageJoiner
     }
 
     /**
+     * Joins all rows of a run length encoded probe at once, when the probe join key matches at most one build row,
+     * or when only the first match is output.
+     * <p>
+     * This must be called before the first probe row is joined. The number of matches is taken from the lookup
+     * source and not from the rows in {@link #pageBuilder}, because the page builder can be flushed while
+     * the first probe row is being joined.
+     *
      * @return true if run length encoded probe has been handled and probe page processing is now finished
      */
-    private boolean handleRleProbe()
+    private boolean handleRleProbe(LookupSource lookupSource)
     {
         if (!probe.areProbeJoinChannelsRunLengthEncoded()) {
             return false;
         }
 
         if (probe.getPosition() != 0) {
-            // RLE probe can be handled only after first row is processed
+            // RLE probe can be handled only before first row is processed
             return false;
         }
 
-        if (pageBuilder.getPositionCount() == 0) {
-            // skip matching of other probe rows since first
-            // row from RLE probe did not produce any matches
-            probe.finish();
-            statisticsCounter.recordRleProbe();
-            return true;
+        // RLE probe has no join filter, so every build row with the probe join key is a match
+        if (joinPosition >= 0 && !outputSingleMatch && lookupSource.getNextJoinPosition(joinPosition, probe.getPosition(), probe.getPage()) >= 0) {
+            // process probe row by row since there are multiple matches per probe join key
+            return false;
         }
 
-        if (pageBuilder.getPositionCount() == 1) {
+        // Output page is not checked for being full here. It contains at most one build row, or nulls
+        // for an outer join, and the unmodified probe blocks, no matter how many probe rows there are.
+        if (joinPosition >= 0) {
             // repeat probe join key match
+            pageBuilder.appendRow(probe, lookupSource, joinPosition);
             pageBuilder.repeatBuildRow();
-            probe.finish();
-            statisticsCounter.recordRleProbe();
-            return true;
+            joinSourcePositions++;
         }
+        else if (probeOnOuterSide) {
+            // repeat nulls for build side since probe join key did not produce any matches
+            pageBuilder.appendNullForBuild(probe);
+            pageBuilder.repeatBuildRow();
+        }
+        // otherwise skip other probe rows since probe join key did not produce any matches
 
-        // process probe row by row since there are multiple matches per probe join key
-        return false;
+        statisticsCounter.recordProbe(joinSourcePositions);
+        statisticsCounter.recordRleProbe();
+        probe.finish();
+        return true;
     }
 
     /**
