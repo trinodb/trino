@@ -15,7 +15,6 @@ package io.trino.tests.product.suite;
 
 import io.trino.tests.product.TestGroup;
 import io.trino.tests.product.hive.HiveSparkEnvironment;
-import io.trino.tests.product.hive.HiveSparkNoStatsFallbackEnvironment;
 import io.trino.tests.product.suite.SuiteRunner.TestRunResult;
 
 import java.util.ArrayList;
@@ -34,10 +33,6 @@ public final class SuiteHiveSpark
 
         results.add(SuiteRunner.forEnvironment(HiveSparkEnvironment.class)
                 .includeTag(TestGroup.HiveSpark.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(HiveSparkNoStatsFallbackEnvironment.class)
-                .includeTag(TestGroup.HiveSparkNoStatsFallback.class)
                 .run());
 
         SuiteRunner.printSummary(results);

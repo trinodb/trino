@@ -231,11 +231,6 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("hive_spark_no_stats_fallback")
-    @interface HiveSparkNoStatsFallback {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("hive_transactional")
     @interface HiveTransactional {}
 
