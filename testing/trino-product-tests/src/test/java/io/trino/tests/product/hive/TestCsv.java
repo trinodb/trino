@@ -36,7 +36,6 @@ import static java.lang.String.format;
 @ProductTest
 @RequiresEnvironment(HiveStorageFormatsEnvironment.class)
 @TestGroup.StorageFormats
-@TestGroup.HmsOnly
 class TestCsv
 {
     @Test

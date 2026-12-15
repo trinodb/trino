@@ -43,7 +43,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @ProductTest
 @RequiresEnvironment(HiveStorageFormatsEnvironment.class)
 @TestGroup.StorageFormats
-@TestGroup.HmsOnly
 class TestHiveSchema
 {
     // Note: this test is run on various Hive versions. Hive before 3 did not have `sys` schema, but it does not hurt to run the test there too.

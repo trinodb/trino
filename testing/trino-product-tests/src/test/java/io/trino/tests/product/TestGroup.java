@@ -256,11 +256,6 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("hms_only")
-    @interface HmsOnly {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("hdfs_impersonation")
     @interface HdfsImpersonation {}
 
