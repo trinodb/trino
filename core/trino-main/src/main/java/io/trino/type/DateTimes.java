@@ -57,6 +57,7 @@ import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.round;
 import static io.trino.spi.type.Timestamps.roundDiv;
+import static java.lang.Math.addExact;
 import static java.lang.Math.floorMod;
 import static java.lang.Math.min;
 import static java.lang.Math.multiplyExact;
@@ -516,7 +517,7 @@ public final class DateTimes
         }
 
         // scale to micros
-        return multiplyExact(epochSecond, MICROSECONDS_PER_SECOND) + rescale(fractionValue, precision, 6);
+        return addExact(multiplyExact(epochSecond, MICROSECONDS_PER_SECOND), rescale(fractionValue, precision, 6));
     }
 
     private static LongTimestamp parseLongTimestamp(String value)
@@ -754,10 +755,20 @@ public final class DateTimes
         return longTimestamp(dateTime.toEpochSecond(ZoneOffset.UTC), dateTime.getNano() * (long) PICOSECONDS_PER_NANOSECOND);
     }
 
+    /// `epochSecond * MICROSECONDS_PER_SECOND + microsOfSecond`, failing only when the sum overflows.
+    /// In the earliest representable second the product alone is below `Long.MIN_VALUE`.
+    public static long toEpochMicros(long epochSecond, long microsOfSecond)
+    {
+        if (epochSecond < 0) {
+            return addExact(multiplyExact(epochSecond + 1, MICROSECONDS_PER_SECOND), microsOfSecond - MICROSECONDS_PER_SECOND);
+        }
+        return addExact(multiplyExact(epochSecond, MICROSECONDS_PER_SECOND), microsOfSecond);
+    }
+
     public static LongTimestamp longTimestamp(long epochSecond, long fractionInPicos)
     {
         return new LongTimestamp(
-                multiplyExact(epochSecond, MICROSECONDS_PER_SECOND) + fractionInPicos / PICOSECONDS_PER_MICROSECOND,
+                addExact(multiplyExact(epochSecond, MICROSECONDS_PER_SECOND), fractionInPicos / PICOSECONDS_PER_MICROSECOND),
                 (int) (fractionInPicos % PICOSECONDS_PER_MICROSECOND));
     }
 

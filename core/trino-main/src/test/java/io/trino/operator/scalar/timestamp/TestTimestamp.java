@@ -2496,6 +2496,65 @@ public class TestTimestamp
     }
 
     @Test
+    public void testLiteralAtRangeBounds()
+    {
+        assertThat(assertions.expression("TIMESTAMP '294247-01-10 04:00:54.775807'"))
+                .isEqualTo(SqlTimestamp.newInstance(6, Long.MAX_VALUE, 0));
+        assertThat(assertions.expression("TIMESTAMP '294247-01-10 04:00:54.775807999999'"))
+                .isEqualTo(SqlTimestamp.newInstance(12, Long.MAX_VALUE, 999_999));
+
+        assertThatThrownBy(assertions.expression("TIMESTAMP '-290308-12-21 19:59:05.224191'")::evaluate)
+                .hasMessage("line 1:12: '-290308-12-21 19:59:05.224191' is not a valid TIMESTAMP literal");
+        assertThatThrownBy(assertions.expression("TIMESTAMP '-290308-12-21 19:59:05.224191999999'")::evaluate)
+                .hasMessage("line 1:12: '-290308-12-21 19:59:05.224191999999' is not a valid TIMESTAMP literal");
+        assertThatThrownBy(assertions.expression("TIMESTAMP '294247-01-10 04:00:54.775808'")::evaluate)
+                .hasMessage("line 1:12: '294247-01-10 04:00:54.775808' is not a valid TIMESTAMP literal");
+        assertThatThrownBy(assertions.expression("TIMESTAMP '294247-01-10 04:00:54.775808000000'")::evaluate)
+                .hasMessage("line 1:12: '294247-01-10 04:00:54.775808000000' is not a valid TIMESTAMP literal");
+        assertThatThrownBy(assertions.expression("TIMESTAMP '300000-01-01 00:00:00'")::evaluate)
+                .hasMessage("line 1:12: '300000-01-01 00:00:00' is not a valid TIMESTAMP literal");
+    }
+
+    @Test
+    public void testCastFromVarcharAtRangeBounds()
+    {
+        assertThat(assertions.expression("CAST('-290308-12-21 19:59:05.224192' AS TIMESTAMP(6))"))
+                .isEqualTo(SqlTimestamp.newInstance(6, Long.MIN_VALUE, 0));
+        assertThat(assertions.expression("CAST('294247-01-10 04:00:54.775807' AS TIMESTAMP(6))"))
+                .isEqualTo(SqlTimestamp.newInstance(6, Long.MAX_VALUE, 0));
+        assertThat(assertions.expression("CAST('294247-01-10 04:00:54.775807999999' AS TIMESTAMP(12))"))
+                .isEqualTo(SqlTimestamp.newInstance(12, Long.MAX_VALUE, 999_999));
+
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('-290308-12-21 19:59:05.224191' AS TIMESTAMP(6))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: -290308-12-21 19:59:05.224191");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('-290308-12-21 19:59:05.224191' AS TIMESTAMP(12))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: -290308-12-21 19:59:05.224191");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('294247-01-10 04:00:54.775808' AS TIMESTAMP(6))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: 294247-01-10 04:00:54.775808");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('294247-01-10 04:00:54.775808' AS TIMESTAMP(12))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: 294247-01-10 04:00:54.775808");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('+294247-01-10 04:00:54.775808' AS TIMESTAMP(6))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: +294247-01-10 04:00:54.775808");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('+294247-01-10 04:00:54.775808' AS TIMESTAMP(12))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: +294247-01-10 04:00:54.775808");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('294247-01-10 04:00:54.7758075' AS TIMESTAMP(6))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: 294247-01-10 04:00:54.7758075");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('300000-01-01 00:00:00' AS TIMESTAMP(6))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: 300000-01-01 00:00:00");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('300000-01-01 00:00:00' AS TIMESTAMP(12))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: 300000-01-01 00:00:00");
+    }
+
+    @Test
     public void testToIso8601()
     {
         assertThat(assertions.expression("to_iso8601(TIMESTAMP '2020-05-01 12:34:56')"))
