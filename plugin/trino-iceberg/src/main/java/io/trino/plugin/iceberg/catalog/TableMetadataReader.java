@@ -24,6 +24,7 @@ import io.trino.plugin.iceberg.IcebergConfig;
 import io.trino.spi.connector.SchemaTableName;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.StatisticsFile;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.io.FileIO;
@@ -57,12 +58,17 @@ public final class TableMetadataReader
     // about 2 KB, and each field of a schema about 100 bytes. Once a query plans the table, the current snapshot
     // also keeps about 540 bytes for each manifest in its manifest list, and the current schema about 120 bytes
     // for each field in the indexes it builds on first use. The base covers properties, partition specs, sort
-    // orders and the metadata log.
+    // orders and the metadata log. Statistics can outweigh snapshots: a statistics file keeps about 240 bytes, and
+    // each blob it lists, such as the NDV sketch of one column, about 200 bytes. A partition statistics file keeps
+    // about 200 bytes.
     private static final long BASE_RETAINED_BYTES = 20 * 1024;
     private static final long SNAPSHOT_RETAINED_BYTES = 2 * 1024;
     private static final long FIELD_RETAINED_BYTES = 100;
     private static final long INDEXED_FIELD_RETAINED_BYTES = 120;
     private static final long MANIFEST_RETAINED_BYTES = 540;
+    private static final long STATISTICS_FILE_RETAINED_BYTES = 240;
+    private static final long BLOB_RETAINED_BYTES = 200;
+    private static final long PARTITION_STATISTICS_FILE_RETAINED_BYTES = 200;
 
     private static final Cache<CacheKey, TableMetadata> SHARED_CACHE = createCache(SHARED_CACHE_MAX_SIZE, Ticker.systemTicker());
 
@@ -132,6 +138,10 @@ public final class TableMetadataReader
             bytes += FIELD_RETAINED_BYTES * schema.highestFieldId();
         }
         bytes += INDEXED_FIELD_RETAINED_BYTES * metadata.schema().highestFieldId();
+        for (StatisticsFile statisticsFile : metadata.statisticsFiles()) {
+            bytes += STATISTICS_FILE_RETAINED_BYTES + BLOB_RETAINED_BYTES * statisticsFile.blobMetadata().size();
+        }
+        bytes += PARTITION_STATISTICS_FILE_RETAINED_BYTES * metadata.partitionStatisticsFiles().size();
         Snapshot currentSnapshot = metadata.currentSnapshot();
         if (currentSnapshot != null && currentSnapshot.summary() != null) {
             // The Iceberg Java library writes these counts. Without them, the manifest list is not counted.

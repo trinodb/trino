@@ -13,10 +13,14 @@
  */
 package io.trino.plugin.iceberg.catalog;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.testing.TestingTicker;
 import io.trino.plugin.iceberg.IcebergConfig;
 import io.trino.spi.connector.SchemaTableName;
+import org.apache.iceberg.GenericBlobMetadata;
+import org.apache.iceberg.GenericStatisticsFile;
+import org.apache.iceberg.ImmutableGenericPartitionStatisticsFile;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
@@ -167,6 +171,26 @@ final class TestTableMetadataReader
         TableMetadata withoutCounts = withCurrentSnapshot(metadata, 2, "\"manifests-created\": \"invalid\"");
         assertThat(TableMetadataReader.estimatedRetainedBytes(withoutCounts))
                 .isEqualTo(TableMetadataReader.estimatedRetainedBytes(metadata) + 2 * 1024);
+
+        // Each statistics file, each of its blobs, and each partition statistics file
+        Snapshot snapshot = withSnapshot.currentSnapshot();
+        TableMetadata withStatistics = TableMetadata.buildFrom(withSnapshot)
+                .setStatistics(new GenericStatisticsFile(
+                        snapshot.snapshotId(),
+                        "memory:/table/metadata/stats.puffin",
+                        1024,
+                        128,
+                        ImmutableList.of(
+                                new GenericBlobMetadata("apache-datasketches-theta-v1", snapshot.snapshotId(), snapshot.sequenceNumber(), ImmutableList.of(1), ImmutableMap.of("ndv", "10")),
+                                new GenericBlobMetadata("apache-datasketches-theta-v1", snapshot.snapshotId(), snapshot.sequenceNumber(), ImmutableList.of(2), ImmutableMap.of("ndv", "20")))))
+                .setPartitionStatistics(ImmutableGenericPartitionStatisticsFile.builder()
+                        .snapshotId(snapshot.snapshotId())
+                        .path("memory:/table/metadata/partition-stats.parquet")
+                        .fileSizeInBytes(1024)
+                        .build())
+                .build();
+        assertThat(TableMetadataReader.estimatedRetainedBytes(withStatistics))
+                .isEqualTo(TableMetadataReader.estimatedRetainedBytes(withSnapshot) + 240 + 2 * 200 + 200);
     }
 
     private static TableMetadata withCurrentSnapshot(TableMetadata metadata, long snapshotId, String summary)
