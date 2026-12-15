@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.primitives.ImmutableLongArray;
 import io.trino.Session;
+import io.trino.cost.StaticRuntimeInfoProvider;
 import io.trino.execution.scheduler.faulttolerant.OutputStatsEstimator.OutputStatsEstimateResult;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
@@ -34,10 +35,17 @@ import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
+import static io.trino.execution.warnings.WarningCollector.NOOP;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.planner.LogicalPlanner.Stage.OPTIMIZED_AND_VALIDATED;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.adaptivePlan;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.any;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.exchange;
@@ -45,7 +53,9 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.output;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.remoteSource;
+import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.JoinType.INNER;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestAdaptivePlanner
         extends BasePlanTest
@@ -412,6 +422,54 @@ public class TestAdaptivePlanner
                 true);
     }
 
+    @Test
+    public void testPlanNodeIdsAreAllocatedAboveAllFragments()
+    {
+        Session session = Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty("join_distribution_type", "PARTITIONED")
+                .build();
+        RecordAllocatedPlanNodeIdRule rule = new RecordAllocatedPlanNodeIdRule();
+
+        getPlanTester().inTransaction(session, transactionSession -> {
+            Plan plan = getPlanTester().createPlan(
+                    transactionSession,
+                    "SELECT count(*) FROM (SELECT orderkey, count(*) FROM orders GROUP BY orderkey) JOIN lineitem USING (orderkey)",
+                    getPlanTester().getPlanOptimizers(false),
+                    OPTIMIZED_AND_VALIDATED,
+                    NOOP,
+                    createPlanOptimizersStatsCollector());
+            SubPlan subPlan = getPlanTester().createSubPlans(transactionSession, plan, false);
+            Map<PlanFragmentId, PlanFragment> fragments = subPlan.getAllFragments().stream()
+                    .collect(toImmutableMap(PlanFragment::getId, fragment -> fragment));
+            // the source fragment is finished, so its plan nodes are not part of the plan being optimized
+            Map<PlanFragmentId, OutputStatsEstimateResult> runtimeStats = ImmutableMap.of(
+                    new PlanFragmentId("1"), createRuntimeStats(ImmutableLongArray.of(10000L, 10000L, 10000L), 10000));
+            getPlanTester().createAdaptivePlan(
+                    transactionSession,
+                    subPlan,
+                    ImmutableList.of(new IterativeOptimizer(
+                            "TestRecordAllocatedPlanNodeId",
+                            getPlanTester().getPlannerContext(),
+                            new RuleStatsRecorder(),
+                            getPlanTester().getStatsCalculator(),
+                            getPlanTester().getCostCalculator(),
+                            ImmutableSet.of(rule))),
+                    NOOP,
+                    createPlanOptimizersStatsCollector(),
+                    new StaticRuntimeInfoProvider(runtimeStats, fragments));
+
+            int maxPlanNodeId = fragments.values().stream()
+                    .flatMap(fragment -> searchFrom(fragment.getRoot()).findAll().stream())
+                    .mapToInt(node -> Integer.parseInt(node.getId().toString()))
+                    .max()
+                    .orElseThrow();
+            assertThat(rule.allocatedPlanNodeIds)
+                    .isNotEmpty()
+                    .allSatisfy(planNodeId -> assertThat(Integer.parseInt(planNodeId.toString())).isGreaterThan(maxPlanNodeId));
+            return null;
+        });
+    }
+
     private OutputStatsEstimateResult createRuntimeStats(ImmutableLongArray partitionDataSizes, long outputRowCountEstimate)
     {
         return new OutputStatsEstimateResult(partitionDataSizes, outputRowCountEstimate, "FINISHED", true);
@@ -438,6 +496,25 @@ public class TestAdaptivePlanner
             }
             alreadyVisited.add(node.getId());
             return Result.ofPlanNode(node.flipChildren());
+        }
+    }
+
+    private static class RecordAllocatedPlanNodeIdRule
+            implements Rule<AggregationNode>
+    {
+        private final List<PlanNodeId> allocatedPlanNodeIds = new ArrayList<>();
+
+        @Override
+        public Pattern<AggregationNode> getPattern()
+        {
+            return Patterns.aggregation();
+        }
+
+        @Override
+        public Result apply(AggregationNode node, Captures captures, Context context)
+        {
+            allocatedPlanNodeIds.add(context.getIdAllocator().getNextId());
+            return Result.empty();
         }
     }
 }
