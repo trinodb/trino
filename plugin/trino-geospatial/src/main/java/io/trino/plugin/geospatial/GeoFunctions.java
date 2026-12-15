@@ -2171,7 +2171,7 @@ public final class GeoFunctions
             return EMPTY_ARRAY_OF_INTS;
         }
 
-        return spatialPartitions((KdbTree) kdbTree, expandByDistance(envelope, distance));
+        return spatialPartitions((KdbTree) kdbTree, expandByDistance(geometry, distance));
     }
 
     private static Block spatialPartitions(KdbTree kdbTree, Envelope envelope)

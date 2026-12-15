@@ -553,6 +553,24 @@ public class TestSpatialJoins
                         "WHERE ST_Distance(b.geometry, a.geometry) <= 1e-9",
                 "VALUES ('long', 'long'), ('short', 'short'), ('long', 'short')");
 
+        // The infinite vertex leaves the ordinates far larger than the radius out of the bounds of the line
+        String line = "ST_GeometryFromText('LINESTRING (-Infinity -Infinity, -380.2613451072594 -8.33290765081936e-5, 2.899014361901209e-14 -1.000000000004e-9)')";
+        assertQuery(
+                "SELECT ST_Distance(" + line + ", ST_Point(0, 0)) <= 1e-9, ST_Distance(ST_Point(0, 0), " + line + ") <= 1e-9",
+                "VALUES (true, true)");
+        String lines = "(VALUES (" + line + ", 'line'), (ST_Point(0, 5), 'apart'))";
+        String points = "(VALUES (ST_Point(0, 0), 'point'), (ST_Point(500, 5), 'apart'))";
+        assertQuery(
+                session,
+                "SELECT a.name, b.name FROM " + lines + " AS a (geometry, name), " + points + " AS b (geometry, name) " +
+                        "WHERE ST_Distance(a.geometry, b.geometry) <= 1e-9",
+                "VALUES ('line', 'point')");
+        assertQuery(
+                session,
+                "SELECT a.name, b.name FROM " + points + " AS a (geometry, name), " + lines + " AS b (geometry, name) " +
+                        "WHERE ST_Distance(a.geometry, b.geometry) <= 1e-9",
+                "VALUES ('point', 'line')");
+
         // radius expression
         assertQuery(
                 session,

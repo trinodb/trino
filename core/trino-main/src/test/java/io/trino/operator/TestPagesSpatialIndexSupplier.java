@@ -192,6 +192,25 @@ final class TestPagesSpatialIndexSupplier
     }
 
     @Test
+    void testDistanceRoundingWithOrdinatesBehindInfiniteBound()
+    {
+        // The infinite vertex leaves the ordinates far larger than the radius out of the bounds of the line
+        Geometry line = GEOMETRY_FACTORY.createLineString(new Coordinate[] {
+                new Coordinate(Double.NEGATIVE_INFINITY, Double.NEGATIVE_INFINITY),
+                new Coordinate(-380.2613451072594, -8.33290765081936e-5),
+                new Coordinate(2.899014361901209e-14, -1.000000000004e-9),
+        });
+        assertThat(point(0, 0).distance(line)).isLessThanOrEqualTo(1e-9);
+        assertThat(line.distance(point(0, 0))).isLessThanOrEqualTo(1e-9);
+
+        PagesSpatialIndex pointIndex = createSupplier(DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL, OptionalDouble.of(1e-9), newMemoryContext(), point(0, 0)).get();
+        assertThat(pointIndex.findJoinPositions(0, page(line), 0, OptionalInt.empty())).containsExactly(0);
+
+        PagesSpatialIndex lineIndex = createSupplier(DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL, OptionalDouble.of(1e-9), newMemoryContext(), line).get();
+        assertThat(lineIndex.findJoinPositions(0, page(point(0, 0)), 0, OptionalInt.empty())).containsExactly(0);
+    }
+
+    @Test
     void testDistancePointProbeInTwoPartitions()
     {
         Map<Integer, Rectangle> partitions = ImmutableMap.of(
