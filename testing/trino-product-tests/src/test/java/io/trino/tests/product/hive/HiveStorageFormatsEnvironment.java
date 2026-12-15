@@ -99,11 +99,6 @@ public class HiveStorageFormatsEnvironment
                         .withCommonProperties()
                         .withPartitionProcedures()
                         .build())
-                .withCatalog("iceberg", Map.of(
-                        "connector.name", "iceberg",
-                        "hive.metastore.uri", HiveCatalogPropertiesBuilder.hadoopMetastoreUri(),
-                        "fs.hadoop.enabled", "true",
-                        "hive.config.resources", "/etc/trino/hdfs-site.xml"))
                 .withCatalog("tpch", Map.of("connector.name", "tpch"))
                 .build();
         trinoCluster.start();
