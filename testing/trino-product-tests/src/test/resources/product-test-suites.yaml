@@ -41,6 +41,7 @@ smoke-only:
   - resource-group-managers
   - session-property-managers
   - singlestore
+  - teradata-functions
   - thrift
 
 # In the CI matrix order
@@ -49,7 +50,6 @@ suites:
   # PostgreSQL connector requires the geometry type
   SuitePostgresql: [postgresql, geospatial, password-authenticators, spooling-filesystem]
   SuiteSqlServer: [sqlserver]
-  SuiteFunctions: [teradata-functions]
   SuiteTpch: [hive]
   SuiteTpcds: [hive]
   SuiteExasol: [exasol]
