@@ -1916,7 +1916,11 @@ public class LocalExecutionPlanner
                 return createMergeSource(remoteSource, context, OptionalLong.of(node.getCount()));
             }
 
-            PhysicalOperation source = node.getSource().accept(this, context);
+            PhysicalOperation source = switch (node.getSource()) {
+                case FilterNode filterNode -> visitFilter(filterNode, context, OptionalLong.of(node.getCount()));
+                case ProjectNode projectNode -> visitProject(projectNode, context, OptionalLong.of(node.getCount()));
+                default -> node.getSource().accept(this, context);
+            };
 
             OperatorFactory operatorFactory = new LimitOperatorFactory(context.getNextOperatorId(), node.getId(), node.getCount());
             return new PhysicalOperation(operatorFactory, source.getLayout(), source);
@@ -2029,12 +2033,22 @@ public class LocalExecutionPlanner
         @Override
         public PhysicalOperation visitFilter(FilterNode node, LocalExecutionPlanContext context)
         {
+            return visitFilter(node, context, OptionalLong.empty());
+        }
+
+        private PhysicalOperation visitFilter(FilterNode node, LocalExecutionPlanContext context, OptionalLong downstreamLimit)
+        {
             List<Symbol> outputSymbols = node.getOutputSymbols();
-            return visitScanFilterAndProject(context, node.getId(), node.getSource(), Optional.of(node.getPredicate()), Assignments.identity(outputSymbols), outputSymbols);
+            return visitScanFilterAndProject(context, node.getId(), node.getSource(), Optional.of(node.getPredicate()), Assignments.identity(outputSymbols), outputSymbols, downstreamLimit);
         }
 
         @Override
         public PhysicalOperation visitProject(ProjectNode node, LocalExecutionPlanContext context)
+        {
+            return visitProject(node, context, OptionalLong.empty());
+        }
+
+        private PhysicalOperation visitProject(ProjectNode node, LocalExecutionPlanContext context, OptionalLong downstreamLimit)
         {
             PlanNode sourceNode;
             Optional<Expression> filterExpression = Optional.empty();
@@ -2048,7 +2062,7 @@ public class LocalExecutionPlanner
 
             List<Symbol> outputSymbols = node.getOutputSymbols();
 
-            return visitScanFilterAndProject(context, node.getId(), sourceNode, filterExpression, node.getAssignments(), outputSymbols);
+            return visitScanFilterAndProject(context, node.getId(), sourceNode, filterExpression, node.getAssignments(), outputSymbols, downstreamLimit);
         }
 
         // TODO: This should be refactored, so that there's an optimizer that merges scan-filter-project into a single PlanNode
@@ -2058,7 +2072,8 @@ public class LocalExecutionPlanner
                 PlanNode sourceNode,
                 Optional<Expression> filterExpression,
                 Assignments assignments,
-                List<Symbol> outputSymbols)
+                List<Symbol> outputSymbols,
+                OptionalLong downstreamLimit)
         {
             // if source is a table scan we fold it directly into the filter and project
             // otherwise we plan it as a normal operator
@@ -2092,7 +2107,8 @@ public class LocalExecutionPlanner
                         sampleNode.getSource(),
                         filterExpression,
                         assignments,
-                        outputSymbols);
+                        outputSymbols,
+                        downstreamLimit);
             }
             else {
                 // plan source
@@ -2159,6 +2175,7 @@ public class LocalExecutionPlanner
                             getTypes(projections),
                             getFilterAndProjectMinOutputPageSize(session),
                             getFilterAndProjectMinOutputPageRowCount(session),
+                            downstreamLimit,
                             context.getTaskContext().aggregateUserMemoryContext());
 
                     return new PhysicalOperation(operatorFactory, outputMappings);
@@ -2170,7 +2187,8 @@ public class LocalExecutionPlanner
                         () -> pageProcessor.apply(dynamicFilter),
                         getTypes(projections),
                         getFilterAndProjectMinOutputPageSize(session),
-                        getFilterAndProjectMinOutputPageRowCount(session));
+                        getFilterAndProjectMinOutputPageRowCount(session),
+                        downstreamLimit);
 
                 return new PhysicalOperation(operatorFactory, outputMappings, source);
             }

@@ -61,6 +61,7 @@ import org.junit.jupiter.api.parallel.Execution;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
@@ -146,6 +147,7 @@ public class TestScanFilterAndProjectOperator
                 ImmutableList.of(VARCHAR),
                 DataSize.ofBytes(0),
                 0,
+                OptionalLong.empty(),
                 newSimpleAggregatedMemoryContext());
 
         try (SourceOperator operator = factory.createOperator(driverContext)) {
@@ -183,6 +185,7 @@ public class TestScanFilterAndProjectOperator
                 ImmutableList.of(BIGINT),
                 DataSize.ofBytes(0),
                 0,
+                OptionalLong.empty(),
                 newSimpleAggregatedMemoryContext());
 
         SourceOperator operator = factory.createOperator(newDriverContext());
@@ -211,37 +214,7 @@ public class TestScanFilterAndProjectOperator
     public void testPageSourceMergeOutput()
             throws Exception
     {
-        List<Page> input = rowPagesBuilder(BIGINT)
-                .addSequencePage(100, 0)
-                .addSequencePage(100, 0)
-                .addSequencePage(100, 0)
-                .addSequencePage(100, 0)
-                .build();
-
-        Reference col0 = new Reference(BIGINT, "$col_0");
-        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0);
-        Expression filter = call(
-                new TestingFunctionResolution(runner).resolveOperator(EQUAL, ImmutableList.of(BIGINT, BIGINT)),
-                col0,
-                new Constant(BIGINT, 10L));
-        List<Expression> projections = ImmutableList.of(col0);
-        Supplier<PageProcessor> pageProcessor = expressionCompiler.compilePageProcessor(TEST_SESSION, Optional.of(filter), projections, layout);
-
-        ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory factory = new ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory(
-                0,
-                new PlanNodeId("test"),
-                new PlanNodeId("0"),
-                (_, _) -> (_, _, _, _, _, _, memoryContext) -> new FixedPageSource(input, memoryContext),
-                _ -> pageProcessor.get(),
-                TEST_TABLE_HANDLE,
-                Optional.empty(),
-                ImmutableList.of(),
-                DynamicFilter.EMPTY,
-                ImmutableList.of(BIGINT),
-                DataSize.of(64, KILOBYTE),
-                2,
-                newSimpleAggregatedMemoryContext());
-
+        ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory factory = createSelectiveScan(OptionalLong.empty());
         try (SourceOperator operator = factory.createOperator(newDriverContext())) {
             operator.addSplit(new Split(TEST_CATALOG_HANDLE, TestingSplit.createLocalSplit()));
             operator.noMoreSplits();
@@ -258,6 +231,57 @@ public class TestScanFilterAndProjectOperator
 
             assertPageEquals(ImmutableList.of(BIGINT), actual.get(0), expected);
         }
+    }
+
+    @Test
+    public void testFlushAtDownstreamLimit()
+            throws Exception
+    {
+        ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory factory = createSelectiveScan(OptionalLong.of(2));
+        try (SourceOperator operator = factory.createOperator(newDriverContext())) {
+            operator.addSplit(new Split(TEST_CATALOG_HANDLE, TestingSplit.createLocalSplit()));
+            operator.noMoreSplits();
+
+            // Only one row per input page matches. Stop after two of the four pages.
+            Page output = operator.getOutput();
+            assertPageEquals(ImmutableList.of(BIGINT), output, rowPagesBuilder(BIGINT).row(10L).row(10L).buildPage());
+            assertThat(operator.getOperatorContext().getOperatorStats().getPhysicalInputPositions()).isEqualTo(200);
+        }
+    }
+
+    private ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory createSelectiveScan(OptionalLong downstreamLimit)
+    {
+        List<Page> input = rowPagesBuilder(BIGINT)
+                .addSequencePage(100, 0)
+                .addSequencePage(100, 0)
+                .addSequencePage(100, 0)
+                .addSequencePage(100, 0)
+                .build();
+
+        Reference col0 = new Reference(BIGINT, "$col_0");
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0);
+        Expression filter = call(
+                new TestingFunctionResolution(runner).resolveOperator(EQUAL, ImmutableList.of(BIGINT, BIGINT)),
+                col0,
+                new Constant(BIGINT, 10L));
+        List<Expression> projections = ImmutableList.of(col0);
+        Supplier<PageProcessor> pageProcessor = expressionCompiler.compilePageProcessor(TEST_SESSION, Optional.of(filter), projections, layout);
+
+        return new ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                new PlanNodeId("0"),
+                (_, _) -> (_, _, _, _, _, _, memoryContext) -> new FixedPageSource(input, memoryContext),
+                _ -> pageProcessor.get(),
+                TEST_TABLE_HANDLE,
+                Optional.empty(),
+                ImmutableList.of(),
+                DynamicFilter.EMPTY,
+                ImmutableList.of(BIGINT),
+                DataSize.of(64, KILOBYTE),
+                2,
+                downstreamLimit,
+                newSimpleAggregatedMemoryContext());
     }
 
     @Test
@@ -284,6 +308,7 @@ public class TestScanFilterAndProjectOperator
                 ImmutableList.of(BIGINT),
                 DataSize.ofBytes(0),
                 0,
+                OptionalLong.empty(),
                 newSimpleAggregatedMemoryContext());
 
         try (SourceOperator operator = factory.createOperator(driverContext)) {
@@ -322,6 +347,7 @@ public class TestScanFilterAndProjectOperator
                 ImmutableList.of(VARCHAR),
                 DataSize.ofBytes(0),
                 0,
+                OptionalLong.empty(),
                 newSimpleAggregatedMemoryContext());
 
         try (SourceOperator operator = factory.createOperator(driverContext)) {
