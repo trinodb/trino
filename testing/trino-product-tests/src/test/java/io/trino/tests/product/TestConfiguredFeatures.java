@@ -18,6 +18,8 @@ import io.trino.testing.containers.environment.RequiresEnvironment;
 import io.trino.tests.product.suite.SuiteTag;
 import org.junit.jupiter.api.Test;
 
+import static io.trino.testing.TestingNames.randomNameSuffix;
+import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
 import static io.trino.tests.product.ConfiguredFeatures.assertConnectors;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -32,5 +34,22 @@ class TestConfiguredFeatures
     {
         assertThat(env.getConfiguredConnectors()).isNotEmpty();
         assertConnectors(env, env.getConfiguredConnectors());
+    }
+
+    @Test
+    void testBlackHoleConnector(AllConnectorsSmokeEnvironment env)
+    {
+        String tableName = "blackhole.default.nation_" + randomNameSuffix();
+        assertThat(env.executeTrinoUpdate("CREATE TABLE " + tableName + " AS SELECT * FROM tpch.tiny.nation"))
+                .isEqualTo(25);
+        try {
+            assertThat(env.executeTrinoUpdate("INSERT INTO " + tableName + " SELECT * FROM tpch.tiny.nation"))
+                    .isEqualTo(25);
+            assertThat(env.executeTrino("SELECT * FROM " + tableName))
+                    .hasNoRows();
+        }
+        finally {
+            env.executeTrinoUpdate("DROP TABLE " + tableName);
+        }
     }
 }
