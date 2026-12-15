@@ -65,6 +65,7 @@ import io.trino.plugin.hive.procedure.OptimizeTableProcedure;
 import io.trino.plugin.hive.projection.PartitionProjection;
 import io.trino.plugin.hive.security.AccessControlMetadata;
 import io.trino.plugin.hive.statistics.HiveStatisticsProvider;
+import io.trino.plugin.hive.util.HiveBucketing;
 import io.trino.plugin.hive.util.HiveUtil;
 import io.trino.plugin.hive.util.SerdeConstants;
 import io.trino.spi.ErrorType;
@@ -348,8 +349,6 @@ import static io.trino.spi.connector.SaveMode.REPLACE;
 import static io.trino.spi.predicate.TupleDomain.withColumnDomains;
 import static io.trino.spi.statistics.TableStatisticType.ROW_COUNT;
 import static io.trino.spi.type.BigintType.BIGINT;
-import static io.trino.spi.type.DoubleType.DOUBLE;
-import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static java.lang.Boolean.parseBoolean;
@@ -3325,7 +3324,7 @@ public class HiveMetadata
             return Optional.empty();
         }
         if (hiveTablePartitioning.partitioningHandle().getBucketingVersion() == BUCKETING_V2
-                && hiveTablePartitioning.columns().stream().map(HiveColumnHandle::getType).anyMatch(HiveMetadata::hasSignedZeroSensitiveV2Hash)) {
+                && hiveTablePartitioning.columns().stream().map(HiveColumnHandle::getType).anyMatch(HiveBucketing::hasSignedZeroSensitiveV2Hash)) {
             // Hive v2 can store equal values with opposite zero signs in different buckets.
             return Optional.empty();
         }
@@ -3347,15 +3346,6 @@ public class HiveMetadata
             return Optional.empty();
         }
         return Optional.of(hiveTable.withTablePartitioning(Optional.of(newTablePartitioning)));
-    }
-
-    private static boolean hasSignedZeroSensitiveV2Hash(Type type)
-    {
-        if (type instanceof MapType mapType) {
-            // Hive v2 hashes map values using v1.
-            return hasSignedZeroSensitiveV2Hash(mapType.getKeyType());
-        }
-        return type == DOUBLE || type == REAL || type.getTypeParameters().stream().anyMatch(HiveMetadata::hasSignedZeroSensitiveV2Hash);
     }
 
     @Override
