@@ -1,0 +1,52 @@
+{
+    "tableName": "all_datatypes_protobuf",
+    "schemaName": "write_test",
+    "topicName": "all_datatypes_protobuf",
+    "key": {
+        "dataFormat": "protobuf",
+        "dataSchema": "/write_test/all_datatypes_protobuf_key_schema.proto",
+        "fields": [
+            {
+                "name": "kafka_key",
+                "type": "BIGINT",
+                "mapping": "kafka_key"
+            }
+        ]
+    },
+    "message": {
+        "dataFormat": "protobuf",
+        "dataSchema": "/write_test/all_datatypes_protobuf_message_schema.proto",
+        "fields": [
+            {
+                "name": "f_bigint",
+                "type": "BIGINT",
+                "mapping": "f_bigint"
+            },
+            {
+                "name": "f_int",
+                "type": "INTEGER",
+                "mapping": "f_int"
+            },
+            {
+                "name": "f_float",
+                "type": "REAL",
+                "mapping": "f_float"
+            },
+            {
+                "name": "f_double",
+                "type": "DOUBLE",
+                "mapping": "f_double"
+            },
+            {
+                "name": "f_boolean",
+                "type": "BOOLEAN",
+                "mapping": "f_boolean"
+            },
+            {
+                "name": "f_varchar",
+                "type": "VARCHAR",
+                "mapping": "f_varchar"
+            }
+        ]
+    }
+}

@@ -64,16 +64,4 @@ public abstract class KafkaEnvironment
                         KEY_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName(),
                         VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName()));
     }
-
-    /**
-     * Sends raw byte messages to a specific partition of a Kafka topic.
-     */
-    public void sendMessages(String topic, int partition, byte[] key, byte[] value)
-    {
-        getKafka().sendMessages(
-                Stream.of(new ProducerRecord<>(topic, partition, key, value)),
-                Map.of(
-                        KEY_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName(),
-                        VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName()));
-    }
 }
