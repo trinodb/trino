@@ -2259,6 +2259,39 @@ abstract class BaseTestHiveOnDataLake
         assertUpdate("DROP TABLE " + getFullyQualifiedTestTableName(tableName));
     }
 
+    /**
+     * Regression test for <a href="https://github.com/trinodb/trino/issues/16809">#16809</a>
+     */
+    @Test
+    public void testAnalyzeEmptyPartitionWithComplexColumns()
+    {
+        String tableName = "test_analyze_empty_partition_complex" + randomNameSuffix();
+        String testTable = getFullyQualifiedTestTableName(tableName);
+        assertUpdate(
+                """
+                CREATE TABLE %s (
+                  id bigint,
+                  reasons array(integer),
+                  attributes map(varchar, bigint),
+                  payload row(x integer),
+                  dt varchar)
+                WITH (partitioned_by = ARRAY['dt'])
+                """.formatted(testTable));
+        assertUpdate("CALL system.create_empty_partition('%s', '%s', ARRAY['dt'], ARRAY['2023-03-29'])".formatted(HIVE_TEST_SCHEMA, tableName));
+
+        assertUpdate("ANALYZE " + testTable + " WITH (partitions = ARRAY[ARRAY['2023-03-29']])", 0);
+
+        Map<String, Map<String, HiveColumnStatistics>> partitionStatistics = metastoreClient.getPartitionColumnStatistics(
+                HIVE_TEST_SCHEMA,
+                tableName,
+                ImmutableSet.of("dt=2023-03-29"),
+                ImmutableSet.of("id", "reasons", "attributes", "payload"));
+        assertThat(partitionStatistics).isEqualTo(ImmutableMap.of(
+                "dt=2023-03-29", ImmutableMap.of("id", HiveColumnStatistics.createIntegerColumnStatistics(OptionalLong.empty(), OptionalLong.empty(), OptionalLong.of(0), OptionalLong.of(0)))));
+
+        assertUpdate("DROP TABLE " + testTable);
+    }
+
     @Test
     public void testExternalLocationWithTrailingSpace()
     {
