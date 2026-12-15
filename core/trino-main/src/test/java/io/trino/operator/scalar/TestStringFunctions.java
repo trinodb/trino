@@ -2635,6 +2635,10 @@ public class TestStringFunctions
                 .hasType(VARCHAR)
                 .isEqualTo("X#");
 
+        assertThat(assertions.function("from_utf8", "from_hex('58BF')", "0"))
+                .hasType(VARCHAR)
+                .isEqualTo("X\u0000");
+
         assertThat(assertions.function("from_utf8", "from_hex('58BF')", "''"))
                 .hasType(VARCHAR)
                 .isEqualTo("X");
@@ -2650,6 +2654,22 @@ public class TestStringFunctions
 
         assertTrinoExceptionThrownBy(assertions.function("from_utf8", "to_utf8(cast('hello' as char(10)))", "1114112")::evaluate)
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+
+        assertTrinoExceptionThrownBy(assertions.function("from_utf8", "to_utf8('hello')", "-1")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid replacement character");
+
+        assertTrinoExceptionThrownBy(assertions.function("from_utf8", "from_hex('58BF')", "-1")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid replacement character");
+
+        assertTrinoExceptionThrownBy(assertions.function("from_utf8", "from_hex('58BF')", "BIGINT '-4294967231'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid replacement character");
+
+        assertTrinoExceptionThrownBy(assertions.function("from_utf8", "from_hex('58BF')", "BIGINT '-9223372036854775808'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid replacement character");
     }
 
     @Test
