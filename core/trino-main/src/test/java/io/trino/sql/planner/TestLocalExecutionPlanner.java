@@ -16,6 +16,7 @@ package io.trino.sql.planner;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.trino.execution.QueryInfo;
 import io.trino.memory.MemoryPool;
 import io.trino.operator.TaskContext;
 import io.trino.plugin.tpch.TpchPlugin;
@@ -24,6 +25,7 @@ import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.testing.StandaloneQueryRunner;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -48,6 +50,7 @@ import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.PARTITIONED;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
+import static io.trino.testing.assertions.Assert.assertEventually;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.util.Collections.nCopies;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
@@ -68,6 +71,9 @@ public class TestLocalExecutionPlanner
         runner = new StandaloneQueryRunner(TEST_SESSION);
         runner.installPlugin(new TpchPlugin());
         runner.createCatalog("tpch", "tpch", ImmutableMap.of());
+        runner.createCatalog("tpch_small_pages", "tpch", ImmutableMap.of(
+                "tpch.splits-per-node", "1",
+                "tpch.max-rows-per-page", "100"));
     }
 
     @AfterAll
@@ -111,6 +117,29 @@ public class TestLocalExecutionPlanner
             assertThat(providers.get()).isEqualTo(2);
             assertThat(memoryPool.getReservedBytes()).isZero();
         }
+    }
+
+    @Test
+    public void testLimitOverFilterStopsScan()
+    {
+        assertScansPartOfTable("SELECT partkey FROM tpch_small_pages.tiny.lineitem WHERE partkey % 500 = 7 LIMIT 2");
+    }
+
+    @Test
+    public void testLimitOverProjectStopsScan()
+    {
+        assertScansPartOfTable("SELECT orderkey FROM tpch_small_pages.tiny.lineitem WHERE partkey % 500 = 7 LIMIT 2");
+    }
+
+    private void assertScansPartOfTable(String sql)
+    {
+        MaterializedResultWithPlan query = runner.executeWithPlan(TEST_SESSION, sql);
+        assertThat(query.result().getRowCount()).isEqualTo(2);
+        assertEventually(() -> assertThat(runner.getCoordinator().getFullQueryInfo(query.queryId()).isFinalQueryInfo()).isTrue());
+
+        QueryInfo queryInfo = runner.getCoordinator().getFullQueryInfo(query.queryId());
+        // tiny.lineitem has 60,175 rows in a single split.
+        assertThat(queryInfo.getQueryStats().getPhysicalInputPositions()).isPositive().isLessThan(60_175);
     }
 
     @Test
