@@ -30,6 +30,11 @@ optimization applies to `max`, `min` and `approx_distinct` of partition
 keys and other aggregation insensitive to the cardinality of the input,including
 `DISTINCT` aggregates. Using this may speed up some queries significantly.
 
+A global aggregation that contains only `min` and `max` directly over partition keys
+is folded to a single row of constants, without reading the partitions into a
+`VALUES` list first. This requires a single global grouping set and aggregates
+without filters, masks, or ordering.
+
 The main drawback is that it can produce incorrect results, if the connector returns
 partition keys for partitions that have no rows. In particular, the Hive connector
 can return empty partitions, if they were created by other systems. Trino cannot
