@@ -14,13 +14,9 @@
 package io.trino.tests.product.suite;
 
 import io.trino.tests.product.TestGroup;
-import io.trino.tests.product.hive.HiveHdfsImpersonationEnvironment;
 import io.trino.tests.product.hive.HiveImpersonationEnvironment;
-import io.trino.tests.product.hive.HiveKerberosCrossRealmHdfsImpersonationEnvironment;
-import io.trino.tests.product.hive.HiveKerberosHdfsImpersonationEnvironment;
 import io.trino.tests.product.hive.HiveKerberosHdfsImpersonationWithWireEncryptionEnvironment;
-import io.trino.tests.product.hive.HiveKerberosImpersonationCredentialCacheEnvironment;
-import io.trino.tests.product.hive.HiveKerberosImpersonationEnvironment;
+import io.trino.tests.product.hive.HiveKerberosMultiImpersonationEnvironment;
 import io.trino.tests.product.suite.SuiteRunner.TestRunResult;
 
 import java.util.ArrayList;
@@ -37,31 +33,15 @@ public final class SuiteHdfsImpersonation
 
         List<TestRunResult> results = new ArrayList<>();
 
-        results.add(SuiteRunner.forEnvironment(HiveHdfsImpersonationEnvironment.class)
-                .includeTag(TestGroup.HdfsImpersonation.class)
-                .run());
-
         results.add(SuiteRunner.forEnvironment(HiveImpersonationEnvironment.class)
                 .includeTag(TestGroup.HdfsImpersonation.class)
                 .run());
 
-        results.add(SuiteRunner.forEnvironment(HiveKerberosHdfsImpersonationEnvironment.class)
-                .includeTag(TestGroup.HdfsImpersonation.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(HiveKerberosImpersonationEnvironment.class)
-                .includeTag(TestGroup.HdfsImpersonation.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(HiveKerberosImpersonationCredentialCacheEnvironment.class)
+        results.add(SuiteRunner.forEnvironment(HiveKerberosMultiImpersonationEnvironment.class)
                 .includeTag(TestGroup.HdfsImpersonation.class)
                 .run());
 
         results.add(SuiteRunner.forEnvironment(HiveKerberosHdfsImpersonationWithWireEncryptionEnvironment.class)
-                .includeTag(TestGroup.HdfsImpersonation.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(HiveKerberosCrossRealmHdfsImpersonationEnvironment.class)
                 .includeTag(TestGroup.HdfsImpersonation.class)
                 .run());
 

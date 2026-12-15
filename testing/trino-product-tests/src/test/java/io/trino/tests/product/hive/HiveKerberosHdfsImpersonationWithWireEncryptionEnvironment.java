@@ -13,12 +13,17 @@
  */
 package io.trino.tests.product.hive;
 
-import java.util.HashMap;
 import java.util.Map;
 
 public class HiveKerberosHdfsImpersonationWithWireEncryptionEnvironment
-        extends HiveKerberosHdfsImpersonationEnvironment
+        extends HiveKerberosEnvironment
 {
+    @Override
+    protected boolean isHdfsImpersonationEnabled()
+    {
+        return true;
+    }
+
     @Override
     protected Map<String, String> getCoreSiteProperties()
     {
@@ -42,8 +47,9 @@ public class HiveKerberosHdfsImpersonationWithWireEncryptionEnvironment
     @Override
     protected Map<String, String> getAdditionalCatalogProperties()
     {
-        Map<String, String> properties = new HashMap<>(super.getAdditionalCatalogProperties());
-        properties.put("hive.hdfs.wire-encryption.enabled", "true");
-        return Map.copyOf(properties);
+        return Map.of(
+                "hive.security", "sql-standard",
+                "hive.non-managed-table-writes-enabled", "true",
+                "hive.hdfs.wire-encryption.enabled", "true");
     }
 }
