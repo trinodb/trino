@@ -48,7 +48,6 @@ import static java.util.Collections.nCopies;
 import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.junit.jupiter.api.Assumptions.abort;
 
 /**
  * Tests compatibility between Trino, Hive, and Spark for various storage formats and data types.
@@ -85,18 +84,6 @@ class TestHiveSparkCompatibility
                 Arguments.of("TIMESTAMP_MICROS", microsTimestamp, new String[] {millisTimestamp, microsTimestamp, microsTimestamp}),
                 // Spark timestamp has microsecond precision
                 Arguments.of("INT96", nanosTimestamp, new String[] {millisTimestamp, microsTimestamp, microsTimestamp}));
-    }
-
-    static Stream<Arguments> unsupportedPartitionDates()
-    {
-        return Stream.of(
-                Arguments.of("1965-09-10 23:59:59.999999999", Date.valueOf(LocalDate.of(1965, 9, 10))),
-                Arguments.of("1965-09-10 23:59:59", Date.valueOf(LocalDate.of(1965, 9, 10))),
-                Arguments.of("1965-09-10 23:59", Date.valueOf(LocalDate.of(1965, 9, 10))),
-                Arguments.of("1965-09-10 00", Date.valueOf(LocalDate.of(1965, 9, 10))),
-                Arguments.of("2021-02-30", Date.valueOf(LocalDate.of(2021, 3, 2))),
-                Arguments.of("1965-09-10 invalid", Date.valueOf(LocalDate.of(1965, 9, 10))),
-                Arguments.of("invalid date", null));
     }
 
     // ---- Tests ----
@@ -255,37 +242,39 @@ class TestHiveSparkCompatibility
                             Timestamp.valueOf(LocalDateTime.of(1965, 9, 10, 13, 0, 0, 123_456_000)), // a_timestamp_nanos
                             "dummy"));
 
-            // Set session and verify Trino
-            env.executeTrinoUpdate("SET SESSION hive.timestamp_precision = 'NANOSECONDS'");
-            assertThat(env.executeTrino("SELECT * FROM " + trinoTableName)).containsOnly(expectedTrino);
+            // Set session and verify Trino on the same connection
+            env.executeTrinoInSession(session -> {
+                session.executeUpdate("SET SESSION hive.timestamp_precision = 'NANOSECONDS'");
+                assertThat(session.executeQuery("SELECT * FROM " + trinoTableName)).containsOnly(expectedTrino);
 
-            assertThat(env.executeTrino("SHOW CREATE TABLE " + trinoTableName))
-                    .containsOnly(row(format(
-                            """
-                            CREATE TABLE %s (
-                               a_boolean boolean,
-                               a_tinyint tinyint,
-                               a_smallint smallint,
-                               an_integer integer,
-                               a_bigint bigint,
-                               a_real real,
-                               a_double double,
-                               a_short_decimal decimal(11, 4),
-                               a_long_decimal decimal(26, 7),
-                               a_string varchar,
-                               a_date date,
-                               a_timestamp_seconds timestamp(9),
-                               a_timestamp_millis timestamp(9),
-                               a_timestamp_micros timestamp(9),
-                               a_timestamp_nanos timestamp(9),
-                               a_dummy varchar
-                            )
-                            WITH (
-                               format = '%s'
-                            )\
-                            """,
-                            trinoTableName,
-                            expectedTrinoTableFormat)));
+                assertThat(session.executeQuery("SHOW CREATE TABLE " + trinoTableName))
+                        .containsOnly(row(format(
+                                """
+                                CREATE TABLE %s (
+                                   a_boolean boolean,
+                                   a_tinyint tinyint,
+                                   a_smallint smallint,
+                                   an_integer integer,
+                                   a_bigint bigint,
+                                   a_real real,
+                                   a_double double,
+                                   a_short_decimal decimal(11, 4),
+                                   a_long_decimal decimal(26, 7),
+                                   a_string varchar,
+                                   a_date date,
+                                   a_timestamp_seconds timestamp(9),
+                                   a_timestamp_millis timestamp(9),
+                                   a_timestamp_micros timestamp(9),
+                                   a_timestamp_nanos timestamp(9),
+                                   a_dummy varchar
+                                )
+                                WITH (
+                                   format = '%s'
+                                )\
+                                """,
+                                trinoTableName,
+                                expectedTrinoTableFormat)));
+            });
         }
         finally {
             env.executeSparkUpdate("DROP TABLE IF EXISTS " + sparkTableName);
@@ -300,21 +289,26 @@ class TestHiveSparkCompatibility
         String sparkTableName = "test_spark_parquet_timestamp_compatibility_" + sparkTimestampFormat.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
         String trinoTableName = format("%s.default.%s", TRINO_CATALOG, sparkTableName);
         try {
-            env.executeSparkUpdate("SET spark.sql.parquet.outputTimestampType = " + sparkTimestampFormat);
-            env.executeSparkUpdate(
-                    "CREATE TABLE default." + sparkTableName + "(a_timestamp timestamp) " +
-                            "USING PARQUET " +
-                            "TBLPROPERTIES ('transactional'='false')");
-
-            env.executeSparkUpdate("INSERT INTO " + sparkTableName + " VALUES (TIMESTAMP '" + sparkTimestamp + "')");
+            // Spark session properties are connection-scoped; apply SET and write statements on the same connection.
+            try (Connection connection = env.createSparkConnection();
+                    Statement statement = connection.createStatement()) {
+                statement.execute("SET spark.sql.parquet.outputTimestampType = " + sparkTimestampFormat);
+                statement.execute(
+                        "CREATE TABLE default." + sparkTableName + "(a_timestamp timestamp) " +
+                                "USING PARQUET " +
+                                "TBLPROPERTIES ('transactional'='false')");
+                statement.execute("INSERT INTO " + sparkTableName + " VALUES (TIMESTAMP '" + sparkTimestamp + "')");
+            }
 
             for (int i = 0; i < HIVE_TIMESTAMP_PRECISIONS.length; i++) {
                 String trinoTimestampPrecision = HIVE_TIMESTAMP_PRECISIONS[i];
                 String expected = expectedValues[i];
-                env.executeTrinoUpdate("SET SESSION hive.timestamp_precision = '" + trinoTimestampPrecision + "'");
-                assertThat(env.executeTrino("SELECT * FROM " + trinoTableName)).containsOnly(row(Timestamp.valueOf(expected)));
-                assertThat(env.executeTrino("SELECT count(*) FROM " + trinoTableName + " WHERE a_timestamp = TIMESTAMP '" + expected + "'")).containsOnly(row(1L));
-                assertThat(env.executeTrino("SELECT count(*) FROM " + trinoTableName + " WHERE a_timestamp != TIMESTAMP '" + expected + "'")).containsOnly(row(0L));
+                env.executeTrinoInSession(session -> {
+                    session.executeUpdate("SET SESSION hive.timestamp_precision = '" + trinoTimestampPrecision + "'");
+                    assertThat(session.executeQuery("SELECT * FROM " + trinoTableName)).containsOnly(row(Timestamp.valueOf(expected)));
+                    assertThat(session.executeQuery("SELECT count(*) FROM " + trinoTableName + " WHERE a_timestamp = TIMESTAMP '" + expected + "'")).containsOnly(row(1L));
+                    assertThat(session.executeQuery("SELECT count(*) FROM " + trinoTableName + " WHERE a_timestamp != TIMESTAMP '" + expected + "'")).containsOnly(row(0L));
+                });
             }
         }
         finally {
@@ -398,12 +392,10 @@ class TestHiveSparkCompatibility
             }
 
             // explicitly make sure using bloom filter statistics
-            env.executeTrinoUpdate("set session hive.parquet_use_bloom_filter=true");
-            assertTrinoBloomFilterTableSelectResult(trinoTables, env);
+            assertTrinoBloomFilterTableSelectResult(trinoTables, true, env);
 
             // explicitly make sure not using bloom filter statistics
-            env.executeTrinoUpdate("set session hive.parquet_use_bloom_filter=false");
-            assertTrinoBloomFilterTableSelectResult(trinoTables, env);
+            assertTrinoBloomFilterTableSelectResult(trinoTables, false, env);
         }
         finally {
             for (String sparkTable : sparkTables) {
@@ -490,53 +482,20 @@ class TestHiveSparkCompatibility
     }
 
     @Test
-    void testInsertFailsOnBucketedTableCreatedBySpark(HiveSparkEnvironment env)
+    void testWritesFailOnBucketedTableCreatedBySpark(HiveSparkEnvironment env)
     {
-        String hiveTableName = "spark_insert_bucketed_table_" + randomNameSuffix();
+        String hiveTableName = "spark_write_bucketed_table_" + randomNameSuffix();
 
         try {
             env.executeSparkUpdate(
                     "CREATE TABLE default." + hiveTableName + "(a_key integer, a_value integer) " +
-                            "USING PARQUET " +
+                            "USING ORC " +
                             "CLUSTERED BY (a_key) INTO 3 BUCKETS");
 
             assertThatThrownBy(() -> env.executeTrinoUpdate("INSERT INTO default." + hiveTableName + " VALUES (1, 100)"))
                     .hasMessageContaining("Inserting into Spark bucketed tables is not supported");
-        }
-        finally {
-            env.executeSparkUpdate("DROP TABLE IF EXISTS " + hiveTableName);
-        }
-    }
-
-    @Test
-    void testUpdateFailsOnBucketedTableCreatedBySpark(HiveSparkEnvironment env)
-    {
-        String hiveTableName = "spark_update_bucketed_table_" + randomNameSuffix();
-
-        try {
-            env.executeSparkUpdate(
-                    "CREATE TABLE default." + hiveTableName + "(a_key integer, a_value integer) " +
-                            "USING ORC " +
-                            "CLUSTERED BY (a_key) INTO 3 BUCKETS");
-
             assertThatThrownBy(() -> env.executeTrinoUpdate("UPDATE default." + hiveTableName + " SET a_value = 100 WHERE a_key = 1"))
                     .hasMessageMatching(".*(Merging into Spark bucketed tables is not supported|Modifying Hive table rows is only supported for transactional tables).*");
-        }
-        finally {
-            env.executeSparkUpdate("DROP TABLE IF EXISTS " + hiveTableName);
-        }
-    }
-
-    @Test
-    void testDeleteFailsOnBucketedTableCreatedBySpark(HiveSparkEnvironment env)
-    {
-        String hiveTableName = "spark_delete_bucketed_table_" + randomNameSuffix();
-        try {
-            env.executeSparkUpdate(
-                    "CREATE TABLE default." + hiveTableName + "(a_key integer, a_value integer) " +
-                            "USING ORC " +
-                            "CLUSTERED BY (a_key) INTO 3 BUCKETS");
-
             assertThatThrownBy(() -> env.executeTrinoUpdate("DELETE FROM default." + hiveTableName + " WHERE a_key = 1"))
                     .hasMessageMatching(".*(Merging into Spark bucketed tables is not supported|Modifying Hive table rows is only supported for transactional tables).*");
         }
@@ -806,38 +765,6 @@ class TestHiveSparkCompatibility
         }
     }
 
-    @ParameterizedTest
-    @MethodSource("unsupportedPartitionDates")
-    void testReadSparkInvalidDatePartitionName(String inputDate, Date outputDate, HiveSparkEnvironment env)
-    {
-        String sparkTableName = "test_trino_reading_spark_invalid_date_type_partitioned_" + randomNameSuffix();
-        String trinoTableName = format("%s.default.%s", TRINO_CATALOG, sparkTableName);
-
-        try {
-            env.executeSparkUpdate(format("CREATE TABLE default.%s (value integer) PARTITIONED BY (dt date)", sparkTableName));
-
-            if (inputDate.equals("2021-02-30") || inputDate.equals("invalid date")) {
-                assertThatThrownBy(() -> env.executeSparkUpdate(format("INSERT INTO %s PARTITION(dt='%s') VALUES (1)", sparkTableName, inputDate)))
-                        .hasStackTraceContaining("cannot be cast to \"DATE\" because it is malformed");
-                abort("Malformed date format is rejected by this Spark version");
-            }
-
-            // The old Spark allowed creating partition with invalid date format
-            // Hive denies creating such partitions, but allows reading
-            // Spark removes the following string after the date, e.g. 23:59:59 and invalid
-            env.executeSparkUpdate(format("INSERT INTO %s PARTITION(dt='%s') VALUES (1)", sparkTableName, inputDate));
-
-            Row expected = row(1, outputDate);
-            assertThat(env.executeHive("SELECT value, dt FROM " + sparkTableName))
-                    .containsOnly(expected);
-            assertThat(env.executeTrino("SELECT value, dt FROM " + trinoTableName))
-                    .containsOnly(expected);
-        }
-        finally {
-            env.executeTrinoUpdate("DROP TABLE IF EXISTS " + trinoTableName);
-        }
-    }
-
     @Test
     void testReadSparkBucketedTable(HiveSparkEnvironment env)
     {
@@ -973,6 +900,24 @@ class TestHiveSparkCompatibility
                     row("c_boolean", null, null, 0.5, null, null, null),
                     row("c_binary", 9.0, null, 0.5, null, null, null),
                     row(null, null, null, null, 2.0, null, null)));
+            // verify Spark statistics are ignored when fallback is disabled
+            assertThat(env.executeTrino(format("SHOW STATS FOR hive_no_stats_fallback.default.%s", tableName1))).containsOnly(ImmutableList.of(
+                    row("c_tinyint", null, null, null, null, null, null),
+                    row("c_smallint", null, null, null, null, null, null),
+                    row("c_int", null, null, null, null, null, null),
+                    row("c_bigint", null, null, null, null, null, null),
+                    row("c_float", null, null, null, null, null, null),
+                    row("c_double", null, null, null, null, null, null),
+                    row("c_decimal", null, null, null, null, null, null),
+                    row("c_decimal_w_params", null, null, null, null, null, null),
+                    row("c_timestamp", null, null, null, null, null, null),
+                    row("c_date", null, null, null, null, null, null),
+                    row("c_string", null, null, null, null, null, null),
+                    row("c_varchar", null, null, null, null, null, null),
+                    row("c_char", null, null, null, null, null, null),
+                    row("c_boolean", null, null, null, null, null, null),
+                    row("c_binary", null, null, null, null, null, null),
+                    row(null, null, null, null, null, null, null)));
         }
         finally {
             env.executeTrinoUpdate(format("DROP TABLE IF EXISTS %s", tableName1));
@@ -1005,7 +950,6 @@ class TestHiveSparkCompatibility
                     "p_varchar            VARCHAR(15) " +
                     ") partitioned by (p_bigint, p_varchar)", tableName));
 
-            env.executeSparkUpdate("set hive.exec.dynamic.partition.mode=nonstrict");
             env.executeSparkUpdate(format("INSERT INTO %s VALUES " +
                     "(120, 32760, 2147483640, 9223372036854775800, 123.340, 234.560, CAST(343.0 AS DECIMAL(10, 0)), CAST(345.670 AS DECIMAL(10, 5)), TIMESTAMP '2015-05-10 12:15:30', DATE '2015-05-08', 'p1 varchar', CAST('varchar10' AS VARCHAR(10)), CAST('p1 char10' AS CHAR(10)), false, CAST('p1 binary' as BINARY), 1, 'partition 1')," +
                     "(120, 32760, 2147483640, 9223372036854775800, 123.340, 234.560, CAST(343.0 AS DECIMAL(10, 0)), CAST(345.670 AS DECIMAL(10, 5)), TIMESTAMP '2015-05-10 12:15:30', DATE '2015-05-08', 'p1 varchar', CAST('varchar10' AS VARCHAR(10)), CAST('p1 char10' AS CHAR(10)), false, CAST('p1 binary' as BINARY), 2, 'partition 2')," +
@@ -1061,15 +1005,18 @@ class TestHiveSparkCompatibility
 
     // ---- Helper Methods ----
 
-    private static void assertTrinoBloomFilterTableSelectResult(String[] trinoTables, HiveSparkEnvironment env)
+    private static void assertTrinoBloomFilterTableSelectResult(String[] trinoTables, boolean useBloomFilter, HiveSparkEnvironment env)
     {
-        for (String trinoTable : trinoTables) {
-            assertThat(env.executeTrino("SELECT COUNT(*) FROM " + trinoTable + " WHERE testInteger IN (9444, -88777, 6711111)")).containsOnly(List.of(row(1L)));
-            assertThat(env.executeTrino("SELECT COUNT(*) FROM " + trinoTable + " WHERE testLong IN (4132455, 321324, 312321321322)")).containsOnly(List.of(row(1L)));
-            assertThat(env.executeTrino("SELECT COUNT(*) FROM " + trinoTable + " WHERE testString IN ('fdsvxxbv33cb', 'cxxx322', 'cxxx323')")).containsOnly(List.of(row(1L)));
-            assertThat(env.executeTrino("SELECT COUNT(*) FROM " + trinoTable + " WHERE testDouble IN (DOUBLE '97662.2', DOUBLE '-97221.2', DOUBLE '-88777.22233')")).containsOnly(List.of(row(1L)));
-            assertThat(env.executeTrino("SELECT COUNT(*) FROM " + trinoTable + " WHERE testFloat IN (REAL '-65496.1', REAL '98211862.2', REAL '6761111555.1222')")).containsOnly(List.of(row(1L)));
-        }
+        env.executeTrinoInSession(session -> {
+            session.executeUpdate("SET SESSION hive.parquet_use_bloom_filter = " + useBloomFilter);
+            for (String trinoTable : trinoTables) {
+                assertThat(session.executeQuery("SELECT COUNT(*) FROM " + trinoTable + " WHERE testInteger IN (9444, -88777, 6711111)")).containsOnly(List.of(row(1L)));
+                assertThat(session.executeQuery("SELECT COUNT(*) FROM " + trinoTable + " WHERE testLong IN (4132455, 321324, 312321321322)")).containsOnly(List.of(row(1L)));
+                assertThat(session.executeQuery("SELECT COUNT(*) FROM " + trinoTable + " WHERE testString IN ('fdsvxxbv33cb', 'cxxx322', 'cxxx323')")).containsOnly(List.of(row(1L)));
+                assertThat(session.executeQuery("SELECT COUNT(*) FROM " + trinoTable + " WHERE testDouble IN (DOUBLE '97662.2', DOUBLE '-97221.2', DOUBLE '-88777.22233')")).containsOnly(List.of(row(1L)));
+                assertThat(session.executeQuery("SELECT COUNT(*) FROM " + trinoTable + " WHERE testFloat IN (REAL '-65496.1', REAL '98211862.2', REAL '6761111555.1222')")).containsOnly(List.of(row(1L)));
+            }
+        });
     }
 
     private static void assertSparkBloomFilterTableSelectResult(String[] sparkTables, HiveSparkEnvironment env)

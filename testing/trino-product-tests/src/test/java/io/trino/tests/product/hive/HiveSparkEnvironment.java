@@ -45,7 +45,7 @@ import static io.trino.tests.product.hive.HiveCatalogPropertiesBuilder.hiveCatal
  * <p>
  * Catalog configuration:
  * <ul>
- *   <li>Trino uses "hive" catalog</li>
+ *   <li>Trino configures {@code hive} (default) and {@code hive_no_stats_fallback} (with Spark statistics fallback disabled)</li>
  *   <li>Spark and Hive both share the same Hive Metastore</li>
  *   <li>All three engines share the same metastore, enabling cross-engine table access</li>
  * </ul>
@@ -98,7 +98,7 @@ public class HiveSparkEnvironment
         spark.dependsOn(hadoop);
         spark.start();
 
-        // Start Trino with Hive connector
+        // Start Trino with Hive connectors (default and with Spark statistics fallback disabled)
         trino = TrinoProductTestContainer.builder()
                 .withNetwork(network)
                 .withHdfsConfiguration(hadoop.getHdfsClientSiteXml())
@@ -106,6 +106,10 @@ public class HiveSparkEnvironment
                         .withHadoopFileSystem()
                         .withCommonProperties()
                         .withPartitionProcedures()
+                        .build())
+                .withCatalog("hive_no_stats_fallback", hiveCatalog(HiveCatalogPropertiesBuilder.hadoopMetastoreUri())
+                        .withHadoopFileSystem()
+                        .put("hive.metastore.thrift.use-spark-table-statistics-fallback", "false")
                         .build())
                 .withCatalog("tpch", Map.of("connector.name", "tpch"))
                 .build();
