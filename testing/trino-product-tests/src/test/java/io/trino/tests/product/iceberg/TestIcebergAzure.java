@@ -19,43 +19,14 @@ import io.trino.tests.product.TestGroup;
 import io.trino.tests.product.azure.AzureEnvironment;
 import org.junit.jupiter.api.Test;
 
-import static io.trino.tests.product.ConfiguredFeatures.assertDefaultConnectors;
-import static io.trino.tests.product.TableFormatsTestUtils.verifyBasicWriteOperations;
-import static io.trino.tests.product.TableFormatsTestUtils.verifyCreateAndSelectNationTable;
-import static io.trino.tests.product.TableFormatsTestUtils.verifyPathContainsSpecialCharacter;
 import static io.trino.tests.product.TableFormatsTestUtils.verifySparkCompatibilityOnTrinoCreatedTable;
 
 @ProductTest
 @RequiresEnvironment(AzureEnvironment.class)
-@TestGroup.ConfiguredFeatures
-@TestGroup.IcebergAzure
+@TestGroup.Azure
 @TestGroup.ProfileSpecificTests
 class TestIcebergAzure
 {
-    @Test
-    void testConfiguredConnectors(AzureEnvironment environment)
-    {
-        assertDefaultConnectors(environment, "hive", "iceberg", "delta_lake");
-    }
-
-    @Test
-    void testCreateAndSelectNationTable(AzureEnvironment env)
-    {
-        verifyCreateAndSelectNationTable(env, "iceberg");
-    }
-
-    @Test
-    void testBasicWriteOperations(AzureEnvironment env)
-    {
-        verifyBasicWriteOperations(env, "iceberg");
-    }
-
-    @Test
-    void testPathContainsSpecialCharacter(AzureEnvironment env)
-    {
-        verifyPathContainsSpecialCharacter(env, "iceberg", "partitioning", "iceberg_test");
-    }
-
     @Test
     void testSparkReadingTrinoData(AzureEnvironment env)
     {

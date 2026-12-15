@@ -82,10 +82,7 @@ public class AzureEnvironment
     private SparkIcebergContainer spark;
     private MultiNodeTrinoCluster trinoCluster;
 
-    private String schemaName;
     private String schemaLocation;
-    private String abfsContainer;
-    private String abfsAccount;
 
     @Override
     public void start()
@@ -95,10 +92,10 @@ public class AzureEnvironment
             return;
         }
 
-        abfsContainer = requireEnv("ABFS_CONTAINER");
-        abfsAccount = requireEnv("ABFS_ACCOUNT");
+        String abfsContainer = requireEnv("ABFS_CONTAINER");
+        String abfsAccount = requireEnv("ABFS_ACCOUNT");
         String abfsAccessKey = requireEnv("ABFS_ACCESS_KEY");
-        schemaName = "test_" + UUID.randomUUID().toString().replace("-", "");
+        String schemaName = "test_" + UUID.randomUUID().toString().replace("-", "");
         schemaLocation = format("%s://%s@%s.%s/%s", AZURE_URI_SCHEME, abfsContainer, abfsAccount, AZURE_ENDPOINT, schemaName);
 
         network = Network.newNetwork();
@@ -174,11 +171,6 @@ public class AzureEnvironment
         return schemaLocation;
     }
 
-    public String getSchemaName()
-    {
-        return schemaName;
-    }
-
     public Connection createHiveConnection()
             throws SQLException
     {
@@ -217,23 +209,6 @@ public class AzureEnvironment
         }
         catch (SQLException e) {
             throw new RuntimeException("Failed to execute Hive command: " + sql, e);
-        }
-    }
-
-    public void executeHadoopFsCommand(String command)
-    {
-        try {
-            ExecResult result = hadoop.execInContainer("bash", "-lc", command);
-            if (result.getExitCode() != 0) {
-                throw new RuntimeException("Hadoop fs command failed: " + command + "\nstdout: " + result.getStdout() + "\nstderr: " + result.getStderr());
-            }
-        }
-        catch (IOException e) {
-            throw new UncheckedIOException("Failed to execute Hadoop fs command: " + command, e);
-        }
-        catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException("Interrupted while executing Hadoop fs command: " + command, e);
         }
     }
 
