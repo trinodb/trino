@@ -710,7 +710,8 @@ multiple non-zero SRIDs, only probes with SRID `0` are allowed.
 :::{function} spatial_partitioning(Geometry) -> varchar
 Returns a serialized KDB tree partitioning for the input geometries. The
 one-argument form is rewritten internally to
-`spatial_partitioning(geometry, 100)`.
+`spatial_partitioning(geometry, 100)`. Empty geometries and geometries whose
+envelope has a `NaN` bound are ignored.
 :::
 
 :::{function} spatial_partitioning(Geometry, partition_count) -> varchar

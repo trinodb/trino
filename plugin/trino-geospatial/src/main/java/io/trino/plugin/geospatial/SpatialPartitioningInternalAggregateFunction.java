@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 
+import static io.trino.geospatial.GeometryUtils.hasNaNBound;
 import static io.trino.geospatial.KdbTree.buildKdbTree;
 import static io.trino.plugin.geospatial.SpatialPartitioningAggregateFunction.NAME;
 import static io.trino.spi.type.StandardTypes.INTEGER;
@@ -46,7 +47,8 @@ public final class SpatialPartitioningInternalAggregateFunction
     public static void input(SpatialPartitioningState state, @SqlType(StandardTypes.GEOMETRY) Geometry geometry, @SqlType(INTEGER) long partitionCount)
     {
         Envelope envelope = geometry.getEnvelopeInternal();
-        if (envelope.isNull()) {
+        // spatial_partitions treats a NaN bound as covering the whole axis, so the tree needs no sample for it
+        if (envelope.isNull() || hasNaNBound(envelope)) {
             return;
         }
 

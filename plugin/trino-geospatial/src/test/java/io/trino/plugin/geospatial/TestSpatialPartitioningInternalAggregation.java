@@ -36,6 +36,7 @@ import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.GeometryFactory;
+import org.locationtech.jts.geom.LineString;
 import org.locationtech.jts.geom.Point;
 
 import java.util.List;
@@ -110,7 +111,46 @@ public class TestSpatialPartitioningInternalAggregation
         assertThat(aggregation).isEqualTo(expectedValue.toStringUtf8());
     }
 
-    private String aggregate(TestingAggregationFunction function, List<Point> geometries, int partitionCount)
+    @Test
+    public void testSkipsNaNEnvelopeBounds()
+    {
+        QueryRunner runner = new StandaloneQueryRunner(testSessionBuilder().build());
+        runner.installPlugin(new GeoPlugin());
+
+        TestingAggregationFunction function = new TestingFunctionResolution(runner)
+                .getAggregateFunction("spatial_partitioning", fromTypes(GEOMETRY, INTEGER));
+
+        LineString nanFirstX = lineString(new Coordinate(Double.NaN, 0), new Coordinate(12, 0), new Coordinate(18, 0));
+        LineString nanFirstY = lineString(new Coordinate(0, Double.NaN), new Coordinate(12, 0), new Coordinate(18, 0));
+        LineString nanMiddleVertex = lineString(new Coordinate(12, 0), new Coordinate(Double.NaN, 0), new Coordinate(18, 20));
+        List<Geometry> geometries = ImmutableList.of(
+                nanFirstX,
+                point(0, 0),
+                point(Double.POSITIVE_INFINITY, 0),
+                point(10, 5),
+                point(0, Double.NEGATIVE_INFINITY),
+                point(5, 10),
+                nanFirstY,
+                nanMiddleVertex);
+
+        Rectangle expectedExtent = new Rectangle(0, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, Math.nextUp(20.0));
+        List<Geometry> expectedSamples = ImmutableList.of(
+                point(0, 0),
+                point(Double.POSITIVE_INFINITY, 0),
+                point(10, 5),
+                point(0, Double.NEGATIVE_INFINITY),
+                point(5, 10),
+                nanMiddleVertex);
+        Slice expectedValue = getSpatialPartitioning(expectedExtent, expectedSamples, 2);
+        assertThat(aggregate(function, geometries, 2)).isEqualTo(expectedValue.toStringUtf8());
+        assertThat(groupedAggregate(function, geometries, 2)).isEqualTo(expectedValue.toStringUtf8());
+
+        List<Geometry> nanGeometries = ImmutableList.of(nanFirstX, nanFirstY);
+        assertThat(aggregate(function, nanGeometries, 2)).isNull();
+        assertThat(groupedAggregate(function, nanGeometries, 2)).isNull();
+    }
+
+    private String aggregate(TestingAggregationFunction function, List<? extends Geometry> geometries, int partitionCount)
     {
         Block geometryBlock = makeGeometryBlock(geometries);
 
@@ -126,7 +166,7 @@ public class TestSpatialPartitioningInternalAggregation
         return (String) BlockAssertions.getOnlyValue(function.getFinalType(), getFinalBlock(function.getFinalType(), aggregator));
     }
 
-    private String groupedAggregate(TestingAggregationFunction function, List<Point> geometries, int partitionCount)
+    private String groupedAggregate(TestingAggregationFunction function, List<? extends Geometry> geometries, int partitionCount)
     {
         Block geometryBlock = makeGeometryBlock(geometries);
 
@@ -177,6 +217,11 @@ public class TestSpatialPartitioningInternalAggregation
         return GEOMETRY_FACTORY.createPoint(new Coordinate(x, y));
     }
 
+    private LineString lineString(Coordinate... coordinates)
+    {
+        return GEOMETRY_FACTORY.createLineString(coordinates);
+    }
+
     private Point pointWithSridAndZ(double x, double y, double z)
     {
         Point point = GEOMETRY_FACTORY.createPoint(new Coordinate(x, y, z));
@@ -184,7 +229,7 @@ public class TestSpatialPartitioningInternalAggregation
         return point;
     }
 
-    private Block makeGeometryBlock(List<Point> geometries)
+    private Block makeGeometryBlock(List<? extends Geometry> geometries)
     {
         BlockBuilder builder = GEOMETRY.createBlockBuilder(null, geometries.size());
         for (Geometry geometry : geometries) {
@@ -193,10 +238,10 @@ public class TestSpatialPartitioningInternalAggregation
         return builder.build();
     }
 
-    private Slice getSpatialPartitioning(Rectangle extent, List<Point> geometries, int partitionCount)
+    private Slice getSpatialPartitioning(Rectangle extent, List<? extends Geometry> geometries, int partitionCount)
     {
         ImmutableList.Builder<Rectangle> rectangles = ImmutableList.builder();
-        for (Point geometry : geometries) {
+        for (Geometry geometry : geometries) {
             Envelope envelope = geometry.getEnvelopeInternal();
             rectangles.add(new Rectangle(envelope.getMinX(), envelope.getMinY(), envelope.getMaxX(), envelope.getMaxY()));
         }
