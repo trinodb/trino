@@ -13,16 +13,25 @@
  */
 package io.trino.operator;
 
+import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.spi.Page;
 import io.trino.spi.metrics.Metrics;
 
 import java.util.Optional;
+
+import static io.trino.operator.Operator.NOT_BLOCKED;
 
 // TODO: support spill
 public interface WorkProcessorOperator
         extends AutoCloseable
 {
     WorkProcessor<Page> getOutputPages();
+
+    /// @see Operator#stateChange()
+    default ListenableFuture<Void> stateChange()
+    {
+        return NOT_BLOCKED;
+    }
 
     /**
      * Returns {@link OperatorInfo}. This method must be thread safe.

@@ -218,8 +218,6 @@ public class HashBuilderOperator
         this.index = pagesIndexFactory.newPagesIndex(lookupSourceFactory.getTypes(), expectedPositions);
         this.lookupSourceFactory = lookupSourceFactory;
         lookupSourceFactoryDestroyed = lookupSourceFactory.isDestroyed();
-        // wake up the driver when the probe side finishes before the build does
-        operatorContext.setMayHaveFinishedFuture(lookupSourceFactoryDestroyed);
 
         this.outputChannels = outputChannels;
         this.hashChannels = hashChannels;
@@ -231,6 +229,12 @@ public class HashBuilderOperator
     public OperatorContext getOperatorContext()
     {
         return operatorContext;
+    }
+
+    @Override
+    public ListenableFuture<Void> stateChange()
+    {
+        return lookupSourceFactoryDestroyed;
     }
 
     @Override

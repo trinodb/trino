@@ -91,8 +91,6 @@ public class NestedLoopBuildOperator
         this.nestedLoopJoinPagesBuilder = new NestedLoopJoinPagesBuilder(operatorContext);
         this.localUserMemoryContext = operatorContext.localUserMemoryContext();
         this.pagesNoLongerNeeded = nestedLoopJoinBridge.whenPagesNoLongerNeeded();
-        // wake up the driver when the probe side finishes before the build does
-        operatorContext.setMayHaveFinishedFuture(pagesNoLongerNeeded);
     }
 
     @Override
@@ -123,6 +121,12 @@ public class NestedLoopBuildOperator
             return true;
         }
         return probeDoneWithPages.map(Future::isDone).orElse(false);
+    }
+
+    @Override
+    public ListenableFuture<Void> stateChange()
+    {
+        return pagesNoLongerNeeded;
     }
 
     @Override

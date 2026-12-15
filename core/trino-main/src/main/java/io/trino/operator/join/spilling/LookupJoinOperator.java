@@ -44,6 +44,7 @@ import static com.google.common.util.concurrent.Futures.transform;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.getDone;
 import static io.airlift.concurrent.MoreFutures.whenAnyComplete;
+import static io.trino.operator.Operator.NOT_BLOCKED;
 import static io.trino.operator.WorkProcessor.flatten;
 import static io.trino.operator.join.JoinType.INNER;
 import static io.trino.operator.join.JoinType.LOOKUP_OUTER;
@@ -53,6 +54,7 @@ public class LookupJoinOperator
 {
     private final ListenableFuture<LookupSourceProvider> lookupSourceProviderFuture;
     private final WorkProcessor<Page> pages;
+    private final ListenableFuture<Void> stateChange;
     private final SpillingJoinProcessor joinProcessor;
     private final JoinStatisticsCounter statisticsCounter;
     private final SpillMetrics spillMetrics = new SpillMetrics("Probe");
@@ -83,7 +85,10 @@ public class LookupJoinOperator
             Supplier<Boolean> buildEmpty = memoize(() -> getDone(lookupSourceProviderFuture).withLease(lease -> lease.getLookupSource().isEmpty()));
             probePages = sourcePages.finishWhen(() -> lookupSourceProviderFuture.isDone() && buildEmpty.get());
             // wake up the driver, which may be blocked on the probe input, once the build is ready
-            operatorContext.setMayHaveFinishedFuture(transform(lookupSourceProviderFuture, _ -> null, directExecutor()));
+            stateChange = transform(lookupSourceProviderFuture, _ -> null, directExecutor());
+        }
+        else {
+            stateChange = NOT_BLOCKED;
         }
         PageJoinerFactory pageJoinerFactory = (lookupSourceProvider, joinerPartitioningSpillerFactory, savedRows) ->
                 new DefaultPageJoiner(
@@ -130,6 +135,12 @@ public class LookupJoinOperator
     public WorkProcessor<Page> getOutputPages()
     {
         return pages;
+    }
+
+    @Override
+    public ListenableFuture<Void> stateChange()
+    {
+        return stateChange;
     }
 
     @Override

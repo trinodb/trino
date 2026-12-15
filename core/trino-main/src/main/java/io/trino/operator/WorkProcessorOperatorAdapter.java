@@ -122,6 +122,12 @@ public class WorkProcessorOperatorAdapter
     }
 
     @Override
+    public ListenableFuture<Void> stateChange()
+    {
+        return workProcessorOperator.stateChange();
+    }
+
+    @Override
     public boolean needsInput()
     {
         return !pages.isBlocked() && !pages.isFinished() && pageBuffer.isEmpty() && !pageBuffer.isFinished();
