@@ -86,7 +86,7 @@ Use Surefire to run one test class or one test method:
 ./mvnw -pl testing/trino-product-tests \
   -Dair.check.skip-all \
   -Dtrino.product-tests.image="${TRINO_PRODUCT_TESTS_IMAGE}" \
-  -Dtest=TestMySqlSqlTests#testSelect \
+  -Dtest=TestMySqlSqlTests#testCreateTableAsSelect \
   test
 ```
 
