@@ -19,14 +19,15 @@ import io.trino.Session;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.metastore.Column;
+import io.trino.metastore.HiveBucketProperty;
 import io.trino.metastore.HiveMetastore;
 import io.trino.metastore.HiveMetastoreFactory;
 import io.trino.metastore.HiveType;
 import io.trino.metastore.Table;
+import io.trino.plugin.hive.util.HiveBucketing.BucketingVersion;
 import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
 
-import java.io.OutputStream;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -34,6 +35,8 @@ import java.util.UUID;
 
 import static io.trino.metastore.PrincipalPrivileges.NO_PRIVILEGES;
 import static io.trino.plugin.hive.TestingHiveUtils.getConnectorService;
+import static io.trino.plugin.hive.TestingHiveUtils.readFirstVisibleFile;
+import static io.trino.plugin.hive.TestingHiveUtils.writeFile;
 import static io.trino.plugin.hive.util.HiveUtil.SPARK_TABLE_PROVIDER_KEY;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -299,12 +302,8 @@ public class TestHiveConnectorTest
         Location schemaLocation = tempDir.appendPath("invalid_default.avsc");
         fileSystem.createDirectory(tableDir);
         try {
-            try (OutputStream out = fileSystem.newOutputFile(tableDir.appendPath("data.avro")).create()) {
-                Resources.copy(Resources.getResource("avro/invalid_default.avro"), out);
-            }
-            try (OutputStream out = fileSystem.newOutputFile(schemaLocation).create()) {
-                Resources.copy(Resources.getResource("avro/invalid_default.avsc"), out);
-            }
+            writeFile(fileSystem, tableDir.appendPath("data.avro"), Resources.toByteArray(Resources.getResource("avro/invalid_default.avro")));
+            writeFile(fileSystem, schemaLocation, Resources.toByteArray(Resources.getResource("avro/invalid_default.avsc")));
 
             assertUpdate(
                     """
@@ -352,6 +351,146 @@ public class TestHiveConnectorTest
         }
         finally {
             metastore.dropTable(schema, tableName, false);
+        }
+    }
+
+    @Test
+    public void testBucketingWithUnsupportedDataTypes()
+            throws Exception
+    {
+        HiveMetastore metastore = getConnectorService(getDistributedQueryRunner(), HiveMetastoreFactory.class)
+                .createMetastore(Optional.empty());
+        TrinoFileSystem fileSystem = getTrinoFileSystem();
+        String schema = getSession().getSchema().orElseThrow();
+
+        String sourceTable = "test_unsupported_bucket_src_" + randomNameSuffix();
+        assertUpdate(
+                """
+                CREATE TABLE %s (
+                    n_integer int,
+                    n_decimal decimal(9, 2),
+                    n_timestamp timestamp(3),
+                    n_char char(10),
+                    n_binary varbinary,
+                    n_struct ROW(field1 int, field2 varchar))
+                WITH (format = 'ORC')
+                """.formatted(sourceTable));
+        assertUpdate(
+                """
+                INSERT INTO %s VALUES (
+                    1,
+                    DECIMAL '1.00',
+                    TIMESTAMP '2015-01-01 00:01:00.150',
+                    CHAR 'char value',
+                    X'00010203',
+                    ROW(1, 'Field2'))
+                """.formatted(sourceTable),
+                1);
+
+        Location tempDir = Location.of("local:///temp_unsupported_bucket_" + UUID.randomUUID());
+        try {
+            Location sourceDir = Location.of(metastore.getTable(schema, sourceTable).orElseThrow().getStorage().getLocation());
+            byte[] orcBytes = readFirstVisibleFile(fileSystem, sourceDir);
+
+            List<Column> columns = List.of(
+                    new Column("n_integer", HiveType.HIVE_INT, Optional.empty(), Map.of()),
+                    new Column("n_decimal", HiveType.valueOf("decimal(9,2)"), Optional.empty(), Map.of()),
+                    new Column("n_timestamp", HiveType.HIVE_TIMESTAMP, Optional.empty(), Map.of()),
+                    new Column("n_char", HiveType.valueOf("char(10)"), Optional.empty(), Map.of()),
+                    new Column("n_binary", HiveType.HIVE_BINARY, Optional.empty(), Map.of()),
+                    new Column("n_struct", HiveType.valueOf("struct<field1:int,field2:string>"), Optional.empty(), Map.of()),
+                    new Column("n_union", HiveType.valueOf("uniontype<int,string>"), Optional.empty(), Map.of()));
+
+            List<Optional<BucketingVersion>> bucketingVersions = List.of(
+                    Optional.empty(),
+                    Optional.of(BucketingVersion.BUCKETING_V1),
+                    Optional.of(BucketingVersion.BUCKETING_V2));
+            for (Optional<BucketingVersion> version : bucketingVersions) {
+                int expectedBucketingVersion = version.orElse(BucketingVersion.BUCKETING_V1).getVersion();
+                for (String bucketColumn : List.of("n_decimal", "n_timestamp", "n_char", "n_binary", "n_struct", "n_union")) {
+                    String tableName = "test_unsupported_bucket_" + bucketColumn + "_" + randomNameSuffix();
+                    Location tableLocation = tempDir.appendPath(tableName);
+                    writeFile(fileSystem, tableLocation.appendPath("000000_0"), orcBytes);
+
+                    ImmutableMap.Builder<String, String> parameters = ImmutableMap.<String, String>builder()
+                            .put("EXTERNAL", "TRUE");
+                    version.ifPresent(v -> parameters.put("bucketing_version", Integer.toString(v.getVersion())));
+
+                    metastore.createTable(
+                            Table.builder()
+                                    .setDatabaseName(schema)
+                                    .setTableName(tableName)
+                                    .setOwner(Optional.of("hive"))
+                                    .setTableType("EXTERNAL_TABLE")
+                                    .setDataColumns(columns)
+                                    .setParameters(parameters.buildOrThrow())
+                                    .withStorage(storage -> storage
+                                            .setStorageFormat(HiveStorageFormat.ORC.toStorageFormat())
+                                            .setLocation(tableLocation.toString())
+                                            .setBucketProperty(new HiveBucketProperty(List.of(bucketColumn), 2, List.of())))
+                                    .build(),
+                            NO_PRIVILEGES);
+                    try {
+                        // Treated as unbucketed for reads ($bucket is absent), SHOW CREATE TABLE still reports bucketing, and writes/LIKE are rejected
+                        assertThat(computeActual("SELECT n_integer, n_decimal, n_char FROM " + tableName).getRowCount()).isEqualTo(1);
+                        assertThat((String) computeScalar("SHOW CREATE TABLE " + tableName))
+                                .contains("bucketed_by = ARRAY['%s']".formatted(bucketColumn))
+                                .contains("bucket_count = 2")
+                                .contains("bucketing_version = " + expectedBucketingVersion);
+                        assertQueryFails("SELECT \"$bucket\" FROM " + tableName, ".*Column '\\$bucket' cannot be resolved");
+                        assertQueryFails("INSERT INTO %s (n_integer) VALUES (2)".formatted(tableName), "Cannot write to a table bucketed on an unsupported type");
+                        assertQueryFails(
+                                "CREATE TABLE ctas_%s WITH (bucketed_by = ARRAY['%s'], bucket_count = 2) AS SELECT * FROM %s".formatted(tableName, bucketColumn, tableName),
+                                "Cannot create a table bucketed on an unsupported type");
+                        assertQueryFails(
+                                "CREATE TABLE like_%s (LIKE %s INCLUDING PROPERTIES)".formatted(tableName, tableName),
+                                "Cannot create a table bucketed on an unsupported type");
+                    }
+                    finally {
+                        assertUpdate("DROP TABLE IF EXISTS " + tableName);
+                    }
+                }
+            }
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + sourceTable);
+            fileSystem.deleteDirectory(tempDir);
+        }
+    }
+
+    @Test
+    public void testSkipHeaderAndFooterTextFile()
+            throws Exception
+    {
+        TrinoFileSystem fileSystem = getTrinoFileSystem();
+        Location tempDir = Location.of("local:///temp_skip_footer_" + UUID.randomUUID());
+        Location tableDir = tempDir.appendPath("data");
+        writeFile(fileSystem, tableDir.appendPath("data.txt"), "header\n1\n2\nfooter\n");
+
+        String tableName = "test_skip_header_footer_" + randomNameSuffix();
+        try {
+            assertUpdate(
+                    """
+                    CREATE TABLE %s (col varchar)
+                    WITH (
+                        format = 'TEXTFILE',
+                        external_location = '%s',
+                        skip_header_line_count = 1,
+                        skip_footer_line_count = 1
+                    )
+                    """.formatted(tableName, tableDir));
+            assertQuery("SELECT col FROM " + tableName, "VALUES '1', '2'");
+
+            assertQueryFails(
+                    "CREATE TABLE ctas_skip_footer_%s WITH (format = 'TEXTFILE', skip_footer_line_count = 1) AS SELECT 'a' AS col".formatted(randomNameSuffix()),
+                    "Creating Hive table with data with value of skip\\.footer\\.line\\.count property greater than 0 is not supported");
+            assertQueryFails(
+                    "CREATE TABLE ctas_skip_header_%s WITH (format = 'TEXTFILE', skip_header_line_count = 2) AS SELECT 'a' AS col".formatted(randomNameSuffix()),
+                    "Creating Hive table with data with value of skip\\.header\\.line\\.count property greater than 1 is not supported");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            fileSystem.deleteDirectory(tempDir);
         }
     }
 }
