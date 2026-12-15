@@ -485,7 +485,6 @@ public class TestDeltaLakeConnectorTest
     public void testDropColumn()
     {
         // Override because the connector doesn't support dropping columns with 'none' column mapping
-        // There are some tests in in io.trino.tests.product.deltalake.TestDeltaLakeColumnMappingMode
         assertThatThrownBy(super::testDropColumn)
                 .hasMessageContaining("Cannot drop column from table using column mapping mode NONE");
     }
@@ -496,7 +495,6 @@ public class TestDeltaLakeConnectorTest
     {
         for (String columnName : testColumnNameDataProvider()) {
             // Override because the connector doesn't support dropping columns with 'none' column mapping
-            // There are some tests in in io.trino.tests.product.deltalake.TestDeltaLakeColumnMappingMode
             assertThatThrownBy(() -> testAddAndDropColumnName(columnName, requiresDelimiting(columnName)))
                     .hasMessageContaining("Cannot drop column from table using column mapping mode NONE");
         }
@@ -507,7 +505,6 @@ public class TestDeltaLakeConnectorTest
     public void testDropAndAddColumnWithSameName()
     {
         // Override because the connector doesn't support dropping columns with 'none' column mapping
-        // There are some tests in in io.trino.tests.product.deltalake.TestDeltaLakeColumnMappingMode
         assertThatThrownBy(super::testDropAndAddColumnWithSameName)
                 .hasMessageContaining("Cannot drop column from table using column mapping mode NONE");
     }
@@ -545,7 +542,6 @@ public class TestDeltaLakeConnectorTest
     public void testRenameColumn()
     {
         // Override because the connector doesn't support renaming columns with 'none' column mapping
-        // There are some tests in in io.trino.tests.product.deltalake.TestDeltaLakeColumnMappingMode
         assertThatThrownBy(super::testRenameColumn)
                 .hasMessageContaining("Cannot rename column in table using column mapping mode NONE");
     }
@@ -555,7 +551,6 @@ public class TestDeltaLakeConnectorTest
     public void testRenameColumnWithComment()
     {
         // Override because the connector doesn't support renaming columns with 'none' column mapping
-        // There are some tests in in io.trino.tests.product.deltalake.TestDeltaLakeColumnMappingMode
         assertThatThrownBy(super::testRenameColumnWithComment)
                 .hasMessageContaining("Cannot rename column in table using column mapping mode NONE");
     }
@@ -592,7 +587,6 @@ public class TestDeltaLakeConnectorTest
     public void testAlterTableRenameColumnToLongName()
     {
         // Override because the connector doesn't support renaming columns with 'none' column mapping
-        // There are some tests in in io.trino.tests.product.deltalake.TestDeltaLakeColumnMappingMode
         assertThatThrownBy(super::testAlterTableRenameColumnToLongName)
                 .hasMessageContaining("Cannot rename column in table using column mapping mode NONE");
     }
@@ -603,7 +597,6 @@ public class TestDeltaLakeConnectorTest
     {
         for (String columnName : testColumnNameDataProvider()) {
             // Override because the connector doesn't support renaming columns with 'none' column mapping
-            // There are some tests in in io.trino.tests.product.deltalake.TestDeltaLakeColumnMappingMode
             assertThatThrownBy(() -> testRenameColumnName(columnName, requiresDelimiting(columnName)))
                     .hasMessageContaining("Cannot rename column in table using column mapping mode NONE");
         }

@@ -17,48 +17,27 @@ import io.trino.testing.containers.environment.ProductTest;
 import io.trino.testing.containers.environment.RequiresEnvironment;
 import io.trino.tests.product.TestGroup;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.Arguments;
-import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Optional;
-import java.util.stream.Stream;
 
 import static io.trino.testing.TestingNames.randomNameSuffix;
+import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
+import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
+import static io.trino.testing.containers.environment.Row.row;
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/**
- * Covers only the tests marked with the Delta Lake OSS group.
- * Tests marked only with DELTA_LAKE_DATABRICKS are not included.
- */
 @ProductTest
 @RequiresEnvironment(DeltaLakeOssEnvironment.class)
 @TestGroup.DeltaLakeOss
 class TestDeltaLakeDropTableCompatibility
 {
-    enum Engine
-    {
-        TRINO,
-        DELTA,
-    }
-
-    static Stream<Arguments> engineConfigurations()
-    {
-        return Stream.of(
-                Arguments.of(Engine.TRINO, Engine.TRINO, true),
-                Arguments.of(Engine.TRINO, Engine.TRINO, false),
-                Arguments.of(Engine.TRINO, Engine.DELTA, true),
-                Arguments.of(Engine.TRINO, Engine.DELTA, false),
-                Arguments.of(Engine.DELTA, Engine.TRINO, true),
-                Arguments.of(Engine.DELTA, Engine.TRINO, false),
-                Arguments.of(Engine.DELTA, Engine.DELTA, true),
-                Arguments.of(Engine.DELTA, Engine.DELTA, false));
-    }
-
     @ParameterizedTest
-    @MethodSource("engineConfigurations")
-    void testDropTable(Engine creator, Engine dropper, boolean explicitLocation, DeltaLakeOssEnvironment env)
+    @ValueSource(booleans = {true, false})
+    void testSparkCreatesTrinoDrops(boolean explicitLocation, DeltaLakeOssEnvironment env)
     {
         String bucketName = env.getBucketName();
         String schemaName = "test_schema_with_location_" + randomNameSuffix();
@@ -68,44 +47,74 @@ class TestDeltaLakeDropTableCompatibility
                 ? Optional.of(format("s3://%s/databricks-compatibility-test-%s/%s", bucketName, schemaName, tableName))
                 : Optional.empty();
 
-        switch (creator) {
-            case TRINO -> env.executeTrinoUpdate(format("CREATE SCHEMA delta.%s WITH (location = '%s')", schemaName, schemaLocation));
-            case DELTA -> env.executeSparkUpdate(format("CREATE SCHEMA %s LOCATION \"%s\"", schemaName, schemaLocation));
-            default -> throw new UnsupportedOperationException("Unsupported engine: " + creator);
-        }
+        env.executeSparkUpdate(format("CREATE SCHEMA %s LOCATION \"%s\"", schemaName, schemaLocation));
         try {
-            env.executeTrinoUpdate("USE delta." + schemaName);
-            switch (creator) {
-                case TRINO -> env.executeTrinoUpdate(format(
-                        "CREATE TABLE delta.%s.%s (a, b) %s AS VALUES (1, 2), (2, 3), (3, 4)",
-                        schemaName,
-                        tableName,
-                        tableLocation.map(location -> "WITH (location = '" + location + "')").orElse("")));
-                case DELTA -> env.executeSparkUpdate(format(
-                        "CREATE TABLE %s.%s USING DELTA %s AS VALUES (1, 2), (2, 3), (3, 4)",
-                        schemaName,
-                        tableName,
-                        tableLocation.map(location -> "LOCATION \"" + location + "\"").orElse("")));
-                default -> throw new UnsupportedOperationException("Unsupported engine: " + creator);
-            }
+            env.executeSparkUpdate(format(
+                    "CREATE TABLE %s.%s USING DELTA %s AS VALUES (1, 2), (2, 3), (3, 4)",
+                    schemaName,
+                    tableName,
+                    tableLocation.map(location -> "LOCATION \"" + location + "\"").orElse("")));
 
             String objectPrefix = "databricks-compatibility-test-" + schemaName + "/" + tableName;
+            List<String> tableFilesBeforeDrop = env.listObjects(objectPrefix);
+            assertThat(tableFilesBeforeDrop).isNotEmpty();
 
-            List<String> tableFiles = env.listObjects(objectPrefix);
-            assertThat(tableFiles).isNotEmpty();
+            env.executeTrinoUpdate("DROP TABLE delta." + schemaName + "." + tableName);
 
-            switch (dropper) {
-                case DELTA -> env.executeSparkUpdate("DROP TABLE IF EXISTS " + schemaName + "." + tableName);
-                case TRINO -> env.executeTrinoUpdate("DROP TABLE delta." + schemaName + "." + tableName);
-                default -> throw new UnsupportedOperationException("Unsupported engine: " + dropper);
-            }
-
-            tableFiles = env.listObjects(objectPrefix);
+            List<String> tableFilesAfterDrop = env.listObjects(objectPrefix);
             if (explicitLocation) {
-                assertThat(tableFiles).isNotEmpty();
+                assertEqualsIgnoreOrder(tableFilesAfterDrop, tableFilesBeforeDrop);
             }
             else {
-                assertThat(tableFiles).isEmpty();
+                assertThat(tableFilesAfterDrop).isEmpty();
+            }
+        }
+        finally {
+            env.executeSparkUpdate("DROP TABLE IF EXISTS " + schemaName + "." + tableName);
+            env.executeSparkUpdate("DROP SCHEMA IF EXISTS " + schemaName);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testTrinoCreatesSparkDrops(boolean explicitLocation, DeltaLakeOssEnvironment env)
+    {
+        String bucketName = env.getBucketName();
+        String schemaName = "test_schema_with_location_" + randomNameSuffix();
+        String schemaLocation = format("s3://%s/databricks-compatibility-test-%s", bucketName, schemaName);
+        String tableName = explicitLocation ? "test_external_table" : "test_managed_table";
+        Optional<String> tableLocation = explicitLocation
+                ? Optional.of(format("s3://%s/databricks-compatibility-test-%s/%s", bucketName, schemaName, tableName))
+                : Optional.empty();
+
+        env.executeSparkUpdate(format("CREATE SCHEMA %s LOCATION \"%s\"", schemaName, schemaLocation));
+        try {
+            env.executeTrinoUpdate(format(
+                    "CREATE TABLE delta.%s.%s (a, b) %s AS VALUES (1, 2), (2, 3), (3, 4)",
+                    schemaName,
+                    tableName,
+                    tableLocation.map(location -> "WITH (location = '" + location + "')").orElse("")));
+
+            assertThat(env.executeSpark("SELECT * FROM " + schemaName + "." + tableName))
+                    .containsOnly(row(1, 2), row(2, 3), row(3, 4));
+
+            String objectPrefix = "databricks-compatibility-test-" + schemaName + "/" + tableName;
+            List<String> tableFilesBeforeDrop = env.listObjects(objectPrefix);
+            assertThat(tableFilesBeforeDrop).isNotEmpty();
+
+            env.executeSparkUpdate("DROP TABLE " + schemaName + "." + tableName);
+
+            assertThatThrownBy(() -> env.executeSpark("SELECT * FROM " + schemaName + "." + tableName))
+                    .hasStackTraceContaining("TABLE_OR_VIEW_NOT_FOUND");
+            assertThatThrownBy(() -> env.executeTrino("SELECT * FROM delta." + schemaName + "." + tableName))
+                    .hasStackTraceContaining("does not exist");
+
+            List<String> tableFilesAfterDrop = env.listObjects(objectPrefix);
+            if (explicitLocation) {
+                assertEqualsIgnoreOrder(tableFilesAfterDrop, tableFilesBeforeDrop);
+            }
+            else {
+                assertThat(tableFilesAfterDrop).isEmpty();
             }
         }
         finally {
