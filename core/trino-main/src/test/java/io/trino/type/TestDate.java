@@ -359,6 +359,22 @@ public class TestDate
     }
 
     @Test
+    public void testCastToTimestampWithTimeZoneOverflow()
+    {
+        for (int precision : new int[] {0, 3, 6, 12}) {
+            assertTrinoExceptionThrownBy(assertions.expression("CAST(DATE '100000-01-01' AS timestamp(%s) with time zone)".formatted(precision))::evaluate)
+                    .hasErrorCode(INVALID_CAST_ARGUMENT)
+                    .hasMessage("Date cannot be represented as timestamp with time zone: 35804722");
+            assertTrinoExceptionThrownBy(assertions.expression("CAST(DATE '5881580-07-11' AS timestamp(%s) with time zone)".formatted(precision))::evaluate)
+                    .hasErrorCode(INVALID_CAST_ARGUMENT)
+                    .hasMessage("Date cannot be represented as timestamp with time zone: 2147483647");
+            assertTrinoExceptionThrownBy(assertions.expression("CAST(DATE '-5877641-06-23' AS timestamp(%s) with time zone)".formatted(precision))::evaluate)
+                    .hasErrorCode(INVALID_CAST_ARGUMENT)
+                    .hasMessage("Date cannot be represented as timestamp with time zone: -2147483648");
+        }
+    }
+
+    @Test
     public void testCastToTimestampWithTimeZoneAtOffsetChange()
     {
         assertThat(assertions.expression("CAST(DATE '2022-04-03' AS timestamp(3) with time zone)", withZone("America/Santiago")))
