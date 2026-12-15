@@ -108,8 +108,8 @@ public final class Re2JRegexp
     public Block extractAll(Slice source, long groupIndex)
     {
         Matcher matcher = re2jPattern.matcher(source);
+        validateGroup(groupIndex, matcher.groupCount());
         int group = toIntExact(groupIndex);
-        validateGroup(group, matcher.groupCount());
 
         BlockBuilder blockBuilder = VARCHAR.createBlockBuilder(null, 32);
         while (true) {
@@ -130,8 +130,8 @@ public final class Re2JRegexp
     public Slice extract(Slice source, long groupIndex)
     {
         Matcher matcher = re2jPattern.matcher(source);
+        validateGroup(groupIndex, matcher.groupCount());
         int group = toIntExact(groupIndex);
-        validateGroup(group, matcher.groupCount());
 
         if (!matcher.find()) {
             return null;
@@ -156,7 +156,7 @@ public final class Re2JRegexp
         return blockBuilder.build();
     }
 
-    private static void validateGroup(int group, int groupCount)
+    private static void validateGroup(long group, int groupCount)
     {
         if (group < 0) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Group cannot be negative");

@@ -610,6 +610,14 @@ public abstract class AbstractTestRegexpFunctions
 
         assertTrinoExceptionThrownBy(assertions.function("regexp_extract", "'Hello world bye'", "'\\b[a-z]([a-z]*)'", "2")::evaluate)
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+
+        assertTrinoExceptionThrownBy(assertions.function("regexp_extract", "'Hello world bye'", "'\\b[a-z]([a-z]*)'", "BIGINT '-9223372036854775808'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Group cannot be negative");
+
+        assertTrinoExceptionThrownBy(assertions.function("regexp_extract", "'Hello world bye'", "'\\b[a-z]([a-z]*)'", "BIGINT '9223372036854775807'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Pattern has 1 groups. Cannot access group 9223372036854775807");
     }
 
     @Test
@@ -641,6 +649,14 @@ public abstract class AbstractTestRegexpFunctions
 
         assertTrinoExceptionThrownBy(assertions.function("regexp_extract_all", "'hello'", "'(.)'", "2")::evaluate)
                 .hasMessage("Pattern has 1 groups. Cannot access group 2");
+
+        assertTrinoExceptionThrownBy(assertions.function("regexp_extract_all", "'hello'", "'(.)'", "BIGINT '-9223372036854775808'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Group cannot be negative");
+
+        assertTrinoExceptionThrownBy(assertions.function("regexp_extract_all", "'hello'", "'(.)'", "BIGINT '9223372036854775807'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Pattern has 1 groups. Cannot access group 9223372036854775807");
 
         assertThat(assertions.function("regexp_extract_all", "'12345'", "''"))
                 .hasType(new ArrayType(createVarcharType(5)))
