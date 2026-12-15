@@ -386,8 +386,10 @@ public class PagesRTreeIndex
                 }
                 yield RelateNG.relate(buildGeometry, probeGeometry(), RelatePredicate.intersects());
             }
-            case DISTANCE_LESS_THAN -> buildGeometry.distance(probeGeometry()) < getRadius(candidate.getPosition());
-            case DISTANCE_LESS_THAN_OR_EQUAL -> buildGeometry.distance(probeGeometry()) <= getRadius(candidate.getPosition());
+            case DISTANCE_FROM_PROBE_LESS_THAN -> probeGeometry().distance(buildGeometry) < getRadius(candidate.getPosition());
+            case DISTANCE_FROM_PROBE_LESS_THAN_OR_EQUAL -> probeGeometry().distance(buildGeometry) <= getRadius(candidate.getPosition());
+            case DISTANCE_FROM_BUILD_LESS_THAN -> buildGeometry.distance(probeGeometry()) < getRadius(candidate.getPosition());
+            case DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL -> buildGeometry.distance(probeGeometry()) <= getRadius(candidate.getPosition());
         };
     }
 

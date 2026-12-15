@@ -79,7 +79,7 @@ import static io.trino.operator.OperatorAssertion.assertOperatorEquals;
 import static io.trino.operator.OperatorAssertion.toPages;
 import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.BUILD_CONTAINS_PROBE;
 import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.BUILD_WITHIN_PROBE;
-import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.DISTANCE_LESS_THAN_OR_EQUAL;
+import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL;
 import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.INTERSECTS;
 import static io.trino.plugin.geospatial.GeoFunctions.stGeometryFromText;
 import static io.trino.plugin.geospatial.GeoFunctions.stPoint;
@@ -459,7 +459,7 @@ public class TestSpatialJoinOperator
 
         RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR, DOUBLE))
                 .row(stPoint(0, 0), "0_0", 1.5);
-        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(buildDriver, DISTANCE_LESS_THAN_OR_EQUAL, OptionalInt.of(2), Optional.empty(), buildPages);
+        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(buildDriver, DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL, OptionalInt.of(2), Optional.empty(), buildPages);
 
         RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR))
                 .row(stPoint(0, 1), "0_1");
@@ -616,7 +616,7 @@ public class TestSpatialJoinOperator
                 .row(stPoint(3, 0), "3_0", 1.5)
                 .pageBreak()
                 .row(stPoint(10, 0), "10_0", 1.5);
-        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, DISTANCE_LESS_THAN_OR_EQUAL, OptionalInt.of(2), Optional.empty(), buildPages);
+        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL, OptionalInt.of(2), Optional.empty(), buildPages);
 
         RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR))
                 .row(stPoint(0, 1), "0_1")
@@ -651,7 +651,7 @@ public class TestSpatialJoinOperator
                 .row(srid("POINT Z (1 0 200)"), "1_0", 1.5)
                 .row(srid("POINT Z (3 0 300)"), "3_0", 1.5)
                 .row(srid("POINT Z (10 0 400)"), "10_0", 1.5);
-        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, DISTANCE_LESS_THAN_OR_EQUAL, OptionalInt.of(2), Optional.empty(), buildPages);
+        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL, OptionalInt.of(2), Optional.empty(), buildPages);
 
         RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(GEOMETRY, VARCHAR))
                 .row(srid("POINT Z (0 1 -100)"), "0_1")
@@ -925,7 +925,7 @@ public class TestSpatialJoinOperator
                 .row(stGeometryFromText(Slices.utf8Slice("POLYGON ((5.8 4.6, 6.2 4.6, 6.2 5.4, 5.8 5.4, 5.8 4.6))")), "near_point", 2)
                 .row(stGeometryFromText(Slices.utf8Slice("POLYGON ((5.8 4.6, 6.2 4.6, 6.2 5.4, 5.8 5.4, 5.8 4.6))")), "near_point", 0);
 
-        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, DISTANCE_LESS_THAN_OR_EQUAL, OptionalInt.of(2), OptionalInt.of(3), Optional.of(KDB_TREE_JSON), Optional.empty(), buildPages);
+        PagesSpatialIndexFactory pagesSpatialIndexFactory = buildIndex(driverContext, DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL, OptionalInt.of(2), OptionalInt.of(3), Optional.of(KDB_TREE_JSON), Optional.empty(), buildPages);
         OperatorFactory joinOperatorFactory = new SpatialJoinOperatorFactory(2, new PlanNodeId("test"), INNER, probePages.getTypes(), Ints.asList(1), 0, OptionalInt.of(2), pagesSpatialIndexFactory);
         assertOperatorEquals(joinOperatorFactory, driverContext, probePages.build(), resultBuilder(ImmutableList.of(VARCHAR, VARCHAR))
                 .row("near_box", "box")

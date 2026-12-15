@@ -46,8 +46,8 @@ import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregate
 import static io.trino.operator.PagesSpatialIndex.EMPTY_INDEX;
 import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.BUILD_CONTAINS_PROBE;
 import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.BUILD_WITHIN_PROBE;
-import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.DISTANCE_LESS_THAN;
-import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.DISTANCE_LESS_THAN_OR_EQUAL;
+import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.DISTANCE_FROM_BUILD_LESS_THAN;
+import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL;
 import static io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate.INTERSECTS;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
@@ -129,7 +129,7 @@ final class TestPagesSpatialIndexSupplier
     @Test
     void testRadiusAccountsForSearchEnvelope()
     {
-        assertThat(createSupplier(DISTANCE_LESS_THAN, OptionalDouble.of(1), newMemoryContext(), CIRCLE).getEstimatedSize().toBytes())
+        assertThat(createSupplier(DISTANCE_FROM_BUILD_LESS_THAN, OptionalDouble.of(1), newMemoryContext(), CIRCLE).getEstimatedSize().toBytes())
                 .isGreaterThan(createSupplier(BUILD_WITHIN_PROBE, OptionalDouble.empty(), newMemoryContext(), CIRCLE).getEstimatedSize().toBytes());
     }
 
@@ -159,7 +159,7 @@ final class TestPagesSpatialIndexSupplier
                 OptionalInt.of(1),
                 OptionalDouble.empty(),
                 OptionalInt.empty(),
-                DISTANCE_LESS_THAN,
+                DISTANCE_FROM_BUILD_LESS_THAN,
                 ImmutableMap.of(),
                 newMemoryContext(),
                 new Page(geometryBlock(point(0, 0), point(5, 0)), createDoublesBlock(1.0, 10.0)),
@@ -172,7 +172,7 @@ final class TestPagesSpatialIndexSupplier
     @Test
     void testDistanceEqualToRadiusAfterRounding()
     {
-        PagesSpatialIndex index = createSupplier(DISTANCE_LESS_THAN_OR_EQUAL, OptionalDouble.of(1), newMemoryContext(), point(1.3, 0)).get();
+        PagesSpatialIndex index = createSupplier(DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL, OptionalDouble.of(1), newMemoryContext(), point(1.3, 0)).get();
 
         assertThat(index.findJoinPositions(0, page(point(0.3, 0)), 0, OptionalInt.empty())).containsExactly(0);
     }
@@ -187,7 +187,7 @@ final class TestPagesSpatialIndexSupplier
         });
         assertThat(point(0, 0).distance(line)).isLessThanOrEqualTo(1e-9);
 
-        PagesSpatialIndex index = createSupplier(DISTANCE_LESS_THAN_OR_EQUAL, OptionalDouble.of(1e-9), newMemoryContext(), point(0, 0)).get();
+        PagesSpatialIndex index = createSupplier(DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL, OptionalDouble.of(1e-9), newMemoryContext(), point(0, 0)).get();
         assertThat(index.findJoinPositions(0, page(line), 0, OptionalInt.empty())).containsExactly(0);
     }
 
@@ -203,7 +203,7 @@ final class TestPagesSpatialIndexSupplier
                 OptionalInt.empty(),
                 OptionalDouble.of(1),
                 OptionalInt.of(1),
-                DISTANCE_LESS_THAN_OR_EQUAL,
+                DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL,
                 partitions,
                 newMemoryContext(),
                 new Page(geometryBlock(point(10.5, 0), point(10.5, 0)), createIntsBlock(0, 1))).get();
@@ -231,7 +231,7 @@ final class TestPagesSpatialIndexSupplier
                 OptionalInt.of(1),
                 OptionalDouble.empty(),
                 OptionalInt.empty(),
-                DISTANCE_LESS_THAN_OR_EQUAL,
+                DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL,
                 ImmutableMap.of(),
                 newMemoryContext(),
                 new Page(geometryBlock(points), createDoublesBlock(radii))).get();
@@ -242,7 +242,7 @@ final class TestPagesSpatialIndexSupplier
         assertThat(index.findJoinPositions(0, page(point(-100, -100)), 0, OptionalInt.empty())).containsExactlyInAnyOrder(infiniteRadiusPositions);
         assertThat(index.findJoinPositions(0, page(point(Double.POSITIVE_INFINITY, 0)), 0, OptionalInt.empty())).containsExactlyInAnyOrder(infiniteRadiusPositions);
 
-        assertThat(createSupplier(DISTANCE_LESS_THAN_OR_EQUAL, OptionalDouble.of(Double.NaN), newMemoryContext(), point(0, 0)).get()).isSameAs(EMPTY_INDEX);
+        assertThat(createSupplier(DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL, OptionalDouble.of(Double.NaN), newMemoryContext(), point(0, 0)).get()).isSameAs(EMPTY_INDEX);
     }
 
     @Test
@@ -270,7 +270,7 @@ final class TestPagesSpatialIndexSupplier
         assertThat(intersects.findJoinPositions(0, page(point(7, 1)), 0, OptionalInt.empty())).containsExactly(1);
         assertThat(intersects.findJoinPositions(0, page(point(2100, 0)), 0, OptionalInt.empty())).containsExactlyInAnyOrder(170, 340, 510, 680, 850);
 
-        PagesSpatialIndex distance = createSupplier(DISTANCE_LESS_THAN_OR_EQUAL, OptionalDouble.of(0.5), newMemoryContext(), nanFirstVertex).get();
+        PagesSpatialIndex distance = createSupplier(DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL, OptionalDouble.of(0.5), newMemoryContext(), nanFirstVertex).get();
         assertThat(distance.findJoinPositions(0, page(point(7, 1)), 0, OptionalInt.empty())).containsExactly(1);
         assertThat(distance.findJoinPositions(0, page(point(2100, 0.25)), 0, OptionalInt.empty())).containsExactlyInAnyOrder(170, 340, 510, 680, 850);
     }
