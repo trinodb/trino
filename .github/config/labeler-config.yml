@@ -19,6 +19,10 @@ clickhouse:
   - changed-files:
     - any-glob-to-any-file: 'plugin/trino-clickhouse/**'
 
+couchbase:
+  - changed-files:
+    - any-glob-to-any-file: 'plugin/trino-couchbase/**'
+
 delta-lake:
   - changed-files:
     - any-glob-to-any-file: 'plugin/trino-delta-lake/**'

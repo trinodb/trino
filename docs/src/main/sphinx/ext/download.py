@@ -28,6 +28,7 @@ ARTIFACTS = {
     'blackhole':  ('trino-blackhole', 'zip'),
     'cassandra':  ('trino-cassandra', 'zip'),
     'clickhouse':  ('trino-clickhouse', 'zip'),
+    'couchbase':  ('trino-couchbase', 'zip'),
     'delta-lake':  ('trino-delta-lake', 'zip'),
     'druid':  ('trino-druid', 'zip'),
     'duckdb':  ('trino-duckdb', 'zip'),
