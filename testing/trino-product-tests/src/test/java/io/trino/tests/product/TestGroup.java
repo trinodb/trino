@@ -211,11 +211,6 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("storage_formats_detailed")
-    @interface StorageFormatsDetailed {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("hdfs_impersonation")
     @interface HdfsImpersonation {}
 
@@ -241,11 +236,6 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("hive_compression")
-    @interface HiveCompression {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("hive_transactional")
     @interface HiveTransactional {}
 
@@ -268,11 +258,6 @@ public @interface TestGroup
     @Retention(RUNTIME)
     @Tag("hive_kerberos")
     @interface HiveKerberos {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("hive_file_header")
-    @interface HiveFileHeader {}
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)

@@ -122,7 +122,7 @@ public class HiveAvroTypeBlockHandler
         if (schema.getType() == Schema.Type.NULL) {
             // allows of dereference when no base columns from file used
             // BooleanType chosen rather arbitrarily to be stuffed with null
-            // in response to behavior defined by io.trino.tests.product.hive.TestAvroSchemaStrictness.testInvalidUnionDefaults
+            // in response to behavior defined by io.trino.plugin.hive.TestHiveConnectorTest#testAvroInvalidUnionDefaults
             return BooleanType.BOOLEAN;
         }
         else if (schema.getType() == Schema.Type.UNION) {
