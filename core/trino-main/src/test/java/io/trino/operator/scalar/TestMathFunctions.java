@@ -3763,6 +3763,34 @@ public class TestMathFunctions
         assertThat(assertions.function("width_bucket", "-1", "3.2E0", "0", "4"))
                 .isEqualTo(5L);
 
+        assertThat(assertions.function("width_bucket", "infinity()", "4", "0", Long.toString(Long.MAX_VALUE)))
+                .isEqualTo(0L);
+
+        assertThat(assertions.function("width_bucket", "CAST(infinity() as REAL)", "4", "0", Long.toString(Long.MAX_VALUE)))
+                .isEqualTo(0L);
+
+        assertThat(assertions.function("width_bucket", "4", "4", "0", Long.toString(Long.MAX_VALUE)))
+                .isEqualTo(0L);
+
+        assertThat(assertions.function("width_bucket", "0", "4", "0", Long.toString(Long.MAX_VALUE)))
+                .isEqualTo(Long.MAX_VALUE);
+
+        // bounds whose difference overflows double to infinity
+        assertThat(assertions.function("width_bucket", "0", "-1E308", "1E308", "10"))
+                .isEqualTo(6L);
+
+        assertThat(assertions.function("width_bucket", "0", "1E308", "-1E308", "10"))
+                .isEqualTo(5L);
+
+        assertThat(assertions.function("width_bucket", "0", "1E308", "-1E308", Long.toString(Long.MAX_VALUE)))
+                .isEqualTo(4611686018427387904L);
+
+        assertThat(assertions.function("width_bucket", Double.toString(Math.nextDown(1e308)), "-1E308", "1E308", "10"))
+                .isEqualTo(10L);
+
+        assertThat(assertions.function("width_bucket", Double.toString(Math.nextDown(1e308)), "1E308", "-1E308", "10"))
+                .isEqualTo(1L);
+
         // failure modes
         assertTrinoExceptionThrownBy(assertions.function("width_bucket", "3.14E0", "0", "4", "0")::evaluate)
                 .hasMessage("bucketCount must be greater than 0");
@@ -3804,13 +3832,17 @@ public class TestMathFunctions
     @Test
     public void testWidthBucketOverflowDescending()
     {
-        assertTrinoExceptionThrownBy(assertions.function("width_bucket", "infinity()", "4", "0", Long.toString(Long.MAX_VALUE))::evaluate)
+        assertTrinoExceptionThrownBy(assertions.function("width_bucket", "-infinity()", "4", "0", Long.toString(Long.MAX_VALUE))::evaluate)
                 .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
-                .hasMessage("Bucket for value Infinity is out of range");
+                .hasMessage("Bucket for value -Infinity is out of range");
 
-        assertTrinoExceptionThrownBy(assertions.function("width_bucket", "CAST(infinity() as REAL)", "4", "0", Long.toString(Long.MAX_VALUE))::evaluate)
+        assertTrinoExceptionThrownBy(assertions.function("width_bucket", "CAST(-infinity() as REAL)", "4", "0", Long.toString(Long.MAX_VALUE))::evaluate)
                 .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
-                .hasMessage("Bucket for value Infinity is out of range");
+                .hasMessage("Bucket for value -Infinity is out of range");
+
+        assertTrinoExceptionThrownBy(assertions.function("width_bucket", "-1", "4", "0", Long.toString(Long.MAX_VALUE))::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Bucket for value -1.0 is out of range");
     }
 
     @Test
