@@ -15,7 +15,6 @@ package io.trino.tests.product.suite;
 
 import io.trino.tests.product.TestGroup;
 import io.trino.tests.product.cli.CliEnvironment;
-import io.trino.tests.product.jdbc.JdbcBasicEnvironment;
 import io.trino.tests.product.suite.SuiteRunner.TestRunResult;
 
 import java.util.ArrayList;
@@ -31,11 +30,6 @@ public final class SuiteClients
         SuiteRunner.initialize(SuiteClients.class);
 
         List<TestRunResult> results = new ArrayList<>();
-
-        results.add(SuiteRunner.forEnvironment(JdbcBasicEnvironment.class)
-                .includeTag(TestGroup.Jdbc.class)
-                .excludeTag(TestGroup.ProfileSpecificTests.class)
-                .run());
 
         results.add(SuiteRunner.forEnvironment(CliEnvironment.class)
                 .includeTag(TestGroup.Cli.class)

@@ -71,6 +71,7 @@ import static io.trino.execution.QueryState.RUNNING;
 import static java.lang.Float.POSITIVE_INFINITY;
 import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.Locale.CHINESE;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -719,6 +720,20 @@ public abstract class BaseTrinoDriverTest
                 .hasMessage("Connection property timezone value is invalid: Asia/NOT_FOUND")
                 .hasRootCauseInstanceOf(ZoneRulesException.class)
                 .hasRootCauseMessage("Unknown time-zone ID: Asia/NOT_FOUND");
+    }
+
+    @Test
+    public void testSetLocale()
+            throws Exception
+    {
+        try (Connection connection = createConnection()) {
+            connection.unwrap(TrinoConnection.class).setLocale(CHINESE);
+            try (Statement statement = connection.createStatement();
+                    ResultSet rs = statement.executeQuery("SELECT date_format(TIMESTAMP '2001-01-09 09:04', '%M')")) {
+                assertThat(rs.next()).isTrue();
+                assertThat(rs.getString(1)).isEqualTo("\u4e00\u6708");
+            }
+        }
     }
 
     @Test
