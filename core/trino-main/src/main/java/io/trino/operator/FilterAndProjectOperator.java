@@ -54,12 +54,14 @@ public class FilterAndProjectOperator
         AggregatedMemoryContext localAggregatedMemoryContext = newSimpleAggregatedMemoryContext();
         LocalMemoryContext outputMemoryContext = localAggregatedMemoryContext.newLocalMemoryContext(FilterAndProjectOperator.class.getSimpleName());
         ConnectorSession connectorSession = operatorContext.getSession().toConnectorSession();
+        DriverYieldSignal yieldSignal = operatorContext.getDriverContext().getYieldSignal();
 
         this.pages = sourcePages
                 .flatMap(page -> pageProcessor.createWorkProcessor(
                         connectorSession,
                         outputMemoryContext,
                         metrics,
+                        yieldSignal,
                         SourcePage.create(page)))
                 .transformProcessor(processor -> mergePages(types, minOutputPageSize.toBytes(), minOutputPageRowCount, processor, localAggregatedMemoryContext))
                 .blocking(() -> operatorMemoryContext.setBytes(localAggregatedMemoryContext.getBytes()));
