@@ -30,6 +30,7 @@ import io.trino.split.PageSourceManager;
 import io.trino.split.SplitManager;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.planner.iterative.IterativeOptimizer;
+import io.trino.sql.planner.iterative.IterativeOptimizer.RuleGroup;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.iterative.RuleStats;
 import io.trino.sql.planner.iterative.rule.AdaptiveReorderPartitionedJoin;
@@ -407,239 +408,6 @@ public class PlanOptimizers
                 costCalculator,
                 columnPruningRules);
 
-        builder.add(
-                // Clean up all the sugar in expressions, e.g. AtTimeZone, must be run before all the other optimizers
-                new IterativeOptimizer(
-                        "DesugarLambdaExpressions",
-                        plannerContext,
-                        ruleStats,
-                        statsCalculator,
-                        costCalculator,
-                        ImmutableSet.<Rule<?>>builder()
-                                .addAll(new DesugarLambdaExpression().rules())
-                                .build()),
-                new IterativeOptimizer(
-                        "InitialPlanCleanup",
-                        plannerContext,
-                        ruleStats,
-                        statsCalculator,
-                        costCalculator,
-                        ImmutableSet.<Rule<?>>builder()
-                                .addAll(columnPruningRules)
-                                .addAll(projectionPushdownRules)
-                                .addAll(simplifyOptimizerRules)
-                                .addAll(new UnwrapRowSubscript(plannerContext).rules())
-                                .addAll(new PushCastIntoRow(plannerContext).rules())
-                                .add(new OptimizeRowPattern())
-                                .addAll(ImmutableSet.of(
-                                        new ImplementTableFunctionSource(metadata),
-                                        new UnwrapSingleColumnRowInApply(),
-                                        new RemoveEmptyUnionBranches(),
-                                        new EvaluateEmptyIntersect(),
-                                        new RemoveEmptyExceptBranches(),
-                                        new MergeFilters(),
-                                        new InlineProjections(),
-                                        new RemoveRedundantIdentityProjections(),
-                                        new RemoveFullSample(),
-                                        new EvaluateZeroSample(),
-                                        new PushOffsetThroughProject(),
-                                        new MergeUnion(),
-                                        new MergeLimits(),
-                                        new MergeLimitWithSort(),
-                                        new MergeLimitOverProjectWithSort(),
-                                        new MergeLimitWithTopN(),
-                                        new RemoveTrivialFilters(),
-                                        new RemoveRedundantLimit(),
-                                        new RemoveRedundantOffset(),
-                                        new RemoveRedundantSort(),
-                                        new RemoveRedundantSortBelowLimitWithTies(),
-                                        new RemoveRedundantTableFunction(),
-                                        new RemoveRedundantTopN(),
-                                        new RemoveRedundantDistinctLimit(),
-                                        new ReplaceRedundantJoinWithSource(),
-                                        new RemoveRedundantJoin(),
-                                        new ReplaceRedundantJoinWithProject(),
-                                        new RemoveRedundantEnforceSingleRowNode(),
-                                        new RemoveRedundantExists(),
-                                        new RemoveRedundantWindow(),
-                                        new ImplementFilteredAggregations(),
-                                        new OptimizeSingleAnyValueAggregation(),
-                                        new SingleDistinctAggregationToGroupBy(),
-                                        new MergeLimitWithDistinct(),
-                                        new PruneCountAggregationOverScalar(metadata),
-                                        new PruneOrderByInAggregation(metadata),
-                                        new PruneOrderByInWindowAggregation(metadata),
-                                        new RewriteSpatialPartitioningAggregation(plannerContext),
-                                        new SimplifyCountOverConstant(plannerContext),
-                                        new PreAggregateCaseAggregations(plannerContext),
-                                        new RemoveRedundantDistinctAggregation()))
-                                .build()),
-                // Union flattening must already be at fixpoint from InitialPlanCleanup before any
-                // limit-pushdown rules fire here, otherwise PushLimitThroughUnion would insert
-                // limits between nested unions and block MergeUnion.
-                new IterativeOptimizer(
-                        "Phase1",
-                        plannerContext,
-                        ruleStats,
-                        statsCalculator,
-                        costCalculator,
-                        ImmutableSet.<Rule<?>>builder()
-                                .addAll(projectionPushdownRules)
-                                .addAll(columnPruningRules)
-                                .addAll(limitPushdownRules)
-                                .addAll(simplifyOptimizerRules)
-                                .add(new ImplementOffset(metadata))
-                                .addAll(ImmutableSet.of(
-                                        new RemoveEmptyUnionBranches(),
-                                        new MergeFilters(),
-                                        new MergeLimits(),
-                                        new MergeLimitWithSort(),
-                                        new MergeLimitOverProjectWithSort(),
-                                        new MergeLimitWithTopN(),
-                                        new InlineProjections(),
-                                        new RemoveRedundantIdentityProjections()))
-                                .build()),
-                new UnaliasSymbolReferences(),
-                new IterativeOptimizer(
-                        "MergeSetOperations",
-                        plannerContext,
-                        ruleStats,
-                        statsCalculator,
-                        costCalculator,
-                        ImmutableSet.of(
-                                new RemoveRedundantIdentityProjections(),
-                                new MergeUnion(),
-                                new MergeIntersect(),
-                                new MergeExcept(),
-                                new PruneDistinctAggregation())),
-                new IterativeOptimizer(
-                        "ImplementSetOperationsAsUnion",
-                        plannerContext,
-                        ruleStats,
-                        statsCalculator,
-                        costCalculator,
-                        ImmutableSet.of(
-                                new ImplementIntersectDistinctAsUnion(metadata),
-                                new ImplementExceptDistinctAsUnion(metadata),
-                                new ImplementIntersectAll(metadata),
-                                new ImplementExceptAll(metadata))),
-                new LimitPushDown(), // Run the LimitPushDown after flattening set operators to make it easier to do the set flattening
-                new IterativeOptimizer(
-                        "Phase2",
-                        plannerContext,
-                        ruleStats,
-                        statsCalculator,
-                        costCalculator,
-                        ImmutableSet.<Rule<?>>builder()
-                                .addAll(columnPruningRules)
-                                .add(new InlineProjections())
-                                .add(new RemoveRedundantIdentityProjections())
-                                .add(new TransformExistsApplyToCorrelatedJoin(plannerContext))
-                                .build()),
-                new TransformQuantifiedComparisonApplyToCorrelatedJoin(metadata),
-                new IterativeOptimizer(
-                        "DecorrelateSubqueries",
-                        plannerContext,
-                        ruleStats,
-                        statsCalculator,
-                        costCalculator,
-                        ImmutableSet.of(
-                                new RemoveRedundantEnforceSingleRowNode(),
-                                new RemoveUnreferencedScalarSubqueries(),
-                                new TransformUncorrelatedSubqueryToJoin(),
-                                new TransformUncorrelatedInPredicateSubqueryToSemiJoin(),
-                                new TransformCorrelatedJoinToJoin(plannerContext),
-                                new DecorrelateInnerUnnestWithGlobalAggregation(metadata),
-                                new DecorrelateLeftUnnestWithGlobalAggregation(),
-                                new DecorrelateUnnest(metadata),
-                                new TransformCorrelatedGlobalAggregationWithProjection(plannerContext),
-                                new TransformCorrelatedGlobalAggregationWithoutProjection(plannerContext),
-                                new TransformCorrelatedDistinctAggregationWithProjection(plannerContext),
-                                new TransformCorrelatedDistinctAggregationWithoutProjection(plannerContext),
-                                new TransformCorrelatedGroupedAggregationWithProjection(plannerContext),
-                                new TransformCorrelatedGroupedAggregationWithoutProjection(plannerContext))),
-                new IterativeOptimizer(
-                        "RewriteCorrelatedSubqueries",
-                        plannerContext,
-                        ruleStats,
-                        statsCalculator,
-                        costCalculator,
-                        ImmutableSet.of(
-                                new ImplementLimitWithTies(metadata), // must be run after DecorrelateUnnest
-                                new RemoveUnreferencedScalarApplyNodes(),
-                                new TransformCorrelatedInPredicateToJoin(metadata), // must be run after columnPruningOptimizer
-                                new TransformCorrelatedScalarSubquery(metadata), // must be run after TransformCorrelatedAggregation rules
-                                new TransformCorrelatedJoinToJoin(plannerContext),
-                                new ImplementFilteredAggregations())),
-                new IterativeOptimizer(
-                        "FinalizeCorrelatedSubqueries",
-                        plannerContext,
-                        ruleStats,
-                        statsCalculator,
-                        costCalculator,
-                        ImmutableSet.of(
-                                new InlineProjections(),
-                                new RemoveRedundantIdentityProjections(),
-                                new TransformCorrelatedSingleRowSubqueryToProject(),
-                                new RemoveAggregationInSemiJoin(),
-                                new MergeProjectWithValues(),
-                                new ReplaceJoinOverConstantWithProject())),
-                new CheckSubqueryNodesAreRewritten(),
-                simplifyOptimizer // Should run after MergeProjectWithValues
-                        .withName("SimplifyExpressionsAfterMergeValues"),
-                new StatsRecordingPlanOptimizer(
-                        optimizerStats,
-                        new PredicatePushDown(plannerContext, false, false)),
-                new IterativeOptimizer(
-                        "PostSubqueryPredicateCleanup",
-                        plannerContext,
-                        ruleStats,
-                        statsCalculator,
-                        costCalculator,
-                        ImmutableSet.of(
-                                new RemoveEmptyUnionBranches(),
-                                new EvaluateEmptyIntersect(),
-                                new RemoveEmptyExceptBranches(),
-                                new PushFilterIntoValues(plannerContext), // must run after de-correlation
-                                new ReplaceJoinOverConstantWithProject(),
-                                new TransformFilteringSemiJoinToInnerJoin(), // must run after PredicatePushDown
-                                new RemoveRedundantDistinctAggregation())), // must also be run after TransformFilteringSemiJoinToInnerJoin
-                new IterativeOptimizer(
-                        "InlineFiltersAndPushFilterThroughAggregation",
-                        plannerContext,
-                        ruleStats,
-                        statsCalculator,
-                        costCalculator,
-                        ImmutableSet.<Rule<?>>builder()
-                                .add(new InlineProjectIntoFilter())
-                                .add(new SimplifyFilterPredicate(metadata))
-                                .addAll(columnPruningRules)
-                                .add(new InlineProjections())
-                                .addAll(new PushFilterThroughCountAggregation(plannerContext).rules()) // must run after PredicatePushDown and after TransformFilteringSemiJoinToInnerJoin
-                                .addAll(new PushFilterThroughBoolOrAggregation(plannerContext).rules())
-                                .add(new LimitBoolOrAggregationSource()) // must run after CheckSubqueryNodesAreRewritten
-                                .build()));
-
-        // Perform redirection before CBO rules to ensure stats from destination connector are used
-        // Perform redirection before agg, topN, limit, sample etc. push down into table scan as the destination connector may support a different set of push downs
-        // Perform redirection before push down of dereferences into table scan via PushProjectionIntoTableScan
-        // Perform redirection after at least one PredicatePushDown and PushPredicateIntoTableScan to allow connector to use pushed down predicates in redirection decision
-        // Perform redirection after at least table scan pruning rules because redirected table might have fewer columns
-        // PushPredicateIntoTableScan needs to be run again after redirection to ensure predicate push down into destination table scan
-        // Column pruning rules need to be run after redirection
-        builder.add(
-                new IterativeOptimizer(
-                        "ApplyTableScanRedirection",
-                        plannerContext,
-                        ruleStats,
-                        statsCalculator,
-                        costCalculator,
-                        ImmutableSet.<Rule<?>>builder()
-                                .add(new ApplyTableScanRedirection(plannerContext))
-                                .add(new PruneTableScanColumns(metadata))
-                                .addAll(new PushPredicateIntoTableScan(plannerContext, false).rules())
-                                .build()));
-
         Set<Rule<?>> pushIntoTableScanRulesExceptJoins = ImmutableSet.<Rule<?>>builder()
                 .addAll(columnPruningRules)
                 .addAll(projectionPushdownRules)
@@ -656,66 +424,265 @@ public class PlanOptimizers
                 .add(new RewriteTableFunctionToTableScan(plannerContext)) // must run after ImplementTableFunctionSource
                 .add(new RewriteExcludeColumnsFunctionToProjection()) // must run after ImplementTableFunctionSource
                 .build();
-        IterativeOptimizer pushIntoTableScanOptimizer = new IterativeOptimizer(
-                "PushIntoTableScan",
-                plannerContext,
-                ruleStats,
-                statsCalculator,
-                costCalculator,
-                pushIntoTableScanRulesExceptJoins);
-        builder.add(pushIntoTableScanOptimizer
-                .withName("PushIntoTableScanBeforeUnalias"));
-        builder.add(new UnaliasSymbolReferences());
-        builder.add(pushIntoTableScanOptimizer // TODO (https://github.com/trinodb/trino/issues/811) merge with the above after migrating UnaliasSymbolReferences to rules
-                .withName("PushIntoTableScanAfterUnalias"));
-
-        IterativeOptimizer pushProjectionIntoTableScanOptimizer = new IterativeOptimizer(
-                "PushProjectionIntoTableScan",
-                plannerContext,
-                ruleStats,
-                statsCalculator,
-                costCalculator,
-                ImmutableSet.<Rule<?>>builder()
-                        .addAll(projectionPushdownRules)
-                        .add(new PushProjectionIntoTableScan(plannerContext, scalarStatsCalculator))
-                        .build());
 
         builder.add(
                 new IterativeOptimizer(
-                        "OptimizeDistinctAggregations",
+                        "Pass1",
                         plannerContext,
                         ruleStats,
                         statsCalculator,
                         costCalculator,
-                        ImmutableSet.of(
-                                new RemoveEmptyUnionBranches(),
-                                new EvaluateEmptyIntersect(),
-                                new RemoveEmptyExceptBranches(),
-                                new RemoveRedundantIdentityProjections(),
-                                new PushAggregationThroughOuterJoin(),
-                                new ReplaceRedundantJoinWithSource(), // Run this after PredicatePushDown optimizer as it inlines filter constants
-                                // Run this after PredicatePushDown and PushProjectionIntoTableScan as it uses stats, and those two rules may reduce the number of partitions
-                                // and columns we need stats for thus reducing the overhead of reading statistics from the metastore.
-                                new MultipleDistinctAggregationsToSubqueries(taskCountEstimator, metadata),
-                                // Run SingleDistinctAggregationToGroupBy after MultipleDistinctAggregationsToSubqueries to ensure the single column distinct is optimized
-                                new SingleDistinctAggregationToGroupBy(),
-                                new OptimizeMixedDistinctAggregations(plannerContext, taskCountEstimator), // Run this after aggregation pushdown so that multiple distinct aggregations can be pushed into a connector
-                                // It also is run before MultipleDistinctAggregationToMarkDistinct to take precedence f enabled
-                                new ImplementFilteredAggregations(), // DistinctAggregationToGroupBy will add filters if fired
-                                new MultipleDistinctAggregationToMarkDistinct(taskCountEstimator, metadata))), // Run this after aggregation pushdown so that multiple distinct aggregations can be pushed into a connector
+                        ImmutableList.of(
+                                // Clean up all the sugar in expressions, e.g. AtTimeZone, must be run before all the other optimizers
+                                new RuleGroup(
+                                        "DesugarLambdaExpressions",
+                                        ImmutableSet.<Rule<?>>builder()
+                                                .addAll(new DesugarLambdaExpression().rules())
+                                                .build()),
+                                new RuleGroup(
+                                        "InitialPlanCleanup",
+                                        ImmutableSet.<Rule<?>>builder()
+                                                .addAll(columnPruningRules)
+                                                .addAll(projectionPushdownRules)
+                                                .addAll(simplifyOptimizerRules)
+                                                .addAll(new UnwrapRowSubscript(plannerContext).rules())
+                                                .addAll(new PushCastIntoRow(plannerContext).rules())
+                                                .add(new OptimizeRowPattern())
+                                                .addAll(ImmutableSet.of(
+                                                        new ImplementTableFunctionSource(metadata),
+                                                        new UnwrapSingleColumnRowInApply(),
+                                                        new RemoveEmptyUnionBranches(),
+                                                        new EvaluateEmptyIntersect(),
+                                                        new RemoveEmptyExceptBranches(),
+                                                        new MergeFilters(),
+                                                        new InlineProjections(),
+                                                        new RemoveRedundantIdentityProjections(),
+                                                        new RemoveFullSample(),
+                                                        new EvaluateZeroSample(),
+                                                        new PushOffsetThroughProject(),
+                                                        new MergeUnion(),
+                                                        new MergeLimits(),
+                                                        new MergeLimitWithSort(),
+                                                        new MergeLimitOverProjectWithSort(),
+                                                        new MergeLimitWithTopN(),
+                                                        new RemoveTrivialFilters(),
+                                                        new RemoveRedundantLimit(),
+                                                        new RemoveRedundantOffset(),
+                                                        new RemoveRedundantSort(),
+                                                        new RemoveRedundantSortBelowLimitWithTies(),
+                                                        new RemoveRedundantTableFunction(),
+                                                        new RemoveRedundantTopN(),
+                                                        new RemoveRedundantDistinctLimit(),
+                                                        new ReplaceRedundantJoinWithSource(),
+                                                        new RemoveRedundantJoin(),
+                                                        new ReplaceRedundantJoinWithProject(),
+                                                        new RemoveRedundantEnforceSingleRowNode(),
+                                                        new RemoveRedundantExists(),
+                                                        new RemoveRedundantWindow(),
+                                                        new ImplementFilteredAggregations(),
+                                                        new OptimizeSingleAnyValueAggregation(),
+                                                        new SingleDistinctAggregationToGroupBy(),
+                                                        new MergeLimitWithDistinct(),
+                                                        new PruneCountAggregationOverScalar(metadata),
+                                                        new PruneOrderByInAggregation(metadata),
+                                                        new PruneOrderByInWindowAggregation(metadata),
+                                                        new RewriteSpatialPartitioningAggregation(plannerContext),
+                                                        new SimplifyCountOverConstant(plannerContext),
+                                                        new PreAggregateCaseAggregations(plannerContext),
+                                                        new RemoveRedundantDistinctAggregation()))
+                                                .build()),
+                                // Union flattening must already be at fixpoint from InitialPlanCleanup before any
+                                // limit-pushdown rules fire here, otherwise PushLimitThroughUnion would insert
+                                // limits between nested unions and block MergeUnion.
+                                new RuleGroup(
+                                        "Phase1",
+                                        ImmutableSet.<Rule<?>>builder()
+                                                .addAll(projectionPushdownRules)
+                                                .addAll(columnPruningRules)
+                                                .addAll(limitPushdownRules)
+                                                .addAll(simplifyOptimizerRules)
+                                                .add(new ImplementOffset(metadata))
+                                                .addAll(ImmutableSet.of(
+                                                        new RemoveEmptyUnionBranches(),
+                                                        new MergeFilters(),
+                                                        new MergeLimits(),
+                                                        new MergeLimitWithSort(),
+                                                        new MergeLimitOverProjectWithSort(),
+                                                        new MergeLimitWithTopN(),
+                                                        new InlineProjections(),
+                                                        new RemoveRedundantIdentityProjections()))
+                                                .build()))),
+                new UnaliasSymbolReferences(),
                 new IterativeOptimizer(
-                        "Phase3",
+                        "Pass2",
+                        plannerContext,
+                        ruleStats,
+                        statsCalculator,
+                        costCalculator,
+                        ImmutableList.of(
+                                new RuleGroup(
+                                        "MergeSetOperations",
+                                        ImmutableSet.of(
+                                                new RemoveRedundantIdentityProjections(),
+                                                new MergeUnion(),
+                                                new MergeIntersect(),
+                                                new MergeExcept(),
+                                                new PruneDistinctAggregation())),
+                                new RuleGroup(
+                                        "ImplementSetOperationsAsUnion",
+                                        ImmutableSet.of(
+                                                new ImplementIntersectDistinctAsUnion(metadata),
+                                                new ImplementExceptDistinctAsUnion(metadata),
+                                                new ImplementIntersectAll(metadata),
+                                                new ImplementExceptAll(metadata))))),
+                new LimitPushDown(), // Run the LimitPushDown after flattening set operators to make it easier to do the set flattening
+                new IterativeOptimizer(
+                        "Phase2",
                         plannerContext,
                         ruleStats,
                         statsCalculator,
                         costCalculator,
                         ImmutableSet.<Rule<?>>builder()
+                                .addAll(columnPruningRules)
                                 .add(new InlineProjections())
                                 .add(new RemoveRedundantIdentityProjections())
-                                .addAll(simplifyOptimizerRules)
-                                .addAll(projectionPushdownRules)
-                                .add(new PushProjectionIntoTableScan(plannerContext, scalarStatsCalculator))
+                                .add(new TransformExistsApplyToCorrelatedJoin(plannerContext))
                                 .build()),
+                new TransformQuantifiedComparisonApplyToCorrelatedJoin(metadata),
+                new IterativeOptimizer(
+                        "Pass3",
+                        plannerContext,
+                        ruleStats,
+                        statsCalculator,
+                        costCalculator,
+                        ImmutableList.of(
+                                new RuleGroup(
+                                        "DecorrelateSubqueries",
+                                        ImmutableSet.of(
+                                                new RemoveRedundantEnforceSingleRowNode(),
+                                                new RemoveUnreferencedScalarSubqueries(),
+                                                new TransformUncorrelatedSubqueryToJoin(),
+                                                new TransformUncorrelatedInPredicateSubqueryToSemiJoin(),
+                                                new TransformCorrelatedJoinToJoin(plannerContext),
+                                                new DecorrelateInnerUnnestWithGlobalAggregation(metadata),
+                                                new DecorrelateLeftUnnestWithGlobalAggregation(),
+                                                new DecorrelateUnnest(metadata),
+                                                new TransformCorrelatedGlobalAggregationWithProjection(plannerContext),
+                                                new TransformCorrelatedGlobalAggregationWithoutProjection(plannerContext),
+                                                new TransformCorrelatedDistinctAggregationWithProjection(plannerContext),
+                                                new TransformCorrelatedDistinctAggregationWithoutProjection(plannerContext),
+                                                new TransformCorrelatedGroupedAggregationWithProjection(plannerContext),
+                                                new TransformCorrelatedGroupedAggregationWithoutProjection(plannerContext))),
+                                new RuleGroup(
+                                        "RewriteCorrelatedSubqueries",
+                                        ImmutableSet.of(
+                                                new ImplementLimitWithTies(metadata), // must be run after DecorrelateUnnest
+                                                new RemoveUnreferencedScalarApplyNodes(),
+                                                new TransformCorrelatedInPredicateToJoin(metadata), // must be run after columnPruningOptimizer
+                                                new TransformCorrelatedScalarSubquery(metadata), // must be run after TransformCorrelatedAggregation rules
+                                                new TransformCorrelatedJoinToJoin(plannerContext),
+                                                new ImplementFilteredAggregations())),
+                                new RuleGroup(
+                                        "FinalizeCorrelatedSubqueries",
+                                        ImmutableSet.of(
+                                                new InlineProjections(),
+                                                new RemoveRedundantIdentityProjections(),
+                                                new TransformCorrelatedSingleRowSubqueryToProject(),
+                                                new RemoveAggregationInSemiJoin(),
+                                                new MergeProjectWithValues(),
+                                                new ReplaceJoinOverConstantWithProject())))),
+                new CheckSubqueryNodesAreRewritten(),
+                simplifyOptimizer // Should run after MergeProjectWithValues
+                        .withName("SimplifyExpressionsAfterMergeValues"),
+                new StatsRecordingPlanOptimizer(
+                        optimizerStats,
+                        new PredicatePushDown(plannerContext, false, false)),
+                new IterativeOptimizer(
+                        "Pass4",
+                        plannerContext,
+                        ruleStats,
+                        statsCalculator,
+                        costCalculator,
+                        ImmutableList.of(
+                                new RuleGroup(
+                                        "PostSubqueryPredicateCleanup",
+                                        ImmutableSet.of(
+                                                new RemoveEmptyUnionBranches(),
+                                                new EvaluateEmptyIntersect(),
+                                                new RemoveEmptyExceptBranches(),
+                                                new PushFilterIntoValues(plannerContext), // must run after de-correlation
+                                                new ReplaceJoinOverConstantWithProject(),
+                                                new TransformFilteringSemiJoinToInnerJoin(), // must run after PredicatePushDown
+                                                new RemoveRedundantDistinctAggregation())), // must also be run after TransformFilteringSemiJoinToInnerJoin
+                                new RuleGroup(
+                                        "InlineFiltersAndPushFilterThroughAggregation",
+                                        ImmutableSet.<Rule<?>>builder()
+                                                .add(new InlineProjectIntoFilter())
+                                                .add(new SimplifyFilterPredicate(metadata))
+                                                .addAll(columnPruningRules)
+                                                .add(new InlineProjections())
+                                                .addAll(new PushFilterThroughCountAggregation(plannerContext).rules()) // must run after PredicatePushDown and after TransformFilteringSemiJoinToInnerJoin
+                                                .addAll(new PushFilterThroughBoolOrAggregation(plannerContext).rules())
+                                                .add(new LimitBoolOrAggregationSource()) // must run after CheckSubqueryNodesAreRewritten
+                                                .build()),
+                                // Perform redirection before CBO rules to ensure stats from destination connector are used
+                                // Perform redirection before agg, topN, limit, sample etc. push down into table scan as the destination connector may support a different set of push downs
+                                // Perform redirection before push down of dereferences into table scan via PushProjectionIntoTableScan
+                                // Perform redirection after at least one PredicatePushDown and PushPredicateIntoTableScan to allow connector to use pushed down predicates in redirection decision
+                                // Perform redirection after at least table scan pruning rules because redirected table might have fewer columns
+                                // PushPredicateIntoTableScan needs to be run again after redirection to ensure predicate push down into destination table scan
+                                // Column pruning rules need to be run after redirection
+                                new RuleGroup(
+                                        "ApplyTableScanRedirection",
+                                        ImmutableSet.<Rule<?>>builder()
+                                                .add(new ApplyTableScanRedirection(plannerContext))
+                                                .add(new PruneTableScanColumns(metadata))
+                                                .addAll(new PushPredicateIntoTableScan(plannerContext, false).rules())
+                                                .build()),
+                                new RuleGroup("PushIntoTableScanBeforeUnalias", pushIntoTableScanRulesExceptJoins))));
+        builder.add(new UnaliasSymbolReferences());
+
+        Set<Rule<?>> pushProjectionIntoTableScanRules = ImmutableSet.<Rule<?>>builder()
+                .addAll(projectionPushdownRules)
+                .add(new PushProjectionIntoTableScan(plannerContext, scalarStatsCalculator))
+                .build();
+
+        builder.add(
+                new IterativeOptimizer(
+                        "Pass5",
+                        plannerContext,
+                        ruleStats,
+                        statsCalculator,
+                        costCalculator,
+                        ImmutableList.of(
+                                new RuleGroup("PushIntoTableScanAfterUnalias", pushIntoTableScanRulesExceptJoins), // TODO (https://github.com/trinodb/trino/issues/811) merge with the above after migrating UnaliasSymbolReferences to rules
+                                new RuleGroup(
+                                        "OptimizeDistinctAggregations",
+                                        ImmutableSet.of(
+                                                new RemoveEmptyUnionBranches(),
+                                                new EvaluateEmptyIntersect(),
+                                                new RemoveEmptyExceptBranches(),
+                                                new RemoveRedundantIdentityProjections(),
+                                                new PushAggregationThroughOuterJoin(),
+                                                new ReplaceRedundantJoinWithSource(), // Run this after PredicatePushDown optimizer as it inlines filter constants
+                                                // Run this after PredicatePushDown and PushProjectionIntoTableScan as it uses stats, and those two rules may reduce the number of partitions
+                                                // and columns we need stats for thus reducing the overhead of reading statistics from the metastore.
+                                                new MultipleDistinctAggregationsToSubqueries(taskCountEstimator, metadata),
+                                                // Run SingleDistinctAggregationToGroupBy after MultipleDistinctAggregationsToSubqueries to ensure the single column distinct is optimized
+                                                new SingleDistinctAggregationToGroupBy(),
+                                                new OptimizeMixedDistinctAggregations(plannerContext, taskCountEstimator), // Run this after aggregation pushdown so that multiple distinct aggregations can be pushed into a connector
+                                                // It also is run before MultipleDistinctAggregationToMarkDistinct to take precedence f enabled
+                                                new ImplementFilteredAggregations(), // DistinctAggregationToGroupBy will add filters if fired
+                                                new MultipleDistinctAggregationToMarkDistinct(taskCountEstimator, metadata))), // Run this after aggregation pushdown so that multiple distinct aggregations can be pushed into a connector
+                                new RuleGroup(
+                                        "Phase3",
+                                        ImmutableSet.<Rule<?>>builder()
+                                                .add(new InlineProjections())
+                                                .add(new RemoveRedundantIdentityProjections())
+                                                .addAll(simplifyOptimizerRules)
+                                                .addAll(projectionPushdownRules)
+                                                .add(new PushProjectionIntoTableScan(plannerContext, scalarStatsCalculator))
+                                                .build()))),
                 // Projection pushdown rules may push reducing projections (e.g. dereferences) below filters for potential
                 // pushdown into the connectors. We invoke PredicatePushdown and PushPredicateIntoTableScan after this
                 // to leverage predicate pushdown on projected columns.
@@ -787,127 +754,111 @@ public class PlanOptimizers
                         optimizerStats,
                         new PredicatePushDown(plannerContext, true, false)),
                 new IterativeOptimizer(
-                        "SimplifyAfterCrossJoinPushdown",
+                        "Pass6",
                         plannerContext,
                         ruleStats,
                         statsCalculator,
                         costCalculator,
-                        ImmutableSet.<Rule<?>>builder()
-                                .addAll(simplifyOptimizerRules) // Should be always run after PredicatePushDown
-                                .addAll(new PushPredicateIntoTableScan(plannerContext, false).rules())
-                                .build()),
-                pushProjectionIntoTableScanOptimizer
-                        .withName("PushProjectionIntoTableScanAfterCrossJoin"),
+                        ImmutableList.of(
+                                new RuleGroup(
+                                        "SimplifyAfterCrossJoinPushdown",
+                                        ImmutableSet.<Rule<?>>builder()
+                                                .addAll(simplifyOptimizerRules) // Should be always run after PredicatePushDown
+                                                .addAll(new PushPredicateIntoTableScan(plannerContext, false).rules())
+                                                .build()),
+                                new RuleGroup("PushProjectionIntoTableScanAfterCrossJoin", pushProjectionIntoTableScanRules))),
                 // Projection pushdown rules may push reducing projections (e.g. dereferences) below filters for potential
                 // pushdown into the connectors. Invoke PredicatePushdown and PushPredicateIntoTableScan after this
                 // to leverage predicate pushdown on projected columns.
                 new StatsRecordingPlanOptimizer(optimizerStats, new PredicatePushDown(plannerContext, true, false)),
                 new IterativeOptimizer(
-                        "Phase5",
+                        "Pass7",
                         plannerContext,
                         ruleStats,
                         statsCalculator,
                         costCalculator,
-                        ImmutableSet.<Rule<?>>builder()
-                                .addAll(simplifyOptimizerRules) // Should be always run after PredicatePushDown
-                                .addAll(new PushPredicateIntoTableScan(plannerContext, false).rules())
-                                .addAll(columnPruningRules)
-                                .add(new RemoveRedundantIdentityProjections())
-                                .build()),
-                // Because ReorderJoins runs only once,
-                // PredicatePushDown, columnPruningOptimizer and RemoveRedundantIdentityProjections
-                // need to run beforehand in order to produce an optimal join order
-                // It also needs to run after EliminateCrossJoins so that its chosen order doesn't get undone.
-                new IterativeOptimizer(
-                        "ReorderJoins",
-                        plannerContext,
-                        ruleStats,
-                        statsCalculator,
-                        costCalculator,
-                        ImmutableSet.of(new ReorderJoins(plannerContext, costComparator))),
+                        ImmutableList.of(
+                                new RuleGroup(
+                                        "Phase5",
+                                        ImmutableSet.<Rule<?>>builder()
+                                                .addAll(simplifyOptimizerRules) // Should be always run after PredicatePushDown
+                                                .addAll(new PushPredicateIntoTableScan(plannerContext, false).rules())
+                                                .addAll(columnPruningRules)
+                                                .add(new RemoveRedundantIdentityProjections())
+                                                .build()),
+                                // Because ReorderJoins runs only once,
+                                // PredicatePushDown, columnPruningOptimizer and RemoveRedundantIdentityProjections
+                                // need to run beforehand in order to produce an optimal join order
+                                // It also needs to run after EliminateCrossJoins so that its chosen order doesn't get undone.
+                                new RuleGroup(
+                                        "ReorderJoins",
+                                        ImmutableSet.of(new ReorderJoins(plannerContext, costComparator))))),
                 // ReorderJoins may produce filters above joins that could (and should be) pushed back down
                 new StatsRecordingPlanOptimizer(optimizerStats, new PredicatePushDown(plannerContext, true, false)));
 
         builder.add(new IterativeOptimizer(
-                "Phase6",
+                "Pass8",
                 plannerContext,
                 ruleStats,
                 statsCalculator,
                 costCalculator,
-                ImmutableSet.<Rule<?>>builder()
-                        .add(new CreatePartialTopN())
-                        .add(new PushTopNThroughProject())
-                        .add(new PushTopNThroughOuterJoin())
-                        .add(new PushTopNThroughUnion())
-                        .add(new PushTopNIntoTableScan(metadata))
-                        .add(new RemoveRedundantIdentityProjections())
-                        .addAll(new ExtractSpatialJoins(plannerContext, splitManager, pageSourceManager).rules())
-                        .add(new InlineProjections())
-                        .add(new PushFilterIntoValues(plannerContext))
-                        .add(new ReplaceJoinOverConstantWithProject())
-                        .add(new ReplaceDecimalSumAndAvgWithSumAndCount(plannerContext)) // must run after unreferenced columns are pruned
-                        .add(new ReplaceStddevWithSqrtOfVariance(metadata)) // must run after unreferenced columns are pruned and symbols are unaliased
-                        .build()));
-
-        builder.add(new IterativeOptimizer(
-                "OptimizeWritesAndScanPartitioning",
-                plannerContext,
-                ruleStats,
-                statsCalculator,
-                costCalculator,
-                ImmutableSet.of(
-                        // Must run before AddExchanges
-                        new PushMergeWriterDeleteIntoConnector(metadata),
-                        new PushMergeWriterUpdateIntoConnector(metadata),
-                        new DetermineTableScanNodePartitioning(metadata, nodePartitioningManager, taskCountEstimator),
-                        // Must run after join reordering because join reordering creates
-                        // new join nodes without JoinNode.maySkipOutputDuplicates flag set
-                        new OptimizeDuplicateInsensitiveJoins())));
-
-        // Previous invocations of PushPredicateIntoTableScan do not prune using predicate expression. The invocation in AddExchanges
-        // does this pruning - and we may end up with empty union branches after that. We invoke PushPredicateIntoTableScan
-        // and rules to remove empty branches here to get empty values node through pushdown and then prune them.
-        builder.add(new IterativeOptimizer(
-                "PruneEmptyPlansAfterScanPushdown",
-                plannerContext,
-                ruleStats,
-                statsCalculator,
-                costCalculator,
-                ImmutableSet.<Rule<?>>builder()
-                        .addAll(new PushPredicateIntoTableScan(plannerContext, true).rules())
-                        .add(new RemoveEmptyUnionBranches())
-                        .add(new EvaluateEmptyIntersect())
-                        .add(new RemoveEmptyExceptBranches())
-                        .add(new TransformFilteringSemiJoinToInnerJoin())
-                        .build()));
-
-        builder.add(new IterativeOptimizer(
-                "DetermineJoinDistributions",
-                plannerContext,
-                ruleStats,
-                statsCalculator,
-                costCalculator,
-                ImmutableSet.of(
-                        new DetermineJoinDistributionType(costComparator, taskCountEstimator), // Must run before AddExchanges
-                        // Must run before AddExchanges and after ReplicateSemiJoinInDelete
-                        // to avoid temporarily having an invalid plan
-                        new DetermineSemiJoinDistributionType(costComparator, taskCountEstimator))));
-
-        builder.add(new IterativeOptimizer(
-                "PushJoinIntoTableScan",
-                plannerContext,
-                ruleStats,
-                statsCalculator,
-                costCalculator,
-                ImmutableSet.<Rule<?>>builder()
-                        .addAll(pushIntoTableScanRulesExceptJoins)
-                        // PushJoinIntoTableScan must run after ReorderJoins (and DetermineJoinDistributionType)
-                        // otherwise too early pushdown could prevent optimal plan from being selected.
-                        .add(new PushJoinIntoTableScan(plannerContext))
-                        // DetermineTableScanNodePartitioning is needed to ensure all table handles have proper partitioning determined
-                        // Must run before AddExchanges
-                        .add(new DetermineTableScanNodePartitioning(metadata, nodePartitioningManager, taskCountEstimator))
-                        .build()));
+                ImmutableList.of(
+                        new RuleGroup(
+                                "Phase6",
+                                ImmutableSet.<Rule<?>>builder()
+                                        .add(new CreatePartialTopN())
+                                        .add(new PushTopNThroughProject())
+                                        .add(new PushTopNThroughOuterJoin())
+                                        .add(new PushTopNThroughUnion())
+                                        .add(new PushTopNIntoTableScan(metadata))
+                                        .add(new RemoveRedundantIdentityProjections())
+                                        .addAll(new ExtractSpatialJoins(plannerContext, splitManager, pageSourceManager).rules())
+                                        .add(new InlineProjections())
+                                        .add(new PushFilterIntoValues(plannerContext))
+                                        .add(new ReplaceJoinOverConstantWithProject())
+                                        .add(new ReplaceDecimalSumAndAvgWithSumAndCount(plannerContext)) // must run after unreferenced columns are pruned
+                                        .add(new ReplaceStddevWithSqrtOfVariance(metadata)) // must run after unreferenced columns are pruned and symbols are unaliased
+                                        .build()),
+                        new RuleGroup(
+                                "OptimizeWritesAndScanPartitioning",
+                                ImmutableSet.of(
+                                        // Must run before AddExchanges
+                                        new PushMergeWriterDeleteIntoConnector(metadata),
+                                        new PushMergeWriterUpdateIntoConnector(metadata),
+                                        new DetermineTableScanNodePartitioning(metadata, nodePartitioningManager, taskCountEstimator),
+                                        // Must run after join reordering because join reordering creates
+                                        // new join nodes without JoinNode.maySkipOutputDuplicates flag set
+                                        new OptimizeDuplicateInsensitiveJoins())),
+                        // Previous invocations of PushPredicateIntoTableScan do not prune using predicate expression. The invocation in AddExchanges
+                        // does this pruning - and we may end up with empty union branches after that. We invoke PushPredicateIntoTableScan
+                        // and rules to remove empty branches here to get empty values node through pushdown and then prune them.
+                        new RuleGroup(
+                                "PruneEmptyPlansAfterScanPushdown",
+                                ImmutableSet.<Rule<?>>builder()
+                                        .addAll(new PushPredicateIntoTableScan(plannerContext, true).rules())
+                                        .add(new RemoveEmptyUnionBranches())
+                                        .add(new EvaluateEmptyIntersect())
+                                        .add(new RemoveEmptyExceptBranches())
+                                        .add(new TransformFilteringSemiJoinToInnerJoin())
+                                        .build()),
+                        new RuleGroup(
+                                "DetermineJoinDistributions",
+                                ImmutableSet.of(
+                                        new DetermineJoinDistributionType(costComparator, taskCountEstimator), // Must run before AddExchanges
+                                        // Must run before AddExchanges and after ReplicateSemiJoinInDelete
+                                        // to avoid temporarily having an invalid plan
+                                        new DetermineSemiJoinDistributionType(costComparator, taskCountEstimator))),
+                        new RuleGroup(
+                                "PushJoinIntoTableScan",
+                                ImmutableSet.<Rule<?>>builder()
+                                        .addAll(pushIntoTableScanRulesExceptJoins)
+                                        // PushJoinIntoTableScan must run after ReorderJoins (and DetermineJoinDistributionType)
+                                        // otherwise too early pushdown could prevent optimal plan from being selected.
+                                        .add(new PushJoinIntoTableScan(plannerContext))
+                                        // DetermineTableScanNodePartitioning is needed to ensure all table handles have proper partitioning determined
+                                        // Must run before AddExchanges
+                                        .add(new DetermineTableScanNodePartitioning(metadata, nodePartitioningManager, taskCountEstimator))
+                                        .build()))));
 
         if (!forceSingleNode) {
             builder.add(
@@ -947,26 +898,24 @@ public class PlanOptimizers
                 optimizerStats,
                 new PredicatePushDown(plannerContext, true, false)));
         builder.add(new IterativeOptimizer(
-                "SimplifyAfterLayoutPredicatePushdown",
+                "Pass9",
                 plannerContext,
                 ruleStats,
                 statsCalculator,
                 costCalculator,
-                ImmutableSet.<Rule<?>>builder()
-                        .addAll(simplifyOptimizerRules) // Should be always run after PredicatePushDown
-                        .add(new PushFilterIntoValues(plannerContext))
-                        .add(new ReplaceJoinOverConstantWithProject())
-                        .add(new RemoveRedundantPredicateAboveTableScan(plannerContext))
-                        .build()));
-        builder.add(pushProjectionIntoTableScanOptimizer
-                .withName("PushProjectionIntoTableScanAfterLayoutPushdown"));
-        builder.add(new IterativeOptimizer(
-                "PushInequalityBelowJoin",
-                plannerContext,
-                ruleStats,
-                statsCalculator,
-                costCalculator,
-                ImmutableSet.copyOf(new PushInequalityFilterExpressionBelowJoinRuleSet(metadata).rules())));
+                ImmutableList.of(
+                        new RuleGroup(
+                                "SimplifyAfterLayoutPredicatePushdown",
+                                ImmutableSet.<Rule<?>>builder()
+                                        .addAll(simplifyOptimizerRules) // Should be always run after PredicatePushDown
+                                        .add(new PushFilterIntoValues(plannerContext))
+                                        .add(new ReplaceJoinOverConstantWithProject())
+                                        .add(new RemoveRedundantPredicateAboveTableScan(plannerContext))
+                                        .build()),
+                        new RuleGroup("PushProjectionIntoTableScanAfterLayoutPushdown", pushProjectionIntoTableScanRules),
+                        new RuleGroup(
+                                "PushInequalityBelowJoin",
+                                ImmutableSet.copyOf(new PushInequalityFilterExpressionBelowJoinRuleSet(metadata).rules())))));
         // Projection pushdown rules may push reducing projections (e.g. dereferences) below filters for potential
         // pushdown into the connectors. Invoke PredicatePushdown and PushPredicateIntoTableScan after this
         // to leverage predicate pushdown on projected columns and to pushdown dynamic filters.
@@ -1008,57 +957,49 @@ public class PlanOptimizers
         builder.add(new AddLocalExchanges(plannerContext));
         // UseNonPartitionedJoinLookupSource needs to run after AddLocalExchanges since it operates on ExchangeNodes added by this optimizer.
         builder.add(new IterativeOptimizer(
-                "OptimizeLocalExchangeConsumers",
+                "Pass10",
                 plannerContext,
                 ruleStats,
                 statsCalculator,
                 costCalculator,
-                ImmutableSet.of(
-                        new UseNonPartitionedJoinLookupSource(),
-                        new GatherPartialTopN())));
-
-        // Optimizers above this do not need to care about aggregations with the type other than SINGLE
-        // This optimizer must be run after all exchange-related optimizers
-        builder.add(new IterativeOptimizer(
-                "PushPartialAggregations",
-                plannerContext,
-                ruleStats,
-                statsCalculator,
-                costCalculator,
-                ImmutableSet.<Rule<?>>builder()
-                        .addAll(new PushPartialAggregationThroughJoin().rules())
-                        .addAll(new PushPartialAggregationThroughExchange(plannerContext).rules())
-                        .add(new PruneJoinColumns(),
-                                new PruneJoinChildrenColumns(),
-                                new RemoveRedundantIdentityProjections(),
-                                new DeduplicatePartialAggregations())
-                        .build()));
+                ImmutableList.of(
+                        new RuleGroup(
+                                "OptimizeLocalExchangeConsumers",
+                                ImmutableSet.of(
+                                        new UseNonPartitionedJoinLookupSource(),
+                                        new GatherPartialTopN())),
+                        // Optimizers above this do not need to care about aggregations with the type other than SINGLE
+                        // This optimizer must be run after all exchange-related optimizers
+                        new RuleGroup(
+                                "PushPartialAggregations",
+                                ImmutableSet.<Rule<?>>builder()
+                                        .addAll(new PushPartialAggregationThroughJoin().rules())
+                                        .addAll(new PushPartialAggregationThroughExchange(plannerContext).rules())
+                                        .add(new PruneJoinColumns(),
+                                                new PruneJoinChildrenColumns(),
+                                                new RemoveRedundantIdentityProjections(),
+                                                new DeduplicatePartialAggregations())
+                                        .build()))));
         builder.add(new UnaliasSymbolReferences()); // Resolve symbol renames added by pushing partial aggregations
         builder.add(new IterativeOptimizer(
-                "AddPartialAggBelowGroupIdExchanges",
+                "Pass11",
                 plannerContext,
                 ruleStats,
                 statsCalculator,
                 costCalculator,
-                new AddExchangesBelowPartialAggregationOverGroupIdRuleSet(plannerContext, taskCountEstimator, taskManagerConfig).rules()));
-        builder.add(new IterativeOptimizer(
-                "AddIntermediateAggregations",
-                plannerContext,
-                ruleStats,
-                statsCalculator,
-                costCalculator,
-                ImmutableSet.of(
-                        new AddIntermediateAggregations(),
-                        new RemoveRedundantIdentityProjections())));
-        // DO NOT add optimizers that change the plan shape (computations) after this point
-
-        builder.add(new IterativeOptimizer(
-                "AddDynamicFilterSources",
-                plannerContext,
-                ruleStats,
-                statsCalculator,
-                costCalculator,
-                AddDynamicFilterSource.rules()));
+                ImmutableList.of(
+                        new RuleGroup(
+                                "AddPartialAggBelowGroupIdExchanges",
+                                new AddExchangesBelowPartialAggregationOverGroupIdRuleSet(plannerContext, taskCountEstimator, taskManagerConfig).rules()),
+                        new RuleGroup(
+                                "AddIntermediateAggregations",
+                                ImmutableSet.of(
+                                        new AddIntermediateAggregations(),
+                                        new RemoveRedundantIdentityProjections())),
+                        // DO NOT add optimizers that change the plan shape (computations) after this point
+                        new RuleGroup(
+                                "AddDynamicFilterSources",
+                                AddDynamicFilterSource.rules()))));
         // If AddDynamicFilterSource fails to rewrite dynamic filter from JoinNode/SemiJoinNode to DynamicFilterSourceNode,
         // RemoveUnsupportedDynamicFilters needs to be run again to clean up the corresponding dynamic filter expression left over the table scan.
         builder.add(new RemoveUnsupportedDynamicFilters(plannerContext));

@@ -167,12 +167,6 @@ public class PushPredicateIntoTableScan
             return Objects.equals(tableScan.getEnforcedConstraint(), rewrittenTableScan.getEnforcedConstraint()) &&
                     Objects.equals(tableScan.getTable(), rewrittenTableScan.getTable());
         }
-
-        @VisibleForTesting
-        public boolean getPruneWithPredicateExpression()
-        {
-            return pruneWithPredicateExpression;
-        }
     }
 
     public static Optional<PlanNode> pushFilterIntoTableScan(
