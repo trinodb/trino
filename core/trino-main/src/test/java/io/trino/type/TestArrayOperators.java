@@ -6280,4 +6280,73 @@ public class TestArrayOperators
                 COLUMNAR.function("cardinality", new Reference(VARCHAR_ARRAY, "input")),
                 new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, varcharArrayBlock())));
     }
+
+    @Test
+    public void testColumnarArrayToArrayCast()
+    {
+        // Narrowing varchar elements, including null arrays, null elements, and a region offset
+        ArrayType narrowedVarcharArray = new ArrayType(createVarcharType(5));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(VARCHAR_ARRAY, "input"), narrowedVarcharArray),
+                new Input("input", VARCHAR_ARRAY, varcharArrayBlock()));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(VARCHAR_ARRAY, "input"), narrowedVarcharArray),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, varcharArrayBlock())));
+
+        // Widening fixed-width elements: array(integer) -> array(bigint)
+        ArrayType integerArray = new ArrayType(INTEGER);
+        ArrayType bigintArray = new ArrayType(BIGINT);
+        ArrayBlockBuilder intArrayBuilder = integerArray.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                intArrayBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            intArrayBuilder.buildEntry(elements -> {
+                for (int element = 0; element < value % 4; element++) {
+                    if ((value + element) % 5 == 4) {
+                        elements.appendNull();
+                    }
+                    else {
+                        INTEGER.writeLong(elements, value * 10 + element);
+                    }
+                }
+            });
+        }
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(integerArray, "input"), bigintArray),
+                new Input("input", integerArray, intArrayBuilder.build()));
+
+        // Element cast failure at interior positions (symmetric under reverse dictionary encoding) must not fail when filtered out
+        IntPredicate invalid = position -> position % 10 == 3 || position % 10 == 6;
+        ArrayBlockBuilder failingArrayBuilder = VARCHAR_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (!invalid.test(position) && position % 7 == 4) {
+                failingArrayBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            failingArrayBuilder.buildEntry(elements -> {
+                if (invalid.test(value)) {
+                    VARCHAR.writeString(elements, "not-a-number");
+                }
+                else {
+                    for (int element = 0; element < value % 4; element++) {
+                        if ((value + element) % 5 == 4) {
+                            elements.appendNull();
+                        }
+                        else {
+                            VARCHAR.writeString(elements, Integer.toString(value * 10 + element));
+                        }
+                    }
+                }
+            });
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.cast(new Reference(VARCHAR_ARRAY, "input"), bigintArray),
+                invalid,
+                INVALID_CAST_ARGUMENT,
+                new Input("input", VARCHAR_ARRAY, failingArrayBuilder.build()));
+    }
 }
