@@ -223,7 +223,7 @@ final class ArrayElementBlockProjection
             }
             return toIntExact(index - 1);
         }
-        if (Math.abs(index) > length) {
+        if (index < -length || index > length) {
             return -1;
         }
         if (index > 0) {
