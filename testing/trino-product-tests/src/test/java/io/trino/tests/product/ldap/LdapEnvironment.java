@@ -23,6 +23,7 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.startupcheck.IsRunningStartupCheckStrategy;
 import org.testcontainers.containers.wait.strategy.Wait;
+import org.testcontainers.images.builder.Transferable;
 import org.testcontainers.utility.DockerImageName;
 import org.testcontainers.utility.MountableFile;
 
@@ -30,13 +31,11 @@ import javax.naming.Context;
 import javax.naming.NameAlreadyBoundException;
 import javax.naming.NamingException;
 import javax.naming.directory.Attribute;
-import javax.naming.directory.AttributeInUseException;
 import javax.naming.directory.Attributes;
 import javax.naming.directory.BasicAttribute;
 import javax.naming.directory.BasicAttributes;
 import javax.naming.directory.DirContext;
 import javax.naming.directory.InitialDirContext;
-import javax.naming.directory.ModificationItem;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -56,47 +55,43 @@ import static io.trino.testing.containers.TrinoProductTestContainer.configureTri
 import static java.lang.String.format;
 
 /**
- * Abstract base environment for LDAP authentication tests.
- * <p>
- * This environment configures:
- * <ul>
- *   <li>OpenLDAP server with SSL (LDAPS on port 636)</li>
- *   <li>Trino with HTTPS and LDAP password authentication</li>
- *   <li>Pre-configured LDAP users and groups for testing</li>
- * </ul>
- * <p>
- * Subclasses configure specific authentication settings.
+ * LDAP environment with referral-enabled OpenLDAP over LDAPS and a fallback file password authenticator.
  */
-public abstract class LdapEnvironment
+public class LdapEnvironment
         extends ProductTestEnvironment
 {
-    protected static final String OPENLDAP_IMAGE = "ghcr.io/trinodb/testing/almalinux9-oj17-openldap:" + TestingProperties.getDockerImagesVersion();
-    protected static final String OPENLDAP_REFERRALS_IMAGE = "ghcr.io/trinodb/testing/almalinux9-oj17-openldap-referrals:" + TestingProperties.getDockerImagesVersion();
-    protected static final int LDAP_PORT = 389;
-    protected static final int LDAPS_PORT = 636;
-    protected static final int HTTPS_PORT = 8443;
+    private static final String OPENLDAP_REFERRALS_IMAGE = "ghcr.io/trinodb/testing/almalinux9-oj17-openldap-referrals:" + TestingProperties.getDockerImagesVersion();
+    private static final int LDAP_PORT = 389;
+    private static final int LDAPS_PORT = 636;
+    private static final int HTTPS_PORT = 8443;
     private static final String DEFAULT_TRINO_IMAGE = "trinodb/trino:latest";
     private static final String TRINO_IMAGE_PROPERTY = "trino.product-tests.image";
 
-    protected static final String LDAP_PASSWORD = "LDAPPass123";
-    protected static final String BASE_DN = "dc=trino,dc=testldap,dc=com";
-    protected static final String AMERICA_ORG_DN = "ou=America," + BASE_DN;
-    protected static final String ASIA_ORG_DN = "ou=Asia," + BASE_DN;
-    protected static final String EUROPE_ORG_DN = "ou=Europe," + BASE_DN;
+    private static final String DEFAULT_USER = "DefaultGroupUser";
+    private static final String ORPHAN_USER = "OrphanUser";
+    private static final String LDAP_PASSWORD = "LDAPPass123";
+    private static final String ONLY_FILE_USER = "OnlyFileUser";
+    private static final String FILE_USER_PASSWORD = "FILEPass123";
+    private static final String ONLY_FILE_USER_PASSWORD = "secondFILEPass123";
+    private static final String DEFAULT_USER_FILE_PASSWORD_HASH = "$2y$10$xA36wzOAnGWJmukr/zItyOrOyXPD6prgszOCN93MyFUpMAbGKcklm";
+    private static final String ONLY_FILE_USER_PASSWORD_HASH = "$2y$10$002FmBq75Pos5V5esmi2k.86UpK6BbJRYHt9fpehdj1pJ6xZy5c1S";
+    private static final String BASE_DN = "dc=trino,dc=testldap,dc=com";
+    private static final String AMERICA_ORG_DN = "ou=America," + BASE_DN;
+    private static final String ASIA_ORG_DN = "ou=Asia," + BASE_DN;
 
     private static final String CLI_CONTAINER_PATH = "/docker/trino-cli";
     // Path where certs are stored inside the Trino container
     private static final String TRINO_CERTS_DIR = "/etc/trino/certs";
     private static final String TRINO_HTTPS_CERT_RESOURCE = "oauth2/cert/trino.pem";
     private static final String TRINO_HTTPS_CERT_FILE = "trino-server.pem";
-    protected static final String TRINO_LDAP_CLIENT_CERT_FILE = "trino-client-for-ldap.pem";
+    private static final String TRINO_LDAP_CLIENT_CERT_FILE = "trino-client-for-ldap.pem";
     private static final String TRINO_TRUSTSTORE_RESOURCE = "oauth2/cert/truststore.jks";
     private static final String TRUSTSTORE_PASSWORD = "123456";
     private static final String TRINO_HOST = "trino";
 
     private Network network;
-    protected GenericContainer<?> ldapServer;
-    protected GenericContainer<?> trinoContainer;
+    private GenericContainer<?> ldapServer;
+    private GenericContainer<?> trinoContainer;
     private Path truststorePath;
     private Path cliJarPath;
     private Path tempCertsDir;
@@ -111,7 +106,7 @@ public abstract class LdapEnvironment
         network = Network.newNetwork();
 
         // Start OpenLDAP server with both SSL and non-SSL ports
-        ldapServer = new GenericContainer<>(DockerImageName.parse(getOpenLdapImage()))
+        ldapServer = new GenericContainer<>(DockerImageName.parse(OPENLDAP_REFERRALS_IMAGE))
                 .withNetwork(network)
                 .withNetworkAliases("ldapserver")
                 .withExposedPorts(LDAP_PORT, LDAPS_PORT)
@@ -164,7 +159,7 @@ public abstract class LdapEnvironment
             trinoContainer.withCopyFileToContainer(MountableFile.forHostPath(cliJarPath, 0755), CLI_CONTAINER_PATH);
         }
 
-        // Configure Trino for HTTPS and LDAP (subclass-specific)
+        // Configure Trino for HTTPS, LDAPS, and file fallback authentication
         configureTrino(trinoContainer);
 
         // Wait for Trino to fully start including password authenticator loading
@@ -176,25 +171,44 @@ public abstract class LdapEnvironment
         trinoContainer.start();
     }
 
-    /**
-     * Subclasses override this to provide specific Trino configuration.
-     */
-    protected abstract void configureTrino(GenericContainer<?> container);
+    private void configureTrino(GenericContainer<?> container)
+    {
+        container.withCopyToContainer(
+                Transferable.of(getConfigProperties()),
+                "/etc/trino/config.properties");
+
+        container.withCopyToContainer(
+                Transferable.of(getLdapPasswordAuthenticatorProperties()),
+                "/etc/trino/password-authenticator.properties");
+
+        container.withCopyToContainer(
+                Transferable.of(
+                        """
+                        password-authenticator.name=file
+                        file.password-file=etc/password.db
+                        """),
+                "/etc/trino/file-authenticator.properties");
+
+        // bcrypt hashes for FILE_USER_PASSWORD and ONLY_FILE_USER_PASSWORD
+        container.withCopyToContainer(
+                Transferable.of(
+                        """
+                        %s:%s
+                        %s:%s
+                        """.formatted(
+                                DEFAULT_USER,
+                                DEFAULT_USER_FILE_PASSWORD_HASH,
+                                ONLY_FILE_USER,
+                                ONLY_FILE_USER_PASSWORD_HASH)),
+                "/etc/trino/password.db");
+    }
 
     private static String getDefaultTrinoImage()
     {
         return System.getProperty(TRINO_IMAGE_PROPERTY, DEFAULT_TRINO_IMAGE);
     }
 
-    protected String getOpenLdapImage()
-    {
-        return OPENLDAP_IMAGE;
-    }
-
-    /**
-     * Returns the base config.properties content for HTTPS.
-     */
-    protected String getBaseConfigProperties()
+    private static String getConfigProperties()
     {
         return """
                node.id=trino-coordinator
@@ -209,15 +223,13 @@ public abstract class LdapEnvironment
                http-server.https.enabled=true
                http-server.https.keystore.path=%s/%s
                http-server.authentication.type=PASSWORD
+               password-authenticator.config-files=etc/password-authenticator.properties,etc/file-authenticator.properties
                internal-communication.shared-secret=internal-shared-secret
                catalog.management=dynamic
                """.formatted(TRINO_CERTS_DIR, TRINO_HTTPS_CERT_FILE);
     }
 
-    /**
-     * Returns the base password-authenticator.properties content for LDAP.
-     */
-    protected String getLdapPasswordAuthenticatorProperties()
+    private static String getLdapPasswordAuthenticatorProperties()
     {
         return """
                password-authenticator.name=ldap
@@ -225,27 +237,13 @@ public abstract class LdapEnvironment
                ldap.ssl.keystore.path=%s/%s
                ldap.ssl.truststore.path=%s/openldap-certificate.pem
                ldap.user-bind-pattern=uid=${USER},ou=America,dc=trino,dc=testldap,dc=com:uid=${USER},ou=Asia,dc=trino,dc=testldap,dc=com
-               ldap.user-base-dn=dc=trino,dc=testldap,dc=com
+               ldap.user-base-dn=ou=World,dc=trino,dc=testldap,dc=com
+               ldap.ignore-referrals=false
                ldap.group-auth-pattern=(&(objectClass=inetOrgPerson)(uid=${USER})(memberof=cn=DefaultGroup,ou=America,dc=trino,dc=testldap,dc=com))
                """.formatted(TRINO_CERTS_DIR, TRINO_LDAP_CLIENT_CERT_FILE, TRINO_CERTS_DIR);
     }
 
-    public String expectedUserNotInGroupMessage(String user)
-    {
-        return format("Authentication failed: Access Denied: User [%s] not a member of an authorized group", user);
-    }
-
     public String expectedWrongLdapPasswordMessage()
-    {
-        return "Authentication failed: Access Denied: Invalid credentials";
-    }
-
-    public String expectedWrongLdapUserMessage()
-    {
-        return "Authentication failed: Access Denied: Invalid credentials";
-    }
-
-    public String expectedFailedBindMessage()
     {
         return "Authentication failed: Access Denied: Invalid credentials";
     }
@@ -326,34 +324,13 @@ public abstract class LdapEnvironment
             // Create organizations
             createOrganization(context, "America", BASE_DN);
             createOrganization(context, "Asia", BASE_DN);
-            createOrganization(context, "Europe", BASE_DN);
 
             // Create users in Asia org (default)
-            createUser(context, "DefaultGroupUser", ASIA_ORG_DN, LDAP_PASSWORD);
-            createUser(context, "ChildGroupUser", ASIA_ORG_DN, LDAP_PASSWORD);
-            createUser(context, "ParentGroupUser", ASIA_ORG_DN, LDAP_PASSWORD);
-            createUser(context, "OrphanUser", ASIA_ORG_DN, LDAP_PASSWORD);
-            createUser(context, "User WithSpecialPwd", ASIA_ORG_DN, "LDAP:Pass ~!@#$%^&*()_+{}|:\"<>?/.,';\\][=-`");
-            createUser(context, "UserInMultipleGroups", ASIA_ORG_DN, LDAP_PASSWORD);
+            createUser(context, DEFAULT_USER, ASIA_ORG_DN, LDAP_PASSWORD);
+            createUser(context, ORPHAN_USER, ASIA_ORG_DN, LDAP_PASSWORD);
 
-            // Create users in specific orgs
-            createUser(context, "AmericanUser", AMERICA_ORG_DN, LDAP_PASSWORD);
-            createUser(context, "EuropeUser", EUROPE_ORG_DN, LDAP_PASSWORD);
-
-            // Legacy coverage used nested groups: DefaultGroup contains ChildGroup and ParentGroup
-            // contains DefaultGroup plus a directly authorized user.
-            String childGroupDn = createGroup(context, "ChildGroup", AMERICA_ORG_DN, "uid=ChildGroupUser," + ASIA_ORG_DN);
-            String defaultGroupDn = createGroup(context, "DefaultGroup", AMERICA_ORG_DN, "uid=DefaultGroupUser," + ASIA_ORG_DN);
-            String parentGroupDn = createGroup(context, "ParentGroup", AMERICA_ORG_DN, "uid=ParentGroupUser," + ASIA_ORG_DN);
-
-            // Add additional users to default group
-            addMemberToGroup(context, defaultGroupDn, childGroupDn);
-            addUserToGroup(context, defaultGroupDn, "uid=User WithSpecialPwd," + ASIA_ORG_DN);
-            addUserToGroup(context, defaultGroupDn, "uid=UserInMultipleGroups," + ASIA_ORG_DN);
-            addUserToGroup(context, defaultGroupDn, "uid=AmericanUser," + AMERICA_ORG_DN);
-            addUserToGroup(context, defaultGroupDn, "uid=EuropeUser," + EUROPE_ORG_DN);
-            addMemberToGroup(context, parentGroupDn, defaultGroupDn);
-            addUserToGroup(context, parentGroupDn, "uid=UserInMultipleGroups," + ASIA_ORG_DN);
+            // Create authorized group containing only DEFAULT_USER
+            createGroup(context, "DefaultGroup", AMERICA_ORG_DN, "uid=" + DEFAULT_USER + "," + ASIA_ORG_DN);
         }
         finally {
             context.close();
@@ -437,28 +414,6 @@ public abstract class LdapEnvironment
             // Group already exists in the LDAP directory - ignore
         }
         return groupDn;
-    }
-
-    @SuppressWarnings("BanJNDI")
-    private void addUserToGroup(DirContext context, String groupDn, String userDn)
-            throws NamingException
-    {
-        addMemberToGroup(context, groupDn, userDn);
-    }
-
-    @SuppressWarnings("BanJNDI")
-    private void addMemberToGroup(DirContext context, String groupDn, String memberDn)
-            throws NamingException
-    {
-        ModificationItem[] mods = new ModificationItem[] {
-                new ModificationItem(DirContext.ADD_ATTRIBUTE, new BasicAttribute("member", memberDn)),
-        };
-        try {
-            context.modifyAttributes(groupDn, mods);
-        }
-        catch (AttributeInUseException _) {
-            // Member already in group - ignore
-        }
     }
 
     // ==================== ProductTestEnvironment Methods ====================
@@ -595,93 +550,6 @@ public abstract class LdapEnvironment
                         .toArray(new String[0]));
     }
 
-    /**
-     * Executes a CLI command without password (for testing auth failure).
-     */
-    public ExecResult executeCliWithoutPassword(String user, String... args)
-            throws IOException, InterruptedException
-    {
-        List<String> command = new ArrayList<>();
-        command.add(CLI_CONTAINER_PATH);
-        command.add("--server");
-        command.add("https://localhost:8443");
-        command.add("--insecure");
-        command.add("--user");
-        command.add(user);
-
-        for (String arg : args) {
-            command.add(arg);
-        }
-
-        return trinoContainer.execInContainer(command.toArray(new String[0]));
-    }
-
-    /**
-     * Executes a CLI command using HTTP URL (for testing SSL requirement).
-     */
-    public ExecResult executeCliWithHttpUrl(String user, String password, String... args)
-            throws IOException, InterruptedException
-    {
-        List<String> command = new ArrayList<>();
-        command.add(CLI_CONTAINER_PATH);
-        command.add("--server");
-        command.add("http://localhost:8080");  // HTTP instead of HTTPS
-        command.add("--user");
-        command.add(user);
-        command.add("--password");
-
-        for (String arg : args) {
-            command.add(arg);
-        }
-
-        // Set TRINO_PASSWORD environment variable
-        return trinoContainer.execInContainer(
-                ImmutableList.<String>builder()
-                        .add("/bin/bash", "-c")
-                        .add("TRINO_PASSWORD=" + escapeForBash(password) + " " + String.join(" ", escapeCommand(command)))
-                        .build()
-                        .toArray(new String[0]));
-    }
-
-    /**
-     * Executes a CLI command with wrong truststore password (for testing SSL setup error).
-     */
-    public ExecResult executeCliWithWrongTruststorePassword(String user, String password, String... args)
-            throws IOException, InterruptedException
-    {
-        List<String> command = new ArrayList<>();
-        command.add(CLI_CONTAINER_PATH);
-        command.add("--server");
-        command.add("https://localhost:8443");
-        command.add("--truststore-path");
-        command.add(TRINO_CERTS_DIR + "/cacerts.jks");
-        command.add("--truststore-password");
-        command.add("wrong_password");  // Wrong password
-        command.add("--user");
-        command.add(user);
-        command.add("--password");
-
-        for (String arg : args) {
-            command.add(arg);
-        }
-
-        // Set TRINO_PASSWORD environment variable
-        return trinoContainer.execInContainer(
-                ImmutableList.<String>builder()
-                        .add("/bin/bash", "-c")
-                        .add("TRINO_PASSWORD=" + escapeForBash(password) + " " + String.join(" ", escapeCommand(command)))
-                        .build()
-                        .toArray(new String[0]));
-    }
-
-    /**
-     * Returns the Trino container for advanced CLI operations.
-     */
-    public GenericContainer<?> getTrinoContainer()
-    {
-        return trinoContainer;
-    }
-
     private List<String> escapeCommand(List<String> command)
     {
         return command.stream()
@@ -734,16 +602,6 @@ public abstract class LdapEnvironment
         return TRINO_HOST;
     }
 
-    public String getTrinoHost()
-    {
-        return trinoContainer.getHost();
-    }
-
-    public int getTrinoPort()
-    {
-        return trinoContainer.getMappedPort(HTTPS_PORT);
-    }
-
     public String getTruststorePath()
     {
         return truststorePath.toAbsolutePath().toString();
@@ -756,7 +614,7 @@ public abstract class LdapEnvironment
 
     public String getDefaultUser()
     {
-        return "DefaultGroupUser";
+        return DEFAULT_USER;
     }
 
     public String getDefaultPassword()
@@ -764,48 +622,23 @@ public abstract class LdapEnvironment
         return LDAP_PASSWORD;
     }
 
-    public String getLdapPassword()
-    {
-        return LDAP_PASSWORD;
-    }
-
-    public String getChildGroupUser()
-    {
-        return "ChildGroupUser";
-    }
-
-    public String getParentGroupUser()
-    {
-        return "ParentGroupUser";
-    }
-
     public String getOrphanUser()
     {
-        return "OrphanUser";
+        return ORPHAN_USER;
     }
 
-    public String getSpecialUser()
+    public String getFileUserPassword()
     {
-        return "User WithSpecialPwd";
+        return FILE_USER_PASSWORD;
     }
 
-    public String getSpecialUserPassword()
+    public String getOnlyFileUser()
     {
-        return "LDAP:Pass ~!@#$%^&*()_+{}|:\"<>?/.,';\\][=-`";
+        return ONLY_FILE_USER;
     }
 
-    public String getUserInMultipleGroups()
+    public String getOnlyFileUserPassword()
     {
-        return "UserInMultipleGroups";
-    }
-
-    public String getUserInAmerica()
-    {
-        return "AmericanUser";
-    }
-
-    public String getUserInEurope()
-    {
-        return "EuropeUser";
+        return ONLY_FILE_USER_PASSWORD;
     }
 }
