@@ -612,6 +612,10 @@ public final class StringFunctions
         checkCondition(index > 0, INVALID_FUNCTION_ARGUMENT, "Index must be greater than zero");
         // Empty delimiter? Then every character will be a split
         if (delimiter.length() == 0) {
+            if (index > string.length()) {
+                // the byte length is an upper bound on the code point count, so this also keeps toIntExact below in range
+                return null;
+            }
             int startCodePoint = toIntExact(index);
 
             int indexStart = offsetOfCodePoint(string, startCodePoint - 1);
