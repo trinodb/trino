@@ -14,9 +14,8 @@
 package io.trino.filesystem.s3;
 
 import io.opentelemetry.api.OpenTelemetry;
+import org.junit.jupiter.api.AutoClose;
 import org.junit.jupiter.api.Test;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.localstack.LocalStackContainer;
 import org.testcontainers.utility.DockerImageName;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -26,19 +25,19 @@ import software.amazon.awssdk.services.s3.S3Client;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-@Testcontainers
 public class TestS3FileSystemLocalStack
         extends AbstractTestS3FileSystem
 {
     private static final String BUCKET = "test-bucket";
 
-    @Container
-    private static final LocalStackContainer LOCALSTACK = new LocalStackContainer(DockerImageName.parse("localstack/localstack:4.14.0"))
+    @AutoClose
+    private final LocalStackContainer localStack = new LocalStackContainer(DockerImageName.parse("localstack/localstack:4.14.0"))
             .withServices("s3");
 
     @Override
     protected void initEnvironment()
     {
+        localStack.start();
         try (S3Client s3Client = createS3Client()) {
             s3Client.createBucket(builder -> builder.bucket(BUCKET).build());
         }
@@ -54,10 +53,10 @@ public class TestS3FileSystemLocalStack
     protected S3Client createS3Client()
     {
         return S3Client.builder()
-                .endpointOverride(LOCALSTACK.getEndpoint())
-                .region(Region.of(LOCALSTACK.getRegion()))
+                .endpointOverride(localStack.getEndpoint())
+                .region(Region.of(localStack.getRegion()))
                 .credentialsProvider(StaticCredentialsProvider.create(
-                        AwsBasicCredentials.create(LOCALSTACK.getAccessKey(), LOCALSTACK.getSecretKey())))
+                        AwsBasicCredentials.create(localStack.getAccessKey(), localStack.getSecretKey())))
                 .build();
     }
 
@@ -67,10 +66,10 @@ public class TestS3FileSystemLocalStack
         return new S3FileSystemFactory(
                 OpenTelemetry.noop(),
                 new S3FileSystemConfig()
-                        .setAwsAccessKey(LOCALSTACK.getAccessKey())
-                        .setAwsSecretKey(LOCALSTACK.getSecretKey())
-                        .setEndpoint(LOCALSTACK.getEndpoint().toString())
-                        .setRegion(LOCALSTACK.getRegion())
+                        .setAwsAccessKey(localStack.getAccessKey())
+                        .setAwsSecretKey(localStack.getSecretKey())
+                        .setEndpoint(localStack.getEndpoint().toString())
+                        .setRegion(localStack.getRegion())
                         .setStreamingPartSize(STREAMING_PART_SIZE),
                 new S3FileSystemStats());
     }
