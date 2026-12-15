@@ -16,7 +16,6 @@ package io.trino.operator;
 import com.google.common.collect.ImmutableList;
 import io.trino.operator.window.FrameInfo;
 import io.trino.operator.window.MappedWindowFunction;
-import io.trino.spi.function.WindowFunction;
 import io.trino.spi.function.WindowFunctionSupplier;
 import io.trino.spi.type.Type;
 
@@ -89,7 +88,7 @@ public class WindowFunctionDefinition
         return type;
     }
 
-    public WindowFunction createWindowFunction()
+    public MappedWindowFunction createWindowFunction()
     {
         return new MappedWindowFunction(functionSupplier.createWindowFunction(ignoreNulls, lambdaProviders), argumentChannels);
     }

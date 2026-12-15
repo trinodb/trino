@@ -33,6 +33,18 @@ public final class MappedWindowFunction
         this.mappedWindowIndex = new MappedWindowIndex(argumentChannels);
     }
 
+    public void setMemoryUpdater(Runnable memoryUpdater)
+    {
+        if (function instanceof AggregateWindowFunction aggregateWindowFunction) {
+            aggregateWindowFunction.setMemoryUpdater(memoryUpdater);
+        }
+    }
+
+    public long getEstimatedSize()
+    {
+        return function instanceof AggregateWindowFunction aggregateWindowFunction ? aggregateWindowFunction.getEstimatedSize() : 0;
+    }
+
     @Override
     public void reset(WindowIndex windowIndex)
     {
