@@ -19,8 +19,11 @@ import io.trino.plugin.hive.containers.HiveHadoop;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
+import java.util.List;
+
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
 @TestInstance(PER_CLASS)
@@ -92,6 +95,196 @@ class TestHive3OnDataLake
         }
         finally {
             assertUpdate("DROP TABLE " + testTable);
+        }
+    }
+
+    @Test
+    void testDmlFailsInExplicitTransaction()
+    {
+        Session session = Session.builder(getQueryRunner().getDefaultSession())
+                .setCatalogSessionProperty("hive", "insert_existing_partitions_behavior", "APPEND")
+                .build();
+        String tableName = "test_acid_explicit_tx_" + randomNameSuffix();
+        String testTable = getFullyQualifiedTestTableName(tableName);
+        assertUpdate("CREATE TABLE " + testTable + " (col integer) WITH (format = 'ORC', transactional = true)");
+        try {
+            assertThatThrownBy(() -> newTransaction().execute(session, txSession -> {
+                assertUpdate(txSession, "INSERT INTO " + testTable + " VALUES (1)");
+            }))
+                    .hasMessageContaining("Inserting into Hive transactional tables is not supported in explicit transactions (use autocommit mode)");
+            assertThatThrownBy(() -> newTransaction().execute(session, txSession -> {
+                assertUpdate(txSession, "UPDATE " + testTable + " SET col = 2");
+            }))
+                    .hasMessageContaining("Merging into Hive transactional tables is not supported in explicit transactions (use autocommit mode)");
+            assertThatThrownBy(() -> newTransaction().execute(session, txSession -> {
+                assertUpdate(txSession, "DELETE FROM " + testTable + " WHERE col = 1");
+            }))
+                    .hasMessageContaining("Merging into Hive transactional tables is not supported in explicit transactions (use autocommit mode)");
+        }
+        finally {
+            assertUpdate("DROP TABLE " + testTable);
+        }
+    }
+
+    @Test
+    void testAcidTableColumnNameConflict()
+    {
+        Session session = Session.builder(getQueryRunner().getDefaultSession())
+                .setCatalogSessionProperty("hive", "insert_existing_partitions_behavior", "APPEND")
+                .build();
+        for (String columnName : List.of("operation", "originalTransaction", "bucket", "rowId", "row", "currentTransaction")) {
+            String tableName = "test_acid_col_conflict_" + randomNameSuffix();
+            String hiveTableName = getHiveTestTableName(tableName);
+            String testTable = getFullyQualifiedTestTableName(tableName);
+            hiveFlociDataLake.runOnHive(
+                    "CREATE TABLE " + hiveTableName + " (`" + columnName + "` INTEGER, fcol INTEGER, partcol INTEGER) " +
+                            "STORED AS ORC TBLPROPERTIES ('transactional'='true')");
+            try {
+                assertUpdate(session, "INSERT INTO " + testTable + " VALUES (1, 2, 3)", 1);
+                assertQuery("SELECT * FROM " + testTable, "VALUES (1, 2, 3)");
+            }
+            finally {
+                hiveFlociDataLake.runOnHive("DROP TABLE " + hiveTableName);
+            }
+        }
+    }
+
+    @Test
+    void testAcidOrcColumnEvolution()
+    {
+        Session session = Session.builder(getQueryRunner().getDefaultSession())
+                .setCatalogSessionProperty("hive", "insert_existing_partitions_behavior", "APPEND")
+                .build();
+        String renameTableName = "test_acid_orc_rename_" + randomNameSuffix();
+        String renameTable = getFullyQualifiedTestTableName(renameTableName);
+        assertUpdate("CREATE TABLE " + renameTable + " (id bigint, old_name varchar, age integer, old_state varchar) WITH (format = 'ORC', transactional = true)");
+        try {
+            assertUpdate(session, "INSERT INTO " + renameTable + " VALUES (111, 'Katy', 57, 'CA'), (222, 'Joe', 72, 'WA')", 2);
+            assertUpdate("ALTER TABLE " + renameTable + " RENAME COLUMN old_name TO new_name");
+            assertQuery("SELECT age FROM " + renameTable + " WHERE new_name = 'Katy'", "VALUES 57");
+
+            assertUpdate(session, "INSERT INTO " + renameTable + " VALUES (333, 'Joan', 23, 'OR')", 1);
+            assertQuery("SELECT age FROM " + renameTable + " WHERE new_name != 'Joe'", "VALUES 57, 23");
+
+            assertUpdate("ALTER TABLE " + renameTable + " RENAME COLUMN new_name TO newer_name");
+            assertQuery("SELECT age FROM " + renameTable + " WHERE newer_name = 'Katy'", "VALUES 57");
+
+            assertUpdate("ALTER TABLE " + renameTable + " RENAME COLUMN newer_name TO old_name");
+            assertQuery("SELECT * FROM " + renameTable, "VALUES (111, 'Katy', 57, 'CA'), (222, 'Joe', 72, 'WA'), (333, 'Joan', 23, 'OR')");
+
+            // Column swap via three renames
+            assertUpdate("ALTER TABLE " + renameTable + " RENAME COLUMN old_name TO tmp_name");
+            assertUpdate("ALTER TABLE " + renameTable + " RENAME COLUMN old_state TO old_name");
+            assertUpdate("ALTER TABLE " + renameTable + " RENAME COLUMN tmp_name TO old_state");
+            assertQuery("SELECT old_state, old_name FROM " + renameTable + " WHERE id = 111", "VALUES ('Katy', 'CA')");
+        }
+        finally {
+            assertUpdate("DROP TABLE " + renameTable);
+        }
+
+        // Drop and add column of same type in ORC transactional table
+        String dropAddTableName = "test_acid_orc_drop_add_" + randomNameSuffix();
+        String dropAddTable = getFullyQualifiedTestTableName(dropAddTableName);
+        assertUpdate("CREATE TABLE " + dropAddTable + " (id bigint, old_name varchar, age integer, old_state varchar) WITH (format = 'ORC', transactional = true)");
+        try {
+            assertUpdate(session, "INSERT INTO " + dropAddTable + " VALUES (111, 'Katy', 57, 'CA'), (222, 'Joe', 72, 'WA')", 2);
+            assertUpdate("ALTER TABLE " + dropAddTable + " DROP COLUMN old_state");
+            assertQuery("SELECT id, old_name, age FROM " + dropAddTable + " WHERE id = 111", "VALUES (111, 'Katy', 57)");
+            assertUpdate(session, "INSERT INTO " + dropAddTable + " VALUES (333, 'Kelly', 45)", 1);
+            assertUpdate("ALTER TABLE " + dropAddTable + " ADD COLUMN new_state varchar");
+            assertQuery("SELECT id, new_state FROM " + dropAddTable + " WHERE id IN (111, 333)", "VALUES (111, 'CA'), (333, NULL)");
+        }
+        finally {
+            assertUpdate("DROP TABLE " + dropAddTable);
+        }
+
+        // Hive-initiated type widening on an ACID ORC table
+        String typeChangeTableName = "test_acid_orc_type_change_" + randomNameSuffix();
+        String hiveTypeChangeTable = getHiveTestTableName(typeChangeTableName);
+        String trinoTypeChangeTable = getFullyQualifiedTestTableName(typeChangeTableName);
+        assertUpdate("CREATE TABLE " + trinoTypeChangeTable + " (id integer, name varchar, age tinyint) WITH (format = 'ORC', transactional = true)");
+        try {
+            assertUpdate(session, "INSERT INTO " + trinoTypeChangeTable + " VALUES (111, 'Katy', TINYINT '57'), (222, 'Joe', TINYINT '72')", 2);
+            hiveFlociDataLake.runOnHive("ALTER TABLE " + hiveTypeChangeTable + " CHANGE COLUMN age age INT");
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => '" + HIVE_TEST_SCHEMA + "', table_name => '" + typeChangeTableName + "')");
+            assertQuery("SELECT DISTINCT typeof(age) FROM " + trinoTypeChangeTable, "VALUES 'integer'");
+            assertUpdate(session, "INSERT INTO " + trinoTypeChangeTable + " VALUES (333, 'Sam', 1000)", 1);
+            assertThat(query("SELECT id, name, age FROM " + trinoTypeChangeTable))
+                    .matches("VALUES (111, VARCHAR 'Katy', 57), (222, VARCHAR 'Joe', 72), (333, VARCHAR 'Sam', 1000)");
+        }
+        finally {
+            assertUpdate("DROP TABLE " + trinoTypeChangeTable);
+        }
+    }
+
+    @Test
+    void testAcidTableAsDmlSource()
+    {
+        Session session = Session.builder(getQueryRunner().getDefaultSession())
+                .setCatalogSessionProperty("hive", "insert_existing_partitions_behavior", "APPEND")
+                .build();
+        String sourceTableName = "test_acid_dml_source_" + randomNameSuffix();
+        String targetTableName = "test_acid_dml_target_" + randomNameSuffix();
+        String sourceTable = getFullyQualifiedTestTableName(sourceTableName);
+        String targetTable = getFullyQualifiedTestTableName(targetTableName);
+        String hiveTargetTable = getHiveTestTableName(targetTableName);
+
+        assertUpdate("CREATE TABLE " + sourceTable + " (id integer, val integer, part varchar) WITH (format = 'ORC', transactional = true, partitioned_by = ARRAY['part'], bucketed_by = ARRAY['id'], bucket_count = 2)");
+        hiveFlociDataLake.runOnHive(
+                "CREATE TABLE " + hiveTargetTable + " (id int, val int) PARTITIONED BY (part string) " +
+                        "CLUSTERED BY (id) INTO 3 BUCKETS STORED AS ORC TBLPROPERTIES ('transactional'='true')");
+        try {
+            assertUpdate(session, "INSERT INTO " + sourceTable + " VALUES (1, 100, 'p1'), (2, 200, 'p2'), (3, 300, 'p1')", 3);
+            assertUpdate(session, "INSERT INTO " + targetTable + " VALUES (1, 10, 'p1'), (2, 20, 'p2'), (4, 40, 'p2')", 3);
+
+            // UPDATE using an ACID table in both predicate and assignment subqueries
+            assertUpdate(
+                    session,
+                    "UPDATE " + targetTable + " SET val = (SELECT max(s.val) FROM " + sourceTable + " s WHERE s.id = " + targetTable + ".id) " +
+                            "WHERE id IN (SELECT s.id FROM " + sourceTable + " s WHERE s.part = 'p1')",
+                    1);
+            assertQuery("SELECT id, val, part FROM " + targetTable, "VALUES (1, 100, 'p1'), (2, 20, 'p2'), (4, 40, 'p2')");
+
+            // MERGE from a partitioned, bucketed ACID source into an ACID target with a different bucket count
+            assertUpdate(
+                    session,
+                    "MERGE INTO " + targetTable + " t USING " + sourceTable + " s ON t.id = s.id " +
+                            "WHEN MATCHED AND s.id = 2 THEN UPDATE SET val = s.val " +
+                            "WHEN NOT MATCHED THEN INSERT (id, val, part) VALUES (s.id, s.val, s.part)",
+                    2);
+            assertQuery("SELECT id, val, part FROM " + targetTable, "VALUES (1, 100, 'p1'), (2, 200, 'p2'), (3, 300, 'p1'), (4, 40, 'p2')");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + sourceTable);
+            assertUpdate("DROP TABLE IF EXISTS " + targetTable);
+        }
+    }
+
+    @Test
+    void testAcidDeleteWholePartitionRetainsPartition()
+    {
+        Session session = Session.builder(getQueryRunner().getDefaultSession())
+                .setCatalogSessionProperty("hive", "insert_existing_partitions_behavior", "APPEND")
+                .build();
+        String tableName = "test_acid_delete_whole_part_" + randomNameSuffix();
+        String testTable = getFullyQualifiedTestTableName(tableName);
+        String hiveTable = getHiveTestTableName(tableName);
+
+        assertUpdate("CREATE TABLE " + testTable + " (id integer, part varchar) WITH (format = 'ORC', transactional = true, partitioned_by = ARRAY['part'])");
+        try {
+            assertUpdate(session, "INSERT INTO " + testTable + " VALUES (1, 'p1'), (2, 'p1'), (3, 'p2')", 3);
+            assertUpdate(session, "DELETE FROM " + testTable + " WHERE part = 'p1'", 2);
+
+            assertQuery("SELECT id, part FROM " + testTable, "VALUES (3, 'p2')");
+            // Metadata delete on an ACID table keeps the partition entry while Hive also sees 0 rows in p1
+            assertQuery("SELECT part FROM " + getFullyQualifiedTestTableName("\"" + tableName + "$partitions\""), "VALUES 'p1', 'p2'");
+            assertThat(hiveFlociDataLake.runOnHive("SELECT count(*) FROM " + hiveTable + " WHERE part = 'p1'"))
+                    .containsPattern("[ |]+0[ |]+");
+            assertThat(hiveFlociDataLake.runOnHive("SELECT count(*) FROM " + hiveTable))
+                    .containsPattern("[ |]+1[ |]+");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + testTable);
         }
     }
 }

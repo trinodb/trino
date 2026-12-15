@@ -3071,6 +3071,12 @@ public abstract class BaseHiveConnectorTest
         assertQuery(getSession(), format("SELECT count(*) FROM \"%s$partitions\"", tableName), "SELECT 3");
         assertQuery(getSession(), "SELECT count(*) FROM " + tableName, "SELECT 3");
 
+        // Re-register using default partition location
+        assertUpdate(format("CALL system.unregister_partition('%s', '%s', ARRAY['part'], ARRAY['second'])", TPCH_SCHEMA, tableName));
+        assertQuery(getSession(), "SELECT count(*) FROM " + tableName, "SELECT 2");
+        assertUpdate(format("CALL system.register_partition('%s', '%s', ARRAY['part'], ARRAY['second'])", TPCH_SCHEMA, tableName));
+        assertQuery(getSession(), "SELECT count(*) FROM " + tableName, "SELECT 3");
+
         assertUpdate("DROP TABLE " + tableName);
     }
 
@@ -10294,7 +10300,7 @@ public abstract class BaseHiveConnectorTest
         return (String) computeScalar("SELECT DISTINCT regexp_replace(\"$path\", '/[^/]*$', '') FROM " + tableName);
     }
 
-    private TrinoFileSystem getTrinoFileSystem()
+    protected TrinoFileSystem getTrinoFileSystem()
     {
         return getConnectorService(getQueryRunner(), TrinoFileSystemFactory.class).create(ConnectorIdentity.ofUser("test"));
     }
