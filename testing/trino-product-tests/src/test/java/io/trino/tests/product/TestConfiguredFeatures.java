@@ -20,6 +20,7 @@ import org.junit.jupiter.api.Test;
 
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
+import static io.trino.testing.containers.environment.Row.row;
 import static io.trino.tests.product.ConfiguredFeatures.assertConnectors;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -51,5 +52,12 @@ class TestConfiguredFeatures
         finally {
             env.executeTrinoUpdate("DROP TABLE " + tableName);
         }
+    }
+
+    @Test
+    void testTeradataFunctions(AllConnectorsSmokeEnvironment env)
+    {
+        assertThat(env.executeTrino("SELECT index('high', 'ig'), to_char(TIMESTAMP '1988-04-08 14:15:16 +02:09', 'yyyy/mm/dd;hh24:mi:ss')"))
+                .containsOnly(row(2, "1988/04/08;14:15:16"));
     }
 }
