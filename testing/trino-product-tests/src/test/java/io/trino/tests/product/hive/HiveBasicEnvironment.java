@@ -88,26 +88,6 @@ public class HiveBasicEnvironment
                 .withConfigProperty("task.max-writer-count", "2")
                 .withFile("/etc/trino/hdfs-site.xml", hadoop.getHdfsClientSiteXml())
                 .withCatalog("hive", partitionAwareHiveCatalogProperties())
-                // Second catalog for testing external table writes
-                .withCatalog("hive_with_external_writes", hiveCatalog(HIVE_METASTORE_URI)
-                        .withHadoopFileSystem()
-                        .withCommonProperties()
-                        .withPartitionProcedures()
-                        .put("hive.non-managed-table-writes-enabled", "true")
-                        .build())
-                // Catalog for testing nanosecond timestamp precision
-                .withCatalog("hive_timestamp_nanos", hiveCatalog(HIVE_METASTORE_URI)
-                        .withHadoopFileSystem()
-                        .withCommonProperties()
-                        .put("hive.timestamp-precision", "NANOSECONDS")
-                        .build())
-                // Catalog for testing run-as-invoker mode for views
-                .withCatalog("hive_with_run_view_as_invoker", hiveCatalog(HIVE_METASTORE_URI)
-                        .withHadoopFileSystem()
-                        .withCommonProperties()
-                        .put("hive.hive-views.run-as-invoker", "true")
-                        .put("hive.security", "sql-standard")
-                        .build())
                 .withCatalog("tpch", Map.of("connector.name", "tpch"))
                 .build();
         trinoCluster.start();
@@ -137,32 +117,6 @@ public class HiveBasicEnvironment
                     CAST(regionkey AS BIGINT) AS n_regionkey,
                     CAST(comment AS VARCHAR(152)) AS n_comment
                 FROM tpch.tiny.nation
-                """);
-
-        executeTrinoUpdate(
-                """
-                CREATE TABLE IF NOT EXISTS hive.default.region AS
-                SELECT
-                    CAST(regionkey AS BIGINT) AS r_regionkey,
-                    CAST(name AS VARCHAR(25)) AS r_name,
-                    CAST(comment AS VARCHAR(152)) AS r_comment
-                FROM tpch.tiny.region
-                """);
-
-        executeTrinoUpdate(
-                """
-                CREATE TABLE IF NOT EXISTS hive.default.orders AS
-                SELECT
-                    CAST(orderkey AS BIGINT) AS o_orderkey,
-                    CAST(custkey + 1000 AS BIGINT) AS o_custkey,
-                    CAST(orderstatus AS VARCHAR(1)) AS o_orderstatus,
-                    CAST(totalprice AS DOUBLE) AS o_totalprice,
-                    CAST(orderdate AS DATE) AS o_orderdate,
-                    CAST(orderpriority AS VARCHAR(15)) AS o_orderpriority,
-                    CAST(clerk AS VARCHAR(15)) AS o_clerk,
-                    CAST(shippriority AS INTEGER) AS o_shippriority,
-                    CAST(comment AS VARCHAR(79)) AS o_comment
-                FROM tpch.tiny.orders
                 """);
     }
 
@@ -274,30 +228,6 @@ public class HiveBasicEnvironment
 
     @Override
     public Connection createTrinoConnection(String user)
-            throws SQLException
-    {
-        return trinoCluster.createConnection(user, "hive", "default");
-    }
-
-    /**
-     * Creates a JDBC connection to Trino without a default catalog/schema.
-     * <p>
-     * This is useful for testing scenarios where queries must fully qualify table names.
-     */
-    public Connection createTrinoConnectionWithoutDefaultCatalog()
-            throws SQLException
-    {
-        return trinoCluster.createConnection("hive");
-    }
-
-    /**
-     * Creates a JDBC connection to Trino as the specified user.
-     * <p>
-     * This is useful for testing user-specific behavior such as view invoker mode.
-     *
-     * @param user the user name to connect as
-     */
-    public Connection createTrinoConnectionAsUser(String user)
             throws SQLException
     {
         return trinoCluster.createConnection(user, "hive", "default");

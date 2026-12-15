@@ -71,6 +71,9 @@ public class TestHiveCreateExternalTable
         String tablePath = (String) result.getOnlyValue();
         assertThat(tablePath).startsWith(tempDir.toString());
 
+        assertQueryFails("DELETE FROM test_create_external", "Cannot delete from non-managed Hive table");
+        assertQuery("SELECT count(*) FROM test_create_external", "VALUES 25");
+
         assertUpdate("DROP TABLE test_create_external");
     }
 
@@ -116,6 +119,31 @@ public class TestHiveCreateExternalTable
         String actual = (String) computeScalar("SHOW CREATE TABLE " + tableName);
         assertThat(actual).isEqualTo(createTableSql);
         assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    public void testCreateExternalTableAsSelectWithMissingSchemaDirectory()
+            throws IOException
+    {
+        Path schemaDir = createTempDirectory("missing_schema_dir_");
+        String schemaName = "schema_missing_dir_" + randomNameSuffix();
+        String tableName = "ext_table_missing_schema_dir_" + randomNameSuffix();
+        Location externalLocation = Location.of("local:///temp_" + UUID.randomUUID());
+
+        assertUpdate("CREATE SCHEMA %s WITH (location = '%s')".formatted(schemaName, schemaDir.toUri().toASCIIString()));
+        try {
+            // Delete the schema directory on disk so getTableDefaultLocation would fail if called for an external_location CTAS (#4069)
+            Files.delete(schemaDir);
+            assertUpdate(
+                    "CREATE TABLE %s.%s WITH (external_location = '%s') AS SELECT 1 AS col1, 'a' AS col2"
+                            .formatted(schemaName, tableName, externalLocation),
+                    1);
+            assertQuery("SELECT col1, col2 FROM %s.%s".formatted(schemaName, tableName), "VALUES (1, 'a')");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS %s.%s".formatted(schemaName, tableName));
+            assertUpdate("DROP SCHEMA IF EXISTS " + schemaName);
+        }
     }
 
     @Test

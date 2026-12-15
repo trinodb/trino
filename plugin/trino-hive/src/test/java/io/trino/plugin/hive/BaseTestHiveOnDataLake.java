@@ -460,6 +460,47 @@ abstract class BaseTestHiveOnDataLake
     }
 
     @Test
+    public void testSyncPartitionMetadataCaseConflict()
+    {
+        String tableName = "test_sync_partition_case_conflict_" + randomNameSuffix();
+        String fullyQualifiedTestTableName = getFullyQualifiedTestTableName(tableName);
+        String tableLocation = format("s3://%s/%s/%s/", bucketName, HIVE_TEST_SCHEMA, tableName);
+
+        hiveFlociDataLake.floci().putObject(
+                bucketName,
+                "Trino\u0001rocks".getBytes(UTF_8),
+                HIVE_TEST_SCHEMA + "/" + tableName + "/col_x=a/col_y=1/data.txt");
+
+        assertUpdate("CREATE TABLE " + fullyQualifiedTestTableName + "(" +
+                " a varchar," +
+                " b varchar," +
+                " col_x varchar," +
+                " col_y varchar)" +
+                " WITH (" +
+                " external_location='" + tableLocation + "'," +
+                " partitioned_by=ARRAY['col_x', 'col_y']," +
+                " format='TEXTFILE'" +
+                ")");
+        try {
+            assertUpdate("CALL system.sync_partition_metadata(schema_name => '" + HIVE_TEST_SCHEMA + "', table_name => '" + tableName + "', mode => 'ADD')");
+            assertQuery("SELECT col_x, col_y FROM " + getFullyQualifiedTestTableName("\"" + tableName + "$partitions\""), "VALUES ('a', '1')");
+
+            // Conflicting mixed-case partition path fails against real HMS without altering registered partitions
+            hiveFlociDataLake.floci().putObject(
+                    bucketName,
+                    "Trino\u0001rocks".getBytes(UTF_8),
+                    HIVE_TEST_SCHEMA + "/" + tableName + "/COL_X=a/cOl_y=1/data.txt");
+            assertQueryFails(
+                    "CALL system.sync_partition_metadata(schema_name => '" + HIVE_TEST_SCHEMA + "', table_name => '" + tableName + "', mode => 'ADD', case_sensitive => false)",
+                    "One or more partitions already exist for table '%s.%s'".formatted(HIVE_TEST_SCHEMA, tableName));
+            assertQuery("SELECT col_x, col_y FROM " + getFullyQualifiedTestTableName("\"" + tableName + "$partitions\""), "VALUES ('a', '1')");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + fullyQualifiedTestTableName);
+        }
+    }
+
+    @Test
     public void testSyncPartitionSpecialCharacters()
     {
         String tableName = "test_sync_partition_special_characters_" + randomNameSuffix();

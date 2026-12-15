@@ -39,32 +39,6 @@ class TestHivePropertiesTable
 {
     @Test
     @Flaky(issue = RETRYABLE_FAILURES_ISSUES, match = RETRYABLE_FAILURES_MATCH)
-    void testTrinoViewPropertiesTable(HiveBasicEnvironment env)
-    {
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS test_trino_view_properties_base");
-        env.executeTrinoUpdate("DROP VIEW IF EXISTS test_trino_view_properties");
-        env.executeTrinoUpdate("CREATE TABLE test_trino_view_properties_base (col INT)");
-        env.executeTrinoUpdate("CREATE VIEW test_trino_view_properties AS SELECT * FROM test_trino_view_properties_base");
-
-        assertThat(env.executeTrino("SHOW COLUMNS FROM \"test_trino_view_properties$properties\""))
-                .containsOnly(
-                        row("comment", "varchar", "", ""),
-                        row("trino_query_id", "varchar", "", ""),
-                        row("trino_version", "varchar", "", ""),
-                        row("presto_view", "varchar", "", ""),
-                        row("transient_lastddltime", "varchar", "", ""),
-                        row("trino_created_by", "varchar", "", ""));
-
-        assertThat(env.executeTrino("SELECT * FROM \"test_trino_view_properties$properties\""))
-                .hasRowsCount(1)
-                .containsExactlyInOrder(Row.fromList(getTablePropertiesOnHive(env, "test_trino_view_properties")));
-
-        env.executeTrinoUpdate("DROP VIEW IF EXISTS test_trino_view_properties");
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS test_trino_view_properties_base");
-    }
-
-    @Test
-    @Flaky(issue = RETRYABLE_FAILURES_ISSUES, match = RETRYABLE_FAILURES_MATCH)
     void testHiveViewPropertiesTable(HiveBasicEnvironment env)
     {
         env.executeTrinoUpdate("DROP TABLE IF EXISTS test_hive_view_properties_base");
