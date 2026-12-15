@@ -49,6 +49,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Optional;
@@ -60,6 +62,8 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.block.BlockAssertions.createLongRepeatBlock;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.JoinOperatorType.fullOuterJoin;
@@ -74,8 +78,11 @@ import static io.trino.operator.join.nonspilling.JoinTestUtils.buildLookupSource
 import static io.trino.operator.join.nonspilling.JoinTestUtils.innerJoinOperatorFactory;
 import static io.trino.operator.join.nonspilling.JoinTestUtils.instantiateBuildDrivers;
 import static io.trino.operator.join.nonspilling.JoinTestUtils.setupBuildSide;
+import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
+import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static java.lang.Math.toIntExact;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -213,6 +220,62 @@ public class TestHashJoinOperator
                 .build();
         MaterializedResult actual = toMaterializedResult(expected.getTypes(), pages);
         assertThat(actual).containsExactlyElementsOf(expected);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {MAX_BATCH_SIZE, MAX_BATCH_SIZE + 1})
+    public void testRunLengthEncodedProbeAcrossOutputPages(int matches)
+    {
+        TaskContext taskContext = createTaskContext();
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(BIGINT, BIGINT))
+                .addBlocksPage(createLongRepeatBlock(7, matches), createLongSequenceBlock(0, matches));
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, false, taskContext, buildPages, Ints.asList(0), Optional.empty(), true);
+        RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(BIGINT, BIGINT))
+                .addBlocksPage(RunLengthEncodedBlock.create(BIGINT, 7L, 2), createLongsBlock(0, 1));
+        OperatorFactory joinOperatorFactory = innerJoinOperatorFactory(buildSideSetup.getLookupSourceFactoryManager(), probePages, Ints.asList(0), false);
+        instantiateBuildDrivers(buildSideSetup, taskContext);
+        buildLookupSource(executor, buildSideSetup);
+
+        DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
+        List<Page> pages = toPages(joinOperatorFactory, driverContext, probePages.build(), true, true);
+
+        assertThat(pages.stream().mapToInt(Page::getPositionCount).sum()).isEqualTo(2 * matches);
+        int[][] counts = new int[2][matches];
+        for (Page page : pages) {
+            for (int position = 0; position < page.getPositionCount(); position++) {
+                int probeId = toIntExact(BIGINT.getLong(page.getBlock(1), position));
+                int buildId = toIntExact(BIGINT.getLong(page.getBlock(3), position));
+                counts[probeId][buildId]++;
+            }
+        }
+        assertThat(counts[0]).containsOnly(1);
+        assertThat(counts[1]).containsOnly(1);
+    }
+
+    @Test
+    public void testRunLengthEncodedNullProbeAcrossOutputPages()
+    {
+        TaskContext taskContext = createTaskContext();
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(BIGINT)).row(0L);
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, false, taskContext, buildPages, Ints.asList(0), Optional.empty(), true);
+        // The first unmatched outer row fills the output page before it can be repeated.
+        String payload = "x".repeat(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(BIGINT, VARCHAR))
+                .addBlocksPage(RunLengthEncodedBlock.create(BIGINT, null, 2), createStringsBlock(payload + "a", payload + "b"));
+        OperatorFactory joinOperatorFactory = probeOuterJoinOperatorFactory(buildSideSetup.getLookupSourceFactoryManager(), probePages, false);
+        instantiateBuildDrivers(buildSideSetup, taskContext);
+        buildLookupSource(executor, buildSideSetup);
+
+        DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
+        List<Page> pages = toPages(joinOperatorFactory, driverContext, probePages.build(), true, true);
+
+        assertThat(pages).extracting(Page::getPositionCount).containsExactly(1, 1);
+        for (Page page : pages) {
+            assertThat(page.getBlock(0).isNull(0)).isTrue();
+            assertThat(page.getBlock(2).isNull(0)).isTrue();
+        }
+        assertThat(VARCHAR.getSlice(pages.getFirst().getBlock(1), 0)).isEqualTo(Slices.utf8Slice(payload + "a"));
+        assertThat(VARCHAR.getSlice(pages.getLast().getBlock(1), 0)).isEqualTo(Slices.utf8Slice(payload + "b"));
     }
 
     @Test

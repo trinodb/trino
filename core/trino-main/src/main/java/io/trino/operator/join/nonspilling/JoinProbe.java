@@ -29,8 +29,8 @@ import static com.google.common.base.Verify.verify;
 import static java.util.Objects.requireNonNull;
 
 /**
- * This class eagerly calculates all join positions and stores them in an array
- * PageJoiner is responsible for ensuring that only the first position is processed for RLE with no or single build row match
+ * Eagerly computes the first join position for each probe row.
+ * Run-length encoded join keys share one cached position when there is no filter.
  */
 public class JoinProbe
 {
@@ -96,7 +96,7 @@ public class JoinProbe
 
     public long getCurrentJoinPosition()
     {
-        return joinPositionCache[position];
+        return joinPositionCache[isRle ? 0 : position];
     }
 
     public int getPosition()
@@ -133,27 +133,13 @@ public class JoinProbe
         }
 
         if (isRle) {
-            long[] joinPositionCache;
             // Null values cannot be joined, so if any column contains null, there is no match
-            boolean anyAllNullsBlock = false;
             for (int i = 0; i < nullableBlocksCount; i++) {
-                Block nullableBlock = nullableBlocks[i];
-                if (nullableBlock.isNull(0)) {
-                    anyAllNullsBlock = true;
-                    break;
+                if (nullableBlocks[i].isNull(0)) {
+                    return new long[] {-1};
                 }
             }
-            if (anyAllNullsBlock) {
-                joinPositionCache = new long[1];
-                joinPositionCache[0] = -1;
-            }
-            else {
-                joinPositionCache = new long[positionCount];
-                // We can fall back to processing all positions in case there are multiple build rows matched for the first probe position
-                Arrays.fill(joinPositionCache, lookupSource.getJoinPosition(0, probePage, page));
-            }
-
-            return joinPositionCache;
+            return new long[] {lookupSource.getJoinPosition(0, probePage, page)};
         }
 
         long[] joinPositionCache = new long[positionCount];
