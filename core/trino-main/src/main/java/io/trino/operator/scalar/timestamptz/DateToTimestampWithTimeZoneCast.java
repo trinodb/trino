@@ -14,6 +14,7 @@
 package io.trino.operator.scalar.timestamptz;
 
 import io.trino.operator.scalar.preimage.TimestampWithTimeZoneCastPreimage;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.function.FunctionPreimage;
 import io.trino.spi.function.LiteralParameters;
@@ -25,6 +26,7 @@ import org.joda.time.DateTimeZone;
 
 import java.util.concurrent.TimeUnit;
 
+import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.function.OperatorType.CAST;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.type.DateTimes.localMillisToUtc;
@@ -40,14 +42,24 @@ public final class DateToTimestampWithTimeZoneCast
     @SqlType("timestamp(p) with time zone")
     public static long castToShort(ConnectorSession session, @SqlType(StandardTypes.DATE) long date)
     {
-        return packDateTimeWithZone(toEpochMillis(session, date), session.getTimeZoneKey());
+        try {
+            return packDateTimeWithZone(toEpochMillis(session, date), session.getTimeZoneKey());
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Date cannot be represented as timestamp with time zone: " + date, e);
+        }
     }
 
     @LiteralParameters("p")
     @SqlType("timestamp(p) with time zone")
     public static LongTimestampWithTimeZone castToLong(ConnectorSession session, @SqlType(StandardTypes.DATE) long date)
     {
-        return LongTimestampWithTimeZone.fromEpochMillisAndFraction(toEpochMillis(session, date), 0, session.getTimeZoneKey());
+        try {
+            return LongTimestampWithTimeZone.fromEpochMillisAndFraction(toEpochMillis(session, date), 0, session.getTimeZoneKey());
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Date cannot be represented as timestamp with time zone: " + date, e);
+        }
     }
 
     private static long toEpochMillis(ConnectorSession session, @SqlType(StandardTypes.DATE) long date)
