@@ -33,6 +33,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 import static com.google.common.base.Strings.emptyToNull;
 import static com.google.common.base.Strings.nullToEmpty;
@@ -58,13 +59,19 @@ public final class QueryPreprocessor
     public static String preprocessQuery(Terminal terminal, Optional<String> catalog, Optional<String> schema, String query)
             throws QueryPreprocessorException
     {
+        return preprocessQuery(terminal, catalog, schema, query, System::getenv);
+    }
+
+    static String preprocessQuery(Terminal terminal, Optional<String> catalog, Optional<String> schema, String query, Function<String, String> env)
+            throws QueryPreprocessorException
+    {
         Duration timeout = DEFAULT_PREPROCESSOR_TIMEOUT;
-        String timeoutEnvironment = nullToEmpty(System.getenv(ENV_PREPROCESSOR_TIMEOUT)).trim();
+        String timeoutEnvironment = nullToEmpty(env.apply(ENV_PREPROCESSOR_TIMEOUT)).trim();
         if (!timeoutEnvironment.isEmpty()) {
             timeout = Duration.valueOf(timeoutEnvironment);
         }
 
-        String preprocessorCommand = System.getenv(ENV_PREPROCESSOR);
+        String preprocessorCommand = env.apply(ENV_PREPROCESSOR);
         if (emptyToNull(preprocessorCommand) == null) {
             return query;
         }
