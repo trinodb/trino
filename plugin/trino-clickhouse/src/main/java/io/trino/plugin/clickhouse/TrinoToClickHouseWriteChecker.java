@@ -37,7 +37,7 @@ public class TrinoToClickHouseWriteChecker<T>
     // same data type, you can refer to the table below:
     //
     // | version | column type                | min value           | max value                     |
-    // |---------+----------------------------+---------------------+-------------------------------|
+    // |---------|----------------------------|---------------------|-------------------------------|
     // | any     | UInt8                      | 0                   | 255                           |
     // | any     | UInt16                     | 0                   | 65535                         |
     // | any     | UInt32                     | 0                   | 4294967295                    |
@@ -54,8 +54,8 @@ public class TrinoToClickHouseWriteChecker<T>
     // prevent ClickHouse from storing the incorrect value.
 
     static final LocalDateTime DATETIME64_MIN = LocalDateTime.parse("1900-01-01T00:00:00");
-    static final LocalDateTime DATETIME64_MAX = LocalDateTime.parse("2299-12-31T23:59:59.99999999");
-    static final LocalDateTime DATETIME64_NANOS_MAX = LocalDateTime.parse("2262-04-11T23:47:16.854775807");
+    private static final LocalDateTime DATETIME64_MAX = LocalDateTime.parse("2299-12-31T23:59:59.99999999");
+    private static final LocalDateTime DATETIME64_NANOS_MAX = LocalDateTime.parse("2262-04-11T23:47:16.854775807");
 
     public static final TrinoToClickHouseWriteChecker<Long> UINT8 = new TrinoToClickHouseWriteChecker<>(ImmutableList.of(new LongWriteValueChecker(alwaysTrue(), new Range<>(0L, 255L))));
     public static final TrinoToClickHouseWriteChecker<Long> UINT16 = new TrinoToClickHouseWriteChecker<>(ImmutableList.of(new LongWriteValueChecker(alwaysTrue(), new Range<>(0L, 65535L))));
@@ -74,12 +74,12 @@ public class TrinoToClickHouseWriteChecker<T>
                     new TimestampWriteValueChecker(
                             version -> version.isNewerOrEqualTo("21.4"),
                             new Range<>(LocalDateTime.parse("1970-01-01T00:00:00"), LocalDateTime.parse("2106-02-07T06:28:15")))));
-    public static final TrinoToClickHouseWriteChecker<LocalDateTime> DATETIME64 = new TrinoToClickHouseWriteChecker<>(
+    private static final TrinoToClickHouseWriteChecker<LocalDateTime> DATETIME64 = new TrinoToClickHouseWriteChecker<>(
             ImmutableList.of(
                     new TimestampWriteValueChecker(
                             alwaysTrue(),
                             new Range<>(DATETIME64_MIN, DATETIME64_MAX))));
-    public static final TrinoToClickHouseWriteChecker<LocalDateTime> DATETIME64_NANOS = new TrinoToClickHouseWriteChecker<>(
+    private static final TrinoToClickHouseWriteChecker<LocalDateTime> DATETIME64_NANOS = new TrinoToClickHouseWriteChecker<>(
             ImmutableList.of(
                     new TimestampWriteValueChecker(
                             alwaysTrue(),
@@ -90,6 +90,16 @@ public class TrinoToClickHouseWriteChecker<T>
     private TrinoToClickHouseWriteChecker(List<Checker<T>> checkers)
     {
         this.checkers = ImmutableList.copyOf(requireNonNull(checkers, "checkers is null"));
+    }
+
+    static LocalDateTime dateTime64Max(int precision)
+    {
+        return precision == 9 ? DATETIME64_NANOS_MAX : DATETIME64_MAX;
+    }
+
+    static TrinoToClickHouseWriteChecker<LocalDateTime> dateTime64Checker(int precision)
+    {
+        return precision == 9 ? DATETIME64_NANOS : DATETIME64;
     }
 
     public void validate(ClickHouseVersionUtils version, T value)

@@ -138,15 +138,13 @@ import static io.trino.plugin.clickhouse.ClickHouseTableProperties.PARTITION_BY_
 import static io.trino.plugin.clickhouse.ClickHouseTableProperties.PRIMARY_KEY_PROPERTY;
 import static io.trino.plugin.clickhouse.ClickHouseTableProperties.SAMPLE_BY_PROPERTY;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.DATETIME;
-import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.DATETIME64;
-import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.DATETIME64_MAX;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.DATETIME64_MIN;
-import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.DATETIME64_NANOS;
-import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.DATETIME64_NANOS_MAX;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.UINT16;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.UINT32;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.UINT64;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.UINT8;
+import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.dateTime64Checker;
+import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.dateTime64Max;
 import static io.trino.plugin.jdbc.DecimalSessionSessionProperties.getDecimalDefaultScale;
 import static io.trino.plugin.jdbc.DecimalSessionSessionProperties.getDecimalRounding;
 import static io.trino.plugin.jdbc.DecimalSessionSessionProperties.getDecimalRoundingMode;
@@ -171,7 +169,6 @@ import static io.trino.plugin.jdbc.StandardColumnMappings.realWriteFunction;
 import static io.trino.plugin.jdbc.StandardColumnMappings.shortDecimalWriteFunction;
 import static io.trino.plugin.jdbc.StandardColumnMappings.smallintColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.smallintWriteFunction;
-import static io.trino.plugin.jdbc.StandardColumnMappings.timestampColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.tinyintColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.tinyintWriteFunction;
 import static io.trino.plugin.jdbc.StandardColumnMappings.toTrinoTimestamp;
@@ -198,7 +195,6 @@ import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKeyForOffset;
-import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_SECONDS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_SECONDS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType;
@@ -233,7 +229,6 @@ public class ClickHouseClient
     private static final Splitter TABLE_PROPERTY_SPLITTER = Splitter.on(',').omitEmptyStrings().trimResults();
 
     private static final DecimalType UINT64_TYPE = createDecimalType(20, 0);
-    private static final DateTimeFormatter DATETIME64_FORMATTER = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss.SSSSSSSSS").withZone(UTC);
 
     // An empty character means that the table doesn't have a comment in ClickHouse
     private static final String NO_COMMENT = "";
@@ -795,12 +790,12 @@ public class ClickHouseClient
                 yield Optional.empty();
             }
             case Types.DATE -> Optional.of(dateColumnMappingUsingLocalDate(version));
-            case Types.TIMESTAMP -> {
+            case Types.TIMESTAMP, Types.TIMESTAMP_WITH_TIMEZONE -> {
                 if (columnDataType == ClickHouseDataType.DateTime) {
                     // ClickHouse DateTime does not have sub-second precision
                     verify(typeHandle.decimalDigits().isEmpty() || typeHandle.decimalDigits().get() == 0, "Expected 0 as timestamp precision, but got %s", typeHandle.decimalDigits());
                     // The v2 JDBC driver reports DateTime('zone') as Types.TIMESTAMP rather than Types.TIMESTAMP_WITH_TIMEZONE
-                    if (column.hasTimeZone()) {
+                    if (typeHandle.jdbcType() == Types.TIMESTAMP_WITH_TIMEZONE || column.hasTimeZone()) {
                         yield Optional.of(ColumnMapping.longMapping(
                                 TIMESTAMP_TZ_SECONDS,
                                 shortTimestampWithTimeZoneReadFunction(),
@@ -810,17 +805,6 @@ public class ClickHouseClient
                             TIMESTAMP_SECONDS,
                             clickHouseTimestampReadFunction(TIMESTAMP_SECONDS),
                             timestampSecondsWriteFunction(version)));
-                }
-                yield Optional.of(timestampColumnMapping(TIMESTAMP_MILLIS));
-            }
-            case Types.TIMESTAMP_WITH_TIMEZONE -> {
-                if (columnDataType == ClickHouseDataType.DateTime) {
-                    // ClickHouse DateTime does not have sub-second precision
-                    verify(typeHandle.decimalDigits().isEmpty() || typeHandle.decimalDigits().get() == 0, "Expected 0 as timestamp precision, but got %s", typeHandle.decimalDigits());
-                    yield Optional.of(ColumnMapping.longMapping(
-                            TIMESTAMP_TZ_SECONDS,
-                            shortTimestampWithTimeZoneReadFunction(),
-                            shortTimestampWithTimeZoneWriteFunction(version, column.getTimeZone())));
                 }
                 if (getUnsupportedTypeHandling(session) == CONVERT_TO_VARCHAR) {
                     yield mapToUnboundedVarchar(typeHandle);
@@ -1039,7 +1023,7 @@ public class ClickHouseClient
 
     private static PredicatePushdownController dateTime64PredicatePushdown(TimestampWithTimeZoneType type)
     {
-        LocalDateTime maximum = type.getPrecision() == 9 ? DATETIME64_NANOS_MAX : DATETIME64_MAX;
+        LocalDateTime maximum = dateTime64Max(type.getPrecision());
         Domain belowMinimum = Domain.create(ValueSet.ofRanges(Range.lessThan(type, dateTime64Bound(type, DATETIME64_MIN))), false);
         Domain aboveMaximum = Domain.create(ValueSet.ofRanges(Range.greaterThan(type, dateTime64Bound(type, maximum))), false);
         return (session, domain) -> {
@@ -1117,8 +1101,7 @@ public class ClickHouseClient
                     throws SQLException
             {
                 Instant instant = Instant.ofEpochMilli(unpackMillisUtc(value));
-                DATETIME64.validate(version, LocalDateTime.ofInstant(instant, UTC));
-                statement.setString(index, DATETIME64_FORMATTER.format(instant));
+                statement.setString(index, formatDateTime64(instant, precision, version));
             }
         };
     }
@@ -1138,7 +1121,6 @@ public class ClickHouseClient
 
     private static ObjectWriteFunction longDateTime64WriteFunction(int precision, ClickHouseVersionUtils version)
     {
-        TrinoToClickHouseWriteChecker<LocalDateTime> valueChecker = precision == 9 ? DATETIME64_NANOS : DATETIME64;
         return new ObjectWriteFunction()
         {
             @Override
@@ -1162,10 +1144,16 @@ public class ClickHouseClient
                 long epochSeconds = floorDiv(epochMillis, MILLISECONDS_PER_SECOND);
                 long nanoAdjustment = floorMod(epochMillis, MILLISECONDS_PER_SECOND) * NANOSECONDS_PER_MILLISECOND + timestamp.getPicosOfMilli() / PICOSECONDS_PER_NANOSECOND;
                 Instant instant = Instant.ofEpochSecond(epochSeconds, nanoAdjustment);
-                valueChecker.validate(version, LocalDateTime.ofInstant(instant, UTC));
-                statement.setString(index, DATETIME64_FORMATTER.format(instant));
+                statement.setString(index, formatDateTime64(instant, precision, version));
             }
         };
+    }
+
+    private static String formatDateTime64(Instant instant, int precision, ClickHouseVersionUtils version)
+    {
+        LocalDateTime dateTime = LocalDateTime.ofInstant(instant, UTC);
+        dateTime64Checker(precision).validate(version, dateTime);
+        return TIMESTAMP_LITERAL_FORMATTER.format(dateTime);
     }
 
     private ColumnMapping ipAddressColumnMapping(String clickhouseType)

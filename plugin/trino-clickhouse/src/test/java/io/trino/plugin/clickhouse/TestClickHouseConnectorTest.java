@@ -861,7 +861,7 @@ public class TestClickHouseConnectorTest
                 onRemoteDatabase(),
                 "tpch.test_datetime64_dynamic_filter",
                 "(id Int32, d3 DateTime64(3)) ENGINE=Log",
-                List.of("1, 0", "2, 86400"))) {
+                List.of("1, 0", "2, '1970-01-02 00:00:00'"))) {
             // The dynamic upper bound is out of range, but the static lower bound must still apply.
             assertThat(query(noJoinReordering(),
                     """

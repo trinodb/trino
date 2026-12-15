@@ -1129,7 +1129,8 @@ public abstract class BaseClickHouseTypeMapping
                     timestamps.add("2270-01-01 00:00:00");
                 }
                 for (String timeZone : List.of("", "UTC", "Asia/Kathmandu", "Europe/Vilnius")) {
-                    String type = timeZone.isEmpty() ? "DateTime64(%d)".formatted(precision) : "DateTime64(%d, '%s')".formatted(precision, timeZone);
+                    ZoneId columnTimeZone = timeZone.isEmpty() ? serverTimeZone : ZoneId.of(timeZone);
+                    String type = timeZone.isEmpty() ? "DateTime64(%d)".formatted(precision) : DATETIME64_TYPE_FACTORY.apply(precision, columnTimeZone);
                     String fractionalSeconds = precision == 0 ? "" : "." + "123456789".substring(0, precision);
                     String nullValue = "CAST(NULL AS TIMESTAMP(%d) WITH TIME ZONE)".formatted(precision);
                     readTests.addRoundTrip("Nullable(%s)".formatted(type), "NULL", createTimestampWithTimeZoneType(precision), nullValue);
@@ -1137,7 +1138,6 @@ public abstract class BaseClickHouseTypeMapping
                     for (String timestamp : timestamps.build()) {
                         String value = timestamp + fractionalSeconds;
                         String input = "TIMESTAMP '%s UTC'".formatted(value);
-                        ZoneId columnTimeZone = timeZone.isEmpty() ? serverTimeZone : ZoneId.of(timeZone);
                         String expectedTimeZone = columnTimeZone.getRules().getOffset(LocalDateTime.parse(timestamp.replace(' ', 'T')).toInstant(ZoneOffset.UTC)).getId();
                         String expected = "at_timezone(%s, '%s')".formatted(input, expectedTimeZone);
                         readTests.addRoundTrip(type, "toDateTime64('%s', %d, 'UTC')".formatted(value, precision), createTimestampWithTimeZoneType(precision), expected);
@@ -1165,7 +1165,7 @@ public abstract class BaseClickHouseTypeMapping
     {
         for (int precision = 0; precision <= CLICKHOUSE_MAX_SUPPORTED_DATETIME64_PRECISION; precision++) {
             String fractionalSeconds = precision == 0 ? "" : "." + "0".repeat(precision);
-            testClickHouseDateTime64MinMaxValues(precision, "1900-01-01 00:00:00" + fractionalSeconds);
+            testClickHouseDateTime64MinMaxValues(precision, MIN_SUPPORTED_DATETIME64_VALUE + fractionalSeconds);
             if (precision < CLICKHOUSE_MAX_SUPPORTED_DATETIME64_PRECISION) {
                 fractionalSeconds = precision == 0 ? "" : "." + "9".repeat(precision);
                 testClickHouseDateTime64MinMaxValues(precision, "2299-12-31 23:59:59" + fractionalSeconds);
