@@ -269,9 +269,13 @@ public class DeltaLakePageSourceProvider
                 memoryContext);
 
         if (split.deletionVector().isPresent()) {
+            // columns missing from the file are not read, so they have no channel in the delegate
+            List<DeltaLakeColumnHandle> fileColumns = regularColumns.stream()
+                    .filter(column -> !missingColumnNames.contains(column.baseColumnName()))
+                    .collect(toImmutableList());
             var pageFilterSupplier = Suppliers.memoize(() -> {
-                List<DeltaLakeColumnHandle> requiredColumns = ImmutableList.<DeltaLakeColumnHandle>builderWithExpectedSize(regularColumns.size() + 1)
-                        .addAll(regularColumns)
+                List<DeltaLakeColumnHandle> requiredColumns = ImmutableList.<DeltaLakeColumnHandle>builderWithExpectedSize(fileColumns.size() + 1)
+                        .addAll(fileColumns)
                         .add(rowPositionColumnHandle())
                         .build();
                 PositionDeleteFilter deleteFilter = readDeletes(fileSystem, Location.of(table.location()), split.deletionVector().get());
@@ -279,7 +283,7 @@ public class DeltaLakePageSourceProvider
             });
 
             // trim output columns list so we do not expose PARQUET_ROW_INDEX_COLUMN added for internal purposes
-            int[] retainedColumns = IntStream.range(0, regularColumns.size()).toArray();
+            int[] retainedColumns = IntStream.range(0, fileColumns.size()).toArray();
             delegate = TransformConnectorPageSource.create(delegate, page -> SourcePage.create(pageFilterSupplier.get().apply(page).getColumns(retainedColumns)));
         }
 

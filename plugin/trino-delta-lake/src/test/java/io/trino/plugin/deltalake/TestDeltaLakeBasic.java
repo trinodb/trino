@@ -2232,6 +2232,32 @@ public class TestDeltaLakeBasic
         assertQueryFails("INSERT INTO allow_column_defaults (a) VALUES (2)", "\\QUnsupported writer features: [allowColumnDefaults]");
     }
 
+    @Test // regression test for https://github.com/trinodb/trino/issues/32756
+    void testDeletionVectorsWithAddedColumn()
+    {
+        for (ColumnMappingMode mode : List.of(ColumnMappingMode.ID, ColumnMappingMode.NAME, ColumnMappingMode.NONE)) {
+            testDeletionVectorsWithAddedColumn(mode);
+        }
+    }
+
+    private void testDeletionVectorsWithAddedColumn(ColumnMappingMode mode)
+    {
+        try (TestTable table = newTrinoTable(
+                "test_deletion_vectors_added_column",
+                "(id int, v int) WITH (deletion_vectors_enabled = true, column_mapping_mode = '" + mode + "')")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 10), (2, 20), (3, 30)", 3);
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE id = 2", 1);
+
+            // The existing data file does not contain the added column
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN c varchar");
+
+            assertThat(query("SELECT id, c, v FROM " + table.getName()))
+                    .matches("VALUES (1, CAST(NULL AS varchar), 10), (3, NULL, 30)");
+            assertThat(query("SELECT c FROM " + table.getName()))
+                    .matches("VALUES CAST(NULL AS varchar), NULL");
+        }
+    }
+
     @Test
     public void testDeletionVectorsEnabledCreateTable()
             throws Exception
