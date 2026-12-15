@@ -46,9 +46,18 @@ public class ValidatingPropertiesDefaultProvider
 
     private static void validateConfigurationProperties(CommandLine.Model.CommandSpec commandSpec, String path)
     {
+        Set<String> unknownOptions = findUnknownConfigurationProperties(commandSpec, Path.of(path));
+        if (!unknownOptions.isEmpty()) {
+            System.err.printf("Configuration file %s contains unknown properties %s\n", path, unknownOptions);
+            System.exit(1);
+        }
+    }
+
+    static Set<String> findUnknownConfigurationProperties(CommandLine.Model.CommandSpec commandSpec, Path path)
+    {
         CharMatcher isDash = CharMatcher.is('-');
 
-        try (InputStream inputStream = Files.newInputStream(Path.of(path))) {
+        try (InputStream inputStream = Files.newInputStream(path)) {
             Properties properties = new Properties();
             properties.load(inputStream);
             Set<String> definedOptions = properties.stringPropertyNames();
@@ -58,12 +67,7 @@ public class ValidatingPropertiesDefaultProvider
                     .map(isDash::trimLeadingFrom)
                     .collect(toImmutableSet());
 
-            Sets.SetView<String> unknownOptions = Sets.difference(definedOptions, knownOptions);
-
-            if (!unknownOptions.isEmpty()) {
-                System.err.printf("Configuration file %s contains unknown properties %s\n", path, unknownOptions);
-                System.exit(1);
-            }
+            return Sets.difference(definedOptions, knownOptions).immutableCopy();
         }
         catch (IOException e) {
             throw new UncheckedIOException(e);
