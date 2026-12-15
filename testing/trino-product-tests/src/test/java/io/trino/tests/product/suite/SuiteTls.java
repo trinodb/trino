@@ -15,7 +15,6 @@ package io.trino.tests.product.suite;
 
 import io.trino.tests.product.TestGroup;
 import io.trino.tests.product.suite.SuiteRunner.TestRunResult;
-import io.trino.tests.product.tls.TlsEnvironment;
 import io.trino.tests.product.tls.TlsKerberosEnvironment;
 
 import java.util.ArrayList;
@@ -32,16 +31,9 @@ public final class SuiteTls
 
         List<TestRunResult> results = new ArrayList<>();
 
-        results.add(SuiteRunner.forEnvironment(TlsEnvironment.class)
-                .includeTag(TestGroup.ConfiguredFeatures.class)
-                .includeTag(TestGroup.Tls.class)
-                .excludeTag(TestGroup.TlsKerberos.class)
-                .run());
-
         results.add(SuiteRunner.forEnvironment(TlsKerberosEnvironment.class)
                 .includeTag(TestGroup.ConfiguredFeatures.class)
                 .includeTag(TestGroup.Tls.class)
-                .includeTag(TestGroup.TlsKerberos.class)
                 .run());
 
         SuiteRunner.printSummary(results);
