@@ -50,6 +50,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.IntPredicate;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
@@ -83,9 +84,11 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
 import static io.trino.testing.DateTimeTestingUtils.sqlTimestampOf;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.JsonType.JSON;
+import static io.trino.type.UnknownType.UNKNOWN;
 import static io.trino.util.MoreMaps.asMap;
 import static io.trino.util.StructuralTestUtil.mapType;
 import static java.lang.String.format;
@@ -1322,5 +1325,72 @@ public class TestRowOperators
             });
         }
         return builder.build();
+    }
+
+    @Test
+    public void testColumnarRowToRowCast()
+    {
+        // Field rename is a REINTERPRET cast
+        RowType renamedType = RowType.from(ImmutableList.of(field("a", BIGINT), field("b", VARCHAR)));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(BIGINT_VARCHAR_ROW, "input"), renamedType),
+                new Input("input", BIGINT_VARCHAR_ROW, rowBlock()));
+
+        // Mixed reused and converted fields, including null rows, null fields, and a region offset
+        RowType narrowedType = RowType.from(ImmutableList.of(field("a", BIGINT), field("b", createVarcharType(5))));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(BIGINT_VARCHAR_ROW, "input"), narrowedType),
+                new Input("input", BIGINT_VARCHAR_ROW, rowBlock()));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(BIGINT_VARCHAR_ROW, "input"), narrowedType),
+                new Input("input", BIGINT_VARCHAR_ROW, region(BIGINT_VARCHAR_ROW, rowBlock())));
+
+        // Row with an UNKNOWN field cast to a concrete field type
+        RowType withUnknownType = RowType.anonymous(ImmutableList.of(BIGINT, UNKNOWN));
+        RowBlockBuilder unknownRowBuilder = withUnknownType.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                unknownRowBuilder.appendNull();
+                continue;
+            }
+            long value = position;
+            unknownRowBuilder.buildEntry(fields -> {
+                BIGINT.writeLong(fields.get(0), value);
+                fields.get(1).appendNull();
+            });
+        }
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(withUnknownType, "input"), BIGINT_VARCHAR_ROW),
+                new Input("input", withUnknownType, unknownRowBuilder.build()));
+
+        // Invalid values at interior positions (symmetric under reverse dictionary encoding) must not fail when filtered out
+        RowType varcharBigintRow = RowType.anonymous(ImmutableList.of(VARCHAR, BIGINT));
+        RowType bigintBigintRow = RowType.anonymous(ImmutableList.of(BIGINT, BIGINT));
+        IntPredicate invalid = position -> position % 10 == 3 || position % 10 == 6;
+        RowBlockBuilder failingRowBuilder = varcharBigintRow.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (!invalid.test(position) && position % 7 == 4) {
+                failingRowBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            failingRowBuilder.buildEntry(fields -> {
+                if (invalid.test(value)) {
+                    VARCHAR.writeString(fields.get(0), "not-a-number");
+                }
+                else if (value % 5 == 1) {
+                    fields.get(0).appendNull();
+                }
+                else {
+                    VARCHAR.writeString(fields.get(0), Integer.toString(value * 10));
+                }
+                BIGINT.writeLong(fields.get(1), value);
+            });
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.cast(new Reference(varcharBigintRow, "input"), bigintBigintRow),
+                invalid,
+                INVALID_CAST_ARGUMENT,
+                new Input("input", varcharBigintRow, failingRowBuilder.build()));
     }
 }
