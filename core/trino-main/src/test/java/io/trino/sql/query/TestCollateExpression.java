@@ -52,6 +52,7 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static io.trino.spi.StandardErrorCode.COLLATION_MISMATCH;
 import static io.trino.spi.StandardErrorCode.COLLATION_NOT_FOUND;
+import static io.trino.spi.StandardErrorCode.EXPRESSION_NOT_AGGREGATE;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.TYPE_MISMATCH;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
@@ -1814,6 +1815,34 @@ public class TestCollateExpression
                 .failure().hasErrorCode(COLLATION_MISMATCH);
         assertThat(assertions.query("SELECT TRIM(LEADING 'x' COLLATE ucs_basic FROM CASE WHEN true THEN u ELSE c END) = 'a' COLLATE unicode" + none))
                 .matches("VALUES true");
+    }
+
+    @Test
+    public void testColumnGroupedUnderCollation()
+    {
+        // a column grouped under a collation is a grouping column (ISO/IEC 9075-2 7.13 SR 1): a
+        // reference to it is one of its group's values, of the column's own type
+        String data = " FROM (VALUES ('Alice', 1), ('ALICE', 2), ('Bob', 3)) t(x, y)";
+        assertThat(assertions.query("SELECT lower(x), count(*), sum(y)" + data + " GROUP BY x COLLATE unicode_ci"))
+                .matches("VALUES ('alice', BIGINT '2', BIGINT '3'), ('bob', 1, 3)");
+        assertThat(assertions.query("SELECT x IN ('Alice', 'ALICE'), COLLATION FOR (x)" + data + " GROUP BY x COLLATE unicode_ci"))
+                .matches("VALUES (true, varchar 'ucs_basic'), (false, 'ucs_basic')");
+        // the grouping key itself, HAVING, and ORDER BY can refer to it
+        assertThat(assertions.query("SELECT lower(x COLLATE unicode_ci), lower(x)" + data + " GROUP BY x COLLATE unicode_ci HAVING x = 'Bob'"))
+                .skippingTypesCheck()
+                .matches("VALUES ('bob', 'bob')");
+        assertThat(assertions.query("SELECT lower(x)" + data + " GROUP BY x COLLATE unicode_ci ORDER BY x DESC"))
+                .ordered()
+                .matches("VALUES 'bob', 'alice'");
+        // with other grouping sets, it is in every set, as the other simple keys are
+        assertThat(assertions.query("SELECT lower(x), y, count(*)" + data + " GROUP BY x COLLATE unicode_ci, ROLLUP (y)"))
+                .matches("VALUES ('alice', 1, BIGINT '1'), ('alice', 2, 1), ('alice', NULL, 2), ('bob', 3, 1), ('bob', NULL, 1)");
+        // a column that is also a grouping key by itself keeps its own values
+        assertThat(assertions.query("SELECT x, count(*)" + data + " GROUP BY x COLLATE unicode_ci, x"))
+                .matches("VALUES ('Alice', BIGINT '1'), ('ALICE', 1), ('Bob', 1)");
+        // other columns still are not grouping columns
+        assertThat(assertions.query("SELECT y" + data + " GROUP BY x COLLATE unicode_ci"))
+                .failure().hasErrorCode(EXPRESSION_NOT_AGGREGATE);
     }
 
     @Test

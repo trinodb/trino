@@ -86,6 +86,7 @@ import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.sql.planner.plan.WindowFrameType;
 import io.trino.sql.planner.plan.WindowNode;
 import io.trino.sql.tree.CallArgument;
+import io.trino.sql.tree.CollateExpression;
 import io.trino.sql.tree.Delete;
 import io.trino.sql.tree.FetchFirst;
 import io.trino.sql.tree.FrameBound;
@@ -665,6 +666,7 @@ class QueryPlanner
             }
         }
         subPlan = relabelBack(new PlanBuilder(subPlan.getTranslations(), relabeled), groupingSets.getRestoredKeys());
+        subPlan = projectCollatedColumns(subPlan, groupingSets.getCollatedColumns());
 
         // Subqueries in the non-aggregate part of a slot are rejected during analysis, and the ones
         // inside aggregate calls were planned with the inputs; nothing more to plan here.
@@ -1427,6 +1429,7 @@ class QueryPlanner
 
         subPlan = planAggregation(groupingSets.getSubPlan(), groupingSets.getGroupingSets(), groupingSets.getGroupIdSymbol(), analysis.getAggregates(node), coercions::get);
         subPlan = relabelBack(subPlan, groupingSets.getRestoredKeys());
+        subPlan = projectCollatedColumns(subPlan, groupingSets.getCollatedColumns());
 
         return planGroupingOperations(subPlan, node, groupingSets.getGroupIdSymbol(), groupingSets.getColumnOnlyGroupingSets());
     }
@@ -1480,6 +1483,24 @@ class QueryPlanner
                     Symbol grouped = symbolAllocator.newSymbol(output.name(), comparisonType.get());
                     groupingSetMappings.put(grouped, relabel(input, comparisonType.get(), relabelings));
                     groupedKeys.put(output, grouped);
+                }
+            }
+        }
+
+        // A column grouped only under a collation, as in GROUP BY x COLLATE c, is a grouping column:
+        // its rows' keys are equal, so the group's key is one of its values, which, relabeled to the
+        // column's type after the aggregation, is the column's value for the group (ISO/IEC 9075-2
+        // 6.7)
+        Map<Symbol, Symbol> collatedColumns = new LinkedHashMap<>();
+        for (io.trino.sql.tree.Expression expression : groupingSetAnalysis.getComplexExpressions()) {
+            if (expression instanceof CollateExpression collate) {
+                ResolvedField field = analysis.getColumnReferenceFields().get(NodeRef.of(collate.getValue()));
+                if (field != null && field.isLocal() && fields[field.getFieldId().getFieldIndex()] == null) {
+                    int index = field.getFieldId().getFieldIndex();
+                    Symbol input = subPlan.getTranslations().getFieldSymbols().get(index);
+                    Symbol column = symbolAllocator.newSymbol(input.name() + "_gid", input.type());
+                    fields[index] = column;
+                    collatedColumns.put(column, complexExpressions.get(scopeAwareKey(expression, analysis, subPlan.getScope())));
                 }
             }
         }
@@ -1555,7 +1576,7 @@ class QueryPlanner
         // the grouping columns are the grouped copies relabeled back, after the aggregation
         Map<Symbol, Symbol> restoredKeys = new LinkedHashMap<>();
         groupedKeys.forEach((output, grouped) -> restoredKeys.put(grouped, output));
-        return new GroupingSetsPlan(subPlan, columnOnlyGroupingSets, groupingSets, groupIdSymbol, restoredKeys);
+        return new GroupingSetsPlan(subPlan, columnOnlyGroupingSets, groupingSets, groupIdSymbol, restoredKeys, collatedColumns);
     }
 
     private PlanBuilder planAggregation(PlanBuilder subPlan, List<List<Symbol>> groupingSets, Optional<Symbol> groupIdSymbol, List<FunctionCall> aggregates, Function<io.trino.sql.tree.Expression, Symbol> coercions)
@@ -2629,6 +2650,17 @@ class QueryPlanner
 
     // Projects each relabeled key's target, the key relabeled back to the target's type, in place
     // of the key
+    // projects each column grouped under a collation as its group's key relabeled to the column's type
+    private PlanBuilder projectCollatedColumns(PlanBuilder subPlan, Map<Symbol, Symbol> columns)
+    {
+        if (columns.isEmpty()) {
+            return subPlan;
+        }
+        Assignments.Builder assignments = Assignments.builder().putIdentities(subPlan.getRoot().getOutputSymbols());
+        columns.forEach((column, key) -> assignments.put(column, cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), key.toSymbolReference(), column.type())));
+        return subPlan.withNewRoot(new ProjectNode(idAllocator.getNextId(), subPlan.getRoot(), assignments.build()));
+    }
+
     private PlanBuilder relabelBack(PlanBuilder subPlan, Map<Symbol, Symbol> targets)
     {
         if (targets.isEmpty()) {
@@ -2723,14 +2755,23 @@ class QueryPlanner
         private final List<List<Symbol>> groupingSets;
         private final Optional<Symbol> groupIdSymbol;
         private final Map<Symbol, Symbol> restoredKeys;
+        private final Map<Symbol, Symbol> collatedColumns;
 
-        public GroupingSetsPlan(PlanBuilder subPlan, List<Set<FieldId>> columnOnlyGroupingSets, List<List<Symbol>> groupingSets, Optional<Symbol> groupIdSymbol, Map<Symbol, Symbol> restoredKeys)
+        public GroupingSetsPlan(PlanBuilder subPlan, List<Set<FieldId>> columnOnlyGroupingSets, List<List<Symbol>> groupingSets, Optional<Symbol> groupIdSymbol, Map<Symbol, Symbol> restoredKeys, Map<Symbol, Symbol> collatedColumns)
         {
             this.columnOnlyGroupingSets = columnOnlyGroupingSets;
             this.groupingSets = groupingSets;
             this.groupIdSymbol = groupIdSymbol;
             this.subPlan = subPlan;
             this.restoredKeys = ImmutableMap.copyOf(restoredKeys);
+            this.collatedColumns = ImmutableMap.copyOf(collatedColumns);
+        }
+
+        /// The key each column grouped only under a collation is projected from after the
+        /// aggregation.
+        public Map<Symbol, Symbol> getCollatedColumns()
+        {
+            return collatedColumns;
         }
 
         /// The grouping columns each key grouped under a SQL-session collation is relabeled back
