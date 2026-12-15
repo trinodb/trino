@@ -28,6 +28,7 @@ import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -48,7 +49,8 @@ public class FilterAndProjectOperator
             PageProcessor pageProcessor,
             List<Type> types,
             DataSize minOutputPageSize,
-            int minOutputPageRowCount)
+            int minOutputPageRowCount,
+            OptionalLong downstreamLimit)
     {
         LocalMemoryContext operatorMemoryContext = operatorContext.newLocalUserMemoryContext(FilterAndProjectOperator.class.getSimpleName());
         AggregatedMemoryContext localAggregatedMemoryContext = newSimpleAggregatedMemoryContext();
@@ -61,7 +63,7 @@ public class FilterAndProjectOperator
                         outputMemoryContext,
                         metrics,
                         SourcePage.create(page)))
-                .transformProcessor(processor -> mergePages(types, minOutputPageSize.toBytes(), minOutputPageRowCount, processor, localAggregatedMemoryContext))
+                .transformProcessor(processor -> mergePages(types, minOutputPageSize.toBytes(), minOutputPageRowCount, downstreamLimit, processor, localAggregatedMemoryContext))
                 .blocking(() -> operatorMemoryContext.setBytes(localAggregatedMemoryContext.getBytes()));
     }
 
@@ -83,7 +85,8 @@ public class FilterAndProjectOperator
             Supplier<PageProcessor> processor,
             List<Type> types,
             DataSize minOutputPageSize,
-            int minOutputPageRowCount)
+            int minOutputPageRowCount,
+            OptionalLong downstreamLimit)
     {
         return createAdapterOperatorFactory(new Factory(
                 operatorId,
@@ -91,7 +94,8 @@ public class FilterAndProjectOperator
                 processor,
                 types,
                 minOutputPageSize,
-                minOutputPageRowCount));
+                minOutputPageRowCount,
+                downstreamLimit));
     }
 
     private static class Factory
@@ -103,6 +107,7 @@ public class FilterAndProjectOperator
         private final List<Type> types;
         private final DataSize minOutputPageSize;
         private final int minOutputPageRowCount;
+        private final OptionalLong downstreamLimit;
         private boolean closed;
 
         private Factory(
@@ -111,7 +116,8 @@ public class FilterAndProjectOperator
                 Supplier<PageProcessor> processor,
                 List<Type> types,
                 DataSize minOutputPageSize,
-                int minOutputPageRowCount)
+                int minOutputPageRowCount,
+                OptionalLong downstreamLimit)
         {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
@@ -119,6 +125,7 @@ public class FilterAndProjectOperator
             this.types = ImmutableList.copyOf(requireNonNull(types, "types is null"));
             this.minOutputPageSize = requireNonNull(minOutputPageSize, "minOutputPageSize is null");
             this.minOutputPageRowCount = minOutputPageRowCount;
+            this.downstreamLimit = requireNonNull(downstreamLimit, "downstreamLimit is null");
         }
 
         @Override
@@ -131,7 +138,8 @@ public class FilterAndProjectOperator
                     processor.get(),
                     types,
                     minOutputPageSize,
-                    minOutputPageRowCount);
+                    minOutputPageRowCount,
+                    downstreamLimit);
         }
 
         @Override
@@ -161,7 +169,7 @@ public class FilterAndProjectOperator
         @Override
         public WorkProcessorOperatorFactory duplicate()
         {
-            return new Factory(operatorId, planNodeId, processor, types, minOutputPageSize, minOutputPageRowCount);
+            return new Factory(operatorId, planNodeId, processor, types, minOutputPageSize, minOutputPageRowCount, downstreamLimit);
         }
     }
 }

@@ -24,6 +24,7 @@ import io.trino.spi.block.Block;
 import io.trino.spi.type.Type;
 
 import java.util.List;
+import java.util.OptionalLong;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.operator.WorkProcessor.TransformationState.finished;
@@ -51,6 +52,9 @@ import static java.util.Objects.requireNonNull;
  * <p>
  * Considering the CPU time required to process(filter, project) a full (~1MB) page returned by a
  * connector, the CPU cost of memory copying (&lt; 50kb, &lt; 1024 rows) is supposed to be negligible.
+ * <p>
+ * When a limit consumes the output directly, the buffered rows are flushed
+ * once the rows received, including big pages returned as is, reach the limit.
  */
 public final class MergePages
 {
@@ -58,14 +62,18 @@ public final class MergePages
 
     private MergePages() {}
 
+    /**
+     * @param downstreamLimit the row count of a limit that directly consumes the output, if any
+     */
     public static WorkProcessor<Page> mergePages(
             Iterable<? extends Type> types,
             long minPageSizeInBytes,
             int minRowCount,
+            OptionalLong downstreamLimit,
             WorkProcessor<Page> pages,
             AggregatedMemoryContext memoryContext)
     {
-        return mergePages(types, minPageSizeInBytes, minRowCount, DEFAULT_MAX_PAGE_SIZE_IN_BYTES, pages, memoryContext);
+        return mergePages(types, minPageSizeInBytes, minRowCount, DEFAULT_MAX_PAGE_SIZE_IN_BYTES, downstreamLimit, pages, memoryContext);
     }
 
     public static WorkProcessor<Page> mergePages(
@@ -73,14 +81,19 @@ public final class MergePages
             long minPageSizeInBytes,
             int minRowCount,
             int maxPageSizeInBytes,
+            OptionalLong downstreamLimit,
             WorkProcessor<Page> pages,
             AggregatedMemoryContext memoryContext)
     {
         List<Type> typeList = ImmutableList.copyOf(requireNonNull(types, "types is null"));
+        requireNonNull(downstreamLimit, "downstreamLimit is null");
+        downstreamLimit.ifPresent(limit -> checkArgument(limit >= 0, "downstreamLimit must be greater or equal than zero"));
+        long remainingRows = downstreamLimit.orElse(Long.MAX_VALUE);
+
         WorkProcessor.Transformation<Page, Page> mergingTransform;
         if (typeList.isEmpty()) {
             // position count only mode
-            mergingTransform = new MergePositionCountPagesTransformation(minRowCount);
+            mergingTransform = new MergePositionCountPagesTransformation(minRowCount, remainingRows);
         }
         else {
             mergingTransform = new MergePagesTransformation(
@@ -88,6 +101,7 @@ public final class MergePages
                     minPageSizeInBytes,
                     minRowCount,
                     maxPageSizeInBytes,
+                    remainingRows,
                     memoryContext.newLocalMemoryContext(MergePages.class.getSimpleName()));
         }
         return pages.transform(mergingTransform);
@@ -98,11 +112,13 @@ public final class MergePages
     {
         private final int minRowCount;
         private int currentRowCount;
+        private long remainingRows;
 
-        private MergePositionCountPagesTransformation(int minRowCount)
+        private MergePositionCountPagesTransformation(int minRowCount, long remainingRows)
         {
             checkArgument(minRowCount >= 0, "minRowCount must be greater or equal than zero");
             this.minRowCount = minRowCount;
+            this.remainingRows = remainingRows;
         }
 
         @Override
@@ -112,11 +128,24 @@ public final class MergePages
                 if (currentRowCount == 0) {
                     return finished();
                 }
-                Page result = new Page(currentRowCount);
-                currentRowCount = 0;
-                return ofResult(result, false);
+                return ofResult(flush(), false);
             }
+
             int inputPositions = inputPage.getPositionCount();
+            if (inputPositions >= remainingRows) {
+                if (currentRowCount > 0) {
+                    // The input page is presented again on the next call.
+                    return ofResult(flush(), false);
+                }
+                remainingRows = 0;
+                return ofResult(inputPage);
+            }
+            remainingRows -= inputPositions;
+
+            if (inputPositions > Integer.MAX_VALUE - currentRowCount) {
+                // The combined count would overflow.
+                return ofResult(inputPage);
+            }
             // Prefer to reuse input page instances directly if they're not too small
             if (inputPositions >= minRowCount) {
                 return ofResult(inputPage);
@@ -128,6 +157,13 @@ public final class MergePages
                 return ofResult(new Page(MAX_BATCH_SIZE));
             }
             return needsMoreData();
+        }
+
+        private Page flush()
+        {
+            Page page = new Page(currentRowCount);
+            currentRowCount = 0;
+            return page;
         }
     }
 
@@ -141,8 +177,9 @@ public final class MergePages
         private final PageBuilder pageBuilder;
 
         private Page queuedPage;
+        private long remainingRows;
 
-        private MergePagesTransformation(List<Type> types, long minPageSizeInBytes, int minRowCount, int maxPageSizeInBytes, LocalMemoryContext memoryContext)
+        private MergePagesTransformation(List<Type> types, long minPageSizeInBytes, int minRowCount, int maxPageSizeInBytes, long remainingRows, LocalMemoryContext memoryContext)
         {
             this.types = ImmutableList.copyOf(requireNonNull(types, "types is null"));
             checkArgument(minPageSizeInBytes >= 0, "minPageSizeInBytes must be greater or equal than zero");
@@ -152,6 +189,7 @@ public final class MergePages
             checkArgument(minPageSizeInBytes <= MAX_MIN_PAGE_SIZE, "minPageSizeInBytes must be less or equal than %s", MAX_MIN_PAGE_SIZE);
             this.minPageSizeInBytes = minPageSizeInBytes;
             this.minRowCount = minRowCount;
+            this.remainingRows = remainingRows;
             this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
             pageBuilder = PageBuilder.withMaxPageSize(maxPageSizeInBytes, this.types);
         }
@@ -176,6 +214,9 @@ public final class MergePages
                 return ofResult(flush(), false);
             }
 
+            // a queued page is presented again, but it is counted only here
+            remainingRows -= inputPage.getPositionCount();
+
             // TODO: merge low cardinality blocks lazily
             if (inputPage.getPositionCount() >= minRowCount || inputPage.getSizeInBytes() >= minPageSizeInBytes) {
                 if (pageBuilder.isEmpty()) {
@@ -192,7 +233,8 @@ public final class MergePages
 
             appendPage(inputPage);
 
-            if (pageBuilder.isFull()) {
+            // once the downstream limit can be satisfied, return every buffered row
+            if (pageBuilder.isFull() || remainingRows <= 0) {
                 return ofResult(flush());
             }
 
