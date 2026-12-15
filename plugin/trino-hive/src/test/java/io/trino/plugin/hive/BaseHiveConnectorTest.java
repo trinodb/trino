@@ -6489,6 +6489,27 @@ public abstract class BaseHiveConnectorTest
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"DOUBLE, 1", "DOUBLE, 2", "REAL, 1", "REAL, 2"})
+    public void testBucketPruningWithSignedZeros(String keyType, int bucketingVersion)
+    {
+        String table = "test_bucket_pruning_signed_zeros_" + randomNameSuffix();
+        assertUpdate(
+                """
+                CREATE TABLE %s
+                WITH (bucketed_by = ARRAY['k'], bucket_count = 32, bucketing_version = %s)
+                AS SELECT * FROM (VALUES (1, %s '-0.0'), (2, %s '0.0')) t(id, k)
+                """.formatted(table, bucketingVersion, keyType, keyType),
+                2);
+        try {
+            assertQuery("SELECT id FROM %s WHERE k = %s '0.0'".formatted(table, keyType), "VALUES 1, 2");
+            assertQuery("SELECT id FROM %s WHERE k = %s '-0.0'".formatted(table, keyType), "VALUES 1, 2");
+        }
+        finally {
+            assertUpdate("DROP TABLE " + table);
+        }
+    }
+
     @Test
     public void testGroupedExecution() // TODO change the name
     {

@@ -38,6 +38,8 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.MapType;
+import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 
 import java.util.HashMap;
@@ -62,6 +64,11 @@ import static io.trino.plugin.hive.util.HiveBucketing.BucketingVersion.BUCKETING
 import static io.trino.plugin.hive.util.HiveBucketing.BucketingVersion.BUCKETING_V2;
 import static io.trino.plugin.hive.util.HiveUtil.SPARK_TABLE_PROVIDER_KEY;
 import static io.trino.plugin.hive.util.HiveUtil.getRegularColumnHandles;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.RealType.REAL;
+import static java.lang.Float.floatToRawIntBits;
+import static java.lang.Float.intBitsToFloat;
+import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.util.function.Function.identity;
 
@@ -303,6 +310,13 @@ public final class HiveBucketing
                 return Optional.empty();
             }
         }
+        if (bucketingVersion == BUCKETING_V2 && dataColumns.stream()
+                .filter(column -> bucketColumns.contains(column.getName()))
+                .map(HiveColumnHandle::getType)
+                .anyMatch(type -> type != DOUBLE && type != REAL && hasSignedZeroSensitiveV2Hash(type))) {
+            // Hive v2 can store equal values with opposite zero signs in different buckets.
+            return Optional.empty();
+        }
 
         // Get bindings for bucket columns
         Map<String, List<NullableValue>> bucketBindings = new HashMap<>();
@@ -321,6 +335,7 @@ public final class HiveBucketing
         // Order bucket column bindings accordingly to bucket columns order
         List<List<NullableValue>> orderedBindings = bucketColumns.stream()
                 .map(bucketBindings::get)
+                .map(values -> bucketingVersion == BUCKETING_V2 ? withOppositeSignedZeros(values) : values)
                 .collect(toImmutableList());
 
         // Get TypeInfos for bucket columns
@@ -333,6 +348,40 @@ public final class HiveBucketing
                 hiveBucketProperty.bucketCount(),
                 typeInfos,
                 orderedBindings);
+    }
+
+    // Hive v2 can store equal values with opposite zero signs in different buckets.
+    private static List<NullableValue> withOppositeSignedZeros(List<NullableValue> values)
+    {
+        ImmutableList.Builder<NullableValue> result = ImmutableList.builder();
+        for (NullableValue value : values) {
+            result.add(value);
+            if (value.isNull()) {
+                continue;
+            }
+            if (value.getType() == DOUBLE) {
+                double doubleValue = (double) value.getValue();
+                if (doubleValue == 0) {
+                    result.add(new NullableValue(DOUBLE, -doubleValue));
+                }
+            }
+            else if (value.getType() == REAL) {
+                float floatValue = intBitsToFloat(toIntExact((long) value.getValue()));
+                if (floatValue == 0) {
+                    result.add(new NullableValue(REAL, (long) floatToRawIntBits(-floatValue)));
+                }
+            }
+        }
+        return result.build();
+    }
+
+    public static boolean hasSignedZeroSensitiveV2Hash(Type type)
+    {
+        if (type instanceof MapType mapType) {
+            // Hive v2 hashes map values using v1.
+            return hasSignedZeroSensitiveV2Hash(mapType.getKeyType());
+        }
+        return type == DOUBLE || type == REAL || type.getTypeParameters().stream().anyMatch(HiveBucketing::hasSignedZeroSensitiveV2Hash);
     }
 
     public static BucketingVersion getBucketingVersion(Map<String, String> tableProperties)
