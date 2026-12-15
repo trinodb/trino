@@ -13,15 +13,27 @@
  */
 package io.trino.plugin.hive;
 
+import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
 import io.trino.plugin.hive.containers.Hive3FlociDataLake;
 import io.trino.plugin.hive.containers.HiveHadoop;
+import io.trino.spi.security.Identity;
+import io.trino.spi.security.SelectedRole;
+import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
+import static io.trino.spi.security.SelectedRole.Type.ALL;
+import static io.trino.spi.security.SelectedRole.Type.NONE;
+import static io.trino.spi.security.SelectedRole.Type.ROLE;
 import static io.trino.testing.TestingNames.randomNameSuffix;
+import static io.trino.testing.containers.Floci.FLOCI_ACCESS_KEY;
+import static io.trino.testing.containers.Floci.FLOCI_REGION;
+import static io.trino.testing.containers.Floci.FLOCI_SECRET_KEY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -31,10 +43,32 @@ class TestHive3OnDataLake
         extends BaseTestHiveOnDataLake
 {
     private static final String BUCKET_NAME = "test-hive-insert-overwrite-" + randomNameSuffix();
+    private static final String SQL_STANDARD_CATALOG = "hive_sql_standard";
 
     public TestHive3OnDataLake()
     {
         super(BUCKET_NAME, new Hive3FlociDataLake(BUCKET_NAME, HiveHadoop.HIVE3_IMAGE));
+    }
+
+    @Override
+    protected QueryRunner createQueryRunner()
+            throws Exception
+    {
+        QueryRunner queryRunner = super.createQueryRunner();
+        queryRunner.createCatalog(
+                SQL_STANDARD_CATALOG,
+                "hive",
+                ImmutableMap.<String, String>builder()
+                        .put("fs.s3.enabled", "true")
+                        .put("s3.endpoint", hiveFlociDataLake.floci().endpoint().toString())
+                        .put("s3.region", FLOCI_REGION)
+                        .put("s3.aws-access-key", FLOCI_ACCESS_KEY)
+                        .put("s3.aws-secret-key", FLOCI_SECRET_KEY)
+                        .put("s3.path-style-access", "true")
+                        .put("hive.security", "sql-standard")
+                        .put("hive.metastore-cache-ttl", "0s")
+                        .buildOrThrow());
+        return queryRunner;
     }
 
     @Test
@@ -286,5 +320,99 @@ class TestHive3OnDataLake
         finally {
             assertUpdate("DROP TABLE IF EXISTS " + testTable);
         }
+    }
+
+    @Test
+    void testSqlStandardAdminDdlAndOwnerPrivilegesOnRealHms()
+    {
+        Session adminRoleNone = sqlStandardSession("hive", new SelectedRole(NONE, Optional.empty()));
+        Session adminRoleAll = sqlStandardSession("hive", new SelectedRole(ALL, Optional.empty()));
+        Session adminRoleAdmin = sqlStandardSession("hive", new SelectedRole(ROLE, Optional.of("admin")));
+        Session alice = sqlStandardSession("alice", new SelectedRole(ALL, Optional.empty()));
+        Session bob = sqlStandardSession("bob", new SelectedRole(ALL, Optional.empty()));
+
+        String adminSchema = "sql_std_admin_schema_" + randomNameSuffix();
+        String aliceSchema = "sql_std_alice_schema_" + randomNameSuffix();
+        String aliceTable = "alice_table_" + randomNameSuffix();
+        String renamedTable = "renamed_table_" + randomNameSuffix();
+        String aliceView = "alice_view_" + randomNameSuffix();
+
+        try {
+            // CREATE SCHEMA requires SET ROLE admin (denied under NONE and ALL)
+            assertQueryFails(adminRoleNone, "CREATE SCHEMA " + SQL_STANDARD_CATALOG + "." + adminSchema, "Access Denied: Cannot create schema.*");
+            assertQueryFails(adminRoleAll, "CREATE SCHEMA " + SQL_STANDARD_CATALOG + "." + adminSchema, "Access Denied: Cannot create schema.*");
+            assertUpdate(adminRoleAdmin, "CREATE SCHEMA " + SQL_STANDARD_CATALOG + "." + adminSchema + " WITH (location = 's3a://" + bucketName + "/" + adminSchema + "')");
+
+            // Admin can drop/alter/rename another user's table ONLY under SET ROLE admin
+            assertUpdate(adminRoleAdmin, "CREATE SCHEMA " + SQL_STANDARD_CATALOG + "." + aliceSchema + " AUTHORIZATION USER alice WITH (location = 's3a://" + bucketName + "/" + aliceSchema + "')");
+            assertUpdate(alice, "CREATE TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " (a integer)");
+            assertUpdate(alice, "CREATE VIEW " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceView + " AS SELECT a FROM " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable);
+
+            // Owner has SELECT/INSERT/UPDATE/DELETE and revoking SELECT leaves remaining owner privileges
+            assertQuery(
+                    alice,
+                    "SELECT privilege_type FROM " + SQL_STANDARD_CATALOG + ".information_schema.table_privileges WHERE table_schema = '" + aliceSchema + "' AND table_name = '" + aliceTable + "' AND grantee = 'alice'",
+                    "VALUES 'SELECT', 'INSERT', 'UPDATE', 'DELETE'");
+            assertUpdate(alice, "REVOKE SELECT ON " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " FROM USER alice");
+            assertQuery(
+                    alice,
+                    "SELECT privilege_type FROM " + SQL_STANDARD_CATALOG + ".information_schema.table_privileges WHERE table_schema = '" + aliceSchema + "' AND table_name = '" + aliceTable + "' AND grantee = 'alice'",
+                    "VALUES 'INSERT', 'UPDATE', 'DELETE'");
+            assertUpdate(alice, "GRANT SELECT ON " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " TO USER alice");
+
+            // SET AUTHORIZATION on table and view via real HMS (verify ownership transfer before restoring)
+            assertQueryFails(bob, "ALTER TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " SET AUTHORIZATION USER bob", "Access Denied:.*");
+            assertUpdate(adminRoleAdmin, "ALTER TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " SET AUTHORIZATION USER bob");
+            assertUpdate(adminRoleAdmin, "ALTER VIEW " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceView + " SET AUTHORIZATION USER bob");
+
+            assertUpdate(bob, "ALTER TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " ADD COLUMN bob_col integer");
+            assertUpdate(bob, "ALTER TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " DROP COLUMN bob_col");
+            assertQueryFails(alice, "ALTER TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " ADD COLUMN alice_col integer", "Access Denied:.*");
+            assertQueryFails(alice, "DROP VIEW " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceView, "Access Denied:.*");
+
+            assertUpdate(adminRoleAdmin, "ALTER TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " SET AUTHORIZATION USER alice");
+            assertUpdate(adminRoleAdmin, "ALTER VIEW " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceView + " SET AUTHORIZATION USER alice");
+            assertQueryFails(bob, "ALTER TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " ADD COLUMN bob_col2 integer", "Access Denied:.*");
+
+            // Admin DDL sequence: ADD COLUMN, RENAME COLUMN, RENAME TABLE, DROP TABLE, DROP SCHEMA require SET ROLE admin
+            assertQueryFails(adminRoleNone, "ALTER TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " ADD COLUMN b integer", "Access Denied:.*");
+            assertQueryFails(adminRoleAll, "ALTER TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " ADD COLUMN b integer", "Access Denied:.*");
+            assertUpdate(adminRoleAdmin, "ALTER TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " ADD COLUMN b integer");
+
+            assertQueryFails(adminRoleNone, "ALTER TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " RENAME COLUMN b TO c", "Access Denied:.*");
+            assertQueryFails(adminRoleAll, "ALTER TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " RENAME COLUMN b TO c", "Access Denied:.*");
+            assertUpdate(adminRoleAdmin, "ALTER TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " RENAME COLUMN b TO c");
+
+            assertQueryFails(adminRoleNone, "ALTER TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " RENAME TO " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + renamedTable, "Access Denied:.*");
+            assertQueryFails(adminRoleAll, "ALTER TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " RENAME TO " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + renamedTable, "Access Denied:.*");
+            assertUpdate(adminRoleAdmin, "ALTER TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable + " RENAME TO " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + renamedTable);
+
+            assertUpdate(adminRoleAdmin, "DROP VIEW " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceView);
+            assertQueryFails(adminRoleNone, "DROP TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + renamedTable, "Access Denied:.*");
+            assertQueryFails(adminRoleAll, "DROP TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + renamedTable, "Access Denied:.*");
+            assertUpdate(adminRoleAdmin, "DROP TABLE " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + renamedTable);
+
+            // DROP SCHEMA on another user's schema requires SET ROLE admin
+            assertQueryFails(adminRoleNone, "DROP SCHEMA " + SQL_STANDARD_CATALOG + "." + aliceSchema, "Access Denied:.*");
+            assertQueryFails(adminRoleAll, "DROP SCHEMA " + SQL_STANDARD_CATALOG + "." + aliceSchema, "Access Denied:.*");
+            assertUpdate(adminRoleAdmin, "DROP SCHEMA " + SQL_STANDARD_CATALOG + "." + aliceSchema);
+            assertUpdate(adminRoleAdmin, "DROP SCHEMA " + SQL_STANDARD_CATALOG + "." + adminSchema);
+        }
+        finally {
+            assertUpdate(adminRoleAdmin, "DROP VIEW IF EXISTS " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceView);
+            assertUpdate(adminRoleAdmin, "DROP TABLE IF EXISTS " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + aliceTable);
+            assertUpdate(adminRoleAdmin, "DROP TABLE IF EXISTS " + SQL_STANDARD_CATALOG + "." + aliceSchema + "." + renamedTable);
+            assertUpdate(adminRoleAdmin, "DROP SCHEMA IF EXISTS " + SQL_STANDARD_CATALOG + "." + aliceSchema);
+            assertUpdate(adminRoleAdmin, "DROP SCHEMA IF EXISTS " + SQL_STANDARD_CATALOG + "." + adminSchema);
+        }
+    }
+
+    private Session sqlStandardSession(String user, SelectedRole role)
+    {
+        return Session.builder(getQueryRunner().getDefaultSession())
+                .setIdentity(Identity.forUser(user)
+                        .withConnectorRoles(Map.of(SQL_STANDARD_CATALOG, role))
+                        .build())
+                .build();
     }
 }

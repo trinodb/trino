@@ -14,18 +14,13 @@
 package io.trino.tests.product.hive;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import io.trino.testing.containers.environment.ProductTest;
+import io.trino.testing.containers.environment.QueryResult;
 import io.trino.testing.containers.environment.RequiresEnvironment;
 import io.trino.tests.product.TestGroup;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.util.Set;
-
-import static com.google.common.collect.ImmutableSet.toImmutableSet;
-import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
+import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
 import static io.trino.testing.containers.environment.Row.row;
 import static java.lang.String.format;
@@ -33,274 +28,191 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Tests for GRANT and REVOKE functionality with SQL-standard security.
- * <p>
- * Pre-requisites for this test:
- * <ul>
- *   <li>hive.security=sql-standard is configured in the Hive catalog</li>
- *   <li>HDFS and HMS impersonation are enabled</li>
- *   <li>Multiple users (alice, bob, charlie) can connect to Trino</li>
- * </ul>
+ * Smoke tests for Hive SQL-standard authorization and role interoperability with Kerberos HMS.
  */
 @ProductTest
 @RequiresEnvironment(HiveKerberosImpersonationEnvironment.class)
 @TestGroup.Authorization
 class TestGrantRevoke
 {
-    private static final Set<String> PREDEFINED_ROLES = ImmutableSet.of("admin", "public");
-    private static final String DEFAULT_TRINO_USER = "hdfs";
-    private static final String TABLE_NAME = "alice_owned_table";
-    private static final String VIEW_NAME = "alice_view";
-
-    @BeforeEach
-    void setup(HiveKerberosImpersonationEnvironment env)
-    {
-        env.executeTrinoUpdateAs("alice", format("DROP TABLE IF EXISTS hive.default.%s", TABLE_NAME));
-        env.executeTrinoUpdateAs("alice", format("CREATE TABLE hive.default.%s(month bigint, day bigint)", TABLE_NAME));
-
-        env.executeTrinoUpdate("SET ROLE admin IN hive");
-        env.executeHiveUpdate("SET ROLE admin");
-        assertAccessDeniedOnAllOperationsOnTable(env, "bob", TABLE_NAME);
-    }
-
-    @AfterEach
-    void cleanup(HiveKerberosImpersonationEnvironment env)
-    {
-        env.executeTrinoUpdateAs("alice", format("DROP TABLE IF EXISTS hive.default.%s", TABLE_NAME));
-        env.executeTrinoUpdateAs("alice", format("DROP VIEW IF EXISTS hive.default.%s", VIEW_NAME));
-        cleanupRoles(env);
-    }
-
-    private void cleanupRoles(HiveKerberosImpersonationEnvironment env)
-    {
-        for (String role : listRoles(env)) {
-            if (!PREDEFINED_ROLES.contains(role)) {
-                env.executeTrinoUpdate(format("DROP ROLE %s IN hive", role));
-            }
-        }
-    }
-
-    private Set<String> listRoles(HiveKerberosImpersonationEnvironment env)
-    {
-        return env.executeTrino("SHOW ROLES FROM hive")
-                .rows()
-                .stream()
-                .map(row -> row.get(0).toString())
-                .collect(toImmutableSet());
-    }
-
     @Test
-    void testCleanupRoles(HiveKerberosImpersonationEnvironment env)
+    void testGrantRevokeAndRolesSmoke(HiveKerberosImpersonationEnvironment env)
     {
-        env.executeTrinoUpdate("CREATE ROLE role1 IN hive");
-        env.executeTrinoUpdate("CREATE ROLE role2 IN hive");
+        String tableName = "alice_owned_table_" + randomNameSuffix();
+        String hiveViewName = "hive_only_view_" + randomNameSuffix();
+        String trinoViewName = "alice_owned_view_" + randomNameSuffix();
+        String role1 = "role1_" + randomNameSuffix();
+        String role2 = "role2_" + randomNameSuffix();
 
-        cleanupRoles(env);
-
-        assertEqualsIgnoreOrder(listRoles(env), PREDEFINED_ROLES);
-    }
-
-    @Test
-    void testGrantRevoke(HiveKerberosImpersonationEnvironment env)
-    {
-        // test GRANT
-        env.executeTrinoUpdateAs("alice", format("GRANT SELECT ON hive.default.%s TO bob", TABLE_NAME));
-        assertThat(env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", TABLE_NAME))).hasNoRows();
-        env.executeTrinoUpdateAs("alice", format("GRANT INSERT, SELECT ON hive.default.%s TO bob", TABLE_NAME));
-        assertThat(env.executeTrinoUpdateAs("bob", format("INSERT INTO hive.default.%s VALUES (3, 22)", TABLE_NAME)))
-                .isEqualTo(1);
-        assertThat(env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", TABLE_NAME))).hasRowsCount(1);
-        assertThatThrownBy(() -> env.executeTrinoUpdateAs("bob", format("DELETE FROM hive.default.%s WHERE day=3", TABLE_NAME)))
-                .hasMessageContaining("Access Denied: Cannot delete from table default." + TABLE_NAME);
-
-        // test REVOKE
-        env.executeTrinoUpdateAs("alice", format("REVOKE INSERT ON hive.default.%s FROM bob", TABLE_NAME));
-        assertThatThrownBy(() -> env.executeTrinoUpdateAs("bob", format("INSERT INTO hive.default.%s VALUES ('y', 5)", TABLE_NAME)))
-                .hasMessageContaining("Access Denied: Cannot insert into table default." + TABLE_NAME);
-        assertThat(env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", TABLE_NAME))).hasRowsCount(1);
-        env.executeTrinoUpdateAs("alice", format("REVOKE INSERT, SELECT ON hive.default.%s FROM bob", TABLE_NAME));
-        assertThatThrownBy(() -> env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", TABLE_NAME)))
-                .hasMessageContaining("Access Denied: Cannot select from table default." + TABLE_NAME);
-    }
-
-    @Test
-    void testGrantOptionsOnGrantedPrivilege(HiveKerberosImpersonationEnvironment env)
-    {
-        env.executeTrinoUpdateAs("alice", format("GRANT SELECT ON hive.default.%s TO bob", TABLE_NAME));
-        assertThatThrownBy(() -> env.executeTrinoUpdateAs("alice", format("GRANT SELECT ON hive.default.%s TO bob WITH GRANT OPTION", TABLE_NAME)))
-                // Updating a privilege with GRANT OPTION is not supported by Hive. https://issues.apache.org/jira/browse/HIVE-15689
-                .hasMessageContaining("Granting SELECT WITH GRANT OPTION is not supported while USER bob possesses SELECT");
-    }
-
-    @Test
-    void testGrantRevokeWithGrantOption(HiveKerberosImpersonationEnvironment env)
-    {
-        env.executeTrinoUpdate("CREATE ROLE role1 IN hive");
-        env.executeTrinoUpdate("CREATE ROLE role2 IN hive");
-        env.executeTrinoUpdate("GRANT role1 TO USER charlie IN hive");
-
-        // test GRANT WITH GRANT OPTION
-        env.executeTrinoUpdateAs("alice", format("GRANT SELECT ON hive.default.%s TO bob WITH GRANT OPTION", TABLE_NAME));
-        assertThatThrownBy(() -> env.executeTrinoAs("charlie", format("SELECT * FROM hive.default.%s", TABLE_NAME)))
-                .hasMessageContaining("Access Denied: Cannot select from table default." + TABLE_NAME);
-        env.executeTrinoUpdateAs("bob", format("GRANT SELECT ON hive.default.%s TO ROLE role1", TABLE_NAME));
-        assertThat(env.executeTrinoAs("charlie", format("SELECT * FROM hive.default.%s", TABLE_NAME))).hasNoRows();
-
-        // test REVOKE WITH GRANT OPTION
-        env.executeTrinoUpdateAs("alice", format("REVOKE GRANT OPTION FOR SELECT ON hive.default.%s FROM bob", TABLE_NAME));
-        assertThatThrownBy(() -> env.executeTrinoUpdateAs("bob", format("GRANT SELECT ON hive.default.%s TO ROLE role1 ", TABLE_NAME)))
-                .hasMessageContaining("Access Denied: Cannot grant privilege SELECT on table default." + TABLE_NAME);
-        assertThat(env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", TABLE_NAME))).hasNoRows();
-        // Since Hive doesn't support REVOKE with CASCADE, charlie would still have access to table
-        assertThat(env.executeTrinoAs("charlie", format("SELECT * FROM hive.default.%s", TABLE_NAME))).hasNoRows();
-
-        // test GRANT WITH GRANT OPTION post revoke
-        assertThatThrownBy(() -> env.executeTrinoUpdateAs("alice", format("GRANT SELECT ON hive.default.%s TO bob WITH GRANT OPTION", TABLE_NAME)))
-                // Updating a privilege with GRANT OPTION is not supported by Hive. https://issues.apache.org/jira/browse/HIVE-15689
-                .hasMessageContaining("Granting SELECT WITH GRANT OPTION is not supported while USER bob possesses SELECT");
-    }
-
-    @Test
-    void testShowGrants(HiveKerberosImpersonationEnvironment env)
-    {
-        env.executeTrinoUpdate("CREATE ROLE role1 IN hive");
-        env.executeTrinoUpdate(format("GRANT SELECT ON hive.default.%s TO ROLE role1", TABLE_NAME));
-        env.executeTrinoUpdate("GRANT role1 TO USER bob IN hive");
-        env.executeTrinoUpdateAs("alice", format("GRANT SELECT ON hive.default.%s TO bob WITH GRANT OPTION", TABLE_NAME));
-        env.executeTrinoUpdateAs("alice", format("GRANT INSERT ON hive.default.%s TO bob", TABLE_NAME));
-
-        assertThat(env.executeTrinoAs("bob", format("SHOW GRANTS ON hive.default.%s", TABLE_NAME)))
-                .containsOnly(ImmutableList.of(
-                        row("alice", "USER", "bob", "USER", "hive", "default", "alice_owned_table", "SELECT", "YES", null),
-                        row("alice", "USER", "bob", "USER", "hive", "default", "alice_owned_table", "INSERT", "NO", null),
-                        row(DEFAULT_TRINO_USER, "USER", "role1", "ROLE", "hive", "default", "alice_owned_table", "SELECT", "NO", null)));
-    }
-
-    @Test
-    void testAll(HiveKerberosImpersonationEnvironment env)
-    {
-        env.executeTrinoUpdateAs("alice", format("GRANT ALL PRIVILEGES ON hive.default.%s TO USER bob", TABLE_NAME));
-        assertThat(env.executeTrinoUpdateAs("bob", format("INSERT INTO hive.default.%s VALUES (4, 13)", TABLE_NAME)))
-                .isEqualTo(1);
-        assertThat(env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", TABLE_NAME))).hasRowsCount(1);
-        env.executeTrinoUpdateAs("bob", format("DELETE FROM hive.default.%s", TABLE_NAME));
-        assertThat(env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", TABLE_NAME))).hasNoRows();
-
-        env.executeTrinoUpdateAs("alice", format("REVOKE ALL PRIVILEGES ON hive.default.%s FROM USER bob", TABLE_NAME));
-        assertAccessDeniedOnAllOperationsOnTable(env, "bob", TABLE_NAME);
-
-        assertThat(env.executeTrinoAs("bob", format("SHOW GRANTS ON hive.default.%s", TABLE_NAME))).hasNoRows();
-    }
-
-    @Test
-    void testPublic(HiveKerberosImpersonationEnvironment env)
-    {
-        env.executeTrinoUpdateAs("alice", format("GRANT SELECT ON hive.default.%s TO ROLE PUBLIC", TABLE_NAME));
-        assertThat(env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", TABLE_NAME))).hasNoRows();
-        env.executeTrinoUpdateAs("alice", format("REVOKE SELECT ON hive.default.%s FROM ROLE PUBLIC", TABLE_NAME));
-        assertThatThrownBy(() -> env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", TABLE_NAME)))
-                .hasMessageContaining("Access Denied: Cannot select from table default." + TABLE_NAME);
-        assertThat(env.executeTrinoAs("alice", format("SELECT * FROM hive.default.%s", TABLE_NAME))).hasNoRows();
-    }
-
-    @Test
-    void testCustomRole(HiveKerberosImpersonationEnvironment env)
-    {
-        env.executeTrinoUpdate("CREATE ROLE role1 IN hive");
-        env.executeTrinoUpdate("GRANT role1 TO USER bob IN hive");
-        env.executeTrinoUpdateAs("alice", format("GRANT SELECT ON hive.default.%s TO ROLE role1", TABLE_NAME));
-        assertThat(env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", TABLE_NAME))).hasNoRows();
-        env.executeTrinoUpdateAs("alice", format("REVOKE SELECT ON hive.default.%s FROM ROLE role1", TABLE_NAME));
-        assertThatThrownBy(() -> env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", TABLE_NAME)))
-                .hasMessageContaining("Access Denied: Cannot select from table default." + TABLE_NAME);
-        assertThat(env.executeTrinoAs("alice", format("SELECT * FROM hive.default.%s", TABLE_NAME))).hasNoRows();
-    }
-
-    @Test
-    void testTransitiveRole(HiveKerberosImpersonationEnvironment env)
-    {
-        env.executeTrinoUpdate("CREATE ROLE role1 IN hive");
-        env.executeTrinoUpdate("CREATE ROLE role2 IN hive");
-        env.executeTrinoUpdate("GRANT role1 TO USER bob IN hive");
-        env.executeTrinoUpdate("GRANT role2 TO ROLE role1 IN hive");
-        env.executeTrinoUpdateAs("alice", format("GRANT SELECT ON hive.default.%s TO ROLE role2", TABLE_NAME));
-        assertThat(env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", TABLE_NAME))).hasNoRows();
-        env.executeTrinoUpdateAs("alice", format("REVOKE SELECT ON hive.default.%s FROM ROLE role2", TABLE_NAME));
-        assertThatThrownBy(() -> env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", TABLE_NAME)))
-                .hasMessageContaining("Access Denied: Cannot select from table default." + TABLE_NAME);
-        assertThat(env.executeTrinoAs("alice", format("SELECT * FROM hive.default.%s", TABLE_NAME))).hasNoRows();
-    }
-
-    @Test
-    void testDropRoleWithPermissionsGranted(HiveKerberosImpersonationEnvironment env)
-    {
-        env.executeTrinoUpdate("CREATE ROLE role1 IN hive");
-        env.executeTrinoUpdate("GRANT role1 TO USER bob IN hive");
-        env.executeTrinoUpdateAs("alice", format("GRANT SELECT ON hive.default.%s TO ROLE role1", TABLE_NAME));
-        assertThat(env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", TABLE_NAME))).hasNoRows();
-        env.executeTrinoUpdate("DROP ROLE role1 IN hive");
-        assertThatThrownBy(() -> env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", TABLE_NAME)))
-                .hasMessageContaining("Access Denied: Cannot select from table default." + TABLE_NAME);
-        assertThat(env.executeTrinoAs("alice", format("SELECT * FROM hive.default.%s", TABLE_NAME))).hasNoRows();
-    }
-
-    @Test
-    void testTableOwnerPrivileges(HiveKerberosImpersonationEnvironment env)
-    {
-        assertThat(env.executeTrino(format("SHOW GRANTS ON hive.default.%s", TABLE_NAME))
-                .project(2, 3, 7, 8))
-                .contains(
-                        row("USER", "alice", TABLE_NAME, "SELECT"),
-                        row("USER", "alice", TABLE_NAME, "INSERT"),
-                        row("USER", "alice", TABLE_NAME, "UPDATE"),
-                        row("USER", "alice", TABLE_NAME, "DELETE"));
-    }
-
-    @Test
-    void testViewOwnerPrivileges(HiveKerberosImpersonationEnvironment env)
-    {
-        // Create view as alice
-        env.executeTrinoUpdateAs("alice", format("CREATE VIEW hive.default.%s AS SELECT * FROM hive.default.%s", VIEW_NAME, TABLE_NAME));
         try {
-            assertThat(env.executeTrino(format("SHOW GRANTS ON hive.default.%s", VIEW_NAME))
-                    .project(2, 3, 7, 8))
-                    .contains(
-                            row("USER", "alice", VIEW_NAME, "SELECT"),
-                            row("USER", "alice", VIEW_NAME, "INSERT"),
-                            row("USER", "alice", VIEW_NAME, "UPDATE"),
-                            row("USER", "alice", VIEW_NAME, "DELETE"));
-        }
-        finally {
-            env.executeTrinoUpdateAs("alice", format("DROP VIEW IF EXISTS hive.default.%s", VIEW_NAME));
-        }
-    }
+            env.executeTrinoUpdateAs("alice", format("CREATE TABLE hive.default.%s(month bigint, day bigint)", tableName));
+            assertThatThrownBy(() -> env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", tableName)))
+                    .hasMessageContaining("Access Denied: Cannot select from table default." + tableName);
 
-    @Test
-    void testTablePrivilegesWithHiveOnlyViews(HiveKerberosImpersonationEnvironment env)
-    {
-        String hiveOnlyViewName = "hive_only_view";
-        // Create view using Hive
-        env.executeHiveUpdate(format("CREATE VIEW %s AS SELECT * FROM %s", hiveOnlyViewName, TABLE_NAME));
-        try {
+            // Role creation, role-to-role grants, and HMS interoperability
+            env.executeTrinoUpdate(format("CREATE ROLE %s IN hive", role1));
+            env.executeTrinoUpdate(format("CREATE ROLE %s IN hive", role2));
+            QueryResult hiveRoles = env.executeHive("SHOW ROLES");
+            assertThat(env.executeTrino("SELECT * FROM hive.information_schema.roles"))
+                    .hasSameRowsAs(hiveRoles);
+
+            env.executeTrinoUpdate(format("GRANT %s TO ROLE %s IN hive", role1, role2));
+            env.executeTrinoUpdate(format("GRANT %s TO USER bob IN hive", role2));
+            env.executeTrinoUpdateAs("alice", format("GRANT SELECT, INSERT ON hive.default.%s TO ROLE %s", tableName, role1));
+            assertThat(env.executeTrinoUpdateAs("bob", format("INSERT INTO hive.default.%s VALUES (3, 22)", tableName)))
+                    .isEqualTo(1);
+            assertThat(env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", tableName)))
+                    .containsOnly(row(3L, 22L));
+            assertThat(env.executeTrinoAs("bob", format("SHOW GRANTS ON hive.default.%s", tableName)))
+                    .containsOnly(ImmutableList.of(
+                            row("alice", "USER", role1, "ROLE", "hive", "default", tableName, "SELECT", "NO", null),
+                            row("alice", "USER", role1, "ROLE", "hive", "default", tableName, "INSERT", "NO", null)));
+
+            // Revoke role table privileges before exercising HMS role admin-option downgrade, role revoke, and direct table grants
+            env.executeTrinoUpdateAs("alice", format("REVOKE SELECT, INSERT ON hive.default.%s FROM ROLE %s", tableName, role1));
+            assertThatThrownBy(() -> env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", tableName)))
+                    .hasMessageContaining("Access Denied: Cannot select from table default." + tableName);
+
+            // Direct role grant, upgrade to WITH ADMIN OPTION, idempotent re-grant, downgrade, and DROP ROLE on a granted role
+            env.executeTrinoUpdate(format("GRANT %s TO USER bob IN hive", role1));
+            assertThat(env.executeTrinoAs("bob", "SELECT * FROM hive.information_schema.applicable_roles"))
+                    .containsOnly(
+                            row("bob", "USER", "public", "NO"),
+                            row("bob", "USER", role1, "NO"),
+                            row("bob", "USER", role2, "NO"),
+                            row(role2, "ROLE", role1, "NO"));
+
+            env.executeTrinoUpdate(format("GRANT %s TO USER bob WITH ADMIN OPTION IN hive", role1));
+            env.executeTrinoUpdate(format("GRANT %s TO USER bob WITH ADMIN OPTION IN hive", role1));
+            assertThat(env.executeTrinoAs("bob", "SHOW ROLE GRANTS FROM hive"))
+                    .containsOnly(row("public"), row(role1), row(role2));
+            assertThat(env.executeTrinoAs("bob", "SELECT * FROM hive.information_schema.applicable_roles"))
+                    .containsOnly(
+                            row("bob", "USER", "public", "NO"),
+                            row("bob", "USER", role1, "YES"),
+                            row("bob", "USER", role2, "NO"),
+                            row(role2, "ROLE", role1, "NO"));
+
+            env.executeTrinoUpdate(format("REVOKE ADMIN OPTION FOR %s FROM USER bob IN hive", role1));
+            assertThat(env.executeTrinoAs("bob", "SHOW ROLE GRANTS FROM hive"))
+                    .containsOnly(row("public"), row(role1), row(role2));
+            assertThat(env.executeTrinoAs("bob", "SELECT * FROM hive.information_schema.applicable_roles"))
+                    .containsOnly(
+                            row("bob", "USER", "public", "NO"),
+                            row("bob", "USER", role1, "NO"),
+                            row("bob", "USER", role2, "NO"),
+                            row(role2, "ROLE", role1, "NO"));
+
+            // Verify SET ROLE NONE clears active catalog role privileges in a Trino session
+            env.executeTrinoUpdateAs("alice", format("GRANT SELECT ON hive.default.%s TO ROLE %s", tableName, role1));
+            env.executeTrinoInSession("bob", session -> {
+                session.executeUpdate(format("SET ROLE %s IN hive", role1));
+                assertThat(session.executeQuery(format("SELECT * FROM hive.default.%s", tableName))).containsOnly(row(3L, 22L));
+                session.executeUpdate("SET ROLE NONE IN hive");
+                assertThatThrownBy(() -> session.executeQuery(format("SELECT * FROM hive.default.%s", tableName)))
+                        .hasMessageContaining("Access Denied: Cannot select from table default." + tableName);
+            });
+            env.executeTrinoUpdateAs("alice", format("REVOKE SELECT ON hive.default.%s FROM ROLE %s", tableName, role1));
+
+            env.executeTrinoUpdate(format("REVOKE %s FROM USER bob IN hive", role1));
+            env.executeTrinoUpdate(format("REVOKE %s FROM ROLE %s IN hive", role1, role2));
+            // Drop role2 while it is still granted to bob and verify membership disappears from HMS
+            env.executeTrinoUpdate(format("DROP ROLE %s IN hive", role2));
+            assertThat(env.executeTrinoAs("bob", "SHOW ROLE GRANTS FROM hive"))
+                    .containsOnly(row("public"));
+
+            // Cumulative direct grants, selective revoke, and HIVE-15689 WITH GRANT OPTION conflict
+            env.executeTrinoUpdateAs("alice", format("GRANT SELECT ON hive.default.%s TO USER bob", tableName));
+            env.executeTrinoUpdateAs("alice", format("GRANT INSERT ON hive.default.%s TO USER bob", tableName));
+            env.executeTrinoUpdateAs("alice", format("REVOKE INSERT ON hive.default.%s FROM USER bob", tableName));
+            assertThat(env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", tableName)))
+                    .containsOnly(row(3L, 22L));
+            assertThatThrownBy(() -> env.executeTrinoUpdateAs("bob", format("INSERT INTO hive.default.%s VALUES (4, 23)", tableName)))
+                    .hasMessageContaining("Access Denied: Cannot insert into table default." + tableName);
+
+            assertThatThrownBy(() -> env.executeTrinoUpdateAs("alice", format("GRANT SELECT ON hive.default.%s TO USER bob WITH GRANT OPTION", tableName)))
+                    .hasMessageContaining("Granting SELECT WITH GRANT OPTION is not supported while USER bob possesses SELECT");
+            env.executeTrinoUpdateAs("alice", format("REVOKE SELECT ON hive.default.%s FROM USER bob", tableName));
+            env.executeTrinoUpdateAs("alice", format("GRANT SELECT ON hive.default.%s TO USER bob WITH GRANT OPTION", tableName));
+
+            assertThat(env.executeTrinoAs("bob", format("SHOW GRANTS ON hive.default.%s", tableName)))
+                    .containsOnly(ImmutableList.of(
+                            row("alice", "USER", "bob", "USER", "hive", "default", tableName, "SELECT", "YES", null)));
+
+            // Delegation via GRANT OPTION, grantor-checked revoke, and REVOKE GRANT OPTION keeping SELECT
+            env.executeTrinoUpdateAs("bob", format("GRANT SELECT ON hive.default.%s TO USER charlie", tableName));
+            assertThat(env.executeTrinoAs("charlie", format("SELECT * FROM hive.default.%s", tableName)))
+                    .containsOnly(row(3L, 22L));
+            assertThatThrownBy(() -> env.executeTrinoUpdateAs("charlie", format("REVOKE SELECT ON hive.default.%s FROM USER bob", tableName)))
+                    .hasMessageContaining("Access Denied: Cannot revoke privilege SELECT on table default." + tableName);
+
+            env.executeTrinoUpdateAs("alice", format("REVOKE GRANT OPTION FOR SELECT ON hive.default.%s FROM USER bob", tableName));
+            assertThat(env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", tableName)))
+                    .containsOnly(row(3L, 22L));
+            assertThatThrownBy(() -> env.executeTrinoUpdateAs("bob", format("GRANT SELECT ON hive.default.%s TO ROLE %s", tableName, role1)))
+                    .hasMessageContaining("Access Denied: Cannot grant privilege SELECT on table default." + tableName);
+            // Hive does not support REVOKE CASCADE, so charlie retains previously delegated SELECT
+            assertThat(env.executeTrinoAs("charlie", format("SELECT * FROM hive.default.%s", tableName)))
+                    .containsOnly(row(3L, 22L));
+
+            env.executeTrinoUpdateAs("alice", format("REVOKE SELECT ON hive.default.%s FROM USER bob", tableName));
+            env.executeTrinoUpdateAs("alice", format("REVOKE SELECT ON hive.default.%s FROM USER charlie", tableName));
+            assertThatThrownBy(() -> env.executeTrinoAs("bob", format("SELECT * FROM hive.default.%s", tableName)))
+                    .hasMessageContaining("Access Denied: Cannot select from table default." + tableName);
+
+            // Hive-created view privilege visibility, denial, ownership transfer, and authorized drop on HMS
+            env.executeHiveUpdate(format("CREATE VIEW %s AS SELECT * FROM %s", hiveViewName, tableName));
             assertThat(env.executeTrino("SELECT DISTINCT table_name FROM information_schema.table_privileges"))
-                    .contains(row(TABLE_NAME))
-                    .contains(row(hiveOnlyViewName));
-            assertThat(env.executeTrino("SHOW GRANTS").project(7))
-                    .contains(row(TABLE_NAME))
-                    .contains(row(hiveOnlyViewName));
+                    .contains(row(tableName), row(hiveViewName));
+            assertThatThrownBy(() -> env.executeTrinoUpdateAs("bob", format("ALTER VIEW hive.default.%s SET AUTHORIZATION bob", hiveViewName)))
+                    .hasMessageContaining("Access Denied: Cannot set authorization for view default.%s to USER bob", hiveViewName);
+            assertThatThrownBy(() -> env.executeTrinoUpdateAs("bob", format("DROP VIEW hive.default.%s", hiveViewName)))
+                    .hasMessageContaining("Access Denied: Cannot drop view default." + hiveViewName);
+            env.executeTrinoInSession("hdfs", session -> {
+                session.executeUpdate("SET SESSION legacy_catalog_roles = true");
+                session.executeUpdate("SET ROLE ADMIN");
+                session.executeUpdate(format("ALTER VIEW hive.default.%s SET AUTHORIZATION bob", hiveViewName));
+            });
+            env.executeTrinoUpdateAs("bob", format("DROP VIEW hive.default.%s", hiveViewName));
+
+            // Trino-created view ownership transfer and authorized drop
+            env.executeTrinoUpdateAs("alice", format("CREATE VIEW hive.default.%s AS SELECT month, day FROM hive.default.%s", trinoViewName, tableName));
+            assertThatThrownBy(() -> env.executeTrinoUpdateAs("bob", format("ALTER VIEW hive.default.%s SET AUTHORIZATION bob", trinoViewName)))
+                    .hasMessageContaining("Access Denied: Cannot set authorization for view default.%s to USER bob", trinoViewName);
+            env.executeTrinoInSession("hdfs", session -> {
+                session.executeUpdate("SET SESSION legacy_catalog_roles = true");
+                session.executeUpdate("SET ROLE ADMIN");
+                session.executeUpdate(format("ALTER VIEW hive.default.%s SET AUTHORIZATION bob", trinoViewName));
+            });
+            env.executeTrinoUpdateAs("bob", format("DROP VIEW hive.default.%s", trinoViewName));
         }
         finally {
-            env.executeHiveUpdate(format("DROP VIEW IF EXISTS %s", hiveOnlyViewName));
+            env.executeHiveUpdate("DROP VIEW IF EXISTS " + hiveViewName);
+            env.executeHiveUpdate("DROP VIEW IF EXISTS " + trinoViewName);
+            env.executeTrinoUpdateAs("alice", "DROP TABLE IF EXISTS hive.default." + tableName);
+            env.executeTrinoUpdate(format("DROP ROLE IF EXISTS %s IN hive", role1));
+            env.executeTrinoUpdate(format("DROP ROLE IF EXISTS %s IN hive", role2));
         }
     }
 
-    private static void assertAccessDeniedOnAllOperationsOnTable(HiveKerberosImpersonationEnvironment env, String user, String tableName)
+    @Test
+    void testCaseSensitiveUserNameGrantedInHive(HiveKerberosImpersonationEnvironment env)
     {
-        assertThatThrownBy(() -> env.executeTrinoAs(user, format("SELECT * FROM hive.default.%s", tableName)))
-                .hasMessageContaining("Access Denied: Cannot select from table default." + tableName);
-        assertThatThrownBy(() -> env.executeTrinoUpdateAs(user, format("INSERT INTO hive.default.%s VALUES (3, 22)", tableName)))
-                .hasMessageContaining("Access Denied: Cannot insert into table default." + tableName);
-        assertThatThrownBy(() -> env.executeTrinoUpdateAs(user, format("DELETE FROM hive.default.%s WHERE day=3", tableName)))
-                .hasMessageContaining("Access Denied: Cannot delete from table default." + tableName);
+        String tableName = "alice_case_sensitive_" + randomNameSuffix();
+        try {
+            env.executeTrinoUpdateAs("alice", format("CREATE TABLE hive.default.%s(month bigint, day bigint)", tableName));
+            assertThatThrownBy(() -> env.executeTrinoAs("CaseSensitiveUserName", format("SELECT * FROM hive.default.%s", tableName)))
+                    .hasMessageContaining("Access Denied: Cannot select from table default.%s", tableName);
+
+            env.executeHiveUpdate(format("GRANT SELECT ON TABLE %s TO USER casesensitiveusername", tableName));
+            assertThatThrownBy(() -> env.executeTrinoAs("CaseSensitiveUserName", format("SELECT * FROM hive.default.%s", tableName)))
+                    .hasMessageContaining("Access Denied: Cannot select from table default.%s", tableName);
+
+            env.executeHiveUpdate(format("GRANT SELECT ON TABLE %s TO USER CaseSensitiveUserName", tableName));
+            assertThat(env.executeTrinoAs("CaseSensitiveUserName", format("SELECT * FROM hive.default.%s", tableName))).hasNoRows();
+        }
+        finally {
+            env.executeTrinoUpdateAs("alice", "DROP TABLE IF EXISTS hive.default." + tableName);
+        }
     }
 }
