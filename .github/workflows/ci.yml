@@ -113,6 +113,7 @@ jobs:
               - '.mvn/**'
               - 'mvnw'
               - '**/pom.xml'
+              - 'core/trino-server-core/src/main/provisio/trino-core.xml'
               - '.github/**'
 
   maven-checks:
@@ -202,8 +203,34 @@ jobs:
         # The daemon heap is capped below the runner's memory, overriding the -Xmx from .mvn/jvm.config.
         # Daemon GC pauses of over 3s were observed on CI. The client's default 3s keep-alive timeout then
         # reports the daemon as crashed and fails the build, so allow 60s.
+        # On non-scheduled builds, build a representative module subset that exercises all
+        # packaging types and Maven plugins; scheduled runs build all modules except trino-docs.
+        # Derive the modules referenced by core/trino-server-core/src/main/provisio/trino-core.xml
+        # because Maven resolves -pl/-am before provisio derives its reactor dependencies.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          mvnd ${MAVEN_ARGS} -B -V install -DskipTests -Dmaven.repo.local="${RUNNER_TEMP}/mvnd-repository" -Dmvnd.maxHeapSize=4g -Dmvnd.maxLostKeepAlive=600 -pl '!:trino-docs'
+          if [ "${EVENT_NAME}" != "schedule" ]; then
+            MVND_PROJECTS=$(
+              {
+                cat <<'EOF'
+          :trino-server-core
+          :trino-cli
+          :trino-jdbc
+          :trino-hive-formats
+          :trino-filesystem-gcs
+          :trino-record-decoder
+          :trino-benchto-benchmarks
+          EOF
+                sed -n 's/.*\${project\.groupId}:\([^:]*\):.*/:\1/p' core/trino-server-core/src/main/provisio/trino-core.xml
+              } | paste -s -d ',' -
+            )
+            MVND_ALSO_MAKE="-am"
+          else
+            MVND_PROJECTS="!:trino-docs"
+            MVND_ALSO_MAKE=""
+          fi
+          mvnd ${MAVEN_ARGS} -B -V install -DskipTests -Dmaven.repo.local="${RUNNER_TEMP}/mvnd-repository" -Dmvnd.maxHeapSize=4g -Dmvnd.maxLostKeepAlive=600 -pl "${MVND_PROJECTS}" ${MVND_ALSO_MAKE}
       - name: Cancel merge queue workflow
         if: ${{ failure() && github.event_name == 'merge_group' }}
         env:
