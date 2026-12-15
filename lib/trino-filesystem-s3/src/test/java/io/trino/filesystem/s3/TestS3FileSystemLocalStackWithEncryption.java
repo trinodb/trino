@@ -13,9 +13,6 @@
  */
 package io.trino.filesystem.s3;
 
-import org.testcontainers.junit.jupiter.Testcontainers;
-
-@Testcontainers
 public class TestS3FileSystemLocalStackWithEncryption
         extends TestS3FileSystemLocalStack
 {

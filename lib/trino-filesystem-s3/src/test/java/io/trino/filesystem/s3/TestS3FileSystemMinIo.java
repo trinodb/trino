@@ -50,7 +50,7 @@ import static software.amazon.awssdk.services.s3.model.ChecksumMode.ENABLED;
 public class TestS3FileSystemMinIo
         extends AbstractTestS3FileSystem
 {
-    private final String bucket = "test-bucket-test-s3-file-system-minio";
+    private final String bucket = "test-bucket-" + randomUUID();
 
     private Minio minio;
 
