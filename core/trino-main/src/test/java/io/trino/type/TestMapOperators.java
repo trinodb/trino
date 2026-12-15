@@ -2022,4 +2022,130 @@ public class TestMapOperators
         }
         return builder.build();
     }
+
+    @Test
+    public void testColumnarMapToMapCast()
+    {
+        // Value-only conversion (keys reused without duplicate checking), including a region offset
+        MapType narrowedValueMap = mapType(BIGINT, createVarcharType(5));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(BIGINT_VARCHAR_MAP, "input"), narrowedValueMap),
+                new Input("input", BIGINT_VARCHAR_MAP, mapBlock()));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(BIGINT_VARCHAR_MAP, "input"), narrowedValueMap),
+                new Input("input", BIGINT_VARCHAR_MAP, region(BIGINT_VARCHAR_MAP, mapBlock())));
+
+        // Key-only conversion (values reused)
+        MapType bigintMap = mapType(BIGINT, BIGINT);
+        MapBlockBuilder keyOnlyBuilder = VARCHAR_BIGINT_MAP.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                keyOnlyBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            keyOnlyBuilder.buildEntry((keyBuilder, valueBuilder) -> {
+                for (int entry = 0; entry < value % 4; entry++) {
+                    VARCHAR.writeString(keyBuilder, Long.toString(value * 10L + entry));
+                    if (entry == 1) {
+                        valueBuilder.appendNull();
+                    }
+                    else {
+                        BIGINT.writeLong(valueBuilder, value * 100L + entry);
+                    }
+                }
+            });
+        }
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(VARCHAR_BIGINT_MAP, "input"), bigintMap),
+                new Input("input", VARCHAR_BIGINT_MAP, keyOnlyBuilder.build()));
+
+        // Both keys and values converted
+        MapBlockBuilder bothBuilder = VARCHAR_MAP.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                bothBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            bothBuilder.buildEntry((keyBuilder, valueBuilder) -> {
+                for (int entry = 0; entry < value % 4; entry++) {
+                    VARCHAR.writeString(keyBuilder, Long.toString(value * 10L + entry));
+                    if (entry == 1) {
+                        valueBuilder.appendNull();
+                    }
+                    else {
+                        VARCHAR.writeString(valueBuilder, Long.toString(value * 100L + entry));
+                    }
+                }
+            });
+        }
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(VARCHAR_MAP, "input"), bigintMap),
+                new Input("input", VARCHAR_MAP, bothBuilder.build()));
+
+        // Duplicate keys after cast at interior positions (symmetric under reverse dictionary encoding):
+        // cover both the 2-entry shortcut and the 3-entry BlockSet path
+        IntPredicate invalid = position -> position % 10 == 3 || position % 10 == 6;
+        for (int duplicateMapSize : new int[] {2, 3}) {
+            MapBlockBuilder duplicateBuilder = VARCHAR_BIGINT_MAP.createBlockBuilder(null, POSITION_COUNT);
+            for (int position = 0; position < POSITION_COUNT; position++) {
+                if (!invalid.test(position) && position % 7 == 4) {
+                    duplicateBuilder.appendNull();
+                    continue;
+                }
+                int value = position;
+                duplicateBuilder.buildEntry((keyBuilder, valueBuilder) -> {
+                    if (invalid.test(value)) {
+                        VARCHAR.writeString(keyBuilder, "1");
+                        BIGINT.writeLong(valueBuilder, 10L);
+                        if (duplicateMapSize == 3) {
+                            VARCHAR.writeString(keyBuilder, "2");
+                            BIGINT.writeLong(valueBuilder, 20L);
+                        }
+                        VARCHAR.writeString(keyBuilder, "01");
+                        BIGINT.writeLong(valueBuilder, 30L);
+                    }
+                    else {
+                        for (int entry = 0; entry < value % 4; entry++) {
+                            VARCHAR.writeString(keyBuilder, Long.toString(value * 10L + entry));
+                            BIGINT.writeLong(valueBuilder, entry);
+                        }
+                    }
+                });
+            }
+            COLUMNAR.assertEquivalentForValidPositions(
+                    COLUMNAR.cast(new Reference(VARCHAR_BIGINT_MAP, "input"), bigintMap),
+                    invalid,
+                    INVALID_CAST_ARGUMENT,
+                    new Input("input", VARCHAR_BIGINT_MAP, duplicateBuilder.build()));
+        }
+
+        // Value cast failure at interior positions must not fail when filtered out
+        MapBlockBuilder failingValueBuilder = BIGINT_VARCHAR_MAP.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (!invalid.test(position) && position % 7 == 4) {
+                failingValueBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            failingValueBuilder.buildEntry((keyBuilder, valueBuilder) -> {
+                BIGINT.writeLong(keyBuilder, value);
+                if (invalid.test(value)) {
+                    VARCHAR.writeString(valueBuilder, "not-a-number");
+                }
+                else if (value % 5 == 1) {
+                    valueBuilder.appendNull();
+                }
+                else {
+                    VARCHAR.writeString(valueBuilder, Integer.toString(value * 10));
+                }
+            });
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.cast(new Reference(BIGINT_VARCHAR_MAP, "input"), bigintMap),
+                invalid,
+                INVALID_CAST_ARGUMENT,
+                new Input("input", BIGINT_VARCHAR_MAP, failingValueBuilder.build()));
+    }
 }

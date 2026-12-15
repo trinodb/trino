@@ -21,28 +21,37 @@ import io.trino.operator.scalar.preimage.StructuralCastPreimage;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.ColumnarMap;
 import io.trino.spi.block.DuplicateMapKeyException;
+import io.trino.spi.block.MapBlock;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.function.BoundSignature;
+import io.trino.spi.function.ColumnarScalarFunction;
 import io.trino.spi.function.DomainProjection;
 import io.trino.spi.function.FunctionDependencies;
 import io.trino.spi.function.FunctionDependencyDeclaration;
 import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.FunctionNullability;
 import io.trino.spi.function.InvocationConvention;
+import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.Signature;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.Type;
 import io.trino.type.BlockTypeOperators;
 import io.trino.type.BlockTypeOperators.BlockPositionHashCode;
 import io.trino.type.BlockTypeOperators.BlockPositionIsIdentical;
+import jakarta.annotation.Nullable;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.operator.scalar.BlockProjectionUtil.compactValidBitmap;
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
+import static io.trino.spi.block.Bitmap.allocateWords;
+import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.MapHashTables.HashBuildMode.STRICT_NOT_DISTINCT_FROM;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
@@ -129,6 +138,129 @@ public final class MapToMapCast
         MethodHandle target = MethodHandles.insertArguments(METHOD_HANDLE, 0, keyProcessor, valueProcessor, toMapType, keyIdentical, keyHashCode);
         return new ChoicesSpecializedSqlScalarFunction(boundSignature, FAIL_ON_NULL, ImmutableList.of(NEVER_NULL), target);
     }
+
+    @Override
+    public Optional<ColumnarScalarFunction> getColumnarScalarFunction(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+    {
+        MapType fromMapType = (MapType) boundSignature.getArgumentType(0);
+        MapType toMapType = (MapType) boundSignature.getReturnType();
+        Type fromKeyType = fromMapType.getKeyType();
+        Type fromValueType = fromMapType.getValueType();
+        Type toKeyType = toMapType.getKeyType();
+        Type toValueType = toMapType.getValueType();
+
+        KeyCast keyCast = fromKeyType.equals(toKeyType)
+                ? null
+                : new KeyCast(
+                buildProcessor(functionDependencies, fromKeyType, toKeyType, true),
+                blockTypeOperators.getIdenticalOperator(toKeyType),
+                blockTypeOperators.getHashCodeOperator(toKeyType));
+        MethodHandle valueProcessor = fromValueType.equals(toValueType)
+                ? null
+                : buildProcessor(functionDependencies, fromValueType, toValueType, false);
+
+        return Optional.of((session, arguments, selectedPositions) ->
+                castMapBlock(session, arguments.getBlock(0), selectedPositions, toMapType, keyCast, valueProcessor));
+    }
+
+    private static Block castMapBlock(
+            ConnectorSession session,
+            Block mapColumn,
+            SelectedPositions selectedPositions,
+            MapType toMapType,
+            @Nullable KeyCast keyCast,
+            @Nullable MethodHandle valueProcessor)
+    {
+        int positionCount = selectedPositions.size();
+        Block selectedMaps = selectedPositions.select(mapColumn);
+        ColumnarMap columnarMap = ColumnarMap.toColumnarMap(selectedMaps);
+
+        int[] offsets = new int[positionCount + 1];
+        long[] mapIsValid = columnarMap.mayHaveNull() ? allocateWords(positionCount, false) : null;
+        for (int index = 0; index < positionCount; index++) {
+            offsets[index + 1] = columnarMap.getOffset(index + 1);
+            if (mapIsValid != null && !columnarMap.isNull(index)) {
+                set(mapIsValid, 0, index);
+            }
+        }
+
+        Block sourceKeys = columnarMap.getKeysBlock();
+        Block sourceValues = columnarMap.getValuesBlock();
+        int totalEntries = offsets[positionCount];
+
+        // Reused keys keep their original type and representation, so distinctness from the input map still holds
+        Block resultKeys;
+        if (keyCast == null) {
+            resultKeys = sourceKeys;
+        }
+        else {
+            BlockBuilder keyBuilder = toMapType.getKeyType().createBlockBuilder(null, totalEntries);
+            for (int entry = 0; entry < totalEntries; entry++) {
+                try {
+                    keyCast.processor().invokeExact(sourceKeys, entry, session, keyBuilder);
+                }
+                catch (Throwable t) {
+                    throw internalError(t);
+                }
+            }
+            resultKeys = keyBuilder.build();
+            checkDuplicateKeys(resultKeys, offsets, positionCount, keyCast.identicalOperator(), keyCast.hashCodeOperator());
+        }
+
+        Block resultValues;
+        if (valueProcessor == null) {
+            resultValues = sourceValues;
+        }
+        else {
+            BlockBuilder valueBuilder = toMapType.getValueType().createBlockBuilder(null, totalEntries);
+            for (int entry = 0; entry < totalEntries; entry++) {
+                if (sourceValues.isNull(entry)) {
+                    valueBuilder.appendNull();
+                }
+                else {
+                    try {
+                        valueProcessor.invokeExact(sourceValues, entry, session, valueBuilder);
+                    }
+                    catch (Throwable t) {
+                        throw internalError(t);
+                    }
+                }
+            }
+            resultValues = valueBuilder.build();
+        }
+
+        return MapBlock.fromKeyValueBlock(compactValidBitmap(mapIsValid, positionCount), offsets, positionCount, resultKeys, resultValues, toMapType);
+    }
+
+    private static void checkDuplicateKeys(
+            Block keyBlock,
+            int[] offsets,
+            int positionCount,
+            BlockPositionIsIdentical keyIdentical,
+            BlockPositionHashCode keyHashCode)
+    {
+        for (int position = 0; position < positionCount; position++) {
+            int start = offsets[position];
+            int entryCount = offsets[position + 1] - start;
+            if (entryCount < 2) {
+                continue;
+            }
+            if (entryCount == 2) {
+                if (keyIdentical.isIdentical(keyBlock, start, keyBlock, start + 1)) {
+                    throw new TrinoException(INVALID_CAST_ARGUMENT, "duplicate keys");
+                }
+                continue;
+            }
+            BlockSet seenKeys = new BlockSet(keyIdentical, keyHashCode, entryCount);
+            for (int entry = start; entry < start + entryCount; entry++) {
+                if (!seenKeys.add(keyBlock, entry)) {
+                    throw new TrinoException(INVALID_CAST_ARGUMENT, "duplicate keys");
+                }
+            }
+        }
+    }
+
+    private record KeyCast(MethodHandle processor, BlockPositionIsIdentical identicalOperator, BlockPositionHashCode hashCodeOperator) {}
 
     /**
      * The signature of the returned MethodHandle is (Block fromMap, int position, ConnectorSession session, BlockBuilder mapBlockBuilder)void.
