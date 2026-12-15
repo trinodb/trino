@@ -61,6 +61,10 @@ public class TestVarcharToTimestampCast
             "2020-02-29 00:00:00",
             // a fraction long enough to overflow the pattern based path's Long.parseLong
             "2020-01-01 12:34:56.1234567890123456789012",
+            // the end of the range, and past it
+            "294247-01-10 04:00:54.775807",
+            "294247-01-10 04:00:54.775808",
+            "300000-01-01",
 
             // shapes the byte parser must hand back to the pattern
             "+2020-01-01",

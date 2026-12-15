@@ -35,11 +35,11 @@ import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.function.OperatorType.CAST;
 import static io.trino.spi.type.TimestampType.MAX_PRECISION;
 import static io.trino.spi.type.TimestampType.MAX_SHORT_PRECISION;
-import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.round;
 import static io.trino.type.DateTimes.longTimestamp;
 import static io.trino.type.DateTimes.parsePlainDateTime;
 import static io.trino.type.DateTimes.rescale;
+import static io.trino.type.DateTimes.toEpochMicros;
 import static java.time.ZoneOffset.UTC;
 
 // fallible
@@ -90,7 +90,12 @@ public final class VarcharToTimestampCast
         }
 
         // scale to micros
-        return epochSecond * MICROSECONDS_PER_SECOND + rescale(fractionValue, actualPrecision, 6);
+        try {
+            return toEpochMicros(epochSecond, rescale(fractionValue, actualPrecision, 6));
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Value cannot be cast to timestamp: " + value.toStringUtf8(), e);
+        }
     }
 
     public static LongTimestamp castToLongTimestamp(int precision, Slice value)
@@ -110,7 +115,12 @@ public final class VarcharToTimestampCast
             fractionValue = round(fractionValue, actualPrecision - precision);
         }
 
-        return longTimestamp(epochSecond, rescale(fractionValue, actualPrecision, 12));
+        try {
+            return longTimestamp(epochSecond, rescale(fractionValue, actualPrecision, 12));
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Value cannot be cast to timestamp: " + value.toStringUtf8(), e);
+        }
     }
 
     /**
@@ -180,7 +190,12 @@ public final class VarcharToTimestampCast
         }
 
         // scale to micros
-        return epochSecond * MICROSECONDS_PER_SECOND + rescale(fractionValue, actualPrecision, 6);
+        try {
+            return toEpochMicros(epochSecond, rescale(fractionValue, actualPrecision, 6));
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Value cannot be cast to timestamp: " + value, e);
+        }
     }
 
     public static LongTimestamp castToLongTimestamp(int precision, String value)
@@ -234,6 +249,11 @@ public final class VarcharToTimestampCast
             fractionValue = round(fractionValue, actualPrecision - precision);
         }
 
-        return longTimestamp(epochSecond, rescale(fractionValue, actualPrecision, 12));
+        try {
+            return longTimestamp(epochSecond, rescale(fractionValue, actualPrecision, 12));
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Value cannot be cast to timestamp: " + value, e);
+        }
     }
 }
