@@ -33,6 +33,7 @@ import io.trino.cache.CacheStatsMBean;
 import io.trino.cache.NonEvictableCache;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
+import io.trino.metadata.ResolvedFunction;
 import io.trino.operator.project.ColumnarScalarFunctionPageProjection;
 import io.trino.operator.project.ColumnarScalarFunctionPageProjection.Argument;
 import io.trino.operator.project.ConstantPageProjection;
@@ -55,6 +56,7 @@ import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.LambdaBytecodeGenerator.CompiledLambda;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.FieldReference;
@@ -246,9 +248,16 @@ public class PageFunctionCompiler
         }
 
         if (columnarProjectionEnabled && projection instanceof Call call) {
-            Optional<Supplier<PageProjection>> columnarProjection = compileColumnarProjection(call, layout);
+            Optional<Supplier<PageProjection>> columnarProjection = compileColumnarProjection(call, call.function(), call.arguments(), layout);
             if (columnarProjection.isPresent()) {
                 return columnarProjection.get();
+            }
+        }
+
+        if (columnarProjectionEnabled && projection instanceof Cast cast) {
+            Optional<Supplier<PageProjection>> castProjection = compileCastProjection(cast, layout, charVarcharCoercion, classNameSuffix);
+            if (castProjection.isPresent()) {
+                return castProjection.get();
             }
         }
 
@@ -277,22 +286,46 @@ public class PageFunctionCompiler
         return () -> new GeneratedPageProjection(projection, deterministic, result.inputChannels(), constructor);
     }
 
-    private Optional<Supplier<PageProjection>> compileColumnarProjection(Call call, Map<Symbol, Integer> layout)
+    private Optional<Supplier<PageProjection>> compileCastProjection(
+            Cast cast,
+            Map<Symbol, Integer> layout,
+            CharVarcharCoercion charVarcharCoercion,
+            Optional<String> classNameSuffix)
     {
-        Optional<ProjectionArguments> projectionArguments = createProjectionArguments(call.arguments(), layout);
+        Expression source = cast.expression();
+        if (source instanceof Constant constant && (constant.value() == null || cast.kind() == Cast.Kind.REINTERPRET)) {
+            ConstantPageProjection projectionFunction = new ConstantPageProjection(constant.value(), cast.type());
+            return Optional.of(() -> projectionFunction);
+        }
+
+        if (cast.kind() == Cast.Kind.REINTERPRET) {
+            return Optional.of(compileProjection(source, layout, charVarcharCoercion, classNameSuffix));
+        }
+
+        ResolvedFunction coercion = metadata.getCoercion(charVarcharCoercion, source.type(), cast.type());
+        return compileColumnarProjection(cast, coercion, ImmutableList.of(source), layout);
+    }
+
+    private Optional<Supplier<PageProjection>> compileColumnarProjection(
+            Expression expression,
+            ResolvedFunction function,
+            List<Expression> expressionArguments,
+            Map<Symbol, Integer> layout)
+    {
+        Optional<ProjectionArguments> projectionArguments = createProjectionArguments(expressionArguments, layout);
         if (projectionArguments.isEmpty()) {
             return Optional.empty();
         }
 
-        Optional<ColumnarScalarFunction> implementation = functionManager.getColumnarScalarFunction(call.function());
+        Optional<ColumnarScalarFunction> implementation = functionManager.getColumnarScalarFunction(function);
         if (implementation.isEmpty()) {
             return Optional.empty();
         }
 
         ProjectionArguments arguments = projectionArguments.orElseThrow();
-        boolean deterministic = isDeterministic(call);
+        boolean deterministic = isDeterministic(expression);
         return Optional.of(() -> new ColumnarScalarFunctionPageProjection(
-                call,
+                expression,
                 deterministic,
                 arguments.inputChannels(),
                 arguments.arguments(),

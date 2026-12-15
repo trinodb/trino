@@ -200,8 +200,8 @@ other value computation, the generated row loop is normally simpler and faster
 than a handwritten column loop, so measure a columnar implementation against it
 before adding one.
 
-The engine uses the columnar implementation when the function call is a
-top-level projection and every argument is a direct input column or a
+The engine uses the columnar implementation when the function call or `CAST`
+is a top-level projection and every argument is a direct input column or a
 constant. Constants are supplied as run-length encoded blocks. When these
 conditions are not met, or when a specializer returns empty, the normal scalar
 implementation is used.

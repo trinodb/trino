@@ -16,6 +16,7 @@ package io.trino.sql.gen;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
+import io.trino.Session;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.project.GeneratedPageProjection;
 import io.trino.operator.project.InputChannels;
@@ -23,6 +24,7 @@ import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.PageProcessor;
 import io.trino.operator.project.PageProjection;
 import io.trino.operator.project.SelectedPositions;
+import io.trino.spi.ErrorCodeSupplier;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -33,7 +35,9 @@ import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.columnar.PageFilterEvaluator;
+import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.IrExpressions;
 import io.trino.sql.planner.Symbol;
 
 import java.util.Arrays;
@@ -49,6 +53,8 @@ import java.util.stream.IntStream;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
@@ -56,9 +62,7 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.IrExpressions.call;
-import static io.trino.testing.TestingConnectorSession.SESSION;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
-import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -75,11 +79,31 @@ public final class ColumnarProjectionAssertions
 
     private final TestingFunctionResolution functions;
     private final PageFunctionCompiler compiler;
+    private final Session session;
 
     public ColumnarProjectionAssertions(TestingFunctionResolution functions)
     {
+        this(functions, TEST_SESSION);
+    }
+
+    private ColumnarProjectionAssertions(TestingFunctionResolution functions, Session session)
+    {
         this.functions = requireNonNull(functions, "functions is null");
         this.compiler = functions.getPageFunctionCompiler();
+        this.session = requireNonNull(session, "session is null");
+    }
+
+    public ColumnarProjectionAssertions withSession(Session session)
+    {
+        return new ColumnarProjectionAssertions(functions, session);
+    }
+
+    /**
+     * Returns a cast of the expression to the target type, classified for the session's coercion mode.
+     */
+    public Cast cast(Expression expression, Type targetType)
+    {
+        return IrExpressions.cast(functions.getPlannerContext().getTypeManager(), getCharVarcharCoercion(session), expression, targetType);
     }
 
     /**
@@ -107,18 +131,23 @@ public final class ColumnarProjectionAssertions
         assertEquivalent(expression, ImmutableList.copyOf(inputs), FILTERS);
     }
 
+    public void assertEquivalentForValidPositions(Expression expression, IntPredicate invalid, Input... inputs)
+    {
+        assertEquivalentForValidPositions(expression, invalid, INVALID_FUNCTION_ARGUMENT, inputs);
+    }
+
     /**
-     * Asserts that evaluating every position fails with an invalid argument, and that the columnar projection
+     * Asserts that evaluating every position fails with the given error code, and that the columnar projection
      * produces the result of the generated row evaluation once a filter removes the invalid positions,
      * which shows that the columnar implementation does not evaluate the positions a filter removed.
      */
-    public void assertEquivalentForValidPositions(Expression expression, IntPredicate invalid, Input... inputs)
+    public void assertEquivalentForValidPositions(Expression expression, IntPredicate invalid, ErrorCodeSupplier errorCode, Input... inputs)
     {
         List<Input> inputList = ImmutableList.copyOf(inputs);
         Page page = page(inputList, Encoding.FLAT);
         PageProjection projection = compile(expression, inputList, true);
         assertTrinoExceptionThrownBy(() -> process(projection, expression.type(), page, Optional.empty(), page.getPositionCount()))
-                .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+                .hasErrorCode(errorCode);
 
         assertEquivalent(expression, inputList, ImmutableList.of(
                 Optional.of(invalid.negate()),
@@ -227,10 +256,10 @@ public final class ColumnarProjectionAssertions
             Input input = inputs.get(channel);
             layout.put(new Symbol(input.type(), input.name()), channel);
         }
-        return compiler.compileProjection(expression, layout.buildOrThrow(), SQL_STANDARD, Optional.empty(), preferColumnar).get();
+        return compiler.compileProjection(expression, layout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty(), preferColumnar).get();
     }
 
-    private static Block process(PageProjection projection, Type type, Page page, Optional<IntPredicate> filter, int batchSize)
+    private Block process(PageProjection projection, Type type, Page page, Optional<IntPredicate> filter, int batchSize)
     {
         PageProcessor processor = new PageProcessor(
                 filter.map(predicate -> new PageFilterEvaluator(new PositionsPageFilter(predicate))),
@@ -238,7 +267,7 @@ public final class ColumnarProjectionAssertions
                 ImmutableList.of(projection),
                 OptionalInt.of(batchSize));
         Iterator<Optional<Page>> output = processor.process(
-                SESSION,
+                session.toConnectorSession(),
                 newSimpleAggregatedMemoryContext().newLocalMemoryContext("test"),
                 SourcePage.create(page));
 

@@ -28,7 +28,9 @@ import io.trino.metadata.SqlScalarFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.TestingSourcePage;
 import io.trino.operator.project.ColumnarScalarFunctionPageProjection;
+import io.trino.operator.project.ConstantPageProjection;
 import io.trino.operator.project.GeneratedPageProjection;
+import io.trino.operator.project.InputPageProjection;
 import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.PageProjection;
 import io.trino.operator.project.RowConstructorPageProjection;
@@ -64,6 +66,7 @@ import io.trino.spi.type.TypeOperators;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Case;
+import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -111,11 +114,14 @@ import static io.trino.spi.function.OperatorType.SUBSCRIPT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.gen.RowConstructorCodeGenerator.MEGAMORPHIC_FIELD_COUNT;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.IrExpressions.call;
+import static io.trino.sql.ir.IrExpressions.cast;
+import static io.trino.sql.ir.IrExpressions.constantNull;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.TestingPlannerContext.plannerContextBuilder;
 import static io.trino.testing.TestingConnectorSession.SESSION;
@@ -126,6 +132,7 @@ import static io.trino.type.CodePointsType.CODE_POINTS;
 import static io.trino.type.JoniRegexpType.JONI_REGEXP;
 import static io.trino.type.JsonPathType.JSON_PATH;
 import static io.trino.type.JsonType.JSON;
+import static io.trino.type.UnknownType.UNKNOWN;
 import static io.trino.util.CompilerUtils.makeClassName;
 import static io.trino.util.Reflection.constructorMethodHandle;
 import static io.trino.util.Reflection.field;
@@ -1133,6 +1140,87 @@ public class TestPageFunctionCompiler
         assertThat(BIGINT.getLong(result, 1)).isEqualTo(201L);
         assertThat(result.isNull(2)).isTrue();
         assertThat(someTaken.wasLoaded(1)).isTrue();
+    }
+
+    @Test
+    public void testColumnarCastDispatch()
+    {
+        PageFunctionCompiler compiler = FUNCTION_RESOLUTION.getPageFunctionCompiler();
+        Type varchar4 = createVarcharType(4);
+        Type varchar10 = createVarcharType(10);
+
+        // REINTERPRET column cast compiles directly to InputPageProjection
+        Expression reinterpretColumn = cast(
+                FUNCTION_RESOLUTION.getPlannerContext().getTypeManager(),
+                SQL_STANDARD,
+                new Reference(varchar4, "x"),
+                varchar10);
+        PageProjection reinterpretProjection = compiler.compileProjection(
+                        reinterpretColumn,
+                        ImmutableMap.of(new Symbol(varchar4, "x"), 0),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(reinterpretProjection).isInstanceOf(InputPageProjection.class);
+
+        // CAST(NULL AS varchar(4)) compiles to ConstantPageProjection of target type
+        PageProjection nullCastProjection = compiler.compileProjection(
+                        new Cast(constantNull(UNKNOWN), varchar4),
+                        ImmutableMap.of(),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(nullCastProjection).isInstanceOf(ConstantPageProjection.class);
+        Block nullCastResult = nullCastProjection.project(SESSION, SourcePage.create(new Page(2)), SelectedPositions.positionsRange(0, 2));
+        assertThat(nullCastResult.getPositionCount()).isEqualTo(2);
+        assertThat(nullCastResult.isNull(0)).isTrue();
+        assertThat(nullCastResult.isNull(1)).isTrue();
+
+        // REINTERPRET constant cast compiles to ConstantPageProjection of target type
+        Expression reinterpretConstant = cast(
+                FUNCTION_RESOLUTION.getPlannerContext().getTypeManager(),
+                SQL_STANDARD,
+                new Constant(varchar4, utf8Slice("abc")),
+                varchar10);
+        PageProjection constantProjection = compiler.compileProjection(
+                        reinterpretConstant,
+                        ImmutableMap.of(),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(constantProjection).isInstanceOf(ConstantPageProjection.class);
+        Block constantResult = constantProjection.project(SESSION, SourcePage.create(new Page(2)), SelectedPositions.positionsRange(0, 2));
+        assertThat(constantResult.getPositionCount()).isEqualTo(2);
+        assertThat(varchar10.getSlice(constantResult, 0)).isEqualTo(utf8Slice("abc"));
+        assertThat(varchar10.getSlice(constantResult, 1)).isEqualTo(utf8Slice("abc"));
+
+        // CONVERT cast with a columnar implementation compiles to ColumnarScalarFunctionPageProjection
+        Expression convertColumn = cast(
+                FUNCTION_RESOLUTION.getPlannerContext().getTypeManager(),
+                SQL_STANDARD,
+                new Reference(varchar10, "x"),
+                varchar4);
+        PageProjection convertProjection = compiler.compileProjection(
+                        convertColumn,
+                        ImmutableMap.of(new Symbol(varchar10, "x"), 0),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(convertProjection).isInstanceOf(ColumnarScalarFunctionPageProjection.class);
+
+        // CONVERT cast without a columnar implementation falls back to GeneratedPageProjection
+        Expression unsupportedConvert = cast(
+                FUNCTION_RESOLUTION.getPlannerContext().getTypeManager(),
+                SQL_STANDARD,
+                new Reference(VARCHAR, "x"),
+                BIGINT);
+        PageProjection generatedProjection = compiler.compileProjection(
+                        unsupportedConvert,
+                        ImmutableMap.of(new Symbol(VARCHAR, "x"), 0),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(generatedProjection).isInstanceOf(GeneratedPageProjection.class);
     }
 
     private static Page createLongBlockPage(long... values)
