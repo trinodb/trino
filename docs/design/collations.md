@@ -135,6 +135,13 @@ which is why the hash is computed from the collation key. A value is still the o
 string. `GROUP BY` returns one of the equal input values as the group's value; which one
 is not specified, as the standard says for character-string grouping.
 
+A column grouped under a collation, as in `GROUP BY x COLLATE c`, is still a grouping column
+(7.13 SR 1), so `SELECT x`, `HAVING`, and `ORDER BY` may refer to it (6.7 GR). The planner
+produces it from the grouping key: every row of a group has an equal key, so the key's value
+is one of the group's values, and relabeled to `x`'s type after the aggregation it is `x`'s
+value for the group, of `x`'s own collation. Only a column reference gets this treatment,
+as only a `<grouping column reference>` takes a collate clause.
+
 A collated type names its collation only. Its operators are built for the
 `TypeOperators` that asks for them, through `Type.getTypeOperatorDeclaration(TypeOperators)`,
 from `TypeOperators.collationComparison(collation)`. The engine creates its type
@@ -702,7 +709,8 @@ would be `PAD SPACE` (10.5 GR 2).
 Not supported: the client-module collation (9.15 SR 4d), `CREATE` and
 `DROP COLLATION` and the `USAGE` privilege (11.43, 11.44), schema-qualified collation names,
 character sets other than Unicode, collations on `char`, a column-level collate clause after
-column constraints (11.4), `GROUP BY x COLLATE c` with `SELECT x`, and a collate clause on
+column constraints (11.4), a collate clause in a `ROLLUP`, `CUBE`, or `GROUPING SETS` list,
+which take only column references in Trino (7.13), and a collate clause on
 a `MATCH_RECOGNIZE` partitioning column (7.7).
 
 ## Limitations

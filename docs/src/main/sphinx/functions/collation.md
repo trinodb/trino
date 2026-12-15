@@ -49,6 +49,15 @@ SELECT u_name = ci_name FROM t;                        -- error
 SELECT u_name = ci_name COLLATE unicode_ci FROM t;     -- compares under unicode_ci
 ```
 
+Grouping by a column with `COLLATE` groups under that collation, and the column remains a
+grouping column: the query can return it, and its value in each group is one of the
+group's values, of the column's own type. Which one is not specified:
+
+```sql
+-- returns one row for 'Alice' and 'ALICE', with either value as u_name
+SELECT u_name, count(*) FROM t GROUP BY u_name COLLATE unicode_ci;
+```
+
 Combining values, as in `CASE`, `COALESCE`, `UNION`, or `ARRAY[...]`, combines their
 collations the same way, and strings of different implicit collations combine into a
 value with derivation none. Such a value can be returned or stored. In a comparison it
