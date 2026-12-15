@@ -297,7 +297,7 @@ public class PagesRTreeIndex
         // A point probe within the radius lies inside the build search envelope, whose margin covers the point's ordinates,
         // so only a non-point probe needs its own margin.
         if (spatialPredicate.isDistance() && !probeIsPoint) {
-            return expandByDistance(probeEnvelope, 0);
+            return expandByDistance(probeGeometry(), 0);
         }
         return toFiniteEnvelope(probeEnvelope);
     }

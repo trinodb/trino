@@ -119,7 +119,7 @@ public class SpatialRTreeBuilder
             Envelope geometryEnvelope = geometry.getEnvelopeInternal();
             Envelope searchEnvelope;
             if (distanceJoin) {
-                searchEnvelope = expandByDistance(geometryEnvelope, radius);
+                searchEnvelope = expandByDistance(geometry, radius);
             }
             else {
                 searchEnvelope = toFiniteEnvelope(geometryEnvelope);

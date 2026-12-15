@@ -72,7 +72,7 @@ public final class GeometryUtils
     private static final long GEOMETRY_COLLECTION_INSTANCE_SIZE = instanceSize(GeometryCollection.class);
     private static final long COORDINATE_ARRAY_SEQUENCE_INSTANCE_SIZE = instanceSize(CoordinateArraySequence.class);
     private static final long COORDINATE_INSTANCE_SIZE = instanceSize(Coordinate.class);
-    // Relative to the larger of the distance and the largest envelope ordinate.
+    // Relative to the larger of the distance and the largest finite ordinate of the geometry.
     // The distance between two points rounds by a few multiples of 2^-53 of that value, which 2^-40 covers with a wide allowance.
     private static final double DISTANCE_ROUNDING_MARGIN = 0x1p-40;
 
@@ -162,19 +162,17 @@ public final class GeometryUtils
     }
 
     /**
-     * Returns the envelope expanded on every side by {@code distance} plus a margin that covers the rounding error of the distance between two points.
+     * Returns the envelope of the geometry expanded on every side by {@code distance} plus a margin that covers the rounding error of the distance to the geometry.
      * The result has finite bounds, like the result of {@link #toFiniteEnvelope(Envelope)}.
      */
-    public static Envelope expandByDistance(Envelope envelope, double distance)
+    public static Envelope expandByDistance(Geometry geometry, double distance)
     {
         checkArgument(distance >= 0, "distance is negative or NaN");
         if (Double.isInfinite(distance)) {
             return new Envelope(-Double.MAX_VALUE, Double.MAX_VALUE, -Double.MAX_VALUE, Double.MAX_VALUE);
         }
-        double largestOrdinate = max(
-                max(finiteMagnitude(envelope.getMinX()), finiteMagnitude(envelope.getMaxX())),
-                max(finiteMagnitude(envelope.getMinY()), finiteMagnitude(envelope.getMaxY())));
-        double expansion = min(distance + max(distance, largestOrdinate) * DISTANCE_ROUNDING_MARGIN, Double.MAX_VALUE);
+        Envelope envelope = geometry.getEnvelopeInternal();
+        double expansion = min(distance + max(distance, largestFiniteOrdinate(geometry, envelope)) * DISTANCE_ROUNDING_MARGIN, Double.MAX_VALUE);
         return new Envelope(
                 finiteLowerBound(envelope.getMinX() - expansion),
                 finiteUpperBound(envelope.getMaxX() + expansion),
@@ -188,7 +186,7 @@ public final class GeometryUtils
      */
     public static Envelope toFiniteEnvelope(Envelope envelope)
     {
-        if (Double.isFinite(envelope.getMinX()) && Double.isFinite(envelope.getMaxX()) && Double.isFinite(envelope.getMinY()) && Double.isFinite(envelope.getMaxY())) {
+        if (hasFiniteBounds(envelope)) {
             return envelope;
         }
         return new Envelope(
@@ -212,6 +210,26 @@ public final class GeometryUtils
             return Double.MAX_VALUE;
         }
         return clamp(bound, -Double.MAX_VALUE, Double.MAX_VALUE);
+    }
+
+    private static boolean hasFiniteBounds(Envelope envelope)
+    {
+        return Double.isFinite(envelope.getMinX()) && Double.isFinite(envelope.getMaxX()) && Double.isFinite(envelope.getMinY()) && Double.isFinite(envelope.getMaxY());
+    }
+
+    private static double largestFiniteOrdinate(Geometry geometry, Envelope envelope)
+    {
+        if (hasFiniteBounds(envelope)) {
+            return max(
+                    max(abs(envelope.getMinX()), abs(envelope.getMaxX())),
+                    max(abs(envelope.getMinY()), abs(envelope.getMaxY())));
+        }
+        // An infinite or NaN bound hides the finite ordinates on its side of the envelope
+        double largestOrdinate = 0;
+        for (Coordinate coordinate : geometry.getCoordinates()) {
+            largestOrdinate = max(largestOrdinate, max(finiteMagnitude(coordinate.x), finiteMagnitude(coordinate.y)));
+        }
+        return largestOrdinate;
     }
 
     // A non-finite ordinate has no rounding error to cover
