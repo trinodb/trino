@@ -520,14 +520,14 @@ abstract class AbstractTestHiveRoles
         return getQueryRunner().execute(createUserSession(user), sql);
     }
 
-    private Session createAdminSession()
+    protected Session createAdminSession()
     {
         return Session.builder(getSession())
                 .setIdentity(Identity.forUser("admin").withConnectorRole("hive", new SelectedRole(SelectedRole.Type.ROLE, Optional.of("admin"))).build())
                 .build();
     }
 
-    private Session createUserSession(String user)
+    protected Session createUserSession(String user)
     {
         return Session.builder(getSession())
                 .setIdentity(Identity.ofUser(user))
