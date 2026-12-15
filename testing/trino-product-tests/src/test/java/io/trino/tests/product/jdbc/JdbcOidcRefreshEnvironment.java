@@ -14,37 +14,26 @@
 package io.trino.tests.product.jdbc;
 
 /**
- * OIDC environment with refresh-token support.
+ * OIDC environment with refresh-token support and short access-token TTL.
  */
 public class JdbcOidcRefreshEnvironment
-        extends JdbcOAuth2RefreshEnvironment
+        extends JdbcOidcEnvironment
 {
+    static final int SHORT_ACCESS_TOKEN_TTL_SECONDS = 5;
+    static final int ISSUED_TOKEN_TIMEOUT_SECONDS = 25;
+
+    @Override
+    protected int accessTokenTtlSeconds()
+    {
+        return SHORT_ACCESS_TOKEN_TTL_SECONDS;
+    }
+
     @Override
     protected String getBaseConfigProperties()
     {
-        return """
-               node.environment=test
-               coordinator=true
-               node-scheduler.include-coordinator=true
-               http-server.http.port=8080
-               query.max-memory=2GB
-               query.max-memory-per-node=1.25GB
-               discovery.uri=http://localhost:8080
-               web-ui.enabled=true
-               http-server.authentication.type=oauth2
-               http-server.https.port=%d
-               http-server.https.enabled=true
-               http-server.https.keystore.path=/etc/trino/trino.pem
-               http-server.authentication.oauth2.issuer=https://hydra:4444/
-               http-server.authentication.oauth2.client-id=%s
-               http-server.authentication.oauth2.client-secret=%s
-               http-server.authentication.oauth2.user-mapping.pattern=(.*)(@.*)?
-               http-server.authentication.oauth2.oidc.use-userinfo-endpoint=false
-               oauth2-jwk.http-client.trust-store-path=/etc/trino/hydra.pem
-               internal-communication.shared-secret=internal-shared-secret
-               catalog.management=dynamic
-               query.min-expire-age=1m
-               task.info.max-age=1m
-               """.formatted(HTTPS_PORT, CLIENT_ID, CLIENT_SECRET);
+        return super.getBaseConfigProperties() +
+                "http-server.authentication.oauth2.scopes=openid,offline\n" +
+                "http-server.authentication.oauth2.refresh-tokens=true\n" +
+                "http-server.authentication.oauth2.refresh-tokens.issued-token.timeout=" + ISSUED_TOKEN_TIMEOUT_SECONDS + "s\n";
     }
 }
