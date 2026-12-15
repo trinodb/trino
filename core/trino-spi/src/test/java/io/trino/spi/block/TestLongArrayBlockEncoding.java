@@ -28,6 +28,7 @@ import static io.trino.spi.block.LongArrayBlockEncoding.expandLongsWithNulls;
 import static io.trino.spi.block.LongArrayBlockEncoding.expandLongsWithNullsVectorized;
 import static io.trino.spi.block.TestEncoderUtil.assertBlockEquals;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestLongArrayBlockEncoding
         extends BaseBlockEncodingTest<Long>
@@ -67,6 +68,7 @@ final class TestLongArrayBlockEncoding
                     assertBlockEquals(BIGINT, actualBlock, expectedBlock);
 
                     byte[] vectorizedCompactedValues = compactLongsVectorized(values, validity, offset, length);
+                    assertThat(vectorizedCompactedValues).isEqualTo(compactedValues);
                     LongArrayBlock vectorizedActualBlock = expandLongsWithNullsVectorized(Slices.wrappedBuffer(vectorizedCompactedValues).getInput(), length, compactedValidity);
                     assertBlockEquals(BIGINT, vectorizedActualBlock, expectedBlock);
                 }

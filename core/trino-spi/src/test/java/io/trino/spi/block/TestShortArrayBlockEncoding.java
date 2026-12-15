@@ -28,6 +28,7 @@ import static io.trino.spi.block.ShortArrayBlockEncoding.expandShortsWithNulls;
 import static io.trino.spi.block.ShortArrayBlockEncoding.expandShortsWithNullsVectorized;
 import static io.trino.spi.block.TestEncoderUtil.assertBlockEquals;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestShortArrayBlockEncoding
         extends BaseBlockEncodingTest<Short>
@@ -67,6 +68,7 @@ final class TestShortArrayBlockEncoding
                     assertBlockEquals(SMALLINT, actualBlock, expectedBlock);
 
                     byte[] vectorizedCompactedValues = compactShortsVectorized(values, validity, offset, length);
+                    assertThat(vectorizedCompactedValues).isEqualTo(compactedValues);
                     ShortArrayBlock vectorizedActualBlock = expandShortsWithNullsVectorized(Slices.wrappedBuffer(vectorizedCompactedValues).getInput(), length, compactedValidity);
                     assertBlockEquals(SMALLINT, vectorizedActualBlock, expectedBlock);
                 }
