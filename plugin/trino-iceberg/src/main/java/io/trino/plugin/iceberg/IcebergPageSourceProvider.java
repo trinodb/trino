@@ -936,7 +936,7 @@ public class IcebergPageSourceProvider
 
                         OrcColumn orcBaseColumn = requireNonNull(fileColumnsByIcebergId.get(rowIdColumn.getId()));
                         fileReadColumns.add(orcBaseColumn);
-                        fileReadTypes.add(getOrcReadType(rowIdColumn.getType(), typeManager));
+                        fileReadTypes.add(getFileReadType(rowIdColumn.getType(), typeManager));
                         projectedLayouts.add(IcebergOrcProjectedLayout.createProjectedLayout(
                                 orcBaseColumn,
                                 projectionsByFieldId.getOrDefault(rowIdColumn.getId(), ImmutableList.of())));
@@ -979,7 +979,7 @@ public class IcebergPageSourceProvider
 
                         OrcColumn orcBaseColumn = requireNonNull(fileColumnsByIcebergId.get(baseColumn.getId()));
                         fileReadColumns.add(orcBaseColumn);
-                        fileReadTypes.add(getOrcReadType(baseColumn.getType(), typeManager));
+                        fileReadTypes.add(getFileReadType(baseColumn.getType(), typeManager));
                         projectedLayouts.add(IcebergOrcProjectedLayout.createProjectedLayout(
                                 orcBaseColumn,
                                 projectionsByFieldId.get(baseColumn.getId())));
@@ -1086,29 +1086,6 @@ public class IcebergPageSourceProvider
         String icebergId = column.getAttributes().get(ORC_ICEBERG_ID_KEY);
         verify(icebergId != null, "column %s does not have %s property", column, ORC_ICEBERG_ID_KEY);
         return Integer.valueOf(icebergId);
-    }
-
-    private static Type getOrcReadType(Type columnType, TypeManager typeManager)
-    {
-        if (columnType instanceof ArrayType arrayType) {
-            return new ArrayType(getOrcReadType(arrayType.getElementType(), typeManager));
-        }
-        if (columnType instanceof MapType mapType) {
-            Type keyType = getOrcReadType(mapType.getKeyType(), typeManager);
-            Type valueType = getOrcReadType(mapType.getValueType(), typeManager);
-            return new MapType(keyType, valueType, typeManager.getTypeOperators());
-        }
-        if (columnType instanceof RowType rowType) {
-            return RowType.from(rowType.getFields().stream()
-                    .map(field -> new RowType.Field(field.getName(), getOrcReadType(field.getType(), typeManager)))
-                    .collect(toImmutableList()));
-        }
-        // Geometry/Geography are stored as binary, read as varbinary then transform
-        if (isGeospatialType(columnType)) {
-            return VARBINARY;
-        }
-
-        return columnType;
     }
 
     /**
