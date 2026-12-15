@@ -22,6 +22,13 @@ applies the canonical Airstyle scheme, which is what CI checks. Scope a single f
 `mvnd -pl <module> airstyle:format -Dincludes=**/FileName.java`, and use `airstyle:check` to verify
 without rewriting.
 
+## Product tests
+
+Prefer unit tests or in-JVM `DistributedQueryRunner` tests (including with Testcontainers) in the
+relevant module. Only add product tests in `testing/trino-product-tests` for packaged server/client
+integration or hosted/cross-engine external interoperability, and keep them to minimal smoke tests.
+See [`testing/trino-product-tests/DEVELOPER_GUIDE.md`](testing/trino-product-tests/DEVELOPER_GUIDE.md#when-to-write-a-product-test).
+
 ## Commits and pull requests
 
 Pull request descriptions use [`.github/pull_request_template.md`](.github/pull_request_template.md).

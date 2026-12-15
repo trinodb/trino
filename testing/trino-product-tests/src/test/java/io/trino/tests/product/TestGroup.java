@@ -177,7 +177,7 @@ public @interface TestGroup
     @Tag("loki")
     @interface Loki {}
 
-    // Spooling / Schema Registry subtags
+    // Protocol / Schema Registry
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
     @Tag("spooling")
@@ -306,8 +306,8 @@ public @interface TestGroup
     // Test categories
 
     /**
-     * Marks tests that should only run when a suite explicitly selects their
-     * environment-specific tag, such as {@link Mysql}, {@link Ldap}, or
+     * Marks tests that require a specialized environment or profile alongside an
+     * environment-specific tag such as {@link Mysql}, {@link Ldap}, or
      * {@link HdfsImpersonation}.
      */
     @Target({TYPE, METHOD})
