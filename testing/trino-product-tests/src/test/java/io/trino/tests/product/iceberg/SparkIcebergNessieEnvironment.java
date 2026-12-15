@@ -113,6 +113,7 @@ public class SparkIcebergNessieEnvironment
                         "fs.hadoop.enabled", "true"))
                 .build();
         TrinoProductTestContainer.startAndWait(trino);
+        executeTrinoUpdate("CREATE SCHEMA IF NOT EXISTS iceberg.default");
     }
 
     // Nessie access methods

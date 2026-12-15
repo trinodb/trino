@@ -11606,6 +11606,36 @@ public abstract class BaseIcebergConnectorTest
                 .collect(toImmutableMap(row -> (String) row.getField(0), row -> (String) row.getField(1)));
     }
 
+    @Test
+    public void testExpireSnapshotsAndRemoveOrphanFilesPreservesLivePositionDeletes()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable("test_expire_orphan_live_deletes_", "(id integer, val varchar) WITH (format_version = 2)")) {
+            String tableName = table.getName();
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 'a'), (2, 'b'), (3, 'c')", 3);
+            assertUpdate("INSERT INTO " + tableName + " VALUES (4, 'd')", 1);
+            assertUpdate("DELETE FROM " + tableName + " WHERE id = 2", 1);
+
+            List<String> deleteFiles = computeActual("SELECT file_path FROM \"" + tableName + "$files\" WHERE content = 1")
+                    .getOnlyColumn()
+                    .map(String.class::cast)
+                    .collect(toImmutableList());
+            assertThat(deleteFiles).hasSize(1);
+
+            String tableLocation = getTableLocation(tableName);
+            String orphanFile = tableLocation + "/data/orphan_file_" + randomNameSuffix();
+            createFile(orphanFile);
+            assertThat(fileSystem.newInputFile(Location.of(orphanFile)).exists()).isTrue();
+
+            assertUpdate(prepareCleanUpSession(), "ALTER TABLE " + tableName + " EXECUTE expire_snapshots(retention_threshold => '0s')");
+            assertUpdate(prepareCleanUpSession(), "ALTER TABLE " + tableName + " EXECUTE remove_orphan_files(retention_threshold => '0s')");
+
+            assertThat(fileSystem.newInputFile(Location.of(orphanFile)).exists()).isFalse();
+            assertThat(fileSystem.newInputFile(Location.of(getOnlyElement(deleteFiles))).exists()).isTrue();
+            assertQuery("SELECT * FROM " + tableName, "VALUES (1, 'a'), (3, 'c'), (4, 'd')");
+        }
+    }
+
     private static List<HiveCompressionCodec> getCompressionCodecs(Optional<HiveCompressionCodec> codecToExclude)
     {
         return Arrays.stream(HiveCompressionCodec.values())

@@ -156,6 +156,7 @@ public class SparkIcebergJdbcCatalogEnvironment
                         entry("iceberg.allowed-extra-properties", "custom.table-property")))
                 .build();
         TrinoProductTestContainer.startAndWait(trino);
+        executeTrinoUpdate("CREATE SCHEMA IF NOT EXISTS iceberg.default");
     }
 
     private GenericContainer<?> createPostgresqlContainer()

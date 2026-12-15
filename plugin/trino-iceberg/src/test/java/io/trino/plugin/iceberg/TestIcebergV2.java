@@ -128,9 +128,11 @@ import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.lang.String.format;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.Locale.ENGLISH;
 import static java.util.stream.Collectors.joining;
 import static org.apache.iceberg.FileContent.EQUALITY_DELETES;
 import static org.apache.iceberg.FileContent.POSITION_DELETES;
+import static org.apache.iceberg.FileFormat.AVRO;
 import static org.apache.iceberg.FileFormat.ORC;
 import static org.apache.iceberg.FileFormat.PARQUET;
 import static org.apache.iceberg.Files.localOutput;
@@ -311,6 +313,43 @@ public class TestIcebergV2
     }
 
     @Test
+    public void testV2CrossFormatPositionDeleteFiles()
+            throws Exception
+    {
+        Session singleWriterSession = Session.builder(getSession())
+                .setSystemProperty("task_min_writer_count", "1")
+                .build();
+        for (FileFormat deleteFormat : List.of(ORC, AVRO)) {
+            String tableName = "test_v2_cross_format_delete_" + deleteFormat.name().toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            assertUpdate("CREATE TABLE " + tableName + " (id integer, name varchar) WITH (format = 'PARQUET')");
+            try {
+                assertUpdate(singleWriterSession, "INSERT INTO " + tableName + " VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')", 4);
+                Table icebergTable = loadTable(tableName);
+
+                String dataFilePath = (String) computeScalar("SELECT file_path FROM \"" + tableName + "$files\"");
+
+                FileIO fileIo = FILE_IO_FACTORY.create(fileSystemFactory.create(SESSION));
+                EncryptedOutputFile encryptedFile = encryptedOutput(
+                        fileIo.newOutputFile("local:///delete_file_" + UUID.randomUUID() + "." + deleteFormat.name().toLowerCase(ENGLISH)),
+                        EncryptionKeyMetadata.EMPTY);
+                FileWriterBuilder<PositionDeleteWriter<Object>, ?> writerBuilder = positionDeleteWriteBuilder(deleteFormat, encryptedFile);
+                PositionDeleteWriter<Object> writer = writerBuilder.spec(PartitionSpec.unpartitioned()).build();
+                try (Closeable ignored = writer) {
+                    writer.write(PositionDelete.create().set(dataFilePath, 0L));
+                    writer.write(PositionDelete.create().set(dataFilePath, 2L));
+                }
+
+                icebergTable.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
+                assertThat(query("SELECT id, name FROM " + tableName))
+                        .matches("VALUES (2, VARCHAR 'b'), (4, VARCHAR 'd')");
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            }
+        }
+    }
+
+    @Test
     public void testV2TableWithEqualityDelete()
             throws Exception
     {
@@ -398,6 +437,133 @@ public class TestIcebergV2
         assertUpdate("DROP TABLE hive.tpch." + hiveTableName);
         assertUpdate("DROP TABLE " + icebergTableName);
     }
+
+    @Test
+    public void testMigratedDataWithAlteredSchemaAndRemovedNameMapping()
+            throws Exception
+    {
+        for (FileFormat fileFormat : List.of(PARQUET, ORC, AVRO)) {
+            String formatName = fileFormat.name();
+            String hiveTableName = "test_hive_migrated_schema_" + formatName.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            String icebergTableName = "test_iceberg_migrated_schema_" + formatName.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            try {
+                assertUpdate(
+                        "CREATE TABLE hive.tpch." + hiveTableName +
+                                " (doc_id varchar, nested_struct ROW(id integer, name varchar, address ROW(a integer, b varchar)), nested_map MAP(varchar, integer), nested_array ARRAY(ROW(x integer, y varchar))) WITH (format = '" + formatName + "')");
+                assertUpdate(
+                        "INSERT INTO hive.tpch." + hiveTableName +
+                                " VALUES ('Doc213', ROW(1, 'P. Sherman', ROW(42, 'Wallaby Way')), map(ARRAY['k1'], ARRAY[100]), ARRAY[ROW(7, 'seven')])",
+                        1);
+
+                TableDataFile dataFile = getOnlyTableDataFile(hiveTableName);
+
+                assertUpdate(
+                        "CREATE TABLE " + icebergTableName +
+                                " (doc_id varchar, nested_struct ROW(id integer, name varchar, address ROW(a integer, b varchar)), nested_map MAP(varchar, integer), nested_array ARRAY(ROW(x integer, y varchar))) WITH (format = '" + formatName + "')");
+                Table icebergTable = loadTable(icebergTableName);
+                icebergTable.newAppend()
+                        .appendFile(DataFiles.builder(icebergTable.spec())
+                                .withPath(dataFile.path())
+                                .withFileSizeInBytes(dataFile.fileSize())
+                                .withRecordCount(1)
+                                .withFormat(fileFormat)
+                                .build())
+                        .commit();
+                icebergTable.updateProperties()
+                        .set(DEFAULT_NAME_MAPPING, toJson(MappingUtil.create(icebergTable.schema())))
+                        .commit();
+
+                assertUpdate("ALTER TABLE " + icebergTableName + " RENAME COLUMN nested_struct TO nested_struct_moved");
+                assertQuery(
+                        "SELECT doc_id, nested_struct_moved.name, nested_struct_moved.address.a, nested_struct_moved.address.b, nested_map['k1'], nested_array[1].x, nested_array[1].y FROM " + icebergTableName,
+                        "VALUES ('Doc213', 'P. Sherman', 42, 'Wallaby Way', 100, 7, 'seven')");
+
+                // Removing the name mapping causes migrated files lacking Iceberg field IDs (including unchanged doc_id) to read back as NULL
+                loadTable(icebergTableName).updateProperties().remove(DEFAULT_NAME_MAPPING).commit();
+                assertThat(query(
+                        "SELECT doc_id, nested_struct_moved.name, nested_struct_moved.address.a, nested_struct_moved.address.b, nested_map, nested_array FROM " + icebergTableName))
+                        .matches("VALUES (CAST(NULL AS varchar), CAST(NULL AS varchar), CAST(NULL AS integer), CAST(NULL AS varchar), CAST(NULL AS map(varchar, integer)), CAST(NULL AS array(row(x integer, y varchar))))");
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS hive.tpch." + hiveTableName);
+                assertUpdate("DROP TABLE IF EXISTS " + icebergTableName);
+            }
+        }
+    }
+
+    @Test
+    public void testMigratedDataWithPartialNameMapping()
+            throws Exception
+    {
+        for (FileFormat fileFormat : List.of(PARQUET, ORC, AVRO)) {
+            String formatName = fileFormat.name();
+            String hiveTableName = "test_hive_partial_mapping_" + formatName.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            String icebergTableName = "test_iceberg_partial_mapping_" + formatName.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            try {
+                assertUpdate("CREATE TABLE hive.tpch." + hiveTableName + " (a integer, b integer) WITH (format = '" + formatName + "')");
+                assertUpdate("INSERT INTO hive.tpch." + hiveTableName + " VALUES (1, 2)", 1);
+
+                TableDataFile dataFile = getOnlyTableDataFile(hiveTableName);
+
+                assertUpdate("CREATE TABLE " + icebergTableName + " (a integer, b integer) WITH (format = '" + formatName + "')");
+                Table icebergTable = loadTable(icebergTableName);
+                icebergTable.newAppend()
+                        .appendFile(DataFiles.builder(icebergTable.spec())
+                                .withPath(dataFile.path())
+                                .withFileSizeInBytes(dataFile.fileSize())
+                                .withRecordCount(1)
+                                .withFormat(fileFormat)
+                                .build())
+                        .commit();
+                icebergTable.updateProperties()
+                        .set(DEFAULT_NAME_MAPPING, "[{\"field-id\": 1, \"names\": [\"a\"]}, {\"field-id\": 2, \"names\": [\"c\"]}]")
+                        .commit();
+
+                assertQuery("SELECT a, b FROM " + icebergTableName, "VALUES (1, CAST(NULL AS integer))");
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS hive.tpch." + hiveTableName);
+                assertUpdate("DROP TABLE IF EXISTS " + icebergTableName);
+            }
+        }
+    }
+
+    @Test
+    public void testAnalyzeAndOptimizeWithUppercasePhysicalColumn()
+    {
+        try (TestTable table = newTrinoTable("test_uppercase_analyze_optimize_", "(id integer)")) {
+            String tableName = table.getName();
+            loadTable(tableName).updateSchema()
+                    .addColumn("UPPER_COL", Types.StringType.get())
+                    .commit();
+
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 'alpha'), (2, 'beta')", 2);
+            assertUpdate("INSERT INTO " + tableName + " VALUES (3, 'gamma')", 1);
+            assertThat(getActiveFiles(tableName)).hasSize(2);
+
+            assertQuerySucceeds("ANALYZE " + tableName);
+            assertThat(computeActual("SHOW STATS FOR " + tableName).getMaterializedRows())
+                    .anySatisfy(row -> {
+                        assertThat(row.getField(0)).isEqualTo("upper_col");
+                        assertThat(row.getField(2)).isEqualTo(3.0);
+                    });
+
+            Session singleWriterSession = Session.builder(getSession())
+                    .setSystemProperty("task_min_writer_count", "1")
+                    .build();
+            assertUpdate(singleWriterSession, "ALTER TABLE " + tableName + " EXECUTE OPTIMIZE");
+            assertThat(getActiveFiles(tableName)).hasSize(1);
+            assertQuery("SELECT id, upper_col FROM " + tableName, "VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma')");
+        }
+    }
+
+    private TableDataFile getOnlyTableDataFile(String hiveTableName)
+    {
+        MaterializedRow row = getOnlyElement(computeActual("SELECT DISTINCT \"$path\", \"$file_size\" FROM hive.tpch." + hiveTableName).getMaterializedRows());
+        return new TableDataFile((String) row.getField(0), (long) row.getField(1));
+    }
+
+    private record TableDataFile(String path, long fileSize) {}
 
     @Test
     public void testOptimizingV2TableRemovesEqualityDeletesWhenWholeTableIsScanned()

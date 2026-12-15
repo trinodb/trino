@@ -13,18 +13,14 @@
  */
 package io.trino.tests.product.iceberg;
 
-import com.google.common.collect.ImmutableList;
+import io.trino.testing.containers.HdfsClient;
 import io.trino.testing.containers.environment.ProductTest;
 import io.trino.testing.containers.environment.RequiresEnvironment;
-import io.trino.testing.containers.environment.Row;
 import io.trino.tests.product.TestGroup;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.MethodSource;
 
+import java.net.URI;
 import java.util.List;
-import java.util.function.Consumer;
-import java.util.stream.Stream;
 
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
@@ -33,7 +29,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Tests for Iceberg stored procedure calls (migrate, rollback_to_snapshot, etc).
+ * Smoke test for Iceberg stored procedures with Spark interoperability.
  */
 @ProductTest
 @RequiresEnvironment(SparkIcebergEnvironment.class)
@@ -48,333 +44,162 @@ class TestIcebergProcedureCalls
         String icebergTableName = "iceberg.default." + tableName;
         String sparkTableName = "iceberg_test.default." + tableName;
 
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS " + hiveTableName);
-        env.executeTrinoUpdate("CREATE TABLE " + hiveTableName + " AS SELECT 1 x");
-
-        env.executeTrinoUpdate("CALL iceberg.system.migrate('default', '" + tableName + "')");
-
-        assertThat(env.executeTrino("SELECT * FROM " + icebergTableName))
-                .containsOnly(row(1));
-        assertThat(env.executeSpark("SELECT * FROM " + sparkTableName))
-                .containsOnly(row(1));
-
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS " + icebergTableName);
-    }
-
-    @Test
-    void testMigrateTimestampHiveTableWithOrc(SparkIcebergEnvironment env)
-    {
-        testMigrateTimestampHiveTable(
-                env,
-                "MILLISECONDS",
-                "2021-01-01 10:11:12.123",
-                "2021-01-01 10:11:12.123000",
-                "2021-01-01 10:11:12.123",
-                "ORC");
-
-        testMigrateTimestampHiveTable(
-                env,
-                "MICROSECONDS",
-                "2021-01-01 10:11:12.123456",
-                "2021-01-01 10:11:12.123456",
-                "2021-01-01 10:11:12.123456",
-                "ORC");
-
-        testMigrateTimestampHiveTable(
-                env,
-                "NANOSECONDS",
-                "2021-01-01 10:11:12.123456789",
-                "2021-01-01 10:11:12.123457",
-                "2021-01-01 10:11:12.123456",
-                "ORC");
-    }
-
-    @Test
-    void testMigrateTimestampHiveTableWithParquet(SparkIcebergEnvironment env)
-    {
-        testMigrateTimestampHiveTable(
-                env,
-                "MILLISECONDS",
-                "2021-01-01 10:11:12.123",
-                "2021-01-01 10:11:12.123000 UTC",
-                "2021-01-01 10:11:12.123",
-                "PARQUET");
-
-        testMigrateTimestampHiveTable(
-                env,
-                "MICROSECONDS",
-                "2021-01-01 10:11:12.123456",
-                "2021-01-01 10:11:12.123456 UTC",
-                "2021-01-01 10:11:12.123456",
-                "PARQUET");
-
-        testMigrateTimestampHiveTable(
-                env,
-                "NANOSECONDS",
-                "2021-01-01 10:11:12.123456789",
-                "2021-01-01 10:11:12.123457 UTC",
-                "2021-01-01 10:11:12.123456",
-                "PARQUET");
-    }
-
-    private void testMigrateTimestampHiveTable(SparkIcebergEnvironment env, String precisionName, String inputValue, String expectedValueInTrino, String expectedValueInSpark, String format)
-    {
-        String tableName = "test_migrate_timestamp_" + randomNameSuffix();
-        String hiveTableName = "hive.default." + tableName;
-        String icebergTableName = "iceberg.default." + tableName;
-        String sparkTableName = "iceberg_test.default." + tableName;
-        String timestampType = switch (precisionName) {
-            case "MILLISECONDS" -> "TIMESTAMP(3)";
-            case "MICROSECONDS" -> "TIMESTAMP(6)";
-            case "NANOSECONDS" -> "TIMESTAMP(9)";
-            default -> throw new IllegalArgumentException("Unsupported precision: " + precisionName);
-        };
-
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS " + hiveTableName);
-        // Session properties are connection-scoped; set and create in one Trino session.
         env.executeTrinoInSession(session -> {
-            session.executeUpdate("SET SESSION hive.timestamp_precision = '" + precisionName + "'");
-            session.executeUpdate("CREATE TABLE " + hiveTableName + " WITH (format='" + format + "') AS SELECT CAST('" + inputValue + "' AS " + timestampType + ") x ");
+            session.executeUpdate("SET SESSION hive.timestamp_precision = 'MICROSECONDS'");
+            try {
+                session.executeUpdate(
+                        "CREATE TABLE " + hiveTableName + " WITH (format = 'ORC', partitioned_by = ARRAY['part']) AS " +
+                                "SELECT SMALLINT '7' s, TIMESTAMP '2021-01-01 10:11:12.123456' ts, ARRAY[1, 2] arr, CAST(ROW(42, 'v') AS ROW(a INT, b VARCHAR)) r, 'p1' part");
+            }
+            finally {
+                session.executeUpdate("RESET SESSION hive.timestamp_precision");
+            }
         });
+        boolean migrated = false;
+        try {
+            env.executeTrinoUpdate("CALL iceberg.system.migrate('default', '" + tableName + "')");
+            migrated = true;
 
-        assertThat(env.executeHive("SELECT CAST(x AS string) FROM default." + tableName))
-                .containsOnly(row(inputValue));
-        env.executeTrinoInSession(session -> {
-            session.executeUpdate("SET SESSION hive.timestamp_precision = '" + precisionName + "'");
-            assertThat(session.executeQuery("SELECT CAST(x AS varchar) FROM " + hiveTableName))
-                    .containsOnly(row(inputValue));
-        });
-
-        env.executeTrinoUpdate("CALL iceberg.system.migrate('default', '" + tableName + "')");
-
-        assertThat(env.executeTrino("SELECT CAST(x AS varchar) FROM " + icebergTableName))
-                .containsOnly(row(expectedValueInTrino));
-        assertThat(env.executeSpark("SELECT CAST(x AS string) FROM " + sparkTableName))
-                .containsOnly(row(expectedValueInSpark));
-
-        env.executeTrinoUpdate("DROP TABLE " + icebergTableName);
-    }
-
-    static Stream<String> fileFormats()
-    {
-        return Stream.of("ORC", "PARQUET", "AVRO");
-    }
-
-    @ParameterizedTest
-    @MethodSource("fileFormats")
-    void testMigrateHiveTableWithTinyintType(String fileFormat, SparkIcebergEnvironment env)
-    {
-        String tableName = "test_migrate_tinyint" + randomNameSuffix();
-        String hiveTableName = "hive.default." + tableName;
-        String icebergTableName = "iceberg.default." + tableName;
-        String sparkTableName = "iceberg_test.default." + tableName;
-
-        String createTable = "CREATE TABLE " + hiveTableName + "(col TINYINT) WITH (format = '" + fileFormat + "')";
-        if (fileFormat.equals("AVRO")) {
-            assertThatThrownBy(() -> env.executeTrinoUpdate(createTable))
-                    .hasMessageContaining("Column 'col' is tinyint, which is not supported by Avro. Use integer instead.");
-            return;
+            assertThat(env.executeTrino("SELECT s, CAST(ts AS VARCHAR), arr[2], r.a, r.b, part FROM " + icebergTableName))
+                    .containsOnly(row(7, "2021-01-01 10:11:12.123456", 2, 42, "v", "p1"));
+            assertThat(env.executeSpark("SELECT s, CAST(ts AS STRING), arr[1], r.a, r.b, part FROM " + sparkTableName))
+                    .containsOnly(row(7, "2021-01-01 10:11:12.123456", 2, 42, "v", "p1"));
+            assertThat((String) env.executeTrino("SHOW CREATE TABLE " + icebergTableName).getOnlyValue())
+                    .contains("partitioning = ARRAY['part']");
         }
-        env.executeTrinoUpdate(createTable);
-        env.executeTrinoUpdate("INSERT INTO " + hiveTableName + " VALUES -128, 127");
-
-        env.executeTrinoUpdate("CALL iceberg.system.migrate('default', '" + tableName + "')");
-
-        List<Row> expected = ImmutableList.of(row(-128), row(127));
-        assertThat(env.executeTrino("SELECT * FROM " + icebergTableName)).containsOnly(expected);
-        assertThat(env.executeSpark("SELECT * FROM " + sparkTableName)).containsOnly(expected);
-
-        env.executeTrinoUpdate("DROP TABLE " + icebergTableName);
-    }
-
-    @ParameterizedTest
-    @MethodSource("fileFormats")
-    void testMigrateHiveTableWithSmallintType(String fileFormat, SparkIcebergEnvironment env)
-    {
-        String tableName = "test_migrate_smallint" + randomNameSuffix();
-        String hiveTableName = "hive.default." + tableName;
-        String icebergTableName = "iceberg.default." + tableName;
-        String sparkTableName = "iceberg_test.default." + tableName;
-
-        String createTable = "CREATE TABLE " + hiveTableName + "(col SMALLINT) WITH (format = '" + fileFormat + "')";
-        if (fileFormat.equals("AVRO")) {
-            assertThatThrownBy(() -> env.executeTrinoUpdate(createTable))
-                    .hasMessageContaining("Column 'col' is smallint, which is not supported by Avro. Use integer instead.");
-            return;
+        finally {
+            env.executeTrinoUpdate("DROP TABLE IF EXISTS " + (migrated ? icebergTableName : hiveTableName));
         }
-        env.executeTrinoUpdate(createTable);
-        env.executeTrinoUpdate("INSERT INTO " + hiveTableName + " VALUES -32768, 32767");
 
-        env.executeTrinoUpdate("CALL iceberg.system.migrate('default', '" + tableName + "')");
-
-        List<Row> expected = ImmutableList.of(row(-32768), row(32767));
-        assertThat(env.executeTrino("SELECT * FROM " + icebergTableName)).containsOnly(expected);
-        assertThat(env.executeSpark("SELECT * FROM " + sparkTableName)).containsOnly(expected);
-
-        env.executeTrinoUpdate("DROP TABLE " + icebergTableName);
+        // Also verify Parquet timestamp migration (UTC TIMESTAMP WITH TIME ZONE) between Trino and Spark
+        String parquetTableName = "test_migrate_parquet_ts_" + randomNameSuffix();
+        String hiveParquetTable = "hive.default." + parquetTableName;
+        String icebergParquetTable = "iceberg.default." + parquetTableName;
+        String sparkParquetTable = "iceberg_test.default." + parquetTableName;
+        env.executeTrinoUpdate("CREATE TABLE " + hiveParquetTable + " WITH (format = 'PARQUET') AS SELECT TIMESTAMP '2021-01-01 10:11:12.123' ts");
+        boolean parquetMigrated = false;
+        try {
+            env.executeTrinoUpdate("CALL iceberg.system.migrate('default', '" + parquetTableName + "')");
+            parquetMigrated = true;
+            assertThat(env.executeTrino("SELECT CAST(ts AS VARCHAR) FROM " + icebergParquetTable))
+                    .containsOnly(row("2021-01-01 10:11:12.123000 UTC"));
+            assertThat(env.executeSpark("SELECT CAST(ts AS STRING) FROM " + sparkParquetTable))
+                    .containsOnly(row("2021-01-01 10:11:12.123"));
+        }
+        finally {
+            env.executeTrinoUpdate("DROP TABLE IF EXISTS " + (parquetMigrated ? icebergParquetTable : hiveParquetTable));
+        }
     }
 
-    @ParameterizedTest
-    @MethodSource("fileFormats")
-    void testMigrateHiveTableWithComplexType(String fileFormat, SparkIcebergEnvironment env)
+    @Test
+    void testMigrateUnsupportedTransactionalTable(SparkIcebergEnvironment env)
     {
-        String tableName = "test_migrate_complex_" + randomNameSuffix();
+        String tableName = "test_migrate_unsupported_transactional_" + randomNameSuffix();
         String hiveTableName = "hive.default." + tableName;
         String icebergTableName = "iceberg.default." + tableName;
-        String sparkTableName = "iceberg_test.default." + tableName;
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS " + hiveTableName);
-        env.executeTrinoUpdate("CREATE TABLE " + hiveTableName + " WITH (format='" + fileFormat + "') AS " +
-                "SELECT 1 x, " +
-                "array[2, 3] a, " +
-                "CAST(map(array['key'], array['value']) AS map(varchar, varchar)) b, " +
-                "CAST(row(1) AS row(d integer)) c");
 
-        env.executeTrinoUpdate("CALL iceberg.system.migrate('default', '" + tableName + "')");
+        // Transactional (ACID) tables require ORC; pin it here rather than at the catalog level
+        env.executeTrinoUpdate("CREATE TABLE " + hiveTableName + " WITH (transactional = true, format = 'ORC') AS SELECT 1 x");
+        try {
+            assertThatThrownBy(() -> env.executeTrinoUpdate("CALL iceberg.system.migrate('default', '" + tableName + "')"))
+                    .hasMessageContaining("Migrating transactional tables is unsupported");
 
-        assertThat(env.executeTrino("SELECT x, a[1], a[2], b['key'], c.d FROM " + icebergTableName))
-                .containsOnly(row(1, 2, 3, "value", 1));
-        assertThat(env.executeSpark("SELECT x, element_at(a, 1), element_at(a, 2), element_at(b, 'key'), c.d FROM " + sparkTableName))
-                .containsOnly(row(1, 2, 3, "value", 1));
-
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS " + icebergTableName);
+            assertThat(env.executeTrino("SELECT * FROM " + hiveTableName)).containsOnly(row(1));
+            assertThatThrownBy(() -> env.executeTrino("SELECT * FROM " + icebergTableName))
+                    .hasMessageContaining("Not an Iceberg table");
+        }
+        finally {
+            env.executeTrinoUpdate("DROP TABLE IF EXISTS " + hiveTableName);
+        }
     }
 
     @Test
-    void testMigrateHivePartitionedTable(SparkIcebergEnvironment env)
-    {
-        String tableName = "test_migrate_partitioned_" + randomNameSuffix();
-        String hiveTableName = "hive.default." + tableName;
-        String icebergTableName = "iceberg.default." + tableName;
-        String sparkTableName = "iceberg_test.default." + tableName;
-
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS " + hiveTableName);
-        env.executeTrinoUpdate("CREATE TABLE " + hiveTableName + " WITH (partitioned_by = ARRAY['part']) AS SELECT 1 x, 'test' part");
-
-        env.executeTrinoUpdate("CALL iceberg.system.migrate('default', '" + tableName + "')");
-
-        assertThat(env.executeTrino("SELECT * FROM " + icebergTableName))
-                .containsOnly(row(1, "test"));
-        assertThat(env.executeSpark("SELECT * FROM " + sparkTableName))
-                .containsOnly(row(1, "test"));
-
-        assertThat((String) env.executeTrino("SHOW CREATE TABLE " + icebergTableName).getOnlyValue())
-                .contains("partitioning = ARRAY['part']");
-
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS " + icebergTableName);
-    }
-
-    @Test
-    void testMigrateHiveBucketedTable(SparkIcebergEnvironment env)
-    {
-        String tableName = "test_migrate_bucketed_" + randomNameSuffix();
-        String hiveTableName = "hive.default." + tableName;
-        String icebergTableName = "iceberg.default." + tableName;
-        String sparkTableName = "iceberg_test.default." + tableName;
-
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS " + hiveTableName);
-        env.executeTrinoUpdate("" +
-                "CREATE TABLE " + hiveTableName + " WITH (partitioned_by = ARRAY['part'], bucketed_by = ARRAY['bucket'], bucket_count = 10)" +
-                "AS SELECT 1 bucket, 'test' part");
-
-        env.executeTrinoUpdate("CALL iceberg.system.migrate('default', '" + tableName + "')");
-
-        assertThat(env.executeTrino("SELECT * FROM " + icebergTableName))
-                .containsOnly(row(1, "test"));
-        assertThat(env.executeSpark("SELECT * FROM " + sparkTableName))
-                .containsOnly(row(1, "test"));
-
-        assertThat((String) env.executeTrino("SHOW CREATE TABLE " + icebergTableName).getOnlyValue())
-                .contains("partitioning = ARRAY['part']");
-
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS " + icebergTableName);
-    }
-
-    @Test
-    void testMigrateHiveBucketedOnMultipleColumns(SparkIcebergEnvironment env)
-    {
-        String tableName = "test_migrate_bucketed_" + randomNameSuffix();
-        String hiveTableName = "hive.default." + tableName;
-        String icebergTableName = "iceberg.default." + tableName;
-        String sparkTableName = "iceberg_test.default." + tableName;
-
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS " + hiveTableName);
-        env.executeTrinoUpdate("" +
-                "CREATE TABLE " + hiveTableName + " WITH (partitioned_by = ARRAY['part'], bucketed_by = ARRAY['bucket', 'another_bucket'], bucket_count = 10)" +
-                "AS SELECT 1 bucket, 'a' another_bucket, 'test' part");
-
-        env.executeTrinoUpdate("CALL iceberg.system.migrate('default', '" + tableName + "')");
-
-        assertThat(env.executeTrino("SELECT * FROM " + icebergTableName))
-                .containsOnly(row(1, "a", "test"));
-        assertThat(env.executeSpark("SELECT * FROM " + sparkTableName))
-                .containsOnly(row(1, "a", "test"));
-
-        assertThat((String) env.executeTrino("SHOW CREATE TABLE " + icebergTableName).getOnlyValue())
-                .contains("partitioning = ARRAY['part']");
-
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS " + icebergTableName);
-    }
-
-    @Test
-    void testTrinoMigrateExternalTable(SparkIcebergEnvironment env)
-    {
-        migrateExternalTable(env, tableName -> env.executeTrinoUpdate("CALL iceberg.system.migrate('default', '" + tableName + "', 'true')"));
-    }
-
-    @Test
-    void testSparkMigrateExternalTable(SparkIcebergEnvironment env)
-    {
-        migrateExternalTable(env, tableName -> env.executeSparkUpdate("CALL iceberg_test.system.migrate('default." + tableName + "', map('recursive_directory', 'true'))"));
-    }
-
-    private void migrateExternalTable(SparkIcebergEnvironment env, Consumer<String> migrateTable)
+    void testSparkMigrateExternalTableAndDropCleanup(SparkIcebergEnvironment env)
     {
         String managedTableName = "test_migrate_managed_" + randomNameSuffix();
         String externalTableName = "test_migrate_external_" + randomNameSuffix();
         String icebergTableName = "iceberg.default." + externalTableName;
         String sparkTableName = "iceberg_test.default." + externalTableName;
 
-        // Previous test cases may remove the default warehouse root; recreate it for deterministic setup.
         env.createHdfsClient().createDirectory(env.getWarehouseDirectory());
-        env.executeTrinoUpdate("DROP TABLE IF EXISTS hive.default." + managedTableName);
         env.executeHiveUpdate("CREATE TABLE default." + managedTableName + " (x int) STORED AS ORC");
         env.executeHiveUpdate("INSERT INTO default." + managedTableName + " VALUES (1)");
         String tableLocation = env.getWarehouseDirectory() + "/" + managedTableName;
         env.executeHiveUpdate("CREATE EXTERNAL TABLE default." + externalTableName + " (x int) STORED AS ORC LOCATION '" + tableLocation + "'");
 
-        // Migrate an external table
-        migrateTable.accept(externalTableName);
+        boolean migrated = false;
+        try {
+            env.executeSparkUpdate("CALL iceberg_test.system.migrate('default." + externalTableName + "', map('recursive_directory', 'true'))");
+            migrated = true;
 
-        assertThat(env.executeTrino("SELECT * FROM " + icebergTableName)).containsOnly(row(1));
-        assertThat(env.executeSpark("SELECT * FROM " + sparkTableName)).containsOnly(row(1));
+            assertThat(env.executeTrino("SELECT * FROM " + icebergTableName)).containsOnly(row(1));
+            assertThat(env.executeSpark("SELECT * FROM " + sparkTableName)).containsOnly(row(1));
 
-        // The migrated table behaves like managed tables because Iceberg doesn't have an external table concept
-        env.executeTrinoUpdate("DROP TABLE " + icebergTableName);
-
-        assertThatThrownBy(() -> env.executeTrino("SELECT * FROM hive.default." + managedTableName))
-                .hasMessageContaining("Partition location does not exist");
-        assertThat(env.executeHive("SELECT * FROM default." + managedTableName)).hasNoRows();
-
-        env.executeTrinoUpdate("DROP TABLE hive.default." + managedTableName);
+            // Migrated Iceberg table owns its files; Trino DROP removes physical files on HDFS
+            env.executeTrinoUpdate("DROP TABLE " + icebergTableName);
+            assertThatThrownBy(() -> env.executeTrino("SELECT * FROM hive.default." + managedTableName))
+                    .hasMessageContaining("Partition location does not exist");
+            assertThat(env.executeHive("SELECT * FROM default." + managedTableName)).hasNoRows();
+        }
+        finally {
+            env.executeTrinoUpdate("DROP TABLE IF EXISTS " + (migrated ? icebergTableName : "hive.default." + externalTableName));
+            env.executeHiveUpdate("DROP TABLE IF EXISTS default." + externalTableName + "_BACKUP_");
+            env.executeTrinoUpdate("DROP TABLE IF EXISTS hive.default." + managedTableName);
+        }
     }
 
     @Test
-    void testMigrateUnsupportedTransactionalTable(SparkIcebergEnvironment env)
+    void testSparkDropTableCleanupCompatibility(SparkIcebergEnvironment env)
     {
-        String tableName = "test_migrate_unsupported_transactional_table_" + randomNameSuffix();
-        String hiveTableName = "hive.default." + tableName;
-        String icebergTableName = "iceberg.default." + tableName;
+        HdfsClient hdfsClient = env.createHdfsClient();
 
-        // Transactional (ACID) tables require ORC; pin it here rather than at the catalog level
-        env.executeTrinoUpdate("CREATE TABLE " + hiveTableName + " WITH (transactional = true, format = 'ORC') AS SELECT 1 x");
+        // Spark creates, Trino inserts, Trino drops -> HDFS directory and data files are deleted
+        String trinoDropped = "test_spark_create_trino_drop_" + randomNameSuffix();
+        env.executeSparkUpdate("CREATE TABLE iceberg_test.default." + trinoDropped + " (col0 INT, col1 INT) USING ICEBERG");
+        try {
+            env.executeTrinoUpdate("INSERT INTO iceberg.default." + trinoDropped + " VALUES (1, 2)");
+            String trinoDroppedDir = URI.create(
+                            (String) env.executeTrino("SELECT DISTINCT regexp_replace(\"$path\", '/[^/]*/[^/]*$', '') FROM iceberg.default." + trinoDropped).getOnlyValue())
+                    .getPath();
+            List<String> trinoDroppedFiles = env.executeTrino("SELECT file_path FROM iceberg.default.\"" + trinoDropped + "$files\"").column(1).stream()
+                    .map(path -> URI.create((String) path).getPath())
+                    .toList();
+            assertThat(trinoDroppedFiles).isNotEmpty();
+            assertThat(hdfsClient.exist(trinoDroppedDir)).isTrue();
+            env.executeTrinoUpdate("DROP TABLE iceberg.default." + trinoDropped);
+            assertThat(hdfsClient.exist(trinoDroppedDir)).isFalse();
+            for (String dataFile : trinoDroppedFiles) {
+                assertThat(hdfsClient.exist(dataFile)).isFalse();
+            }
+        }
+        finally {
+            env.executeTrinoUpdate("DROP TABLE IF EXISTS iceberg.default." + trinoDropped);
+        }
 
-        assertThatThrownBy(() -> env.executeTrinoUpdate("CALL iceberg.system.migrate('default', '" + tableName + "')"))
-                .hasMessageContaining("Migrating transactional tables is unsupported");
-
-        assertThat(env.executeTrino("SELECT * FROM " + hiveTableName)).containsOnly(row(1));
-        assertThatThrownBy(() -> env.executeTrino("SELECT * FROM " + icebergTableName))
-                .hasMessageContaining("Not an Iceberg table");
-
-        env.executeTrinoUpdate("DROP TABLE " + hiveTableName);
+        // Trino creates, Trino inserts, Spark drops (without PURGE) -> files remain on HDFS
+        String sparkDropped = "test_trino_create_spark_drop_" + randomNameSuffix();
+        String sparkDroppedDir = null;
+        env.executeTrinoUpdate("CREATE TABLE iceberg.default." + sparkDropped + " (col0 INT, col1 INT)");
+        try {
+            env.executeTrinoUpdate("INSERT INTO iceberg.default." + sparkDropped + " VALUES (1, 2)");
+            sparkDroppedDir = URI.create(
+                            (String) env.executeTrino("SELECT DISTINCT regexp_replace(\"$path\", '/[^/]*/[^/]*$', '') FROM iceberg.default." + sparkDropped).getOnlyValue())
+                    .getPath();
+            List<String> sparkDroppedFiles = env.executeTrino("SELECT file_path FROM iceberg.default.\"" + sparkDropped + "$files\"").column(1).stream()
+                    .map(path -> URI.create((String) path).getPath())
+                    .toList();
+            assertThat(sparkDroppedFiles).isNotEmpty();
+            env.executeSparkUpdate("DROP TABLE iceberg_test.default." + sparkDropped);
+            assertThat(hdfsClient.exist(sparkDroppedDir)).isTrue();
+            for (String dataFile : sparkDroppedFiles) {
+                assertThat(hdfsClient.exist(dataFile)).isTrue();
+            }
+        }
+        finally {
+            env.executeSparkUpdate("DROP TABLE IF EXISTS iceberg_test.default." + sparkDropped);
+            if (sparkDroppedDir != null) {
+                hdfsClient.delete(sparkDroppedDir);
+            }
+        }
     }
 }

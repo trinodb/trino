@@ -1379,6 +1379,35 @@ public class TestIcebergV3
         assertThat(query("SELECT * FROM " + tableName))
                 .matches("VALUES (1), (2), (4)");
 
+        // Also verify Iceberg-written Puffin deletion vectors against ORC and AVRO data files
+        Session singleWriterSession = Session.builder(getSession())
+                .setSystemProperty("task_min_writer_count", "1")
+                .build();
+        for (String format : List.of("ORC", "AVRO")) {
+            String formatTable = "deletion_vector_" + format.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            assertUpdate("CREATE TABLE " + formatTable + " (id INTEGER) WITH (format = '" + format + "', format_version = 3)");
+            try {
+                assertUpdate(singleWriterSession, "INSERT INTO " + formatTable + " VALUES 0, 1, 2, 3, 4", 5);
+                String formatDataPath = (String) computeScalar("SELECT file_path FROM \"" + formatTable + "$files\"");
+                Table formatIcebergTable = loadTable(formatTable);
+                try (DVFileWriter dvWriter = new BaseDVFileWriter(
+                        OutputFileFactory.builderFor(formatIcebergTable, 1, 1).format(FileFormat.PUFFIN).build(),
+                        _ -> PositionDeleteIndex.empty())) {
+                    dvWriter.delete(formatDataPath, 0L, formatIcebergTable.spec(), null);
+                    dvWriter.delete(formatDataPath, 3L, formatIcebergTable.spec(), null);
+                    dvWriter.close();
+
+                    formatIcebergTable.newRowDelta()
+                            .addDeletes(getOnlyElement(dvWriter.result().deleteFiles()))
+                            .commit();
+                }
+                assertThat(query("SELECT * FROM " + formatTable)).matches("VALUES (1), (2), (4)");
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS " + formatTable);
+            }
+        }
+
         // Verify new columns for data files: delete-specific columns are NULL
         assertThat(query(
                 "SELECT referenced_data_file, content_offset, content_size_in_bytes, " +
