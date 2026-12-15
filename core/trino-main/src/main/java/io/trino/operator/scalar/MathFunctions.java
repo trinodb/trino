@@ -1545,25 +1545,36 @@ public final class MathFunctions
         double upper = Math.max(bound1, bound2);
 
         if (operand < lower) {
-            result = 0;
+            result = bound1 < bound2 ? 0 : incrementBucketCount(bucketCount, operand);
         }
         else if (operand >= upper) {
-            try {
-                result = Math.addExact(bucketCount, 1);
-            }
-            catch (ArithmeticException e) {
-                throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("Bucket for value %s is out of range", operand));
-            }
+            result = bound1 < bound2 ? incrementBucketCount(bucketCount, operand) : 0;
         }
         else {
-            result = (long) ((double) bucketCount * (operand - lower) / (upper - lower) + 1);
-        }
-
-        if (bound1 > bound2) {
-            result = (bucketCount - result) + 1;
+            double range = upper - lower;
+            if (!isFinite(range)) {
+                double fraction = (operand * 0.5 - lower * 0.5) / (upper * 0.5 - lower * 0.5);
+                result = Math.min((long) ((double) bucketCount * fraction + 1), bucketCount);
+            }
+            else {
+                result = (long) ((double) bucketCount * (operand - lower) / range + 1);
+            }
+            if (bound1 > bound2) {
+                result = (bucketCount - result) + 1;
+            }
         }
 
         return result;
+    }
+
+    private static long incrementBucketCount(long bucketCount, double operand)
+    {
+        try {
+            return Math.addExact(bucketCount, 1);
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("Bucket for value %s is out of range", operand));
+        }
     }
 
     @Description("The bucket number of a value given an array of bins")
