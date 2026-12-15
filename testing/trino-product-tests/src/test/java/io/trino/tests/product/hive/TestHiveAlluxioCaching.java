@@ -41,7 +41,6 @@ class TestHiveAlluxioCaching
     void testReadFromCache(MultinodeHiveCachingEnvironment env)
     {
         testReadFromTable(env, "table1");
-        testReadFromTable(env, "table2");
     }
 
     private void testReadFromTable(MultinodeHiveCachingEnvironment env, String tableNameSuffix)

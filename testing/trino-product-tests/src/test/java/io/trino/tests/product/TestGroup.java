@@ -257,11 +257,6 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("iceberg_alluxio_caching")
-    @interface IcebergAlluxioCaching {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("iceberg_format_version_compatibility")
     @interface IcebergFormatVersionCompatibility {}
 
@@ -295,11 +290,6 @@ public @interface TestGroup
     @Retention(RUNTIME)
     @Tag("delta-lake-databricks")
     @interface DeltaLakeDatabricks {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("delta-lake-alluxio-caching")
-    @interface DeltaLakeAlluxioCaching {}
 
     // Other data lake formats
     @Target({TYPE, METHOD})
