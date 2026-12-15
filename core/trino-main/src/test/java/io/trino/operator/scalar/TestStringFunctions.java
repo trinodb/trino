@@ -1650,6 +1650,12 @@ public class TestStringFunctions
         assertThat(assertions.function("split_part", "'abc'", "''", "99"))
                 .isNull(createVarcharType(3));
 
+        assertThat(assertions.function("split_part", "'abc'", "''", "BIGINT '2147483648'"))
+                .isNull(createVarcharType(3));
+
+        assertThat(assertions.function("split_part", "'abc'", "''", "BIGINT '9223372036854775807'"))
+                .isNull(createVarcharType(3));
+
         assertThat(assertions.function("split_part", "'abc'", "'abcd'", "1"))
                 .hasType(createVarcharType(3))
                 .isEqualTo("abc");
