@@ -198,6 +198,7 @@ final class S3FileSystemLoader
         boolean crossRegionAccessEnabled = config.isCrossRegionAccessEnabled();
         S3Configuration serviceConfiguration = S3Configuration.builder()
                 .chunkedEncodingEnabled(config.isChunkedEncodingEnabled())
+                .expectContinueEnabled(config.isExpectContinueEnabled())
                 .build();
         S3AuthType authType = config.getAuthType();
         Optional<String> staticIamRole = Optional.ofNullable(config.getIamRole());
