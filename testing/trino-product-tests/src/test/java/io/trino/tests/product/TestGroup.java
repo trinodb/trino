@@ -55,16 +55,6 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("tpch")
-    @interface Tpch {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("tpcds")
-    @interface Tpcds {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("join")
     @interface Join {}
 
@@ -317,11 +307,6 @@ public @interface TestGroup
     @Tag("hudi")
     @interface Hudi {}
 
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("parquet")
-    @interface Parquet {}
-
     // Cloud
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
@@ -344,11 +329,6 @@ public @interface TestGroup
     @Retention(RUNTIME)
     @Tag("profile_specific_tests")
     @interface ProfileSpecificTests {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("large_query")
-    @interface LargeQuery {}
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
