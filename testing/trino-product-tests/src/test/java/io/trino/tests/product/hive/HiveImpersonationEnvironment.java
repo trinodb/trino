@@ -27,6 +27,7 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.List;
 import java.util.Map;
 
 import static io.trino.tests.product.hive.HiveCatalogPropertiesBuilder.hiveCatalog;
@@ -34,15 +35,14 @@ import static io.trino.tests.product.hive.HiveCatalogPropertiesBuilder.hiveCatal
 /**
  * Hive product test environment with impersonation enabled.
  * <p>
- * This environment extends the basic Hive environment with:
+ * This environment configures two Hive catalogs:
  * <ul>
- *   <li>HDFS impersonation enabled</li>
- *   <li>Hive Metastore thrift impersonation enabled</li>
+ *   <li>{@code hive} with both HDFS and Hive Metastore thrift impersonation enabled</li>
+ *   <li>{@code hive_hdfs_only} with HDFS impersonation enabled and HMS impersonation disabled</li>
  * </ul>
  * <p>
  * This enables testing of Trino's ability to impersonate the end user
- * when accessing HDFS and the Hive Metastore, rather than using the
- * Trino service principal.
+ * when accessing HDFS and the Hive Metastore.
  */
 public class HiveImpersonationEnvironment
         extends ProductTestEnvironment
@@ -78,7 +78,7 @@ public class HiveImpersonationEnvironment
                 .withTrinoProxyUser();
         hadoop.start();
 
-        // Start Trino with Hive connector with impersonation enabled
+        // Start Trino with Hive connectors for HDFS+HMS and HDFS-only impersonation
         trino = TrinoProductTestContainer.builder()
                 .withNetwork(network)
                 .withHdfsConfiguration(hadoop.getHdfsClientSiteXml())
@@ -87,19 +87,25 @@ public class HiveImpersonationEnvironment
                         .withCommonProperties()
                         .withPartitionProcedures()
                         .put("hive.hdfs.impersonation.enabled", "true")
-                        .putAll(getAdditionalCatalogProperties())
+                        .put("hive.metastore.thrift.impersonation.enabled", "true")
+                        .put("hive.fs.new-directory-permissions", "0700")
+                        .put("hive.non-managed-table-writes-enabled", "true")
+                        .build())
+                .withCatalog("hive_hdfs_only", hiveCatalog(HiveCatalogPropertiesBuilder.hadoopMetastoreUri())
+                        .withHadoopFileSystem()
+                        .withCommonProperties()
+                        .withPartitionProcedures()
+                        .put("hive.hdfs.impersonation.enabled", "true")
+                        .put("hive.non-managed-table-writes-enabled", "true")
                         .build())
                 .withCatalog("tpch", Map.of("connector.name", "tpch"))
                 .build();
         TrinoProductTestContainer.startAndWait(trino);
     }
 
-    protected Map<String, String> getAdditionalCatalogProperties()
+    public List<String> impersonationCatalogs()
     {
-        return Map.of(
-                "hive.metastore.thrift.impersonation.enabled", "true",
-                "hive.fs.new-directory-permissions", "0700",
-                "hive.non-managed-table-writes-enabled", "true");
+        return List.of("hive", "hive_hdfs_only");
     }
 
     // Hive JDBC methods (connects to HiveServer2 in Hadoop container)
