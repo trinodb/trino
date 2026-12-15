@@ -18,10 +18,13 @@ import io.trino.testing.containers.environment.RequiresEnvironment;
 import io.trino.tests.product.suite.SuiteTag;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
 import static io.trino.testing.containers.environment.Row.row;
 import static io.trino.tests.product.ConfiguredFeatures.assertConnectors;
+import static java.sql.Types.VARCHAR;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @ProductTest
@@ -59,5 +62,13 @@ class TestConfiguredFeatures
     {
         assertThat(env.executeTrino("SELECT index('high', 'ig'), to_char(TIMESTAMP '1988-04-08 14:15:16 +02:09', 'yyyy/mm/dd;hh24:mi:ss')"))
                 .containsOnly(row(2, "1988/04/08;14:15:16"));
+    }
+
+    @Test
+    void testJmxConnector(AllConnectorsSmokeEnvironment env)
+    {
+        assertThat(env.executeTrino("SELECT node, vmname, vmversion FROM jmx.current.\"java.lang:type=runtime\""))
+                .hasColumns(List.of(VARCHAR, VARCHAR, VARCHAR))
+                .hasAnyRows();
     }
 }
