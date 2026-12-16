@@ -133,6 +133,8 @@ public class HiveConfig
 
     private boolean tableStatisticsEnabled = true;
     private int partitionStatisticsSampleSize = 100;
+    private boolean fileMetadataStatisticsEnabled;
+    private int fileMetadataStatisticsMaxFiles = 100;
     private boolean ignoreCorruptedStatistics;
     private boolean collectColumnStatisticsOnWrite = true;
 
@@ -983,6 +985,33 @@ public class HiveConfig
     public HiveConfig setPartitionStatisticsSampleSize(int partitionStatisticsSampleSize)
     {
         this.partitionStatisticsSampleSize = partitionStatisticsSampleSize;
+        return this;
+    }
+
+    public boolean isFileMetadataStatisticsEnabled()
+    {
+        return fileMetadataStatisticsEnabled;
+    }
+
+    @Config("hive.file-metadata-statistics-enabled")
+    @ConfigDescription("Derive statistics missing from the metastore from Parquet and ORC file footers")
+    public HiveConfig setFileMetadataStatisticsEnabled(boolean fileMetadataStatisticsEnabled)
+    {
+        this.fileMetadataStatisticsEnabled = fileMetadataStatisticsEnabled;
+        return this;
+    }
+
+    @Min(1)
+    public int getFileMetadataStatisticsMaxFiles()
+    {
+        return fileMetadataStatisticsMaxFiles;
+    }
+
+    @Config("hive.file-metadata-statistics-max-files")
+    @ConfigDescription("Maximum number of file footers read to derive statistics for a table")
+    public HiveConfig setFileMetadataStatisticsMaxFiles(int fileMetadataStatisticsMaxFiles)
+    {
+        this.fileMetadataStatisticsMaxFiles = fileMetadataStatisticsMaxFiles;
         return this;
     }
 

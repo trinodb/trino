@@ -26,6 +26,7 @@ import io.trino.plugin.hive.fs.TransactionScopeCachingDirectoryListerFactory;
 import io.trino.plugin.hive.metastore.SemiTransactionalHiveMetastore;
 import io.trino.plugin.hive.security.AccessControlMetadataFactory;
 import io.trino.plugin.hive.security.UsingSystemSecurity;
+import io.trino.plugin.hive.statistics.FileMetadataStatisticsReader;
 import io.trino.plugin.hive.statistics.MetastoreHiveStatisticsProvider;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.catalog.CatalogName;
@@ -81,6 +82,8 @@ public class HiveMetadataFactory
     private final boolean allowTableRename;
     private final HiveTimestampPrecision hiveViewsTimestampPrecision;
     private final Executor metadataFetchingExecutor;
+    private final boolean recursiveDirWalkerEnabled;
+    private final FileMetadataStatisticsReader fileMetadataStatisticsReader;
 
     @Inject
     public HiveMetadataFactory(
@@ -103,7 +106,8 @@ public class HiveMetadataFactory
             DirectoryLister directoryLister,
             TransactionScopeCachingDirectoryListerFactory transactionScopeCachingDirectoryListerFactory,
             @UsingSystemSecurity boolean usingSystemSecurity,
-            @AllowHiveTableRename boolean allowTableRename)
+            @AllowHiveTableRename boolean allowTableRename,
+            FileMetadataStatisticsReader fileMetadataStatisticsReader)
     {
         this(catalogName,
                 metastoreFactory,
@@ -140,7 +144,9 @@ public class HiveMetadataFactory
                 hiveConfig.isPartitionProjectionEnabled(),
                 allowTableRename,
                 hiveConfig.getTimestampPrecision(),
-                hiveConfig.getMetadataParallelism());
+                hiveConfig.getMetadataParallelism(),
+                hiveConfig.getRecursiveDirWalkerEnabled(),
+                fileMetadataStatisticsReader);
     }
 
     public HiveMetadataFactory(
@@ -179,7 +185,9 @@ public class HiveMetadataFactory
             boolean partitionProjectionEnabled,
             boolean allowTableRename,
             HiveTimestampPrecision hiveViewsTimestampPrecision,
-            int metadataParallelism)
+            int metadataParallelism,
+            boolean recursiveDirWalkerEnabled,
+            FileMetadataStatisticsReader fileMetadataStatisticsReader)
     {
         this.catalogName = requireNonNull(catalogName, "catalogName is null");
         this.skipDeletionForAlter = skipDeletionForAlter;
@@ -229,6 +237,8 @@ public class HiveMetadataFactory
         else {
             this.metadataFetchingExecutor = new BoundedExecutor(executorService, metadataParallelism);
         }
+        this.recursiveDirWalkerEnabled = recursiveDirWalkerEnabled;
+        this.fileMetadataStatisticsReader = requireNonNull(fileMetadataStatisticsReader, "fileMetadataStatisticsReader is null");
     }
 
     @Override
@@ -270,7 +280,14 @@ public class HiveMetadataFactory
                 locationService,
                 partitionUpdateCodec,
                 trinoVersion,
-                new MetastoreHiveStatisticsProvider(metastore),
+                new MetastoreHiveStatisticsProvider(
+                        metastore,
+                        fileSystemFactory,
+                        directoryLister,
+                        typeManager,
+                        fileMetadataStatisticsReader,
+                        metadataFetchingExecutor,
+                        recursiveDirWalkerEnabled),
                 systemTableProviders,
                 accessControlMetadataFactory.create(metastore),
                 directoryLister,
