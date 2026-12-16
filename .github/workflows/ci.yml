@@ -389,7 +389,8 @@ jobs:
     needs: path-filters
     if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.path-filters.outputs.non_docs == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Hard cap to keep CI fast; split or optimize slow test suites instead of raising this timeout.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -439,7 +440,8 @@ jobs:
     needs: path-filters
     if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.path-filters.outputs.non_docs == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Hard cap to keep CI fast; split or optimize slow test suites instead of raising this timeout.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -605,7 +607,8 @@ jobs:
     strategy:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix: ${{ fromJson(needs.build-test-matrix.outputs.matrix) }}
-    timeout-minutes: ${{ matrix.timeout-minutes || 30 }}
+    # Hard cap to keep CI fast; split or optimize slow test suites instead of raising this timeout.
+    timeout-minutes: 20
     env:
       MATRIX_MODULES: ${{ matrix.modules }}
       MATRIX_PROFILE: ${{ matrix.profile }}
