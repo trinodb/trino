@@ -37,7 +37,6 @@ import static io.airlift.http.client.HttpStatus.OK;
 import static io.airlift.http.client.Request.Builder.prepareGet;
 import static io.airlift.units.Duration.nanosSince;
 import static java.util.Objects.requireNonNull;
-import static java.util.concurrent.TimeUnit.SECONDS;
 
 @ThreadSafe
 public class RemoteNodeMemory
@@ -51,7 +50,6 @@ public class RemoteNodeMemory
     private final AtomicReference<Optional<MemoryInfo>> memoryInfo = new AtomicReference<>(Optional.empty());
     private final AtomicReference<Future<?>> future = new AtomicReference<>();
     private final AtomicLong lastUpdateNanos = new AtomicLong();
-    private final AtomicLong lastWarningLogged = new AtomicLong();
 
     public RemoteNodeMemory(
             InternalNode node,
@@ -78,12 +76,6 @@ public class RemoteNodeMemory
     public void asyncRefresh()
     {
         Duration sinceUpdate = nanosSince(lastUpdateNanos.get());
-        if (nanosSince(lastWarningLogged.get()).toMillis() > 1_000 &&
-                sinceUpdate.toMillis() > 10_000 &&
-                future.get() != null) {
-            log.warn("Memory info update request to %s has not returned in %s", memoryInfoUri, sinceUpdate.toString(SECONDS));
-            lastWarningLogged.set(System.nanoTime());
-        }
         if (sinceUpdate.toMillis() > 1_000 && future.get() == null) {
             Request request = prepareGet()
                     .setUri(memoryInfoUri)
