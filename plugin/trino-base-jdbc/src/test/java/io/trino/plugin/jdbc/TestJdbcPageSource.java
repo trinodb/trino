@@ -31,6 +31,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -40,6 +41,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.airlift.testing.Closeables.closeAll;
@@ -237,6 +239,131 @@ public class TestJdbcPageSource
         }
     }
 
+    @Test
+    void testCloseDoesNotCancelFinishedQuery()
+    {
+        AtomicInteger cancels = new AtomicInteger();
+        JdbcClient client = cancelTrackingClient(cancels::incrementAndGet, PreparedStatement::executeQuery);
+        try (JdbcPageSource pageSource = new JdbcPageSource(client, executor, SESSION, split, table, ImmutableList.of(columnHandles.get("text")), MemoryContext.NO_LIMIT)) {
+            while (!pageSource.isFinished()) {
+                pageSource.getNextSourcePage();
+            }
+        }
+        assertThat(cancels).hasValue(0);
+    }
+
+    @Test
+    void testCloseDoesNotCancelFailedQuery()
+    {
+        AtomicInteger cancels = new AtomicInteger();
+        JdbcClient client = cancelTrackingClient(
+                cancels::incrementAndGet,
+                _ -> {
+                    throw new SQLException("Query failed");
+                });
+        JdbcPageSource pageSource = new JdbcPageSource(client, executor, SESSION, split, table, ImmutableList.of(columnHandles.get("text")), MemoryContext.NO_LIMIT);
+        assertThatThrownBy(pageSource::getNextSourcePage)
+                .isInstanceOf(TrinoException.class)
+                .hasMessageContaining("Query failed");
+        pageSource.close();
+        assertThat(cancels).hasValue(0);
+    }
+
+    @Test
+    void testCloseDoesNotCancelQueryNotStarted()
+    {
+        AtomicInteger cancels = new AtomicInteger();
+        JdbcClient client = cancelTrackingClient(cancels::incrementAndGet, PreparedStatement::executeQuery);
+        new JdbcPageSource(client, executor, SESSION, split, table, ImmutableList.of(columnHandles.get("text")), MemoryContext.NO_LIMIT).close();
+        assertThat(cancels).hasValue(0);
+    }
+
+    @Test
+    void testCloseCancelsRunningQuery()
+            throws Exception
+    {
+        AtomicInteger cancels = new AtomicInteger();
+        CountDownLatch queryStarted = new CountDownLatch(1);
+        CountDownLatch cancelled = new CountDownLatch(1);
+        JdbcClient client = cancelTrackingClient(
+                () -> {
+                    cancels.incrementAndGet();
+                    cancelled.countDown();
+                },
+                _ -> {
+                    queryStarted.countDown();
+                    cancelled.await(10, SECONDS);
+                    throw new SQLException("Query cancelled");
+                });
+
+        ExecutorService queryExecutor = Executors.newCachedThreadPool();
+        try (JdbcPageSource pageSource = new JdbcPageSource(client, queryExecutor, SESSION, split, table, ImmutableList.of(columnHandles.get("text")), MemoryContext.NO_LIMIT)) {
+            assertThat(pageSource.getNextSourcePage()).isNull();
+            assertThat(queryStarted.await(10, SECONDS)).isTrue();
+            pageSource.close();
+            assertThat(cancels).hasValue(1);
+        }
+        finally {
+            queryExecutor.shutdownNow();
+        }
+    }
+
+    @Test
+    void testCloseCancelsPartiallyReadQuery()
+    {
+        AtomicInteger cancels = new AtomicInteger();
+        // endless result set, so the first page is full and the query is still running
+        JdbcClient client = cancelTrackingClient(
+                cancels::incrementAndGet,
+                _ -> proxy(ResultSet.class, (method, _) -> switch (method.getName()) {
+                    case "next" -> true;
+                    case "wasNull" -> false;
+                    case "getString" -> "x".repeat(1024);
+                    default -> null;
+                }));
+
+        try (JdbcPageSource pageSource = new JdbcPageSource(client, executor, SESSION, split, table, ImmutableList.of(columnHandles.get("text")), MemoryContext.NO_LIMIT)) {
+            assertThat(pageSource.getNextSourcePage()).isNotNull();
+            assertThat(pageSource.isFinished()).isFalse();
+        }
+        assertThat(cancels).hasValue(1);
+    }
+
+    private JdbcClient cancelTrackingClient(Runnable onCancel, QueryExecution queryExecution)
+    {
+        return new ForwardingJdbcClient()
+        {
+            @Override
+            protected JdbcClient delegate()
+            {
+                return jdbcClient;
+            }
+
+            @Override
+            public Connection getConnection(ConnectorSession session, JdbcSplit split, JdbcTableHandle tableHandle)
+                    throws SQLException
+            {
+                Connection connection = super.getConnection(session, split, tableHandle);
+                return proxy(Connection.class, (method, args) -> {
+                    Object result = method.invoke(connection, args);
+                    if (method.getName().equals("prepareStatement")) {
+                        PreparedStatement statement = (PreparedStatement) result;
+                        return proxy(PreparedStatement.class, (statementMethod, statementArgs) -> {
+                            if (statementMethod.getName().equals("cancel")) {
+                                onCancel.run();
+                            }
+                            if (statementMethod.getName().equals("executeQuery")) {
+                                return queryExecution.execute(statement);
+                            }
+                            return statementMethod.invoke(statement, statementArgs);
+                        });
+                    }
+                    return result;
+                });
+            }
+        };
+    }
+
     @SuppressWarnings("unchecked")
     private static <T> T proxy(Class<T> type, Invocation invocation)
     {
@@ -253,6 +380,12 @@ public class TestJdbcPageSource
     private interface Invocation
     {
         Object invoke(Method method, Object[] args)
+                throws Exception;
+    }
+
+    private interface QueryExecution
+    {
+        ResultSet execute(PreparedStatement statement)
                 throws Exception;
     }
 
