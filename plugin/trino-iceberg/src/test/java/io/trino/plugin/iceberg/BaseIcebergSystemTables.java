@@ -29,13 +29,17 @@ import io.trino.testing.sql.TestTable;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.FileMetadata;
+import org.apache.iceberg.Metrics;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.AfterAll;
@@ -44,11 +48,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
 import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.IntStream;
 
@@ -915,6 +921,39 @@ public abstract class BaseIcebergSystemTables
             assertThat(query("SELECT data_file.lower_bounds, data_file.upper_bounds FROM \"" + table.getName() + "$all_entries\"")).skippingTypesCheck()
                     .matches("VALUES (MAP(ARRAY[1], ARRAY['1']), MAP(ARRAY[1], ARRAY['1']))");
         }
+    }
+
+    @Test
+    void testEntriesTablePositionDeleteWithPartialBounds()
+    {
+        try (TestTable table = newTrinoTable("test_entries_delete_bounds", "AS SELECT 1 id")) {
+            Table icebergTable = loadTable(table.getName());
+            String dataFilePath = icebergTable.location() + "/data/data.parquet";
+            ByteBuffer path = Conversions.toByteBuffer(Types.StringType.get(), dataFilePath);
+            ByteBuffer pos = Conversions.toByteBuffer(Types.LongType.get(), 7L);
+            // Only the manifest entry is read, so the delete files do not have to exist
+            icebergTable.newRowDelta()
+                    .addDeletes(positionDeleteFile(icebergTable, Map.of(DELETE_FILE_PATH.fieldId(), path)))
+                    .addDeletes(positionDeleteFile(icebergTable, Map.of(DELETE_FILE_POS.fieldId(), pos)))
+                    .commit();
+
+            String bounds = "SELECT data_file.lower_bounds, data_file.upper_bounds FROM \"" + table.getName() + "$entries\" WHERE data_file.content = " + FileContent.POSITION_DELETES.id();
+            String expected = "VALUES " +
+                    "(MAP(ARRAY[%1$s], ARRAY['%2$s']), MAP(ARRAY[%1$s], ARRAY['%2$s'])), ".formatted(DELETE_FILE_PATH.fieldId(), dataFilePath) +
+                    "(MAP(ARRAY[%1$s], ARRAY['7']), MAP(ARRAY[%1$s], ARRAY['7']))".formatted(DELETE_FILE_POS.fieldId());
+            assertThat(query(bounds)).skippingTypesCheck().matches(expected);
+        }
+    }
+
+    private static DeleteFile positionDeleteFile(Table table, Map<Integer, ByteBuffer> bounds)
+    {
+        return FileMetadata.deleteFileBuilder(table.spec())
+                .ofPositionDeletes()
+                .withPath(table.location() + "/data/delete-" + UUID.randomUUID() + ".parquet")
+                .withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(100)
+                .withMetrics(new Metrics(1L, null, null, null, null, bounds, bounds))
+                .build();
     }
 
     @Test
