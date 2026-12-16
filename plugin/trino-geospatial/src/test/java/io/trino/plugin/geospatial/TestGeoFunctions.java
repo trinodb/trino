@@ -1386,6 +1386,18 @@ public class TestGeoFunctions
                 assertions,
                 "ST_Envelope(ST_GeometryFromText('GEOMETRYCOLLECTION (POINT (5 1), LINESTRING (3 4, 4 4))'))",
                 "POLYGON ((3 1, 5 1, 5 4, 3 4, 3 1))");
+
+        assertThat(assertions.function("ST_AsText", "ST_Envelope(ST_GeometryFromText('LINESTRING (NaN 0, 12 0, 18 1)'))"))
+                .hasType(VARCHAR)
+                .isEqualTo("LINESTRING (NaN 0, NaN 1)");
+
+        assertThat(assertions.function("ST_AsText", "ST_Envelope(ST_GeometryFromText('LINESTRING (0 NaN, 12 0, 18 1)'))"))
+                .hasType(VARCHAR)
+                .isEqualTo("LINESTRING (0 NaN, 18 NaN)");
+
+        assertThat(assertions.function("ST_AsText", "ST_Envelope(ST_GeometryFromText('LINESTRING (NaN NaN, 12 0, 18 1)'))"))
+                .hasType(VARCHAR)
+                .isEqualTo("LINESTRING (NaN NaN, NaN NaN)");
     }
 
     @Test
