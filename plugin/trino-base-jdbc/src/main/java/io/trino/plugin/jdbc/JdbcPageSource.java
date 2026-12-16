@@ -74,10 +74,12 @@ public final class JdbcPageSource
     private final AtomicLong readTimeNanos = new AtomicLong(0);
     private final PageBuilder pageBuilder;
     private final MemoryContext memoryContext;
-    private CompletableFuture<ResultSet> resultSetFuture;
+    // close() can run on a different thread, so isQueryRunning() must see the latest values
+    private volatile CompletableFuture<ResultSet> resultSetFuture;
     @Nullable
     private ResultSet resultSet;
-    private boolean finished;
+    private volatile boolean finished;
+    private volatile boolean executionFailed;
     private boolean closed;
     private long completedPositions;
 
@@ -203,6 +205,7 @@ public final class JdbcPageSource
                         return statement.executeQuery();
                     }
                     catch (SQLException e) {
+                        executionFailed = true;
                         throw handleSqlException(e);
                     }
                     finally {
@@ -289,7 +292,7 @@ public final class JdbcPageSource
         try (Connection connection = this.connection;
                 Statement statement = this.statement;
                 ResultSet resultSet = this.resultSet) {
-            if (statement != null) {
+            if (statement != null && isQueryRunning()) {
                 try {
                     // Trying to cancel running statement as close() may not do it
                     statement.cancel();
@@ -311,6 +314,15 @@ public final class JdbcPageSource
             // ignore exception from close
         }
         resultSet = null;
+    }
+
+    private boolean isQueryRunning()
+    {
+        // Some drivers send a cancel request to the server even when no query is running, which adds load on the server
+        return !finished &&
+                !executionFailed &&
+                resultSetFuture != UNINITIALIZED_RESULT_SET_FUTURE &&
+                !resultSetFuture.isCompletedExceptionally();
     }
 
     private void updateMemoryUsage()
