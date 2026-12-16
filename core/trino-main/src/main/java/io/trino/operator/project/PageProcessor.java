@@ -141,7 +141,7 @@ public class PageProcessor
             return WorkProcessor.of(new Page(selectedPositions.size()));
         }
 
-        if (!isAllPositions(selectedPositions, page.getPositionCount())) {
+        if (!selectedPositions.isAllPositions(page.getPositionCount())) {
             int[] positions;
             int positionsOffset;
             if (selectedPositions.isList()) {
@@ -161,11 +161,6 @@ public class PageProcessor
         }
 
         return WorkProcessor.create(new ProjectSelectedPositions(session, memoryContext, metrics, page, selectedPositions));
-    }
-
-    private static boolean isAllPositions(SelectedPositions selectedPositions, int positionCount)
-    {
-        return !selectedPositions.isList() && selectedPositions.getOffset() == 0 && selectedPositions.size() == positionCount;
     }
 
     private class ProjectSelectedPositions

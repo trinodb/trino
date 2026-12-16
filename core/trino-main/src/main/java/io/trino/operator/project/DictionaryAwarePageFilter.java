@@ -65,8 +65,7 @@ public class DictionaryAwarePageFilter
             return activePositions;
         }
 
-        boolean fullPage = !activePositions.isList() && activePositions.getOffset() == 0 && activePositions.size() == page.getPositionCount();
-        if (!fullPage && !getInputChannels().isEagerlyLoaded(0)) {
+        if (!activePositions.isAllPositions(page.getPositionCount()) && !getInputChannels().isEagerlyLoaded(0)) {
             // For partial pages, avoid inspecting the encoding because that could load a column
             // the predicate never reads; full pages always inspect the block.
             return filter.filter(session, page, activePositions);

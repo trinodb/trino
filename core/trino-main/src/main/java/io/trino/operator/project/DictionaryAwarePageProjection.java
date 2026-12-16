@@ -125,6 +125,15 @@ public class DictionaryAwarePageProjection
     // This is not part of project, so project is small enough to be inlined into the page processor
     private Block projectDictionary(DictionaryBlock dictionaryBlock, Block outputDictionary, SelectedPositions selectedPositions)
     {
+        // Nested dictionaries need a private copy because they may rewrite the IDs in place.
+        // Only retain the backing array if at least half of it is used.
+        if (selectedPositions.isAllPositions(dictionaryBlock.getPositionCount()) &&
+                !(outputDictionary instanceof DictionaryBlock) &&
+                dictionaryBlock.getRawIdsOffset() == 0 &&
+                dictionaryBlock.getRawIds().length <= 2L * selectedPositions.size()) {
+            return createProjectedDictionaryBlock(selectedPositions.size(), outputDictionary, dictionaryBlock.getRawIds(), sourceIdFunction.apply(dictionaryBlock));
+        }
+
         int[] outputIds = filterDictionaryIds(dictionaryBlock, selectedPositions);
         if (outputDictionary instanceof DictionaryBlock nestedDictionary) {
             // The projected dictionary is itself a dictionary, so each page maps its selected ids to the values
