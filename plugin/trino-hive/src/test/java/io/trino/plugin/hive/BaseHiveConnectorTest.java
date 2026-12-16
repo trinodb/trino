@@ -175,6 +175,7 @@ import static io.trino.plugin.hive.util.HiveTypeTranslator.toHiveType;
 import static io.trino.plugin.hive.util.HiveTypeUtil.getTypeDescriptor;
 import static io.trino.plugin.hive.util.HiveUtil.columnExtraInfo;
 import static io.trino.spi.security.Identity.ofUser;
+import static io.trino.spi.security.SelectedRole.Type.NONE;
 import static io.trino.spi.security.SelectedRole.Type.ROLE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -872,7 +873,7 @@ public abstract class BaseHiveConnectorTest
                 .setCatalog(getSession().getCatalog())
                 .setSchema("test_createschema_authorization_role")
                 .setIdentity(Identity.forUser("user")
-                        .withConnectorRoles(ImmutableMap.of())
+                        .withConnectorRole("hive", new SelectedRole(NONE, Optional.empty()))
                         .build())
                 .build();
 
@@ -893,7 +894,7 @@ public abstract class BaseHiveConnectorTest
         assertUpdate(user, "CREATE TABLE test_createschema_authorization_role.test (x bigint)");
 
         // "user" without the role enabled cannot create new tables
-        assertQueryFails(userWithoutRole, "CREATE TABLE test_schema_authorization_role.test1 (x bigint)", "Access Denied: Cannot create table test_schema_authorization_role.test1");
+        assertQueryFails(userWithoutRole, "CREATE TABLE test_createschema_authorization_role.test1 (x bigint)", "Access Denied: Cannot create table test_createschema_authorization_role.test1");
 
         // another user should not be able to drop the table
         assertQueryFails(anotherUser, "DROP TABLE test_createschema_authorization_role.test", "Access Denied: Cannot drop table test_createschema_authorization_role.test");
