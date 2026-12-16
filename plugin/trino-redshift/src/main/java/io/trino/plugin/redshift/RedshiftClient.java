@@ -42,6 +42,7 @@ import io.trino.plugin.jdbc.JdbcTypeHandle;
 import io.trino.plugin.jdbc.LongWriteFunction;
 import io.trino.plugin.jdbc.ObjectReadFunction;
 import io.trino.plugin.jdbc.ObjectWriteFunction;
+import io.trino.plugin.jdbc.PredicatePushdownController;
 import io.trino.plugin.jdbc.PreparedQuery;
 import io.trino.plugin.jdbc.QueryBuilder;
 import io.trino.plugin.jdbc.RemoteTableName;
@@ -69,10 +70,10 @@ import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorTableMetadata;
-import io.trino.spi.connector.JoinCondition;
 import io.trino.spi.connector.JoinStatistics;
 import io.trino.spi.connector.JoinType;
 import io.trino.spi.expression.ConnectorExpression;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.Chars;
@@ -109,6 +110,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.function.BiFunction;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.throwIfInstanceOf;
@@ -116,6 +118,9 @@ import static com.google.common.base.Verify.verify;
 import static io.trino.plugin.jdbc.JdbcErrorCode.JDBC_ERROR;
 import static io.trino.plugin.jdbc.JdbcErrorCode.JDBC_NON_TRANSIENT_ERROR;
 import static io.trino.plugin.jdbc.JdbcJoinPushdownUtil.implementJoinCostAware;
+import static io.trino.plugin.jdbc.JdbcMetadataSessionProperties.getDomainCompactionThreshold;
+import static io.trino.plugin.jdbc.PredicatePushdownController.DISABLE_PUSHDOWN;
+import static io.trino.plugin.jdbc.PredicatePushdownController.FULL_PUSHDOWN;
 import static io.trino.plugin.jdbc.PredicatePushdownController.pushdownDiscreteValues;
 import static io.trino.plugin.jdbc.StandardColumnMappings.bigintWriteFunction;
 import static io.trino.plugin.jdbc.StandardColumnMappings.booleanColumnMapping;
@@ -225,6 +230,20 @@ public class RedshiftClient
             .toFormatter();
     private static final OffsetDateTime REDSHIFT_MIN_SUPPORTED_TIMESTAMP_TZ = OffsetDateTime.of(-4712, 1, 1, 0, 0, 0, 0, ZoneOffset.UTC);
 
+    // Redshift compares CHAR values without padding, so only equality matches Trino: push down =, <>, IN and NOT IN, keep ranges in Trino
+    private static final PredicatePushdownController CHAR_EQUALITY_PUSHDOWN = (session, domain) -> {
+        if (domain.isOnlyNull() || domain.getValues().isAll()) {
+            return FULL_PUSHDOWN.apply(session, domain);
+        }
+        // Domain#simplify can turn a discrete set into a range.
+        // A domain whose complement is discrete is rendered as NOT (v = ?) or NOT (v IN (...)), so it only needs equality.
+        ValueSet values = domain.simplify(getDomainCompactionThreshold(session)).getValues();
+        if (values.isDiscreteSet() || values.complement().isDiscreteSet()) {
+            return FULL_PUSHDOWN.apply(session, domain);
+        }
+        return DISABLE_PUSHDOWN.apply(session, domain);
+    };
+
     private final ProjectFunctionRewriter<JdbcExpression, ParameterizedExpression> projectFunctionRewriter;
     private final AggregateFunctionRewriter<JdbcExpression, ?> aggregateFunctionRewriter;
     private final boolean statisticsEnabled;
@@ -246,10 +265,14 @@ public class RedshiftClient
         connectorExpressionRewriter = JdbcConnectorExpressionRewriterBuilder.newBuilder()
                 .addStandardRules(this::quoted)
                 .add(new RewriteComparison(ImmutableSet.of(ComparisonOperator.EQUAL, ComparisonOperator.NOT_EQUAL)))
-                .map("$less_than(left, right)").to("left < right")
-                .map("$less_than_or_equal(left, right)").to("left <= right")
-                .map("$greater_than(left, right)").to("left > right")
-                .map("$greater_than_or_equal(left, right)").to("left >= right")
+                // Redshift compares CHAR values without padding, so CHAR ordering differs from Trino.
+                // The list holds every type that toColumnMapping produces except char. Add new type mappings here too,
+                // or ordering comparisons on them are not pushed down.
+                .withTypeClass("ordered_type", ImmutableSet.of("boolean", "smallint", "integer", "bigint", "real", "double", "decimal", "varchar", "varbinary", "date", "time", "timestamp", TimestampWithTimeZoneType.NAME))
+                .map("$less_than(left: ordered_type, right: ordered_type)").to("left < right")
+                .map("$less_than_or_equal(left: ordered_type, right: ordered_type)").to("left <= right")
+                .map("$greater_than(left: ordered_type, right: ordered_type)").to("left > right")
+                .map("$greater_than_or_equal(left: ordered_type, right: ordered_type)").to("left >= right")
                 .build();
 
         this.projectFunctionRewriter = new ProjectFunctionRewriter<>(
@@ -366,6 +389,10 @@ public class RedshiftClient
     @Override
     public Optional<JdbcExpression> implementAggregation(ConnectorSession session, AggregateFunction aggregate, Map<String, ColumnHandle> assignments)
     {
+        // Redshift compares CHAR values without padding, so CHAR min and max differ from Trino
+        if ((aggregate.getFunctionName().equals("min") || aggregate.getFunctionName().equals("max")) && aggregate.getOutputType() instanceof CharType) {
+            return Optional.empty();
+        }
         return aggregateFunctionRewriter.rewrite(session, aggregate, assignments);
     }
 
@@ -430,7 +457,14 @@ public class RedshiftClient
     @Override
     protected boolean isSupportedJoinCondition(ConnectorSession session, JdbcJoinCondition joinCondition)
     {
-        return joinCondition.getOperator() != JoinCondition.Operator.IDENTICAL;
+        return switch (joinCondition.getOperator()) {
+            case EQUAL, NOT_EQUAL -> true;
+            // Redshift compares CHAR values without padding, so CHAR ordering differs from Trino
+            case LESS_THAN, LESS_THAN_OR_EQUAL, GREATER_THAN, GREATER_THAN_OR_EQUAL -> Stream.of(joinCondition.getLeftColumn(), joinCondition.getRightColumn())
+                    .map(JdbcColumnHandle::getColumnType)
+                    .noneMatch(CharType.class::isInstance);
+            case IDENTICAL -> false;
+        };
     }
 
     @Override
@@ -667,7 +701,8 @@ public class RedshiftClient
                 yield Optional.of(ColumnMapping.sliceMapping(
                         charType,
                         charReadFunction(charType),
-                        RedshiftClient::writeChar));
+                        RedshiftClient::writeChar,
+                        CHAR_EQUALITY_PUSHDOWN));
             }
 
             case Types.VARCHAR -> {
