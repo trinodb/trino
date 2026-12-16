@@ -23,7 +23,7 @@ class TestOracleCastPushdown
     protected QueryRunner createQueryRunner()
             throws Exception
     {
-        oracleServer = closeAfterClass(new TestingOracleServer());
+        oracleServer = closeAfterClass(TestingOracleServer.createShared());
         return OracleQueryRunner.builder(oracleServer)
                 .addConnectorProperties(ImmutableMap.<String, String>builder()
                         .put("jdbc-types-mapped-to-varchar", "interval year(2) to month, timestamp(6) with local time zone")
