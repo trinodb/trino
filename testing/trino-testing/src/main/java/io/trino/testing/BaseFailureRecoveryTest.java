@@ -318,7 +318,11 @@ public abstract class BaseFailureRecoveryTest
         if (getRetryPolicy() == RetryPolicy.QUERY) {
             testSelect("EXPLAIN ANALYZE SELECT orderkey FROM orders ORDER BY orderkey");
         }
+    }
 
+    @Test
+    protected void testExplainAnalyzeInsert()
+    {
         testTableModification(
                 Optional.of("CREATE TABLE <table> AS SELECT * FROM orders WITH NO DATA"),
                 "EXPLAIN ANALYZE INSERT INTO <table> SELECT * FROM orders",
