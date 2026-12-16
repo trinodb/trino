@@ -57,6 +57,9 @@ import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.format.ColumnOrder;
+import org.apache.parquet.format.FileMetaData;
+import org.apache.parquet.format.TypeDefinedOrder;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.io.LocalOutputFile;
@@ -87,10 +90,13 @@ import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.parquet.ParquetMetadataConverter.isMinMaxStatsSupported;
 import static io.trino.parquet.ParquetTestUtils.createArrayBlock;
 import static io.trino.parquet.ParquetTestUtils.createParquetReader;
+import static io.trino.parquet.ParquetTestUtils.createRowBlock;
 import static io.trino.parquet.ParquetTestUtils.generateInputPages;
 import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
 import static io.trino.parquet.ParquetTypeUtils.constructField;
@@ -1244,6 +1250,54 @@ public class TestParquetReader
         assertReadValues(file.toFile(), ImmutableList.of("nested"), rowType(field("payload", JSON)), values.stream()
                 .map(value -> singletonList(value))
                 .collect(toImmutableList()));
+    }
+
+    @Test
+    void testStatisticsWithUnknownColumnOrderAreIgnored()
+            throws Exception
+    {
+        // column_orders in the footers is set to an order that Trino does not know, and the min/max values do not match the data in type-defined order
+        TupleDomain<String> predicate = TupleDomain.withColumnDomains(ImmutableMap.of("c", Domain.create(ValueSet.ofRanges(Range.lessThan(INTEGER, 50L)), false)));
+
+        // min/max only in the row group statistics
+        assertThat(readRowCount("unknown_column_order/row_group_statistics.parquet", predicate)).isEqualTo(101);
+        // min/max only in the page index
+        assertThat(readRowCount("unknown_column_order/page_index.parquet", predicate)).isEqualTo(1000);
+    }
+
+    private static long readRowCount(String resourceName, TupleDomain<String> predicate)
+            throws Exception
+    {
+        File file = new File(Resources.getResource(resourceName).toURI());
+        ParquetMetadata parquetMetadata = MetadataReader.readFooter(new FileParquetDataSource(file, ParquetReaderOptions.defaultOptions()), Optional.empty());
+        return readAllPages(file, parquetMetadata, ImmutableList.of(INTEGER), ImmutableList.of("c"), predicate).rows();
+    }
+
+    @Test
+    void testUnknownColumnOrderOfNestedColumn()
+            throws IOException
+    {
+        // column_orders has one entry per leaf column
+        ParquetDataSource dataSource = new TestingParquetDataSource(
+                writeParquetFile(
+                        ParquetWriterOptions.builder().build(),
+                        ImmutableList.of(BIGINT, rowType(field("a", BIGINT), field("b", BIGINT), field("c", BIGINT), field("d", BIGINT))),
+                        ImmutableList.of("columnA", "columnB"),
+                        ImmutableList.of(new Page(sequentialBigints(100), createRowBlock(Optional.empty(), 100)))),
+                ParquetReaderOptions.defaultOptions());
+        FileMetaData footer = MetadataReader.readFooter(dataSource, Optional.empty()).getParquetMetadata();
+        ColumnOrder typeDefined = ColumnOrder.TYPE_ORDER(new TypeDefinedOrder());
+        // An order that the Thrift definition does not know is read as an empty union
+        ColumnOrder unknown = new ColumnOrder();
+        footer.setColumn_orders(ImmutableList.of(typeDefined, typeDefined, unknown, typeDefined, typeDefined));
+
+        ParquetMetadata parquetMetadata = new ParquetMetadata(footer, dataSource.getId(), Optional.empty());
+        assertThat(parquetMetadata.getFileMetaData().getSchema().getColumns())
+                .extracting(column -> isMinMaxStatsSupported(column.getPrimitiveType()))
+                .containsExactly(true, true, false, true, true);
+        assertThat(getOnlyElement(parquetMetadata.getBlocks()).columns())
+                .extracting(column -> isMinMaxStatsSupported(column.getPrimitiveType()))
+                .containsExactly(true, true, false, true, true);
     }
 
     @Test
