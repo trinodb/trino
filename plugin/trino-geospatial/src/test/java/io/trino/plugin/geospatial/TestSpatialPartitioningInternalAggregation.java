@@ -150,6 +150,24 @@ public class TestSpatialPartitioningInternalAggregation
         assertThat(groupedAggregate(function, nanGeometries, 2)).isNull();
     }
 
+    @Test
+    public void testPositiveInfinityOnlyAxis()
+    {
+        QueryRunner runner = new StandaloneQueryRunner(testSessionBuilder().build());
+        runner.installPlugin(new GeoPlugin());
+
+        TestingAggregationFunction function = new TestingFunctionResolution(runner)
+                .getAggregateFunction("spatial_partitioning", fromTypes(GEOMETRY, INTEGER));
+
+        List<Point> infiniteX = ImmutableList.of(point(Double.POSITIVE_INFINITY, 0));
+        Slice expectedInfiniteX = getSpatialPartitioning(new Rectangle(Double.MAX_VALUE, 0, Double.POSITIVE_INFINITY, Math.nextUp(0.0)), infiniteX, 2);
+        assertThat(aggregate(function, infiniteX, 2)).isEqualTo(expectedInfiniteX.toStringUtf8());
+
+        List<Point> infiniteY = ImmutableList.of(point(0, Double.POSITIVE_INFINITY));
+        Slice expectedInfiniteY = getSpatialPartitioning(new Rectangle(0, Double.MAX_VALUE, Math.nextUp(0.0), Double.POSITIVE_INFINITY), infiniteY, 2);
+        assertThat(aggregate(function, infiniteY, 2)).isEqualTo(expectedInfiniteY.toStringUtf8());
+    }
+
     private String aggregate(TestingAggregationFunction function, List<? extends Geometry> geometries, int partitionCount)
     {
         Block geometryBlock = makeGeometryBlock(geometries);
