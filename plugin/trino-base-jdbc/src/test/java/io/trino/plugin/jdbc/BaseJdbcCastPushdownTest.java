@@ -19,7 +19,8 @@ import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.sql.SqlExecutor;
 import org.intellij.lang.annotations.Language;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.List;
 import java.util.Optional;
@@ -43,38 +44,43 @@ public abstract class BaseJdbcCastPushdownTest
 
     protected abstract List<InvalidCastTestCase> invalidCast();
 
-    @Test
-    public void testProjectionPushdownWithCast()
+    @ParameterizedTest
+    @MethodSource("supportedCastTypePushdown")
+    public void testProjectionWithSupportedCastPushdown(CastTestCase testCase)
     {
-        for (CastTestCase testCase : supportedCastTypePushdown()) {
-            assertThat(query("SELECT CAST(%s AS %s) FROM %s".formatted(testCase.sourceColumn(), testCase.castType(), leftTable())))
-                    .isFullyPushedDown();
-        }
-
-        for (CastTestCase testCase : unsupportedCastTypePushdown()) {
-            assertThat(query("SELECT CAST(%s AS %s) FROM %s".formatted(testCase.sourceColumn(), testCase.castType(), leftTable())))
-                    .isNotFullyPushedDown(ProjectNode.class);
-        }
+        assertThat(query("SELECT CAST(%s AS %s) FROM %s".formatted(testCase.sourceColumn(), testCase.castType(), leftTable())))
+                .isFullyPushedDown();
     }
 
-    @Test
-    public void testJoinPushdownWithCast()
+    @ParameterizedTest
+    @MethodSource("unsupportedCastTypePushdown")
+    public void testProjectionWithUnsupportedCastPushdown(CastTestCase testCase)
     {
-        for (CastTestCase testCase : supportedCastTypePushdown()) {
-            assertThat(query("SELECT l.id FROM %s l JOIN %s r ON CAST(l.%s AS %s) = r.%s".formatted(leftTable(), rightTable(), testCase.sourceColumn(), testCase.castType(), testCase.targetColumn())))
-                    .isFullyPushedDown();
-        }
-
-        for (CastTestCase testCase : unsupportedCastTypePushdown()) {
-            assertThat(query("SELECT l.id FROM %s l JOIN %s r ON CAST(l.%s AS %s) = r.%s".formatted(leftTable(), rightTable(), testCase.sourceColumn(), testCase.castType(), testCase.targetColumn())))
-                    .joinIsNotFullyPushedDown();
-        }
+        assertThat(query("SELECT CAST(%s AS %s) FROM %s".formatted(testCase.sourceColumn(), testCase.castType(), leftTable())))
+                .isNotFullyPushedDown(ProjectNode.class);
     }
 
-    @Test
-    public void testInvalidCast()
+    @ParameterizedTest
+    @MethodSource("supportedCastTypePushdown")
+    public void testJoinWithSupportedCastPushdown(CastTestCase testCase)
     {
-        assertInvalidCast(leftTable(), invalidCast());
+        assertThat(query("SELECT l.id FROM %s l JOIN %s r ON CAST(l.%s AS %s) = r.%s".formatted(leftTable(), rightTable(), testCase.sourceColumn(), testCase.castType(), testCase.targetColumn())))
+                .isFullyPushedDown();
+    }
+
+    @ParameterizedTest
+    @MethodSource("unsupportedCastTypePushdown")
+    public void testJoinWithUnsupportedCastPushdown(CastTestCase testCase)
+    {
+        assertThat(query("SELECT l.id FROM %s l JOIN %s r ON CAST(l.%s AS %s) = r.%s".formatted(leftTable(), rightTable(), testCase.sourceColumn(), testCase.castType(), testCase.targetColumn())))
+                .joinIsNotFullyPushedDown();
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidCast")
+    public void testInvalidCast(InvalidCastTestCase testCase)
+    {
+        assertInvalidCast(leftTable(), List.of(testCase));
     }
 
     protected void assertInvalidCast(String tableName, List<InvalidCastTestCase> invalidCastTestCases)

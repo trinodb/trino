@@ -49,6 +49,10 @@ final class TestRedshiftCastPushdown
                         .put("unsupported-type-handling", "CONVERT_TO_VARCHAR")
                         .put("join-pushdown.enabled", "true")
                         .put("join-pushdown.strategy", "EAGER")
+                        // Fixtures are read-only, so caching metadata avoids repeated Redshift catalog lookups
+                        .put("metadata.cache-ttl", "30m")
+                        // Cast pushdown behavior should not depend on table statistics
+                        .put("statistics.enabled", "false")
                         .buildOrThrow())
                 .build();
     }
