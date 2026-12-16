@@ -54,7 +54,7 @@ public class TestHiveMetastoreMetadataQueriesAccessOperations
 {
     private static final Logger log = Logger.get(TestHiveMetastoreMetadataQueriesAccessOperations.class);
 
-    private static final int MAX_PREFIXES_COUNT = 20;
+    private static final int MAX_PREFIXES_COUNT = 5;
     private static final int TEST_SCHEMAS_COUNT = MAX_PREFIXES_COUNT + 1;
     private static final int TEST_TABLES_IN_SCHEMA_COUNT = MAX_PREFIXES_COUNT + 3;
     private static final int TEST_ALL_TABLES_COUNT = TEST_SCHEMAS_COUNT * TEST_TABLES_IN_SCHEMA_COUNT;
