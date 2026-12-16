@@ -43,6 +43,8 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 import io.trino.sql.query.QueryAssertions;
 import io.trino.sql.tree.Extract.Field;
+import io.trino.testing.MaterializedResult;
+import io.trino.testing.MaterializedRow;
 import io.trino.type.LikeFunctions;
 import org.joda.time.DateTime;
 import org.junit.jupiter.api.AfterAll;
@@ -56,14 +58,17 @@ import java.text.DecimalFormat;
 import java.text.NumberFormat;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.BiPredicate;
 import java.util.stream.LongStream;
 
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.SystemSessionProperties.COLUMNAR_PROJECTION_ENABLED;
 import static io.trino.operator.scalar.JoniRegexpCasts.joniRegexp;
 import static io.trino.server.testing.TestingTrinoServer.SESSION_START_TIME_PROPERTY;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -278,418 +283,278 @@ public class TestExpressionCompiler
     @Test
     public void testBinaryOperatorsIntegralIntegral()
     {
+        List<String> expressions = ImmutableList.of(
+                "a = b",
+                "a <> b",
+                "a > b",
+                "a < b",
+                "a >= b",
+                "a <= b",
+                "nullif(a, b)",
+                "a IS DISTINCT FROM b",
+                "a + b",
+                "a - b",
+                "a * b",
+                "a / b",
+                "a % b",
+                "la + b",
+                "la - b",
+                "la * b",
+                "la / b",
+                "la % b");
+        List<Optional<Type>> expectedTypes = ImmutableList.of(
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(INTEGER),
+                Optional.of(BOOLEAN),
+                Optional.of(INTEGER),
+                Optional.of(INTEGER),
+                Optional.of(INTEGER),
+                Optional.of(INTEGER),
+                Optional.of(INTEGER),
+                Optional.of(BIGINT),
+                Optional.of(BIGINT),
+                Optional.of(BIGINT),
+                Optional.of(BIGINT),
+                Optional.of(BIGINT));
+        List<List<String>> inputRows = new ArrayList<>();
+        List<List<Object>> expectedRows = new ArrayList<>();
         for (Integer left : smallInts) {
+            Long longLeft = left == null ? null : left * 1000000000L;
             for (Integer right : intRights) {
-                assertThat(assertions.expression("a = b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (long) left == right);
-
-                assertThat(assertions.expression("a <> b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (long) left != right);
-
-                assertThat(assertions.expression("a > b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (long) left > right);
-
-                assertThat(assertions.expression("a < b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (long) left < right);
-
-                assertThat(assertions.expression("a >= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (long) left >= right);
-
-                assertThat(assertions.expression("a <= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (long) left <= right);
-
-                assertThat(assertions.function("nullif", toLiteral(left), toLiteral(right)))
-                        .hasType(INTEGER)
-                        .isEqualTo(nullIf(left, right));
-
-                assertThat(assertions.expression("a IS DISTINCT FROM b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo(!Objects.equals(left, right));
-
-                assertThat(assertions.expression("a + b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(INTEGER)
-                        .isEqualTo(left == null || right == null ? null : left + right);
-
-                assertThat(assertions.expression("a - b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(INTEGER)
-                        .isEqualTo(left == null || right == null ? null : left - right);
-
-                assertThat(assertions.expression("a * b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(INTEGER)
-                        .isEqualTo(left == null || right == null ? null : left * right);
-
-                assertThat(assertions.expression("a / b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(INTEGER)
-                        .isEqualTo(left == null || right == null ? null : left / right);
-
-                assertThat(assertions.expression("a % b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(INTEGER)
-                        .isEqualTo(left == null || right == null ? null : left % right);
-
-                Long longLeft = left == null ? null : left * 1000000000L;
-                assertThat(assertions.expression("a + b")
-                        .binding("a", toLiteral(longLeft))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BIGINT)
-                        .isEqualTo(longLeft == null || right == null ? null : longLeft + right);
-                assertThat(assertions.expression("a - b")
-                        .binding("a", toLiteral(longLeft))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BIGINT)
-                        .isEqualTo(longLeft == null || right == null ? null : longLeft - right);
-                assertThat(assertions.expression("a * b")
-                        .binding("a", toLiteral(longLeft))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BIGINT)
-                        .isEqualTo(longLeft == null || right == null ? null : longLeft * right);
-                assertThat(assertions.expression("a / b")
-                        .binding("a", toLiteral(longLeft))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BIGINT)
-                        .isEqualTo(longLeft == null || right == null ? null : longLeft / right);
-                assertThat(assertions.expression("a % b")
-                        .binding("a", toLiteral(longLeft))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BIGINT)
-                        .isEqualTo(longLeft == null || right == null ? null : longLeft % right);
+                inputRows.add(ImmutableList.of(toLiteral(left), toLiteral(right), toLiteral(longLeft)));
+                expectedRows.add(Arrays.asList(
+                        (left == null || right == null) ? null : (long) left == right,
+                        (left == null || right == null) ? null : (long) left != right,
+                        (left == null || right == null) ? null : (long) left > right,
+                        (left == null || right == null) ? null : (long) left < right,
+                        (left == null || right == null) ? null : (long) left >= right,
+                        (left == null || right == null) ? null : (long) left <= right,
+                        nullIf(left, right),
+                        !Objects.equals(left, right),
+                        left == null || right == null ? null : left + right,
+                        left == null || right == null ? null : left - right,
+                        left == null || right == null ? null : left * right,
+                        left == null || right == null ? null : left / right,
+                        left == null || right == null ? null : left % right,
+                        longLeft == null || right == null ? null : longLeft + right,
+                        longLeft == null || right == null ? null : longLeft - right,
+                        longLeft == null || right == null ? null : longLeft * right,
+                        longLeft == null || right == null ? null : longLeft / right,
+                        longLeft == null || right == null ? null : longLeft % right));
             }
         }
+        assertExpressions(expressions, expectedTypes, ImmutableList.of("a", "b", "la"), inputRows, expectedRows);
     }
 
     @Test
     public void testBinaryOperatorsIntegralDouble()
     {
+        List<String> expressions = ImmutableList.of(
+                "a = b",
+                "a <> b",
+                "a > b",
+                "a < b",
+                "a >= b",
+                "a <= b",
+                "nullif(a, b)",
+                "a IS DISTINCT FROM b",
+                "a + b",
+                "a - b",
+                "a * b",
+                "a / b",
+                "a % b");
+        List<Optional<Type>> expectedTypes = ImmutableList.of(
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(INTEGER),
+                Optional.of(BOOLEAN),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE));
+        List<List<String>> inputRows = new ArrayList<>();
+        List<List<Object>> expectedRows = new ArrayList<>();
         for (Integer left : intLefts) {
             for (Double right : doubleRights) {
-                assertThat(assertions.expression("a = b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (double) left == right);
-
-                assertThat(assertions.expression("a <> b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (double) left != right);
-
-                assertThat(assertions.expression("a > b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (double) left > right);
-
-                assertThat(assertions.expression("a < b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (double) left < right);
-
-                assertThat(assertions.expression("a >= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (double) left >= right);
-
-                assertThat(assertions.expression("a <= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (double) left <= right);
-
-                assertThat(assertions.expression("nullif(a, b)")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(INTEGER)
-                        .isEqualTo(nullIf(left, right));
-
-                assertThat(assertions.expression("a IS DISTINCT FROM b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo(!Objects.equals(left == null ? null : left.doubleValue(), right));
-
-                assertThat(assertions.expression("a + b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left + right);
-
-                assertThat(assertions.expression("a - b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left - right);
-
-                assertThat(assertions.expression("a * b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left * right);
-
-                assertThat(assertions.expression("a / b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left / right);
-
-                assertThat(assertions.expression("a % b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left % right);
+                inputRows.add(ImmutableList.of(toLiteral(left), toLiteral(right)));
+                expectedRows.add(Arrays.asList(
+                        (left == null || right == null) ? null : (double) left == right,
+                        (left == null || right == null) ? null : (double) left != right,
+                        (left == null || right == null) ? null : (double) left > right,
+                        (left == null || right == null) ? null : (double) left < right,
+                        (left == null || right == null) ? null : (double) left >= right,
+                        (left == null || right == null) ? null : (double) left <= right,
+                        nullIf(left, right),
+                        !Objects.equals(left == null ? null : left.doubleValue(), right),
+                        left == null || right == null ? null : left + right,
+                        left == null || right == null ? null : left - right,
+                        left == null || right == null ? null : left * right,
+                        left == null || right == null ? null : left / right,
+                        left == null || right == null ? null : left % right));
             }
         }
+        assertExpressions(expressions, expectedTypes, ImmutableList.of("a", "b"), inputRows, expectedRows);
     }
 
     @Test
     public void testBinaryOperatorsDoubleIntegral()
     {
+        List<String> expressions = ImmutableList.of(
+                "a = b",
+                "a <> b",
+                "a > b",
+                "a < b",
+                "a >= b",
+                "a <= b",
+                "nullif(a, b)",
+                "a IS DISTINCT FROM b",
+                "a + b",
+                "a - b",
+                "a * b",
+                "a / b",
+                "a % b");
+        List<Optional<Type>> expectedTypes = ImmutableList.of(
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(DOUBLE),
+                Optional.of(BOOLEAN),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE));
+        List<List<String>> inputRows = new ArrayList<>();
+        List<List<Object>> expectedRows = new ArrayList<>();
         for (Double left : doubleLefts) {
             for (Integer right : intRights) {
-                assertThat(assertions.expression("a = b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left == (double) right);
-
-                assertThat(assertions.expression("a <> b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left != (double) right);
-
-                assertThat(assertions.expression("a > b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left > (double) right);
-
-                assertThat(assertions.expression("a < b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left < (double) right);
-
-                assertThat(assertions.expression("a >= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left >= (double) right);
-
-                assertThat(assertions.expression("a <= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left <= (double) right);
-
-                assertThat(assertions.function("nullif", toLiteral(left), toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(nullIf(left, right));
-
-                assertThat(assertions.expression("a IS DISTINCT FROM b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .isEqualTo(!Objects.equals(left, right == null ? null : right.doubleValue()));
-
-                assertThat(assertions.expression("a + b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left + right);
-
-                assertThat(assertions.expression("a - b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left - right);
-
-                assertThat(assertions.expression("a * b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left * right);
-
-                assertThat(assertions.expression("a / b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left / right);
-
-                assertThat(assertions.expression("a % b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left % right);
+                inputRows.add(ImmutableList.of(toLiteral(left), toLiteral(right)));
+                expectedRows.add(Arrays.asList(
+                        (left == null || right == null) ? null : left == (double) right,
+                        (left == null || right == null) ? null : left != (double) right,
+                        (left == null || right == null) ? null : left > (double) right,
+                        (left == null || right == null) ? null : left < (double) right,
+                        (left == null || right == null) ? null : left >= (double) right,
+                        (left == null || right == null) ? null : left <= (double) right,
+                        nullIf(left, right),
+                        !Objects.equals(left, right == null ? null : right.doubleValue()),
+                        left == null || right == null ? null : left + right,
+                        left == null || right == null ? null : left - right,
+                        left == null || right == null ? null : left * right,
+                        left == null || right == null ? null : left / right,
+                        left == null || right == null ? null : left % right));
             }
         }
+        assertExpressions(expressions, expectedTypes, ImmutableList.of("a", "b"), inputRows, expectedRows);
     }
 
     @Test
     public void testBinaryOperatorsDoubleDouble()
     {
+        List<String> expressions = ImmutableList.of(
+                "a = b",
+                "a <> b",
+                "a > b",
+                "a < b",
+                "a >= b",
+                "a <= b",
+                "nullif(a, b)",
+                "a IS DISTINCT FROM b",
+                "a + b",
+                "a - b",
+                "a * b",
+                "a / b",
+                "a % b");
+        List<Optional<Type>> expectedTypes = ImmutableList.of(
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(DOUBLE),
+                Optional.of(BOOLEAN),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE));
+        List<List<String>> inputRows = new ArrayList<>();
+        List<List<Object>> expectedRows = new ArrayList<>();
         for (Double left : doubleLefts) {
             for (Double right : doubleRights) {
-                assertThat(assertions.expression("a = b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (double) left == right);
-
-                assertThat(assertions.expression("a <> b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (double) left != right);
-
-                assertThat(assertions.expression("a > b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (double) left > right);
-
-                assertThat(assertions.expression("a < b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (double) left < right);
-
-                assertThat(assertions.expression("a >= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (double) left >= right);
-
-                assertThat(assertions.expression("a <= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : (double) left <= right);
-
-                assertThat(assertions.function("nullif", toLiteral(left), toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(nullIf(left, right));
-
-                assertThat(assertions.expression("a IS DISTINCT FROM b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo(!Objects.equals(left, right));
-
-                assertThat(assertions.expression("a + b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left + right);
-
-                assertThat(assertions.expression("a - b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left - right);
-
-                assertThat(assertions.expression("a * b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left * right);
-                assertThat(assertions.expression("a / b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left / right);
-                assertThat(assertions.expression("a % b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left % right);
+                inputRows.add(ImmutableList.of(toLiteral(left), toLiteral(right)));
+                expectedRows.add(Arrays.asList(
+                        (left == null || right == null) ? null : (double) left == right,
+                        (left == null || right == null) ? null : (double) left != right,
+                        (left == null || right == null) ? null : (double) left > right,
+                        (left == null || right == null) ? null : (double) left < right,
+                        (left == null || right == null) ? null : (double) left >= right,
+                        (left == null || right == null) ? null : (double) left <= right,
+                        nullIf(left, right),
+                        !Objects.equals(left, right),
+                        left == null || right == null ? null : left + right,
+                        left == null || right == null ? null : left - right,
+                        left == null || right == null ? null : left * right,
+                        left == null || right == null ? null : left / right,
+                        left == null || right == null ? null : left % right));
             }
         }
+        assertExpressions(expressions, expectedTypes, ImmutableList.of("a", "b"), inputRows, expectedRows);
     }
 
     @Test
     @SuppressWarnings("BigDecimalEquals") // it is intentional to compare BigDecimals with equals
     public void testBinaryOperatorsDecimalBigint()
     {
+        List<String> expressions = ImmutableList.of(
+                "a = b",
+                "a <> b",
+                "a > b",
+                "a < b",
+                "a >= b",
+                "a <= b",
+                "nullif(a, b)",
+                "a IS DISTINCT FROM b");
+        List<Optional<Type>> expectedTypes = ImmutableList.of(
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.empty(),
+                Optional.of(BOOLEAN));
+        // arithmetic operators are already tested in TestDecimalOperators
         for (BigDecimal left : decimalLefts) {
+            List<List<String>> inputRows = new ArrayList<>();
+            List<List<Object>> expectedRows = new ArrayList<>();
             for (Long right : longRights) {
-                assertThat(assertions.expression("a = b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.equals(new BigDecimal(right)));
-
-                assertThat(assertions.expression("a <> b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : !left.equals(new BigDecimal(right)));
-
-                assertThat(assertions.expression("a > b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.compareTo(new BigDecimal(right)) > 0);
-
-                assertThat(assertions.expression("a < b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.compareTo(new BigDecimal(right)) < 0);
-
-                assertThat(assertions.expression("a >= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.compareTo(new BigDecimal(right)) >= 0);
-
-                assertThat(assertions.expression("a <= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.compareTo(new BigDecimal(right)) <= 0);
-
-                assertThat(assertions.function("nullif", toLiteral(left), toLiteral(right)))
-                        .isEqualTo(toSqlDecimal(BigDecimal.class.cast(nullIf(left, right))));
-
-                assertThat(assertions.expression("a IS DISTINCT FROM b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo(!Objects.equals(left, right == null ? null : new BigDecimal(right)));
-
-                // arithmetic operators are already tested in TestDecimalOperators
+                inputRows.add(ImmutableList.of(toLiteral(left), toLiteral(right)));
+                expectedRows.add(Arrays.asList(
+                        (left == null || right == null) ? null : left.equals(new BigDecimal(right)),
+                        (left == null || right == null) ? null : !left.equals(new BigDecimal(right)),
+                        (left == null || right == null) ? null : left.compareTo(new BigDecimal(right)) > 0,
+                        (left == null || right == null) ? null : left.compareTo(new BigDecimal(right)) < 0,
+                        (left == null || right == null) ? null : left.compareTo(new BigDecimal(right)) >= 0,
+                        (left == null || right == null) ? null : left.compareTo(new BigDecimal(right)) <= 0,
+                        toSqlDecimal(BigDecimal.class.cast(nullIf(left, right))),
+                        !Objects.equals(left, right == null ? null : new BigDecimal(right))));
             }
+            assertExpressions(expressions, expectedTypes, ImmutableList.of("a", "b"), inputRows, expectedRows);
         }
     }
 
@@ -697,56 +562,41 @@ public class TestExpressionCompiler
     @SuppressWarnings("BigDecimalEquals") // it is intentional to compare BigDecimals with equals
     public void testBinaryOperatorsBigintDecimal()
     {
-        for (Long left : longLefts) {
-            for (BigDecimal right : decimalRights) {
-                assertThat(assertions.expression("a = b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : new BigDecimal(left).equals(right));
-
-                assertThat(assertions.expression("a <> b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : !new BigDecimal(left).equals(right));
-
-                assertThat(assertions.expression("a > b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : new BigDecimal(left).compareTo(right) > 0);
-
-                assertThat(assertions.expression("a < b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : new BigDecimal(left).compareTo(right) < 0);
-
-                assertThat(assertions.expression("a >= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : new BigDecimal(left).compareTo(right) >= 0);
-
-                assertThat(assertions.expression("a <= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : new BigDecimal(left).compareTo(right) <= 0);
-
-                assertThat(assertions.function("nullif", toLiteral(left), toLiteral(right)))
-                        .hasType(BIGINT)
-                        .isEqualTo(left);
-
-                assertThat(assertions.expression("a IS DISTINCT FROM b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo(!Objects.equals(left == null ? null : new BigDecimal(left), right));
-
-                // arithmetic operators are already tested in TestDecimalOperators
+        List<String> expressions = ImmutableList.of(
+                "a = b",
+                "a <> b",
+                "a > b",
+                "a < b",
+                "a >= b",
+                "a <= b",
+                "nullif(a, b)",
+                "a IS DISTINCT FROM b");
+        List<Optional<Type>> expectedTypes = ImmutableList.of(
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BIGINT),
+                Optional.of(BOOLEAN));
+        // arithmetic operators are already tested in TestDecimalOperators
+        for (BigDecimal right : decimalRights) {
+            List<List<String>> inputRows = new ArrayList<>();
+            List<List<Object>> expectedRows = new ArrayList<>();
+            for (Long left : longLefts) {
+                inputRows.add(ImmutableList.of(toLiteral(left), toLiteral(right)));
+                expectedRows.add(Arrays.asList(
+                        (left == null || right == null) ? null : new BigDecimal(left).equals(right),
+                        (left == null || right == null) ? null : !new BigDecimal(left).equals(right),
+                        (left == null || right == null) ? null : new BigDecimal(left).compareTo(right) > 0,
+                        (left == null || right == null) ? null : new BigDecimal(left).compareTo(right) < 0,
+                        (left == null || right == null) ? null : new BigDecimal(left).compareTo(right) >= 0,
+                        (left == null || right == null) ? null : new BigDecimal(left).compareTo(right) <= 0,
+                        left,
+                        !Objects.equals(left == null ? null : new BigDecimal(left), right)));
             }
+            assertExpressions(expressions, expectedTypes, ImmutableList.of("a", "b"), inputRows, expectedRows);
         }
     }
 
@@ -754,55 +604,41 @@ public class TestExpressionCompiler
     @SuppressWarnings("BigDecimalEquals") // it is intentional to compare BigDecimals with equals
     public void testBinaryOperatorsDecimalInteger()
     {
+        List<String> expressions = ImmutableList.of(
+                "a = b",
+                "a <> b",
+                "a > b",
+                "a < b",
+                "a >= b",
+                "a <= b",
+                "nullif(a, b)",
+                "a IS DISTINCT FROM b");
+        List<Optional<Type>> expectedTypes = ImmutableList.of(
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.empty(),
+                Optional.of(BOOLEAN));
+        // arithmetic operators are already tested in TestDecimalOperators
         for (BigDecimal left : decimalLefts) {
+            List<List<String>> inputRows = new ArrayList<>();
+            List<List<Object>> expectedRows = new ArrayList<>();
             for (Integer right : intRights) {
-                assertThat(assertions.expression("a = b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.equals(new BigDecimal(right)));
-
-                assertThat(assertions.expression("a <> b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : !left.equals(new BigDecimal(right)));
-
-                assertThat(assertions.expression("a > b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.compareTo(new BigDecimal(right)) > 0);
-
-                assertThat(assertions.expression("a < b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.compareTo(new BigDecimal(right)) < 0);
-
-                assertThat(assertions.expression("a >= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.compareTo(new BigDecimal(right)) >= 0);
-
-                assertThat(assertions.expression("a <= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.compareTo(new BigDecimal(right)) <= 0);
-
-                assertThat(assertions.function("nullif", toLiteral(left), toLiteral(right)))
-                        .isEqualTo(toSqlDecimal(BigDecimal.class.cast(nullIf(left, right))));
-
-                assertThat(assertions.expression("a IS DISTINCT FROM b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo(!Objects.equals(left, right == null ? null : new BigDecimal(right)));
-
-                // arithmetic operators are already tested in TestDecimalOperators
+                inputRows.add(ImmutableList.of(toLiteral(left), toLiteral(right)));
+                expectedRows.add(Arrays.asList(
+                        (left == null || right == null) ? null : left.equals(new BigDecimal(right)),
+                        (left == null || right == null) ? null : !left.equals(new BigDecimal(right)),
+                        (left == null || right == null) ? null : left.compareTo(new BigDecimal(right)) > 0,
+                        (left == null || right == null) ? null : left.compareTo(new BigDecimal(right)) < 0,
+                        (left == null || right == null) ? null : left.compareTo(new BigDecimal(right)) >= 0,
+                        (left == null || right == null) ? null : left.compareTo(new BigDecimal(right)) <= 0,
+                        toSqlDecimal(BigDecimal.class.cast(nullIf(left, right))),
+                        !Objects.equals(left, right == null ? null : new BigDecimal(right))));
             }
+            assertExpressions(expressions, expectedTypes, ImmutableList.of("a", "b"), inputRows, expectedRows);
         }
     }
 
@@ -810,283 +646,194 @@ public class TestExpressionCompiler
     @SuppressWarnings("BigDecimalEquals") // it is intentional to compare BigDecimals with equals
     public void testBinaryOperatorsIntegerDecimal()
     {
-        for (Integer left : intLefts) {
-            for (BigDecimal right : decimalRights) {
-                assertThat(assertions.expression("a = b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : new BigDecimal(left).equals(right));
-
-                assertThat(assertions.expression("a <> b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : !new BigDecimal(left).equals(right));
-
-                assertThat(assertions.expression("a > b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : new BigDecimal(left).compareTo(right) > 0);
-
-                assertThat(assertions.expression("a < b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : new BigDecimal(left).compareTo(right) < 0);
-
-                assertThat(assertions.expression("a >= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : new BigDecimal(left).compareTo(right) >= 0);
-
-                assertThat(assertions.expression("a <= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : new BigDecimal(left).compareTo(right) <= 0);
-
-                assertThat(assertions.function("nullif", toLiteral(left), toLiteral(right)))
-                        .hasType(INTEGER)
-                        .isEqualTo(left);
-
-                assertThat(assertions.expression("a IS DISTINCT FROM b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo(!Objects.equals(left == null ? null : new BigDecimal(left), right));
-
-                // arithmetic operators are already tested in TestDecimalOperators
+        List<String> expressions = ImmutableList.of(
+                "a = b",
+                "a <> b",
+                "a > b",
+                "a < b",
+                "a >= b",
+                "a <= b",
+                "nullif(a, b)",
+                "a IS DISTINCT FROM b");
+        List<Optional<Type>> expectedTypes = ImmutableList.of(
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(INTEGER),
+                Optional.of(BOOLEAN));
+        // arithmetic operators are already tested in TestDecimalOperators
+        for (BigDecimal right : decimalRights) {
+            List<List<String>> inputRows = new ArrayList<>();
+            List<List<Object>> expectedRows = new ArrayList<>();
+            for (Integer left : intLefts) {
+                inputRows.add(ImmutableList.of(toLiteral(left), toLiteral(right)));
+                expectedRows.add(Arrays.asList(
+                        (left == null || right == null) ? null : new BigDecimal(left).equals(right),
+                        (left == null || right == null) ? null : !new BigDecimal(left).equals(right),
+                        (left == null || right == null) ? null : new BigDecimal(left).compareTo(right) > 0,
+                        (left == null || right == null) ? null : new BigDecimal(left).compareTo(right) < 0,
+                        (left == null || right == null) ? null : new BigDecimal(left).compareTo(right) >= 0,
+                        (left == null || right == null) ? null : new BigDecimal(left).compareTo(right) <= 0,
+                        left,
+                        !Objects.equals(left == null ? null : new BigDecimal(left), right)));
             }
+            assertExpressions(expressions, expectedTypes, ImmutableList.of("a", "b"), inputRows, expectedRows);
         }
     }
 
     @Test
     public void testBinaryOperatorsDecimalDouble()
     {
+        List<String> expressions = ImmutableList.of(
+                "a = b",
+                "a <> b",
+                "a > b",
+                "a < b",
+                "a >= b",
+                "a <= b",
+                "nullif(a, b)",
+                "a IS DISTINCT FROM b",
+                "a + b",
+                "a - b",
+                "a * b",
+                "a / b",
+                "a % b");
+        List<Optional<Type>> expectedTypes = ImmutableList.of(
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.empty(),
+                Optional.of(BOOLEAN),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE));
         for (BigDecimal left : decimalLefts) {
+            List<List<String>> inputRows = new ArrayList<>();
+            List<List<Object>> expectedRows = new ArrayList<>();
             for (Double right : doubleRights) {
-                assertThat(assertions.expression("a = b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.doubleValue() == right);
-
-                assertThat(assertions.expression("a <> b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.doubleValue() != right);
-
-                assertThat(assertions.expression("a > b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.doubleValue() > right);
-
-                assertThat(assertions.expression("a < b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.doubleValue() < right);
-
-                assertThat(assertions.expression("a >= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.doubleValue() >= right);
-
-                assertThat(assertions.expression("a <= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.doubleValue() <= right);
-
-                assertThat(assertions.function("nullif", toLiteral(left), toLiteral(right)))
-                        .isEqualTo(toSqlDecimal(BigDecimal.class.cast(nullIf(left, right))));
-
-                assertThat(assertions.expression("a IS DISTINCT FROM b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo(!Objects.equals(left == null ? null : left.doubleValue(), right));
-
-                assertThat(assertions.expression("a + b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left.doubleValue() + right);
-
-                assertThat(assertions.expression("a - b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left.doubleValue() - right);
-
-                assertThat(assertions.expression("a * b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left.doubleValue() * right);
-
-                assertThat(assertions.expression("a / b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left.doubleValue() / right);
-
-                assertThat(assertions.expression("a % b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left.doubleValue() % right);
+                inputRows.add(ImmutableList.of(toLiteral(left), toLiteral(right)));
+                expectedRows.add(Arrays.asList(
+                        (left == null || right == null) ? null : left.doubleValue() == right,
+                        (left == null || right == null) ? null : left.doubleValue() != right,
+                        (left == null || right == null) ? null : left.doubleValue() > right,
+                        (left == null || right == null) ? null : left.doubleValue() < right,
+                        (left == null || right == null) ? null : left.doubleValue() >= right,
+                        (left == null || right == null) ? null : left.doubleValue() <= right,
+                        toSqlDecimal(BigDecimal.class.cast(nullIf(left, right))),
+                        !Objects.equals(left == null ? null : left.doubleValue(), right),
+                        left == null || right == null ? null : left.doubleValue() + right,
+                        left == null || right == null ? null : left.doubleValue() - right,
+                        left == null || right == null ? null : left.doubleValue() * right,
+                        left == null || right == null ? null : left.doubleValue() / right,
+                        left == null || right == null ? null : left.doubleValue() % right));
             }
+            assertExpressions(expressions, expectedTypes, ImmutableList.of("a", "b"), inputRows, expectedRows);
         }
     }
 
     @Test
     public void testBinaryOperatorsDoubleDecimal()
     {
-        for (Double left : doubleLefts) {
-            for (BigDecimal right : decimalRights) {
-                assertThat(assertions.expression("a = b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left == right.doubleValue());
-
-                assertThat(assertions.expression("a <> b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left != right.doubleValue());
-
-                assertThat(assertions.expression("a > b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left > right.doubleValue());
-
-                assertThat(assertions.expression("a < b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left < right.doubleValue());
-
-                assertThat(assertions.expression("a >= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left >= right.doubleValue());
-
-                assertThat(assertions.expression("a <= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left <= right.doubleValue());
-
-                assertThat(assertions.function("nullif", toLiteral(left), toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(nullIf(left, right));
-
-                assertThat(assertions.expression("a IS DISTINCT FROM b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo(!Objects.equals(left, right == null ? null : right.doubleValue()));
-
-                assertThat(assertions.expression("a + b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left + right.doubleValue());
-
-                assertThat(assertions.expression("a - b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left - right.doubleValue());
-
-                assertThat(assertions.expression("a * b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left * right.doubleValue());
-
-                assertThat(assertions.expression("a / b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left / right.doubleValue());
-
-                assertThat(assertions.expression("a % b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(DOUBLE)
-                        .isEqualTo(left == null || right == null ? null : left % right.doubleValue());
+        List<String> expressions = ImmutableList.of(
+                "a = b",
+                "a <> b",
+                "a > b",
+                "a < b",
+                "a >= b",
+                "a <= b",
+                "nullif(a, b)",
+                "a IS DISTINCT FROM b",
+                "a + b",
+                "a - b",
+                "a * b",
+                "a / b",
+                "a % b");
+        List<Optional<Type>> expectedTypes = ImmutableList.of(
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(DOUBLE),
+                Optional.of(BOOLEAN),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE),
+                Optional.of(DOUBLE));
+        for (BigDecimal right : decimalRights) {
+            List<List<String>> inputRows = new ArrayList<>();
+            List<List<Object>> expectedRows = new ArrayList<>();
+            for (Double left : doubleLefts) {
+                inputRows.add(ImmutableList.of(toLiteral(left), toLiteral(right)));
+                expectedRows.add(Arrays.asList(
+                        (left == null || right == null) ? null : left == right.doubleValue(),
+                        (left == null || right == null) ? null : left != right.doubleValue(),
+                        (left == null || right == null) ? null : left > right.doubleValue(),
+                        (left == null || right == null) ? null : left < right.doubleValue(),
+                        (left == null || right == null) ? null : left >= right.doubleValue(),
+                        (left == null || right == null) ? null : left <= right.doubleValue(),
+                        nullIf(left, right),
+                        !Objects.equals(left, right == null ? null : right.doubleValue()),
+                        left == null || right == null ? null : left + right.doubleValue(),
+                        left == null || right == null ? null : left - right.doubleValue(),
+                        left == null || right == null ? null : left * right.doubleValue(),
+                        left == null || right == null ? null : left / right.doubleValue(),
+                        left == null || right == null ? null : left % right.doubleValue()));
             }
+            assertExpressions(expressions, expectedTypes, ImmutableList.of("a", "b"), inputRows, expectedRows);
         }
     }
 
     @Test
     public void testBinaryOperatorsString()
     {
+        List<String> expressions = ImmutableList.of(
+                "a = b",
+                "a <> b",
+                "a > b",
+                "a < b",
+                "a >= b",
+                "a <= b",
+                "a || b",
+                "a IS DISTINCT FROM b",
+                "nullif(a, b)");
         for (String left : stringLefts) {
+            List<Optional<Type>> expectedTypes = ImmutableList.of(
+                    Optional.of(BOOLEAN),
+                    Optional.of(BOOLEAN),
+                    Optional.of(BOOLEAN),
+                    Optional.of(BOOLEAN),
+                    Optional.of(BOOLEAN),
+                    Optional.of(BOOLEAN),
+                    Optional.of(VARCHAR),
+                    Optional.of(BOOLEAN),
+                    Optional.of(varcharType(left)));
+            List<List<String>> inputRows = new ArrayList<>();
+            List<List<Object>> expectedRows = new ArrayList<>();
             for (String right : stringRights) {
-                assertThat(assertions.expression("a = b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.equals(right));
-
-                assertThat(assertions.expression("a <> b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : !left.equals(right));
-
-                assertThat(assertions.expression("a > b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.compareTo(right) > 0);
-
-                assertThat(assertions.expression("a < b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.compareTo(right) < 0);
-
-                assertThat(assertions.expression("a >= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.compareTo(right) >= 0);
-
-                assertThat(assertions.expression("a <= b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo((left == null || right == null) ? null : left.compareTo(right) <= 0);
-
-                assertThat(assertions.expression("a || b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(VARCHAR)
-                        .isEqualTo(left == null || right == null ? null : left + right);
-
-                assertThat(assertions.expression("a IS DISTINCT FROM b")
-                        .binding("a", toLiteral(left))
-                        .binding("b", toLiteral(right)))
-                        .hasType(BOOLEAN)
-                        .isEqualTo(!Objects.equals(left, right));
-
-                assertThat(assertions.function("nullif", toLiteral(left), toLiteral(right)))
-                        .hasType(varcharType(left))
-                        .isEqualTo(nullIf(left, right));
+                inputRows.add(ImmutableList.of(toLiteral(left), toLiteral(right)));
+                expectedRows.add(Arrays.asList(
+                        (left == null || right == null) ? null : left.equals(right),
+                        (left == null || right == null) ? null : !left.equals(right),
+                        (left == null || right == null) ? null : left.compareTo(right) > 0,
+                        (left == null || right == null) ? null : left.compareTo(right) < 0,
+                        (left == null || right == null) ? null : left.compareTo(right) >= 0,
+                        (left == null || right == null) ? null : left.compareTo(right) <= 0,
+                        left == null || right == null ? null : left + right,
+                        !Objects.equals(left, right),
+                        nullIf(left, right)));
             }
+            assertExpressions(expressions, expectedTypes, ImmutableList.of("a", "b"), inputRows, expectedRows);
         }
     }
 
@@ -1126,97 +873,97 @@ public class TestExpressionCompiler
     @Test
     public void testTernaryOperatorsLongLong()
     {
+        List<List<String>> inputRows = new ArrayList<>();
+        List<List<Object>> expectedRows = new ArrayList<>();
         for (Integer first : intLefts) {
             for (Integer second : intLefts) {
                 for (Integer third : intRights) {
-                    assertThat(assertions.expression("value BETWEEN low AND high")
-                            .binding("value", toLiteral(first))
-                            .binding("low", toLiteral(second))
-                            .binding("high", toLiteral(third)))
-                            .isEqualTo(between(first, second, third, (min, value) -> min <= value, (value, max) -> value <= max));
+                    inputRows.add(ImmutableList.of(toLiteral(first), toLiteral(second), toLiteral(third)));
+                    expectedRows.add(singletonList(between(first, second, third, (min, value) -> min <= value, (value, max) -> value <= max)));
                 }
             }
         }
+        assertExpressions(ImmutableList.of("value BETWEEN low AND high"), ImmutableList.of(Optional.of(BOOLEAN)), ImmutableList.of("value", "low", "high"), inputRows, expectedRows);
     }
 
     @Test
     public void testTernaryOperatorsLongDouble()
     {
+        List<List<String>> inputRows = new ArrayList<>();
+        List<List<Object>> expectedRows = new ArrayList<>();
         for (Integer first : intLefts) {
             for (Double second : doubleLefts) {
                 for (Integer third : intRights) {
-                    assertThat(assertions.expression("value BETWEEN low AND high")
-                            .binding("value", toLiteral(first))
-                            .binding("low", toLiteral(second))
-                            .binding("high", toLiteral(third)))
-                            .isEqualTo(between(first, second, third, (min, value) -> min <= value, (value, max) -> value <= max));
+                    inputRows.add(ImmutableList.of(toLiteral(first), toLiteral(second), toLiteral(third)));
+                    expectedRows.add(singletonList(between(first, second, third, (min, value) -> min <= value, (value, max) -> value <= max)));
                 }
             }
         }
+        assertExpressions(ImmutableList.of("value BETWEEN low AND high"), ImmutableList.of(Optional.of(BOOLEAN)), ImmutableList.of("value", "low", "high"), inputRows, expectedRows);
     }
 
     @Test
     public void testTernaryOperatorsDoubleDouble()
     {
+        List<List<String>> inputRows = new ArrayList<>();
+        List<List<Object>> expectedRows = new ArrayList<>();
         for (Double first : doubleLefts) {
             for (Double second : doubleLefts) {
                 for (Integer third : intRights) {
-                    assertThat(assertions.expression("value BETWEEN low AND high")
-                            .binding("value", toLiteral(first))
-                            .binding("low", toLiteral(second))
-                            .binding("high", toLiteral(third)))
-                            .isEqualTo(between(first, second, third, (min, value) -> min <= value, (value, max) -> value <= max));
+                    inputRows.add(ImmutableList.of(toLiteral(first), toLiteral(second), toLiteral(third)));
+                    expectedRows.add(singletonList(between(first, second, third, (min, value) -> min <= value, (value, max) -> value <= max)));
                 }
             }
         }
+        assertExpressions(ImmutableList.of("value BETWEEN low AND high"), ImmutableList.of(Optional.of(BOOLEAN)), ImmutableList.of("value", "low", "high"), inputRows, expectedRows);
     }
 
     @Test
     public void testTernaryOperatorsString()
     {
+        List<List<String>> inputRows = new ArrayList<>();
+        List<List<Object>> expectedRows = new ArrayList<>();
         for (String first : stringLefts) {
             for (String second : stringLefts) {
                 for (String third : stringRights) {
-                    assertThat(assertions.expression("value BETWEEN low AND high")
-                            .binding("value", toLiteral(first))
-                            .binding("low", toLiteral(second))
-                            .binding("high", toLiteral(third)))
-                            .isEqualTo(between(first, second, third, (min, value) -> min.compareTo(value) <= 0, (value, max) -> value.compareTo(max) <= 0));
+                    inputRows.add(ImmutableList.of(toLiteral(first), toLiteral(second), toLiteral(third)));
+                    expectedRows.add(singletonList(between(first, second, third, (min, value) -> min.compareTo(value) <= 0, (value, max) -> value.compareTo(max) <= 0)));
                 }
             }
         }
+        assertExpressions(ImmutableList.of("value BETWEEN low AND high"), ImmutableList.of(Optional.of(BOOLEAN)), ImmutableList.of("value", "low", "high"), inputRows, expectedRows);
     }
 
     @Test
     public void testTernaryOperatorsLongDecimal()
     {
-        for (Long first : longLefts) {
-            for (BigDecimal second : decimalMiddle) {
+        for (BigDecimal second : decimalMiddle) {
+            List<List<String>> inputRows = new ArrayList<>();
+            List<List<Object>> expectedRows = new ArrayList<>();
+            for (Long first : longLefts) {
                 for (Long third : longRights) {
-                    assertThat(assertions.expression("value BETWEEN low AND high")
-                            .binding("value", toLiteral(first))
-                            .binding("low", toLiteral(second))
-                            .binding("high", toLiteral(third)))
-                            .isEqualTo(between(first, second, third, (min, value) -> min.compareTo(new BigDecimal(value)) <= 0, (value, max) -> value <= max));
+                    inputRows.add(ImmutableList.of(toLiteral(first), toLiteral(second), toLiteral(third)));
+                    expectedRows.add(singletonList(between(first, second, third, (min, value) -> min.compareTo(new BigDecimal(value)) <= 0, (value, max) -> value <= max)));
                 }
             }
+            assertExpressions(ImmutableList.of("value BETWEEN low AND high"), ImmutableList.of(Optional.of(BOOLEAN)), ImmutableList.of("value", "low", "high"), inputRows, expectedRows);
         }
     }
 
     @Test
     public void testTernaryOperatorsDecimalDouble()
     {
+        List<List<String>> inputRows = new ArrayList<>();
+        List<List<Object>> expectedRows = new ArrayList<>();
         for (BigDecimal first : decimalLefts) {
             for (Double second : doubleMiddle) {
                 for (BigDecimal third : decimalRights) {
-                    assertThat(assertions.expression("value BETWEEN low AND high")
-                            .binding("value", toLiteral(first))
-                            .binding("low", toLiteral(second))
-                            .binding("high", toLiteral(third)))
-                            .isEqualTo(between(first, second, third, (min, value) -> min <= value.doubleValue(), (value, max) -> value.compareTo(max) <= 0));
+                    inputRows.add(ImmutableList.of(toLiteral(first), toLiteral(second), toLiteral(third)));
+                    expectedRows.add(singletonList(between(first, second, third, (min, value) -> min <= value.doubleValue(), (value, max) -> value.compareTo(max) <= 0)));
                 }
             }
         }
+        assertExpressions(ImmutableList.of("value BETWEEN low AND high"), ImmutableList.of(Optional.of(BOOLEAN)), ImmutableList.of("value", "low", "high"), inputRows, expectedRows);
     }
 
     private static <V, L, H> Boolean between(V value, L min, H max, BiPredicate<L, V> greaterThanOrEquals, BiPredicate<V, H> lessThanOrEquals)
@@ -1694,6 +1441,8 @@ public class TestExpressionCompiler
     @SuppressWarnings("BigDecimalEquals") // it is intentional to compare BigDecimals with equals
     public void testSimpleCase()
     {
+        List<List<String>> inputRows = new ArrayList<>();
+        List<List<Object>> expectedRows = new ArrayList<>();
         for (Double value : doubleLefts) {
             for (Double firstTest : doubleMiddle) {
                 for (Double secondTest : doubleRights) {
@@ -1710,16 +1459,20 @@ public class TestExpressionCompiler
                     else {
                         expected = "else";
                     }
-
-                    assertThat(assertions.expression("case a when c1 then 'first' when c2 then 'second' else 'else' end")
-                            .binding("a", toLiteral(value))
-                            .binding("c1", toLiteral(firstTest))
-                            .binding("c2", toLiteral(secondTest)))
-                            .hasType(createVarcharType(6))
-                            .isEqualTo(expected);
+                    inputRows.add(ImmutableList.of(toLiteral(value), toLiteral(firstTest), toLiteral(secondTest)));
+                    expectedRows.add(singletonList(expected));
                 }
             }
         }
+        assertExpressions(
+                ImmutableList.of("case a when c1 then 'first' when c2 then 'second' else 'else' end"),
+                ImmutableList.of(Optional.of(createVarcharType(6))),
+                ImmutableList.of("a", "c1", "c2"),
+                inputRows,
+                expectedRows);
+
+        inputRows = new ArrayList<>();
+        expectedRows = new ArrayList<>();
         for (Integer value : intLefts) {
             for (Integer firstTest : intMiddle) {
                 for (Integer secondTest : intRights) {
@@ -1736,17 +1489,20 @@ public class TestExpressionCompiler
                     else {
                         expected = null;
                     }
-
-                    assertThat(assertions.expression("case a when c1 then 'first' when c2 then 'second' end")
-                            .binding("a", toLiteral(value))
-                            .binding("c1", toLiteral(firstTest))
-                            .binding("c2", toLiteral(secondTest)))
-                            .hasType(createVarcharType(6))
-                            .isEqualTo(expected);
+                    inputRows.add(ImmutableList.of(toLiteral(value), toLiteral(firstTest), toLiteral(secondTest)));
+                    expectedRows.add(singletonList(expected));
                 }
             }
         }
+        assertExpressions(
+                ImmutableList.of("case a when c1 then 'first' when c2 then 'second' end"),
+                ImmutableList.of(Optional.of(createVarcharType(6))),
+                ImmutableList.of("a", "c1", "c2"),
+                inputRows,
+                expectedRows);
 
+        inputRows = new ArrayList<>();
+        expectedRows = new ArrayList<>();
         for (BigDecimal value : decimalLefts) {
             for (BigDecimal firstTest : decimalMiddle) {
                 for (BigDecimal secondTest : decimalRights) {
@@ -1763,16 +1519,17 @@ public class TestExpressionCompiler
                     else {
                         expected = null;
                     }
-
-                    assertThat(assertions.expression("case a when c1 then 'first' when c2 then 'second' end")
-                            .binding("a", toLiteral(value))
-                            .binding("c1", toLiteral(firstTest))
-                            .binding("c2", toLiteral(secondTest)))
-                            .hasType(createVarcharType(6))
-                            .isEqualTo(expected);
+                    inputRows.add(ImmutableList.of(toLiteral(value), toLiteral(firstTest), toLiteral(secondTest)));
+                    expectedRows.add(singletonList(expected));
                 }
             }
         }
+        assertExpressions(
+                ImmutableList.of("case a when c1 then 'first' when c2 then 'second' end"),
+                ImmutableList.of(Optional.of(createVarcharType(6))),
+                ImmutableList.of("a", "c1", "c2"),
+                inputRows,
+                expectedRows);
 
         assertThat(assertions.expression("CASE a WHEN b THEN 'matched' ELSE 'not_matched' END")
                 .binding("a", "ARRAY[CAST(1 AS BIGINT)]")
@@ -1797,6 +1554,8 @@ public class TestExpressionCompiler
     public void testSearchCaseSingle()
     {
         // assertExecute("case when null and true then 1 else 0 end", 0L);
+        List<List<String>> inputRows = new ArrayList<>();
+        List<List<Object>> expectedRows = new ArrayList<>();
         for (Double value : doubleLefts) {
             for (Integer firstTest : intLefts) {
                 for (Double secondTest : doubleRights) {
@@ -1813,20 +1572,23 @@ public class TestExpressionCompiler
                     else {
                         expected = "else";
                     }
-
-                    assertThat(assertions.expression("case when v = c1 then 'first' when v = c2 then 'second' else 'else' end")
-                            .binding("v", toLiteral(value))
-                            .binding("c1", toLiteral(firstTest))
-                            .binding("c2", toLiteral(secondTest)))
-                            .hasType(createVarcharType(6))
-                            .isEqualTo(expected);
+                    inputRows.add(ImmutableList.of(toLiteral(value), toLiteral(firstTest), toLiteral(secondTest)));
+                    expectedRows.add(singletonList(expected));
                 }
             }
         }
+        assertExpressions(
+                ImmutableList.of("case when v = c1 then 'first' when v = c2 then 'second' else 'else' end"),
+                ImmutableList.of(Optional.of(createVarcharType(6))),
+                ImmutableList.of("v", "c1", "c2"),
+                inputRows,
+                expectedRows);
 
-        for (Double value : doubleLefts) {
-            for (Long firstTest : longLefts) {
-                for (BigDecimal secondTest : decimalRights) {
+        for (BigDecimal secondTest : decimalRights) {
+            inputRows = new ArrayList<>();
+            expectedRows = new ArrayList<>();
+            for (Double value : doubleLefts) {
+                for (Long firstTest : longLefts) {
                     String expected;
                     if (value == null) {
                         expected = "else";
@@ -1840,15 +1602,16 @@ public class TestExpressionCompiler
                     else {
                         expected = "else";
                     }
-
-                    assertThat(assertions.expression("case when v = c1 then 'first' when v = c2 then 'second' else 'else' end")
-                            .binding("v", toLiteral(value))
-                            .binding("c1", toLiteral(firstTest))
-                            .binding("c2", toLiteral(secondTest)))
-                            .hasType(createVarcharType(6))
-                            .isEqualTo(expected);
+                    inputRows.add(ImmutableList.of(toLiteral(value), toLiteral(firstTest), toLiteral(secondTest)));
+                    expectedRows.add(singletonList(expected));
                 }
             }
+            assertExpressions(
+                    ImmutableList.of("case when v = c1 then 'first' when v = c2 then 'second' else 'else' end"),
+                    ImmutableList.of(Optional.of(createVarcharType(6))),
+                    ImmutableList.of("v", "c1", "c2"),
+                    inputRows,
+                    expectedRows);
         }
 
         assertThat(assertions.expression("CASE WHEN a = b THEN 'matched' ELSE 'not_matched' END")
@@ -1873,6 +1636,8 @@ public class TestExpressionCompiler
     @Test
     public void testSearchCaseMultiple()
     {
+        List<List<String>> inputRows = new ArrayList<>();
+        List<List<Object>> expectedRows = new ArrayList<>();
         for (Double value : doubleLefts) {
             for (Integer firstTest : intLefts) {
                 for (Double secondTest : doubleRights) {
@@ -1889,18 +1654,21 @@ public class TestExpressionCompiler
                     else {
                         expected = null;
                     }
-
-                    assertThat(assertions.expression("case when v = c1 then 'first' when v = c2 then 'second' end")
-                            .binding("v", toLiteral(value))
-                            .binding("c1", toLiteral(firstTest))
-                            .binding("c2", toLiteral(secondTest)))
-                            .hasType(createVarcharType(6))
-                            .isEqualTo(expected);
+                    inputRows.add(ImmutableList.of(toLiteral(value), toLiteral(firstTest), toLiteral(secondTest)));
+                    expectedRows.add(singletonList(expected));
                 }
             }
         }
+        assertExpressions(
+                ImmutableList.of("case when v = c1 then 'first' when v = c2 then 'second' end"),
+                ImmutableList.of(Optional.of(createVarcharType(6))),
+                ImmutableList.of("v", "c1", "c2"),
+                inputRows,
+                expectedRows);
 
         for (BigDecimal value : decimalLefts) {
+            inputRows = new ArrayList<>();
+            expectedRows = new ArrayList<>();
             for (Long firstTest : longLefts) {
                 for (Double secondTest : doubleRights) {
                     String expected;
@@ -1916,174 +1684,142 @@ public class TestExpressionCompiler
                     else {
                         expected = null;
                     }
-
-                    assertThat(assertions.expression("case when v = c1 then 'first' when v = c2 then 'second' end")
-                            .binding("v", toLiteral(value))
-                            .binding("c1", toLiteral(firstTest))
-                            .binding("c2", toLiteral(secondTest)))
-                            .hasType(createVarcharType(6))
-                            .isEqualTo(expected);
+                    inputRows.add(ImmutableList.of(toLiteral(value), toLiteral(firstTest), toLiteral(secondTest)));
+                    expectedRows.add(singletonList(expected));
                 }
             }
+            assertExpressions(
+                    ImmutableList.of("case when v = c1 then 'first' when v = c2 then 'second' end"),
+                    ImmutableList.of(Optional.of(createVarcharType(6))),
+                    ImmutableList.of("v", "c1", "c2"),
+                    inputRows,
+                    expectedRows);
         }
     }
 
     @Test
     public void testIn()
     {
+        List<List<String>> inputRows = new ArrayList<>();
+        List<List<Object>> expectedRows = new ArrayList<>();
         for (Boolean value : booleanValues) {
-            assertThat(assertions.expression("a IN (true)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : value);
-            assertThat(assertions.expression("a IN (null, true)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : value ? true : null);
-            assertThat(assertions.expression("a IN (true, null)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : value ? true : null);
-            assertThat(assertions.expression("a IN (false)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : !value);
-            assertThat(assertions.expression("a IN (null, false)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : !value ? true : null);
-            assertThat(assertions.expression("a IN (null)")
-                    .binding("a", toLiteral(value)))
-                    .isNull(BOOLEAN);
+            inputRows.add(ImmutableList.of(toLiteral(value)));
+            expectedRows.add(Arrays.asList(
+                    value == null ? null : value,
+                    value == null ? null : value ? true : null,
+                    value == null ? null : value ? true : null,
+                    value == null ? null : !value,
+                    value == null ? null : !value ? true : null,
+                    null));
         }
+        assertExpressions(
+                ImmutableList.of("a IN (true)", "a IN (null, true)", "a IN (true, null)", "a IN (false)", "a IN (null, false)", "a IN (null)"),
+                ImmutableList.of(Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN)),
+                ImmutableList.of("a"),
+                inputRows,
+                expectedRows);
 
+        List<Integer> intTestValues = Arrays.asList(33, 9, -9, -33);
+        inputRows = new ArrayList<>();
+        expectedRows = new ArrayList<>();
         for (Integer value : intLefts) {
-            List<Integer> testValues = Arrays.asList(33, 9, -9, -33);
-
-            assertThat(assertions.expression("a IN (33, 9, -9, -33)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value));
-
-            assertThat(assertions.expression("a IN (null, 33, 9, -9, -33)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
-
-            assertThat(assertions.expression("a IN (CAST(null AS BIGINT), 33, 9, -9, -33)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
-
-            assertThat(assertions.expression("a IN (33, null, 9, -9, -33)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
-
-            assertThat(assertions.expression("a IN (33, CAST(null AS BIGINT), 9, -9, -33)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
-
-            // compare a long to in containing doubles
-            assertThat(assertions.expression("a IN (33, 9.0E0, -9, -33)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value));
-
-            assertThat(assertions.expression("a IN (null, 33, 9.0E0, -9, -33)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
-
-            assertThat(assertions.expression("a IN (33.0E0, null, 9.0E0, -9, -33)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
+            Boolean contained = value == null ? null : intTestValues.contains(value);
+            Boolean containedWithNull = value == null ? null : intTestValues.contains(value) ? true : null;
+            inputRows.add(ImmutableList.of(toLiteral(value)));
+            expectedRows.add(Arrays.asList(contained, containedWithNull, containedWithNull, containedWithNull, containedWithNull, contained, containedWithNull, containedWithNull));
         }
+        assertExpressions(
+                ImmutableList.of(
+                        "a IN (33, 9, -9, -33)",
+                        "a IN (null, 33, 9, -9, -33)",
+                        "a IN (CAST(null AS BIGINT), 33, 9, -9, -33)",
+                        "a IN (33, null, 9, -9, -33)",
+                        "a IN (33, CAST(null AS BIGINT), 9, -9, -33)",
+                        "a IN (33, 9.0E0, -9, -33)",
+                        "a IN (null, 33, 9.0E0, -9, -33)",
+                        "a IN (33.0E0, null, 9.0E0, -9, -33)"),
+                ImmutableList.of(Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN)),
+                ImmutableList.of("a"),
+                inputRows,
+                expectedRows);
 
+        List<Double> doubleTestValues = Arrays.asList(33.0, 9.0, -9.0, -33.0);
+        List<Double> cosines = Arrays.asList(33.0, cos(9.0), cos(-9.0), -33.0);
+        inputRows = new ArrayList<>();
+        expectedRows = new ArrayList<>();
         for (Double value : doubleLefts) {
-            List<Double> testValues = Arrays.asList(33.0, 9.0, -9.0, -33.0);
-
-            assertThat(assertions.expression("a IN (33.0E0, 9.0E0, -9.0E0, -33.0E0)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value));
-
-            assertThat(assertions.expression("a IN (null, 33.0E0, 9.0E0, -9.0E0, -33.0E0)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
-
-            assertThat(assertions.expression("a IN (33.0E0, null, 9.0E0, -9.0E0, -33.0E0)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
-
-            // compare a double to in containing longs
-            assertThat(assertions.expression("a IN (33.0E0, 9, -9, -33.0E0)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value));
-
-            assertThat(assertions.expression("a IN (null, 33.0E0, 9, -9, -33.0E0)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
-
-            assertThat(assertions.expression("a IN (33.0E0, null, 9, -9, -33.0E0)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
-
-            // compare to dynamically computed values
-            List<Double> cosines = Arrays.asList(33.0, cos(9.0), cos(-9.0), -33.0);
-            assertThat(assertions.expression("cos(a) IN (33.0E0, cos(9.0E0), cos(-9.0E0), -33.0E0)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : cosines.contains(cos(value)));
-
-            assertThat(assertions.expression("cos(a) IN (null, 33.0E0, cos(9.0E0), cos(-9.0E0), -33.0E0)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : cosines.contains(cos(value)) ? true : null);
+            Boolean contained = value == null ? null : doubleTestValues.contains(value);
+            Boolean containedWithNull = value == null ? null : doubleTestValues.contains(value) ? true : null;
+            Boolean cosContained = value == null ? null : cosines.contains(cos(value));
+            Boolean cosContainedWithNull = value == null ? null : cosines.contains(cos(value)) ? true : null;
+            inputRows.add(ImmutableList.of(toLiteral(value)));
+            expectedRows.add(Arrays.asList(contained, containedWithNull, containedWithNull, contained, containedWithNull, containedWithNull, cosContained, cosContainedWithNull));
         }
+        assertExpressions(
+                ImmutableList.of(
+                        "a IN (33.0E0, 9.0E0, -9.0E0, -33.0E0)",
+                        "a IN (null, 33.0E0, 9.0E0, -9.0E0, -33.0E0)",
+                        "a IN (33.0E0, null, 9.0E0, -9.0E0, -33.0E0)",
+                        "a IN (33.0E0, 9, -9, -33.0E0)",
+                        "a IN (null, 33.0E0, 9, -9, -33.0E0)",
+                        "a IN (33.0E0, null, 9, -9, -33.0E0)",
+                        "cos(a) IN (33.0E0, cos(9.0E0), cos(-9.0E0), -33.0E0)",
+                        "cos(a) IN (null, 33.0E0, cos(9.0E0), cos(-9.0E0), -33.0E0)"),
+                ImmutableList.of(Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN)),
+                ImmutableList.of("a"),
+                inputRows,
+                expectedRows);
 
+        List<BigDecimal> decimalTestValues = ImmutableList.of(new BigDecimal("9.0"), new BigDecimal("10.0"), new BigDecimal("-11.0"), new BigDecimal("9223372036.5477"));
+        List<String> decimalInExpressions = ImmutableList.of(
+                "a IN (9.0, 10.0, -11.0, 9223372036.5477)",
+                "a IN (null, 9.0, 10.0, -11.0, 9223372036.5477)",
+                "a IN (CAST(null AS DECIMAL(1,0)), 9.0, 10.0, -11.0, 9223372036.5477)",
+                "a IN (9.0, CAST(null AS DECIMAL(1,0)), 10.0, -11.0, 9223372036.5477)",
+                "a IN (9.0, null, 10.0, -11.0, 9223372036.5477)",
+                "a IN (9.0, 10.0, CAST(-11.0 as DOUBLE), 9223372036.5477)",
+                "a IN (null, 9.0, 10.0, CAST(-11.0 as DOUBLE), 9223372036.5477)",
+                "a IN (null, 9, 10.0, CAST(-11.0 as DOUBLE), 9223372036.5477)",
+                "a IN (CAST(9.0 as DOUBLE), null, 10.0, CAST(-11.0 as DOUBLE), 9223372036.5477)");
+        List<Optional<Type>> decimalInTypes = ImmutableList.of(
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN),
+                Optional.of(BOOLEAN));
         for (BigDecimal value : decimalLefts) {
-            List<BigDecimal> testValues = ImmutableList.of(new BigDecimal("9.0"), new BigDecimal("10.0"), new BigDecimal("-11.0"), new BigDecimal("9223372036.5477"));
-
-            assertThat(assertions.expression("a IN (9.0, 10.0, -11.0, 9223372036.5477)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value));
-
-            assertThat(assertions.expression("a IN (null, 9.0, 10.0, -11.0, 9223372036.5477)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
-
-            assertThat(assertions.expression("a IN (CAST(null AS DECIMAL(1,0)), 9.0, 10.0, -11.0, 9223372036.5477)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
-
-            assertThat(assertions.expression("a IN (9.0, CAST(null AS DECIMAL(1,0)), 10.0, -11.0, 9223372036.5477)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
-
-            assertThat(assertions.expression("a IN (9.0, null, 10.0, -11.0, 9223372036.5477)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
-
-            // compare a long to in containing doubles
-            assertThat(assertions.expression("a IN (9.0, 10.0, CAST(-11.0 as DOUBLE), 9223372036.5477)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value));
-
-            assertThat(assertions.expression("a IN (null, 9.0, 10.0, CAST(-11.0 as DOUBLE), 9223372036.5477)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
-
-            assertThat(assertions.expression("a IN (null, 9, 10.0, CAST(-11.0 as DOUBLE), 9223372036.5477)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
-
-            assertThat(assertions.expression("a IN (CAST(9.0 as DOUBLE), null, 10.0, CAST(-11.0 as DOUBLE), 9223372036.5477)")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
+            Boolean contained = value == null ? null : decimalTestValues.contains(value);
+            Boolean containedWithNull = value == null ? null : decimalTestValues.contains(value) ? true : null;
+            assertExpressions(
+                    decimalInExpressions,
+                    decimalInTypes,
+                    ImmutableList.of("a"),
+                    ImmutableList.of(ImmutableList.of(toLiteral(value))),
+                    ImmutableList.of(Arrays.asList(contained, containedWithNull, containedWithNull, containedWithNull, containedWithNull, contained, containedWithNull, containedWithNull, containedWithNull)));
         }
 
+        List<String> stringTestValues = Arrays.asList("what?", "foo", "mellow", "end");
+        inputRows = new ArrayList<>();
+        expectedRows = new ArrayList<>();
         for (String value : stringLefts) {
-            List<String> testValues = Arrays.asList("what?", "foo", "mellow", "end");
-
-            assertThat(assertions.expression("a IN ('what?', 'foo', 'mellow', 'end')")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value));
-
-            assertThat(assertions.expression("a IN (null, 'what?', 'foo', 'mellow', 'end')")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
-
-            assertThat(assertions.expression("a IN ('what?', null, 'foo', 'mellow', 'end')")
-                    .binding("a", toLiteral(value)))
-                    .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
+            Boolean contained = value == null ? null : stringTestValues.contains(value);
+            Boolean containedWithNull = value == null ? null : stringTestValues.contains(value) ? true : null;
+            inputRows.add(ImmutableList.of(toLiteral(value)));
+            expectedRows.add(Arrays.asList(contained, containedWithNull, containedWithNull));
         }
+        assertExpressions(
+                ImmutableList.of(
+                        "a IN ('what?', 'foo', 'mellow', 'end')",
+                        "a IN (null, 'what?', 'foo', 'mellow', 'end')",
+                        "a IN ('what?', null, 'foo', 'mellow', 'end')"),
+                ImmutableList.of(Optional.of(BOOLEAN), Optional.of(BOOLEAN), Optional.of(BOOLEAN)),
+                ImmutableList.of("a"),
+                inputRows,
+                expectedRows);
 
         // Test null-handling in default case of InCodeGenerator
         assertThat(assertions.expression("a IN (100, 101, if(rand()>=0, 1), if(rand()<0, 1))")
@@ -2795,6 +2531,60 @@ public class TestExpressionCompiler
         // Test coercion in which the CAST function takes ConnectorSession (e.g. MapToMapCast)
         assertThat(assertions.function("nullif", "map(array[1], array[smallint '1'])", "map(array[1], array[integer '1'])"))
                 .isNull(mapType(INTEGER, SMALLINT));
+    }
+
+    private void assertExpressions(
+            List<String> expressions,
+            List<Optional<Type>> expectedTypes,
+            List<String> columnNames,
+            List<List<String>> inputRows,
+            List<List<Object>> expectedRows)
+    {
+        String valuesClause = inputRows.stream()
+                .map(row -> "ROW(" + String.join(", ", row) + ")")
+                .collect(joining(", "));
+        String baseQuery = "SELECT %s FROM (VALUES %s) t(%s)".formatted(
+                String.join(", ", expressions),
+                valuesClause,
+                String.join(", ", columnNames));
+        String fullQuery = baseQuery + " WHERE rand() >= 0";
+
+        Session defaultSession = assertions.getDefaultSession();
+        Session columnarSession = Session.builder(defaultSession)
+                .setSystemProperty(COLUMNAR_PROJECTION_ENABLED, "true")
+                .build();
+        Session generatedSession = Session.builder(defaultSession)
+                .setSystemProperty(COLUMNAR_PROJECTION_ENABLED, "false")
+                .build();
+
+        MaterializedResult columnar = assertions.getQueryRunner().execute(columnarSession, fullQuery);
+        MaterializedResult generated = assertions.getQueryRunner().execute(generatedSession, fullQuery);
+        MaterializedResult interpreted = assertions.getQueryRunner().execute(defaultSession, baseQuery);
+
+        assertThat(columnar.getTypes()).isEqualTo(generated.getTypes());
+        assertThat(columnar.getTypes()).isEqualTo(interpreted.getTypes());
+        assertThat(columnar.getMaterializedRows()).isEqualTo(generated.getMaterializedRows());
+        assertThat(columnar.getMaterializedRows()).isEqualTo(interpreted.getMaterializedRows());
+
+        for (int col = 0; col < expectedTypes.size(); col++) {
+            int columnIndex = col;
+            expectedTypes.get(col).ifPresent(expectedType ->
+                    assertThat(columnar.getTypes().get(columnIndex))
+                            .as("Type mismatch for expression %s", expressions.get(columnIndex))
+                            .isEqualTo(expectedType));
+        }
+
+        List<MaterializedRow> actualRows = columnar.getMaterializedRows();
+        assertThat(actualRows).hasSize(expectedRows.size());
+        for (int row = 0; row < expectedRows.size(); row++) {
+            List<Object> actualFields = actualRows.get(row).getFields();
+            List<Object> expectedFields = expectedRows.get(row);
+            for (int col = 0; col < expectedFields.size(); col++) {
+                assertThat(actualFields.get(col))
+                        .as("Value mismatch for expression %s with input %s", expressions.get(col), inputRows.get(row))
+                        .isEqualTo(expectedFields.get(col));
+            }
+        }
     }
 
     private static String formatDoubleToScientificNotation(Double value)
