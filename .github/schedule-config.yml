@@ -59,7 +59,8 @@
 - { modules: plugin/trino-iceberg, profile: test-core }
 - { modules: plugin/trino-iceberg, profile: test-parquet }
 - { modules: plugin/trino-iceberg, profile: test-catalog }
-- { modules: plugin/trino-iceberg, profile: test-avro-and-v3-orc }
+- { modules: plugin/trino-iceberg, profile: test-avro }
+- { modules: plugin/trino-iceberg, profile: test-orc }
 - { modules: plugin/trino-iceberg, profile: cloud-tests }
 - { modules: plugin/trino-iceberg, profile: floci }
 - { modules: plugin/trino-iceberg, profile: fte-tests }
