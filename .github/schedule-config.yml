@@ -55,7 +55,7 @@
 - { modules: plugin/trino-hive, profile: test-core }
 - { modules: plugin/trino-hive, profile: test-metastore-and-datalake }
 - { modules: plugin/trino-hive, profile: fte-tests }
-- { modules: plugin/trino-hive, profile: test-parquet, timeout-minutes: 45 }
+- { modules: plugin/trino-hive, profile: test-parquet }
 - { modules: plugin/trino-hudi }
 - { modules: plugin/trino-iceberg, profile: test-core }
 - { modules: plugin/trino-iceberg, profile: test-parquet }
@@ -74,7 +74,7 @@
 - { modules: plugin/trino-oracle }
 - { modules: plugin/trino-pinot }
 - { modules: plugin/trino-postgresql }
-- { modules: plugin/trino-redshift, profile: cloud-tests, timeout-minutes: 45 }
+- { modules: plugin/trino-redshift, profile: cloud-tests }
 - { modules: plugin/trino-redshift, profile: fte-tests }
 - { modules: plugin/trino-resource-group-managers }
 - { modules: plugin/trino-singlestore, profile: test-core }
