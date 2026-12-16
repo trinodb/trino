@@ -26,17 +26,24 @@ import io.trino.spi.type.TinyintType;
 import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IrVisitor;
+import io.trino.sql.ir.Match;
+import io.trino.sql.ir.MatchClause;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 
+import java.util.List;
 import java.util.OptionalDouble;
+import java.util.stream.Stream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.function.OperatorType.DIVIDE;
@@ -303,6 +310,61 @@ public class ScalarStatsCalculator
                     .setNullsFraction(left.getNullsFraction() * right.getNullsFraction())
                     // TODO check if dataSize estimation method is correct
                     .setAverageRowSize(max(left.getAverageRowSize(), right.getAverageRowSize()))
+                    .build();
+        }
+
+        @Override
+        protected SymbolStatsEstimate visitCase(Case node, Void context)
+        {
+            return estimateBranches(Stream.concat(
+                            node.whenClauses().stream()
+                                    .map(WhenClause::result),
+                            Stream.of(node.defaultValue()))
+                    .collect(toImmutableList()));
+        }
+
+        @Override
+        protected SymbolStatsEstimate visitMatch(Match node, Void context)
+        {
+            return estimateBranches(Stream.concat(
+                            node.clauses().stream()
+                                    .map(MatchClause::result),
+                            Stream.of(node.defaultValue()))
+                    .collect(toImmutableList()));
+        }
+
+        private SymbolStatsEstimate estimateBranches(List<Expression> branches)
+        {
+            List<SymbolStatsEstimate> branchStats = branches.stream()
+                    .distinct()
+                    .map(this::process)
+                    .collect(toImmutableList());
+            // a branch that is always NULL has no values, so it does not affect the range, the distinct values or the row size
+            List<SymbolStatsEstimate> valueBranchStats = branchStats.stream()
+                    .filter(stats -> stats.getNullsFraction() != 1)
+                    .collect(toImmutableList());
+            if (valueBranchStats.isEmpty()) {
+                return nullStatsEstimate();
+            }
+            // how many rows take each branch is unknown, so the nulls fraction is known only when no branch produces nulls
+            double nullsFraction = NaN;
+            if (branchStats.stream().allMatch(stats -> stats.getNullsFraction() == 0)) {
+                nullsFraction = 0;
+            }
+            StatisticRange range = valueBranchStats.stream()
+                    .map(StatisticRange::from)
+                    .reduce(StatisticRange::addAndSumDistinctValues)
+                    .orElseThrow();
+            return SymbolStatsEstimate.builder()
+                    .setLowValue(range.getLow())
+                    .setHighValue(range.getHigh())
+                    .setDistinctValuesCount(min(range.getDistinctValuesCount(), input.getOutputRowCount()))
+                    .setNullsFraction(nullsFraction)
+                    // the result's average is a mix of the branch averages, so the largest does not underestimate it
+                    .setAverageRowSize(valueBranchStats.stream()
+                            .mapToDouble(SymbolStatsEstimate::getAverageRowSize)
+                            .max()
+                            .orElseThrow())
                     .build();
         }
     }

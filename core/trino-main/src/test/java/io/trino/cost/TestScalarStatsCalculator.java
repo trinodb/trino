@@ -26,11 +26,16 @@ import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.VarcharType;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.Lambda;
+import io.trino.sql.ir.Match;
+import io.trino.sql.ir.MatchClause;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
 import io.trino.transaction.TestingTransactionManager;
 import io.trino.transaction.TransactionManager;
@@ -41,6 +46,7 @@ import java.math.BigDecimal;
 
 import static io.trino.operator.scalar.CharacterStringCasts.varcharToCharCast;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -515,5 +521,121 @@ public class TestScalarStatsCalculator
                 .highValue(10)
                 .nullsFraction(0.02)
                 .averageRowSize(2.0);
+    }
+
+    @Test
+    public void testCaseWithConstantBranches()
+    {
+        Expression expression = new Case(
+                ImmutableList.of(
+                        new WhenClause(new Reference(BOOLEAN, "p"), new Constant(VarcharType.VARCHAR, Slices.utf8Slice("a"))),
+                        new WhenClause(new Reference(BOOLEAN, "q"), new Constant(VarcharType.VARCHAR, Slices.utf8Slice("bb")))),
+                new Constant(VarcharType.VARCHAR, Slices.utf8Slice("c")));
+
+        assertCalculate(expression, PlanNodeStatsEstimate.builder().setOutputRowCount(10).build())
+                .distinctValuesCount(3)
+                .nullsFraction(0)
+                .averageRowSize(2);
+
+        assertCalculate(expression, PlanNodeStatsEstimate.builder().setOutputRowCount(2).build())
+                .distinctValuesCount(2);
+    }
+
+    @Test
+    public void testCaseWithNullDefault()
+    {
+        PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder().setOutputRowCount(10).build();
+
+        Expression varcharExpression = new Case(
+                ImmutableList.of(new WhenClause(new Reference(BOOLEAN, "p"), new Constant(VarcharType.VARCHAR, Slices.utf8Slice("a")))),
+                new Constant(VarcharType.VARCHAR, null));
+
+        assertCalculate(varcharExpression, inputStatistics)
+                .distinctValuesCount(1)
+                .nullsFractionUnknown()
+                .averageRowSize(1);
+
+        Expression bigintExpression = new Case(
+                ImmutableList.of(new WhenClause(new Reference(BOOLEAN, "p"), new Constant(BIGINT, 5L))),
+                new Constant(BIGINT, null));
+
+        assertCalculate(bigintExpression, inputStatistics)
+                .distinctValuesCount(1)
+                .lowValue(5)
+                .highValue(5)
+                .nullsFractionUnknown();
+    }
+
+    @Test
+    public void testCaseWithAllNullBranches()
+    {
+        Expression expression = new Case(
+                ImmutableList.of(new WhenClause(new Reference(BOOLEAN, "p"), new Constant(VarcharType.VARCHAR, null))),
+                new Constant(VarcharType.VARCHAR, null));
+
+        assertCalculate(expression, PlanNodeStatsEstimate.builder().setOutputRowCount(10).build())
+                .isEqualTo(SymbolStatsEstimate.builder()
+                        .setDistinctValuesCount(0)
+                        .setNullsFraction(1)
+                        .build());
+    }
+
+    @Test
+    public void testCaseWithColumnBranch()
+    {
+        PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(BIGINT, "x"), SymbolStatsEstimate.builder()
+                        .setDistinctValuesCount(4)
+                        .setNullsFraction(0.1)
+                        .build())
+                .setOutputRowCount(10)
+                .build();
+
+        Expression expression = new Case(
+                ImmutableList.of(new WhenClause(new Reference(BOOLEAN, "p"), new Constant(BIGINT, 20L))),
+                new Reference(BIGINT, "x"));
+
+        assertCalculate(expression, inputStatistics)
+                .distinctValuesCount(5)
+                .nullsFractionUnknown();
+    }
+
+    @Test
+    public void testCaseWithDuplicateBranches()
+    {
+        Expression expression = new Case(
+                ImmutableList.of(new WhenClause(new Reference(BOOLEAN, "p"), new Constant(VarcharType.VARCHAR, Slices.utf8Slice("a")))),
+                new Constant(VarcharType.VARCHAR, Slices.utf8Slice("a")));
+
+        assertCalculate(expression, PlanNodeStatsEstimate.builder().setOutputRowCount(10).build())
+                .distinctValuesCount(1);
+    }
+
+    @Test
+    public void testCaseWithUnknownBranch()
+    {
+        Expression expression = new Case(
+                ImmutableList.of(new WhenClause(new Reference(BOOLEAN, "p"), new Constant(BIGINT, 20L))),
+                new Reference(BIGINT, "x"));
+
+        assertCalculate(expression, PlanNodeStatsEstimate.builder().setOutputRowCount(10).build())
+                .isEqualTo(SymbolStatsEstimate.unknown());
+    }
+
+    @Test
+    public void testMatchWithConstantBranches()
+    {
+        Expression expression = new Match(
+                new Reference(BIGINT, "x"),
+                ImmutableList.of(
+                        new MatchClause(new Lambda(ImmutableList.of(new Symbol(BIGINT, "v")), new Constant(BOOLEAN, true)), new Constant(BIGINT, 5L)),
+                        new MatchClause(new Lambda(ImmutableList.of(new Symbol(BIGINT, "v")), new Constant(BOOLEAN, false)), new Constant(BIGINT, 8L))),
+                new Constant(BIGINT, 2L));
+
+        assertCalculate(expression, PlanNodeStatsEstimate.builder().setOutputRowCount(10).build())
+                .distinctValuesCount(3)
+                .lowValue(2)
+                .highValue(8)
+                .nullsFraction(0);
     }
 }
