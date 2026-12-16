@@ -21,7 +21,6 @@ import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Isolated;
 
 import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
@@ -39,7 +38,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Verifies that {@code cleanupFailedWrite()} preserves original source parquet
  * files when a DV-enabled UPDATE/MERGE fails due to transaction conflict.
  */
-@Isolated
 final class TestDeltaLakeDeletionVectorWriteCleanup
         extends AbstractTestQueryFramework
 {
