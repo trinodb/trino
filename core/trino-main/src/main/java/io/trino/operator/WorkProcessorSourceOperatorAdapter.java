@@ -42,6 +42,7 @@ public class WorkProcessorSourceOperatorAdapter
     private final boolean finishWithoutSplits;
 
     private boolean operatorFinishing;
+    private boolean closed;
 
     private long previousPhysicalInputBytes;
     private long previousPhysicalInputPositions;
@@ -164,9 +165,14 @@ public class WorkProcessorSourceOperatorAdapter
     public void close()
             throws Exception
     {
+        if (closed) {
+            return;
+        }
+        closed = true;
+
         sourceOperator.close();
-        operatorContext.setLatestMetrics(sourceOperator.getMetrics());
-        operatorContext.setLatestConnectorMetrics(sourceOperator.getConnectorMetrics());
+        // Include the final sample and any changes since the last successful process call.
+        updateOperatorStats();
     }
 
     private void updateOperatorStats()
