@@ -51,6 +51,23 @@ public class TestPageSourceManager
     }
 
     @Test
+    public void testFactoryFailureReleasesSharedMemory()
+    {
+        var failure = new IllegalStateException("provider creation failed");
+        AggregatedMemoryContext scanMemoryContext = newSimpleAggregatedMemoryContext();
+        ConnectorPageSourceProviderFactory factory = memoryContext -> {
+            memoryContext.setBytes(1024);
+            assertThat(scanMemoryContext.getBytes()).isEqualTo(1024);
+            throw failure;
+        };
+        var manager = new PageSourceManager(CatalogServiceProvider.singleton(TEST_CATALOG_HANDLE, factory));
+
+        assertThatThrownBy(() -> manager.createPageSourceProvider(TEST_CATALOG_HANDLE, scanMemoryContext))
+                .isSameAs(failure);
+        assertThat(scanMemoryContext.getBytes()).isZero();
+    }
+
+    @Test
     public void testReleaseWithoutReference()
     {
         PageSourceProvider provider = createPageSourceProvider(new AtomicReference<>(), newSimpleAggregatedMemoryContext());

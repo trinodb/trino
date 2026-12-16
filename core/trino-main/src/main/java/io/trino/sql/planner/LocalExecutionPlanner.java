@@ -363,6 +363,7 @@ import static io.trino.operator.window.FrameInfo.Ordering.ASCENDING;
 import static io.trino.operator.window.FrameInfo.Ordering.DESCENDING;
 import static io.trino.operator.window.pattern.PhysicalValuePointer.CLASSIFIER;
 import static io.trino.operator.window.pattern.PhysicalValuePointer.MATCH_NUMBER;
+import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -651,28 +652,42 @@ public class LocalExecutionPlanner
         Session session = taskContext.getSession();
         LocalExecutionPlanContext context = new LocalExecutionPlanContext(taskContext);
 
-        PhysicalOperation physicalOperation = plan.accept(new Visitor(session), context);
+        Visitor visitor = new Visitor(session);
+        try {
+            PhysicalOperation physicalOperation = plan.accept(visitor, context);
 
-        Function<Page, Page> pagePreprocessor = isSpooledOutput(session, physicalOperation) ? LocalExecutionPlanner::validateSpooledLayoutProcessor : enforceLoadedLayoutProcessor(outputLayout, physicalOperation.getLayout());
+            Function<Page, Page> pagePreprocessor = isSpooledOutput(session, physicalOperation) ? LocalExecutionPlanner::validateSpooledLayoutProcessor : enforceLoadedLayoutProcessor(outputLayout, physicalOperation.getLayout());
 
-        List<Type> outputTypes = outputLayout.stream()
-                .map(Symbol::type)
-                .collect(toImmutableList());
+            List<Type> outputTypes = outputLayout.stream()
+                    .map(Symbol::type)
+                    .collect(toImmutableList());
 
-        context.addDriverFactory(
-                true,
-                new PhysicalOperation(
-                        outputOperatorFactory.createOutputOperator(
-                                context.getNextOperatorId(),
-                                plan.getId(),
-                                outputTypes,
-                                pagePreprocessor,
-                                createExchangePagesSerdeFactory(plannerContext.getBlockEncodingSerde(), session)),
-                        ImmutableMap.of(),
-                        physicalOperation),
-                context);
+            context.addDriverFactory(
+                    true,
+                    new PhysicalOperation(
+                            outputOperatorFactory.createOutputOperator(
+                                    context.getNextOperatorId(),
+                                    plan.getId(),
+                                    outputTypes,
+                                    pagePreprocessor,
+                                    createExchangePagesSerdeFactory(plannerContext.getBlockEncodingSerde(), session)),
+                            ImmutableMap.of(),
+                            physicalOperation),
+                    context);
 
-        return new LocalExecutionPlan(context.getDriverFactories(), partitionedSourceOrder);
+            return new LocalExecutionPlan(context.getDriverFactories(), partitionedSourceOrder);
+        }
+        catch (Throwable failure) {
+            // A scan may already hold a reservation before it is added to a driver factory.
+            for (SourceOperatorFactory factory : visitor.scanOperatorFactories) {
+                closeAllSuppress(failure, factory::noMoreOperators);
+            }
+            throw failure;
+        }
+        finally {
+            // Operator factories can retain the visitor through callbacks.
+            visitor.scanOperatorFactories.clear();
+        }
     }
 
     private static boolean isSpooledOutput(Session session, PhysicalOperation operation)
@@ -895,6 +910,7 @@ public class LocalExecutionPlanner
     {
         private final Session session;
         private final IrExpressionEvaluator evaluator;
+        private final List<SourceOperatorFactory> scanOperatorFactories = new ArrayList<>();
 
         private Visitor(Session session)
         {
@@ -2160,6 +2176,7 @@ public class LocalExecutionPlanner
                             getFilterAndProjectMinOutputPageSize(session),
                             getFilterAndProjectMinOutputPageRowCount(session),
                             context.getTaskContext().aggregateUserMemoryContext());
+                    scanOperatorFactories.add(operatorFactory);
 
                     return new PhysicalOperation(operatorFactory, outputMappings);
                 }
@@ -2201,7 +2218,7 @@ public class LocalExecutionPlanner
             }
 
             Optional<ConnectorTableCredentials> tableCredentials = context.getTaskContext().getTableCredentials(node.getId());
-            OperatorFactory operatorFactory = new TableScanOperatorFactory(
+            SourceOperatorFactory operatorFactory = new TableScanOperatorFactory(
                     context.getNextOperatorId(),
                     planNodeId,
                     node.getId(),
@@ -2211,6 +2228,7 @@ public class LocalExecutionPlanner
                     columns.build(),
                     columnTypes.build(),
                     context.getTaskContext().aggregateUserMemoryContext());
+            scanOperatorFactories.add(operatorFactory);
             return new PhysicalOperation(operatorFactory, makeLayout(node));
         }
 

@@ -38,6 +38,7 @@ import java.util.Optional;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.trino.SystemSessionProperties.isAllowPushdownIntoConnectors;
+import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static java.util.Objects.requireNonNull;
 
 public class PageSourceManager
@@ -71,7 +72,13 @@ public class PageSourceManager
         private PageSourceProviderInstance(ConnectorPageSourceProviderFactory pageSourceProviderFactory, LocalMemoryContext sharedMemoryContext)
         {
             requireNonNull(sharedMemoryContext, "sharedMemoryContext is null");
-            this.pageSourceProvider = pageSourceProviderFactory.createPageSourceProvider(sharedMemoryContext::setBytes);
+            try {
+                this.pageSourceProvider = pageSourceProviderFactory.createPageSourceProvider(sharedMemoryContext::setBytes);
+            }
+            catch (Throwable failure) {
+                closeAllSuppress(failure, sharedMemoryContext::close);
+                throw failure;
+            }
             referenceCount.getFreeFuture().addListener(sharedMemoryContext::close, directExecutor());
         }
 
