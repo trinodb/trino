@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.deltalake;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
 import com.google.common.base.VerifyException;
 import com.google.common.collect.Comparators;
@@ -2632,18 +2633,8 @@ public class DeltaLakeMetadata
     {
         long readVersionValue = readVersion.get();
         if (currentVersion > readVersionValue) {
-            String transactionLogDirectory = getTransactionLogDir(tableLocation);
             for (long version = readVersionValue + 1; version <= currentVersion; version++) {
-                TransactionLogEntries transactionLogEntries;
-                try {
-                    long finalVersion = version;
-                    transactionLogEntries = getEntriesFromJson(version, fileSystem.newInputFile(getTransactionLogJsonEntryPath(transactionLogDirectory, version)), DataSize.of(0, BYTE))
-                            .orElseThrow(() -> new TrinoException(DELTA_LAKE_BAD_DATA, "Delta Lake log entries are missing for version " + finalVersion));
-                }
-                catch (IOException e) {
-                    throw new TrinoException(DELTA_LAKE_FILESYSTEM_ERROR, "Failed to access table metadata", e);
-                }
-                DeltaLakeCommitSummary commitSummary = new DeltaLakeCommitSummary(version, transactionLogEntries, fileSystem);
+                DeltaLakeCommitSummary commitSummary = readCommitSummary(fileSystem, tableLocation, version);
                 checkNoMetadataUpdates(commitSummary);
                 checkNoProtocolUpdates(commitSummary);
 
@@ -2665,6 +2656,70 @@ public class DeltaLakeMetadata
             // Avoid re-reading already processed transaction log entries in case of retries
             readVersion.set(currentVersion);
         }
+    }
+
+    /**
+     * Conflict detection for OPTIMIZE, which only compacts files and does not change the data of the table.
+     * Like Delta Lake's own conflict checker for transactions without data changes, it ignores files added by
+     * concurrent commits whatever the isolation level, and fails only when a concurrent commit removed a file
+     * the OPTIMIZE rewrote (e.g. a DELETE, MERGE, UPDATE, another OPTIMIZE, or a deletion vector update,
+     * which removes and re-adds the same path).
+     */
+    private void checkForConcurrentOptimizeConflicts(
+            ConnectorSession session,
+            TrinoFileSystem fileSystem,
+            Set<DeltaLakeScannedDataFile> scannedDataFiles,
+            long currentVersion,
+            AtomicReference<Long> readVersion,
+            String tableLocation,
+            int attemptCount)
+    {
+        long readVersionValue = readVersion.get();
+        if (currentVersion <= readVersionValue) {
+            return;
+        }
+        checkForConcurrentOptimizeConflicts(fileSystem, tableLocation, scannedDataFiles, readVersionValue, currentVersion);
+        LOG.debug("Completed checking for OPTIMIZE conflicts in the query %s for table versions %s to %s. Attempt: %s", session.getQueryId(), readVersionValue + 1, currentVersion, attemptCount);
+        // Avoid re-reading already processed transaction log entries in case of retries
+        readVersion.set(currentVersion);
+    }
+
+    @VisibleForTesting
+    static void checkForConcurrentOptimizeConflicts(
+            TrinoFileSystem fileSystem,
+            String tableLocation,
+            Set<DeltaLakeScannedDataFile> scannedDataFiles,
+            long readVersion,
+            long currentVersion)
+    {
+        Location tableLocationPath = Location.of(tableLocation);
+        Set<String> scannedFilePaths = scannedDataFiles.stream()
+                .map(DeltaLakeScannedDataFile::path)
+                .collect(toImmutableSet());
+        for (long version = readVersion + 1; version <= currentVersion; version++) {
+            DeltaLakeCommitSummary commitSummary = readCommitSummary(fileSystem, tableLocation, version);
+            checkNoMetadataUpdates(commitSummary);
+            checkNoProtocolUpdates(commitSummary);
+
+            for (String removedFilePath : commitSummary.getRemovedFilesPaths()) {
+                if (scannedFilePaths.contains(buildSplitPath(tableLocationPath, removedFilePath).toString())) {
+                    throw new TransactionFailedException("Conflicting concurrent writes found. Data files rewritten by OPTIMIZE were removed by another concurrent write operation.");
+                }
+            }
+        }
+    }
+
+    private static DeltaLakeCommitSummary readCommitSummary(TrinoFileSystem fileSystem, String tableLocation, long version)
+    {
+        TransactionLogEntries transactionLogEntries;
+        try {
+            transactionLogEntries = getEntriesFromJson(version, fileSystem.newInputFile(getTransactionLogJsonEntryPath(getTransactionLogDir(tableLocation), version)), DataSize.of(0, BYTE))
+                    .orElseThrow(() -> new TrinoException(DELTA_LAKE_BAD_DATA, "Delta Lake log entries are missing for version " + version));
+        }
+        catch (IOException e) {
+            throw new TrinoException(DELTA_LAKE_FILESYSTEM_ERROR, "Failed to access table metadata", e);
+        }
+        return new DeltaLakeCommitSummary(version, transactionLogEntries, fileSystem);
     }
 
     private static void checkNoProtocolUpdates(DeltaLakeCommitSummary commitSummary)
@@ -3251,7 +3306,7 @@ public class DeltaLakeMetadata
         long createdTime = Instant.now().toEpochMilli();
         TrinoFileSystem fileSystem = fileSystemFactory.create(session, tableCredentials);
         long currentVersion = getMandatoryCurrentVersion(fileSystem, tableLocation, readVersion.get());
-        checkForConcurrentTransactionConflicts(session, fileSystem, ImmutableList.of(optimizeHandle.getEnforcedPartitionConstraint()), isolationLevel, currentVersion, readVersion, tableLocation, attemptCount);
+        checkForConcurrentOptimizeConflicts(session, fileSystem, scannedDataFiles, currentVersion, readVersion, tableLocation, attemptCount);
         long commitVersion = currentVersion + 1;
         transactionLogWriter.appendCommitInfoEntry(getCommitInfoEntry(
                 session,
