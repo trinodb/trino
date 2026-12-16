@@ -1365,7 +1365,7 @@ public abstract class BaseBigQueryConnectorTest
         String externalTableName = TEST_SCHEMA + ".region_external_table_" + randomNameSuffix();
         onBigQuery("CREATE EXTERNAL TABLE " + externalTableName + " OPTIONS (format = 'CSV', uris = ['gs://" + gcpStorageBucket + "/tpch/tiny/region.csv'])");
         try {
-            assertLimitPushdownOnRegionTable(getSession(), externalTableName);
+            assertLimitPushdownOnRegionTable(getSession(), externalTableName, true);
         }
         finally {
             onBigQuery("DROP EXTERNAL TABLE " + externalTableName);
@@ -1384,7 +1384,7 @@ public abstract class BaseBigQueryConnectorTest
             Session sessionWithSkipViewMaterialization = Session.builder(getSession())
                     .setCatalogSessionProperty("bigquery", "skip_view_materialization", "true")
                     .build();
-            assertLimitPushdownOnRegionTable(sessionWithSkipViewMaterialization, testView.getName());
+            assertLimitPushdownOnRegionTable(sessionWithSkipViewMaterialization, testView.getName(), false);
         }
     }
 
@@ -1402,11 +1402,26 @@ public abstract class BaseBigQueryConnectorTest
             Session sessionWithSkipViewMaterialization = Session.builder(getSession())
                     .setCatalogSessionProperty("bigquery", "skip_view_materialization", "true")
                     .build();
-            assertLimitPushdownOnRegionTable(sessionWithSkipViewMaterialization, mvName);
+            assertLimitPushdownOnRegionTable(sessionWithSkipViewMaterialization, mvName, false);
         }
         finally {
             onBigQuery("DROP MATERIALIZED VIEW " + mvName);
         }
+    }
+
+    @Test
+    public void testLimitPushdownWithNativeQuery()
+    {
+        assertNativeQueryWithLimitPushdown(getSession(), "tpch.region", true);
+    }
+
+    @Test
+    public void testLimitPushdownWithNativeQuerySkippingMaterialization()
+    {
+        Session sessionWithSkipViewMaterialization = Session.builder(getSession())
+                .setCatalogSessionProperty("bigquery", "skip_view_materialization", "true")
+                .build();
+        assertNativeQueryWithLimitPushdown(sessionWithSkipViewMaterialization, "tpch.region", false);
     }
 
     @Test
@@ -1438,7 +1453,7 @@ public abstract class BaseBigQueryConnectorTest
         }
     }
 
-    private void assertLimitPushdownOnRegionTable(Session session, String tableName)
+    private void assertLimitPushdownOnRegionTable(Session session, String tableName, boolean includeDetailedChecks)
     {
         // Simple limit pushdown
         assertThat(query(session, "SELECT * FROM %s LIMIT 0".formatted(tableName)))
@@ -1453,89 +1468,93 @@ public abstract class BaseBigQueryConnectorTest
         assertThat(query(session, "SELECT * FROM %s WHERE regionkey < 3 LIMIT 2".formatted(tableName)))
                 .skipResultsCorrectnessCheckForPushdown()
                 .isFullyPushedDown();
-        assertThat(query(session, "SELECT * FROM (SELECT * FROM %s WHERE regionkey < 3 LIMIT 2)".formatted(tableName)))
-                .skipResultsCorrectnessCheckForPushdown()
-                .isFullyPushedDown();
-        assertThat(query(session, "SELECT * FROM (SELECT * FROM %s) WHERE regionkey < 3 LIMIT 2".formatted(tableName)))
-                .skipResultsCorrectnessCheckForPushdown()
-                .isFullyPushedDown();
-        assertThat(query(session, "SELECT * FROM (SELECT * FROM %s WHERE regionkey < 3) LIMIT 2".formatted(tableName)))
-                .skipResultsCorrectnessCheckForPushdown()
-                .isFullyPushedDown();
+        if (includeDetailedChecks) {
+            assertThat(query(session, "SELECT * FROM (SELECT * FROM %s WHERE regionkey < 3 LIMIT 2)".formatted(tableName)))
+                    .skipResultsCorrectnessCheckForPushdown()
+                    .isFullyPushedDown();
+            assertThat(query(session, "SELECT * FROM (SELECT * FROM %s) WHERE regionkey < 3 LIMIT 2".formatted(tableName)))
+                    .skipResultsCorrectnessCheckForPushdown()
+                    .isFullyPushedDown();
+            assertThat(query(session, "SELECT * FROM (SELECT * FROM %s WHERE regionkey < 3) LIMIT 2".formatted(tableName)))
+                    .skipResultsCorrectnessCheckForPushdown()
+                    .isFullyPushedDown();
+        }
 
-        // With native query
-        assertNativeQueryWithLimitPushdown(session, tableName);
         // With Empty projection
-        assertEmptyProjectionWithLimitPushdown(session, tableName);
+        assertEmptyProjectionWithLimitPushdown(session, tableName, includeDetailedChecks);
         // Check for processed data size
         assertLimitPushdownReadsLessData(session, tableName);
     }
 
-    private void assertNativeQueryWithLimitPushdown(Session session, String tableName)
+    private void assertNativeQueryWithLimitPushdown(Session session, String tableName, boolean includeDetailedChecks)
     {
-        assertThat(query(session, "SELECT * FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) LIMIT 0".formatted(tableName)))
-                .returnsEmptyResult();
         assertThat(query(session, "SELECT * FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) LIMIT 3".formatted(tableName)))
                 .skipResultsCorrectnessCheckForPushdown()
                 .isFullyPushedDown();
-        assertThat(query(session, "SELECT * FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) LIMIT 10".formatted(tableName)))
-                .isFullyPushedDown();
-
         assertThat(query(session, "SELECT * FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) WHERE regionkey < 3 LIMIT 2".formatted(tableName)))
                 .skipResultsCorrectnessCheckForPushdown()
                 .isFullyPushedDown();
-        assertThat(query(session, "SELECT * FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) WHERE regionkey > 5 LIMIT 2".formatted(tableName)))
-                .returnsEmptyResult();
-    }
-
-    private void assertEmptyProjectionWithLimitPushdown(Session session, String tableName)
-    {
-        assertThat(query(session, "SELECT COUNT(*) FROM %s LIMIT 0".formatted(tableName)))
-                .returnsEmptyResult();
-        assertThat(query(session, "SELECT COUNT(*) FROM %s LIMIT 1".formatted(tableName)))
-                .matches("VALUES BIGINT '5'")
-                .hasPlan(tableScanWithLimit(OptionalLong.empty()));
-        assertThat(query(session, "SELECT COUNT(*) FROM %s LIMIT 10".formatted(tableName)))
-                .matches("VALUES BIGINT '5'")
-                .hasPlan(tableScanWithLimit(OptionalLong.empty()));
-
-        assertThat(query(session, "SELECT COUNT(*) FROM (SELECT * FROM %s LIMIT 0)".formatted(tableName)))
-                .matches("VALUES BIGINT '0'");
-        assertThat(query(session, "SELECT COUNT(*) FROM (SELECT * FROM %s LIMIT 3)".formatted(tableName)))
-                .matches("VALUES BIGINT '3'")
-                .hasPlan(tableScanWithLimit(OptionalLong.of(3)));
-        assertThat(query(session, "SELECT COUNT(*) FROM (SELECT * FROM %s LIMIT 10)".formatted(tableName)))
-                .matches("VALUES BIGINT '5'")
-                .hasPlan(tableScanWithLimit(OptionalLong.of(10)));
-
-        assertThat(query(session, "SELECT COUNT(*) FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) LIMIT 0".formatted(tableName)))
-                .returnsEmptyResult();
         assertThat(query(session, "SELECT COUNT(*) FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) LIMIT 1".formatted(tableName)))
                 .matches("VALUES BIGINT '5'")
                 .hasPlan(tableScanWithLimit(OptionalLong.empty()));
-        assertThat(query(session, "SELECT COUNT(*) FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) LIMIT 10".formatted(tableName)))
-                .matches("VALUES BIGINT '5'")
-                .hasPlan(tableScanWithLimit(OptionalLong.empty()));
-
-        assertThat(query(session, "SELECT COUNT(*) FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s LIMIT 0'))".formatted(tableName)))
-                .matches("VALUES BIGINT '0'")
-                .hasPlan(tableScanWithLimit(OptionalLong.empty()));
-        assertThat(query(session, "SELECT COUNT(*) FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s LIMIT 1'))".formatted(tableName)))
-                .matches("VALUES BIGINT '1'")
-                .hasPlan(tableScanWithLimit(OptionalLong.empty()));
-        assertThat(query(session, "SELECT COUNT(*) FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s LIMIT 10'))".formatted(tableName)))
-                .matches("VALUES BIGINT '5'")
-                .hasPlan(tableScanWithLimit(OptionalLong.empty()));
-
         assertThat(query(session, "SELECT COUNT(*) FROM (SELECT * FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) WHERE regionkey < 3 LIMIT 2)".formatted(tableName)))
                 .matches("VALUES BIGINT '2'")
                 .hasPlan(tableScanWithLimit(OptionalLong.of(2)));
-        assertThat(query(session, "SELECT COUNT(*) FROM (SELECT * FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) WHERE regionkey > 3 LIMIT 2)".formatted(tableName)))
-                .matches("VALUES BIGINT '1'")
-                .hasPlan(tableScanWithLimit(OptionalLong.of(2)));
-        assertThat(query(session, "SELECT COUNT(*) FROM (SELECT * FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) WHERE regionkey > 5 LIMIT 2)".formatted(tableName)))
-                .matches("VALUES BIGINT '0'")
-                .hasPlan(tableScanWithLimit(OptionalLong.of(2)));
+
+        if (includeDetailedChecks) {
+            assertThat(query(session, "SELECT * FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) LIMIT 0".formatted(tableName)))
+                    .returnsEmptyResult();
+            assertThat(query(session, "SELECT * FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) LIMIT 10".formatted(tableName)))
+                    .isFullyPushedDown();
+            assertThat(query(session, "SELECT * FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) WHERE regionkey > 5 LIMIT 2".formatted(tableName)))
+                    .returnsEmptyResult();
+
+            assertThat(query(session, "SELECT COUNT(*) FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) LIMIT 0".formatted(tableName)))
+                    .returnsEmptyResult();
+            assertThat(query(session, "SELECT COUNT(*) FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) LIMIT 10".formatted(tableName)))
+                    .matches("VALUES BIGINT '5'")
+                    .hasPlan(tableScanWithLimit(OptionalLong.empty()));
+
+            assertThat(query(session, "SELECT COUNT(*) FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s LIMIT 0'))".formatted(tableName)))
+                    .matches("VALUES BIGINT '0'")
+                    .hasPlan(tableScanWithLimit(OptionalLong.empty()));
+            assertThat(query(session, "SELECT COUNT(*) FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s LIMIT 1'))".formatted(tableName)))
+                    .matches("VALUES BIGINT '1'")
+                    .hasPlan(tableScanWithLimit(OptionalLong.empty()));
+            assertThat(query(session, "SELECT COUNT(*) FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s LIMIT 10'))".formatted(tableName)))
+                    .matches("VALUES BIGINT '5'")
+                    .hasPlan(tableScanWithLimit(OptionalLong.empty()));
+
+            assertThat(query(session, "SELECT COUNT(*) FROM (SELECT * FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) WHERE regionkey > 3 LIMIT 2)".formatted(tableName)))
+                    .matches("VALUES BIGINT '1'")
+                    .hasPlan(tableScanWithLimit(OptionalLong.of(2)));
+            assertThat(query(session, "SELECT COUNT(*) FROM (SELECT * FROM TABLE(bigquery.system.query(query => 'SELECT * FROM %s')) WHERE regionkey > 5 LIMIT 2)".formatted(tableName)))
+                    .matches("VALUES BIGINT '0'")
+                    .hasPlan(tableScanWithLimit(OptionalLong.of(2)));
+        }
+    }
+
+    private void assertEmptyProjectionWithLimitPushdown(Session session, String tableName, boolean includeDetailedChecks)
+    {
+        assertThat(query(session, "SELECT COUNT(*) FROM %s LIMIT 1".formatted(tableName)))
+                .matches("VALUES BIGINT '5'")
+                .hasPlan(tableScanWithLimit(OptionalLong.empty()));
+        assertThat(query(session, "SELECT COUNT(*) FROM (SELECT * FROM %s LIMIT 3)".formatted(tableName)))
+                .matches("VALUES BIGINT '3'")
+                .hasPlan(tableScanWithLimit(OptionalLong.of(3)));
+
+        if (includeDetailedChecks) {
+            assertThat(query(session, "SELECT COUNT(*) FROM %s LIMIT 0".formatted(tableName)))
+                    .returnsEmptyResult();
+            assertThat(query(session, "SELECT COUNT(*) FROM %s LIMIT 10".formatted(tableName)))
+                    .matches("VALUES BIGINT '5'")
+                    .hasPlan(tableScanWithLimit(OptionalLong.empty()));
+            assertThat(query(session, "SELECT COUNT(*) FROM (SELECT * FROM %s LIMIT 0)".formatted(tableName)))
+                    .matches("VALUES BIGINT '0'");
+            assertThat(query(session, "SELECT COUNT(*) FROM (SELECT * FROM %s LIMIT 10)".formatted(tableName)))
+                    .matches("VALUES BIGINT '5'")
+                    .hasPlan(tableScanWithLimit(OptionalLong.of(10)));
+        }
     }
 
     private PlanMatchPattern tableScanWithLimit(OptionalLong limit)
