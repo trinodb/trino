@@ -31,6 +31,7 @@ import io.trino.spi.connector.ConnectorMetadata;
 import io.trino.spi.connector.ConnectorNodePartitioningProvider;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorSplitSource;
+import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.connector.ConnectorTableExecuteHandle;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTableLayout;
@@ -111,6 +112,7 @@ public class MockConnectorFactory
     private final BiFunction<ConnectorSession, SchemaTablePrefix, Map<SchemaTableName, ConnectorMaterializedViewDefinition>> getMaterializedViews;
     private final BiFunction<ConnectorSession, SchemaTableName, MaterializedViewFreshness> getMaterializedViewFreshness;
     private final BiFunction<ConnectorSession, SchemaTableName, ConnectorTableHandle> getTableHandle;
+    private final BiFunction<ConnectorSession, ConnectorTableHandle, Optional<ConnectorTableCredentials>> getTableCredentials;
     private final Function<SchemaTableName, List<ColumnMetadata>> getColumns;
     private final Function<SchemaTableName, Optional<String>> getComment;
     private final Optional<Function<SchemaTableName, List<MockConnectorColumnHandle>>> getColumnHandles;
@@ -178,6 +180,7 @@ public class MockConnectorFactory
             BiFunction<ConnectorSession, SchemaTablePrefix, Map<SchemaTableName, ConnectorMaterializedViewDefinition>> getMaterializedViews,
             BiFunction<ConnectorSession, SchemaTableName, MaterializedViewFreshness> getMaterializedViewFreshness,
             BiFunction<ConnectorSession, SchemaTableName, ConnectorTableHandle> getTableHandle,
+            BiFunction<ConnectorSession, ConnectorTableHandle, Optional<ConnectorTableCredentials>> getTableCredentials,
             Function<SchemaTableName, List<ColumnMetadata>> getColumns,
             Function<SchemaTableName, Optional<String>> getComment,
             Optional<Function<SchemaTableName, List<MockConnectorColumnHandle>>> getColumnHandles,
@@ -241,6 +244,7 @@ public class MockConnectorFactory
         this.getMaterializedViews = requireNonNull(getMaterializedViews, "getMaterializedViews is null");
         this.getMaterializedViewFreshness = requireNonNull(getMaterializedViewFreshness, "getMaterializedViewFreshness is null");
         this.getTableHandle = requireNonNull(getTableHandle, "getTableHandle is null");
+        this.getTableCredentials = requireNonNull(getTableCredentials, "getTableCredentials is null");
         this.getColumns = requireNonNull(getColumns, "getColumns is null");
         this.getComment = requireNonNull(getComment, "getComment is null");
         this.getColumnHandles = requireNonNull(getColumnHandles, "getColumnHandles is null");
@@ -314,6 +318,7 @@ public class MockConnectorFactory
                 getMaterializedViews,
                 getMaterializedViewFreshness,
                 getTableHandle,
+                getTableCredentials,
                 getColumns,
                 getComment,
                 getColumnHandles,
@@ -482,6 +487,7 @@ public class MockConnectorFactory
             throw new UnsupportedOperationException("getMaterializedViewFreshness is not implemented");
         };
         private BiFunction<ConnectorSession, SchemaTableName, ConnectorTableHandle> getTableHandle = defaultGetTableHandle();
+        private BiFunction<ConnectorSession, ConnectorTableHandle, Optional<ConnectorTableCredentials>> getTableCredentials = (_, _) -> Optional.empty();
         private Function<SchemaTableName, List<ColumnMetadata>> getColumns = defaultGetColumns();
         private boolean getColumnsSet;
         private Function<SchemaTableName, Optional<String>> getComment = _ -> Optional.empty();
@@ -624,6 +630,12 @@ public class MockConnectorFactory
         public Builder withGetTableHandle(BiFunction<ConnectorSession, SchemaTableName, ConnectorTableHandle> getTableHandle)
         {
             this.getTableHandle = requireNonNull(getTableHandle, "getTableHandle is null");
+            return this;
+        }
+
+        public Builder withGetTableCredentials(BiFunction<ConnectorSession, ConnectorTableHandle, Optional<ConnectorTableCredentials>> getTableCredentials)
+        {
+            this.getTableCredentials = requireNonNull(getTableCredentials, "getTableCredentials is null");
             return this;
         }
 
@@ -968,6 +980,7 @@ public class MockConnectorFactory
                     getMaterializedViews,
                     getMaterializedViewFreshness,
                     getTableHandle,
+                    getTableCredentials,
                     getColumns,
                     getComment,
                     getColumnHandles,
