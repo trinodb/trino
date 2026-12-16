@@ -2498,6 +2498,10 @@ public class TestTimestamp
     @Test
     public void testLiteralAtRangeBounds()
     {
+        assertThat(assertions.expression("TIMESTAMP '-290308-12-21 19:59:05.224192'"))
+                .isEqualTo(SqlTimestamp.newInstance(6, Long.MIN_VALUE, 0));
+        assertThat(assertions.expression("TIMESTAMP '-290308-12-21 19:59:05.224192000000'"))
+                .isEqualTo(SqlTimestamp.newInstance(12, Long.MIN_VALUE, 0));
         assertThat(assertions.expression("TIMESTAMP '294247-01-10 04:00:54.775807'"))
                 .isEqualTo(SqlTimestamp.newInstance(6, Long.MAX_VALUE, 0));
         assertThat(assertions.expression("TIMESTAMP '294247-01-10 04:00:54.775807999999'"))
@@ -2520,6 +2524,8 @@ public class TestTimestamp
     {
         assertThat(assertions.expression("CAST('-290308-12-21 19:59:05.224192' AS TIMESTAMP(6))"))
                 .isEqualTo(SqlTimestamp.newInstance(6, Long.MIN_VALUE, 0));
+        assertThat(assertions.expression("CAST('-290308-12-21 19:59:05.224192' AS TIMESTAMP(12))"))
+                .isEqualTo(SqlTimestamp.newInstance(12, Long.MIN_VALUE, 0));
         assertThat(assertions.expression("CAST('294247-01-10 04:00:54.775807' AS TIMESTAMP(6))"))
                 .isEqualTo(SqlTimestamp.newInstance(6, Long.MAX_VALUE, 0));
         assertThat(assertions.expression("CAST('294247-01-10 04:00:54.775807999999' AS TIMESTAMP(12))"))
