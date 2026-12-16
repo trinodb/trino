@@ -34,6 +34,7 @@ import org.apache.parquet.bytes.ByteBufferAllocator;
 import org.apache.parquet.bytes.HeapByteBufferAllocator;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.values.ValuesWriter;
+import org.apache.parquet.column.values.delta.DeltaBinaryPackingValuesWriterForInteger;
 import org.apache.parquet.column.values.dictionary.DictionaryValuesWriter.PlainIntegerDictionaryValuesWriter;
 import org.apache.parquet.column.values.fallback.FallbackValuesWriter;
 import org.apache.parquet.column.values.plain.PlainValuesWriter;
@@ -177,7 +178,9 @@ public abstract class AbstractColumnReaderRowRangesTest
                         Optional.of(toRowRange(4096)),
                         Optional.of(toRowRange(956)),
                         Optional.of(toRowRanges(range(101, 900))),
-                        Optional.of(toRowRanges(range(56, 89), range(120, 250), range(300, 455), range(600, 980), range(2345, 3140))))
+                        Optional.of(toRowRanges(range(56, 89), range(120, 250), range(300, 455), range(600, 980), range(2345, 3140))),
+                        // Ranges starting 1 + 128 * n values into a page, where a DELTA_BINARY_PACKED skip ends on a block boundary
+                        Optional.of(toRowRanges(range(0, 99), range(257, 700), range(1025, 2000))))
                 .collect(toDataProvider());
         Object[][] pageRowRanges = Stream.of(
                         ImmutableList.of(range(0, 4095)),
@@ -307,7 +310,7 @@ public abstract class AbstractColumnReaderRowRangesTest
 
         return Arrays.stream(cartesianProduct(definitionLevelsProviders, repetitionLevelsProviders, dictionaryEncodings))
                 // Skip ALL_NULLS case for dictionary encoded data, a nullable field with max definition level 2 has only nulls at definition level 1
-                .filter(args -> !isAllNulls(field, (DefinitionLevelsProvider) args[0]) || args[2].equals(DictionaryEncoding.NONE))
+                .filter(args -> !isAllNulls(field, (DefinitionLevelsProvider) args[0]) || (args[2] != DictionaryEncoding.ALL && args[2] != DictionaryEncoding.MIXED))
                 .map(args -> new ColumnReaderInput(columnReaderProvider, (DefinitionLevelsProvider) args[0], (RepetitionLevelsProvider) args[1], (DictionaryEncoding) args[2]))
                 .toArray(ColumnReaderInput[]::new);
     }
@@ -503,6 +506,8 @@ public abstract class AbstractColumnReaderRowRangesTest
         NONE,
         ALL,
         MIXED,
+        // No dictionary, values encoded with DELTA_BINARY_PACKED instead of PLAIN
+        DELTA_BINARY_PACKED,
     }
 
     /**
@@ -559,11 +564,14 @@ public abstract class AbstractColumnReaderRowRangesTest
                     new TestingPlainIntegerDictionaryValuesWriter(numDictionaryPages, RLE_DICTIONARY, Encoding.PLAIN, HeapByteBufferAllocator.getInstance()),
                     new PlainValuesWriter(1000, 1000, HeapByteBufferAllocator.getInstance()));
         }
+        else if (dictionaryEncoding == DictionaryEncoding.DELTA_BINARY_PACKED) {
+            encoder = new DeltaBinaryPackingValuesWriterForInteger(1000, 1000, HeapByteBufferAllocator.getInstance());
+        }
         else {
             encoder = new PlainValuesWriter(1000, 1000, HeapByteBufferAllocator.getInstance());
         }
         List<Page> inputPages = createDataPages(testingPages, encoder, maxDef, required);
-        if (dictionaryEncoding != DictionaryEncoding.NONE) {
+        if (dictionaryEncoding == DictionaryEncoding.ALL || dictionaryEncoding == DictionaryEncoding.MIXED) {
             inputPages = ImmutableList.<Page>builder().add(toTrinoDictionaryPage(encoder.toDictPageAndClose())).addAll(inputPages).build();
         }
         return new PageReader(

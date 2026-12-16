@@ -188,12 +188,8 @@ public final class DeltaBinaryPackedDecoders
         protected abstract void setValue(ValuesType values, int offset, long value);
 
         /**
-         * This method needs to do two things:
-         * <ul>
-         * <li>Set output[outputOffset-1] to 'previousValue'. This way the inner loops are consistent and can handle iterations in batches of 32.
-         * This is needed since some values might have been skipped</li>
-         * <li>Delegate unpacking to the corresponding static method from DeltaPackingUtils class</li>
-         * </ul>
+         * Delegates unpacking to the corresponding static method from DeltaPackingUtils class, which adds the deltas
+         * to output[outputOffset-1]. The caller must make sure that slot holds 'previousValue'.
          *
          * @return Last value read
          */
@@ -214,12 +210,17 @@ public final class DeltaBinaryPackedDecoders
         @SuppressWarnings("SuspiciousSystemArraycopy")
         public void readInternal(ValuesType values, int offset, int length)
         {
+            // unpack adds deltas to output[outputOffset - 1], so a full block can be unpacked straight into the output
+            // only after this call has written the value before it. The caller may have skipped values, switched
+            // pages, or transformed values in place since the last call, so the slot is not trusted across calls.
+            boolean outputHasPreviousValue = false;
             // This condition will be true only for the first time and then continue to
             // return false hopefully making branch prediction efficient
             if (alreadyReadInBlock == FIRST_VALUE && length > 0) {
                 setValue(values, offset++, previousValue);
                 length--;
                 alreadyReadInBlock = 0;
+                outputHasPreviousValue = true;
             }
 
             if (alreadyReadInBlock != 0) { // Partially read block
@@ -227,6 +228,7 @@ public final class DeltaBinaryPackedDecoders
                 // Leverage the fact that arrayCopy does not have array types specified
                 System.arraycopy(blockValues, alreadyReadInBlock + 1, values, offset, chunkSize);
                 markRead(chunkSize);
+                outputHasPreviousValue = chunkSize > 0;
 
                 offset += chunkSize;
                 length -= chunkSize;
@@ -243,14 +245,15 @@ public final class DeltaBinaryPackedDecoders
                     length = 0;
                 }
                 else { // read full block
-                    if (offset == 0) {
-                        // Special case: The decoder is in the middle of the page but the output offset is 0. This prevents
+                    if (!outputHasPreviousValue) {
+                        // Special case: output[offset-1] was not written by this call, e.g. the output offset is 0. This prevents
                         // us from leveraging output[offset-1] position to streamline the unpacking operation,
                         // The solution is to use the temporary buffer.
-                        // This is a rare case that happens at most once every Trino page (~1MB or more)
+                        // This happens at most once per read call
                         setValue(blockValues, 0, previousValue);
                         readBlock(blockValues, 1); // Write data to temporary buffer
                         System.arraycopy(blockValues, 1, values, offset, blockSize);
+                        outputHasPreviousValue = true;
                     }
                     else {
                         readBlock(values, offset); // Write data directly to output buffer

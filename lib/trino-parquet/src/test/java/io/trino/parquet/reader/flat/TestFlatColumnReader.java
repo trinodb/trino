@@ -33,6 +33,7 @@ import io.trino.spi.block.Block;
 import org.apache.parquet.bytes.HeapByteBufferAllocator;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.values.ValuesWriter;
+import org.apache.parquet.column.values.delta.DeltaBinaryPackingValuesWriterForInteger;
 import org.apache.parquet.column.values.dictionary.DictionaryValuesWriter;
 import org.apache.parquet.column.values.rle.RunLengthBitPackingHybridValuesWriter;
 import org.apache.parquet.schema.PrimitiveType;
@@ -48,6 +49,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Random;
+import java.util.stream.IntStream;
 
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetEncoding.BIT_PACKED;
@@ -224,6 +226,71 @@ public class TestFlatColumnReader
         format.assertBlock(values, selected, 1, 0, 2);
         format.assertBlock(values, selected, 7, 2, 1);
         format.assertBlock(values, selected, 9, 3, 1);
+    }
+
+    @Test
+    public void testReadSelectedDeltaPositionsAfterBlockBoundarySkip()
+            throws IOException
+    {
+        testReadSelectedDeltaPositions(FIELD, new boolean[2000]);
+    }
+
+    @Test
+    public void testReadSelectedNullableDeltaPositionsAfterBlockBoundarySkip()
+            throws IOException
+    {
+        // Nulls in the first run make it decode into a temporary buffer, and it ends with a null. The later runs have
+        // no nulls and are read straight into the output.
+        boolean[] isNull = new boolean[2000];
+        for (int row = 10; row < 20; row += 3) {
+            isNull[row] = true;
+        }
+        testReadSelectedDeltaPositions(OPTIONAL_FIELD, isNull);
+    }
+
+    private void testReadSelectedDeltaPositions(PrimitiveField field, boolean[] isNull)
+            throws IOException
+    {
+        Random random = new Random(42);
+        Integer[] values = new Integer[isNull.length];
+        ValuesWriter writer = new DeltaBinaryPackingValuesWriterForInteger(isNull.length * 4, isNull.length * 4, HeapByteBufferAllocator.getInstance());
+        int value = 1_000_000;
+        for (int row = 0; row < isNull.length; row++) {
+            value += 1000 + random.nextInt(3) - 1;
+            if (!isNull[row]) {
+                values[row] = value;
+                writer.writeInteger(value);
+            }
+        }
+        DataPage page = createNullableDataPage(V1, writer, field, isNull);
+
+        // The first value of a DELTA_BINARY_PACKED page is in its header, so a skip to 1 + 128 * n values ends on a block
+        // boundary. The second and third runs start there and are longer than one block.
+        int[] runStarts = {10, rowAfterNonNulls(isNull, 129), rowAfterNonNulls(isNull, 1025)};
+        int[] runLengths = {10, 271, 275};
+        int[] positions = IntStream.range(0, runStarts.length)
+                .flatMap(run -> IntStream.range(runStarts[run], runStarts[run] + runLengths[run]))
+                .toArray();
+
+        ColumnReader reader = createColumnReader(field);
+        reader.setPageReader(getPageReaderMock(List.of(page), null), Optional.empty());
+        reader.prepareNextRead(isNull.length);
+        Block selected = reader.readPrimitive(positions, 0, positions.length).getBlock();
+        assertThat(nullableIntValues(selected)).isEqualTo(Arrays.stream(positions).mapToObj(row -> values[row]).toList());
+    }
+
+    private static int rowAfterNonNulls(boolean[] isNull, int nonNullCount)
+    {
+        int count = 0;
+        for (int row = 0; row < isNull.length; row++) {
+            if (count == nonNullCount) {
+                return row;
+            }
+            if (!isNull[row]) {
+                count++;
+            }
+        }
+        throw new IllegalArgumentException("Fewer than %s non-null values".formatted(nonNullCount));
     }
 
     @Test
