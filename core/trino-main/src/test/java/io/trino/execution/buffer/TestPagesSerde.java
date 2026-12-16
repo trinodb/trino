@@ -37,6 +37,9 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import javax.crypto.SecretKey;
 
@@ -44,6 +47,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
@@ -64,6 +68,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
 
 @TestInstance(PER_CLASS)
 @Execution(CONCURRENT)
@@ -83,43 +88,9 @@ public class TestPagesSerde
         blockEncodingSerde = null;
     }
 
-    @Test
-    public void testRoundTrip()
-    {
-        // empty pages
-        testRoundTrip(ImmutableList.of(), 0);
-        testRoundTrip(ImmutableList.of(BIGINT), 0);
-        // tiny pages
-        testRoundTrip(ImmutableList.of(BIGINT), 1);
-        testRoundTrip(ImmutableList.of(VARCHAR), 1);
-        testRoundTrip(ImmutableList.of(VARCHAR, DOUBLE), 1);
-        testRoundTrip(ImmutableList.of(BIGINT), 30);
-        testRoundTrip(ImmutableList.of(VARCHAR), 20);
-        testRoundTrip(ImmutableList.of(VARCHAR, DOUBLE), 15);
-        // small pages
-        testRoundTrip(ImmutableList.of(BIGINT), 300);
-        testRoundTrip(ImmutableList.of(VARCHAR), 200);
-        testRoundTrip(ImmutableList.of(VARCHAR, DOUBLE), 150);
-        testRoundTrip(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 300);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 200);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR), 150);
-        // medium pages
-        testRoundTrip(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 3000);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 2000);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR), 1500);
-        testRoundTrip(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 12000);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 9000);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR, BIGINT), 8000);
-        // jumbo pages
-        testRoundTrip(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 30000);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 20000);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR), 15000);
-        testRoundTrip(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 120000);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 90000);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR, BIGINT), 80000);
-    }
-
-    private void testRoundTrip(List<Type> types, int rowCount)
+    @ParameterizedTest
+    @MethodSource("roundTripCases")
+    public void testRoundTrip(List<Type> types, int rowCount)
     {
         LineItemGenerator lineItemGenerator = new LineItemGenerator(1, 1, 1);
         Iterator<LineItem> iterator = lineItemGenerator.iterator();
@@ -127,7 +98,50 @@ public class TestPagesSerde
         List<Page> pages = IntStream.range(0, pageCount)
                 .mapToObj(_ -> generatePage(types, rowCount, iterator))
                 .collect(toImmutableList());
-        testRoundTrip(types, pages);
+        // Tiny 107-byte blocks are covered on empty through medium pages (up to 12,000 rows);
+        // skip them on jumbo pages where they split a single page into >100k encrypted/compressed blocks.
+        if (rowCount < 15_000) {
+            testRoundTrip(types, pages, 107);
+        }
+        testRoundTrip(types, pages, 1009);
+        testRoundTrip(types, pages, 64 * 1024);
+        testRoundTrip(types, pages, 128 * 1024);
+    }
+
+    private static Stream<Arguments> roundTripCases()
+    {
+        return Stream.of(
+                // empty pages
+                arguments(ImmutableList.of(), 0),
+                arguments(ImmutableList.of(BIGINT), 0),
+                // tiny pages
+                arguments(ImmutableList.of(BIGINT), 1),
+                arguments(ImmutableList.of(VARCHAR), 1),
+                arguments(ImmutableList.of(VARCHAR, DOUBLE), 1),
+                arguments(ImmutableList.of(BIGINT), 30),
+                arguments(ImmutableList.of(VARCHAR), 20),
+                arguments(ImmutableList.of(VARCHAR, DOUBLE), 15),
+                // small pages
+                arguments(ImmutableList.of(BIGINT), 300),
+                arguments(ImmutableList.of(VARCHAR), 200),
+                arguments(ImmutableList.of(VARCHAR, DOUBLE), 150),
+                arguments(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 300),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 200),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR), 150),
+                // medium pages
+                arguments(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 3000),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 2000),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR), 1500),
+                arguments(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 12000),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 9000),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR, BIGINT), 8000),
+                // jumbo pages
+                arguments(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 30000),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 20000),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR), 15000),
+                arguments(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 120000),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 90000),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR, BIGINT), 80000));
     }
 
     private void testRoundTrip(List<Type> types, List<Page> pages)
