@@ -143,6 +143,13 @@ public class TestIcebergMetadataListing
                 WHERE table_schema = 'test_schema' AND table_name IN ('hive_table', 'iceberg_table1')
                 """,
                 "VALUES 'hive_table', 'iceberg_table1'");
+        // Selecting table_type lists relation types instead of table names, which must list the same names
+        assertQuery(
+                """
+                SELECT table_name, table_type FROM hive.information_schema.tables
+                WHERE table_schema = 'test_schema' AND table_name IN ('hive_table', 'iceberg_table1')
+                """,
+                "VALUES ('hive_table', 'BASE TABLE'), ('iceberg_table1', 'BASE TABLE')");
     }
 
     @Test
@@ -154,6 +161,12 @@ public class TestIcebergMetadataListing
                 WHERE table_schema = 'test_schema' AND table_name = 'iceberg_materialized_view'
                 """,
                 "VALUES 'iceberg_materialized_view'");
+        assertQuery(
+                """
+                SELECT table_name, table_type FROM hive.information_schema.tables
+                WHERE table_schema = 'test_schema' AND table_name = 'iceberg_materialized_view'
+                """,
+                "VALUES ('iceberg_materialized_view', 'BASE TABLE')");
     }
 
     @Test
@@ -162,6 +175,15 @@ public class TestIcebergMetadataListing
         assertQueryReturnsEmptyResult(
                 """
                 SELECT table_name FROM hive.information_schema.tables
+                WHERE table_schema = 'test_schema' AND table_name = 'missing_table'
+                """);
+        assertThat(filterInvocations(getQueryRunner().getSpans()))
+                .containsOnlyOnce(GET_TABLE)
+                .doesNotContain(GET_TABLES);
+
+        assertQueryReturnsEmptyResult(
+                """
+                SELECT table_name, table_type FROM hive.information_schema.tables
                 WHERE table_schema = 'test_schema' AND table_name = 'missing_table'
                 """);
         assertThat(filterInvocations(getQueryRunner().getSpans()))

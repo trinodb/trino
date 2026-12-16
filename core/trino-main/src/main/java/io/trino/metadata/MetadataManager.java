@@ -670,11 +670,16 @@ public final class MetadataManager
 
         Optional<QualifiedObjectName> objectName = prefix.asQualifiedObjectName();
         if (objectName.isPresent()) {
-            Optional<RelationType> relationType = getRelationTypeIfExists(session, objectName.get());
+            AtomicBoolean tableResolutionFailed = new AtomicBoolean();
+            Optional<RelationType> relationType = getRelationTypeIfExists(session, objectName.get(), _ -> tableResolutionFailed.set(true));
             if (relationType.isPresent()) {
                 return ImmutableMap.of(objectName.get().asSchemaTableName(), relationType.get());
             }
-            return ImmutableMap.of();
+            if (!tableResolutionFailed.get() && !mayListUnresolvedRelation(session, objectName.get())) {
+                return ImmutableMap.of();
+            }
+            // Resolving the table failed, or the connector may list the name without resolving it. Check the schema listing as listTables does,
+            // so that selecting the relation type, e.g. table_type of information_schema.tables, does not change which names are listed
         }
 
         Optional<CatalogMetadata> catalog = getOptionalCatalogMetadata(session, prefix.getCatalogName());
@@ -690,6 +695,7 @@ public final class MetadataManager
                 }
                 metadata.getRelationTypes(connectorSession, prefix.getSchemaName()).entrySet().stream()
                         .filter(entry -> !isExternalInformationSchema(catalogHandle, entry.getKey().getSchemaName()))
+                        .filter(entry -> prefix.matches(convertFromSchemaTableName(prefix.getCatalogName()).apply(entry.getKey())))
                         .forEach(entry -> relationTypes.put(entry.getKey(), entry.getValue()));
             }
         }

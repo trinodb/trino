@@ -19,6 +19,7 @@ import io.trino.Session;
 import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.MockConnectorTableHandle;
 import io.trino.spi.TrinoException;
+import io.trino.spi.connector.RelationType;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.testing.PlanTester;
 import org.junit.jupiter.api.AfterAll;
@@ -27,12 +28,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.trino.spi.StandardErrorCode.UNSUPPORTED_TABLE_TYPE;
+import static io.trino.spi.connector.RelationType.TABLE;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.entry;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
@@ -106,12 +110,18 @@ final class TestSingleTableListing
     {
         assertThat(listTable(EXISTING_TABLE)).containsExactly(EXISTING_TABLE);
         assertThat(schemaListings).hasValue(0);
+
+        assertThat(getRelationType(EXISTING_TABLE)).containsExactly(entry(EXISTING_TABLE, TABLE));
+        assertThat(schemaListings).hasValue(0);
     }
 
     @Test
     void testListingMissingTableDoesNotListSchema()
     {
         assertThat(listTable(MISSING_TABLE)).isEmpty();
+        assertThat(schemaListings).hasValue(0);
+
+        assertThat(getRelationType(MISSING_TABLE)).isEmpty();
         assertThat(schemaListings).hasValue(0);
     }
 
@@ -121,12 +131,18 @@ final class TestSingleTableListing
         // The table cannot be resolved by name, so the schema is listed to keep the table in the listing, as in the listing of the whole schema
         assertThat(listTable(UNRESOLVABLE_TABLE)).containsExactly(UNRESOLVABLE_TABLE);
         assertThat(schemaListings).hasValue(1);
+
+        assertThat(getRelationType(UNRESOLVABLE_TABLE)).containsExactly(entry(UNRESOLVABLE_TABLE, TABLE));
+        assertThat(schemaListings).hasValue(1);
     }
 
     @Test
     void testUnresolvableTableAbsentFromSchemaListing()
     {
         assertThat(listTable(UNLISTED_TABLE)).isEmpty();
+        assertThat(schemaListings).hasValue(1);
+
+        assertThat(getRelationType(UNLISTED_TABLE)).isEmpty();
         assertThat(schemaListings).hasValue(1);
     }
 
@@ -135,12 +151,18 @@ final class TestSingleTableListing
     {
         assertThat(listTable(LISTED_TABLE_WITHOUT_HANDLE)).containsExactly(LISTED_TABLE_WITHOUT_HANDLE);
         assertThat(schemaListings).hasValue(1);
+
+        assertThat(getRelationType(LISTED_TABLE_WITHOUT_HANDLE)).containsExactly(entry(LISTED_TABLE_WITHOUT_HANDLE, TABLE));
+        assertThat(schemaListings).hasValue(1);
     }
 
     @Test
     void testTableWithoutHandleAbsentFromSchemaListing()
     {
         assertThat(listTable(UNLISTED_TABLE_WITHOUT_HANDLE)).isEmpty();
+        assertThat(schemaListings).hasValue(1);
+
+        assertThat(getRelationType(UNLISTED_TABLE_WITHOUT_HANDLE)).isEmpty();
         assertThat(schemaListings).hasValue(1);
     }
 
@@ -149,5 +171,15 @@ final class TestSingleTableListing
         schemaListings.set(0);
         QualifiedTablePrefix prefix = new QualifiedTablePrefix(CATALOG, table.getSchemaName(), table.getTableName());
         return planTester.inTransaction(SESSION, session -> MetadataListing.listTables(session, metadata, planTester.getAccessControl(), prefix));
+    }
+
+    /**
+     * The listing information_schema.tables does when table_type is selected.
+     */
+    private Map<SchemaTableName, RelationType> getRelationType(SchemaTableName table)
+    {
+        schemaListings.set(0);
+        QualifiedTablePrefix prefix = new QualifiedTablePrefix(CATALOG, table.getSchemaName(), table.getTableName());
+        return planTester.inTransaction(SESSION, session -> MetadataListing.getRelationTypes(session, metadata, planTester.getAccessControl(), prefix));
     }
 }
