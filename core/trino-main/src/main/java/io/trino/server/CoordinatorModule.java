@@ -61,7 +61,6 @@ import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.QueryPerformanceFetcher;
 import io.trino.execution.QueryPreparer;
 import io.trino.execution.RemoteTaskFactory;
-import io.trino.execution.SessionPropertyEvaluator;
 import io.trino.execution.StageInfo;
 import io.trino.execution.StagesInfo;
 import io.trino.execution.TaskInfo;
@@ -372,9 +371,6 @@ public class CoordinatorModule
 
         // explain analyze
         binder.bind(ExplainAnalyzeContext.class).in(Scopes.SINGLETON);
-
-        // session evaluator
-        binder.bind(SessionPropertyEvaluator.class).in(Scopes.SINGLETON);
 
         // execution scheduler
         jsonCodecBinder(binder).bindJsonCodec(TaskInfo.class);
