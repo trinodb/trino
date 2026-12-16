@@ -958,36 +958,83 @@
                     </execution>
                 </executions>
             </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <excludes combine.children="append">
+                        <exclude>**/Test*Avro*.java</exclude>
+                        <exclude>**/Test*Floci*.java</exclude>
+                        <exclude>**/TestIcebergS3AndGlueAws.java</exclude>
+                        <exclude>**/TestIcebergS3TablesConnectorSmokeTest.java</exclude>
+                        <exclude>**/TestIcebergBigLakeMetastoreConnectorSmokeTest.java</exclude>
+                        <exclude>**/TestIcebergBigLakeVendedCredentials.java</exclude>
+                        <exclude>**/TestIcebergAbfsVendingRestCatalogConnectorSmokeTest.java</exclude>
+                        <exclude>**/TestIcebergAzureRestCatalogStorageCredentialsRefresh.java</exclude>
+                        <exclude>**/TestIcebergAzureRestCatalogVendedCredentialsRefresh.java</exclude>
+                        <exclude>**/TestIcebergAbfsConnectorSmokeTest.java</exclude>
+                        <exclude>**/Test*FailureRecoveryTest.java</exclude>
+                        <exclude>**/TestIcebergSnowflakeCatalogConnectorSmokeTest.java</exclude>
+                        <exclude>**/TestTrinoSnowflakeCatalog.java</exclude>
+                    </excludes>
+                </configuration>
+            </plugin>
         </plugins>
     </build>
 
     <profiles>
         <profile>
-            <id>default</id>
-            <activation>
-                <activeByDefault>true</activeByDefault>
-            </activation>
+            <id>test-core</id>
             <build>
                 <plugins>
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
-                            <excludes>
-                                <exclude>**/Test*Avro*.java</exclude>
-                                <exclude>**/Test*Floci*.java</exclude>
-                                <exclude>**/TestIcebergS3AndGlueAws.java</exclude>
-                                <exclude>**/TestIcebergS3TablesConnectorSmokeTest.java</exclude>
-                                <exclude>**/TestIcebergBigLakeMetastoreConnectorSmokeTest.java</exclude>
-                                <exclude>**/TestIcebergBigLakeVendedCredentials.java</exclude>
-                                <exclude>**/TestIcebergAbfsVendingRestCatalogConnectorSmokeTest.java</exclude>
-                                <exclude>**/TestIcebergAzureRestCatalogStorageCredentialsRefresh.java</exclude>
-                                <exclude>**/TestIcebergAzureRestCatalogVendedCredentialsRefresh.java</exclude>
-                                <exclude>**/TestIcebergAbfsConnectorSmokeTest.java</exclude>
-                                <exclude>**/Test*FailureRecoveryTest.java</exclude>
-                                <exclude>**/TestIcebergSnowflakeCatalogConnectorSmokeTest.java</exclude>
-                                <exclude>**/TestTrinoSnowflakeCatalog.java</exclude>
+                            <!-- Keep in sync with the test-parquet and test-catalog profiles -->
+                            <excludes combine.children="append">
+                                <exclude>io/trino/plugin/iceberg/catalog/**/*.java</exclude>
+                                <exclude>**/TestIcebergV2ParquetConnectorTest.java</exclude>
+                                <exclude>**/TestIcebergV3ParquetConnectorTest.java</exclude>
                             </excludes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>test-parquet</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <!-- Keep in sync with the test-core profile -->
+                            <includes>
+                                <include>**/TestIcebergV2ParquetConnectorTest.java</include>
+                                <include>**/TestIcebergV3ParquetConnectorTest.java</include>
+                            </includes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>test-catalog</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <!-- Keep in sync with the test-core profile -->
+                            <includes>
+                                <include>io/trino/plugin/iceberg/catalog/**/*.java</include>
+                            </includes>
                         </configuration>
                     </plugin>
                 </plugins>
@@ -1005,6 +1052,7 @@
                             <includes>
                                 <include>**/Test*FailureRecoveryTest.java</include>
                             </includes>
+                            <excludes combine.self="override" />
                         </configuration>
                     </plugin>
                 </plugins>
@@ -1012,19 +1060,22 @@
         </profile>
 
         <profile>
-            <id>avro</id>
+            <id>test-avro-and-v3-orc</id>
             <build>
                 <plugins>
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
+                            <!-- Keep in sync with the floci profile -->
                             <includes>
                                 <include>**/Test*Avro*.java</include>
+                                <include>**/TestIcebergV3FlociOrcConnectorTest.java</include>
                             </includes>
-                            <excludes>
-                                <!-- Keep TestIcebergFlociAvroConnectorSmokeTest in the floci profile only -->
-                                <exclude>**/Test*Floci*.java</exclude>
+                            <excludes combine.self="override">
+                                <!-- Keep Floci+Avro tests in the floci profile only -->
+                                <exclude>**/Test*Floci*Avro*.java</exclude>
+                                <exclude>**/Test*Avro*Floci*.java</exclude>
                             </excludes>
                         </configuration>
                     </plugin>
@@ -1040,9 +1091,14 @@
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
+                            <!-- Keep in sync with the test-avro-and-v3-orc profile -->
                             <includes>
                                 <include>**/Test*Floci*.java</include>
                             </includes>
+                            <excludes combine.self="override">
+                                <!-- Run in test-avro-and-v3-orc to balance CI wall time -->
+                                <exclude>**/TestIcebergV3FlociOrcConnectorTest.java</exclude>
+                            </excludes>
                         </configuration>
                     </plugin>
                 </plugins>
@@ -1069,6 +1125,7 @@
                                 <!-- <include>**/TestIcebergSnowflakeCatalogConnectorSmokeTest.java</include> -->
                                 <!-- <include>**/TestTrinoSnowflakeCatalog.java</include> -->
                             </includes>
+                            <excludes combine.self="override" />
                             <systemPropertyVariables>
                                 <!-- Default pool size (available processors) is too small for the real cloud storage deletes these smoke tests share it for -->
                                 <iceberg.worker.num-threads>16</iceberg.worker.num-threads>
