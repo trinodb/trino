@@ -28,6 +28,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.stream.IntStream;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static java.lang.String.format;
 import static java.util.Collections.unmodifiableList;
@@ -87,10 +88,32 @@ public final class SqlDataTypeTest
 
     public SqlDataTypeTest execute(QueryRunner queryRunner, Session session, DataSetup dataSetup)
     {
+        return execute(queryRunner, List.of(session), dataSetup);
+    }
+
+    public SqlDataTypeTest execute(QueryRunner queryRunner, List<Session> sessions, DataSetup dataSetup)
+    {
         checkState(!testCases.isEmpty(), "No test cases");
+        checkArgument(!sessions.isEmpty(), "No sessions");
         try (TemporaryRelation temporaryRelation = dataSetup.setupTemporaryRelation(unmodifiableList(testCases))) {
-            verifySelect(queryRunner, session, temporaryRelation);
-            verifyPredicate(queryRunner, session, temporaryRelation);
+            for (Session session : sessions) {
+                try {
+                    verifySelect(queryRunner, session, temporaryRelation);
+                    verifyPredicate(queryRunner, session, temporaryRelation);
+                }
+                catch (AssertionError e) {
+                    if (sessions.size() > 1) {
+                        throw new AssertionError(format("Verification failed for time zone %s", session.getTimeZoneKey()), e);
+                    }
+                    throw e;
+                }
+                catch (RuntimeException e) {
+                    if (sessions.size() > 1) {
+                        throw new RuntimeException(format("Verification failed for time zone %s", session.getTimeZoneKey()), e);
+                    }
+                    throw e;
+                }
+            }
         }
         return this;
     }
