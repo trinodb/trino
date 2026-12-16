@@ -302,6 +302,16 @@ public interface ConnectorMetadata
     }
 
     /**
+     * Whether {@link #listTables} might include a name that did not resolve to a materialized view,
+     * view or table handle. Return true to have the engine check the schema listing for this name.
+     * Implementations should use a cheap point lookup and avoid listing the schema themselves.
+     */
+    default boolean mayListUnresolvedRelation(ConnectorSession session, SchemaTableName name)
+    {
+        return false;
+    }
+
+    /**
      * List table, view and materialized view names, possibly filtered by schema.
      */
     default Map<SchemaTableName, RelationType> getRelationTypes(ConnectorSession session, Optional<String> schemaName)

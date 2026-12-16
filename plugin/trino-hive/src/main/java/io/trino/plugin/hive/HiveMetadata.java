@@ -855,6 +855,13 @@ public class HiveMetadata
     }
 
     @Override
+    public boolean mayListUnresolvedRelation(ConnectorSession session, SchemaTableName name)
+    {
+        // A shared metastore can contain materialized views that Hive can list but cannot resolve.
+        return !isHiveSystemSchema(name.getSchemaName()) && metastore.getTable(name.getSchemaName(), name.getTableName()).isPresent();
+    }
+
+    @Override
     public Map<SchemaTableName, RelationType> getRelationTypes(ConnectorSession session, Optional<String> optionalSchemaName)
     {
         return streamTables(session, optionalSchemaName)

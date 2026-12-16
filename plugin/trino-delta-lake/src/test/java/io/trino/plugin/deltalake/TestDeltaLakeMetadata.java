@@ -113,6 +113,7 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static java.nio.file.Files.createTempDirectory;
+import static java.nio.file.StandardOpenOption.CREATE_NEW;
 import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -503,6 +504,38 @@ public class TestDeltaLakeMetadata
         DeltaLakeTableHandle tableHandle = (DeltaLakeTableHandle) deltaLakeMetadata.getTableHandle(SESSION, tableMetadata.getTable(), Optional.empty(), Optional.empty());
         assertThat(deltaLakeMetadata.getInfo(SESSION, tableHandle)).isEqualTo(Optional.of(new DeltaLakeInputInfo(false, 0)));
         deltaLakeMetadata.cleanupQuery(SESSION);
+    }
+
+    @Test
+    public void testListingTableWithUnsupportedReaderFeature()
+            throws Exception
+    {
+        SchemaTableName table = newMockSchemaTableName();
+        Path location = createTempDirectory(temporaryCatalogDirectory.toPath(), "delta-reader-");
+        DeltaLakeMetadata metadata = deltaLakeMetadataFactory.create(SESSION.getIdentity());
+        try {
+            metadata.createTable(SESSION, new ConnectorTableMetadata(
+                    table,
+                    ImmutableList.of(BIGINT_COLUMN_1),
+                    ImmutableMap.of(
+                            LOCATION_PROPERTY, location.toUri().toString(),
+                            PARTITIONED_BY_PROPERTY, ImmutableList.of(),
+                            COLUMN_MAPPING_MODE_PROPERTY, "none")), FAIL);
+            // Simulate a protocol upgrade by another writer after the initial commit.
+            Files.writeString(location.resolve("_delta_log/00000000000000000001.json"),
+                    """
+                    {"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["unknownFeature"],"writerFeatures":["unknownFeature"]}}
+                    """,
+                    CREATE_NEW);
+
+            assertThat(metadata.getTableHandle(SESSION, table, Optional.empty(), Optional.empty())).isNull();
+            assertThat(metadata.mayListUnresolvedRelation(SESSION, table)).isTrue();
+            assertThat(metadata.listTables(SESSION, Optional.of(table.getSchemaName()))).contains(table);
+            assertThat(metadata.mayListUnresolvedRelation(SESSION, newMockSchemaTableName())).isFalse();
+        }
+        finally {
+            metadata.cleanupQuery(SESSION);
+        }
     }
 
     /**
