@@ -142,6 +142,8 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -609,11 +611,18 @@ public final class MetadataManager
         Optional<QualifiedObjectName> objectName = prefix.asQualifiedObjectName();
         if (objectName.isPresent()) {
             try {
-                Optional<RelationType> relationType = getRelationTypeIfExists(session, objectName.get());
+                AtomicBoolean tableResolutionFailed = new AtomicBoolean();
+                Optional<RelationType> relationType = getRelationTypeIfExists(session, objectName.get(), _ -> tableResolutionFailed.set(true));
                 if (relationType.isPresent()) {
                     return ImmutableList.of(objectName.get());
                 }
-                // TODO return empty list here unless getRelationTypeIfExists caught exception, see also https://github.com/trinodb/trino/issues/6551
+                if (!tableResolutionFailed.get() && !mayListUnresolvedRelation(session, objectName.get())) {
+                    // The relation does not exist. Listing the schema instead would list a whole schema for every missing name,
+                    // e.g. for each schema when information_schema is filtered on the table name only.
+                    return ImmutableList.of();
+                }
+                // Resolving the table failed, or the connector may list the name without resolving it. Check the schema listing,
+                // so that the name is listed as in the listing of the whole schema, see also https://github.com/trinodb/trino/issues/6551
             }
             catch (RuntimeException e) {
                 handleListingError(e, prefix);
@@ -641,6 +650,14 @@ public final class MetadataManager
             }
         }
         return ImmutableList.copyOf(tables);
+    }
+
+    private boolean mayListUnresolvedRelation(Session session, QualifiedObjectName name)
+    {
+        return getOptionalCatalogMetadata(session, name.catalogName())
+                .filter(catalog -> !isExternalInformationSchema(catalog.getCatalogHandle(), name.schemaName()))
+                .map(catalog -> catalog.getMetadata(session).mayListUnresolvedRelation(session.toConnectorSession(catalog.getCatalogHandle()), name.asSchemaTableName()))
+                .orElse(false);
     }
 
     @Override
@@ -681,6 +698,14 @@ public final class MetadataManager
 
     private Optional<RelationType> getRelationTypeIfExists(Session session, QualifiedObjectName name)
     {
+        return getRelationTypeIfExists(session, name, _ -> {});
+    }
+
+    /**
+     * Returns empty also when the table exists but cannot be resolved; {@code tableResolutionFailureHandler} receives the error in that case.
+     */
+    private Optional<RelationType> getRelationTypeIfExists(Session session, QualifiedObjectName name, Consumer<TrinoException> tableResolutionFailureHandler)
+    {
         if (isMaterializedView(session, name)) {
             return Optional.of(RelationType.MATERIALIZED_VIEW);
         }
@@ -700,6 +725,7 @@ public final class MetadataManager
             if (e.getErrorCode().equals(TABLE_REDIRECTION_ERROR.toErrorCode())) {
                 return Optional.of(RelationType.TABLE);
             }
+            tableResolutionFailureHandler.accept(e);
             return Optional.empty();
         }
     }

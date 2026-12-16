@@ -34,6 +34,9 @@ import java.util.Optional;
 
 import static com.google.common.base.Verify.verify;
 import static io.trino.plugin.hive.TestingHiveUtils.getConnectorService;
+import static io.trino.plugin.hive.metastore.MetastoreInvocations.filterInvocations;
+import static io.trino.plugin.hive.metastore.MetastoreMethod.GET_TABLE;
+import static io.trino.plugin.hive.metastore.MetastoreMethod.GET_TABLES;
 import static io.trino.spi.security.SelectedRole.Type.ROLE;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -129,6 +132,41 @@ public class TestIcebergMetadataListing
                         "'iceberg_view', " +
                         "'hive_table', " +
                         "'hive_view'");
+    }
+
+    @Test
+    public void testListingTablesByNameInSharedMetastore()
+    {
+        assertQuery(
+                """
+                SELECT table_name FROM hive.information_schema.tables
+                WHERE table_schema = 'test_schema' AND table_name IN ('hive_table', 'iceberg_table1')
+                """,
+                "VALUES 'hive_table', 'iceberg_table1'");
+    }
+
+    @Test
+    public void testListingMaterializedViewByNameInSharedMetastore()
+    {
+        assertQuery(
+                """
+                SELECT table_name FROM hive.information_schema.tables
+                WHERE table_schema = 'test_schema' AND table_name = 'iceberg_materialized_view'
+                """,
+                "VALUES 'iceberg_materialized_view'");
+    }
+
+    @Test
+    public void testListingMissingTableDoesNotRepeatMetastoreLookup()
+    {
+        assertQueryReturnsEmptyResult(
+                """
+                SELECT table_name FROM hive.information_schema.tables
+                WHERE table_schema = 'test_schema' AND table_name = 'missing_table'
+                """);
+        assertThat(filterInvocations(getQueryRunner().getSpans()))
+                .containsOnlyOnce(GET_TABLE)
+                .doesNotContain(GET_TABLES);
     }
 
     @Test

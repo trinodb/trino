@@ -113,6 +113,7 @@ public class MockConnectorFactory
     private final BiFunction<ConnectorSession, SchemaTableName, MaterializedViewFreshness> getMaterializedViewFreshness;
     private final BiFunction<ConnectorSession, SchemaTableName, ConnectorTableHandle> getTableHandle;
     private final BiFunction<ConnectorSession, ConnectorTableHandle, Optional<ConnectorTableCredentials>> getTableCredentials;
+    private final BiFunction<ConnectorSession, SchemaTableName, Boolean> mayListUnresolvedRelation;
     private final Function<SchemaTableName, List<ColumnMetadata>> getColumns;
     private final Function<SchemaTableName, Optional<String>> getComment;
     private final Optional<Function<SchemaTableName, List<MockConnectorColumnHandle>>> getColumnHandles;
@@ -181,6 +182,7 @@ public class MockConnectorFactory
             BiFunction<ConnectorSession, SchemaTableName, MaterializedViewFreshness> getMaterializedViewFreshness,
             BiFunction<ConnectorSession, SchemaTableName, ConnectorTableHandle> getTableHandle,
             BiFunction<ConnectorSession, ConnectorTableHandle, Optional<ConnectorTableCredentials>> getTableCredentials,
+            BiFunction<ConnectorSession, SchemaTableName, Boolean> mayListUnresolvedRelation,
             Function<SchemaTableName, List<ColumnMetadata>> getColumns,
             Function<SchemaTableName, Optional<String>> getComment,
             Optional<Function<SchemaTableName, List<MockConnectorColumnHandle>>> getColumnHandles,
@@ -245,6 +247,7 @@ public class MockConnectorFactory
         this.getMaterializedViewFreshness = requireNonNull(getMaterializedViewFreshness, "getMaterializedViewFreshness is null");
         this.getTableHandle = requireNonNull(getTableHandle, "getTableHandle is null");
         this.getTableCredentials = requireNonNull(getTableCredentials, "getTableCredentials is null");
+        this.mayListUnresolvedRelation = requireNonNull(mayListUnresolvedRelation, "mayListUnresolvedRelation is null");
         this.getColumns = requireNonNull(getColumns, "getColumns is null");
         this.getComment = requireNonNull(getComment, "getComment is null");
         this.getColumnHandles = requireNonNull(getColumnHandles, "getColumnHandles is null");
@@ -319,6 +322,7 @@ public class MockConnectorFactory
                 getMaterializedViewFreshness,
                 getTableHandle,
                 getTableCredentials,
+                mayListUnresolvedRelation,
                 getColumns,
                 getComment,
                 getColumnHandles,
@@ -488,6 +492,7 @@ public class MockConnectorFactory
         };
         private BiFunction<ConnectorSession, SchemaTableName, ConnectorTableHandle> getTableHandle = defaultGetTableHandle();
         private BiFunction<ConnectorSession, ConnectorTableHandle, Optional<ConnectorTableCredentials>> getTableCredentials = (_, _) -> Optional.empty();
+        private BiFunction<ConnectorSession, SchemaTableName, Boolean> mayListUnresolvedRelation = (_, _) -> false;
         private Function<SchemaTableName, List<ColumnMetadata>> getColumns = defaultGetColumns();
         private boolean getColumnsSet;
         private Function<SchemaTableName, Optional<String>> getComment = _ -> Optional.empty();
@@ -636,6 +641,12 @@ public class MockConnectorFactory
         public Builder withGetTableCredentials(BiFunction<ConnectorSession, ConnectorTableHandle, Optional<ConnectorTableCredentials>> getTableCredentials)
         {
             this.getTableCredentials = requireNonNull(getTableCredentials, "getTableCredentials is null");
+            return this;
+        }
+
+        public Builder withMayListUnresolvedRelation(BiFunction<ConnectorSession, SchemaTableName, Boolean> mayListUnresolvedRelation)
+        {
+            this.mayListUnresolvedRelation = requireNonNull(mayListUnresolvedRelation, "mayListUnresolvedRelation is null");
             return this;
         }
 
@@ -981,6 +992,7 @@ public class MockConnectorFactory
                     getMaterializedViewFreshness,
                     getTableHandle,
                     getTableCredentials,
+                    mayListUnresolvedRelation,
                     getColumns,
                     getComment,
                     getColumnHandles,
