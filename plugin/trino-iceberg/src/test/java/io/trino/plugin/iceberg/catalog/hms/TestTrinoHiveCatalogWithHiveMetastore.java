@@ -52,9 +52,10 @@ import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.List;
@@ -139,6 +140,11 @@ public class TestTrinoHiveCatalogWithHiveMetastore
     @Override
     protected TrinoCatalog createTrinoCatalog(boolean useUniqueTableLocations)
     {
+        return createTrinoCatalog(useUniqueTableLocations, true);
+    }
+
+    private TrinoCatalog createTrinoCatalog(boolean useUniqueTableLocations, boolean hideMaterializedViewStorageTable)
+    {
         TrinoFileSystemFactory fileSystemFactory = new S3FileSystemFactory(
                 OpenTelemetry.noop(),
                 new S3FileSystemConfig()
@@ -187,21 +193,17 @@ public class TestTrinoHiveCatalogWithHiveMetastore
                 useUniqueTableLocations,
                 false,
                 false,
-                isHideMaterializedViewStorageTable(),
+                hideMaterializedViewStorageTable,
                 directExecutor(),
                 newDirectExecutorService());
     }
 
-    protected boolean isHideMaterializedViewStorageTable()
-    {
-        return true;
-    }
-
-    @Test
-    public void testCreateMaterializedView()
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testCreateMaterializedView(boolean hideMaterializedViewStorageTable)
             throws IOException
     {
-        TrinoCatalog catalog = createTrinoCatalog(false);
+        TrinoCatalog catalog = createTrinoCatalog(false, hideMaterializedViewStorageTable);
         String namespace = "test_create_mv_" + randomNameSuffix();
         String materializedViewName = "materialized_view_name";
         try {
@@ -232,7 +234,7 @@ public class TestTrinoHiveCatalogWithHiveMetastore
             Optional<ConnectorMaterializedViewDefinition> materializedView = catalog.getMaterializedView(SESSION, materializedViews.getFirst());
             assertThat(materializedView).isPresent();
             String storageTableName;
-            if (isHideMaterializedViewStorageTable()) {
+            if (hideMaterializedViewStorageTable) {
                 storageTableName = materializedViewName;
             }
             else {
