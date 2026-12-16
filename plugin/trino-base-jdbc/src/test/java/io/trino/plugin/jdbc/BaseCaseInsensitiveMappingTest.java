@@ -138,20 +138,21 @@ public abstract class BaseCaseInsensitiveMappingTest
                 .collect(toImmutableSet()))
                 .hasSize(1);
 
-        for (int i = 0; i < nameVariants.length; i++) {
-            for (int j = i + 1; j < nameVariants.length; j++) {
-                String schemaName = nameVariants[i];
-                String otherSchemaName = nameVariants[j];
-                try (AutoCloseable ignore1 = withSchema(schemaName);
-                        AutoCloseable ignore2 = withSchema(otherSchemaName);
-                        AutoCloseable ignore3 = withTable(schemaName, "some_table_name", "(c varchar(5))");
-                        AutoCloseable ignore4 = withSchema("some_schema");
-                        AutoCloseable ignore5 = withTable("some_schema", "some_table", "(c int)")) {
-                    assertThat(computeActual("SHOW SCHEMAS").getOnlyColumn().filter("casesensitivename"::equals)).hasSize(1); // TODO change io.trino.plugin.jdbc.JdbcClient.getSchemaNames to return a List
-                    assertQueryFails("SHOW TABLES FROM casesensitivename", "Error listing tables for catalog \\w+: Failed to find remote schema name: Ambiguous name: casesensitivename");
-                    assertQueryFails("SELECT * FROM casesensitivename.some_table_name", "Failed to find remote schema name: Ambiguous name: casesensitivename");
-                    assertQuery("SHOW TABLES FROM some_schema", "VALUES 'some_table'");
-                    assertQueryReturnsEmptyResult("SELECT * FROM some_schema.some_table");
+        try (var _ = withSchema("some_schema");
+                var _ = withTable("some_schema", "some_table", "(c int)")) {
+            for (int i = 0; i < nameVariants.length; i++) {
+                for (int j = i + 1; j < nameVariants.length; j++) {
+                    String schemaName = nameVariants[i];
+                    String otherSchemaName = nameVariants[j];
+                    try (var _ = withSchema(schemaName);
+                            var _ = withSchema(otherSchemaName);
+                            var _ = withTable(schemaName, "some_table_name", "(c varchar(5))")) {
+                        assertThat(computeActual("SHOW SCHEMAS").getOnlyColumn().filter("casesensitivename"::equals)).hasSize(1); // TODO change io.trino.plugin.jdbc.JdbcClient.getSchemaNames to return a List
+                        assertQueryFails("SHOW TABLES FROM casesensitivename", "Error listing tables for catalog \\w+: Failed to find remote schema name: Ambiguous name: casesensitivename");
+                        assertQueryFails("SELECT * FROM casesensitivename.some_table_name", "Failed to find remote schema name: Ambiguous name: casesensitivename");
+                        assertQuery("SHOW TABLES FROM some_schema", "VALUES 'some_table'");
+                        assertQueryReturnsEmptyResult("SELECT * FROM some_schema.some_table");
+                    }
                 }
             }
         }
@@ -169,16 +170,17 @@ public abstract class BaseCaseInsensitiveMappingTest
                 .collect(toImmutableSet()))
                 .hasSize(1);
 
-        for (int i = 0; i < nameVariants.length; i++) {
-            for (int j = i + 1; j < nameVariants.length; j++) {
-                try (AutoCloseable ignore1 = withTable(nameVariants[i], "(c varchar(5))");
-                        AutoCloseable ignore2 = withTable(nameVariants[j], "(d varchar(5))");
-                        AutoCloseable ignore3 = withTable("some_table", "(d varchar(5))")) {
-                    assertThat(computeActual("SHOW TABLES").getOnlyColumn().filter("casesensitivename"::equals)).hasSize(1); // TODO, should be 2
-                    assertQueryFails("SHOW COLUMNS FROM casesensitivename", "Failed to find remote table name: Ambiguous name: casesensitivename");
-                    assertQueryFails("SELECT * FROM casesensitivename", "Failed to find remote table name: Ambiguous name: casesensitivename");
-                    assertQuery("SHOW COLUMNS FROM some_table", "SELECT 'd', 'varchar(5)', '', ''");
-                    assertQueryReturnsEmptyResult("SELECT * FROM some_table");
+        try (var _ = withTable("some_table", "(d varchar(5))")) {
+            for (int i = 0; i < nameVariants.length; i++) {
+                for (int j = i + 1; j < nameVariants.length; j++) {
+                    try (var _ = withTable(nameVariants[i], "(c varchar(5))");
+                            var _ = withTable(nameVariants[j], "(d varchar(5))")) {
+                        assertThat(computeActual("SHOW TABLES").getOnlyColumn().filter("casesensitivename"::equals)).hasSize(1); // TODO, should be 2
+                        assertQueryFails("SHOW COLUMNS FROM casesensitivename", "Failed to find remote table name: Ambiguous name: casesensitivename");
+                        assertQueryFails("SELECT * FROM casesensitivename", "Failed to find remote table name: Ambiguous name: casesensitivename");
+                        assertQuery("SHOW COLUMNS FROM some_table", "SELECT 'd', 'varchar(5)', '', ''");
+                        assertQueryReturnsEmptyResult("SELECT * FROM some_table");
+                    }
                 }
             }
         }
@@ -284,26 +286,27 @@ public abstract class BaseCaseInsensitiveMappingTest
                 .collect(toImmutableSet()))
                 .hasSize(1);
 
-        for (int i = 0; i < nameVariants.length; i++) {
-            for (int j = i + 1; j < nameVariants.length; j++) {
-                String remoteTable = nameVariants[i];
-                String otherRemoteTable = nameVariants[j];
-                try (AutoCloseable ignore = withSchema(schema);
-                        AutoCloseable ignore1 = withTable(schema, remoteTable, "(c varchar(5))");
-                        AutoCloseable ignore2 = withTable(schema, otherRemoteTable, "(d varchar(5))")) {
-                    String table = tableMappingRules.stream()
-                            .filter(rule -> rule.getRemoteTable().equals(remoteTable))
-                            .map(TableMappingRule::getMapping)
-                            .collect(onlyElement());
+        try (var _ = withSchema(schema)) {
+            for (int i = 0; i < nameVariants.length; i++) {
+                for (int j = i + 1; j < nameVariants.length; j++) {
+                    String remoteTable = nameVariants[i];
+                    String otherRemoteTable = nameVariants[j];
+                    try (var _ = withTable(schema, remoteTable, "(c varchar(5))");
+                            var _ = withTable(schema, otherRemoteTable, "(d varchar(5))")) {
+                        String table = tableMappingRules.stream()
+                                .filter(rule -> rule.getRemoteTable().equals(remoteTable))
+                                .map(TableMappingRule::getMapping)
+                                .collect(onlyElement());
 
-                    assertThat(computeActual("SHOW TABLES FROM " + schema)
-                            .getOnlyColumn()
-                            .map(String.class::cast)
-                            .filter(anObject -> anObject.startsWith("casesensitivename")))
-                            .hasSize(2);
-                    assertQuery("SHOW COLUMNS FROM " + schema + "." + table, "SELECT 'c', 'varchar(5)', '', ''");
-                    assertUpdate("INSERT INTO " + schema + "." + table + " VALUES 'dane'", 1);
-                    assertQuery("SELECT * FROM " + schema + "." + table, "VALUES 'dane'");
+                        assertThat(computeActual("SHOW TABLES FROM " + schema)
+                                .getOnlyColumn()
+                                .map(String.class::cast)
+                                .filter(anObject -> anObject.startsWith("casesensitivename")))
+                                .hasSize(2);
+                        assertQuery("SHOW COLUMNS FROM " + schema + "." + table, "SELECT 'c', 'varchar(5)', '', ''");
+                        assertUpdate("INSERT INTO " + schema + "." + table + " VALUES 'dane'", 1);
+                        assertQuery("SELECT * FROM " + schema + "." + table, "VALUES 'dane'");
+                    }
                 }
             }
         }
