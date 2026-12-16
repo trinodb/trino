@@ -31,14 +31,16 @@ import java.sql.SQLException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.TreeMap;
 import java.util.function.Function;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Verify.verify;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.io.BaseEncoding.base16;
 import static io.trino.plugin.redshift.RedshiftClient.REDSHIFT_MAX_VARCHAR;
 import static io.trino.plugin.redshift.TestingRedshiftServer.TEST_SCHEMA;
@@ -72,6 +74,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class TestRedshiftTypeMapping
         extends AbstractTestQueryFramework
 {
+    private static final int REDSHIFT_MAX_TIME_PRECISION = 6;
     private static final ZoneId testZone = TestingSession.DEFAULT_TIME_ZONE_KEY.getZoneId();
 
     private final ZoneId jvmZone = ZoneId.systemDefault();
@@ -359,19 +362,19 @@ public class TestRedshiftTypeMapping
     @Test
     public void testDate()
     {
-        testDate(UTC);
-        testDate(jvmZone);
-        testDate(vilnius);
-        testDate(kathmandu);
-        testDate(testZone);
+        List<Session> sessions = timeZoneSessions();
+        SqlDataTypeTest trinoTests = dateTypeTests("DATE '-0100-01-01'");
+        for (Session session : sessions) {
+            trinoTests.execute(getQueryRunner(), session, trinoCreateAsSelect(session, "test_date"));
+        }
+        // In ISO 8601 proleptic Gregorian (which Trino uses), year 0 is 1 BC, so 101 BC is -0100
+        dateTypeTests("DATE '0101-01-01 BC'")
+                .execute(getQueryRunner(), sessions, redshiftCreateAndInsert("test_date"));
     }
 
-    private void testDate(ZoneId sessionZone)
+    private static SqlDataTypeTest dateTypeTests(String bcDateInputLiteral)
     {
-        Session session = Session.builder(getSession())
-                .setTimeZoneKey(getTimeZoneKey(sessionZone.getId()))
-                .build();
-        SqlDataTypeTest.create()
+        return SqlDataTypeTest.create()
                 .addRoundTrip("date", "DATE '0001-01-01'", DATE, "DATE '0001-01-01'") // first day of AD
                 .addRoundTrip("date", "DATE '1500-01-01'", DATE, "DATE '1500-01-01'") // sometime before julian->gregorian switch
                 .addRoundTrip("date", "DATE '1600-01-01'", DATE, "DATE '1600-01-01'") // long ago but after julian->gregorian switch
@@ -383,39 +386,21 @@ public class TestRedshiftTypeMapping
                 .addRoundTrip("date", "DATE '1970-01-01'", DATE, "DATE '1970-01-01'") // day of midnight gap in JVM
                 .addRoundTrip("date", "DATE '1983-04-01'", DATE, "DATE '1983-04-01'") // day of midnight gap in Vilnius
                 .addRoundTrip("date", "DATE '1983-10-01'", DATE, "DATE '1983-10-01'") // day after midnight setback in Vilnius
-                .execute(getQueryRunner(), session, trinoCreateAsSelect(session, "test_date"))
-                .execute(getQueryRunner(), session, redshiftCreateAndInsert("test_date"));
-
-        // some time BC
-        SqlDataTypeTest.create()
-                .addRoundTrip("date", "DATE '-0100-01-01'", DATE, "DATE '-0100-01-01'")
-                .execute(getQueryRunner(), session, trinoCreateAsSelect(session, "test_date"));
-        SqlDataTypeTest.create()
-                .addRoundTrip("date", "DATE '0101-01-01 BC'", DATE, "DATE '-0100-01-01'")
-                .execute(getQueryRunner(), session, redshiftCreateAndInsert("test_date"));
+                .addRoundTrip("date", bcDateInputLiteral, DATE, "DATE '-0100-01-01'"); // some time BC
     }
 
     @Test
     public void testTime()
     {
-        testTime(UTC);
-        testTime(jvmZone);
-        testTime(vilnius);
-        testTime(kathmandu);
-        testTime(testZone);
-    }
-
-    private void testTime(ZoneId sessionZone)
-    {
         // Redshift gets bizarre errors if you try to insert after
         // specifying precision for a time column.
-        Session session = Session.builder(getSession())
-                .setTimeZoneKey(getTimeZoneKey(sessionZone.getId()))
-                .build();
-        timeTypeTests("time(6)")
-                .execute(getQueryRunner(), session, trinoCreateAsSelect(session, "time_from_trino"));
+        List<Session> sessions = timeZoneSessions();
+        SqlDataTypeTest trinoTests = timeTypeTests("time(6)");
+        for (Session session : sessions) {
+            trinoTests.execute(getQueryRunner(), session, trinoCreateAsSelect(session, "time_from_trino"));
+        }
         timeTypeTests("time")
-                .execute(getQueryRunner(), session, redshiftCreateAndInsert("time_from_jdbc"));
+                .execute(getQueryRunner(), sessions, redshiftCreateAndInsert("time_from_jdbc"));
     }
 
     private static SqlDataTypeTest timeTypeTests(String inputType)
@@ -441,34 +426,18 @@ public class TestRedshiftTypeMapping
     @Test
     public void testTimestamp()
     {
-        testTimestamp(UTC);
-        testTimestamp(jvmZone);
-        testTimestamp(vilnius);
-        testTimestamp(kathmandu);
-        testTimestamp(testZone);
-    }
-
-    private void testTimestamp(ZoneId sessionZone)
-    {
-        Session session = Session.builder(getSession())
-                .setTimeZoneKey(getTimeZoneKey(sessionZone.getId()))
-                .build();
+        List<Session> sessions = timeZoneSessions();
         // Redshift doesn't allow timestamp precision to be specified
-        timestampTypeTests("timestamp(6)")
-                .execute(getQueryRunner(), session, trinoCreateAsSelect(session, "timestamp_from_trino"));
-        timestampTypeTests("timestamp")
-                .execute(getQueryRunner(), session, redshiftCreateAndInsert("timestamp_from_jdbc"));
-
-        // some time BC
-        SqlDataTypeTest.create()
-                .addRoundTrip("timestamp(6)", "TIMESTAMP '-0100-01-01 00:00:00.000000'", createTimestampType(6), "TIMESTAMP '-0100-01-01 00:00:00.000000'")
-                .execute(getQueryRunner(), session, trinoCreateAsSelect(session, "test_date"));
-        SqlDataTypeTest.create()
-                .addRoundTrip("timestamp", "TIMESTAMP '0101-01-01 00:00:00 BC'", createTimestampType(6), "TIMESTAMP '-0100-01-01 00:00:00.000000'")
-                .execute(getQueryRunner(), session, redshiftCreateAndInsert("test_date"));
+        SqlDataTypeTest trinoTests = timestampTypeTests("timestamp(6)", "TIMESTAMP '-0100-01-01 00:00:00.000000'");
+        for (Session session : sessions) {
+            trinoTests.execute(getQueryRunner(), session, trinoCreateAsSelect(session, "timestamp_from_trino"));
+        }
+        // In ISO 8601 proleptic Gregorian (which Trino uses), year 0 is 1 BC, so 101 BC is -0100
+        timestampTypeTests("timestamp", "TIMESTAMP '0101-01-01 00:00:00 BC'")
+                .execute(getQueryRunner(), sessions, redshiftCreateAndInsert("timestamp_from_jdbc"));
     }
 
-    private static SqlDataTypeTest timestampTypeTests(String inputType)
+    private static SqlDataTypeTest timestampTypeTests(String inputType, String bcTimestampInputLiteral)
     {
         return SqlDataTypeTest.create()
                 .addRoundTrip(inputType, "TIMESTAMP '0001-01-01 00:00:00.000000'", createTimestampType(6), "TIMESTAMP '0001-01-01 00:00:00.000000'") // first day of AD
@@ -483,24 +452,14 @@ public class TestRedshiftTypeMapping
                 .addRoundTrip(inputType, "TIMESTAMP '1986-01-01 00:13:07.000000'", createTimestampType(6), "TIMESTAMP '1986-01-01 00:13:07.000000'") // time gap in Kathmandu
                 // Full time precision
                 .addRoundTrip(inputType, "TIMESTAMP '1969-12-31 23:59:59.999999'", createTimestampType(6), "TIMESTAMP '1969-12-31 23:59:59.999999'")
-                .addRoundTrip(inputType, "TIMESTAMP '1970-01-01 00:00:00.999999'", createTimestampType(6), "TIMESTAMP '1970-01-01 00:00:00.999999'");
+                .addRoundTrip(inputType, "TIMESTAMP '1970-01-01 00:00:00.999999'", createTimestampType(6), "TIMESTAMP '1970-01-01 00:00:00.999999'")
+                .addRoundTrip(inputType, bcTimestampInputLiteral, createTimestampType(6), "TIMESTAMP '-0100-01-01 00:00:00.000000'"); // some time BC
     }
 
     @Test
     public void testTimestampWithTimeZone()
     {
-        testTimestampWithTimeZone(UTC);
-        testTimestampWithTimeZone(jvmZone);
-        testTimestampWithTimeZone(vilnius);
-        testTimestampWithTimeZone(kathmandu);
-        testTimestampWithTimeZone(testZone);
-    }
-
-    private void testTimestampWithTimeZone(ZoneId sessionZone)
-    {
-        Session session = Session.builder(getSession())
-                .setTimeZoneKey(getTimeZoneKey(sessionZone.getId()))
-                .build();
+        List<Session> sessions = timeZoneSessions();
 
         SqlDataTypeTest.create()
                 // test arbitrary time for all supported precisions
@@ -562,12 +521,21 @@ public class TestRedshiftTypeMapping
                 .addRoundTrip("timestamp(6) with time zone", "TIMESTAMP '2020-09-27 12:34:56.123456 UTC'", TIMESTAMP_TZ_MICROS, "TIMESTAMP '2020-09-27 12:34:56.123456 UTC'")
                 .addRoundTrip("timestamp(6) with time zone", "TIMESTAMP '73326-09-11 20:14:45.247999 UTC'", TIMESTAMP_TZ_MICROS, "TIMESTAMP '73326-09-11 20:14:45.247999 UTC'") // max value in Trino
                 .addRoundTrip("timestamp(6) with time zone", "NULL", TIMESTAMP_TZ_MICROS, "CAST(NULL AS timestamp(6) with time zone)")
-                .execute(getQueryRunner(), session, trinoCreateAsSelect(getSession(), "test_timestamp_tz"));
+                .execute(getQueryRunner(), sessions, trinoCreateAsSelect(getSession(), "test_timestamp_tz"));
 
         redshiftTimestampWithTimeZoneTests("timestamptz")
-                .execute(getQueryRunner(), session, redshiftCreateAndInsert("test_timestamp_tz"));
+                .execute(getQueryRunner(), sessions, redshiftCreateAndInsert("test_timestamp_tz"));
         redshiftTimestampWithTimeZoneTests("timestamp with time zone")
-                .execute(getQueryRunner(), session, redshiftCreateAndInsert("test_timestamp_tz"));
+                .execute(getQueryRunner(), sessions, redshiftCreateAndInsert("test_timestamp_tz"));
+    }
+
+    private List<Session> timeZoneSessions()
+    {
+        return Stream.of(UTC, jvmZone, vilnius, kathmandu, testZone)
+                .map(zone -> Session.builder(getSession())
+                        .setTimeZoneKey(getTimeZoneKey(zone.getId()))
+                        .build())
+                .collect(toImmutableList());
     }
 
     private static SqlDataTypeTest redshiftTimestampWithTimeZoneTests(String inputType)
@@ -681,7 +649,7 @@ public class TestRedshiftTypeMapping
     @Test
     public void testLimitedTimePrecision()
     {
-        Map<Integer, List<TestCase>> testCasesByPrecision = groupTestCasesByInput(
+        Map<Integer, ImmutableList<TestCase>> testCasesByPrecision = groupTestCasesByInput(
                 "TIME '\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,12})?'",
                 input -> input.length() - "TIME '00:00:00'".length() - (input.contains(".") ? 1 : 0),
                 List.of(
@@ -724,71 +692,61 @@ public class TestRedshiftTypeMapping
                         new TestCase("TIME '23:59:59.999999499'", "TIME '23:59:59.999999'"),
                         new TestCase("TIME '23:59:59.999999499999'", "TIME '23:59:59.999999'")));
 
-        for (Entry<Integer, List<TestCase>> entry : testCasesByPrecision.entrySet()) {
-            String tableName = format("test_time_precision_%d_%s", entry.getKey(), randomNameSuffix());
-            runTestCases(tableName, entry.getValue());
-        }
+        runPrecisionTestCases("test_time_precision", "time", testCasesByPrecision);
     }
 
     @Test
     public void testLimitedTimestampPrecision()
     {
-        Map<Integer, List<TestCase>> testCasesByPrecision = groupTestCasesByInput(
+        Map<Integer, ImmutableList<TestCase>> testCasesByPrecision = groupTestCasesByInput(
                 "TIMESTAMP '\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}(\\.\\d{1,12})?'",
                 input -> input.length() - "TIMESTAMP '0000-00-00 00:00:00'".length() - (input.contains(".") ? 1 : 0),
-                // No rounding
-                new TestCase("TIMESTAMP '1970-01-01 00:00:00'", "TIMESTAMP '1970-01-01 00:00:00'"),
-                new TestCase("TIMESTAMP '2020-11-03 12:34:56'", "TIMESTAMP '2020-11-03 12:34:56'"),
-                new TestCase("TIMESTAMP '1969-12-31 00:00:00.000000'", "TIMESTAMP '1969-12-31 00:00:00.000000'"),
+                List.of(
+                        // No rounding
+                        new TestCase("TIMESTAMP '1970-01-01 00:00:00'", "TIMESTAMP '1970-01-01 00:00:00'"),
+                        new TestCase("TIMESTAMP '2020-11-03 12:34:56'", "TIMESTAMP '2020-11-03 12:34:56'"),
+                        new TestCase("TIMESTAMP '1969-12-31 00:00:00.000000'", "TIMESTAMP '1969-12-31 00:00:00.000000'"),
 
-                new TestCase("TIMESTAMP '1970-01-01 00:00:00.123456'", "TIMESTAMP '1970-01-01 00:00:00.123456'"),
-                new TestCase("TIMESTAMP '2020-11-03 12:34:56.123456'", "TIMESTAMP '2020-11-03 12:34:56.123456'"),
-                new TestCase("TIMESTAMP '1969-12-31 23:59:59'", "TIMESTAMP '1969-12-31 23:59:59'"),
+                        new TestCase("TIMESTAMP '1970-01-01 00:00:00.123456'", "TIMESTAMP '1970-01-01 00:00:00.123456'"),
+                        new TestCase("TIMESTAMP '2020-11-03 12:34:56.123456'", "TIMESTAMP '2020-11-03 12:34:56.123456'"),
+                        new TestCase("TIMESTAMP '1969-12-31 23:59:59'", "TIMESTAMP '1969-12-31 23:59:59'"),
 
-                new TestCase("TIMESTAMP '1970-01-01 23:59:59.9'", "TIMESTAMP '1970-01-01 23:59:59.9'"),
-                new TestCase("TIMESTAMP '2020-11-03 23:59:59.999'", "TIMESTAMP '2020-11-03 23:59:59.999'"),
-                new TestCase("TIMESTAMP '1969-12-31 23:59:59.999999'", "TIMESTAMP '1969-12-31 23:59:59.999999'"),
-                // round down
-                new TestCase("TIMESTAMP '1969-12-31 00:00:00.0000001'", "TIMESTAMP '1969-12-31 00:00:00.000000'"),
-                new TestCase("TIMESTAMP '1970-01-01 00:00:00.000000000001'", "TIMESTAMP '1970-01-01 00:00:00.000000'"),
-                new TestCase("TIMESTAMP '2020-11-03 12:34:56.1234561'", "TIMESTAMP '2020-11-03 12:34:56.123456'"),
-                // round down, maximal value
-                new TestCase("TIMESTAMP '2020-11-03 00:00:00.0000004'", "TIMESTAMP '2020-11-03 00:00:00.000000'"),
-                new TestCase("TIMESTAMP '1969-12-31 00:00:00.000000449'", "TIMESTAMP '1969-12-31 00:00:00.000000'"),
-                new TestCase("TIMESTAMP '1970-01-01 00:00:00.000000444449'", "TIMESTAMP '1970-01-01 00:00:00.000000'"),
-                // round up, minimal value
-                new TestCase("TIMESTAMP '1970-01-01 00:00:00.0000005'", "TIMESTAMP '1970-01-01 00:00:00.000001'"),
-                new TestCase("TIMESTAMP '2020-11-03 00:00:00.000000500'", "TIMESTAMP '2020-11-03 00:00:00.000001'"),
-                new TestCase("TIMESTAMP '1969-12-31 00:00:00.000000500000'", "TIMESTAMP '1969-12-31 00:00:00.000001'"),
-                // round up, maximal value
-                new TestCase("TIMESTAMP '1969-12-31 00:00:00.0000009'", "TIMESTAMP '1969-12-31 00:00:00.000001'"),
-                new TestCase("TIMESTAMP '1970-01-01 00:00:00.000000999'", "TIMESTAMP '1970-01-01 00:00:00.000001'"),
-                new TestCase("TIMESTAMP '2020-11-03 00:00:00.000000999999'", "TIMESTAMP '2020-11-03 00:00:00.000001'"),
-                // round up to next year, minimal value
-                new TestCase("TIMESTAMP '2020-12-31 23:59:59.9999995'", "TIMESTAMP '2021-01-01 00:00:00.000000'"),
-                new TestCase("TIMESTAMP '1969-12-31 23:59:59.999999500'", "TIMESTAMP '1970-01-01 00:00:00.000000'"),
-                new TestCase("TIMESTAMP '1970-01-01 23:59:59.999999500000'", "TIMESTAMP '1970-01-02 00:00:00.000000'"),
-                // round up to next day/year, maximal value
-                new TestCase("TIMESTAMP '1970-01-01 23:59:59.9999999'", "TIMESTAMP '1970-01-02 00:00:00.000000'"),
-                new TestCase("TIMESTAMP '2020-12-31 23:59:59.999999999'", "TIMESTAMP '2021-01-01 00:00:00.000000'"),
-                new TestCase("TIMESTAMP '1969-12-31 23:59:59.999999999999'", "TIMESTAMP '1970-01-01 00:00:00.000000'"),
-                // don't round to next year (round down near upper bound)
-                new TestCase("TIMESTAMP '1969-12-31 23:59:59.9999994'", "TIMESTAMP '1969-12-31 23:59:59.999999'"),
-                new TestCase("TIMESTAMP '1970-01-01 23:59:59.999999499'", "TIMESTAMP '1970-01-01 23:59:59.999999'"),
-                new TestCase("TIMESTAMP '2020-12-31 23:59:59.999999499999'", "TIMESTAMP '2020-12-31 23:59:59.999999'"));
+                        new TestCase("TIMESTAMP '1970-01-01 23:59:59.9'", "TIMESTAMP '1970-01-01 23:59:59.9'"),
+                        new TestCase("TIMESTAMP '2020-11-03 23:59:59.999'", "TIMESTAMP '2020-11-03 23:59:59.999'"),
+                        new TestCase("TIMESTAMP '1969-12-31 23:59:59.999999'", "TIMESTAMP '1969-12-31 23:59:59.999999'"),
+                        // round down
+                        new TestCase("TIMESTAMP '1969-12-31 00:00:00.0000001'", "TIMESTAMP '1969-12-31 00:00:00.000000'"),
+                        new TestCase("TIMESTAMP '1970-01-01 00:00:00.000000000001'", "TIMESTAMP '1970-01-01 00:00:00.000000'"),
+                        new TestCase("TIMESTAMP '2020-11-03 12:34:56.1234561'", "TIMESTAMP '2020-11-03 12:34:56.123456'"),
+                        // round down, maximal value
+                        new TestCase("TIMESTAMP '2020-11-03 00:00:00.0000004'", "TIMESTAMP '2020-11-03 00:00:00.000000'"),
+                        new TestCase("TIMESTAMP '1969-12-31 00:00:00.000000449'", "TIMESTAMP '1969-12-31 00:00:00.000000'"),
+                        new TestCase("TIMESTAMP '1970-01-01 00:00:00.000000444449'", "TIMESTAMP '1970-01-01 00:00:00.000000'"),
+                        // round up, minimal value
+                        new TestCase("TIMESTAMP '1970-01-01 00:00:00.0000005'", "TIMESTAMP '1970-01-01 00:00:00.000001'"),
+                        new TestCase("TIMESTAMP '2020-11-03 00:00:00.000000500'", "TIMESTAMP '2020-11-03 00:00:00.000001'"),
+                        new TestCase("TIMESTAMP '1969-12-31 00:00:00.000000500000'", "TIMESTAMP '1969-12-31 00:00:00.000001'"),
+                        // round up, maximal value
+                        new TestCase("TIMESTAMP '1969-12-31 00:00:00.0000009'", "TIMESTAMP '1969-12-31 00:00:00.000001'"),
+                        new TestCase("TIMESTAMP '1970-01-01 00:00:00.000000999'", "TIMESTAMP '1970-01-01 00:00:00.000001'"),
+                        new TestCase("TIMESTAMP '2020-11-03 00:00:00.000000999999'", "TIMESTAMP '2020-11-03 00:00:00.000001'"),
+                        // round up to next year, minimal value
+                        new TestCase("TIMESTAMP '2020-12-31 23:59:59.9999995'", "TIMESTAMP '2021-01-01 00:00:00.000000'"),
+                        new TestCase("TIMESTAMP '1969-12-31 23:59:59.999999500'", "TIMESTAMP '1970-01-01 00:00:00.000000'"),
+                        new TestCase("TIMESTAMP '1970-01-01 23:59:59.999999500000'", "TIMESTAMP '1970-01-02 00:00:00.000000'"),
+                        // round up to next day/year, maximal value
+                        new TestCase("TIMESTAMP '1970-01-01 23:59:59.9999999'", "TIMESTAMP '1970-01-02 00:00:00.000000'"),
+                        new TestCase("TIMESTAMP '2020-12-31 23:59:59.999999999'", "TIMESTAMP '2021-01-01 00:00:00.000000'"),
+                        new TestCase("TIMESTAMP '1969-12-31 23:59:59.999999999999'", "TIMESTAMP '1970-01-01 00:00:00.000000'"),
+                        // don't round to next year (round down near upper bound)
+                        new TestCase("TIMESTAMP '1969-12-31 23:59:59.9999994'", "TIMESTAMP '1969-12-31 23:59:59.999999'"),
+                        new TestCase("TIMESTAMP '1970-01-01 23:59:59.999999499'", "TIMESTAMP '1970-01-01 23:59:59.999999'"),
+                        new TestCase("TIMESTAMP '2020-12-31 23:59:59.999999499999'", "TIMESTAMP '2020-12-31 23:59:59.999999'")));
 
-        for (Entry<Integer, List<TestCase>> entry : testCasesByPrecision.entrySet()) {
-            String tableName = format("test_timestamp_precision_%d_%s", entry.getKey(), randomNameSuffix());
-            runTestCases(tableName, entry.getValue());
-        }
+        runPrecisionTestCases("test_timestamp_precision", "timestamp", testCasesByPrecision);
     }
 
-    private static Map<Integer, List<TestCase>> groupTestCasesByInput(String inputRegex, Function<String, Integer> classifier, TestCase... testCases)
-    {
-        return groupTestCasesByInput(inputRegex, classifier, Arrays.asList(testCases));
-    }
-
-    private static Map<Integer, List<TestCase>> groupTestCasesByInput(String inputRegex, Function<String, Integer> classifier, List<TestCase> testCases)
+    private static Map<Integer, ImmutableList<TestCase>> groupTestCasesByInput(String inputRegex, Function<String, Integer> classifier, List<TestCase> testCases)
     {
         return testCases.stream()
                 .peek(test -> {
@@ -796,24 +754,52 @@ public class TestRedshiftTypeMapping
                         throw new RuntimeException("Bad test case input format: " + test.input());
                     }
                 })
-                .collect(groupingBy(classifier.compose(TestCase::input)));
+                .collect(groupingBy(classifier.compose(TestCase::input), TreeMap::new, toImmutableList()));
     }
 
-    private void runTestCases(String tableName, List<TestCase> testCases)
+    private void runPrecisionTestCases(String tableNamePrefix, String sqlType, Map<Integer, ImmutableList<TestCase>> testCasesByPrecision)
     {
+        List<Entry<Integer, ImmutableList<TestCase>>> groups = List.copyOf(testCasesByPrecision.entrySet());
+        int rowCount = groups.stream()
+                .mapToInt(entry -> entry.getValue().size())
+                .max()
+                .orElseThrow();
+        String columnNames = groups.stream()
+                .map(entry -> "p" + entry.getKey())
+                .collect(joining(", "));
+        String inputRows = IntStream.range(0, rowCount)
+                .mapToObj(row -> format(
+                        "(%d, %s)",
+                        row,
+                        groups.stream()
+                                .map(entry -> paddedLiteral(entry.getValue(), row, TestCase::input, sqlType, entry.getKey()))
+                                .collect(joining(", "))))
+                .collect(joining(", "));
+        String expectedRows = IntStream.range(0, rowCount)
+                .mapToObj(row -> format(
+                        "(%d, %s)",
+                        row,
+                        groups.stream()
+                                .map(entry -> paddedLiteral(entry.getValue(), row, TestCase::expected, sqlType, REDSHIFT_MAX_TIME_PRECISION))
+                                .collect(joining(", "))))
+                .collect(joining(", "));
+
         try (TestTable table = new TestTable(
                 getTrinoExecutor(),
-                tableName,
-                format("AS SELECT * FROM (VALUES %s) AS t (id, value)",
-                        testCases.stream()
-                                .map(testCase -> format("(%d, %s)", testCase.id(), testCase.input()))
-                                .collect(joining("), (", "(", ")"))))) {
+                tableNamePrefix,
+                format("AS SELECT * FROM (VALUES %s) AS t (id, %s)", inputRows, columnNames))) {
             assertQuery(
-                    format("SELECT value FROM %s ORDER BY id", table.getName()),
-                    testCases.stream()
-                            .map(TestCase::expected)
-                            .collect(joining("), (", "VALUES (", ")")));
+                    format("SELECT id, %s FROM %s ORDER BY id", columnNames, table.getName()),
+                    "VALUES " + expectedRows);
         }
+    }
+
+    private static String paddedLiteral(List<TestCase> cases, int row, Function<TestCase, String> literalExtractor, String sqlType, int precision)
+    {
+        if (row < cases.size()) {
+            return literalExtractor.apply(cases.get(row));
+        }
+        return format("CAST(NULL AS %s(%d))", sqlType, precision);
     }
 
     @Test
@@ -940,40 +926,7 @@ public class TestRedshiftTypeMapping
         return input -> input + " ".repeat(length - Utf8.encodedLength(input));
     }
 
-    /**
-     * A pair of input and expected output from a test.
-     * Each instance has a unique ID.
-     */
-    private static class TestCase
-    {
-        private static final AtomicInteger LAST_ID = new AtomicInteger();
-
-        private final int id;
-        private final String input;
-        private final String expected;
-
-        private TestCase(String input, String expected)
-        {
-            this.id = LAST_ID.incrementAndGet();
-            this.input = input;
-            this.expected = expected;
-        }
-
-        public int id()
-        {
-            return this.id;
-        }
-
-        public String input()
-        {
-            return this.input;
-        }
-
-        public String expected()
-        {
-            return this.expected;
-        }
-    }
+    private record TestCase(String input, String expected) {}
 
     private static class TestView
             implements AutoCloseable
