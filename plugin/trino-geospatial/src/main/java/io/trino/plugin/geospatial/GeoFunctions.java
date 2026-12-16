@@ -100,6 +100,7 @@ import static io.trino.geospatial.GeometryType.MULTI_POLYGON;
 import static io.trino.geospatial.GeometryType.POINT;
 import static io.trino.geospatial.GeometryType.POLYGON;
 import static io.trino.geospatial.GeometryUtils.expandByDistance;
+import static io.trino.geospatial.GeometryUtils.hasNaNBound;
 import static io.trino.geospatial.GeometryUtils.invalidInputGeometryException;
 import static io.trino.geospatial.GeometryUtils.jsonFromJtsGeometry;
 import static io.trino.geospatial.GeometryUtils.jtsGeometryFromJson;
@@ -1678,7 +1679,17 @@ public final class GeoFunctions
         if (envelope.isNull()) {
             return withSrid(GEOMETRY_FACTORY.createPolygon(), geometry.getSRID());
         }
-        Geometry envelopeGeometry = geometry.getFactory().toGeometry(envelope);
+        Geometry envelopeGeometry;
+        if (hasNaNBound(envelope)) {
+            // A NaN bound cannot close a polygon ring, so the envelope is the line between its corners
+            envelopeGeometry = geometry.getFactory().createLineString(new Coordinate[] {
+                    new Coordinate(envelope.getMinX(), envelope.getMinY()),
+                    new Coordinate(envelope.getMaxX(), envelope.getMaxY()),
+            });
+        }
+        else {
+            envelopeGeometry = geometry.getFactory().toGeometry(envelope);
+        }
         envelopeGeometry.setSRID(geometry.getSRID());
         return envelopeGeometry;
     }

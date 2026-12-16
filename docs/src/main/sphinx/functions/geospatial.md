@@ -325,7 +325,8 @@ Returns the geometry value that represents the point set difference of the given
 :::{function} ST_Envelope(Geometry) -> Geometry
 Returns the bounding rectangular polygon of a geometry. The envelope is
 computed from X and Y coordinates, preserves the input SRID, and returns a
-two-dimensional geometry.
+two-dimensional geometry. If a bound of the envelope is `NaN`, the result is
+the line from the lower left corner to the upper right corner.
 :::
 
 :::{function} ST_EnvelopeAsPts(Geometry) -> array(Geometry)

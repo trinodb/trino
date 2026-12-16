@@ -217,6 +217,11 @@ public final class GeometryUtils
         return Double.isFinite(envelope.getMinX()) && Double.isFinite(envelope.getMaxX()) && Double.isFinite(envelope.getMinY()) && Double.isFinite(envelope.getMaxY());
     }
 
+    public static boolean hasNaNBound(Envelope envelope)
+    {
+        return Double.isNaN(envelope.getMinX()) || Double.isNaN(envelope.getMaxX()) || Double.isNaN(envelope.getMinY()) || Double.isNaN(envelope.getMaxY());
+    }
+
     private static double largestFiniteOrdinate(Geometry geometry, Envelope envelope)
     {
         if (hasFiniteBounds(envelope)) {
