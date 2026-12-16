@@ -583,7 +583,8 @@ jobs:
       MATRIX_MODULES: ${{ matrix.modules }}
       MATRIX_PROFILE: ${{ matrix.profile }}
       MATRIX_JDK: ${{ matrix.jdk }}
-      NEEDS_WEB_UI: ${{ contains(matrix.modules, 'trino-web-ui') || contains(matrix.modules, 'trino-main') }}
+      # Only test-core runs the server UI tests (TestUiQueryResource) in trino-main
+      NEEDS_WEB_UI: ${{ contains(matrix.modules, 'trino-web-ui') || (contains(matrix.modules, 'trino-main') && (matrix.profile == 'test-core' || matrix.profile == '')) }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:

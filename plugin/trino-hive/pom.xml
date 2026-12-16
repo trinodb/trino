@@ -592,26 +592,62 @@
                     </ignoredNonTestScopedDependencies>
                 </configuration>
             </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <excludes combine.children="append">
+                        <exclude>**/TestHiveS3AndGlueAws.java</exclude>
+                        <exclude>**/TestFullParquetReader.java</exclude>
+                        <exclude>**/Test*FailureRecoveryTest.java</exclude>
+                    </excludes>
+                </configuration>
+            </plugin>
         </plugins>
     </build>
 
     <profiles>
         <profile>
-            <id>default</id>
-            <activation>
-                <activeByDefault>true</activeByDefault>
-            </activation>
+            <id>test-core</id>
             <build>
                 <plugins>
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
+                            <!-- Keep in sync with the test-metastore-and-datalake profile -->
                             <excludes combine.children="append">
-                                <exclude>**/TestHiveS3AndGlueAws.java</exclude>
-                                <exclude>**/TestFullParquetReader.java</exclude>
-                                <exclude>**/Test*FailureRecoveryTest.java</exclude>
+                                <exclude>io/trino/plugin/hive/metastore/**/*.java</exclude>
+                                <exclude>io/trino/plugin/hive/parquet/**/*.java</exclude>
+                                <exclude>io/trino/plugin/hive/s3/**/*.java</exclude>
+                                <exclude>**/TestHive*OnDataLake.java</exclude>
+                                <exclude>**/TestHive*Floci*.java</exclude>
+                                <exclude>**/Test*SmokeTest.java</exclude>
                             </excludes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>test-metastore-and-datalake</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <!-- Keep in sync with the test-core profile -->
+                            <includes>
+                                <include>io/trino/plugin/hive/metastore/**/*.java</include>
+                                <include>io/trino/plugin/hive/parquet/**/*.java</include>
+                                <include>io/trino/plugin/hive/s3/**/*.java</include>
+                                <include>**/TestHive*OnDataLake.java</include>
+                                <include>**/TestHive*Floci*.java</include>
+                                <include>**/Test*SmokeTest.java</include>
+                            </includes>
                         </configuration>
                     </plugin>
                 </plugins>
@@ -629,6 +665,7 @@
                             <includes>
                                 <include>**/Test*FailureRecoveryTest.java</include>
                             </includes>
+                            <excludes combine.self="override" />
                         </configuration>
                     </plugin>
                 </plugins>
@@ -646,6 +683,7 @@
                             <includes>
                                 <include>**/TestFullParquetReader.java</include>
                             </includes>
+                            <excludes combine.self="override" />
                         </configuration>
                     </plugin>
                 </plugins>
