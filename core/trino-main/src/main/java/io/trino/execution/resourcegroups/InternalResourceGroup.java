@@ -290,7 +290,7 @@ public class InternalResourceGroup
     {
         requireNonNull(queryId, "queryId is null");
         synchronized (root) {
-            if (!(queuedQueries instanceof StochasticPriorityQueue)) {
+            if (isQueryPositionSupported(schedulingPolicy)) {
                 if (queuePositionsStale && shouldRebuildQueuePositions()) {
                     rebuildQueuePositions();
                 }
@@ -302,6 +302,12 @@ public class InternalResourceGroup
             }
             return OptionalInt.empty();
         }
+    }
+
+    private static boolean isQueryPositionSupported(SchedulingPolicy schedulingPolicy)
+    {
+        // Under WEIGHTED scheduling, queued queries are dequeued randomly, so their queue position is not deterministic
+        return schedulingPolicy != WEIGHTED;
     }
 
     private boolean shouldRebuildQueuePositions()
