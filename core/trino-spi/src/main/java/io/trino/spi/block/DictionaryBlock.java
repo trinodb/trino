@@ -577,15 +577,31 @@ public final class DictionaryBlock
 
     /**
      * Compact the dictionary down to only the used positions for a set of
-     * blocks that have been projected from the same dictionary.
+     * blocks that share a dictionary source id and position count, or throw
+     * {@link IllegalArgumentException}. If any block differs from the first in
+     * dictionary size or ids, every block is compacted independently.
      */
     public static List<? extends Block> compactRelatedBlocks(List<DictionaryBlock> blocks)
     {
         DictionaryBlock firstDictionaryBlock = blocks.get(0);
+        boolean compactTogether = true;
         for (DictionaryBlock dictionaryBlock : blocks) {
             if (!firstDictionaryBlock.getDictionarySourceId().equals(dictionaryBlock.getDictionarySourceId())) {
                 throw new IllegalArgumentException("dictionarySourceIds must be the same");
             }
+            if (dictionaryBlock.getPositionCount() != firstDictionaryBlock.getPositionCount()) {
+                throw new IllegalArgumentException("blocks must have the same position count");
+            }
+            // getRegion, getPositions and copyWithAppendedNull keep the source id but can change the ids or the dictionary.
+            compactTogether = compactTogether && firstDictionaryBlock.hasSameMapping(dictionaryBlock);
+        }
+
+        if (!compactTogether) {
+            List<Block> outputBlocks = new ArrayList<>(blocks.size());
+            for (DictionaryBlock dictionaryBlock : blocks) {
+                outputBlocks.add(dictionaryBlock.compact());
+            }
+            return outputBlocks;
         }
 
         Block dictionary = firstDictionaryBlock.getDictionary();
@@ -648,6 +664,23 @@ public final class DictionaryBlock
             }
         }
         return outputBlocks;
+    }
+
+    private boolean hasSameMapping(DictionaryBlock other)
+    {
+        if (dictionary.getPositionCount() != other.dictionary.getPositionCount()) {
+            return false;
+        }
+        if (ids == other.ids && idsOffset == other.idsOffset) {
+            return true;
+        }
+        return Arrays.equals(
+                ids,
+                idsOffset,
+                idsOffset + positionCount,
+                other.ids,
+                other.idsOffset,
+                other.idsOffset + positionCount);
     }
 
     private static int[] getNewIds(int positionCount, DictionaryBlock dictionaryBlock, int[] remapIndex)
