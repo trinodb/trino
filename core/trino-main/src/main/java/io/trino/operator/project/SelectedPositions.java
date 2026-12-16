@@ -89,6 +89,11 @@ public class SelectedPositions
         return size == 0;
     }
 
+    public boolean isAllPositions(int positionCount)
+    {
+        return !isList && offset == 0 && size == positionCount;
+    }
+
     public int[] getPositions()
     {
         checkState(isList, "SelectedPositions is a range");
