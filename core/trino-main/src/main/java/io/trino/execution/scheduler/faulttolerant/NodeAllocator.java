@@ -33,6 +33,11 @@ public interface NodeAllocator
      */
     NodeLease acquire(NodeRequirements nodeRequirements, DataSize memoryRequirement, TaskExecutionClass executionClass);
 
+    /**
+     * Asynchronously logs allocator state at debug level.
+     */
+    void logDebugInfo();
+
     @Override
     void close();
 

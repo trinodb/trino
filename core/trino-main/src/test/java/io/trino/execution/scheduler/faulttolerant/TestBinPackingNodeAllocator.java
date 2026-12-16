@@ -36,10 +36,16 @@ import org.junit.jupiter.api.Timeout;
 
 import java.net.URI;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
@@ -1170,6 +1176,62 @@ public class TestBinPackingNodeAllocator
             ticker.increment(61, TimeUnit.SECONDS);
             assertEventually(() -> assertThatThrownBy(() -> getFutureValue(acquireNoNodes.getNode()))
                     .hasMessage("No nodes available to run query"));
+        }
+    }
+
+    @Test
+    @Timeout(value = TEST_TIMEOUT, unit = MILLISECONDS)
+    public void testLogDebugInfo()
+    {
+        TestingInternalNodeManager nodeManager = TestingInternalNodeManager.createDefault(NODE_1);
+        setupNodeAllocatorService(nodeManager);
+
+        Logger logger = Logger.getLogger(BinPackingNodeAllocatorService.class.getName());
+        Level previousLevel = logger.getLevel();
+        List<String> messages = new CopyOnWriteArrayList<>();
+        Handler handler = new Handler()
+        {
+            @Override
+            public void publish(LogRecord record)
+            {
+                messages.add(record.getMessage());
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        logger.setLevel(Level.FINE);
+        logger.addHandler(handler);
+        try (NodeAllocator nodeAllocator = nodeAllocatorService.getNodeAllocator(SESSION_QUERY_1)) {
+            NodeAllocator.NodeLease acquire1 = nodeAllocator.acquire(REQ_NONE, DataSize.of(64, GIGABYTE), STANDARD);
+            assertAcquired(acquire1, NODE_1);
+            NodeAllocator.NodeLease acquire2 = nodeAllocator.acquire(REQ_NONE, DataSize.of(64, GIGABYTE), STANDARD);
+            assertNotAcquired(acquire2);
+
+            nodeAllocator.logDebugInfo();
+            assertEventually(() -> assertThat(messages).contains("Node allocator debug info END"));
+            String queryId = SESSION_QUERY_1.getQueryId().toString();
+            assertThat(messages).contains("Node allocator debug info START", "Nodes before STANDARD pass:", "Nodes after STANDARD pass:");
+            assertThat(messages).anyMatch(message -> message.startsWith("    NodeState{node=node-1, coordinator=false,") && message.contains("memoryPool=MemoryPoolInfo{"));
+            assertThat(messages).anyMatch(message -> message.startsWith("    BinPackingNodeLease{queryId=" + queryId) && message.contains("node=node-1"));
+            assertThat(messages).anyMatch(message -> message.startsWith("    PendingAcquire{lease=BinPackingNodeLease{queryId=" + queryId) && message.contains("node=pending"));
+            assertThat(messages).anyMatch(message -> message.startsWith("    BinPackingNodeLease{queryId=" + queryId) && message.contains("reserved fallback on node-1"));
+
+            // requests within a minute of the previous dump are dropped
+            nodeAllocator.logDebugInfo();
+            nodeAllocatorService.processPendingAcquires();
+            assertThat(messages).containsOnlyOnce("Node allocator debug info START");
+
+            ticker.increment(61, TimeUnit.SECONDS);
+            nodeAllocator.logDebugInfo();
+            assertEventually(() -> assertThat(messages).filteredOn("Node allocator debug info END"::equals).hasSize(2));
+        }
+        finally {
+            logger.removeHandler(handler);
+            logger.setLevel(previousLevel);
         }
     }
 

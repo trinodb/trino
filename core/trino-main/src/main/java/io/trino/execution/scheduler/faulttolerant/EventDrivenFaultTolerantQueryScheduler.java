@@ -1082,6 +1082,8 @@ public class EventDrivenFaultTolerantQueryScheduler
 
             eventDebugInfos.ifPresent(EventDebugInfos::log);
 
+            nodeAllocator.logDebugInfo();
+
             log.debug("Scheduler debug info for %s END", queryStateMachine.getQueryId());
         }
 

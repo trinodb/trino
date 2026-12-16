@@ -103,6 +103,8 @@ public class BinPackingNodeAllocatorService
     @VisibleForTesting
     static final int PROCESS_PENDING_ACQUIRES_DELAY_SECONDS = 5;
 
+    private static final Duration DEBUG_INFO_MIN_INTERVAL = Duration.ofMinutes(1);
+
     private final InternalNodeManager nodeManager;
     private final Supplier<Map<String, Optional<MemoryInfo>>> workerMemoryInfoSupplier;
 
@@ -126,6 +128,8 @@ public class BinPackingNodeAllocatorService
     private final CounterStat processCalls = new CounterStat();
     private final CounterStat processPending = new CounterStat();
     private final Map<TaskExecutionClass, QueryId> startingQueryIds = new EnumMap<>(TaskExecutionClass.class);
+    private final AtomicBoolean debugInfoRequested = new AtomicBoolean();
+    private final Stopwatch debugInfoStopwatch;
 
     @Inject
     public BinPackingNodeAllocatorService(
@@ -166,6 +170,7 @@ public class BinPackingNodeAllocatorService
         this.taskRuntimeMemoryEstimationOverhead = requireNonNull(taskRuntimeMemoryEstimationOverhead, "taskRuntimeMemoryEstimationOverhead is null");
         this.eagerSpeculativeTasksNodeMemoryOvercommit = eagerSpeculativeTasksNodeMemoryOvercommit;
         this.ticker = requireNonNull(ticker, "ticker is null");
+        this.debugInfoStopwatch = Stopwatch.createUnstarted(ticker);
     }
 
     @PostConstruct
@@ -244,18 +249,28 @@ public class BinPackingNodeAllocatorService
     {
         // synchronized only for sake manual triggering in test code. In production code it should only be called by single thread
         processCalls.update(1);
+        boolean logDebugInfo = shouldLogDebugInfo();
+        if (logDebugInfo) {
+            logDebugInfoStart();
+        }
         // Process EAGER_SPECULATIVE first; it increases the chance that tasks which have potential to end query early get scheduled to worker nodes.
         // Even though EAGER_SPECULATIVE tasks depend on upstream STANDARD tasks this logic will not lead to deadlock.
         // When processing STANDARD acquires below, we will ignore EAGER_SPECULATIVE (and SPECULATIVE) tasks when assessing if node has enough resources for processing task.
-        processPendingAcquires(EAGER_SPECULATIVE);
-        processPendingAcquires(STANDARD);
+        processPendingAcquires(EAGER_SPECULATIVE, logDebugInfo);
+        processPendingAcquires(STANDARD, logDebugInfo);
         boolean hasNonSpeculativePendingAcquires = pendingAcquires.values().stream().flatMap(Collection::stream).anyMatch(pendingAcquire -> !pendingAcquire.isSpeculative());
         if (!hasNonSpeculativePendingAcquires) {
-            processPendingAcquires(SPECULATIVE);
+            processPendingAcquires(SPECULATIVE, logDebugInfo);
+        }
+        else if (logDebugInfo) {
+            log.debug("SPECULATIVE pass skipped because non-speculative acquires are pending");
+        }
+        if (logDebugInfo) {
+            log.debug("Node allocator debug info END");
         }
     }
 
-    private void processPendingAcquires(TaskExecutionClass executionClass)
+    private void processPendingAcquires(TaskExecutionClass executionClass, boolean logDebugInfo)
     {
         Iterator<PendingAcquire> iterator = pendingAcquiresIterator(Optional.ofNullable(startingQueryIds.get(executionClass)), executionClass);
 
@@ -268,7 +283,14 @@ public class BinPackingNodeAllocatorService
                 taskRuntimeMemoryEstimationOverhead,
                 executionClass == EAGER_SPECULATIVE ? eagerSpeculativeTasksNodeMemoryOvercommit : DataSize.ofBytes(0),
                 executionClass == STANDARD,  // if we are processing non-speculative pending acquires we are ignoring speculative acquired ones
-                exhaustedNodeWaitPeriod);
+                exhaustedNodeWaitPeriod,
+                logDebugInfo);
+
+        if (logDebugInfo) {
+            log.debug("Nodes before %s pass:", executionClass);
+            simulation.logDebugInfo();
+            log.debug("Reservations in %s pass:", executionClass);
+        }
 
         boolean allReservedSoFar = true;
         while (iterator.hasNext()) {
@@ -320,6 +342,44 @@ public class BinPackingNodeAllocatorService
                 }
                 default -> throw new IllegalArgumentException("unknown status: " + result.getStatus());
             }
+        }
+
+        if (logDebugInfo) {
+            log.debug("Nodes after %s pass:", executionClass);
+            simulation.logDebugInfo();
+        }
+    }
+
+    private void requestDebugInfo()
+    {
+        if (log.isDebugEnabled() && debugInfoRequested.compareAndSet(false, true)) {
+            wakeupProcessPendingAcquires();
+        }
+    }
+
+    private boolean shouldLogDebugInfo()
+    {
+        if (!debugInfoRequested.getAndSet(false)) {
+            return false;
+        }
+        if (debugInfoStopwatch.isRunning() && debugInfoStopwatch.elapsed().compareTo(DEBUG_INFO_MIN_INTERVAL) < 0) {
+            return false;
+        }
+        debugInfoStopwatch.reset().start();
+        return true;
+    }
+
+    private void logDebugInfoStart()
+    {
+        log.debug("Node allocator debug info START");
+        log.debug("Starting query ids: %s", startingQueryIds);
+        log.debug("Fulfilled acquires:");
+        for (BinPackingNodeLease lease : fulfilledAcquires) {
+            log.debug("    %s", lease);
+        }
+        log.debug("Pending acquires:");
+        for (PendingAcquire pendingAcquire : Iterables.concat(pendingAcquires.values())) {
+            log.debug("    %s", pendingAcquire);
         }
     }
 
@@ -486,6 +546,12 @@ public class BinPackingNodeAllocatorService
             }
 
             @Override
+            public void logDebugInfo()
+            {
+                requestDebugInfo();
+            }
+
+            @Override
             public void close()
             {
                 pendingAcquires.remove(session.getQueryId());
@@ -495,7 +561,7 @@ public class BinPackingNodeAllocatorService
 
     public NodeAllocator.NodeLease acquire(NodeRequirements nodeRequirements, DataSize memoryRequirement, TaskExecutionClass executionClass, QueryId queryId)
     {
-        BinPackingNodeLease nodeLease = new BinPackingNodeLease(memoryRequirement.toBytes(), executionClass, nodeRequirements);
+        BinPackingNodeLease nodeLease = new BinPackingNodeLease(queryId, memoryRequirement.toBytes(), executionClass, nodeRequirements);
         PendingAcquire pendingAcquire = new PendingAcquire(nodeRequirements, nodeLease, queryId, ticker);
         Deque<PendingAcquire> requesterPendingAcquires = pendingAcquires.computeIfAbsent(queryId, _ -> new ConcurrentLinkedDeque<>());
         requesterPendingAcquires.add(pendingAcquire);
@@ -686,11 +752,23 @@ public class BinPackingNodeAllocatorService
             requireNonNull(lastReservationStatus, "lastReservationStatus is null");
             this.lastReservationStatus = lastReservationStatus;
         }
+
+        @Override
+        public String toString()
+        {
+            return toStringHelper(this)
+                    .add("lease", lease)
+                    .add("lastReservationStatus", lastReservationStatus)
+                    .add("noMatchingNodeTime", noMatchingNodeStopwatch)
+                    .toString();
+        }
     }
 
     private class BinPackingNodeLease
             implements NodeAllocator.NodeLease
     {
+        private final QueryId queryId;
+        private final Stopwatch ageStopwatch = Stopwatch.createStarted(ticker);
         private final SettableFuture<InternalNode> node = SettableFuture.create();
         private final AtomicBoolean released = new AtomicBoolean();
         private final AtomicLong memoryLease;
@@ -698,8 +776,9 @@ public class BinPackingNodeAllocatorService
         private final AtomicReference<TaskExecutionClass> executionClass;
         private final NodeRequirements nodeRequirements;
 
-        private BinPackingNodeLease(long memoryLease, TaskExecutionClass executionClass, NodeRequirements nodeRequirements)
+        private BinPackingNodeLease(QueryId queryId, long memoryLease, TaskExecutionClass executionClass, NodeRequirements nodeRequirements)
         {
+            this.queryId = requireNonNull(queryId, "queryId is null");
             this.memoryLease = new AtomicLong(memoryLease);
             requireNonNull(executionClass, "executionClass is null");
             this.executionClass = new AtomicReference<>(executionClass);
@@ -797,13 +876,31 @@ public class BinPackingNodeAllocatorService
         public String toString()
         {
             return toStringHelper(this)
-                    .add("node", node)
+                    .add("queryId", queryId)
+                    .add("age", ageStopwatch)
+                    .add("node", describeNode())
                     .add("released", released)
                     .add("memoryLease", memoryLease)
                     .add("taskId", taskId)
                     .add("executionClass", executionClass)
                     .add("nodeRequirements", nodeRequirements)
                     .toString();
+        }
+
+        private String describeNode()
+        {
+            if (!node.isDone()) {
+                return "pending";
+            }
+            if (node.isCancelled()) {
+                return "cancelled";
+            }
+            try {
+                return Futures.getDone(node).getNodeIdentifier();
+            }
+            catch (ExecutionException e) {
+                return "failed";
+            }
         }
     }
 
@@ -823,6 +920,7 @@ public class BinPackingNodeAllocatorService
         private final boolean scheduleOnCoordinator;
         private final boolean optimizedLocalScheduling;
         private final Duration exhaustedNodeWaitPeriod;
+        private final boolean traceReservations;
 
         public BinPackingSimulation(
                 NodesSnapshot nodesSnapshot,
@@ -833,7 +931,8 @@ public class BinPackingNodeAllocatorService
                 DataSize taskRuntimeMemoryEstimationOverhead,
                 DataSize nodeMemoryOvercommit,
                 boolean ignoreAcquiredSpeculative,
-                Duration exhaustedNodeWaitPeriod)
+                Duration exhaustedNodeWaitPeriod,
+                boolean traceReservations)
         {
             requireNonNull(nodesSnapshot, "nodesSnapshot is null");
             // use same node ordering for each simulation
@@ -853,6 +952,7 @@ public class BinPackingNodeAllocatorService
             this.scheduleOnCoordinator = scheduleOnCoordinator;
             this.optimizedLocalScheduling = optimizedLocalScheduling;
             this.exhaustedNodeWaitPeriod = exhaustedNodeWaitPeriod;
+            this.traceReservations = traceReservations;
 
             Map<String, Map<String, Long>> realtimeTasksMemoryPerNode = new HashMap<>();
             for (InternalNode node : nodesSnapshot.getAllNodes()) {
@@ -946,6 +1046,9 @@ public class BinPackingNodeAllocatorService
             }
 
             if (candidates.isEmpty()) {
+                if (traceReservations) {
+                    log.debug("    %s: no candidate nodes", acquire.getLease());
+                }
                 return ReserveResult.NONE_MATCHING;
             }
 
@@ -961,11 +1064,17 @@ public class BinPackingNodeAllocatorService
                         .min(comparing(node -> totalFulfilledAcquiresCountByNode.getOrDefault(node.getNodeIdentifier(), 0L)))
                         .orElseThrow();
                 recordReservation(selectedNode.getNodeIdentifier(), 0);
+                if (traceReservations) {
+                    log.debug("    %s: reserved on least loaded node %s", acquire.getLease(), selectedNode.getNodeIdentifier());
+                }
                 return ReserveResult.reserved(selectedNode);
             }
 
             candidates = candidates.stream().filter(node -> !nodesWithoutMemory.contains(node.getNodeIdentifier())).collect(toImmutableList());
             if (candidates.isEmpty()) {
+                if (traceReservations) {
+                    log.debug("    %s: all candidate nodes are without memory", acquire.getLease());
+                }
                 return ReserveResult.NOT_ENOUGH_RESOURCES_NOW;
             }
 
@@ -977,13 +1086,23 @@ public class BinPackingNodeAllocatorService
                     .max(comparator)
                     .orElseThrow();
 
-            if (nodesRemainingMemoryRuntimeAdjusted.get(selectedNode.getNodeIdentifier()) >= memoryRequirements || isNodeEmpty(selectedNode.getNodeIdentifier())) {
+            long selectedNodeRemainingMemory = nodesRemainingMemoryRuntimeAdjusted.get(selectedNode.getNodeIdentifier());
+            if (selectedNodeRemainingMemory >= memoryRequirements || isNodeEmpty(selectedNode.getNodeIdentifier())) {
                 // there is enough unreserved memory on the node
                 // OR
                 // there is not enough memory available on the node but the node is empty so we cannot to better anyway
 
                 // todo: currant logic does not handle heterogenous clusters best. There is a chance that there is a larger node in the cluster but
                 //       with less memory available right now, hence that one was not selected as a candidate.
+                if (traceReservations) {
+                    log.debug(
+                            "    %s: %s candidate nodes, reserved on %s with remainingMemoryRuntimeAdjusted=%s and empty=%s",
+                            acquire.getLease(),
+                            candidates.size(),
+                            selectedNode.getNodeIdentifier(),
+                            selectedNodeRemainingMemory,
+                            isNodeEmpty(selectedNode.getNodeIdentifier()));
+                }
                 // mark memory reservation
                 recordReservation(selectedNode.getNodeIdentifier(), memoryRequirements);
                 return ReserveResult.reserved(selectedNode);
@@ -999,6 +1118,16 @@ public class BinPackingNodeAllocatorService
             InternalNode fallbackNode = candidates.stream()
                     .max(fallbackComparator)
                     .orElseThrow();
+            if (traceReservations) {
+                log.debug(
+                        "    %s: %s candidate nodes, %s has remainingMemoryRuntimeAdjusted=%s and is not empty, reserved fallback on %s with remainingMemory=%s",
+                        acquire.getLease(),
+                        candidates.size(),
+                        selectedNode.getNodeIdentifier(),
+                        selectedNodeRemainingMemory,
+                        fallbackNode.getNodeIdentifier(),
+                        nodesRemainingMemory.get(fallbackNode.getNodeIdentifier()));
+            }
             recordReservation(fallbackNode.getNodeIdentifier(), memoryRequirements);
             return ReserveResult.NOT_ENOUGH_RESOURCES_NOW;
         }
@@ -1036,6 +1165,39 @@ public class BinPackingNodeAllocatorService
         {
             return nodeMemoryPoolInfos.containsKey(nodeIdentifier)
                     && nodesRemainingMemory.get(nodeIdentifier).equals(nodeMemoryPoolInfos.get(nodeIdentifier).getMaxBytes());
+        }
+
+        public void logDebugInfo()
+        {
+            for (InternalNode node : allNodesSorted) {
+                String nodeIdentifier = node.getNodeIdentifier();
+                log.debug("    %s", toStringHelper("NodeState")
+                        .add("node", nodeIdentifier)
+                        .add("coordinator", node.isCoordinator())
+                        .add("remainingMemory", nodesRemainingMemory.get(nodeIdentifier))
+                        .add("remainingMemoryRuntimeAdjusted", nodesRemainingMemoryRuntimeAdjusted.get(nodeIdentifier))
+                        .add("speculativeMemoryReserved", speculativeMemoryReserved.getOrDefault(nodeIdentifier, 0L))
+                        .add("fulfilledAcquiresCount", totalFulfilledAcquiresCountByNode.getOrDefault(nodeIdentifier, 0L))
+                        .add("withoutMemory", nodesWithoutMemory.contains(nodeIdentifier))
+                        .add("empty", isNodeEmpty(nodeIdentifier))
+                        .add("memoryPool", describeMemoryPool(nodeIdentifier))
+                        .toString());
+            }
+        }
+
+        private String describeMemoryPool(String nodeIdentifier)
+        {
+            MemoryPoolInfo memoryPoolInfo = nodeMemoryPoolInfos.get(nodeIdentifier);
+            if (memoryPoolInfo == null) {
+                return "missing";
+            }
+            return toStringHelper(memoryPoolInfo)
+                    .add("maxBytes", memoryPoolInfo.getMaxBytes())
+                    .add("reservedBytes", memoryPoolInfo.getReservedBytes())
+                    .add("reservedRevocableBytes", memoryPoolInfo.getReservedRevocableBytes())
+                    .add("queryMemoryReservations", memoryPoolInfo.getQueryMemoryReservations())
+                    .add("taskMemoryReservations", memoryPoolInfo.getTaskMemoryReservations())
+                    .toString();
         }
 
         public enum ReservationStatus
