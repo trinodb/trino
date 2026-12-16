@@ -26,6 +26,7 @@ import io.trino.spi.block.VariableWidthBlock;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
+import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verifyNotNull;
@@ -118,6 +119,56 @@ final class TestPage
     }
 
     @Test
+    public void testCompactRelatedDictionaryBlocksWithDifferentMappings()
+    {
+        Block regionSource = DictionaryBlock.create(3, createLongsBlock(10, 20), new int[] {0, 1, 0});
+        assertCompactionPreservesValues(regionSource.getRegion(0, 2), regionSource.getRegion(1, 2), regionSource.getRegion(0, 2));
+
+        Block selectionSource = DictionaryBlock.create(2, createLongsBlock(10, 20), new int[] {0, 1});
+        assertCompactionPreservesValues(selectionSource.getPositions(new int[] {0, 1}, 0, 2), selectionSource.getPositions(new int[] {1, 0}, 0, 2));
+
+        Block remapSource = DictionaryBlock.create(3, createLongsBlock(10, 20, 30), new int[] {0, 1, 2});
+        assertCompactionPreservesValues(remapSource.getPositions(new int[] {2, 0, 2}, 0, 3), remapSource.getPositions(new int[] {2, 0, 0}, 0, 3));
+
+        DictionaryBlock sizeSource = (DictionaryBlock) DictionaryBlock.create(2, createLongsBlock(10, 20), new int[] {0, 1});
+        DictionaryBlock withNullDictionary = (DictionaryBlock) sizeSource.copyWithAppendedNull().getRegion(0, 2);
+        assertThat(withNullDictionary.getDictionary().getPositionCount()).isNotEqualTo(sizeSource.getDictionary().getPositionCount());
+        assertCompactionPreservesValues(sizeSource, withNullDictionary);
+    }
+
+    @Test
+    public void testCompactRelatedBlocksWithDifferentPositionCounts()
+    {
+        DictionaryBlock source = (DictionaryBlock) DictionaryBlock.create(3, createLongsBlock(10, 20), new int[] {0, 1, 0});
+        DictionaryBlock region = (DictionaryBlock) source.getRegion(0, 2);
+        assertThatThrownBy(() -> DictionaryBlock.compactRelatedBlocks(ImmutableList.of(region, source)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("blocks must have the same position count");
+    }
+
+    @Test
+    public void testCompactEqualDictionaryIdsAtDifferentOffsets()
+    {
+        DictionaryBlock source = (DictionaryBlock) DictionaryBlock.create(5, createLongsBlock(10, 20, 30, 40), new int[] {0, 3, 1, 3, 2});
+        DictionaryBlock region = (DictionaryBlock) source.getRegion(1, 3);
+        DictionaryBlock projection = (DictionaryBlock) source.createProjection(createLongsBlock(100, 200, 300, 400)).getPositions(new int[] {1, 2, 3}, 0, 3);
+        assertThat(region.getRawIds()).isNotSameAs(projection.getRawIds());
+        assertThat(region.getRawIdsOffset()).isNotEqualTo(projection.getRawIdsOffset());
+
+        Page page = new Page(region, projection);
+        page.compact();
+
+        DictionaryBlock first = (DictionaryBlock) page.getBlock(0);
+        DictionaryBlock second = (DictionaryBlock) page.getBlock(1);
+        assertThat(first.getDictionary().getPositionCount()).isEqualTo(2);
+        assertThat(second.getDictionary().getPositionCount()).isEqualTo(2);
+        assertThat(first.getRawIds()).isSameAs(second.getRawIds());
+        assertThat(first.getDictionarySourceId()).isEqualTo(second.getDictionarySourceId());
+        assertBigintValues(first, region);
+        assertBigintValues(second, projection);
+    }
+
+    @Test
     public void testCompactSingleEntryRelatedDictionaryBlocks()
     {
         int positionCount = 100;
@@ -176,10 +227,21 @@ final class TestPage
         DictionaryBlock secondBlock = (DictionaryBlock) createProjectedDictionaryBlock(
                 positionCount,
                 dictionary,
-                new int[] {1, 0},
+                new int[] {0, 1},
                 randomDictionaryId());
 
         assertThatThrownBy(() -> DictionaryBlock.compactRelatedBlocks(ImmutableList.of(firstBlock, secondBlock)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("dictionarySourceIds must be the same");
+    }
+
+    @Test
+    public void testCompactRelatedBlocksChecksSourceIdAfterDifferentMapping()
+    {
+        DictionaryBlock firstBlock = (DictionaryBlock) DictionaryBlock.create(2, createLongsBlock(10, 20), new int[] {0, 1});
+        DictionaryBlock reversed = (DictionaryBlock) firstBlock.getPositions(new int[] {1, 0}, 0, 2);
+        DictionaryBlock otherSource = (DictionaryBlock) DictionaryBlock.create(2, createLongsBlock(10, 20), new int[] {0, 1});
+        assertThatThrownBy(() -> DictionaryBlock.compactRelatedBlocks(ImmutableList.of(firstBlock, reversed, otherSource)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("dictionarySourceIds must be the same");
     }
@@ -225,6 +287,33 @@ final class TestPage
             assertThat(BIGINT.getLong(testBlock, 3)).isEqualTo(2);
             assertThat(BIGINT.getLong(testBlock, 4)).isEqualTo(5);
         }
+    }
+
+    private static void assertCompactionPreservesValues(Block... blocks)
+    {
+        Page page = new Page(blocks);
+        assertThat(page.getRetainedSizeInBytes()).isGreaterThan(page.getSizeInBytes());
+        page.compact();
+
+        for (int channel = 0; channel < blocks.length; channel++) {
+            assertBigintValues(page.getBlock(channel), blocks[channel]);
+        }
+    }
+
+    private static void assertBigintValues(Block actual, Block expected)
+    {
+        if (actual instanceof DictionaryBlock dictionaryBlock) {
+            assertThat(dictionaryBlock.isCompact()).isTrue();
+        }
+        assertThat(actual.getPositionCount()).isEqualTo(expected.getPositionCount());
+        for (int position = 0; position < expected.getPositionCount(); position++) {
+            assertThat(BIGINT.getLong(actual, position)).as("position %s", position).isEqualTo(BIGINT.getLong(expected, position));
+        }
+    }
+
+    private static Block createLongsBlock(long... values)
+    {
+        return new LongArrayBlock(values.length, Optional.empty(), values);
     }
 
     private static Slice[] createExpectedValues(int positionCount)
