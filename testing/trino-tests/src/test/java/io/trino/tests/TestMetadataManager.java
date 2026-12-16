@@ -15,10 +15,12 @@ package io.trino.tests;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.inject.Key;
 import io.opentelemetry.api.trace.Span;
 import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.MockConnectorTableHandle;
 import io.trino.dispatcher.DispatchManager;
+import io.trino.metadata.CatalogManager;
 import io.trino.metadata.MetadataManager;
 import io.trino.metadata.QualifiedTablePrefix;
 import io.trino.server.BasicQueryInfo;
@@ -27,6 +29,7 @@ import io.trino.server.protocol.Slug;
 import io.trino.spi.Plugin;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
+import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.connector.ConnectorFactory;
 import io.trino.spi.connector.ConnectorViewDefinition;
 import io.trino.spi.connector.SchemaTableName;
@@ -251,10 +254,11 @@ public class TestMetadataManager
     public void testMetadataWithDynamicCatalogs()
             throws Exception
     {
+        CatalogManager catalogManager = queryRunner.getCoordinator().getInstance(Key.get(CatalogManager.class));
         List<String> preCreatedCatalogs = new ArrayList<>();
         for (int i = 0; i < 1000; i++) {
             String catalogName = "pre_created_catalog_" + i;
-            queryRunner.execute("CREATE CATALOG " + catalogName + " USING tpch");
+            queryRunner.createCatalog(catalogName, "tpch");
             preCreatedCatalogs.add(catalogName);
         }
 
@@ -278,6 +282,9 @@ public class TestMetadataManager
             Future<?> dropper = completionService.submit(() -> {
                 barrier.await(10, SECONDS);
                 for (String catalogName : preCreatedCatalogs) {
+                    if (metadataQueryDone.get()) {
+                        break;
+                    }
                     queryRunner.execute("DROP CATALOG " + catalogName);
                 }
                 return null;
@@ -308,6 +315,11 @@ public class TestMetadataManager
 
             dropper.get();
             temporaryCatalogs.get();
+        }
+        finally {
+            for (String catalogName : preCreatedCatalogs) {
+                catalogManager.dropCatalog(new CatalogName(catalogName), true);
+            }
         }
     }
 
