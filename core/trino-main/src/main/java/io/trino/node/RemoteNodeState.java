@@ -133,9 +133,6 @@ public class RemoteNodeState
     public synchronized ListenableFuture<Boolean> asyncRefresh(boolean forceAndWait)
     {
         long millisSinceUpdate = millisSince(lastUpdateNanos.get());
-        if (millisSinceUpdate > 10_000 && future.get() != null) {
-            logWarning("Node state update request to %s has not returned in %sms", infoUri, millisSinceUpdate);
-        }
         if (!forceAndWait && (millisSinceUpdate < 1_000 || future.get() != null)) {
             return requireNonNullElseGet(future.get(), () -> Futures.immediateFuture(true));
         }
