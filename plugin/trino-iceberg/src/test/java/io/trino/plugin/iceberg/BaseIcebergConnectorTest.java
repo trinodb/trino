@@ -202,6 +202,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.offset;
 import static org.assertj.core.api.Fail.fail;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static tools.jackson.core.TokenStreamFactory.Feature.FAIL_ON_SYMBOL_HASH_OVERFLOW;
 import static tools.jackson.core.TokenStreamFactory.Feature.INTERN_PROPERTY_NAMES;
 
@@ -6061,30 +6062,35 @@ public abstract class BaseIcebergConnectorTest
     @Test
     public void testSplitPruningForFilterOnNonPartitionColumn()
     {
-        for (DataMappingTestSetup testSetup : testDataMappingSmokeTestDataProvider()) {
-            if (testSetup.isUnsupportedType()) {
-                return;
-            }
-            try (TestTable table = newTrinoTable("test_split_pruning_non_partitioned", "(row_id int, col " + testSetup.getTrinoTypeName() + ")")) {
-                String tableName = table.getName();
+        WideDataMappingTable wideTable = createWideDataMappingTable();
+        try (TestTable table = newTrinoTable("test_split_pruning_non_partitioned", "(row_id int, " + wideTable.columns() + ")")) {
+            String tableName = table.getName();
+            // Insert separately to ensure two files with one value each
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, " + wideTable.sampleValues() + ")", 1);
+            assertUpdate("INSERT INTO " + tableName + " VALUES (2, " + wideTable.highValues() + ")", 1);
+            assertQuery("select count(*) from \"" + tableName + "$files\"", "VALUES 2");
+            verifySplitCount("SELECT row_id FROM " + tableName, 2);
+
+            List<DataMappingTestSetup> setups = wideTable.setups();
+            for (int i = 0; i < setups.size(); i++) {
+                DataMappingTestSetup testSetup = setups.get(i);
+                String typeName = testSetup.getTrinoTypeName();
+                String column = "col_" + i;
                 String sampleValue = testSetup.getSampleValueLiteral();
                 String highValue = testSetup.getHighValueLiteral();
-                // Insert separately to ensure two files with one value each
-                assertUpdate("INSERT INTO " + tableName + " VALUES (1, " + sampleValue + ")", 1);
-                assertUpdate("INSERT INTO " + tableName + " VALUES (2, " + highValue + ")", 1);
-                assertQuery("select count(*) from \"" + tableName + "$files\"", "VALUES 2");
 
-                int expectedSplitCount = supportsIcebergFileStatistics(testSetup.getTrinoTypeName()) ? 1 : 2;
-                verifySplitCount("SELECT row_id FROM " + tableName, 2);
-                verifySplitCount("SELECT row_id FROM " + tableName + " WHERE col = " + sampleValue, expectedSplitCount);
-                verifySplitCount("SELECT row_id FROM " + tableName + " WHERE col = " + highValue, expectedSplitCount);
+                int expectedSplitCount = supportsIcebergFileStatistics(typeName) ? 1 : 2;
+                verifySplitCount("SELECT row_id FROM " + tableName + " WHERE " + column + " = " + sampleValue, expectedSplitCount, typeName + ": = " + sampleValue);
+                verifySplitCount("SELECT row_id FROM " + tableName + " WHERE " + column + " = " + highValue, expectedSplitCount, typeName + ": = " + highValue);
 
                 // ORC max timestamp statistics are truncated to millisecond precision and then appended with 999 microseconds.
                 // Therefore, sampleValue and highValue are within the max timestamp & there will be 2 splits.
-                verifySplitCount("SELECT row_id FROM " + tableName + " WHERE col > " + sampleValue,
-                        (format == ORC && testSetup.getTrinoTypeName().contains("timestamp") ? 2 : expectedSplitCount));
-                verifySplitCount("SELECT row_id FROM " + tableName + " WHERE col < " + highValue,
-                        (format == ORC && testSetup.getTrinoTypeName().contains("timestamp(6)") ? 2 : expectedSplitCount));
+                verifySplitCount("SELECT row_id FROM " + tableName + " WHERE " + column + " > " + sampleValue,
+                        (format == ORC && typeName.contains("timestamp") ? 2 : expectedSplitCount),
+                        typeName + ": > " + sampleValue);
+                verifySplitCount("SELECT row_id FROM " + tableName + " WHERE " + column + " < " + highValue,
+                        (format == ORC && typeName.contains("timestamp(6)") ? 2 : expectedSplitCount),
+                        typeName + ": < " + highValue);
             }
         }
     }
@@ -6123,28 +6129,50 @@ public abstract class BaseIcebergConnectorTest
     @Test
     public void testSplitPruningFromDataFileStatistics()
     {
-        for (DataMappingTestSetup testSetup : testDataMappingSmokeTestDataProvider()) {
-            if (testSetup.isUnsupportedType()) {
-                return;
-            }
-            try (TestTable table = newTrinoTable(
-                    "test_split_pruning_data_file_statistics",
-                    // Random double is needed to make sure rows are different. Otherwise compression may deduplicate rows, resulting in only one row group
-                    "(col " + testSetup.getTrinoTypeName() + ", r double) WITH (parquet_writer_row_group_size = '256B')")) {
-                String tableName = table.getName();
-                String values =
-                        Stream.concat(
-                                        nCopies(100, testSetup.getSampleValueLiteral()).stream(),
-                                        nCopies(100, testSetup.getHighValueLiteral()).stream())
-                                .map(value -> "(" + value + ", rand())")
-                                .collect(joining(", "));
-                assertUpdate(withSmallRowGroups(getSession()), "INSERT INTO " + tableName + " VALUES " + values, 200);
+        WideDataMappingTable wideTable = createWideDataMappingTable();
+        try (TestTable table = newTrinoTable(
+                "test_split_pruning_data_file_statistics",
+                // Random double is needed to make sure rows are different. Otherwise compression may deduplicate rows, resulting in only one row group
+                "(" + wideTable.columns() + ", r double) WITH (parquet_writer_row_group_size = '256B')")) {
+            String tableName = table.getName();
+            String values =
+                    Stream.concat(
+                                    nCopies(100, wideTable.sampleValues()).stream(),
+                                    nCopies(100, wideTable.highValues()).stream())
+                            .map(row -> "(" + row + ", rand())")
+                            .collect(joining(", "));
+            assertUpdate(withSmallRowGroups(getSession()), "INSERT INTO " + tableName + " VALUES " + values, 200);
 
-                String query = "SELECT * FROM " + tableName + " WHERE col = " + testSetup.getSampleValueLiteral();
-                verifyPredicatePushdownDataRead(query, supportsRowGroupStatistics(testSetup.getTrinoTypeName()));
+            List<DataMappingTestSetup> setups = wideTable.setups();
+            for (int i = 0; i < setups.size(); i++) {
+                DataMappingTestSetup testSetup = setups.get(i);
+                String typeName = testSetup.getTrinoTypeName();
+                String column = "col_" + i;
+                String sampleValue = testSetup.getSampleValueLiteral();
+                String query = "SELECT " + column + ", r FROM " + tableName + " WHERE " + column + " = " + sampleValue;
+                verifyPredicatePushdownDataRead(query, supportsRowGroupStatistics(typeName), typeName + ": = " + sampleValue);
             }
         }
     }
+
+    private WideDataMappingTable createWideDataMappingTable()
+    {
+        List<DataMappingTestSetup> setups = testDataMappingSmokeTestDataProvider().stream()
+                .filter(testSetup -> !testSetup.isUnsupportedType())
+                .collect(toImmutableList());
+        String columns = IntStream.range(0, setups.size())
+                .mapToObj(i -> format("col_%d %s", i, setups.get(i).getTrinoTypeName()))
+                .collect(joining(", "));
+        String sampleValues = setups.stream()
+                .map(DataMappingTestSetup::getSampleValueLiteral)
+                .collect(joining(", "));
+        String highValues = setups.stream()
+                .map(DataMappingTestSetup::getHighValueLiteral)
+                .collect(joining(", "));
+        return new WideDataMappingTable(setups, columns, sampleValues, highValues);
+    }
+
+    private record WideDataMappingTable(List<DataMappingTestSetup> setups, String columns, String sampleValues, String highValues) {}
 
     protected abstract boolean supportsRowGroupStatistics(String typeName);
 
@@ -6166,25 +6194,33 @@ public abstract class BaseIcebergConnectorTest
 
     private void verifySplitCount(String query, int expectedSplitCount)
     {
-        MaterializedResultWithPlan selectAllPartitionsResult = getDistributedQueryRunner().executeWithPlan(getSession(), query);
-        assertEqualsIgnoreOrder(selectAllPartitionsResult.result().getMaterializedRows(), computeActual(withoutPredicatePushdown(getSession()), query).getMaterializedRows());
-        verifySplitCount(selectAllPartitionsResult.queryId(), expectedSplitCount);
+        verifySplitCount(query, expectedSplitCount, query);
     }
 
-    private void verifyPredicatePushdownDataRead(@Language("SQL") String query, boolean supportsPushdown)
+    private void verifySplitCount(String query, int expectedSplitCount, String description)
+    {
+        MaterializedResultWithPlan selectAllPartitionsResult = getDistributedQueryRunner().executeWithPlan(getSession(), query);
+        assertEqualsIgnoreOrder(selectAllPartitionsResult.result().getMaterializedRows(), computeActual(withoutPredicatePushdown(getSession()), query).getMaterializedRows());
+        verifySplitCount(selectAllPartitionsResult.queryId(), expectedSplitCount, description);
+    }
+
+    private void verifyPredicatePushdownDataRead(@Language("SQL") String query, boolean supportsPushdown, String description)
     {
         MaterializedResultWithPlan resultWithPredicatePushdown = getDistributedQueryRunner().executeWithPlan(getSession(), query);
         MaterializedResultWithPlan resultWithoutPredicatePushdown = getDistributedQueryRunner().executeWithPlan(
                 withoutPredicatePushdown(getSession()),
                 query);
+        assertEqualsIgnoreOrder(
+                resultWithPredicatePushdown.result().getMaterializedRows(),
+                resultWithoutPredicatePushdown.result().getMaterializedRows());
 
         DataSize withPushdownDataSize = getOperatorStats(resultWithPredicatePushdown.queryId()).getInputDataSize();
         DataSize withoutPushdownDataSize = getOperatorStats(resultWithoutPredicatePushdown.queryId()).getInputDataSize();
         if (supportsPushdown) {
-            assertThat(withPushdownDataSize).isLessThan(withoutPushdownDataSize);
+            assertThat(withPushdownDataSize).as("%s", description).isLessThan(withoutPushdownDataSize);
         }
         else {
-            assertThat(withPushdownDataSize).isEqualTo(withoutPushdownDataSize);
+            assertThat(withPushdownDataSize).as("%s", description).isEqualTo(withoutPushdownDataSize);
         }
     }
 
@@ -6197,18 +6233,23 @@ public abstract class BaseIcebergConnectorTest
 
     private void verifySplitCount(QueryId queryId, long expectedSplitCount)
     {
+        verifySplitCount(queryId, expectedSplitCount, queryId.toString());
+    }
+
+    private void verifySplitCount(QueryId queryId, long expectedSplitCount, String description)
+    {
         checkArgument(expectedSplitCount >= 0);
         OperatorStats operatorStats = getOperatorStats(queryId);
         if (expectedSplitCount > 0) {
-            assertThat(operatorStats.getTotalDrivers()).isEqualTo(expectedSplitCount);
-            assertThat(operatorStats.getPhysicalInputPositions()).isGreaterThan(0);
-            assertThat(operatorStats.getPhysicalInputReadTime().getValue()).isGreaterThan(0);
+            assertThat(operatorStats.getTotalDrivers()).as("%s", description).isEqualTo(expectedSplitCount);
+            assertThat(operatorStats.getPhysicalInputPositions()).as("%s", description).isGreaterThan(0);
+            assertThat(operatorStats.getPhysicalInputReadTime().getValue()).as("%s", description).isGreaterThan(0);
         }
         else {
             // expectedSplitCount == 0
-            assertThat(operatorStats.getTotalDrivers()).isEqualTo(1);
-            assertThat(operatorStats.getPhysicalInputPositions()).isEqualTo(0);
-            assertThat(operatorStats.getPhysicalInputReadTime().toMillis()).isEqualTo(0);
+            assertThat(operatorStats.getTotalDrivers()).as("%s", description).isEqualTo(1);
+            assertThat(operatorStats.getPhysicalInputPositions()).as("%s", description).isEqualTo(0);
+            assertThat(operatorStats.getPhysicalInputReadTime().toMillis()).as("%s", description).isEqualTo(0);
         }
     }
 
@@ -10690,29 +10731,56 @@ public abstract class BaseIcebergConnectorTest
     @Test
     public void testTypeCoercionOnCreateTableAsSelect()
     {
-        for (TypeCoercionTestSetup setup : typeCoercionOnCreateTableAsSelectProvider()) {
-            try (TestTable testTable = newTrinoTable(
-                    "test_coercion_show_create_table",
-                    format("AS SELECT %s a", setup.sourceValueLiteral))) {
-                assertThat(getColumnType(testTable.getName(), "a")).isEqualTo(setup.newColumnType);
-                assertThat(query("SELECT * FROM " + testTable.getName()))
-                        .as("source value: %s, new type: %s, new value: %s", setup.sourceValueLiteral, setup.newColumnType, setup.newValueLiteral)
-                        .skippingTypesCheck()
-                        .matches("SELECT " + setup.newValueLiteral);
-            }
-        }
+        testTypeCoercionOnCreateTableAsSelect(true);
     }
 
     @Test
     public void testTypeCoercionOnCreateTableAsSelectWithNoData()
     {
-        for (TypeCoercionTestSetup setup : typeCoercionOnCreateTableAsSelectProvider()) {
-            try (TestTable testTable = newTrinoTable(
-                    "test_coercion_show_create_table",
-                    format("AS SELECT %s a WITH NO DATA", setup.sourceValueLiteral))) {
-                assertThat(getColumnType(testTable.getName(), "a")).isEqualTo(setup.newColumnType);
+        testTypeCoercionOnCreateTableAsSelect(false);
+    }
+
+    private void testTypeCoercionOnCreateTableAsSelect(boolean withData)
+    {
+        List<TypeCoercionTestSetup> setups = typeCoercionOnCreateTableAsSelectProvider();
+        String selectItems = IntStream.range(0, setups.size())
+                .mapToObj(i -> format("%s c%d", setups.get(i).sourceValueLiteral(), i))
+                .collect(joining(", "));
+        try (TestTable testTable = newTrinoTable(
+                "test_coercion_show_create_table",
+                "AS SELECT " + selectItems + (withData ? "" : " WITH NO DATA"))) {
+            assertColumnTypes(testTable.getName(), setups);
+            if (withData) {
+                MaterializedRow actualRow = getOnlyElement(computeActual("SELECT * FROM " + testTable.getName()).getMaterializedRows());
+                MaterializedRow expectedRow = getOnlyElement(computeActual("SELECT " + setups.stream()
+                        .map(TypeCoercionTestSetup::newValueLiteral)
+                        .collect(joining(", "))).getMaterializedRows());
+                assertThat(actualRow.getFieldCount()).isEqualTo(setups.size());
+                assertSoftly(softly -> {
+                    for (int i = 0; i < setups.size(); i++) {
+                        TypeCoercionTestSetup setup = setups.get(i);
+                        softly.assertThat(actualRow.getField(i))
+                                .as("source value: %s, new type: %s, new value: %s", setup.sourceValueLiteral(), setup.newColumnType(), setup.newValueLiteral())
+                                .isEqualTo(expectedRow.getField(i));
+                    }
+                });
             }
         }
+    }
+
+    private void assertColumnTypes(String tableName, List<TypeCoercionTestSetup> setups)
+    {
+        Map<String, String> actualTypes = computeActual("DESCRIBE " + tableName).getMaterializedRows().stream()
+                .collect(toImmutableMap(row -> (String) row.getField(0), row -> (String) row.getField(1)));
+        assertThat(actualTypes).hasSize(setups.size());
+        assertSoftly(softly -> {
+            for (int i = 0; i < setups.size(); i++) {
+                TypeCoercionTestSetup setup = setups.get(i);
+                softly.assertThat(actualTypes.get("c" + i))
+                        .as("source value: %s, new type: %s", setup.sourceValueLiteral(), setup.newColumnType())
+                        .isEqualTo(setup.newColumnType());
+            }
+        });
     }
 
     private List<TypeCoercionTestSetup> typeCoercionOnCreateTableAsSelectProvider()
