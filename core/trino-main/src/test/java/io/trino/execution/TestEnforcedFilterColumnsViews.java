@@ -189,4 +189,19 @@ public class TestEnforcedFilterColumnsViews
         assertThat(assertions.query("SELECT count(*) FROM orders_view_nested WHERE orderkey = 1"))
                 .matches("VALUES BIGINT '0'");
     }
+
+    @Test
+    public void testExplainViewWithEnforcedColumnInWhereClause()
+    {
+        String plan = (String) assertions.getQueryRunner().execute("EXPLAIN SELECT count(*) FROM orders_view_filtered").getOnlyValue();
+        assertThat(plan).contains("mock:mockschema.orders");
+    }
+
+    @Test
+    public void testExplainViewWithoutEnforcedColumnInWhereClause()
+    {
+        assertThat(assertions.query("EXPLAIN SELECT count(*) FROM orders_view_all"))
+                .failure()
+                .hasMessageContaining(ENFORCED_COLUMNS_MESSAGE);
+    }
 }

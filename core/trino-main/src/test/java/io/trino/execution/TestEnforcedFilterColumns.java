@@ -100,4 +100,19 @@ public class TestEnforcedFilterColumns
         assertThat(assertions.query("SELECT count(*) FROM nation"))
                 .matches("VALUES BIGINT '25'");
     }
+
+    @Test
+    public void testExplainQueryWithEnforcedColumnIsUsedInWhereClause()
+    {
+        String plan = (String) assertions.getQueryRunner().execute("EXPLAIN SELECT count(*) FROM orders WHERE orderkey = 1").getOnlyValue();
+        assertThat(plan).contains(TEST_CATALOG_NAME + ":" + TINY_SCHEMA_NAME + ":orders");
+    }
+
+    @Test
+    public void testExplainQueryWithEnforcedColumnMissingFromWhereClause()
+    {
+        assertThat(assertions.query("EXPLAIN SELECT * FROM orders"))
+                .failure()
+                .hasMessageContaining("Enforced columns [" + TEST_CATALOG_NAME + "." + TINY_SCHEMA_NAME + ".orders.orderkey] must be referenced in the WHERE clause");
+    }
 }
