@@ -242,6 +242,12 @@ final class TestJoin
 }
 ```
 
+When test methods within a class cannot overlap with each other (for example,
+because they mutate shared class-level state), annotate the class with
+`@SequentialMethods` rather than `@Execution(SAME_THREAD)`. `@SequentialMethods`
+runs the class's test methods sequentially on one thread while still allowing
+the class to run concurrently with other test classes.
+
 ### Avoid manual lifecycle management
 
 Avoid managing the lifecycle of a Closeable like a connection with
