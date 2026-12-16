@@ -347,11 +347,18 @@ public abstract class BaseJdbcConnectorTest
             // case-sensitive functions prevent pushdown
             assertConditionallyPushedDown(
                     getSession(),
-                    "SELECT max(a_string), min(a_string), max(a_char), min(a_char) FROM " + table.getName(),
+                    "SELECT max(a_string), min(a_string) FROM " + table.getName(),
                     supportsPushdownWithVarcharInequality,
                     aggregationOverTableScan)
                     .skippingTypesCheck()
-                    .matches("VALUES ('b', 'A', 'b', 'A')");
+                    .matches("VALUES ('b', 'A')");
+            assertConditionallyPushedDown(
+                    getSession(),
+                    "SELECT max(a_char), min(a_char) FROM " + table.getName(),
+                    expectCharMinMaxPushdown(),
+                    aggregationOverTableScan)
+                    .skippingTypesCheck()
+                    .matches("VALUES ('b', 'A')");
             // distinct over case-sensitive column prevents pushdown
             assertConditionallyPushedDown(
                     getSession(),
@@ -475,6 +482,11 @@ public abstract class BaseJdbcConnectorTest
                 otherwiseExpected)
                 .skippingTypesCheck()
                 .matches(sumDistinctAggregationPushdownExpectedResult());
+    }
+
+    protected boolean expectCharMinMaxPushdown()
+    {
+        return hasBehavior(SUPPORTS_PREDICATE_PUSHDOWN_WITH_VARCHAR_INEQUALITY);
     }
 
     protected String sumDistinctAggregationPushdownExpectedResult()
