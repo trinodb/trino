@@ -18,12 +18,12 @@ import io.airlift.log.Logger;
 import io.airlift.log.Logging;
 import io.trino.plugin.base.util.AutoCloseableCloser;
 import io.trino.server.testing.TestingTrinoServer;
+import io.trino.testing.services.junit.SequentialMethods;
 import oracle.jdbc.OracleType;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 import org.testcontainers.oracle.OracleContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
@@ -64,10 +64,9 @@ import static java.sql.JDBCType.TIMESTAMP_WITH_TIMEZONE;
 import static java.sql.JDBCType.VARBINARY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestJdbcVendorCompatibility
 {
     private static final String OTHER_TIMEZONE = "Asia/Kathmandu";

@@ -19,8 +19,8 @@ import io.trino.metastore.Table;
 import io.trino.plugin.hive.metastore.MetastoreUtil;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.NoSuchElementException;
 
@@ -28,10 +28,9 @@ import static io.trino.metastore.PrincipalPrivileges.NO_PRIVILEGES;
 import static io.trino.plugin.hive.HiveQueryRunner.TPCH_SCHEMA;
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 // some tests may invalidate the whole cache affecting therefore other concurrent tests
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestCachingDirectoryListerRecursiveFilesOnly
         extends BaseCachingDirectoryListerTest
 {

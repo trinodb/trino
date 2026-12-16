@@ -23,11 +23,11 @@ import io.trino.server.security.oauth2.ChallengeFailedException;
 import io.trino.server.security.oauth2.OAuth2Client;
 import io.trino.server.security.oauth2.TokenPairSerializer;
 import io.trino.server.testing.TestingTrinoServer;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ResourceLock;
 
 import javax.net.ssl.SSLContext;
@@ -63,7 +63,6 @@ import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 /**
  * Tests that JDBC connections using the {@code accessToken} property transparently refresh
@@ -71,7 +70,7 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
  * when the server supports OAuth2 refresh tokens.
  */
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD)
+@SequentialMethods
 @ResourceLock("TrinoUri.redirectHandler")
 public class TestJdbcAccessTokenWithOAuth2RefreshToken
 {

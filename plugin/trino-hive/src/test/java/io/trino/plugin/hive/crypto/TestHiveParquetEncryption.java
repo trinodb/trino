@@ -27,6 +27,7 @@ import io.trino.plugin.hive.HiveQueryRunner;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.MaterializedResult;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.crypto.ColumnEncryptionProperties;
@@ -40,8 +41,6 @@ import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.schema.MessageTypeParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import java.nio.file.Files;
 import java.util.Map;
@@ -58,7 +57,7 @@ import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
  */
 // ExampleParquetWriter is not thread-safe
 @TestInstance(PER_CLASS)
-@Execution(ExecutionMode.SAME_THREAD)
+@SequentialMethods
 public class TestHiveParquetEncryption
         extends AbstractTestQueryFramework
 {

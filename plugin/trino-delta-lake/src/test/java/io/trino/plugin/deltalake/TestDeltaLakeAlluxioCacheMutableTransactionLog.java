@@ -21,10 +21,9 @@ import io.trino.filesystem.tracing.CacheFileSystemTraceUtils;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -34,7 +33,7 @@ import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static io.trino.plugin.deltalake.DeltaLakeAlluxioCacheTestUtils.getCacheOperations;
 import static io.trino.testing.MultisetAssertions.assertMultisetsEqual;
 
-@Execution(ExecutionMode.SAME_THREAD)
+@SequentialMethods
 public class TestDeltaLakeAlluxioCacheMutableTransactionLog
         extends AbstractTestQueryFramework
 {

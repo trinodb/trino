@@ -15,11 +15,9 @@ package io.trino.execution;
 
 import io.trino.Session;
 import io.trino.testing.DistributedQueryRunner;
-import org.junit.jupiter.api.parallel.Execution;
+import io.trino.testing.services.junit.SequentialMethods;
 
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
-
-@Execution(SAME_THREAD)
+@SequentialMethods
 final class TestJoinShortCircuit
         extends BaseTestJoinShortCircuit
 {

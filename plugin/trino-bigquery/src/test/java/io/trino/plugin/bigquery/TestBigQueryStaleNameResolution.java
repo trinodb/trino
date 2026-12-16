@@ -17,17 +17,16 @@ import com.google.common.collect.ImmutableMap;
 import io.trino.spi.connector.Connector;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.testing.sql.TestTable;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.lang.String.format;
 import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
 
-@Execution(ExecutionMode.SAME_THREAD) // Run sequentially to remove tests interference, as both tests flush the cache
+@SequentialMethods // Run sequentially to remove tests interference, as both tests flush the cache
 final class TestBigQueryStaleNameResolution
         extends AbstractTestQueryFramework
 {
