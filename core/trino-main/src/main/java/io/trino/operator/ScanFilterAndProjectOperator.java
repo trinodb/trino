@@ -80,7 +80,7 @@ public class ScanFilterAndProjectOperator
     private long readTimeNanos;
     private long dynamicFilterSplitsProcessed;
     private Metrics metrics = Metrics.EMPTY;
-    private boolean released;
+    private boolean closed;
 
     private ScanFilterAndProjectOperator(
             OperatorContext operatorContext,
@@ -170,9 +170,17 @@ public class ScanFilterAndProjectOperator
     @Override
     public void close()
     {
+        if (closed) {
+            return;
+        }
+        closed = true;
+
         try {
             if (pageSource != null) {
-                pageSource.close();
+                try (ConnectorPageSource source = pageSource) {
+                    // The page processor may have loaded blocks since the last page was fetched.
+                    updatePhysicalInputStats(source);
+                }
                 metrics = pageSource.getMetrics();
             }
         }
@@ -180,11 +188,15 @@ public class ScanFilterAndProjectOperator
             throw new UncheckedIOException(e);
         }
         finally {
-            if (!released) {
-                released = true;
-                pageSourceProvider.release();
-            }
+            pageSourceProvider.release();
         }
+    }
+
+    private void updatePhysicalInputStats(ConnectorPageSource source)
+    {
+        physicalBytes = source.getCompletedBytes();
+        physicalPositions = source.getCompletedPositions().orElse(processedPositions);
+        readTimeNanos = source.getReadTimeNanos();
     }
 
     private class SplitToPages
@@ -331,9 +343,7 @@ public class ScanFilterAndProjectOperator
 
             // update operator stats
             processedPositions += page == null ? 0 : page.getPositionCount();
-            physicalBytes = pageSource.getCompletedBytes();
-            physicalPositions = pageSource.getCompletedPositions().orElse(processedPositions);
-            readTimeNanos = pageSource.getReadTimeNanos();
+            updatePhysicalInputStats(pageSource);
             metrics = pageSource.getMetrics();
 
             if (page == null) {
