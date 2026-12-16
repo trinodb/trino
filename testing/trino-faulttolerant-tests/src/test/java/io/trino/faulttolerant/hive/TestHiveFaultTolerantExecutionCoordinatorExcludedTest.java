@@ -24,7 +24,6 @@ import io.trino.tpch.TpchTable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Isolated;
 
 import java.util.List;
 
@@ -36,7 +35,6 @@ import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 /**
  * Smoke test for fault-tolerant execution when scheduling tasks on coordinator is disabled.
  */
-@Isolated
 @TestInstance(PER_CLASS)
 public class TestHiveFaultTolerantExecutionCoordinatorExcludedTest
         extends AbstractTestQueryFramework
