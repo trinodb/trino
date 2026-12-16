@@ -42,7 +42,7 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @ExtendWith(TrinoHoverflyExtension.class)
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD)
+@Execution(SAME_THREAD) // Hoverfly mutates JVM-global proxy configuration and rejects concurrent execution
 public abstract class AbstractTestAiFunctions
 {
     protected static final InstanceOfAssertFactory<Attributes, AttributesAssert> ATTRIBUTES =

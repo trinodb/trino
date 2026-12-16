@@ -29,9 +29,9 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -48,13 +48,12 @@ import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.nio.file.Files.createTempDirectory;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 /**
  * Task retries re-run the finish step of a write after a failure inside the connector's commit.
  */
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD) // the failure injection state is shared by all tests
+@SequentialMethods // the failure injection state is shared by all tests
 final class TestIcebergFinishRetry
         extends AbstractTestQueryFramework
 {

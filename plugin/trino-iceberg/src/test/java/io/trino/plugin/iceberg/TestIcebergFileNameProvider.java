@@ -18,11 +18,11 @@ import io.trino.filesystem.Location;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.testing.sql.TestTable;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.List;
 import java.util.Set;
@@ -33,10 +33,9 @@ import static io.trino.filesystem.tracing.FileSystemAttributes.FILE_LOCATION;
 import static java.util.Locale.ENGLISH;
 import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 // Sort temp files are deleted before the write finishes, so the test finds their names in file system spans, which concurrent queries invalidate
-@Execution(SAME_THREAD)
+@SequentialMethods
 final class TestIcebergFileNameProvider
         extends AbstractTestQueryFramework
 {

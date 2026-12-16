@@ -15,11 +15,11 @@ package io.trino.plugin.prometheus;
 
 import com.google.common.io.Resources;
 import io.trino.spi.TrinoException;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -30,10 +30,9 @@ import static java.time.Instant.ofEpochMilli;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @TestInstance(PER_METHOD)
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestPrometheusQueryMatrixResponseParse
 {
     private InputStream promMatrixResponse;

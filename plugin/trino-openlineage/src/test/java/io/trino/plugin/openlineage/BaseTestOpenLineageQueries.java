@@ -18,10 +18,9 @@ import io.airlift.units.Duration;
 import io.trino.SessionRepresentation;
 import io.trino.spi.resourcegroups.QueryType;
 import io.trino.testing.AbstractTestQueryFramework;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import java.net.URI;
 import java.util.Locale;
@@ -34,7 +33,7 @@ import static java.util.Objects.requireNonNull;
  * - TestOpenLineageEventsFromQueries requires sequential execution to properly reset memory listener
  * - TestOpenLineageEventListenerMarquezIntegration multiple parallel tests are flaky, as they increase wait time for marquez to register events
  */
-@Execution(ExecutionMode.SAME_THREAD)
+@SequentialMethods
 public abstract class BaseTestOpenLineageQueries
         extends AbstractTestQueryFramework
 {

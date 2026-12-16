@@ -33,11 +33,10 @@ import io.trino.plugin.deltalake.metastore.DeltaLakeTableMetadataScheduler;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.testing.sql.TestTable;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import java.io.File;
 import java.io.IOException;
@@ -80,8 +79,8 @@ import static java.util.Objects.requireNonNullElse;
 import static java.util.stream.Collectors.toCollection;
 import static org.assertj.core.api.Assertions.assertThat;
 
-// single-threaded as DistributedQueryRunner.spans is shared mutable state
-@Execution(ExecutionMode.SAME_THREAD)
+// Run methods sequentially as DistributedQueryRunner.spans is shared mutable state
+@SequentialMethods
 public class TestDeltaLakeFileOperations
         extends AbstractTestQueryFramework
 {

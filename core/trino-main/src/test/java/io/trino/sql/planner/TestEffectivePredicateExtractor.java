@@ -74,12 +74,12 @@ import io.trino.sql.planner.plan.WindowNode;
 import io.trino.testing.TestingMetadata.TestingColumnHandle;
 import io.trino.testing.TestingSession;
 import io.trino.testing.TestingTransactionHandle;
+import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.transaction.TestingTransactionManager;
 import io.trino.type.CharVarcharCoercion;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.Arrays;
 import java.util.Collection;
@@ -126,10 +126,9 @@ import static io.trino.util.StructuralTestUtil.sqlRowOf;
 import static java.util.Collections.singletonMap;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @TestInstance(PER_METHOD)
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestEffectivePredicateExtractor
 {
     private static final Session SESSION = TestingSession.testSessionBuilder().build();

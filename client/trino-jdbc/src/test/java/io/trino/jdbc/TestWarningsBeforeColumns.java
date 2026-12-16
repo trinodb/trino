@@ -21,11 +21,11 @@ import io.trino.client.StatementStats;
 import io.trino.client.TypedQueryData;
 import io.trino.client.Warning;
 import io.trino.spi.type.StandardTypes;
+import io.trino.testing.services.junit.SequentialMethods;
 import mockwebserver3.MockWebServer;
 import mockwebserver3.junit5.StartStop;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -42,10 +42,9 @@ import static io.trino.jdbc.TestingJdbcUtils.warningMessages;
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @TestInstance(PER_METHOD)
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestWarningsBeforeColumns
 {
     private static final String QUERY_ID = "20160128_214710_00012_rk68b";

@@ -13,8 +13,8 @@
  */
 package io.trino.tests.framework;
 
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ResourceLock;
 
 import java.util.concurrent.CountDownLatch;
@@ -23,7 +23,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.trino.tests.product.deltalake.DeltaLakeDatabricksUtilsJunit.GLUE_METASTORE_RESOURCE;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 import static org.junit.jupiter.api.parallel.ResourceAccessMode.READ;
 import static org.junit.jupiter.api.parallel.ResourceAccessMode.READ_WRITE;
 
@@ -110,7 +109,7 @@ final class ParallelExecutionFixtures
         }
     }
 
-    @Execution(SAME_THREAD)
+    @SequentialMethods
     @ResourceLock(value = GLUE_METASTORE_RESOURCE, mode = READ_WRITE)
     static class ExclusiveCleanupFixture
     {

@@ -19,9 +19,9 @@ import io.trino.testing.containers.environment.ProductTest;
 import io.trino.testing.containers.environment.QueryResult;
 import io.trino.testing.containers.environment.RequiresEnvironment;
 import io.trino.testing.services.junit.Flaky;
+import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.tests.product.TestGroup;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import software.amazon.awssdk.services.glue.GlueClient;
 import software.amazon.awssdk.services.glue.model.Database;
@@ -43,7 +43,6 @@ import static java.lang.System.currentTimeMillis;
 import static java.util.Locale.ENGLISH;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.stream.Collectors.toUnmodifiableList;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 import static org.junit.jupiter.api.parallel.ResourceAccessMode.READ_WRITE;
 
 @ProductTest
@@ -51,7 +50,7 @@ import static org.junit.jupiter.api.parallel.ResourceAccessMode.READ_WRITE;
 @TestGroup.ConfiguredFeatures
 @TestGroup.DeltaLakeDatabricks
 @TestGroup.ProfileSpecificTests
-@Execution(SAME_THREAD)
+@SequentialMethods
 @ResourceLock(value = GLUE_METASTORE_RESOURCE, mode = READ_WRITE)
 class TestDatabricksWithGlueMetastoreCleanUp
 {

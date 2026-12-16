@@ -15,12 +15,10 @@ package io.trino.plugin.hive.fs;
 
 import com.google.common.collect.ImmutableMap;
 import io.trino.testing.QueryRunner;
-import org.junit.jupiter.api.parallel.Execution;
-
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
+import io.trino.testing.services.junit.SequentialMethods;
 
 // some tests may invalidate the whole cache affecting therefore other concurrent tests
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestCachingDirectoryLister
         extends BaseCachingDirectoryListerTest
 {

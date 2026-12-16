@@ -19,11 +19,11 @@ import io.trino.connector.MockConnectorTableHandle;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.testing.StandaloneQueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.List;
 import java.util.function.Consumer;
@@ -36,10 +36,9 @@ import static java.util.Arrays.stream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD) // getActiveQueryIds() is shared mutable state that affects the test outcome
+@SequentialMethods // getActiveQueryIds() is shared mutable state that affects the test outcome
 final class TestMetadataManagerQueryCleanup
 {
     private StandaloneQueryRunner queryRunner;

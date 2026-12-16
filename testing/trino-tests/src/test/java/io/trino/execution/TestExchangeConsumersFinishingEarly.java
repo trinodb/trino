@@ -18,9 +18,9 @@ import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.Map;
 
@@ -34,14 +34,13 @@ import static io.trino.SystemSessionProperties.MAX_HASH_PARTITION_COUNT;
 import static io.trino.SystemSessionProperties.MIN_HASH_PARTITION_COUNT;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 /**
  * Runs joins whose tasks stop reading an exchange before all tasks of the stage feeding it exist.
  * The {@code slow} catalog of {@link SplitsOverridingTpchPlugin} makes its source stage create tasks one after
  * another, and small output buffers make a producer block once a consumer stops reading.
  */
-@Execution(SAME_THREAD)
+@SequentialMethods
 final class TestExchangeConsumersFinishingEarly
         extends AbstractTestQueryFramework
 {

@@ -17,12 +17,11 @@ import com.google.common.collect.ImmutableMap;
 import io.trino.operator.RetryPolicy;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
-import org.junit.jupiter.api.parallel.Execution;
+import io.trino.testing.services.junit.SequentialMethods;
 
 import static io.trino.operator.RetryPolicy.NONE;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestCoordinatorDynamicFiltering
         extends AbstractTestCoordinatorDynamicFiltering
 {

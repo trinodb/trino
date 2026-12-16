@@ -16,9 +16,9 @@ package io.trino.execution.resourcegroups.db;
 import io.trino.plugin.resourcegroups.db.TestingResourceGroupsDatabase;
 import io.trino.spi.QueryId;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.parallel.Execution;
 
 import static io.trino.execution.QueryRunnerUtil.createQuery;
 import static io.trino.execution.QueryRunnerUtil.waitForQueryState;
@@ -29,9 +29,8 @@ import static io.trino.execution.resourcegroups.db.DbResourceGroupTestUtil.TEST_
 import static io.trino.execution.resourcegroups.db.DbResourceGroupTestUtil.adhocSession;
 import static io.trino.execution.resourcegroups.db.DbResourceGroupTestUtil.createDatabase;
 import static io.trino.execution.resourcegroups.db.DbResourceGroupTestUtil.createQueryRunner;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
-@Execution(SAME_THREAD) // run single threaded to avoid creating multiple query runners at once
+@SequentialMethods // run methods sequentially to avoid creating multiple query runners at once
 public class TestEnvironments
 {
     private static final String LONG_LASTING_QUERY = "SELECT COUNT(*) FROM lineitem";

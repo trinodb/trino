@@ -30,7 +30,7 @@ import io.trino.testing.sql.TestTable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -40,10 +40,9 @@ import static io.trino.testing.SystemEnvironmentUtils.requireEnv;
 import static io.trino.testing.TestingConnectorSession.SESSION;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 // Not a BaseIcebergConnectorSmokeTest: that full suite takes too long against real Google Lakehouse Catalog.
-@Execution(SAME_THREAD) // to prevent exceeding BigLake requests quota
+@ResourceLock("iceberg-biglake") // to prevent exceeding BigLake requests quota
 final class TestIcebergBigLakeVendedCredentials
         extends AbstractTestQueryFramework
 {

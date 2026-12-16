@@ -23,6 +23,7 @@ import io.trino.testing.containers.Minio;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -47,6 +48,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.params.provider.EnumSource.Mode.EXCLUDE;
 import static software.amazon.awssdk.services.s3.model.ChecksumMode.ENABLED;
 
+@ResourceLock("s3-minio") // shares container when TESTCONTAINERS_REUSE_ENABLE is set
 public class TestS3FileSystemMinIo
         extends AbstractTestS3FileSystem
 {
