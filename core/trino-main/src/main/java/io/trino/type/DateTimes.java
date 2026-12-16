@@ -517,7 +517,7 @@ public final class DateTimes
         }
 
         // scale to micros
-        return addExact(multiplyExact(epochSecond, MICROSECONDS_PER_SECOND), rescale(fractionValue, precision, 6));
+        return toEpochMicros(epochSecond, rescale(fractionValue, precision, 6));
     }
 
     private static LongTimestamp parseLongTimestamp(String value)
@@ -768,7 +768,7 @@ public final class DateTimes
     public static LongTimestamp longTimestamp(long epochSecond, long fractionInPicos)
     {
         return new LongTimestamp(
-                addExact(multiplyExact(epochSecond, MICROSECONDS_PER_SECOND), fractionInPicos / PICOSECONDS_PER_MICROSECOND),
+                toEpochMicros(epochSecond, fractionInPicos / PICOSECONDS_PER_MICROSECOND),
                 (int) (fractionInPicos % PICOSECONDS_PER_MICROSECOND));
     }
 
