@@ -55,7 +55,7 @@ public final class MinMaxNStateFactory
             Block array = new ArrayType(typedHeap.getElementType()).getObject(sqlRow.getRawFieldBlock(1), rawIndex);
             ValueBlock arrayValues = array.getUnderlyingValueBlock();
             for (int i = 0; i < array.getPositionCount(); i++) {
-                typedHeap.add(arrayValues, array.getUnderlyingValuePosition(i));
+                add(arrayValues, array.getUnderlyingValuePosition(i));
             }
         }
 
