@@ -315,6 +315,20 @@ public class TestDecimalCasts
                 .binding("a", "BIGINT '12345678901'").evaluate())
                 .hasMessage("Cannot cast BIGINT '12345678901' to DECIMAL(20, 10)")
                 .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE);
+
+        assertTrinoExceptionThrownBy(() -> assertions.expression("cast(a as DECIMAL(2, 0))")
+                .binding("a", "BIGINT '-9223372036854775808'").evaluate())
+                .hasMessage("Cannot cast BIGINT '-9223372036854775808' to DECIMAL(2, 0)")
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE);
+
+        assertTrinoExceptionThrownBy(() -> assertions.expression("cast(a as DECIMAL(18, 0))")
+                .binding("a", "BIGINT '-9223372036854775808'").evaluate())
+                .hasMessage("Cannot cast BIGINT '-9223372036854775808' to DECIMAL(18, 0)")
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE);
+
+        assertThat(assertions.expression("cast(a as DECIMAL(19, 0))")
+                .binding("a", "BIGINT '-9223372036854775808'"))
+                .isEqualTo(decimal("-9223372036854775808", createDecimalType(19, 0)));
     }
 
     @Test
