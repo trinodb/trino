@@ -15,6 +15,8 @@ package io.trino.execution;
 
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.Ratio;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
@@ -22,6 +24,8 @@ import java.util.Map;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 
@@ -33,7 +37,7 @@ public class TestDynamicFilterConfig
         assertRecordedDefaults(recordDefaults(DynamicFilterConfig.class)
                 .setEnableDynamicFiltering(true)
                 .setEnableDynamicRowFiltering(true)
-                .setDynamicRowFilterSelectivityThreshold(0.7)
+                .setDynamicRowFilterSelectivityThreshold(Ratio.of(0.7))
                 .setMaxDistinctValuesPerDriver(50_000)
                 .setMaxSizePerDriver(DataSize.of(4, MEGABYTE))
                 .setRangeRowLimitPerDriver(100_000)
@@ -66,7 +70,7 @@ public class TestDynamicFilterConfig
         DynamicFilterConfig expected = new DynamicFilterConfig()
                 .setEnableDynamicFiltering(false)
                 .setEnableDynamicRowFiltering(false)
-                .setDynamicRowFilterSelectivityThreshold(0.8)
+                .setDynamicRowFilterSelectivityThreshold(Ratio.of(0.8))
                 .setMaxDistinctValuesPerDriver(256)
                 .setMaxSizePerDriver(DataSize.of(64, KILOBYTE))
                 .setRangeRowLimitPerDriver(200000)
@@ -78,5 +82,17 @@ public class TestDynamicFilterConfig
                 .setMaxSizePerFilter(DataSize.of(3411, KILOBYTE));
 
         assertFullMapping(properties, expected);
+    }
+
+    @Test
+    public void testSelectivityThresholdValidation()
+    {
+        assertValidates(new DynamicFilterConfig().setDynamicRowFilterSelectivityThreshold(Ratio.ZERO));
+        assertValidates(new DynamicFilterConfig().setDynamicRowFilterSelectivityThreshold(Ratio.ONE));
+        assertFailsValidation(
+                new DynamicFilterConfig().setDynamicRowFilterSelectivityThreshold(Ratio.of(1.1)),
+                "dynamicRowFilterSelectivityThreshold",
+                "must be less than or equal to 1",
+                MaxRatio.class);
     }
 }
