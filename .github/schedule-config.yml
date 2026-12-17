@@ -8,10 +8,8 @@
     - core/trino-web-ui
 - modules:
     - plugin/trino-base-jdbc
-    - plugin/trino-faker
     - plugin/trino-geospatial
     - plugin/trino-memory
-    - plugin/trino-openlineage
     - plugin/trino-thrift
 - modules:
     - lib/trino-orc
@@ -27,7 +25,9 @@
     - plugin/trino-blob-cache-alluxio
     - plugin/trino-blob-cache-memory
 - modules:
+    - plugin/trino-faker
     - plugin/trino-google-sheets
+    - plugin/trino-openlineage
     - plugin/trino-redis
     - plugin/trino-redshift
 - { modules: core/trino-main, profile: test-core }
