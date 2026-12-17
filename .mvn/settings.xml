@@ -24,7 +24,7 @@
         -->
         <mirror>
             <id>block-undeclared-repositories</id>
-            <mirrorOf>*,!central,!google-maven-central,!confluent</mirrorOf>
+            <mirrorOf>*,!central,!google-maven-central,!confluent,!central-snapshots</mirrorOf>
             <url>https://0.0.0.0/</url>
             <blocked>true</blocked>
         </mirror>
@@ -80,6 +80,26 @@
                     </snapshots>
                 </pluginRepository>
             </pluginRepositories>
+        </profile>
+        <profile>
+            <id>airlift-snapshots</id>
+            <activation>
+                <activeByDefault>true</activeByDefault>
+            </activation>
+            <repositories>
+                <!-- TEMPORARY: for testing io.airlift:468-SNAPSHOT -->
+                <repository>
+                    <id>central-snapshots</id>
+                    <name>Maven Central Snapshots</name>
+                    <url>https://central.sonatype.com/repository/maven-snapshots/</url>
+                    <releases>
+                        <enabled>false</enabled>
+                    </releases>
+                    <snapshots>
+                        <enabled>true</enabled>
+                    </snapshots>
+                </repository>
+            </repositories>
         </profile>
     </profiles>
 </settings>
