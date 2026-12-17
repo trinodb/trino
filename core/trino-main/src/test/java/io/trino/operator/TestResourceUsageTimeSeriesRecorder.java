@@ -13,6 +13,7 @@
  */
 package io.trino.operator;
 
+import com.google.common.collect.ImmutableList;
 import io.airlift.testing.TestingTicker;
 import io.trino.operator.ResourceUsageTimeSeriesRecorder.ResourceUsageTimeSeriesSnapshot;
 import org.junit.jupiter.api.Test;
@@ -34,9 +35,9 @@ public class TestResourceUsageTimeSeriesRecorder
     public void testBasicRecording()
     {
         TestingTicker ticker = new TestingTicker();
-        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder(ticker);
+        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder();
 
-        recorder.record(100, 50);
+        recorder.record(ticker.read(), 100, 50);
 
         ResourceUsageTimeSeriesSnapshot snapshot = recorder.snapshot();
         assertThat(snapshot.bucketWidthSeconds()).isEqualTo(1);
@@ -48,15 +49,15 @@ public class TestResourceUsageTimeSeriesRecorder
     public void testRecordingInDifferentBuckets()
     {
         TestingTicker ticker = new TestingTicker();
-        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder(ticker);
+        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder();
 
-        recorder.record(100, 50);
-
-        ticker.increment(1, SECONDS);
-        recorder.record(200, 80);
+        recorder.record(ticker.read(), 100, 50);
 
         ticker.increment(1, SECONDS);
-        recorder.record(300, 120);
+        recorder.record(ticker.read(), 200, 80);
+
+        ticker.increment(1, SECONDS);
+        recorder.record(ticker.read(), 300, 120);
 
         ResourceUsageTimeSeriesSnapshot snapshot = recorder.snapshot();
         assertThat(snapshot.bucketWidthSeconds()).isEqualTo(1);
@@ -68,10 +69,10 @@ public class TestResourceUsageTimeSeriesRecorder
     public void testMultipleRecordsInSameBucket()
     {
         TestingTicker ticker = new TestingTicker();
-        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder(ticker);
+        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder();
 
-        recorder.record(100, 50);
-        recorder.record(200, 80);
+        recorder.record(ticker.read(), 100, 50);
+        recorder.record(ticker.read(), 200, 80);
 
         ResourceUsageTimeSeriesSnapshot snapshot = recorder.snapshot();
         assertThat(snapshot.cpuNanosBuckets()).containsExactly(130);
@@ -82,19 +83,19 @@ public class TestResourceUsageTimeSeriesRecorder
     public void testBucketExpansion()
     {
         TestingTicker ticker = new TestingTicker();
-        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder(4, ticker);
+        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder(4);
 
-        recorder.record(100, 10);
+        recorder.record(ticker.read(), 100, 10);
         ticker.increment(1, SECONDS);
-        recorder.record(200, 20);
+        recorder.record(ticker.read(), 200, 20);
         ticker.increment(1, SECONDS);
-        recorder.record(300, 30);
+        recorder.record(ticker.read(), 300, 30);
         ticker.increment(1, SECONDS);
-        recorder.record(400, 40);
+        recorder.record(ticker.read(), 400, 40);
 
         // Advance beyond capacity - triggers bucket width doubling
         ticker.increment(1, SECONDS);
-        recorder.record(500, 50);
+        recorder.record(ticker.read(), 500, 50);
 
         ResourceUsageTimeSeriesSnapshot snapshot = recorder.snapshot();
         assertThat(snapshot.bucketWidthSeconds()).isEqualTo(2);
@@ -107,10 +108,10 @@ public class TestResourceUsageTimeSeriesRecorder
     public void testDoubleExpansion()
     {
         TestingTicker ticker = new TestingTicker();
-        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder(4, ticker);
+        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder(4);
 
         for (int i = 0; i < 4; i++) {
-            recorder.record(100, 10);
+            recorder.record(ticker.read(), 100, 10);
             if (i < 3) {
                 ticker.increment(1, SECONDS);
             }
@@ -118,7 +119,7 @@ public class TestResourceUsageTimeSeriesRecorder
 
         // Jump far enough to trigger double expansion
         ticker.increment(5, SECONDS);
-        recorder.record(500, 50);
+        recorder.record(ticker.read(), 500, 50);
 
         ResourceUsageTimeSeriesSnapshot snapshot = recorder.snapshot();
         assertThat(snapshot.bucketWidthSeconds()).isEqualTo(4);
@@ -134,21 +135,21 @@ public class TestResourceUsageTimeSeriesRecorder
         TestingTicker ticker = new TestingTicker();
         ticker.increment(1500, MILLISECONDS);
         Clock clock = Clock.fixed(Instant.ofEpochSecond(1000, 500_000_000), ZoneOffset.UTC);
-        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder(4, ticker, clock);
+        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder(4, clock);
 
-        recorder.record(100, 10);
+        recorder.record(ticker.read(), 100, 10);
         ticker.increment(1, SECONDS);
-        recorder.record(200, 20);
+        recorder.record(ticker.read(), 200, 20);
         ticker.increment(1, SECONDS);
-        recorder.record(300, 30);
+        recorder.record(ticker.read(), 300, 30);
         ticker.increment(1, SECONDS);
-        recorder.record(400, 40);
+        recorder.record(ticker.read(), 400, 40);
 
         // Trigger expansion — with startNanosOffset > 0, the merge loop starts at
         // sourceOffset=1: bucket[0] is kept solo, buckets [1+2] are merged, and bucket[3] is
         // carried forward as an unpaired singleton into the next target slot.
         ticker.increment(1, SECONDS);
-        recorder.record(500, 50);
+        recorder.record(ticker.read(), 500, 50);
 
         ResourceUsageTimeSeriesSnapshot snapshot = recorder.snapshot();
         assertThat(snapshot.bucketWidthSeconds()).isGreaterThanOrEqualTo(2);
@@ -164,13 +165,13 @@ public class TestResourceUsageTimeSeriesRecorder
         // without a pair. The total CPU nanos must still equal the sum of all recorded values.
         TestingTicker ticker = new TestingTicker();
         ticker.increment(1500, MILLISECONDS);
-        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder(4, ticker);
+        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder(4);
 
         long cpuPerRecord = 10;
         int recordCount = 5; // one more than bucket capacity to trigger exactly one expansion
 
         for (int i = 0; i < recordCount; i++) {
-            recorder.record(cpuPerRecord, cpuPerRecord);
+            recorder.record(ticker.read(), cpuPerRecord, cpuPerRecord);
             if (i < recordCount - 1) {
                 ticker.increment(1, SECONDS);
             }
@@ -188,8 +189,8 @@ public class TestResourceUsageTimeSeriesRecorder
     public void testSnapshotStartTime()
     {
         TestingTicker ticker = new TestingTicker();
-        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder(ticker);
-        recorder.record(100, 10);
+        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder();
+        recorder.record(ticker.read(), 100, 10);
 
         ResourceUsageTimeSeriesSnapshot snapshot = recorder.snapshot();
         assertThat(snapshot.startTimeEpochSeconds()).isGreaterThan(0);
@@ -198,8 +199,7 @@ public class TestResourceUsageTimeSeriesRecorder
     @Test
     public void testEmptySnapshot()
     {
-        TestingTicker ticker = new TestingTicker();
-        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder(ticker);
+        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder();
 
         ResourceUsageTimeSeriesSnapshot snapshot = recorder.snapshot();
         assertThat(snapshot.startTimeEpochSeconds()).isEqualTo(-1);
@@ -213,11 +213,11 @@ public class TestResourceUsageTimeSeriesRecorder
     public void testMergeSameTimeline()
     {
         TestingTicker ticker = new TestingTicker();
-        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder(ticker);
+        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder();
 
-        recorder.record(100, 50);
+        recorder.record(ticker.read(), 100, 50);
         ticker.increment(1, SECONDS);
-        recorder.record(200, 80);
+        recorder.record(ticker.read(), 200, 80);
 
         ResourceUsageTimeSeriesSnapshot snapshot = recorder.snapshot();
         ResourceUsageTimeSeriesSnapshot merged = merge(snapshot, snapshot);
@@ -361,14 +361,14 @@ public class TestResourceUsageTimeSeriesRecorder
     public void testSnapshotAfterExpansionTruncatesStartTime()
     {
         TestingTicker ticker = new TestingTicker();
-        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder(4, ticker);
+        ResourceUsageTimeSeriesRecorder recorder = new ResourceUsageTimeSeriesRecorder(4);
 
         // Fill and expand to get bucketWidthSeconds > 1
         for (int i = 0; i < 4; i++) {
-            recorder.record(100, 10);
+            recorder.record(ticker.read(), 100, 10);
             ticker.increment(1, SECONDS);
         }
-        recorder.record(100, 10);
+        recorder.record(ticker.read(), 100, 10);
 
         ResourceUsageTimeSeriesSnapshot snapshot = recorder.snapshot();
         assertThat(snapshot.bucketWidthSeconds()).isEqualTo(2);
@@ -455,5 +455,6 @@ public class TestResourceUsageTimeSeriesRecorder
         assertThat(merge(EMPTY, EMPTY)).isEqualTo(EMPTY);
         ResourceUsageTimeSeriesSnapshot nonEmpty = ResourceUsageTimeSeriesSnapshot.create(1, 1, new long[] {6}, new long[] {67});
         assertThat(merge(EMPTY, nonEmpty, EMPTY)).isEqualTo(nonEmpty);
+        assertThat(nonEmpty.mergeWith(ImmutableList.of())).isSameAs(nonEmpty);
     }
 }

@@ -71,7 +71,7 @@ class OperationTimer
 
         long operationWallNanos = nanosBetween(intervalWallStart, intervalWallEnd);
         long operationCpuNanos = trackOperationCpuTime ? nanosBetween(intervalCpuStart, intervalCpuEnd) : 0;
-        operationTiming.record(operationWallNanos, operationCpuNanos);
+        operationTiming.record(intervalWallEnd, operationWallNanos, operationCpuNanos);
 
         intervalWallStart = intervalWallEnd;
         intervalCpuStart = intervalCpuEnd;
@@ -86,7 +86,7 @@ class OperationTimer
         long cpuEnd = trackOverallCpuTime ? currentThreadCpuTime() : 0;
         long wallEnd = System.nanoTime();
 
-        overallTiming.record(nanosBetween(wallStart, wallEnd), nanosBetween(cpuStart, cpuEnd));
+        overallTiming.record(wallEnd, nanosBetween(wallStart, wallEnd), nanosBetween(cpuStart, cpuEnd));
     }
 
     private static long currentThreadCpuTime()
@@ -133,13 +133,13 @@ class OperationTimer
             return cpuNanos.get();
         }
 
-        void record(long wallNanos, long cpuNanos)
+        void record(long nowNanos, long wallNanos, long cpuNanos)
         {
             this.calls.incrementAndGet();
             this.wallNanos.addAndGet(wallNanos);
             this.cpuNanos.addAndGet(cpuNanos);
             if (timeSeriesRecorder != null) {
-                timeSeriesRecorder.record(wallNanos, cpuNanos);
+                timeSeriesRecorder.record(nowNanos, wallNanos, cpuNanos);
             }
         }
 
