@@ -50,6 +50,11 @@ public final class UrlFunctions
             .addRange('a', 'z')
             .addAscii("-_.*")
             .build();
+    // Non-ASCII bytes take the slow path so malformed UTF-8 still goes through toStringUtf8(), which replaces it.
+    private static final ByteSet URL_DECODE_SPECIAL_OR_NON_ASCII = ByteSet.builder()
+            .addAscii("%+")
+            .addRange(0x80, 0xFF)
+            .build();
 
     private UrlFunctions() {}
 
@@ -172,6 +177,9 @@ public final class UrlFunctions
     @SqlType("varchar(x)")
     public static Slice urlDecode(@SqlType("varchar(x)") Slice value)
     {
+        if (value.indexOfAnyByte(URL_DECODE_SPECIAL_OR_NON_ASCII) < 0) {
+            return value;
+        }
         return decodeUrl(value.toStringUtf8());
     }
 
