@@ -22,7 +22,6 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.MathContext;
 import java.math.RoundingMode;
-import java.util.regex.MatchResult;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -34,6 +33,7 @@ import static java.lang.Math.pow;
 import static java.lang.Math.round;
 import static java.math.BigInteger.TEN;
 import static java.math.RoundingMode.UNNECESSARY;
+import static java.util.Objects.requireNonNullElse;
 
 public final class Decimals
 {
@@ -80,12 +80,9 @@ public final class Decimals
             throw new IllegalArgumentException("Invalid DECIMAL value '" + stringValue + "'");
         }
 
-        String sign = getMatcherGroup(matcher, 1);
-        if (sign.isEmpty()) {
-            sign = "+";
-        }
-        String integralPart = getMatcherGroup(matcher, 2);
-        String fractionalPart = getMatcherGroup(matcher, 3);
+        String sign = matcher.group(1);
+        String integralPart = requireNonNullElse(matcher.group(2), "");
+        String fractionalPart = requireNonNullElse(matcher.group(3), "");
 
         if (integralPart.isEmpty() && fractionalPart.isEmpty()) {
             throw new IllegalArgumentException("Invalid DECIMAL value '" + stringValue + "'");
@@ -125,15 +122,6 @@ public final class Decimals
         }
 
         return "";
-    }
-
-    private static String getMatcherGroup(MatchResult matcher, int group)
-    {
-        String groupValue = matcher.group(group);
-        if (groupValue == null) {
-            groupValue = "";
-        }
-        return groupValue;
     }
 
     public static long encodeShortScaledValue(BigDecimal value, int scale)
