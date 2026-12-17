@@ -46,7 +46,7 @@ import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.TimestampType.createTimestampType;
-import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
@@ -69,7 +69,7 @@ public class TestUnwrapDateTruncInComparison
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final ResolvedFunction RANDOM = FUNCTIONS.resolveFunction("random", fromTypes());
     private static final ResolvedFunction FROM_UNIXTIME = FUNCTIONS.resolveFunction("from_unixtime", fromTypes(DOUBLE));
-    private static final ResolvedFunction DATE_TRUNC_TS3 = FUNCTIONS.resolveFunction("date_trunc", fromTypes(createVarcharType(4), createTimestampType(3)));
+    private static final ResolvedFunction DATE_TRUNC_TS3 = FUNCTIONS.resolveFunction("date_trunc", fromTypes(VARCHAR, createTimestampType(3)));
 
     public TestUnwrapDateTruncInComparison()
     {
@@ -289,6 +289,31 @@ public class TestUnwrapDateTruncInComparison
         return new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice(date)));
     }
 
+    @Test
+    public void testPartiallyEvaluatedDateTruncUnwrap()
+    {
+        Reference timestamp = timestampReference();
+        ResolvedFunction partialDateTrunc = FUNCTIONS.resolveFunction("date_trunc", fromTypes(VARCHAR, timestamp.type()))
+                .withPartialEvaluation(ImmutableMap.of(0, new io.trino.spi.expression.Constant(utf8Slice("year"), VARCHAR)), false);
+        Expression comparison = comparison(
+                EQUAL,
+                new Call(partialDateTrunc, ImmutableList.of(timestamp)),
+                timestampConstant("2024-01-01 00:00:00.000"));
+        Expression expected = between(
+                timestamp,
+                timestampConstant("2024-01-01 00:00:00.000"),
+                timestampConstant("2024-12-31 23:59:59.999"));
+
+        assertThat(unwrap(comparison))
+                .isEqualTo(expected);
+        assertThat(UnwrapDateTruncInComparison.unwrapDateTrunc(TEST_SESSION, FUNCTIONS.getPlannerContext(), emptySymbolAllocator(), comparison))
+                .isEqualTo(new Logical(
+                        AND,
+                        ImmutableList.of(
+                                TestingIr.comparison(GREATER_THAN_OR_EQUAL, timestamp, timestampConstant("2024-01-01 00:00:00.000")),
+                                TestingIr.comparison(LESS_THAN_OR_EQUAL, timestamp, timestampConstant("2024-12-31 23:59:59.999")))));
+    }
+
     private static Reference timestampReference()
     {
         return timestampReference(3);
@@ -316,7 +341,7 @@ public class TestUnwrapDateTruncInComparison
 
     private static Expression dateTruncYear(Expression operand)
     {
-        return new Call(DATE_TRUNC_TS3, ImmutableList.of(new Constant(createVarcharType(4), utf8Slice("year")), operand));
+        return new Call(DATE_TRUNC_TS3, ImmutableList.of(new Constant(VARCHAR, utf8Slice("year")), operand));
     }
 
     private static Expression randomTimestamp()

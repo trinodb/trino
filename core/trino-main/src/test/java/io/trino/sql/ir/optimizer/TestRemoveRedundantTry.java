@@ -39,6 +39,11 @@ import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.operator.scalar.TryFunction.TRY_FUNCTION_NAME;
 import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DateType.DATE;
+import static io.trino.spi.type.TimeType.TIME_MILLIS;
+import static io.trino.spi.type.TimeWithTimeZoneType.TIME_TZ_MILLIS;
+import static io.trino.spi.type.TimeWithTimeZoneType.TIME_TZ_PICOS;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
@@ -154,6 +159,60 @@ public class TestRemoveRedundantTry
                 1);
     }
 
+    @Test
+    void testPartiallyEvaluatedDateTimeFunctionsUnwrapTry()
+    {
+        IrExpressionOptimizer fullOptimizer = IrExpressionOptimizer.newOptimizer(PLANNER_CONTEXT);
+
+        // time, timetz (short and long), and date_diff refine neverFails = true -> TRY(...) is unwrapped
+        assertUnwrappedNeverFails(
+                fullOptimizer,
+                call("date_trunc", new Constant(VARCHAR, utf8Slice("hour")), new Reference(TIME_MILLIS, "t")),
+                "date_trunc",
+                0);
+
+        assertUnwrappedNeverFails(
+                fullOptimizer,
+                call("date_trunc", new Constant(VARCHAR, utf8Slice("hour")), new Reference(TIME_TZ_MILLIS, "tz")),
+                "date_trunc",
+                0);
+
+        assertUnwrappedNeverFails(
+                fullOptimizer,
+                call("date_trunc", new Constant(VARCHAR, utf8Slice("hour")), new Reference(TIME_TZ_PICOS, "tz12")),
+                "date_trunc",
+                0);
+
+        assertUnwrappedNeverFails(
+                fullOptimizer,
+                call("date_diff", new Constant(VARCHAR, utf8Slice("day")), new Reference(DATE, "d1"), new Reference(DATE, "d2")),
+                "date_diff",
+                0);
+
+        assertUnwrappedNeverFails(
+                fullOptimizer,
+                call("date_diff", new Constant(VARCHAR, utf8Slice("hour")), new Reference(TIME_TZ_PICOS, "tz1"), new Reference(TIME_TZ_PICOS, "tz2")),
+                "date_diff",
+                0);
+
+        assertUnwrappedNeverFails(
+                fullOptimizer,
+                call("date_diff", new Constant(VARCHAR, utf8Slice("day")), new Reference(TIMESTAMP_MILLIS, "ts1"), new Reference(TIMESTAMP_MILLIS, "ts2")),
+                "date_diff",
+                0);
+
+        // date_trunc on DATE can fail on extreme dates, and date_add can overflow -> TRY(...) must stay wrapped
+        assertTryPreserved(
+                fullOptimizer,
+                call("date_trunc", new Constant(VARCHAR, utf8Slice("month")), new Reference(DATE, "d")));
+        assertTryPreserved(
+                fullOptimizer,
+                call("date_add", new Constant(VARCHAR, utf8Slice("day")), new Constant(BIGINT, 1L), new Reference(DATE, "d")));
+        assertTryPreserved(
+                fullOptimizer,
+                call("date_trunc", new Constant(VARCHAR, utf8Slice("bogus")), new Reference(DATE, "d")));
+    }
+
     private static Expression call(String name, Expression... arguments)
     {
         BuiltinFunctionCallBuilder builder = BuiltinFunctionCallBuilder.resolve(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(testSession()))
@@ -179,6 +238,16 @@ public class TestRemoveRedundantTry
                                 assertThat(partial.boundArguments().keySet()).containsExactly(expectedConstantPositions);
                             });
                 });
+    }
+
+    private static void assertTryPreserved(IrExpressionOptimizer fullOptimizer, Expression callExpression)
+    {
+        Optional<Expression> optimized = fullOptimizer.process(tryExpression(callExpression), testSession(), emptySymbolAllocator(), ImmutableMap.of());
+        if (optimized.isPresent()) {
+            assertThat(optimized.get())
+                    .isInstanceOfSatisfying(Call.class, call ->
+                            assertThat(call.function().name().functionName()).isEqualTo(TRY_FUNCTION_NAME));
+        }
     }
 
     private static Expression tryExpression(Expression body)

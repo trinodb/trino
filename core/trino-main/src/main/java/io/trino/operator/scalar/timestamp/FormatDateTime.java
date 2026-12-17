@@ -17,17 +17,20 @@ import io.airlift.slice.ByteSet;
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.function.ConstantArgument;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
+import io.trino.spi.function.PartialEvaluation;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.StandardTypes;
 import org.joda.time.chrono.ISOChronology;
-import org.joda.time.format.DateTimeFormat;
+import org.joda.time.format.DateTimeFormatter;
 
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.operator.scalar.DateTimeFunctions.createJodaDateTimeFormatter;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.roundDiv;
@@ -40,22 +43,30 @@ public final class FormatDateTime
 
     private FormatDateTime() {}
 
-    @LiteralParameters({"x", "p"})
+    @LiteralParameters("p")
     @SqlType(StandardTypes.VARCHAR)
-    public static Slice format(ConnectorSession session, @SqlType("timestamp(p)") long timestamp, @SqlType("varchar(x)") Slice formatString)
+    public static Slice format(ConnectorSession session, @SqlType("timestamp(p)") long timestamp, @SqlType(StandardTypes.VARCHAR) Slice formatString)
     {
-        // TODO: currently, date formatting only supports up to millis, so we round to that unit
-        timestamp = roundDiv(timestamp, MICROSECONDS_PER_MILLISECOND);
+        return format(session, timestamp, createFormatter(formatString));
+    }
 
+    private static DateTimeFormatter createFormatter(Slice formatString)
+    {
         if (datetimeFormatSpecifiesZone(formatString)) {
             // Timezone is unknown for TIMESTAMP w/o TZ so it cannot be printed out.
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "format_datetime for TIMESTAMP type, cannot use 'Z' nor 'z' in format, as this type does not contain TZ information");
         }
-        ISOChronology chronology = ISOChronology.getInstanceUTC();
+        return createJodaDateTimeFormatter(formatString)
+                .withChronology(ISOChronology.getInstanceUTC());
+    }
+
+    private static Slice format(ConnectorSession session, long timestamp, DateTimeFormatter formatter)
+    {
+        // TODO: currently, date formatting only supports up to millis, so we round to that unit
+        timestamp = roundDiv(timestamp, MICROSECONDS_PER_MILLISECOND);
 
         try {
-            return utf8Slice(DateTimeFormat.forPattern(formatString.toStringUtf8())
-                    .withChronology(chronology)
+            return utf8Slice(formatter
                     .withLocale(session.getLocale())
                     .print(timestamp));
         }
@@ -64,12 +75,36 @@ public final class FormatDateTime
         }
     }
 
-    @LiteralParameters({"x", "p"})
+    @LiteralParameters("p")
     @SqlType(StandardTypes.VARCHAR)
-    public static Slice formatDatetime(@LiteralParameter("p") long precision, ConnectorSession session, @SqlType("timestamp(p)") LongTimestamp timestamp, @SqlType("varchar(x)") Slice formatString)
+    public static Slice formatDatetime(@LiteralParameter("p") long precision, ConnectorSession session, @SqlType("timestamp(p)") LongTimestamp timestamp, @SqlType(StandardTypes.VARCHAR) Slice formatString)
     {
         // Currently, date formatting only supports up to millis, so anything in the microsecond fraction is irrelevant
         return format(session, timestamp.getEpochMicros(), formatString);
+    }
+
+    @PartialEvaluation
+    public record ConstantFormat(DateTimeFormatter formatter)
+    {
+        public ConstantFormat(@ConstantArgument(1) Slice formatString)
+        {
+            this(createFormatter(formatString));
+        }
+
+        @LiteralParameters("p")
+        @SqlType(StandardTypes.VARCHAR)
+        public Slice format(ConnectorSession session, @SqlType("timestamp(p)") long timestamp)
+        {
+            return FormatDateTime.format(session, timestamp, formatter);
+        }
+
+        @LiteralParameters("p")
+        @SqlType(StandardTypes.VARCHAR)
+        public Slice formatDatetime(ConnectorSession session, @SqlType("timestamp(p)") LongTimestamp timestamp)
+        {
+            // Currently, date formatting only supports up to millis, so anything in the microsecond fraction is irrelevant
+            return FormatDateTime.format(session, timestamp.getEpochMicros(), formatter);
+        }
     }
 
     /**

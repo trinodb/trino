@@ -15,13 +15,20 @@ package io.trino.operator.scalar.time;
 
 import io.airlift.slice.Slice;
 import io.trino.operator.scalar.TimeField;
+import io.trino.spi.function.ConstantArgument;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
+import io.trino.spi.function.PartialEvaluation;
+import io.trino.spi.function.PartialEvaluationResult;
+import io.trino.spi.function.PartialEvaluator;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.StandardTypes;
 
+import java.util.Optional;
+
+import static io.trino.operator.scalar.DateTimeFunctions.partiallyEvaluateZeroDateAdd;
 import static io.trino.spi.type.TimeType.MAX_PRECISION;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_DAY;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
@@ -79,11 +86,16 @@ public final class TimeFunctions
 
     @Description("Truncate to the specified precision")
     @ScalarFunction("date_trunc")
-    @LiteralParameters({"x", "p"})
+    @LiteralParameters("p")
     @SqlType("time(p)")
-    public static long truncate(@SqlType("varchar(x)") Slice unit, @SqlType("time(p)") long time)
+    public static long truncate(@SqlType(StandardTypes.VARCHAR) Slice unit, @SqlType("time(p)") long time)
     {
-        return switch (TimeField.match(unit)) {
+        return truncate(TimeField.match(unit), time);
+    }
+
+    private static long truncate(TimeField field, long time)
+    {
+        return switch (field) {
             case MILLISECOND -> time / PICOSECONDS_PER_MILLISECOND * PICOSECONDS_PER_MILLISECOND;
             case SECOND -> time / PICOSECONDS_PER_SECOND * PICOSECONDS_PER_SECOND;
             case MINUTE -> time / PICOSECONDS_PER_MINUTE * PICOSECONDS_PER_MINUTE;
@@ -91,17 +103,39 @@ public final class TimeFunctions
         };
     }
 
+    @ScalarFunction("date_trunc")
+    @PartialEvaluation(neverFails = true)
+    public record ConstantDateTrunc(TimeField field)
+    {
+        public ConstantDateTrunc(@ConstantArgument(0) Slice unit)
+        {
+            this(TimeField.match(unit));
+        }
+
+        @LiteralParameters("p")
+        @SqlType("time(p)")
+        public long truncate(@SqlType("time(p)") long time)
+        {
+            return TimeFunctions.truncate(field, time);
+        }
+    }
+
     @Description("Add the specified amount of time to the given time")
-    @LiteralParameters({"x", "p"})
+    @LiteralParameters("p")
     @ScalarFunction("date_add")
     @SqlType("time(p)")
     public static long dateAdd(
             @LiteralParameter("p") long precision,
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType(StandardTypes.VARCHAR) Slice unit,
             @SqlType(StandardTypes.BIGINT) long value,
             @SqlType("time(p)") long time)
     {
-        long delta = switch (TimeField.match(unit)) {
+        return dateAdd(precision, TimeField.match(unit), value, time);
+    }
+
+    private static long dateAdd(long precision, TimeField field, long value, long time)
+    {
+        long delta = switch (field) {
             case MILLISECOND -> (value % MILLISECONDS_PER_DAY) * PICOSECONDS_PER_MILLISECOND;
             case SECOND -> (value % SECONDS_PER_DAY) * PICOSECONDS_PER_SECOND;
             case MINUTE -> (value % MINUTES_PER_DAY) * PICOSECONDS_PER_MINUTE;
@@ -118,18 +152,68 @@ public final class TimeFunctions
         return result;
     }
 
+    @ScalarFunction("date_add")
+    @PartialEvaluation(neverFails = true)
+    public record ConstantDateAdd(TimeField field)
+    {
+        public ConstantDateAdd(@ConstantArgument(0) Slice unit)
+        {
+            this(TimeField.match(unit));
+        }
+
+        @PartialEvaluator
+        public static Optional<PartialEvaluationResult> partiallyEvaluate(
+                @ConstantArgument(0) Slice unit,
+                @ConstantArgument(1) long value)
+        {
+            return partiallyEvaluateZeroDateAdd(unit, value, TimeField::isValidUnit);
+        }
+
+        @LiteralParameters("p")
+        @SqlType("time(p)")
+        public long dateAdd(
+                @LiteralParameter("p") long precision,
+                @SqlType(StandardTypes.BIGINT) long value,
+                @SqlType("time(p)") long time)
+        {
+            return TimeFunctions.dateAdd(precision, field, value, time);
+        }
+    }
+
     @Description("Difference of the given times in the given unit")
     @ScalarFunction("date_diff")
-    @LiteralParameters({"x", "p"})
+    @LiteralParameters("p")
     @SqlType(StandardTypes.BIGINT)
-    public static long dateDiff(@SqlType("varchar(x)") Slice unit, @SqlType("time(p)") long time1, @SqlType("time(p)") long time2)
+    public static long dateDiff(@SqlType(StandardTypes.VARCHAR) Slice unit, @SqlType("time(p)") long time1, @SqlType("time(p)") long time2)
+    {
+        return dateDiff(TimeField.match(unit), time1, time2);
+    }
+
+    private static long dateDiff(TimeField field, long time1, long time2)
     {
         long delta = time2 - time1;
-        return switch (TimeField.match(unit)) {
+        return switch (field) {
             case MILLISECOND -> delta / PICOSECONDS_PER_MILLISECOND;
             case SECOND -> delta / PICOSECONDS_PER_SECOND;
             case MINUTE -> delta / PICOSECONDS_PER_MINUTE;
             case HOUR -> delta / PICOSECONDS_PER_HOUR;
         };
+    }
+
+    @ScalarFunction("date_diff")
+    @PartialEvaluation(neverFails = true)
+    public record ConstantDateDiff(TimeField field)
+    {
+        public ConstantDateDiff(@ConstantArgument(0) Slice unit)
+        {
+            this(TimeField.match(unit));
+        }
+
+        @LiteralParameters("p")
+        @SqlType(StandardTypes.BIGINT)
+        public long dateDiff(@SqlType("time(p)") long time1, @SqlType("time(p)") long time2)
+        {
+            return TimeFunctions.dateDiff(field, time1, time2);
+        }
     }
 }

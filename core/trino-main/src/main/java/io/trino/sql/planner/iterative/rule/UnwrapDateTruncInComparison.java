@@ -21,6 +21,7 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
 import io.trino.Session;
 import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.ResolvedFunction.PartialApplication;
 import io.trino.spi.TrinoException;
 import io.trino.spi.function.InvocationConvention;
 import io.trino.spi.type.LongTimestamp;
@@ -161,9 +162,20 @@ public class UnwrapDateTruncInComparison
 
         private static boolean isDateTruncCall(Expression expression)
         {
-            return expression instanceof Call call &&
-                    call.function().name().equals(builtinFunctionName("date_trunc")) &&
-                    call.arguments().size() == 2;
+            if (!(expression instanceof Call call)) {
+                return false;
+            }
+            if (call.function().name().equals(builtinFunctionName("date_trunc")) && call.arguments().size() == 2) {
+                return true;
+            }
+            if (call.function().partialApplication().isPresent() && call.arguments().size() == 1) {
+                PartialApplication partial = call.function().partialApplication().orElseThrow();
+                return partial.originalSignature().getName().equals(builtinFunctionName("date_trunc")) &&
+                        partial.originalSignature().getArity() == 2 &&
+                        partial.boundArguments().size() == 1 &&
+                        partial.boundArguments().containsKey(0);
+            }
+            return false;
         }
 
         // Simplify `date_trunc(unit, d) ? value`
@@ -172,22 +184,44 @@ public class UnwrapDateTruncInComparison
             // Expect date_trunc on the left side and value on the right side of the comparison.
             // This is provided by CanonicalizeExpressionRewriter.
 
-            if (!(left instanceof Call call) ||
-                    !call.function().name().equals(builtinFunctionName("date_trunc")) ||
-                    call.arguments().size() != 2) {
+            if (!(left instanceof Call call)) {
                 return Optional.empty();
             }
 
-            Expression unitExpression = call.arguments().get(0);
-            if (!(unitExpression.type() instanceof VarcharType) || !(unitExpression instanceof Constant)) {
-                return Optional.empty();
+            Slice unitName;
+            Expression argument;
+            boolean unitBound;
+            if (call.function().name().equals(builtinFunctionName("date_trunc")) && call.arguments().size() == 2) {
+                Expression unitExpression = call.arguments().get(0);
+                if (!(unitExpression.type() instanceof VarcharType) || !(unitExpression instanceof Constant)) {
+                    return Optional.empty();
+                }
+                unitName = (Slice) evaluator.evaluate(unitExpression, session, ImmutableMap.of());
+                if (unitName == null) {
+                    return Optional.empty();
+                }
+                argument = call.arguments().get(1);
+                unitBound = false;
             }
-            Slice unitName = (Slice) evaluator.evaluate(unitExpression, session, ImmutableMap.of());
-            if (unitName == null) {
+            else if (call.function().partialApplication().isPresent() && call.arguments().size() == 1) {
+                PartialApplication partial = call.function().partialApplication().orElseThrow();
+                if (!partial.originalSignature().getName().equals(builtinFunctionName("date_trunc")) ||
+                        partial.originalSignature().getArity() != 2 ||
+                        partial.boundArguments().size() != 1) {
+                    return Optional.empty();
+                }
+                io.trino.spi.expression.Constant unitConstant = partial.boundArguments().get(0);
+                if (unitConstant == null || !(unitConstant.getType() instanceof VarcharType) || unitConstant.getValue() == null) {
+                    return Optional.empty();
+                }
+                unitName = (Slice) unitConstant.getValue();
+                argument = call.arguments().get(0);
+                unitBound = true;
+            }
+            else {
                 return Optional.empty();
             }
 
-            Expression argument = call.arguments().get(1);
             Expression right = optimizer.process(originalRight, session, symbolAllocator, ImmutableMap.of()).orElse(originalRight);
 
             if (right instanceof Constant constant && constant.value() == null) {
@@ -218,7 +252,10 @@ public class UnwrapDateTruncInComparison
                 return Optional.empty();
             }
 
-            Object rangeLow = functionInvoker.invoke(resolvedFunction, session.toConnectorSession(), ImmutableList.of(unitName, rightValue));
+            Object rangeLow = functionInvoker.invoke(
+                    resolvedFunction,
+                    session.toConnectorSession(),
+                    unitBound ? ImmutableList.of(rightValue) : ImmutableList.of(unitName, rightValue));
             int compare = compare(rightType, rangeLow, rightValue);
             verify(compare <= 0, "Truncation of %s value %s resulted in a bigger value %s", rightType, rightValue, rangeLow);
             boolean rightValueAtRangeLow = compare == 0;

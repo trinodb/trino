@@ -21,10 +21,14 @@ import io.trino.operator.scalar.preimage.YearDatePreimage;
 import io.trino.operator.scalar.timestamptz.CurrentTimestamp;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.function.ConstantArgument;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.FunctionPreimage;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
+import io.trino.spi.function.PartialEvaluation;
+import io.trino.spi.function.PartialEvaluationResult;
+import io.trino.spi.function.PartialEvaluator;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.DateType;
@@ -58,7 +62,8 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.TemporalAccessor;
 import java.util.Locale;
-import java.util.function.Function;
+import java.util.Optional;
+import java.util.function.Predicate;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.operator.scalar.QuarterOfYearDateTimeField.QUARTER_OF_YEAR;
@@ -321,23 +326,47 @@ public final class DateTimeFunctions
 
     @Description("Truncate to the specified precision in the session timezone")
     @ScalarFunction("date_trunc")
-    @LiteralParameters("x")
     @SqlType(StandardTypes.DATE)
     @FunctionPreimage(DateTruncPreimage.class)
-    public static long truncateDate(@SqlType("varchar(x)") Slice unit, @SqlType(StandardTypes.DATE) long date)
+    public static long truncateDate(@SqlType(StandardTypes.VARCHAR) Slice unit, @SqlType(StandardTypes.DATE) long date)
     {
-        long millis = getDateField(UTC_CHRONOLOGY, unit).roundFloor(DAYS.toMillis(date));
+        return truncateDate(getDateField(UTC_CHRONOLOGY, unit), date);
+    }
+
+    private static long truncateDate(DateTimeField field, long date)
+    {
+        long millis = field.roundFloor(DAYS.toMillis(date));
         return MILLISECONDS.toDays(millis);
     }
 
+    @ScalarFunction("date_trunc")
+    @PartialEvaluation
+    public record ConstantDateTrunc(DateTimeField field)
+    {
+        public ConstantDateTrunc(@ConstantArgument(0) Slice unit)
+        {
+            this(getDateField(UTC_CHRONOLOGY, unit));
+        }
+
+        @SqlType(StandardTypes.DATE)
+        public long truncateDate(@SqlType(StandardTypes.DATE) long date)
+        {
+            return DateTimeFunctions.truncateDate(field, date);
+        }
+    }
+
     @Description("Add the specified amount of date to the given date")
-    @LiteralParameters("x")
     @ScalarFunction("date_add")
     @SqlType(StandardTypes.DATE)
-    public static long addFieldValueDate(@SqlType("varchar(x)") Slice unit, @SqlType(StandardTypes.BIGINT) long value, @SqlType(StandardTypes.DATE) long date)
+    public static long addFieldValueDate(@SqlType(StandardTypes.VARCHAR) Slice unit, @SqlType(StandardTypes.BIGINT) long value, @SqlType(StandardTypes.DATE) long date)
+    {
+        return addFieldValueDate(getDateField(UTC_CHRONOLOGY, unit), value, date);
+    }
+
+    private static long addFieldValueDate(DateTimeField field, long value, long date)
     {
         try {
-            long millis = getDateField(UTC_CHRONOLOGY, unit).add(DAYS.toMillis(date), value);
+            long millis = field.add(DAYS.toMillis(date), value);
             return MILLISECONDS.toDays(millis);
         }
         catch (IllegalArgumentException | ArithmeticException e) {
@@ -345,13 +374,65 @@ public final class DateTimeFunctions
         }
     }
 
+    @ScalarFunction("date_add")
+    @PartialEvaluation
+    public record ConstantDateAdd(DateTimeField field)
+    {
+        public ConstantDateAdd(@ConstantArgument(0) Slice unit)
+        {
+            this(getDateField(UTC_CHRONOLOGY, unit));
+        }
+
+        @PartialEvaluator
+        public static Optional<PartialEvaluationResult> partiallyEvaluate(
+                @ConstantArgument(0) Slice unit,
+                @ConstantArgument(1) long value)
+        {
+            return partiallyEvaluateZeroDateAdd(unit, value, DateTimeFunctions::isValidDateUnit);
+        }
+
+        @SqlType(StandardTypes.DATE)
+        public long addFieldValueDate(@SqlType(StandardTypes.BIGINT) long value, @SqlType(StandardTypes.DATE) long date)
+        {
+            return DateTimeFunctions.addFieldValueDate(field, value, date);
+        }
+    }
+
     @Description("Difference of the given dates in the given unit")
     @ScalarFunction("date_diff")
-    @LiteralParameters("x")
     @SqlType(StandardTypes.BIGINT)
-    public static long diffDate(@SqlType("varchar(x)") Slice unit, @SqlType(StandardTypes.DATE) long date1, @SqlType(StandardTypes.DATE) long date2)
+    public static long diffDate(@SqlType(StandardTypes.VARCHAR) Slice unit, @SqlType(StandardTypes.DATE) long date1, @SqlType(StandardTypes.DATE) long date2)
     {
-        return getDateField(UTC_CHRONOLOGY, unit).getDifferenceAsLong(DAYS.toMillis(date2), DAYS.toMillis(date1));
+        return diffDate(getDateField(UTC_CHRONOLOGY, unit), date1, date2);
+    }
+
+    private static long diffDate(DateTimeField field, long date1, long date2)
+    {
+        return field.getDifferenceAsLong(DAYS.toMillis(date2), DAYS.toMillis(date1));
+    }
+
+    @ScalarFunction("date_diff")
+    @PartialEvaluation(neverFails = true)
+    public record ConstantDateDiff(DateTimeField field)
+    {
+        public ConstantDateDiff(@ConstantArgument(0) Slice unit)
+        {
+            this(getDateField(UTC_CHRONOLOGY, unit));
+        }
+
+        @SqlType(StandardTypes.BIGINT)
+        public long diffDate(@SqlType(StandardTypes.DATE) long date1, @SqlType(StandardTypes.DATE) long date2)
+        {
+            return DateTimeFunctions.diffDate(field, date1, date2);
+        }
+    }
+
+    public static Optional<PartialEvaluationResult> partiallyEvaluateZeroDateAdd(Slice unit, long value, Predicate<Slice> unitValidator)
+    {
+        if (value == 0 && unitValidator.test(unit)) {
+            return Optional.of(new PartialEvaluationResult.Identity(2));
+        }
+        return Optional.empty();
     }
 
     public static boolean isKnownValidUnit(Type type, Slice unit)
@@ -364,6 +445,12 @@ public final class DateTimeFunctions
         };
     }
 
+    @FunctionalInterface
+    public interface ChronologyFieldProvider
+    {
+        DateTimeField get(ISOChronology chronology);
+    }
+
     /**
      * Data tuple to store mapping between date time unit and date fraction extraction logic.
      * This record is intended to be used for a specific use case only, raw bytes are used for performance reasons.
@@ -371,9 +458,9 @@ public final class DateTimeFunctions
      * @param unitBytes date time unit represented as ASCII bytes
      * @param dateTimeFieldProvider callback to extract fraction of date
      */
-    private record DateTimeFieldProvider(byte[] unitBytes, Function<ISOChronology, DateTimeField> dateTimeFieldProvider)
+    private record DateTimeFieldProvider(byte[] unitBytes, ChronologyFieldProvider dateTimeFieldProvider)
     {
-        public DateTimeFieldProvider(String unit, Function<ISOChronology, DateTimeField> dateTimeFieldProvider)
+        public DateTimeFieldProvider(String unit, ChronologyFieldProvider dateTimeFieldProvider)
         {
             this(unit.getBytes(US_ASCII), dateTimeFieldProvider);
         }
@@ -393,9 +480,9 @@ public final class DateTimeFunctions
             return true;
         }
 
-        public DateTimeField apply(ISOChronology chronology)
+        public DateTimeField get(ISOChronology chronology)
         {
-            return dateTimeFieldProvider.apply(chronology);
+            return dateTimeFieldProvider.get(chronology);
         }
     }
 
@@ -413,7 +500,7 @@ public final class DateTimeFunctions
     {
         for (DateTimeFieldProvider dateField : DATE_FIELDS) {
             if (dateField.match(unit)) {
-                return dateField.apply(chronology);
+                return dateField.get(chronology);
             }
         }
         throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "'" + unit.toStringUtf8() + "' is not a valid DATE field");
@@ -431,30 +518,65 @@ public final class DateTimeFunctions
 
     public static DateTimeField getTimestampField(ISOChronology chronology, Slice unit)
     {
+        return getTimestampFieldProvider(unit).get(chronology);
+    }
+
+    public static ChronologyFieldProvider getTimestampFieldProvider(Slice unit)
+    {
         for (DateTimeFieldProvider timestampField : TIMESTAMP_FIELDS) {
             if (timestampField.match(unit)) {
-                return timestampField.apply(chronology);
+                return timestampField.dateTimeFieldProvider();
             }
         }
         throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "'" + unit.toStringUtf8() + "' is not a valid TIMESTAMP field");
     }
 
-    @Description("Parses the specified date/time by the given format")
-    @ScalarFunction
-    @LiteralParameters({"x", "y"})
-    @SqlType("timestamp(3) with time zone")
-    public static long parseDatetime(ConnectorSession session, @SqlType("varchar(x)") Slice datetime, @SqlType("varchar(y)") Slice formatString)
+    public static DateTimeFormatter createJodaDateTimeFormatter(Slice formatString)
+    {
+        try {
+            return DateTimeFormat.forPattern(formatString.toStringUtf8());
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
+        }
+    }
+
+    private static long parseDatetime(ConnectorSession session, Slice datetime, DateTimeFormatter formatter)
     {
         try {
             return packDateTimeWithZone(parseDateTimeHelper(
-                    DateTimeFormat.forPattern(formatString.toStringUtf8())
-                            .withChronology(getChronology(session.getTimeZoneKey()))
-                            .withOffsetParsed()
+                    formatter.withChronology(getChronology(session.getTimeZoneKey()))
                             .withLocale(session.getLocale()),
                     datetime.toStringUtf8()));
         }
         catch (IllegalArgumentException e) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
+        }
+    }
+
+    @Description("Parses the specified date/time by the given format")
+    @ScalarFunction
+    @LiteralParameters("x")
+    @SqlType("timestamp(3) with time zone")
+    public static long parseDatetime(ConnectorSession session, @SqlType("varchar(x)") Slice datetime, @SqlType(StandardTypes.VARCHAR) Slice formatString)
+    {
+        return parseDatetime(session, datetime, createJodaDateTimeFormatter(formatString).withOffsetParsed());
+    }
+
+    @ScalarFunction("parse_datetime")
+    @PartialEvaluation
+    public record ConstantParseDatetime(DateTimeFormatter formatter)
+    {
+        public ConstantParseDatetime(@ConstantArgument(1) Slice formatString)
+        {
+            this(createJodaDateTimeFormatter(formatString).withOffsetParsed());
+        }
+
+        @LiteralParameters("x")
+        @SqlType("timestamp(3) with time zone")
+        public long parseDatetime(ConnectorSession session, @SqlType("varchar(x)") Slice datetime)
+        {
+            return DateTimeFunctions.parseDatetime(session, datetime, formatter);
         }
     }
 
@@ -470,37 +592,76 @@ public final class DateTimeFunctions
 
     public static Slice dateFormat(ISOChronology chronology, Locale locale, long timestamp, Slice formatString)
     {
-        DateTimeFormatter formatter = DATETIME_FORMATTER_CACHE.get(formatString)
-                .withChronology(chronology)
-                .withLocale(locale);
+        return dateFormat(chronology, locale, timestamp, DATETIME_FORMATTER_CACHE.get(formatString));
+    }
+
+    public static Slice dateFormat(ISOChronology chronology, Locale locale, long timestamp, DateTimeFormatter formatter)
+    {
+        formatter = formatter.withChronology(chronology).withLocale(locale);
 
         return utf8Slice(formatter.print(timestamp));
     }
 
     @ScalarFunction
-    @LiteralParameters({"x", "y"})
+    @LiteralParameters("x")
     @SqlType("timestamp(3)") // TODO: increase precision?
-    public static long dateParse(ConnectorSession session, @SqlType("varchar(x)") Slice dateTime, @SqlType("varchar(y)") Slice formatString)
+    public static long dateParse(ConnectorSession session, @SqlType("varchar(x)") Slice dateTime, @SqlType(StandardTypes.VARCHAR) Slice formatString)
     {
         if (ISO_8601_DATE_FORMAT.equals(formatString)) {
-            try {
-                long days = DateTimeUtils.parseDate(dateTime);
-                return scaleEpochMillisToMicros(days * MILLISECONDS_PER_DAY);
-            }
-            catch (IllegalArgumentException | ArithmeticException | DateTimeException e) {
-                throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
-            }
+            return dateParseIso8601(dateTime);
         }
 
-        DateTimeFormatter formatter = DATETIME_FORMATTER_CACHE.get(formatString)
-                .withZoneUTC()
-                .withLocale(session.getLocale());
+        return dateParse(session, dateTime, DATETIME_FORMATTER_CACHE.get(formatString).withZoneUTC());
+    }
+
+    private static long dateParseIso8601(Slice dateTime)
+    {
+        try {
+            long days = DateTimeUtils.parseDate(dateTime);
+            return scaleEpochMillisToMicros(days * MILLISECONDS_PER_DAY);
+        }
+        catch (IllegalArgumentException | ArithmeticException | DateTimeException e) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
+        }
+    }
+
+    private static long dateParse(ConnectorSession session, Slice dateTime, DateTimeFormatter formatter)
+    {
+        formatter = formatter.withLocale(session.getLocale());
 
         try {
             return scaleEpochMillisToMicros(formatter.parseMillis(dateTime.toStringUtf8()));
         }
         catch (IllegalArgumentException e) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
+        }
+    }
+
+    @ScalarFunction("date_parse")
+    @PartialEvaluation
+    public record ConstantDateParse(Optional<DateTimeFormatter> formatter)
+    {
+        public ConstantDateParse(@ConstantArgument(1) Slice formatString)
+        {
+            this(parseDateFormat(formatString));
+        }
+
+        private static Optional<DateTimeFormatter> parseDateFormat(Slice formatString)
+        {
+            if (ISO_8601_DATE_FORMAT.equals(formatString)) {
+                return Optional.empty();
+            }
+            return Optional.of(createDateTimeFormatter(formatString).withZoneUTC());
+        }
+
+        @LiteralParameters("x")
+        @SqlType("timestamp(3)")
+        public long dateParse(ConnectorSession session, @SqlType("varchar(x)") Slice dateTime)
+        {
+            if (formatter.isEmpty()) {
+                return dateParseIso8601(dateTime);
+            }
+            return DateTimeFunctions.dateParse(session, dateTime, formatter.get());
         }
     }
 

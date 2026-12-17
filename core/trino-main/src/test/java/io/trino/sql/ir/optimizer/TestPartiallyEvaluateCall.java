@@ -21,7 +21,7 @@ import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
-import io.trino.sql.ir.optimizer.rule.RemoveRedundantDateAdd;
+import io.trino.sql.ir.optimizer.rule.PartiallyEvaluateCall;
 import jakarta.annotation.Nullable;
 import org.junit.jupiter.api.Test;
 
@@ -42,7 +42,7 @@ import static io.trino.testing.TestingSession.testSession;
 import static io.trino.transaction.InMemoryTransactionManager.createTestTransactionManager;
 import static org.assertj.core.api.Assertions.assertThat;
 
-public class TestRemoveRedundantDateAdd
+public class TestPartiallyEvaluateCall
 {
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution(createTestTransactionManager(), PLANNER_CONTEXT);
 
@@ -77,8 +77,15 @@ public class TestRemoveRedundantDateAdd
     @Test
     void testNonZeroAmount()
     {
-        assertThat(optimize(dateAdd("day", 1L, new Reference(createTimestampType(3), "x"))))
-                .isEmpty();
+        Reference value = new Reference(createTimestampType(3), "x");
+        assertThat(optimize(dateAdd("day", 1L, value)))
+                .isPresent()
+                .get()
+                .isInstanceOfSatisfying(Call.class, call ->
+                        assertThat(call.function().partialApplication())
+                                .isPresent()
+                                .get()
+                                .satisfies(partial -> assertThat(partial.boundArguments().keySet()).containsExactly(0)));
     }
 
     // Keep date_add with invalid unit. Do not mask failures.
@@ -112,7 +119,10 @@ public class TestRemoveRedundantDateAdd
 
         Constant nullValue = new Constant(createTimestampType(3), null);
         assertThat(optimize(dateAdd("day", 0L, nullValue)))
-                .describedAs("null value")
+                .describedAs("null value deferred to EvaluateCallWithNullInput")
+                .isEmpty();
+        assertThat(IrExpressionOptimizer.newOptimizer(PLANNER_CONTEXT).process(dateAdd("day", 0L, nullValue), testSession(), emptySymbolAllocator(), ImmutableMap.of()))
+                .describedAs("null value folded by full optimizer")
                 .isEqualTo(Optional.of(nullValue));
     }
 
@@ -135,7 +145,64 @@ public class TestRemoveRedundantDateAdd
                 FUNCTIONS.resolveFunction("date_add", fromTypes(VARCHAR, BIGINT, value.type())),
                 ImmutableList.of(new Constant(VARCHAR, utf8Slice("day")), new Reference(BIGINT, "amount"), value));
         assertThat(optimize(call))
-                .isEmpty();
+                .isPresent()
+                .get()
+                .isInstanceOfSatisfying(Call.class, optimized ->
+                        assertThat(optimized.function().partialApplication())
+                                .isPresent()
+                                .get()
+                                .satisfies(partial -> assertThat(partial.boundArguments().keySet()).containsExactly(0)));
+    }
+
+    @Test
+    void testOtherPartiallyEvaluatedFunctions()
+    {
+        Reference date = new Reference(DATE, "d");
+        Call dateTrunc = new Call(
+                FUNCTIONS.resolveFunction("date_trunc", fromTypes(VARCHAR, DATE)),
+                ImmutableList.of(new Constant(VARCHAR, utf8Slice("month")), date));
+        assertThat(optimize(dateTrunc))
+                .isPresent()
+                .get()
+                .isInstanceOfSatisfying(Call.class, optimized -> {
+                    assertThat(optimized.function().neverFails()).isFalse();
+                    assertThat(optimized.arguments()).containsExactly(date);
+                    assertThat(optimized.function().partialApplication())
+                            .isPresent()
+                            .get()
+                            .satisfies(partial -> assertThat(partial.boundArguments().keySet()).containsExactly(0));
+                });
+
+        Reference timestamp = new Reference(createTimestampType(3), "ts");
+        Call dateFormat = new Call(
+                FUNCTIONS.resolveFunction("date_format", fromTypes(timestamp.type(), VARCHAR)),
+                ImmutableList.of(timestamp, new Constant(VARCHAR, utf8Slice("%Y-%m-%d"))));
+        assertThat(optimize(dateFormat))
+                .isPresent()
+                .get()
+                .isInstanceOfSatisfying(Call.class, optimized -> {
+                    assertThat(optimized.arguments()).containsExactly(timestamp);
+                    assertThat(optimized.function().partialApplication())
+                            .isPresent()
+                            .get()
+                            .satisfies(partial -> assertThat(partial.boundArguments().keySet()).containsExactly(1));
+                });
+
+        Reference text = new Reference(VARCHAR, "s");
+        Call normalize = new Call(
+                FUNCTIONS.resolveFunction("normalize", fromTypes(VARCHAR, VARCHAR)),
+                ImmutableList.of(text, new Constant(VARCHAR, utf8Slice("NFC"))));
+        assertThat(optimize(normalize))
+                .isPresent()
+                .get()
+                .isInstanceOfSatisfying(Call.class, optimized -> {
+                    assertThat(optimized.function().neverFails()).isTrue();
+                    assertThat(optimized.arguments()).containsExactly(text);
+                    assertThat(optimized.function().partialApplication())
+                            .isPresent()
+                            .get()
+                            .satisfies(partial -> assertThat(partial.boundArguments().keySet()).containsExactly(1));
+                });
     }
 
     private static Call dateAdd(@Nullable String unit, @Nullable Long amount, Expression value)
@@ -150,6 +217,6 @@ public class TestRemoveRedundantDateAdd
 
     private static Optional<Expression> optimize(Expression expression)
     {
-        return new RemoveRedundantDateAdd().apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of());
+        return new PartiallyEvaluateCall(PLANNER_CONTEXT).apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of());
     }
 }

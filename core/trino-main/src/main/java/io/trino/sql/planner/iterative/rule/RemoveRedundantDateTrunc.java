@@ -14,6 +14,7 @@
 package io.trino.sql.planner.iterative.rule;
 
 import io.airlift.slice.Slice;
+import io.trino.metadata.ResolvedFunction.PartialApplication;
 import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.type.DateType;
 import io.trino.spi.type.TimeType;
@@ -29,6 +30,7 @@ import io.trino.sql.ir.ExpressionTreeRewriter;
 import io.trino.sql.ir.Reference;
 
 import java.util.Locale;
+import java.util.Optional;
 
 import static com.google.common.base.Verify.verify;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
@@ -56,27 +58,52 @@ public class RemoveRedundantDateTrunc
         @Override
         public Expression rewriteCall(Call node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
         {
-            CatalogSchemaFunctionName functionName = node.function().name();
-            if (functionName.equals(builtinFunctionName("date_trunc")) && node.arguments().size() == 2) {
-                Expression unitExpression = node.arguments().get(0);
-                Expression argument = node.arguments().get(1);
-                if (unitExpression.type() instanceof VarcharType &&
-                        unitExpression instanceof Constant constant &&
-                        constant.value() != null) {
-                    Slice unitSlice = (Slice) constant.value();
-                    String unitString = unitSlice.toStringUtf8();
-                    if (isNoOp(unitString.toLowerCase(Locale.ENGLISH), argument.type())) {
-                        verify(isKnownValidUnit(argument.type(), unitSlice),
-                                "Unit %s is incorrectly recognized as a no-op while being invalid for type %s",
-                                unitString,
-                                argument.type());
-                        return treeRewriter.rewrite(argument, context);
-                    }
+            Optional<DateTruncCall> dateTrunc = matchDateTrunc(node);
+            if (dateTrunc.isPresent()) {
+                Slice unitSlice = dateTrunc.get().unit();
+                Expression argument = dateTrunc.get().argument();
+                String unitString = unitSlice.toStringUtf8();
+                if (isNoOp(unitString.toLowerCase(Locale.ENGLISH), argument.type())) {
+                    verify(isKnownValidUnit(argument.type(), unitSlice),
+                            "Unit %s is incorrectly recognized as a no-op while being invalid for type %s",
+                            unitString,
+                            argument.type());
+                    return treeRewriter.rewrite(argument, context);
                 }
             }
 
             return treeRewriter.defaultRewrite(node, context);
         }
+
+        private static Optional<DateTruncCall> matchDateTrunc(Call node)
+        {
+            CatalogSchemaFunctionName functionName = node.function().name();
+            if (functionName.equals(builtinFunctionName("date_trunc")) && node.arguments().size() == 2) {
+                Expression unitExpression = node.arguments().get(0);
+                if (unitExpression.type() instanceof VarcharType &&
+                        unitExpression instanceof Constant constant &&
+                        constant.value() != null) {
+                    return Optional.of(new DateTruncCall((Slice) constant.value(), node.arguments().get(1)));
+                }
+                return Optional.empty();
+            }
+
+            if (node.function().partialApplication().isPresent() && node.arguments().size() == 1) {
+                PartialApplication partial = node.function().partialApplication().orElseThrow();
+                if (partial.originalSignature().getName().equals(builtinFunctionName("date_trunc")) &&
+                        partial.originalSignature().getArity() == 2 &&
+                        partial.boundArguments().size() == 1) {
+                    io.trino.spi.expression.Constant unitConstant = partial.boundArguments().get(0);
+                    if (unitConstant != null && unitConstant.getType() instanceof VarcharType && unitConstant.getValue() != null) {
+                        return Optional.of(new DateTruncCall((Slice) unitConstant.getValue(), node.arguments().get(0)));
+                    }
+                }
+            }
+
+            return Optional.empty();
+        }
+
+        private record DateTruncCall(Slice unit, Expression argument) {}
 
         private static boolean isNoOp(String unit, Type type)
         {

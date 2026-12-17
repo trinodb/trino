@@ -34,7 +34,7 @@ import static io.trino.spi.type.TimeType.createTimeType;
 import static io.trino.spi.type.TimeWithTimeZoneType.createTimeWithTimeZoneType;
 import static io.trino.spi.type.TimestampType.createTimestampType;
 import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType;
-import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
@@ -113,6 +113,27 @@ public class TestRemoveRedundantDateTrunc
         }
     }
 
+    @Test
+    public void testPartiallyEvaluatedDateTrunc()
+    {
+        Reference dateInput = new Reference(DATE, "input");
+        Call partialDay = partiallyEvaluatedDateTrunc("day", dateInput);
+        tester().assertThat(new RemoveRedundantDateTrunc().projectExpressionRewrite())
+                .on(p -> p.project(
+                        Assignments.of(p.symbol("output", DATE), partialDay),
+                        p.values(p.symbol("input", DATE))))
+                .matches(project(
+                        Map.of("output", PlanMatchPattern.expression(dateInput)),
+                        values("input")));
+
+        Call partialMonth = partiallyEvaluatedDateTrunc("month", dateInput);
+        tester().assertThat(new RemoveRedundantDateTrunc().projectExpressionRewrite())
+                .on(p -> p.project(
+                        Assignments.of(p.symbol("output", DATE), partialMonth),
+                        p.values(p.symbol("input", DATE))))
+                .doesNotFire();
+    }
+
     private void assertRemoved(String unit, Type type)
     {
         Reference input = new Reference(type, "input");
@@ -138,7 +159,14 @@ public class TestRemoveRedundantDateTrunc
 
     private static Call dateTrunc(String unit, Reference input)
     {
-        ResolvedFunction dateTrunc = FUNCTIONS.resolveFunction("date_trunc", fromTypes(createVarcharType(unit.length()), input.type()));
-        return new Call(dateTrunc, ImmutableList.of(new Constant(createVarcharType(unit.length()), utf8Slice(unit)), input));
+        ResolvedFunction dateTrunc = FUNCTIONS.resolveFunction("date_trunc", fromTypes(VARCHAR, input.type()));
+        return new Call(dateTrunc, ImmutableList.of(new Constant(VARCHAR, utf8Slice(unit)), input));
+    }
+
+    private static Call partiallyEvaluatedDateTrunc(String unit, Reference input)
+    {
+        ResolvedFunction dateTrunc = FUNCTIONS.resolveFunction("date_trunc", fromTypes(VARCHAR, input.type()))
+                .withPartialEvaluation(Map.of(0, new io.trino.spi.expression.Constant(utf8Slice(unit), VARCHAR)), false);
+        return new Call(dateTrunc, ImmutableList.of(input));
     }
 }
