@@ -177,7 +177,7 @@ public class FakerMetadata
     public FakerMetadata(FakerConfig config, FunctionBundle functionBundle)
     {
         this.schemas.add(new SchemaInfo(SCHEMA_NAME, Map.of()));
-        this.nullProbability = config.getNullProbability();
+        this.nullProbability = config.getNullProbability().toDouble();
         this.defaultLimit = config.getDefaultLimit();
         this.isSequenceDetectionEnabled = config.isSequenceDetectionEnabled();
         this.isDictionaryDetectionEnabled = config.isDictionaryDetectionEnabled();
