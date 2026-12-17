@@ -149,9 +149,7 @@ import io.trino.operator.scalar.GenericXxHash64Operator;
 import io.trino.operator.scalar.HmacFunctions;
 import io.trino.operator.scalar.HyperLogLogFunctions;
 import io.trino.operator.scalar.IpAddressFunctions;
-import io.trino.operator.scalar.JoniRegexpCasts;
-import io.trino.operator.scalar.JoniRegexpFunctions;
-import io.trino.operator.scalar.JoniRegexpReplaceLambdaFunction;
+import io.trino.operator.scalar.JoniRegexp;
 import io.trino.operator.scalar.JsonFunctions;
 import io.trino.operator.scalar.JsonOperators;
 import io.trino.operator.scalar.JsonScalarFunction;
@@ -168,8 +166,7 @@ import io.trino.operator.scalar.MapValues;
 import io.trino.operator.scalar.MathFunctions;
 import io.trino.operator.scalar.MultimapFromEntriesFunction;
 import io.trino.operator.scalar.QuantileDigestFunctions;
-import io.trino.operator.scalar.Re2JRegexpFunctions;
-import io.trino.operator.scalar.Re2JRegexpReplaceLambdaFunction;
+import io.trino.operator.scalar.Re2JRegexp;
 import io.trino.operator.scalar.RepeatFunction;
 import io.trino.operator.scalar.SequenceFunction;
 import io.trino.operator.scalar.SessionFunctions;
@@ -331,8 +328,7 @@ import static io.trino.operator.scalar.MapToVariantCast.MAP_TO_VARIANT;
 import static io.trino.operator.scalar.MapTransformValuesFunction.MAP_TRANSFORM_VALUES_FUNCTION;
 import static io.trino.operator.scalar.MapZipWithFunction.MAP_ZIP_WITH_FUNCTION;
 import static io.trino.operator.scalar.MathFunctions.DECIMAL_MOD_FUNCTION;
-import static io.trino.operator.scalar.Re2JCastToRegexpFunction.castCharToRe2JRegexp;
-import static io.trino.operator.scalar.Re2JCastToRegexpFunction.castVarcharToRe2JRegexp;
+import static io.trino.operator.scalar.RegexpFunctions.regexpFunctions;
 import static io.trino.operator.scalar.RowFieldsFunction.ROW_FIELDS_FUNCTION;
 import static io.trino.operator.scalar.RowToJsonCast.ROW_TO_JSON;
 import static io.trino.operator.scalar.RowToRowCast.ROW_TO_ROW_CAST;
@@ -550,7 +546,6 @@ public final class SystemFunctionBundle
                 .scalars(CombineHashFunction.class)
                 .scalars(JsonOperators.class)
                 .scalars(FailureFunction.class)
-                .scalars(JoniRegexpCasts.class)
                 .scalars(CharacterStringCasts.class)
                 .scalars(CharToVarcharCast.class)
                 .scalars(LuhnCheckFunction.class)
@@ -656,8 +651,6 @@ public final class SystemFunctionBundle
                 .functions(intervalNumericCasts())
                 .functions(intervalDayTimeOperators())
                 .functions(intervalYearMonthOperators())
-                .function(castVarcharToRe2JRegexp(featuresConfig.getRe2JDfaStatesLimit(), featuresConfig.getRe2JDfaRetries()))
-                .function(castCharToRe2JRegexp(featuresConfig.getRe2JDfaStatesLimit(), featuresConfig.getRe2JDfaRetries()))
                 .aggregates(DecimalAverageAggregation.class)
                 .aggregates(DecimalSumAggregation.class)
                 .function(DECIMAL_MOD_FUNCTION)
@@ -813,16 +806,14 @@ public final class SystemFunctionBundle
                 .scalar(io.trino.operator.scalar.timetz.AtTimeZoneWithOffset.class)
                 .scalar(CurrentTime.class);
 
-        switch (featuresConfig.getRegexLibrary()) {
-            case JONI -> {
-                builder.scalars(JoniRegexpFunctions.class);
-                builder.scalar(JoniRegexpReplaceLambdaFunction.class);
-            }
+        builder.functions(switch (featuresConfig.getRegexLibrary()) {
+            case JONI -> regexpFunctions(JoniRegexp::compile, false);
             case RE2J -> {
-                builder.scalars(Re2JRegexpFunctions.class);
-                builder.scalar(Re2JRegexpReplaceLambdaFunction.class);
+                int dfaStatesLimit = featuresConfig.getRe2JDfaStatesLimit();
+                int dfaRetries = featuresConfig.getRe2JDfaRetries();
+                yield regexpFunctions(pattern -> Re2JRegexp.compile(dfaStatesLimit, dfaRetries, pattern), true);
             }
-        }
+        });
 
         return builder.build();
     }

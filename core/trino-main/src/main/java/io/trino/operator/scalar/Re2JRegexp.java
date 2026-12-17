@@ -11,16 +11,21 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package io.trino.type;
+package io.trino.operator.scalar;
 
 import io.airlift.log.Logger;
+import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
+import io.airlift.slice.SliceOutput;
+import io.airlift.slice.SliceUtf8;
 import io.trino.re2j.Matcher;
 import io.trino.re2j.Options;
 import io.trino.re2j.Pattern;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.BufferedArrayValueBuilder;
+import io.trino.sql.gen.lambda.UnaryFunctionInterface;
 
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.re2j.Options.Algorithm.DFA_FALLBACK_TO_NFA;
@@ -29,9 +34,10 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 
-// Identity equality is deliberate: RE2 keeps mutable matching state (NFA fallback, DFA state cache), so an
-// instance must not be reused across queries by a cache keyed on expression equality
+// Re2JRegexp holds a mutable DFA state cache inside Pattern, so each compiled evaluator
+// instance creates its own Re2JRegexp rather than sharing one across queries or drivers.
 public final class Re2JRegexp
+        implements Regexp
 {
     private static final Logger log = Logger.get(Re2JRegexp.class);
 
@@ -43,6 +49,16 @@ public final class Re2JRegexp
 
     private final Pattern re2jPattern;
     private final Pattern re2jPatternWithoutDotStartPrefix;
+
+    public static Re2JRegexp compile(int dfaStatesLimit, int dfaRetries, Slice pattern)
+    {
+        try {
+            return new Re2JRegexp(dfaStatesLimit, dfaRetries, pattern);
+        }
+        catch (Exception e) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
+        }
+    }
 
     public Re2JRegexp(int dfaStatesLimit, int dfaRetries, Slice pattern)
     {
@@ -84,16 +100,13 @@ public final class Re2JRegexp
         return pattern();
     }
 
-    public boolean matches(Slice source)
+    @Override
+    public boolean like(Slice source)
     {
         return re2jPatternWithoutDotStartPrefix.find(source);
     }
 
-    public Matcher matcher(Slice source)
-    {
-        return re2jPattern.matcher(source);
-    }
-
+    @Override
     public Slice replace(Slice source, Slice replacement)
     {
         Matcher matcher = re2jPattern.matcher(source);
@@ -105,6 +118,59 @@ public final class Re2JRegexp
         }
     }
 
+    @Override
+    public Slice replace(Slice source, UnaryFunctionInterface replaceFunction, BufferedArrayValueBuilder arrayValueBuilder)
+    {
+        // If there is no match we can simply return the original source without doing copy.
+        Matcher matcher = re2jPattern.matcher(source);
+        if (!matcher.find()) {
+            return source;
+        }
+
+        SliceOutput output = new DynamicSliceOutput(source.length());
+
+        int groupCount = matcher.groupCount();
+        int appendPosition = 0;
+
+        do {
+            int start = matcher.start();
+            int end = matcher.end();
+
+            // Append the un-matched part
+            if (appendPosition < start) {
+                output.writeBytes(source, appendPosition, start - appendPosition);
+            }
+            appendPosition = end;
+
+            // Append the capturing groups to the target block that will be passed to lambda
+            Block target = arrayValueBuilder.build(groupCount, elementBuilder -> {
+                for (int i = 1; i <= groupCount; i++) {
+                    Slice matchedGroupSlice = matcher.group(i);
+                    if (matchedGroupSlice != null) {
+                        VARCHAR.writeSlice(elementBuilder, matchedGroupSlice);
+                    }
+                    else {
+                        elementBuilder.appendNull();
+                    }
+                }
+            });
+
+            // Call the lambda function to replace the block, and append the result to output
+            Slice replaced = (Slice) replaceFunction.apply(target);
+            if (replaced == null) {
+                // replacing a substring with null (unknown) makes the entire string null
+                return null;
+            }
+            output.appendBytes(replaced);
+        }
+        while (matcher.find());
+
+        // Append the rest of un-matched
+        output.writeBytes(source, appendPosition, source.length() - appendPosition);
+        return output.slice();
+    }
+
+    @Override
     public Block extractAll(Slice source, long groupIndex)
     {
         Matcher matcher = re2jPattern.matcher(source);
@@ -127,6 +193,7 @@ public final class Re2JRegexp
         return blockBuilder.build();
     }
 
+    @Override
     public Slice extract(Slice source, long groupIndex)
     {
         Matcher matcher = re2jPattern.matcher(source);
@@ -140,6 +207,7 @@ public final class Re2JRegexp
         return matcher.group(group);
     }
 
+    @Override
     public Block split(Slice source)
     {
         Matcher matcher = re2jPattern.matcher(source);
@@ -154,6 +222,49 @@ public final class Re2JRegexp
 
         VARCHAR.writeSlice(blockBuilder, source.slice(lastEnd, source.length() - lastEnd));
         return blockBuilder.build();
+    }
+
+    @Override
+    public long position(Slice source, long start, long occurrence)
+    {
+        // start position cannot be smaller than 1
+        if (start < 1) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "start position cannot be smaller than 1");
+        }
+        // occurrence cannot be smaller than 1
+        if (occurrence < 1) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "occurrence cannot be smaller than 1");
+        }
+        // returns -1 if start is greater than the length of source
+        if (start > SliceUtf8.countCodePoints(source)) {
+            return -1;
+        }
+
+        int startBytePosition = SliceUtf8.offsetOfCodePoint(source, (int) start - 1);
+        int length = source.length() - startBytePosition;
+        Matcher matcher = re2jPattern.matcher(source.slice(startBytePosition, length));
+        long count = 0;
+        while (matcher.find()) {
+            if (++count == occurrence) {
+                // Plus 1 because position returned start from 1
+                return SliceUtf8.countCodePoints(source, 0, startBytePosition + matcher.start()) + 1;
+            }
+        }
+
+        return -1;
+    }
+
+    @Override
+    public long count(Slice source)
+    {
+        Matcher matcher = re2jPattern.matcher(source);
+
+        int count = 0;
+        while (matcher.find()) {
+            count++;
+        }
+
+        return count;
     }
 
     private static void validateGroup(int group, int groupCount)

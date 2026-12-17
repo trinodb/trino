@@ -23,19 +23,11 @@ import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
 import io.airlift.slice.SliceUtf8;
-import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
-import io.trino.spi.function.Constraint;
-import io.trino.spi.function.Description;
-import io.trino.spi.function.LiteralParameters;
-import io.trino.spi.function.ScalarFunction;
-import io.trino.spi.function.SqlNullable;
-import io.trino.spi.function.SqlType;
-import io.trino.spi.type.StandardTypes;
-import io.trino.type.JoniRegexp;
-import io.trino.type.JoniRegexpType;
+import io.trino.spi.block.BufferedArrayValueBuilder;
+import io.trino.sql.gen.lambda.UnaryFunctionInterface;
 
 import java.nio.charset.StandardCharsets;
 
@@ -52,11 +44,7 @@ public final class JoniRegexpFunctions
 
     private JoniRegexpFunctions() {}
 
-    @Description("Returns whether the pattern is contained within the string")
-    @ScalarFunction
-    @LiteralParameters("x")
-    @SqlType(StandardTypes.BOOLEAN)
-    public static boolean regexpLike(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
+    public static boolean regexpLike(Slice source, JoniRegexp pattern)
     {
         Matcher matcher = matcher(source, pattern);
         return search(matcher, source, 0) != -1;
@@ -93,26 +81,7 @@ public final class JoniRegexpFunctions
         return matcher.getEnd();
     }
 
-    @Description("Removes substrings matching a regular expression")
-    @ScalarFunction
-    @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice regexpReplace(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
-    {
-        return regexpReplace(source, pattern, Slices.EMPTY_SLICE);
-    }
-
-    @Description("Replaces substrings matching a regular expression by given string")
-    @ScalarFunction
-    @LiteralParameters({"x", "y", "z"})
-    // Longest possible output is when the pattern is empty, then the replacement will be placed in between
-    // any two letters of source (x + 1) times. As the replacement may be wildcard and the wildcard input that takes two letters
-    // can produce (x) length output it max length is (x * y / 2) however for (x < 2), (y) itself (without wildcards)
-    // may be longer, so we choose max of (x * y / 2) and (y). We then add the length we've added to basic length of source (x)
-    // to get the formula: x + max(x * y / 2, y) * (x + 1)
-    @Constraint(variable = "z", expression = "min(2147483647, x + max(x * y / 2, y) * (x + 1))")
-    @SqlType("varchar(z)")
-    public static Slice regexpReplace(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern, @SqlType("varchar(y)") Slice replacement)
+    public static Slice regexpReplace(Slice source, JoniRegexp pattern, Slice replacement)
     {
         Matcher matcher = matcher(source, pattern);
         if (search(matcher, source, 0) == -1) {
@@ -138,6 +107,56 @@ public final class JoniRegexpFunctions
         sliceOutput.writeBytes(source, lastEnd, source.length() - lastEnd);
 
         return sliceOutput.slice();
+    }
+
+    public static Slice regexpReplace(Slice source, JoniRegexp pattern, UnaryFunctionInterface replaceFunction, BufferedArrayValueBuilder arrayValueBuilder)
+    {
+        Matcher matcher = matcher(source, pattern);
+        // If there is no match we can simply return the original source without doing copy.
+        if (search(matcher, source, 0) == -1) {
+            return source;
+        }
+
+        SliceOutput output = new DynamicSliceOutput(source.length());
+
+        int groupCount = pattern.regex().numberOfCaptures();
+        int appendPosition = 0;
+        int nextStart;
+
+        do {
+            nextStart = getNextStart(source, matcher);
+
+            // Append the un-matched part
+            Slice unmatched = source.slice(appendPosition, matcher.getBegin() - appendPosition);
+            appendPosition = matcher.getEnd();
+            output.appendBytes(unmatched);
+
+            // Append the capturing groups to the target block that will be passed to lambda
+            Region matchedRegion = matcher.getEagerRegion();
+            Block target = arrayValueBuilder.build(groupCount, elementBuilder -> {
+                for (int i = 1; i <= groupCount; i++) {
+                    // Add to the block builder if the matched region is not null. In Joni null is represented as [-1, -1]
+                    if (matchedRegion.beg[i] >= 0 && matchedRegion.end[i] >= 0) {
+                        VARCHAR.writeSlice(elementBuilder, source, matchedRegion.beg[i], matchedRegion.end[i] - matchedRegion.beg[i]);
+                    }
+                    else {
+                        elementBuilder.appendNull();
+                    }
+                }
+            });
+
+            // Call the lambda function to replace the block, and append the result to output
+            Slice replaced = (Slice) replaceFunction.apply(target);
+            if (replaced == null) {
+                // replacing a substring with null (unknown) makes the entire string null
+                return null;
+            }
+            output.appendBytes(replaced);
+        }
+        while (search(matcher, source, nextStart) != -1);
+        // Append the last un-matched part
+        output.writeBytes(source, appendPosition, source.length() - appendPosition);
+        return output.slice();
     }
 
     private static void appendReplacement(SliceOutput result, Slice source, Regex pattern, Region region, Slice replacement)
@@ -226,20 +245,7 @@ public final class JoniRegexpFunctions
         }
     }
 
-    @Description("String(s) extracted using the given pattern")
-    @ScalarFunction
-    @LiteralParameters("x")
-    @SqlType("array(varchar(x))")
-    public static Block regexpExtractAll(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
-    {
-        return regexpExtractAll(source, pattern, 0);
-    }
-
-    @Description("Group(s) extracted using the given pattern")
-    @ScalarFunction
-    @LiteralParameters("x")
-    @SqlType("array(varchar(x))")
-    public static Block regexpExtractAll(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern, @SqlType(StandardTypes.BIGINT) long groupIndex)
+    public static Block regexpExtractAll(Slice source, JoniRegexp pattern, long groupIndex)
     {
         Matcher matcher = matcher(source, pattern);
         validateGroup(groupIndex, matcher.getEagerRegion());
@@ -266,22 +272,7 @@ public final class JoniRegexpFunctions
         return blockBuilder.build();
     }
 
-    @SqlNullable
-    @Description("String extracted using the given pattern")
-    @ScalarFunction
-    @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice regexpExtract(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
-    {
-        return regexpExtract(source, pattern, 0);
-    }
-
-    @SqlNullable
-    @Description("Returns regex group of extracted string with a pattern")
-    @ScalarFunction
-    @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice regexpExtract(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern, @SqlType(StandardTypes.BIGINT) long groupIndex)
+    public static Slice regexpExtract(Slice source, JoniRegexp pattern, long groupIndex)
     {
         Matcher matcher = matcher(source, pattern);
         validateGroup(groupIndex, matcher.getEagerRegion());
@@ -301,11 +292,7 @@ public final class JoniRegexpFunctions
         return source.slice(beg, end - beg);
     }
 
-    @ScalarFunction
-    @LiteralParameters("x")
-    @Description("Returns array of strings split by pattern")
-    @SqlType("array(varchar(x))")
-    public static Block regexpSplit(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
+    public static Block regexpSplit(Slice source, JoniRegexp pattern)
     {
         Matcher matcher = matcher(source, pattern);
         BlockBuilder blockBuilder = VARCHAR.createBlockBuilder(null, 32);
@@ -336,36 +323,7 @@ public final class JoniRegexpFunctions
         }
     }
 
-    @ScalarFunction
-    @Description("Returns the index of the matched substring")
-    @LiteralParameters("x")
-    @SqlType(StandardTypes.INTEGER)
-    public static long regexpPosition(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
-    {
-        return regexpPosition(source, pattern, 1);
-    }
-
-    @ScalarFunction
-    @Description("Returns the index of the matched substring starting from the specified position")
-    @LiteralParameters("x")
-    @SqlType(StandardTypes.INTEGER)
-    public static long regexpPosition(
-            @SqlType("varchar(x)") Slice source,
-            @SqlType(JoniRegexpType.NAME) JoniRegexp pattern,
-            @SqlType(StandardTypes.INTEGER) long start)
-    {
-        return regexpPosition(source, pattern, start, 1);
-    }
-
-    @ScalarFunction
-    @Description("Returns the index of the n-th matched substring starting from the specified position")
-    @LiteralParameters("x")
-    @SqlType(StandardTypes.INTEGER)
-    public static long regexpPosition(
-            @SqlType("varchar(x)") Slice source,
-            @SqlType(JoniRegexpType.NAME) JoniRegexp pattern,
-            @SqlType(StandardTypes.INTEGER) long start,
-            @SqlType(StandardTypes.INTEGER) long occurrence)
+    public static long regexpPosition(Slice source, JoniRegexp pattern, long start, long occurrence)
     {
         // start position cannot be smaller than 1
         if (start < 1) {
@@ -400,11 +358,7 @@ public final class JoniRegexpFunctions
         }
     }
 
-    @ScalarFunction
-    @Description("Returns the number of times that a pattern occurs in a string")
-    @LiteralParameters("x")
-    @SqlType(StandardTypes.BIGINT)
-    public static long regexpCount(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
+    public static long regexpCount(Slice source, JoniRegexp pattern)
     {
         Matcher matcher = matcher(source, pattern);
 

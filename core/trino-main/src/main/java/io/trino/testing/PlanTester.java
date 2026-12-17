@@ -388,7 +388,7 @@ public class PlanTester
                 catalogManager,
                 notificationExecutor);
 
-        TypeRegistry typeRegistry = new TypeRegistry(typeOperators, new FeaturesConfig());
+        TypeRegistry typeRegistry = new TypeRegistry(typeOperators);
         TypeManager typeManager = new InternalTypeManager(typeRegistry);
         InternalBlockEncodingSerde blockEncodingSerde = new InternalBlockEncodingSerde(TESTING_BLOCK_ENCODING_MANAGER, typeManager);
 

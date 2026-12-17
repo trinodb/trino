@@ -16,8 +16,7 @@ package io.trino.jsonpath.ir;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import io.airlift.slice.Slices;
-import io.trino.operator.scalar.JoniRegexpCasts;
-import io.trino.type.JoniRegexp;
+import io.trino.operator.scalar.JoniRegexp;
 
 import java.util.Objects;
 
@@ -39,7 +38,7 @@ public final class IrLikeRegexPredicate
     {
         this.path = requireNonNull(path, "path is null");
         this.pattern = requireNonNull(pattern, "pattern is null");
-        this.regex = JoniRegexpCasts.joniRegexp(Slices.utf8Slice(pattern));
+        this.regex = JoniRegexp.compile(Slices.utf8Slice(pattern));
     }
 
     @JsonProperty

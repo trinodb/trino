@@ -17,8 +17,6 @@ import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
 import io.airlift.slice.Slices;
-import io.trino.type.JoniRegexp;
-import io.trino.type.Re2JRegexp;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -35,7 +33,6 @@ import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.jmh.Benchmarks.benchmark;
-import static io.trino.operator.scalar.JoniRegexpCasts.joniRegexp;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.openjdk.jmh.annotations.Mode.AverageTime;
 import static org.openjdk.jmh.annotations.Scope.Thread;
@@ -57,7 +54,7 @@ public class BenchmarkRegexpFunctions
     @Benchmark
     public boolean benchmarkLikeRe2J(DotStarAroundData data)
     {
-        return Re2JRegexpFunctions.regexpLike(data.getSource(), data.getRe2JPattern());
+        return data.getRe2JPattern().like(data.getSource());
     }
 
     @Benchmark
@@ -75,7 +72,7 @@ public class BenchmarkRegexpFunctions
     @Benchmark
     public Slice benchmarkExtractJoni(DotStarAroundData data)
     {
-        return JoniRegexpFunctions.regexpExtract(data.getSource(), data.getJoniPattern());
+        return JoniRegexpFunctions.regexpExtract(data.getSource(), data.getJoniPattern(), 0);
     }
 
     @State(Thread)
@@ -122,7 +119,7 @@ public class BenchmarkRegexpFunctions
                 default -> throw new IllegalArgumentException("pattern: " + patternString + " not supported");
             }
 
-            joniPattern = joniRegexp(pattern);
+            joniPattern = JoniRegexp.compile(pattern);
             re2JPattern = re2JRegexp(pattern);
             source = sliceOutput.slice();
             checkState(source.length() == sourceLength, "source.length=%s, sourceLength=%s", source.length(), sourceLength);
