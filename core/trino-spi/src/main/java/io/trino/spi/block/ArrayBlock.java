@@ -125,21 +125,9 @@ public final class ArrayBlock
     public long getSizeInBytes()
     {
         if (sizeInBytes < 0) {
-            calculateSize();
+            sizeInBytes = getRegionSizeInBytes(0, positionCount);
         }
         return sizeInBytes;
-    }
-
-    private void calculateSize()
-    {
-        int valueStart = offsets[arrayOffset];
-        int valueEnd = offsets[arrayOffset + positionCount];
-        sizeInBytes = values.getRegionSizeInBytes(valueStart, valueEnd - valueStart) + getBaseSizeInBytes();
-    }
-
-    private long getBaseSizeInBytes()
-    {
-        return (Integer.BYTES + Byte.BYTES) * (long) this.positionCount;
     }
 
     @Override

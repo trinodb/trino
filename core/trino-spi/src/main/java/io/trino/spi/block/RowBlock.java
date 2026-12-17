@@ -227,10 +227,7 @@ public final class RowBlock
             return sizeInBytes;
         }
 
-        long sizeInBytes = Byte.BYTES * (long) positionCount;
-        for (Block fieldBlock : fieldBlocks) {
-            sizeInBytes += fieldBlock.getRegionSizeInBytes(startOffset, positionCount);
-        }
+        long sizeInBytes = getRegionSizeInBytes(0, positionCount);
         this.sizeInBytes = sizeInBytes;
         return sizeInBytes;
     }

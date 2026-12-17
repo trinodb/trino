@@ -198,9 +198,7 @@ public final class VariantBlock
             return sizeInBytes;
         }
 
-        long sizeInBytes = Byte.BYTES * (long) positionCount;
-        sizeInBytes += metadata.getRegionSizeInBytes(startOffset, positionCount);
-        sizeInBytes += values.getRegionSizeInBytes(startOffset, positionCount);
+        long sizeInBytes = getRegionSizeInBytes(0, positionCount);
         this.sizeInBytes = sizeInBytes;
         return sizeInBytes;
     }
