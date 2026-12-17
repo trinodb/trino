@@ -14,6 +14,8 @@
 package io.trino.plugin.faker;
 
 import com.google.common.collect.ImmutableMap;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.Ratio;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
@@ -21,6 +23,8 @@ import java.util.Map;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static io.airlift.testing.ValidationAssertions.assertValidates;
 
 final class TestFakerConfig
 {
@@ -28,7 +32,7 @@ final class TestFakerConfig
     void testDefaults()
     {
         assertRecordedDefaults(recordDefaults(FakerConfig.class)
-                .setNullProbability(0.5)
+                .setNullProbability(Ratio.of(0.5))
                 .setDefaultLimit(1000L)
                 .setLocale("en")
                 .setSequenceDetectionEnabled(true)
@@ -49,7 +53,7 @@ final class TestFakerConfig
                 .buildOrThrow();
 
         FakerConfig expected = new FakerConfig()
-                .setNullProbability(1.0)
+                .setNullProbability(Ratio.ONE)
                 .setDefaultLimit(10L)
                 .setLocale("pl-PL")
                 .setSequenceDetectionEnabled(false)
@@ -57,5 +61,17 @@ final class TestFakerConfig
                 .setGeneratorDetectionEnabled(true);
 
         assertFullMapping(properties, expected);
+    }
+
+    @Test
+    void testNullProbabilityValidation()
+    {
+        assertValidates(new FakerConfig().setNullProbability(Ratio.ZERO));
+        assertValidates(new FakerConfig().setNullProbability(Ratio.ONE));
+        assertFailsValidation(
+                new FakerConfig().setNullProbability(Ratio.of(1.1)),
+                "nullProbability",
+                "must be less than or equal to 1",
+                MaxRatio.class);
     }
 }
