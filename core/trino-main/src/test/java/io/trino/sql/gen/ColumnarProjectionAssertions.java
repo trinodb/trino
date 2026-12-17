@@ -366,9 +366,12 @@ public final class ColumnarProjectionAssertions
         }
 
         @Override
-        public SelectedPositions filter(ConnectorSession session, SourcePage page)
+        public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
         {
-            int[] positions = IntStream.range(0, page.getPositionCount()).filter(predicate).toArray();
+            int[] positions = IntStream.range(0, activePositions.size())
+                    .map(activePositions::position)
+                    .filter(predicate)
+                    .toArray();
             return SelectedPositions.positionsList(positions, 0, positions.length);
         }
     }

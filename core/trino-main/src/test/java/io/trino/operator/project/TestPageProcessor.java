@@ -145,7 +145,7 @@ public class TestPageProcessor
             }
 
             @Override
-            public SelectedPositions filter(ConnectorSession session, SourcePage page)
+            public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
             {
                 page.getBlock(0);
                 return positionsList(selectedPositions, 0, selectedPositions.length);
@@ -218,7 +218,7 @@ public class TestPageProcessor
             }
 
             @Override
-            public SelectedPositions filter(ConnectorSession session, SourcePage page)
+            public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
             {
                 page.getBlock(0);
                 return positionsRange(2, 3);
@@ -265,7 +265,7 @@ public class TestPageProcessor
             }
 
             @Override
-            public SelectedPositions filter(ConnectorSession session, SourcePage page)
+            public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
             {
                 page.getBlock(0);
                 return positionsList(new int[] {1, 3, 5}, 0, 3);
@@ -745,7 +745,7 @@ public class TestPageProcessor
         }
 
         @Override
-        public SelectedPositions filter(ConnectorSession session, SourcePage page)
+        public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
         {
             return selectedPositions;
         }
@@ -767,9 +767,9 @@ public class TestPageProcessor
         }
 
         @Override
-        public SelectedPositions filter(ConnectorSession session, SourcePage page)
+        public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
         {
-            return positionsRange(0, page.getPositionCount());
+            return activePositions;
         }
     }
 
@@ -789,7 +789,7 @@ public class TestPageProcessor
         }
 
         @Override
-        public SelectedPositions filter(ConnectorSession session, SourcePage page)
+        public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
         {
             return positionsRange(0, 0);
         }

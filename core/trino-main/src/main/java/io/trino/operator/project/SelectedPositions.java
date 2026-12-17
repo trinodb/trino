@@ -26,6 +26,7 @@ import static java.lang.System.arraycopy;
 import static java.util.Arrays.copyOfRange;
 import static java.util.Objects.checkFromIndexSize;
 import static java.util.Objects.checkFromToIndex;
+import static java.util.Objects.checkIndex;
 import static java.util.Objects.requireNonNull;
 
 public class SelectedPositions
@@ -92,6 +93,16 @@ public class SelectedPositions
     {
         checkState(isList, "SelectedPositions is a range");
         return positions;
+    }
+
+    /**
+     * Returns the page position at the specified zero-based index in this selection,
+     * which must be less than {@link #size()}.
+     */
+    public int position(int index)
+    {
+        checkIndex(index, size);
+        return isList ? positions[offset + index] : offset + index;
     }
 
     public int getOffset()

@@ -67,17 +67,17 @@ public class TuplePageFilter
     }
 
     @Override
-    public SelectedPositions filter(ConnectorSession session, SourcePage page)
+    public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
     {
-        if (selectedPositions.length < page.getPositionCount()) {
-            selectedPositions = new boolean[page.getPositionCount()];
+        if (selectedPositions.length < activePositions.size()) {
+            selectedPositions = new boolean[activePositions.size()];
         }
 
-        for (int position = 0; position < page.getPositionCount(); position++) {
-            selectedPositions[position] = matches(page, position);
+        for (int index = 0; index < activePositions.size(); index++) {
+            selectedPositions[index] = matches(page, activePositions.position(index));
         }
 
-        return PageFilter.positionsArrayToSelectedPositions(selectedPositions, page.getPositionCount());
+        return PageFilter.positionsArrayToSelectedPositions(selectedPositions, activePositions);
     }
 
     private boolean matches(SourcePage page, int position)

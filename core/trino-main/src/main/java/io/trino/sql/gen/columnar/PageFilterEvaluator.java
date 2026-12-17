@@ -37,9 +37,13 @@ public final class PageFilterEvaluator
     @Override
     public SelectionResult evaluate(ConnectorSession session, SelectedPositions activePositions, SourcePage page)
     {
+        if (activePositions.isEmpty()) {
+            return new SelectionResult(activePositions, 0);
+        }
+
         SourcePage inputPage = filter.getInputChannels().getInputChannels(page);
         long start = System.nanoTime();
-        SelectedPositions selectedPositions = filter.filter(session, inputPage);
+        SelectedPositions selectedPositions = filter.filter(session, inputPage, activePositions);
         return new SelectionResult(selectedPositions, System.nanoTime() - start);
     }
 }
