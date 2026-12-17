@@ -20,8 +20,11 @@ import io.airlift.configuration.DefunctConfig;
 import io.airlift.configuration.LegacyConfig;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.airlift.units.MaxRatio;
 import io.airlift.units.MinDataSize;
 import io.airlift.units.MinDuration;
+import io.airlift.units.MinRatio;
+import io.airlift.units.Ratio;
 import io.trino.operator.RetryPolicy;
 import io.trino.plugin.base.configuration.ThreadCountParser;
 import jakarta.validation.constraints.AssertTrue;
@@ -141,9 +144,9 @@ public class QueryManagerConfig
     private DataSize faultTolerantExecutionArbitraryDistributionWriteTaskTargetSizeMax = DataSize.of(50, GIGABYTE);
 
     private DataSize faultTolerantExecutionHashDistributionComputeTaskTargetSize = DataSize.of(512, MEGABYTE);
-    private double faultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio = 2.0;
+    private Ratio faultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio = Ratio.of(2.0);
     private DataSize faultTolerantExecutionHashDistributionWriteTaskTargetSize = DataSize.of(4, GIGABYTE);
-    private double faultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio = 2.0;
+    private Ratio faultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio = Ratio.of(2.0);
     private int faultTolerantExecutionHashDistributionWriteTaskTargetMaxCount = 2000;
 
     private DataSize faultTolerantExecutionStandardSplitSize = DataSize.of(64, MEGABYTE);
@@ -159,7 +162,7 @@ public class QueryManagerConfig
     // Currently, initial setup is 5GB of task memory processing 4GB data. Given that we triple the memory in case of
     // task OOM, max task size is set to 12GB such that tasks of stages below threshold will succeed within one retry.
     private DataSize faultTolerantExecutionRuntimeAdaptivePartitioningMaxTaskSize = DataSize.of(12, GIGABYTE);
-    private double faultTolerantExecutionMinSourceStageProgress = 0.2;
+    private Ratio faultTolerantExecutionMinSourceStageProgress = Ratio.of(0.2);
 
     private boolean faultTolerantExecutionSmallStageEstimationEnabled = true;
     private DataSize faultTolerantExecutionSmallStageEstimationThreshold = DataSize.of(20, GIGABYTE);
@@ -171,7 +174,7 @@ public class QueryManagerConfig
     // Use a smaller threshold to change the order since the cost of changing the order is lower here. Additionally,
     // the data size stats are more accurate compared to static planning since they are collected at run time from the
     // stage execution.
-    private double faultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio = 1.5;
+    private Ratio faultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio = Ratio.of(1.5);
     // With speculative execution, reordering small joins might cause unnecessary restarts of the
     // join stage and lead to performance degradation. Hence, we only reorder if the size of the right side is
     // above this threshold.
@@ -971,15 +974,15 @@ public class QueryManagerConfig
         return this;
     }
 
-    @DecimalMin(value = "0.0", inclusive = true)
-    public double getFaultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio()
+    @NotNull
+    public Ratio getFaultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio()
     {
         return faultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio;
     }
 
     @Config("fault-tolerant-execution-hash-distribution-compute-task-to-node-min-ratio")
     @ConfigDescription("Minimal ratio of tasks count vs cluster nodes count for hash distributed compute stage in fault-tolerant execution")
-    public QueryManagerConfig setFaultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio(double faultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio)
+    public QueryManagerConfig setFaultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio(Ratio faultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio)
     {
         this.faultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio = faultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio;
         return this;
@@ -999,15 +1002,15 @@ public class QueryManagerConfig
         return this;
     }
 
-    @DecimalMin(value = "0.0", inclusive = true)
-    public double getFaultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio()
+    @NotNull
+    public Ratio getFaultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio()
     {
         return faultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio;
     }
 
     @Config("fault-tolerant-execution-hash-distribution-write-task-to-node-min-ratio")
     @ConfigDescription("Minimal ratio of tasks count vs cluster nodes count for hash distributed writer stage in fault-tolerant execution")
-    public QueryManagerConfig setFaultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio(double faultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio)
+    public QueryManagerConfig setFaultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio(Ratio faultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio)
     {
         this.faultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio = faultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio;
         return this;
@@ -1181,14 +1184,16 @@ public class QueryManagerConfig
         return this;
     }
 
-    public double getFaultTolerantExecutionMinSourceStageProgress()
+    @NotNull
+    @MaxRatio("1")
+    public Ratio getFaultTolerantExecutionMinSourceStageProgress()
     {
         return faultTolerantExecutionMinSourceStageProgress;
     }
 
     @Config("fault-tolerant-execution-min-source-stage-progress")
     @ConfigDescription("Minimal progress of source stage to consider scheduling of parent stage")
-    public QueryManagerConfig setFaultTolerantExecutionMinSourceStageProgress(double faultTolerantExecutionMinSourceStageProgress)
+    public QueryManagerConfig setFaultTolerantExecutionMinSourceStageProgress(Ratio faultTolerantExecutionMinSourceStageProgress)
     {
         this.faultTolerantExecutionMinSourceStageProgress = faultTolerantExecutionMinSourceStageProgress;
         return this;
@@ -1286,15 +1291,16 @@ public class QueryManagerConfig
         return this;
     }
 
-    @DecimalMin("1.0")
-    public double getFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio()
+    @NotNull
+    @MinRatio("1")
+    public Ratio getFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio()
     {
         return faultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio;
     }
 
     @Config("fault-tolerant-execution-adaptive-join-reordering-size-difference-ratio")
     @ConfigDescription("The ratio of difference in estimated size of right and left side of join to consider reordering")
-    public QueryManagerConfig setFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio(double faultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio)
+    public QueryManagerConfig setFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio(Ratio faultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio)
     {
         this.faultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio = faultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio;
         return this;
