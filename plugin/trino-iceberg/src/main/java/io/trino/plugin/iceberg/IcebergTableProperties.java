@@ -226,7 +226,7 @@ public class IcebergTableProperties
                 .add(doubleProperty(
                         ORC_BLOOM_FILTER_FPP_PROPERTY,
                         "ORC Bloom filter false positive probability",
-                        orcWriterConfig.getDefaultBloomFilterFpp(),
+                        orcWriterConfig.getDefaultBloomFilterFpp().toDouble(),
                         IcebergTableProperties::validateOrcBloomFilterFpp,
                         false))
                 .add(new PropertyMetadata<>(

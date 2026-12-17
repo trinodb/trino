@@ -15,6 +15,7 @@ package io.trino.plugin.hive.orc;
 
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
+import io.airlift.units.Ratio;
 import io.trino.orc.OrcWriterOptions;
 import org.junit.jupiter.api.Test;
 
@@ -60,7 +61,7 @@ public class TestOrcWriterOptions
                 .setDictionaryMaxMemory(DataSize.ofBytes(16))
                 .setStringStatisticsLimit(DataSize.ofBytes(16))
                 .setMaxCompressionBufferSize(DataSize.ofBytes(256))
-                .setDefaultBloomFilterFpp(0.5);
+                .setDefaultBloomFilterFpp(Ratio.of(0.5));
         OrcWriterOptions orcWriterOptions = orcWriterConfig.toOrcWriterOptions();
         assertThat(orcWriterOptions.getWriterIdentification()).isEqualTo(LEGACY_HIVE_COMPATIBLE);
         assertThat(orcWriterOptions.getStripeMinSize()).isEqualTo(DataSize.ofBytes(32));

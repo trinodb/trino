@@ -18,6 +18,9 @@ import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.DefunctConfig;
 import io.airlift.configuration.LegacyConfig;
 import io.airlift.units.DataSize;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.MinRatio;
+import io.airlift.units.Ratio;
 import io.trino.orc.OrcWriteValidation.OrcWriteValidationMode;
 import io.trino.orc.OrcWriterOptions;
 import io.trino.orc.OrcWriterOptions.WriterIdentification;
@@ -30,12 +33,13 @@ public class OrcWriterConfig
 {
     private OrcWriterOptions options = new OrcWriterOptions();
 
+    private Ratio defaultBloomFilterFpp = Ratio.of(options.getBloomFilterFpp());
     private double validationPercentage;
     private OrcWriteValidationMode validationMode = OrcWriteValidationMode.BOTH;
 
     public OrcWriterOptions toOrcWriterOptions()
     {
-        return options;
+        return options.withBloomFilterFpp(defaultBloomFilterFpp.toDouble());
     }
 
     public DataSize getStripeMinSize()
@@ -122,16 +126,19 @@ public class OrcWriterConfig
         return this;
     }
 
-    public double getDefaultBloomFilterFpp()
+    @NotNull
+    @MinRatio(value = "0", inclusive = false)
+    @MaxRatio(value = "1", inclusive = false)
+    public Ratio getDefaultBloomFilterFpp()
     {
-        return options.getBloomFilterFpp();
+        return defaultBloomFilterFpp;
     }
 
     @Config("hive.orc.default-bloom-filter-fpp")
     @ConfigDescription("ORC Bloom filter false positive probability")
-    public OrcWriterConfig setDefaultBloomFilterFpp(double defaultBloomFilterFpp)
+    public OrcWriterConfig setDefaultBloomFilterFpp(Ratio defaultBloomFilterFpp)
     {
-        options = options.withBloomFilterFpp(defaultBloomFilterFpp);
+        this.defaultBloomFilterFpp = defaultBloomFilterFpp;
         return this;
     }
 
