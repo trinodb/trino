@@ -938,12 +938,12 @@ public final class SystemSessionProperties
                 doubleProperty(
                         FAULT_TOLERANT_EXECUTION_HASH_DISTRIBUTION_COMPUTE_TASK_TO_NODE_MIN_RATIO,
                         "Minimal ratio of tasks count vs cluster nodes count for hash distributed compute stage in fault-tolerant execution",
-                        queryManagerConfig.getFaultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio(),
+                        queryManagerConfig.getFaultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio().toDouble(),
                         true),
                 doubleProperty(
                         FAULT_TOLERANT_EXECUTION_HASH_DISTRIBUTION_WRITE_TASK_TO_NODE_MIN_RATIO,
                         "Minimal ratio of tasks count vs cluster nodes count for hash distributed writer stage in fault-tolerant execution",
-                        queryManagerConfig.getFaultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio(),
+                        queryManagerConfig.getFaultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio().toDouble(),
                         true),
                 dataSizeProperty(
                         FAULT_TOLERANT_EXECUTION_STANDARD_SPLIT_SIZE,
@@ -1013,7 +1013,8 @@ public final class SystemSessionProperties
                 doubleProperty(
                         FAULT_TOLERANT_EXECUTION_MIN_SOURCE_STAGE_PROGRESS,
                         "Minimal progress of source stage to consider scheduling of parent stage",
-                        queryManagerConfig.getFaultTolerantExecutionMinSourceStageProgress(),
+                        queryManagerConfig.getFaultTolerantExecutionMinSourceStageProgress().toDouble(),
+                        value -> validateDoubleRange(value, FAULT_TOLERANT_EXECUTION_MIN_SOURCE_STAGE_PROGRESS, 0.0, 1.0),
                         true),
                 booleanProperty(
                         FAULT_TOLERANT_EXECUTION_SMALL_STAGE_ESTIMATION_ENABLED,
@@ -1060,12 +1061,12 @@ public final class SystemSessionProperties
                 doubleProperty(
                         FAULT_TOLERANT_EXECUTION_ADAPTIVE_JOIN_REORDERING_SIZE_DIFFERENCE_RATIO,
                         "The ratio of difference in estimated size of right and left side of join to consider reordering",
-                        queryManagerConfig.getFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio(),
+                        queryManagerConfig.getFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio().toDouble(),
                         value -> {
                             if (value < 1.0) {
                                 throw new TrinoException(
                                         INVALID_SESSION_PROPERTY,
-                                        format("%s must be greater than or equal to 1.0: %s", FAULT_TOLERANT_EXECUTION_SMALL_STAGE_SOURCE_SIZE_MULTIPLIER, value));
+                                        format("%s must be greater than or equal to 1.0: %s", FAULT_TOLERANT_EXECUTION_ADAPTIVE_JOIN_REORDERING_SIZE_DIFFERENCE_RATIO, value));
                             }
                         },
                         true),
