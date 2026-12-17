@@ -140,6 +140,19 @@ final class TestDecimals
     @Test
     public void testOverflows()
     {
+        assertThat(overflows(100L, 2)).isTrue();
+        assertThat(overflows(-100L, 2)).isTrue();
+        assertThat(overflows(99L, 2)).isFalse();
+        assertThat(overflows(-99L, 2)).isFalse();
+        assertThat(overflows(Long.MIN_VALUE, 1)).isTrue();
+        assertThat(overflows(Long.MIN_VALUE, 2)).isTrue();
+        assertThat(overflows(Long.MIN_VALUE, Decimals.MAX_SHORT_PRECISION)).isTrue();
+        assertThat(overflows(Long.MAX_VALUE, Decimals.MAX_SHORT_PRECISION)).isTrue();
+        assertThat(overflows(999_999_999_999_999_999L, Decimals.MAX_SHORT_PRECISION)).isFalse();
+        assertThat(overflows(-999_999_999_999_999_999L, Decimals.MAX_SHORT_PRECISION)).isFalse();
+        assertThat(overflows(1_000_000_000_000_000_000L, Decimals.MAX_SHORT_PRECISION)).isTrue();
+        assertThat(overflows(-1_000_000_000_000_000_000L, Decimals.MAX_SHORT_PRECISION)).isTrue();
+
         assertThat(overflows(Int128.valueOf("100"), 2)).isTrue();
         assertThat(overflows(Int128.valueOf("-100"), 2)).isTrue();
         assertThat(overflows(Int128.valueOf("99"), 2)).isFalse();

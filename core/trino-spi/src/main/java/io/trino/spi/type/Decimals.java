@@ -30,7 +30,6 @@ import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.Int128Math.absExact;
 import static io.trino.spi.type.Int128Math.powerOfTen;
-import static java.lang.Math.abs;
 import static java.lang.Math.pow;
 import static java.lang.Math.round;
 import static java.math.BigInteger.TEN;
@@ -216,7 +215,8 @@ public final class Decimals
         if (precision > MAX_SHORT_PRECISION) {
             throw new IllegalArgumentException("expected precision to be less than " + MAX_SHORT_PRECISION);
         }
-        return abs(value) >= longTenToNth(precision);
+        long limit = longTenToNth(precision);
+        return value >= limit || value <= -limit;
     }
 
     public static boolean overflows(BigInteger value, int precision)
