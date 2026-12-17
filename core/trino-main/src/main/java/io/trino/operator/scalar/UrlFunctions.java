@@ -16,6 +16,7 @@ package io.trino.operator.scalar;
 import com.google.common.base.Splitter;
 import com.google.common.escape.Escaper;
 import com.google.common.net.UrlEscapers;
+import io.airlift.slice.ByteSet;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
@@ -42,6 +43,13 @@ public final class UrlFunctions
 {
     private static final Splitter QUERY_SPLITTER = Splitter.on('&');
     private static final Splitter ARG_SPLITTER = Splitter.on('=').limit(2);
+    // Safe bytes of UrlEscapers.urlFormParameterEscaper() (PercentEscaper("-_.*", true))
+    private static final ByteSet URL_ENCODE_SAFE = ByteSet.builder()
+            .addRange('0', '9')
+            .addRange('A', 'Z')
+            .addRange('a', 'z')
+            .addAscii("-_.*")
+            .build();
 
     private UrlFunctions() {}
 
@@ -151,6 +159,9 @@ public final class UrlFunctions
     @SqlType("varchar(y)")
     public static Slice urlEncode(@SqlType("varchar(x)") Slice value)
     {
+        if (value.indexOfAnyByteExcept(URL_ENCODE_SAFE) < 0) {
+            return value;
+        }
         Escaper escaper = UrlEscapers.urlFormParameterEscaper();
         return slice(escaper.escape(value.toStringUtf8()));
     }
