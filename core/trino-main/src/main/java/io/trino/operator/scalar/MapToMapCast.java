@@ -49,6 +49,7 @@ import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.operator.scalar.BlockProjectionUtil.compactValidBitmap;
+import static io.trino.operator.scalar.BlockProjectionUtil.findDuplicateKey;
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.block.Bitmap.allocateWords;
 import static io.trino.spi.block.Bitmap.set;
@@ -242,20 +243,8 @@ public final class MapToMapCast
         for (int position = 0; position < positionCount; position++) {
             int start = offsets[position];
             int entryCount = offsets[position + 1] - start;
-            if (entryCount < 2) {
-                continue;
-            }
-            if (entryCount == 2) {
-                if (keyIdentical.isIdentical(keyBlock, start, keyBlock, start + 1)) {
-                    throw new TrinoException(INVALID_CAST_ARGUMENT, "duplicate keys");
-                }
-                continue;
-            }
-            BlockSet seenKeys = new BlockSet(keyIdentical, keyHashCode, entryCount);
-            for (int entry = start; entry < start + entryCount; entry++) {
-                if (!seenKeys.add(keyBlock, entry)) {
-                    throw new TrinoException(INVALID_CAST_ARGUMENT, "duplicate keys");
-                }
+            if (findDuplicateKey(keyBlock, start, entryCount, keyIdentical, keyHashCode) >= 0) {
+                throw new TrinoException(INVALID_CAST_ARGUMENT, "duplicate keys");
             }
         }
     }

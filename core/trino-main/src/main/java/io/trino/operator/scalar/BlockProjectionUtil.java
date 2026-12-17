@@ -15,16 +15,26 @@ package io.trino.operator.scalar;
 
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.ColumnarArray;
+import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
+import io.trino.spi.function.SelectedPositions;
+import io.trino.type.BlockTypeOperators.BlockPositionHashCode;
+import io.trino.type.BlockTypeOperators.BlockPositionIsIdentical;
 import jakarta.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.Optional;
 
+import static io.trino.spi.block.Bitmap.allocateWords;
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
+import static io.trino.spi.block.Bitmap.isSet;
+import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static java.lang.Math.addExact;
 import static java.lang.Math.toIntExact;
 
 final class BlockProjectionUtil
@@ -57,6 +67,107 @@ final class BlockProjectionUtil
         return Optional.of(valueIsValid);
     }
 
+    static Block buildArrayFromElementIds(Block elements, int[] ids, int[] offsets, @Nullable long[] valueIsValid, int positionCount)
+    {
+        return ArrayBlock.fromElementBlock(
+                positionCount,
+                compactValidBitmap(valueIsValid, positionCount),
+                offsets,
+                DictionaryBlock.create(ids.length, elements, ids));
+    }
+
+    @FunctionalInterface
+    interface ArrayElementOrder
+    {
+        void fillIds(int[] ids, int outputOffset, int sourceOffset, int length);
+    }
+
+    static Block permuteArrayElements(SelectedPositions selectedPositions, Block arrayColumn, ArrayElementOrder elementOrder)
+    {
+        if (!selectedPositions.isList() && arrayColumn instanceof ArrayBlock arrayBlock) {
+            if (selectedPositions.offset() != 0 || selectedPositions.size() != arrayBlock.getPositionCount()) {
+                arrayBlock = (ArrayBlock) arrayBlock.getRegion(selectedPositions.offset(), selectedPositions.size());
+            }
+            ColumnarArray arrays = ColumnarArray.toColumnarArray(arrayBlock);
+            int[] ids = new int[arrays.getElementsBlock().getPositionCount()];
+            int nextId = 0;
+            for (int position = 0; position < arrays.getPositionCount(); position++) {
+                int offset = arrays.getOffset(position);
+                int length = arrays.getLength(position);
+                elementOrder.fillIds(ids, nextId, offset, length);
+                nextId += length;
+            }
+            return arrayBlock.createProjection(DictionaryBlock.create(ids.length, arrays.getElementsBlock(), ids));
+        }
+
+        // Read the arrays under a dictionary or a run, so only the selected arrays are resolved
+        ColumnarArray arrays = ColumnarArray.toColumnarArray(arrayColumn.getUnderlyingValueBlock());
+        int positionCount = selectedPositions.size();
+        int[] offsets = new int[positionCount + 1];
+        long[] valueIsValid = arrays.mayHaveNull() ? allocateWords(positionCount, false) : null;
+        for (int index = 0; index < positionCount; index++) {
+            int arrayPosition = arrayColumn.getUnderlyingValuePosition(selectedPositions.position(index));
+            offsets[index + 1] = addExact(offsets[index], arrays.getLength(arrayPosition));
+            if (valueIsValid != null && !arrays.isNull(arrayPosition)) {
+                set(valueIsValid, 0, index);
+            }
+        }
+
+        int[] ids = new int[offsets[positionCount]];
+        for (int index = 0; index < positionCount; index++) {
+            int arrayPosition = arrayColumn.getUnderlyingValuePosition(selectedPositions.position(index));
+            elementOrder.fillIds(ids, offsets[index], arrays.getOffset(arrayPosition), arrays.getLength(arrayPosition));
+        }
+
+        return buildArrayFromElementIds(arrays.getElementsBlock(), ids, offsets, valueIsValid, positionCount);
+    }
+
+    static int findDuplicateKey(
+            Block keysBlock,
+            int start,
+            int length,
+            BlockPositionIsIdentical keysIdentical,
+            BlockPositionHashCode keyHashCode)
+    {
+        if (length < 2) {
+            return -1;
+        }
+        if (length == 2) {
+            return keysIdentical.isIdentical(keysBlock, start, keysBlock, start + 1) ? start + 1 : -1;
+        }
+        BlockSet seenKeys = new BlockSet(keysIdentical, keyHashCode, length);
+        for (int position = start; position < start + length; position++) {
+            if (!seenKeys.add(keysBlock, position)) {
+                return position;
+            }
+        }
+        return -1;
+    }
+
+    static int findDuplicateKey(
+            Block keysBlock,
+            int[] positions,
+            int start,
+            int length,
+            BlockPositionIsIdentical keysIdentical,
+            BlockPositionHashCode keyHashCode)
+    {
+        if (length < 2) {
+            return -1;
+        }
+        if (length == 2) {
+            return keysIdentical.isIdentical(keysBlock, positions[start], keysBlock, positions[start + 1]) ? positions[start + 1] : -1;
+        }
+        BlockSet seenKeys = new BlockSet(keysIdentical, keyHashCode, length);
+        for (int index = start; index < start + length; index++) {
+            int keyPosition = positions[index];
+            if (!seenKeys.add(keysBlock, keyPosition)) {
+                return keyPosition;
+            }
+        }
+        return -1;
+    }
+
     static Block buildSlicePartsBlock(byte[] sourceBytes, int[] partStarts, int[] resultOffsets, @Nullable long[] resultIsValid, int positionCount)
     {
         byte[] result = new byte[resultOffsets[positionCount]];
@@ -85,5 +196,101 @@ final class BlockProjectionUtil
             buffer = Arrays.copyOf(buffer, size);
         }
         return new VariableWidthBlock(positionCount, Slices.wrappedBuffer(buffer, 0, size), resultOffsets, compactValidBitmap(resultIsValid, positionCount));
+    }
+
+    record VariableWidthInput(int[] offsets, int arrayBase, @Nullable long[] valueIsValid, byte[] bytes, int bytesOffset)
+    {
+        static VariableWidthInput from(Block column)
+        {
+            VariableWidthBlock values = (VariableWidthBlock) column.getUnderlyingValueBlock();
+            Slice slice = values.getRawSlice();
+            return new VariableWidthInput(
+                    values.getRawOffsets(),
+                    values.getRawArrayBase(),
+                    values.getRawValueIsValid(),
+                    slice.byteArray(),
+                    slice.byteArrayOffset());
+        }
+
+        int valuePosition(Block column, int position)
+        {
+            return arrayBase + column.getUnderlyingValuePosition(position);
+        }
+
+        boolean isNull(int valuePosition)
+        {
+            return valueIsValid != null && !isSet(valueIsValid, 0, valuePosition);
+        }
+
+        int start(int valuePosition)
+        {
+            return bytesOffset + offsets[valuePosition];
+        }
+
+        int length(int valuePosition)
+        {
+            return offsets[valuePosition + 1] - offsets[valuePosition];
+        }
+    }
+
+    static final class VariableWidthBuffer
+    {
+        private final int positionCount;
+        private final int[] offsets;
+        private byte[] bytes;
+        private int size;
+        private int nextEntry;
+
+        VariableWidthBuffer(int positionCount, long initialCapacity)
+        {
+            this.positionCount = positionCount;
+            this.offsets = new int[positionCount + 1];
+            this.bytes = new byte[toIntExact(Math.min(Math.max(initialCapacity, 0L), MAX_INITIAL_RESULT_SIZE))];
+        }
+
+        byte[] ensureWritable(long additionalBytes)
+        {
+            bytes = ensureCapacity(bytes, size + additionalBytes);
+            return bytes;
+        }
+
+        int size()
+        {
+            return size;
+        }
+
+        void advance(int length)
+        {
+            size += length;
+        }
+
+        void appendBytes(byte[] source, int offset, int length)
+        {
+            if (length > 0) {
+                ensureWritable(length);
+                System.arraycopy(source, offset, bytes, size, length);
+                size += length;
+            }
+        }
+
+        void appendSlice(Slice slice)
+        {
+            int length = slice.length();
+            if (length > 0) {
+                ensureWritable(length);
+                slice.getBytes(0, bytes, size, length);
+                size += length;
+            }
+        }
+
+        void finishEntry()
+        {
+            offsets[++nextEntry] = size;
+        }
+
+        Block build(@Nullable long[] resultIsValid)
+        {
+            return buildVariableWidthBlock(bytes, size, offsets, resultIsValid, positionCount);
+        }
     }
 }
