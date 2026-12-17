@@ -24,14 +24,18 @@ import io.airlift.bytecode.control.IfStatement;
 import io.airlift.bytecode.expression.BytecodeExpression;
 import io.airlift.slice.Slice;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import jakarta.annotation.Nullable;
 import org.objectweb.asm.MethodVisitor;
 
 import java.lang.invoke.MethodHandle;
 import java.util.List;
 
+import static io.airlift.bytecode.expression.BytecodeExpressions.add;
+import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
@@ -39,7 +43,8 @@ import static io.trino.sql.gen.BytecodeUtils.invoke;
 import static io.trino.sql.gen.SqlTypeBytecodeExpression.constantType;
 
 /**
- * Generates bytecode to read a value from a Block at a given position.
+ * Generates bytecode to read a value from a Block at a given position, optionally
+ * descending through nested {@link RowBlock} fields along a field path.
  */
 final class InputReferenceCompiler
 {
@@ -47,22 +52,54 @@ final class InputReferenceCompiler
 
     public static BytecodeNode generateInputReference(TypeOperators typeOperators, CallSiteBinder callSiteBinder, Scope scope, Type type, BytecodeExpression block, BytecodeExpression position)
     {
-        return new InputReferenceNode(typeOperators, callSiteBinder, scope, type, block, position);
+        return generateInputReference(typeOperators, callSiteBinder, scope, type, block, position, ImmutableList.of());
+    }
+
+    public static BytecodeNode generateInputReference(
+            TypeOperators typeOperators,
+            CallSiteBinder callSiteBinder,
+            Scope scope,
+            Type type,
+            BytecodeExpression block,
+            BytecodeExpression position,
+            List<Integer> fieldPath)
+    {
+        return new InputReferenceNode(typeOperators, callSiteBinder, scope, type, block, position, fieldPath);
     }
 
     static class InputReferenceNode
             implements BytecodeNode
     {
+        private final TypeOperators typeOperators;
+        private final CallSiteBinder callSiteBinder;
+        private final Scope scope;
         private final BytecodeBlock body;
         private final Variable inputBlock;
         private final BytecodeExpression block;
         private final BytecodeExpression position;
+        private final List<Integer> fieldPath;
+        @Nullable
+        private final Variable rowBlock;
         private final Variable valueBlock;
         private final Variable valuePosition;
 
-        private InputReferenceNode(TypeOperators typeOperators, CallSiteBinder callSiteBinder, Scope scope, Type type, BytecodeExpression block, BytecodeExpression position)
+        private InputReferenceNode(
+                TypeOperators typeOperators,
+                CallSiteBinder callSiteBinder,
+                Scope scope,
+                Type type,
+                BytecodeExpression block,
+                BytecodeExpression position,
+                List<Integer> fieldPath)
         {
-            // Generate body based on block and position
+            this.typeOperators = typeOperators;
+            this.callSiteBinder = callSiteBinder;
+            this.scope = scope;
+            this.block = block;
+            this.position = position;
+            this.fieldPath = ImmutableList.copyOf(fieldPath);
+
+            // Generate body based on block, position, and optional nested row field path
             Variable wasNullVariable = scope.getVariable("wasNull");
             Class<?> callType = type.getJavaType();
             if (!callType.isPrimitive() && callType != Slice.class) {
@@ -70,9 +107,10 @@ final class InputReferenceCompiler
             }
 
             // Temps are written immediately before every read, so all input references can share the same slots
-            Variable inputBlock = scope.getOrCreateTempVariable(Block.class);
-            Variable valueBlock = scope.getOrCreateTempVariable(ValueBlock.class);
-            Variable valuePosition = scope.getOrCreateTempVariable(int.class);
+            this.inputBlock = scope.getOrCreateTempVariable(Block.class);
+            this.rowBlock = this.fieldPath.isEmpty() ? null : scope.getOrCreateTempVariable(RowBlock.class);
+            this.valueBlock = scope.getOrCreateTempVariable(ValueBlock.class);
+            this.valuePosition = scope.getOrCreateTempVariable(int.class);
 
             IfStatement ifStatement = new IfStatement();
             ifStatement.condition(valueBlock.invoke("isNull", boolean.class, valuePosition));
@@ -96,17 +134,30 @@ final class InputReferenceCompiler
             }
             ifStatement.ifFalse(value);
 
-            this.inputBlock = inputBlock;
-            this.block = block;
-            this.position = position;
-            this.valueBlock = valueBlock;
-            this.valuePosition = valuePosition;
             this.body = loadValueBlockAndPosition()
                     .append(ifStatement);
 
             scope.releaseTempVariableForReuse(inputBlock);
+            if (rowBlock != null) {
+                scope.releaseTempVariableForReuse(rowBlock);
+            }
             scope.releaseTempVariableForReuse(valueBlock);
             scope.releaseTempVariableForReuse(valuePosition);
+        }
+
+        public InputReferenceNode dereference(Type fieldType, List<Integer> additionalFields)
+        {
+            return new InputReferenceNode(
+                    typeOperators,
+                    callSiteBinder,
+                    scope,
+                    fieldType,
+                    block,
+                    position,
+                    ImmutableList.<Integer>builderWithExpectedSize(fieldPath.size() + additionalFields.size())
+                            .addAll(fieldPath)
+                            .addAll(additionalFields)
+                            .build());
         }
 
         @Override
@@ -134,12 +185,29 @@ final class InputReferenceCompiler
                     .append(valuePosition);
         }
 
+        public BytecodeNode generateIsNull()
+        {
+            return loadValueBlockAndPosition()
+                    .append(valueBlockPositionIsNull());
+        }
+
         private BytecodeBlock loadValueBlockAndPosition()
         {
-            return new BytecodeBlock()
+            BytecodeBlock result = new BytecodeBlock()
                     .append(inputBlock.set(block))
+                    .append(valuePosition.set(position));
+            // Descends nested RowBlock field blocks without allocating intermediate SqlRow wrappers,
+            // relying on the RowBlock invariant that field values at null row positions are themselves null.
+            for (int field : fieldPath) {
+                result.append(rowBlock.set(inputBlock.invoke("getUnderlyingValueBlock", ValueBlock.class).cast(RowBlock.class)))
+                        .append(valuePosition.set(add(
+                                inputBlock.invoke("getUnderlyingValuePosition", int.class, valuePosition),
+                                rowBlock.invoke("getOffsetBase", int.class))))
+                        .append(inputBlock.set(rowBlock.invoke("getRawFieldBlock", Block.class, constantInt(field))));
+            }
+            return result
                     .append(valueBlock.set(inputBlock.invoke("getUnderlyingValueBlock", ValueBlock.class)))
-                    .append(valuePosition.set(inputBlock.invoke("getUnderlyingValuePosition", int.class, position)));
+                    .append(valuePosition.set(inputBlock.invoke("getUnderlyingValuePosition", int.class, valuePosition)));
         }
 
         public BytecodeExpression valueBlockPositionIsNull()

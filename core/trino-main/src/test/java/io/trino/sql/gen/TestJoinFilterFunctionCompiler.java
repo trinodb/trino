@@ -18,10 +18,15 @@ import com.google.common.collect.ImmutableMap;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.join.JoinFilterFunction;
 import io.trino.spi.Page;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RowBlock;
+import io.trino.spi.type.RowType;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
@@ -30,10 +35,14 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.sql.ir.TestingIr.comparison;
@@ -207,6 +216,57 @@ public class TestJoinFilterFunctionCompiler
         assertThat(compiler.getJoinFilterTemplateCache().getRequestCount()).isEqualTo(2);
         assertThat(compiler.getJoinFilterTemplateCache().size()).isEqualTo(1);
         assertThat(compiler.getJoinFilterTemplateCache().getHitRate()).isEqualTo(0.5);
+    }
+
+    @Test
+    public void testNestedFieldReferenceJoinFilter()
+    {
+        RowType innerType = RowType.anonymous(ImmutableList.of(VARCHAR));
+        RowType outerType = RowType.anonymous(ImmutableList.of(innerType));
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                new Symbol(outerType, "left_row"), 0,
+                new Symbol(outerType, "right_row"), 1);
+
+        Expression filter = comparison(
+                EQUAL,
+                new FieldReference(new FieldReference(new Reference(outerType, "left_row"), 0), 0),
+                new FieldReference(new FieldReference(new Reference(outerType, "right_row"), 0), 0));
+
+        JoinFilterFunctionCompiler compiler = new JoinFilterFunctionCompiler(
+                FUNCTION_RESOLUTION.getPlannerContext().getFunctionManager(),
+                FUNCTION_RESOLUTION.getMetadata(),
+                FUNCTION_RESOLUTION.getPlannerContext().getTypeManager());
+        JoinFilterFunctionFactory factory = compiler.compileJoinFilterFunction(filter, layout, 1, SQL_STANDARD);
+
+        // Left: sliced RowBlock [match, other, null inner, null outer]
+        RowBlock leftInner = RowBlock.fromNotNullSuppressedFieldBlocks(
+                5,
+                Optional.of(new long[] {0b00111}),
+                new Block[] {createStringsBlock("pad", "match", "other", null, null)});
+        RowBlock leftOuter = RowBlock.fromNotNullSuppressedFieldBlocks(
+                5,
+                Optional.of(new long[] {0b01111}),
+                new Block[] {leftInner}).getRegion(1, 4);
+
+        // Right: DictionaryBlock over RowBlock [match, other, null, match]
+        RowBlock rightInner = RowBlock.fromNotNullSuppressedFieldBlocks(
+                3,
+                Optional.of(new long[] {0b101}),
+                new Block[] {createStringsBlock("match", null, "other")});
+        Block rightOuter = DictionaryBlock.create(
+                4,
+                RowBlock.fromNotNullSuppressedFieldBlocks(3, Optional.of(new long[] {0b101}), new Block[] {rightInner}),
+                new int[] {0, 2, 1, 0});
+
+        LongArrayList addresses = new LongArrayList(new long[] {0, 1, 2, 3});
+        JoinFilterFunction filterFunction = factory.create(SESSION, addresses, List.of(new Page(leftOuter)));
+        Page rightPage = new Page(rightOuter);
+
+        assertThat(filterFunction.filter(0, 0, rightPage)).isTrue();
+        assertThat(filterFunction.filter(1, 1, rightPage)).isTrue();
+        assertThat(filterFunction.filter(0, 1, rightPage)).isFalse();
+        assertThat(filterFunction.filter(2, 2, rightPage)).isFalse();
+        assertThat(filterFunction.filter(3, 3, rightPage)).isFalse();
     }
 
     private static boolean filterWithThreshold(JoinFilterFunctionCompiler compiler, Map<Symbol, Integer> layout, long threshold)
