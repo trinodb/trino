@@ -144,7 +144,7 @@ public class TestDeltaLakeSplitManager
         List<AddFileEntry> addFileEntries = ImmutableList.of(addFileEntryOfSize(absoluteRawEncodedFilePath, fileSize));
         DeltaLakeConfig deltaLakeConfig = new DeltaLakeConfig()
                 .setMaxSplitSize(DataSize.ofBytes(5_000));
-        double minimumAssignedSplitWeight = deltaLakeConfig.getMinimumAssignedSplitWeight();
+        double minimumAssignedSplitWeight = deltaLakeConfig.getMinimumAssignedSplitWeight().toDouble();
 
         DeltaLakeSplitManager splitManager = setupSplitManager(addFileEntries, deltaLakeConfig);
         List<DeltaLakeSplit> splits = getSplits(splitManager, deltaLakeConfig);
@@ -166,7 +166,7 @@ public class TestDeltaLakeSplitManager
         List<AddFileEntry> addFileEntries = ImmutableList.of(addFileEntryOfSize(FILE_PATH, fileSize));
         DeltaLakeConfig deltaLakeConfig = new DeltaLakeConfig()
                 .setMaxSplitSize(DataSize.ofBytes(20_000));
-        double minimumAssignedSplitWeight = deltaLakeConfig.getMinimumAssignedSplitWeight();
+        double minimumAssignedSplitWeight = deltaLakeConfig.getMinimumAssignedSplitWeight().toDouble();
 
         DeltaLakeSplitManager splitManager = setupSplitManager(addFileEntries, deltaLakeConfig);
         List<DeltaLakeSplit> splits = getSplits(splitManager, deltaLakeConfig);
@@ -189,7 +189,7 @@ public class TestDeltaLakeSplitManager
         List<AddFileEntry> addFileEntries = ImmutableList.of(addFileEntryOfSize(FILE_PATH, firstFileSize), addFileEntryOfSize(FILE_PATH, secondFileSize));
         DeltaLakeConfig deltaLakeConfig = new DeltaLakeConfig()
                 .setMaxSplitSize(DataSize.ofBytes(10_000));
-        double minimumAssignedSplitWeight = deltaLakeConfig.getMinimumAssignedSplitWeight();
+        double minimumAssignedSplitWeight = deltaLakeConfig.getMinimumAssignedSplitWeight().toDouble();
 
         DeltaLakeSplitManager splitManager = setupSplitManager(addFileEntries, deltaLakeConfig);
 

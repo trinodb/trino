@@ -104,7 +104,7 @@ public class DeltaLakeSplitManager
         this.executor = requireNonNull(executor, "executor is null");
         this.maxSplitsPerSecond = config.getMaxSplitsPerSecond();
         this.maxOutstandingSplits = config.getMaxOutstandingSplits();
-        this.minimumAssignedSplitWeight = config.getMinimumAssignedSplitWeight();
+        this.minimumAssignedSplitWeight = config.getMinimumAssignedSplitWeight().toDouble();
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
         this.deltaLakeTransactionManager = requireNonNull(deltaLakeTransactionManager, "deltaLakeTransactionManager is null");
         this.splitAffinityProvider = requireNonNull(splitAffinityProvider, "splitAffinityProvider is null");
