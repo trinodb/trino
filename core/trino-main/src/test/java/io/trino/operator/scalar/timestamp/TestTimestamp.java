@@ -2466,16 +2466,16 @@ public class TestTimestamp
         assertThat(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807' AS TIMESTAMP(4))")).matches("TIMESTAMP '294247-01-10 04:00:54.7758'");
         assertThat(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807000000' AS TIMESTAMP(4))")).matches("TIMESTAMP '294247-01-10 04:00:54.7758'");
         assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807' AS TIMESTAMP(3))")::evaluate)
-                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
                 .hasMessage("Timestamp out of range");
         assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807000000' AS TIMESTAMP(3))")::evaluate)
-                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
                 .hasMessage("Timestamp out of range");
         assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807500000' AS TIMESTAMP(6))")::evaluate)
-                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
                 .hasMessage("Timestamp out of range");
         assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807999999' AS TIMESTAMP(9))")::evaluate)
-                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
                 .hasMessage("Timestamp out of range");
 
         assertThat(assertions.expression("format_datetime(TIMESTAMP '294247-01-10 04:00:54.775807', 'yyyy-MM-dd HH:mm:ss.SSS')")).isEqualTo("294247-01-10 04:00:54.776");
@@ -2485,13 +2485,13 @@ public class TestTimestamp
         assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807000000' AS TIMESTAMP(3) WITH TIME ZONE)")::evaluate)
                 .hasErrorCode(INVALID_CAST_ARGUMENT);
         assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807' AS TIMESTAMP(5) WITH TIME ZONE)")::evaluate)
-                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
                 .hasMessage("Timestamp out of range");
         assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807500000' AS TIMESTAMP(6) WITH TIME ZONE)")::evaluate)
-                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
                 .hasMessage("Timestamp out of range");
         assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807999999' AS TIMESTAMP(9) WITH TIME ZONE)")::evaluate)
-                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
                 .hasMessage("Timestamp out of range");
     }
 

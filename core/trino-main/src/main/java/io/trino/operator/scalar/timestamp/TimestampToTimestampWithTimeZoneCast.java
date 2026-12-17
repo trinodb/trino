@@ -26,7 +26,6 @@ import io.trino.spi.type.LongTimestampWithTimeZone;
 import org.joda.time.DateTimeZone;
 
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
-import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.OperatorType.CAST;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
@@ -82,7 +81,7 @@ public final class TimestampToTimestampWithTimeZoneCast
                 epochMicros = round(epochMicros, (int) (6 - targetPrecision));
             }
             catch (ArithmeticException e) {
-                throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp out of range", e);
+                throw new TrinoException(INVALID_CAST_ARGUMENT, "Timestamp out of range", e);
             }
         }
 
@@ -124,7 +123,7 @@ public final class TimestampToTimestampWithTimeZoneCast
             }
         }
         catch (ArithmeticException e) {
-            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp out of range", e);
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Timestamp out of range", e);
         }
 
         return toLong(session, epochMicros, picosOfMicro);
