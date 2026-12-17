@@ -103,6 +103,7 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.cache.CacheUtils.invalidateAllIf;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.filesystem.Locations.appendPath;
+import static io.trino.filesystem.Locations.isS3Tables;
 import static io.trino.metastore.Table.TABLE_COMMENT;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_CATALOG_ERROR;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_FILESYSTEM_ERROR;
@@ -561,11 +562,7 @@ public class TrinoRestCatalog
     public void unregisterTable(ConnectorSession session, SchemaTableName tableName)
     {
         try {
-            SessionContext sessionContext = convert(session);
-            TableIdentifier remoteTable = toRemoteTable(session, tableName, true);
-            if (!apiCallStats.measure("dropTable", () -> restSessionCatalog.dropTable(sessionContext, remoteTable))) {
-                throw new TableNotFoundException(tableName);
-            }
+            dropTableWithoutPurge(session, tableName);
         }
         catch (UnsupportedOperationException e) {
             throw unsupportedOperation(e);
@@ -588,8 +585,21 @@ public class TrinoRestCatalog
                 purgeBigLakeTable(session, schemaTableName);
             }
             else {
-                purgeTable(session, schemaTableName);
+                BaseTable table = loadTable(session, schemaTableName);
+                // S3 Tables requires purgeRequested=true even when garbage collection is disabled.
+                if (isGcEnabled(table.operations().current()) || isS3Tables(table.location())) {
+                    purgeTable(session, schemaTableName);
+                }
+                else {
+                    dropTableWithoutPurge(session, schemaTableName);
+                }
             }
+        }
+        catch (UnsupportedOperationException e) {
+            throw unsupportedOperation(e);
+        }
+        catch (RESTException e) {
+            throw new TrinoException(ICEBERG_CATALOG_ERROR, "Failed to drop table '%s'".formatted(schemaTableName.getTableName()), e);
         }
         finally {
             invalidateTableCache(schemaTableName);
@@ -627,20 +637,21 @@ public class TrinoRestCatalog
         }
     }
 
+    private void dropTableWithoutPurge(ConnectorSession session, SchemaTableName schemaTableName)
+    {
+        SessionContext sessionContext = convert(session);
+        TableIdentifier remoteTable = toRemoteTable(session, schemaTableName, true);
+        if (!apiCallStats.measure("dropTable", () -> restSessionCatalog.dropTable(sessionContext, remoteTable))) {
+            throw new TableNotFoundException(schemaTableName);
+        }
+    }
+
     private void purgeTable(ConnectorSession session, SchemaTableName schemaTableName)
     {
-        try {
-            SessionContext sessionContext = convert(session);
-            TableIdentifier remoteTable = toRemoteTable(session, schemaTableName, true);
-            if (!apiCallStats.measure("purgeTable", () -> restSessionCatalog.purgeTable(sessionContext, remoteTable))) {
-                throw new TrinoException(ICEBERG_CATALOG_ERROR, "Failed to drop table '%s'".formatted(schemaTableName));
-            }
-        }
-        catch (UnsupportedOperationException e) {
-            throw unsupportedOperation(e);
-        }
-        catch (RESTException e) {
-            throw new TrinoException(ICEBERG_CATALOG_ERROR, "Failed to drop table '%s'".formatted(schemaTableName.getTableName()), e);
+        SessionContext sessionContext = convert(session);
+        TableIdentifier remoteTable = toRemoteTable(session, schemaTableName, true);
+        if (!apiCallStats.measure("purgeTable", () -> restSessionCatalog.purgeTable(sessionContext, remoteTable))) {
+            throw new TableNotFoundException(schemaTableName);
         }
     }
 
@@ -691,6 +702,9 @@ public class TrinoRestCatalog
                                     "loadTable",
                                     () -> restSessionCatalog.loadTable(sessionContext, remoteIdentifier),
                                     NoSuchTableException.class);
+                        }
+                        catch (UnsupportedOperationException e) {
+                            throw unsupportedOperation(e);
                         }
                         catch (RESTException e) {
                             throw new TrinoException(ICEBERG_CATALOG_ERROR, "Failed to load table '%s'".formatted(schemaTableName.getTableName()), e);
