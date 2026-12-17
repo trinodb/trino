@@ -18,8 +18,9 @@ import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.DefunctConfig;
 import io.airlift.units.DataSize;
-import jakarta.validation.constraints.DecimalMax;
-import jakarta.validation.constraints.DecimalMin;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.MinRatio;
+import io.airlift.units.Ratio;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 
@@ -40,7 +41,7 @@ public class HudiConfig
     private boolean shouldUseParquetColumnNames = true;
     private boolean sizeBasedSplitWeightsEnabled = true;
     private DataSize standardSplitWeightSize = DataSize.of(128, MEGABYTE);
-    private double minimumAssignedSplitWeight = 0.05;
+    private Ratio minimumAssignedSplitWeight = Ratio.of(0.05);
     private int maxSplitsPerSecond = Integer.MAX_VALUE;
     private int maxOutstandingSplits = 1000;
     private int splitLoaderParallelism = 4;
@@ -111,15 +112,16 @@ public class HudiConfig
 
     @Config("hudi.minimum-assigned-split-weight")
     @ConfigDescription("Minimum weight that a split can be assigned when size based split weights are enabled.")
-    public HudiConfig setMinimumAssignedSplitWeight(double minimumAssignedSplitWeight)
+    public HudiConfig setMinimumAssignedSplitWeight(Ratio minimumAssignedSplitWeight)
     {
         this.minimumAssignedSplitWeight = minimumAssignedSplitWeight;
         return this;
     }
 
-    @DecimalMax("1")
-    @DecimalMin(value = "0", inclusive = false)
-    public double getMinimumAssignedSplitWeight()
+    @NotNull
+    @MinRatio(value = "0", inclusive = false)
+    @MaxRatio("1")
+    public Ratio getMinimumAssignedSplitWeight()
     {
         return minimumAssignedSplitWeight;
     }

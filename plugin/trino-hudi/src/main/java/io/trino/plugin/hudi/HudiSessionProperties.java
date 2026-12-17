@@ -113,7 +113,7 @@ public class HudiSessionProperties
                 doubleProperty(
                         MINIMUM_ASSIGNED_SPLIT_WEIGHT,
                         "Minimum assigned split weight when size-based split weights are enabled",
-                        hudiConfig.getMinimumAssignedSplitWeight(),
+                        hudiConfig.getMinimumAssignedSplitWeight().toDouble(),
                         value -> {
                             if (!Double.isFinite(value) || value <= 0 || value > 1) {
                                 throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be > 0 and <= 1.0: %s", MINIMUM_ASSIGNED_SPLIT_WEIGHT, value));
