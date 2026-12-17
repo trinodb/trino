@@ -19,6 +19,7 @@ import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryAssertions;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.sql.TestTable;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -45,18 +46,30 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 public class TestPostgreSqlRollbacks
         extends AbstractTestQueryFramework
 {
+    private final String schemaName = "test_rollbacks_" + randomNameSuffix();
     private TestingPostgreSqlServer postgreSqlServer;
 
     @Override
     protected QueryRunner createQueryRunner()
             throws Exception
     {
-        postgreSqlServer = closeAfterClass(new TestingPostgreSqlServer());
+        TestingPostgreSqlServer server = closeAfterClass(new TestingPostgreSqlServer());
+        server.execute("CREATE SCHEMA " + schemaName);
+        postgreSqlServer = server;
         DistributedQueryRunner queryRunner = PostgreSqlQueryRunner.builder(postgreSqlServer)
+                .amendSession(session -> session.setSchema(schemaName))
                 .build();
         queryRunner.installPlugin(new BlackHolePlugin());
         queryRunner.createCatalog("blackhole", "blackhole", Map.of());
         return queryRunner;
+    }
+
+    @AfterAll
+    public void dropSchema()
+    {
+        if (postgreSqlServer != null) {
+            postgreSqlServer.execute("DROP SCHEMA IF EXISTS " + schemaName + " CASCADE");
+        }
     }
 
     @AfterEach
@@ -142,7 +155,7 @@ public class TestPostgreSqlRollbacks
                         "(i bigint) WITH (split_count = 1, pages_per_split = 10, rows_per_page = 1, page_processing_delay = '10s')");
                 ExecutorService executor = newCachedThreadPool(daemonThreadsNamed("TestPostgreSqlRollbacks-testRollbackMerge-%s"))) {
             // setup
-            postgreSqlServer.execute("ALTER TABLE " + destinationTable.getName() + " ADD CONSTRAINT pk PRIMARY KEY (customer)");
+            postgreSqlServer.execute("ALTER TABLE %s.%s ADD CONSTRAINT pk PRIMARY KEY (customer)".formatted(schemaName, destinationTable.getName()));
             assertUpdate("INSERT INTO " + destinationTable.getName() + " (customer, purchases, address) VALUES ('Aaron', 11, 'Antioch'), ('Bill', 7, 'Buena')", 2);
 
             // Use completion service so that first failure is propagated
