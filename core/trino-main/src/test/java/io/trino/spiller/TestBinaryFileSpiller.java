@@ -15,6 +15,7 @@ package io.trino.spiller;
 
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slices;
+import io.airlift.units.Ratio;
 import io.trino.FeaturesConfig;
 import io.trino.RowPagesBuilder;
 import io.trino.execution.TaskManagerConfig;
@@ -78,7 +79,7 @@ public class TestBinaryFileSpiller
         spillerStats = new SpillerStats();
         FeaturesConfig featuresConfig = new FeaturesConfig();
         featuresConfig.setSpillerSpillPaths(ImmutableList.of(spillPath.getAbsolutePath()));
-        featuresConfig.setSpillMaxUsedSpaceThreshold(1.0);
+        featuresConfig.setSpillMaxUsedSpaceThreshold(Ratio.ONE);
         NodeSpillConfig nodeSpillConfig = new NodeSpillConfig();
         singleStreamSpillerFactory = new FileSingleStreamSpillerFactory(TESTING_BLOCK_ENCODING_SERDE, spillerStats, featuresConfig, nodeSpillConfig, new TaskManagerConfig());
         factory = new GenericSpillerFactory(singleStreamSpillerFactory);
