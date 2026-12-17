@@ -375,9 +375,13 @@
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
+                            <!-- Keep in sync with the test-fault-tolerant-hive and test-fault-tolerant-hive-adaptive profiles -->
                             <excludes>
                                 <exclude>**/io/trino/faulttolerant/delta/Test*.java</exclude>
-                                <exclude>**/io/trino/faulttolerant/hive/Test*.java</exclude>
+                                <exclude>**/io/trino/faulttolerant/hive/Test*RuntimeAdaptivePartitioning*.java</exclude>
+                                <exclude>**/io/trino/faulttolerant/hive/TestHiveFaultTolerantExecutionConnectorTest.java</exclude>
+                                <exclude>**/io/trino/faulttolerant/hive/TestHiveFaultTolerantExecutionCoordinatorExcludedTest.java</exclude>
+                                <exclude>**/io/trino/faulttolerant/hive/TestHiveFaultTolerantExecutionTest.java</exclude>
                                 <exclude>**/io/trino/faulttolerant/iceberg/Test*.java</exclude>
                             </excludes>
                         </configuration>
@@ -394,13 +398,12 @@
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
+                            <!-- Keep in sync with the default and test-fault-tolerant-hive-adaptive profiles -->
                             <includes>
-                                <include>**/io/trino/faulttolerant/hive/Test*.java</include>
+                                <include>**/io/trino/faulttolerant/hive/TestHiveFaultTolerantExecutionConnectorTest.java</include>
+                                <include>**/io/trino/faulttolerant/hive/TestHiveFaultTolerantExecutionCoordinatorExcludedTest.java</include>
+                                <include>**/io/trino/faulttolerant/hive/TestHiveFaultTolerantExecutionTest.java</include>
                             </includes>
-                            <!-- Keep in sync with the test-fault-tolerant-hive-adaptive profile -->
-                            <excludes combine.children="append">
-                                <exclude>**/io/trino/faulttolerant/hive/Test*RuntimeAdaptivePartitioning*.java</exclude>
-                            </excludes>
                             <systemPropertyVariables>
                                 <junit.jupiter.execution.parallel.enabled>true</junit.jupiter.execution.parallel.enabled>
                                 <junit.jupiter.execution.parallel.config.strategy>fixed</junit.jupiter.execution.parallel.config.strategy>
