@@ -169,7 +169,7 @@ public final class ChoicesSpecializedSqlScalarFunction
                     instanceFactory.isPresent());
             checkArgument(lambdaInterfaces.size() <= argumentConventions.size());
 
-            score = computeScore(invocationConvention);
+            score = computeScore(argumentConventions);
         }
 
         public MethodHandle getMethodHandle()
@@ -197,17 +197,17 @@ public final class ChoicesSpecializedSqlScalarFunction
             return score;
         }
 
-        private static int computeScore(InvocationConvention callingConvention)
+        static int computeScore(List<InvocationArgumentConvention> argumentConventions)
         {
             int score = 0;
-            for (InvocationArgumentConvention argument : callingConvention.getArgumentConventions()) {
-                switch (argument) {
-                    case NULL_FLAG -> score += 1;
-                    case BLOCK_POSITION_NOT_NULL, BLOCK_POSITION -> score += 1000;
-                    case VALUE_BLOCK_POSITION_NOT_NULL, VALUE_BLOCK_POSITION -> score += 2000;
-                    case IN_OUT -> score += 10_000;
-                    default -> {}
-                }
+            for (InvocationArgumentConvention argument : argumentConventions) {
+                score += switch (argument) {
+                    case NULL_FLAG -> 1;
+                    case BLOCK_POSITION_NOT_NULL, BLOCK_POSITION -> 1000;
+                    case VALUE_BLOCK_POSITION_NOT_NULL, VALUE_BLOCK_POSITION -> 2000;
+                    case IN_OUT -> 10_000;
+                    case NEVER_NULL, BOXED_NULLABLE, FLAT, FUNCTION -> 0;
+                };
             }
             return score;
         }

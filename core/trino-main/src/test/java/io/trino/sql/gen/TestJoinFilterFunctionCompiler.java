@@ -15,6 +15,8 @@ package io.trino.sql.gen;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.trino.metadata.InternalFunctionBundle;
+import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.join.JoinFilterFunction;
 import io.trino.spi.Page;
@@ -22,12 +24,19 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RowBlock;
+import io.trino.spi.function.ConstantArgument;
+import io.trino.spi.function.PartialEvaluation;
+import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.SqlType;
 import io.trino.spi.type.RowType;
+import io.trino.spi.type.StandardTypes;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
+import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.optimizer.IrExpressionOptimizer;
 import io.trino.sql.planner.Symbol;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import org.junit.jupiter.api.Test;
@@ -42,11 +51,14 @@ import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.sql.ir.TestingIr.comparison;
+import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static io.trino.testing.TestingSession.testSession;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertThatTrinoException;
 import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -269,6 +281,59 @@ public class TestJoinFilterFunctionCompiler
         assertThat(filterFunction.filter(3, 3, rightPage)).isFalse();
     }
 
+    @Test
+    public void testPartiallyEvaluatedFilterTemplateReuse()
+    {
+        TestingFunctionResolution functions = new TestingFunctionResolution(
+                InternalFunctionBundle.builder()
+                        .scalar(ConstantOffsetGreaterThan.class)
+                        .build());
+        IrExpressionOptimizer optimizer = IrExpressionOptimizer.newOptimizer(functions.getPlannerContext());
+        JoinFilterFunctionCompiler compiler = new JoinFilterFunctionCompiler(
+                functions.getPlannerContext().getFunctionManager(),
+                functions.getMetadata(),
+                functions.getPlannerContext().getTypeManager());
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                new Symbol(BIGINT, "left_col"), 0,
+                new Symbol(BIGINT, "right_col"), 1);
+
+        ResolvedFunction function = functions.resolveFunction("constant_offset_greater_than", fromTypes(BIGINT, BIGINT, BIGINT));
+        Expression first = new Call(function, List.of(new Reference(BIGINT, "left_col"), new Reference(BIGINT, "right_col"), new Constant(BIGINT, 3L)));
+        Expression second = new Call(function, List.of(new Reference(BIGINT, "left_col"), new Reference(BIGINT, "right_col"), new Constant(BIGINT, 8L)));
+        Expression optimizedFirst = optimizer.process(first, testSession(), emptySymbolAllocator(), ImmutableMap.of()).orElseThrow();
+        Expression optimizedSecond = optimizer.process(second, testSession(), emptySymbolAllocator(), ImmutableMap.of()).orElseThrow();
+        assertThat(optimizedFirst).isInstanceOfSatisfying(Call.class, call ->
+                assertThat(call.function().partialApplication().orElseThrow().boundArguments().keySet()).containsExactly(2));
+
+        // 10 > 3 + 3 → true; 10 > 3 + 8 → false
+        assertThat(evaluateJoinFilter(compiler, optimizedFirst, layout)).isTrue();
+        assertThat(evaluateJoinFilter(compiler, optimizedSecond, layout)).isFalse();
+
+        assertThat(compiler.getJoinFilterTemplateCache().getRequestCount()).isEqualTo(2);
+        assertThat(compiler.getJoinFilterTemplateCache().size()).isEqualTo(1);
+        assertThat(compiler.getJoinFilterTemplateCache().getHitRate()).isEqualTo(0.5);
+    }
+
+    @ScalarFunction("constant_offset_greater_than")
+    public static final class ConstantOffsetGreaterThan
+    {
+        @SqlType(StandardTypes.BOOLEAN)
+        public static boolean apply(@SqlType(StandardTypes.BIGINT) long left, @SqlType(StandardTypes.BIGINT) long right, @SqlType(StandardTypes.BIGINT) long offset)
+        {
+            return left > right + offset;
+        }
+
+        @PartialEvaluation
+        public record ConstantOffset(@ConstantArgument(2) long offset)
+        {
+            @SqlType(StandardTypes.BOOLEAN)
+            public boolean apply(@SqlType(StandardTypes.BIGINT) long left, @SqlType(StandardTypes.BIGINT) long right)
+            {
+                return left > right + offset;
+            }
+        }
+    }
+
     private static boolean filterWithThreshold(JoinFilterFunctionCompiler compiler, Map<Symbol, Integer> layout, long threshold)
     {
         // left_col > threshold + right_col
@@ -279,13 +344,16 @@ public class TestJoinFilterFunctionCompiler
                         FUNCTION_RESOLUTION.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT)),
                         new Constant(BIGINT, threshold),
                         new Reference(BIGINT, "right_col")));
-        JoinFilterFunctionFactory factory = compiler.compileJoinFilterFunction(filter, layout, 1, SQL_STANDARD);
+        return evaluateJoinFilter(compiler, filter, layout);
+    }
 
+    private static boolean evaluateJoinFilter(JoinFilterFunctionCompiler compiler, Expression filter, Map<Symbol, Integer> layout)
+    {
+        JoinFilterFunctionFactory factory = compiler.compileJoinFilterFunction(filter, layout, 1, SQL_STANDARD);
         Page leftPage = createLongBlockPage(10);
         Page rightPage = createLongBlockPage(3);
         LongArrayList addresses = new LongArrayList(new long[] {0});
-        JoinFilterFunction filterFunction = factory.create(SESSION, addresses, List.of(leftPage));
-        return filterFunction.filter(0, 0, rightPage);
+        return factory.create(SESSION, addresses, List.of(leftPage)).filter(0, 0, rightPage);
     }
 
     private static Page createLongBlockPage(long... values)
