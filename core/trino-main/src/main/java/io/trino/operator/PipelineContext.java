@@ -32,6 +32,7 @@ import io.trino.spi.metrics.Metrics;
 import java.time.Instant;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map.Entry;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -106,7 +107,7 @@ public class PipelineContext
     private final AtomicLong inlinedPositions = new AtomicLong();
     private final AtomicLong inlinedSize = new AtomicLong();
 
-    private final ConcurrentMap<Integer, OperatorStats> operatorSummaries = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Integer, OperatorStatsSummary> operatorSummaries = new ConcurrentHashMap<>();
     // pre-merged metrics which are shared among instances of given operator within pipeline
     private final ConcurrentMap<Integer, Metrics> pipelineOperatorMetrics = new ConcurrentHashMap<>();
 
@@ -201,48 +202,74 @@ public class PipelineContext
         // always update last execution end time
         lastExecutionEndTime.set(Instant.now());
 
-        DriverStats driverStats = driverContext.getDriverStats();
-
         completedDrivers.getAndIncrement();
         if (partitioned) {
-            completedSplitsWeight.addAndGet(driverContext.getSplitWeight());
+            addIfNonZero(completedSplitsWeight, driverContext.getSplitWeight());
         }
 
-        spilledDataSize.getAndAdd(driverStats.getSpilledDataSize().toBytes());
+        queuedTime.add(driverContext.getQueuedTimeNanos());
+        elapsedTime.add(driverContext.getElapsedTimeNanos());
 
-        queuedTime.add(driverStats.getQueuedTime().roundTo(NANOSECONDS));
-        elapsedTime.add(driverStats.getElapsedTime().roundTo(NANOSECONDS));
+        addIfNonZero(totalScheduledTime, driverContext.getTotalScheduledTimeNanos());
+        addIfNonZero(totalCpuTime, driverContext.getTotalCpuTimeNanos());
+        addIfNonZero(totalBlockedTime, driverContext.getTotalBlockedTimeNanos());
 
-        totalScheduledTime.getAndAdd(driverStats.getTotalScheduledTime().roundTo(NANOSECONDS));
-        totalCpuTime.getAndAdd(driverStats.getTotalCpuTime().roundTo(NANOSECONDS));
+        List<OperatorContext> operators = driverContext.getOperatorContextsView();
+        if (!operators.isEmpty()) {
+            int lastIndex = operators.size() - 1;
+            OperatorContext inputOperator = operators.getFirst();
+            long inputBlockedWallNanos = inputOperator.getBlockedWallNanos();
+            addIfNonZero(physicalInputDataSize, inputOperator.getPhysicalInputDataSize());
+            addIfNonZero(physicalInputPositions, inputOperator.getPhysicalInputPositions());
+            addIfNonZero(physicalInputReadTime, inputOperator.getPhysicalInputReadTimeNanos());
 
-        totalBlockedTime.getAndAdd(driverStats.getTotalBlockedTime().roundTo(NANOSECONDS));
+            addIfNonZero(internalNetworkInputDataSize, inputOperator.getInternalNetworkInputDataSize());
+            addIfNonZero(internalNetworkInputPositions, inputOperator.getInternalNetworkPositions());
 
-        // merge the operator stats into the operator summary
-        List<OperatorStats> operators = driverStats.getOperatorStats();
-        for (OperatorStats operator : operators) {
-            Metrics pipelineLevelMetrics = pipelineOperatorMetrics.getOrDefault(operator.getOperatorId(), Metrics.EMPTY);
-            operatorSummaries.merge(operator.getOperatorId(), operator, (first, second) -> first.addFillingPipelineMetrics(second, pipelineLevelMetrics));
+            addIfNonZero(processedInputDataSize, inputOperator.getInputDataSize());
+            addIfNonZero(processedInputPositions, inputOperator.getInputPositions());
+            addIfNonZero(inputBlockedTime, inputBlockedWallNanos);
+
+            OperatorContext outputOperator = operators.getLast();
+            long outputBlockedWallNanos = lastIndex == 0 ? inputBlockedWallNanos : outputOperator.getBlockedWallNanos();
+            addIfNonZero(outputDataSize, outputOperator.getOutputDataSize());
+            addIfNonZero(outputPositions, outputOperator.getOutputPositions());
+            addIfNonZero(outputBlockedTime, outputBlockedWallNanos);
+
+            int stageId = taskContext.getTaskId().stageId().id();
+            long spilledBytes = 0;
+            long writtenBytes = 0;
+            for (int i = 0; i < operators.size(); i++) {
+                OperatorContext operator = operators.get(i);
+                spilledBytes += operator.getSpilledBytes();
+                writtenBytes += operator.getPhysicalWrittenDataSize();
+                long blockedWallNanos;
+                if (i == 0) {
+                    blockedWallNanos = inputBlockedWallNanos;
+                }
+                else if (i == lastIndex) {
+                    blockedWallNanos = outputBlockedWallNanos;
+                }
+                else {
+                    blockedWallNanos = operator.getBlockedWallNanos();
+                }
+                int operatorId = operator.getOperatorId();
+                OperatorStatsSummary summary = operatorSummaries.get(operatorId);
+                if (summary == null) {
+                    summary = operatorSummaries.computeIfAbsent(operatorId, _ -> operator.createStatsSummary(stageId, pipelineId));
+                }
+                operator.addStatsTo(summary, blockedWallNanos);
+            }
+            addIfNonZero(spilledDataSize, spilledBytes);
+            addIfNonZero(physicalWrittenDataSize, writtenBytes);
         }
+    }
 
-        physicalInputDataSize.getAndAdd(driverStats.getPhysicalInputDataSize().toBytes());
-        physicalInputPositions.getAndAdd(driverStats.getPhysicalInputPositions());
-        physicalInputReadTime.getAndAdd(driverStats.getPhysicalInputReadTime().roundTo(NANOSECONDS));
-
-        internalNetworkInputDataSize.getAndAdd(driverStats.getInternalNetworkInputDataSize().toBytes());
-        internalNetworkInputPositions.getAndAdd(driverStats.getInternalNetworkInputPositions());
-
-        processedInputDataSize.getAndAdd(driverStats.getProcessedInputDataSize().toBytes());
-        processedInputPositions.getAndAdd(driverStats.getProcessedInputPositions());
-
-        inputBlockedTime.getAndAdd(driverStats.getInputBlockedTime().roundTo(NANOSECONDS));
-
-        outputDataSize.getAndAdd(driverStats.getOutputDataSize().toBytes());
-        outputPositions.getAndAdd(driverStats.getOutputPositions());
-
-        outputBlockedTime.getAndAdd(driverStats.getOutputBlockedTime().roundTo(NANOSECONDS));
-
-        physicalWrittenDataSize.getAndAdd(driverStats.getPhysicalWrittenDataSize().toBytes());
+    private static void addIfNonZero(AtomicLong counter, long value)
+    {
+        if (value != 0) {
+            counter.getAndAdd(value);
+        }
     }
 
     public void start()
@@ -419,7 +446,15 @@ public class PipelineContext
         boolean hasUnfinishedDrivers = false;
         boolean unfinishedDriversFullyBlocked = true;
 
-        TreeMap<Integer, OperatorStats> operatorSummaries = new TreeMap<>(this.operatorSummaries);
+        TreeMap<Integer, OperatorStats> operatorSummaries = new TreeMap<>();
+        for (Entry<Integer, OperatorStatsSummary> entry : this.operatorSummaries.entrySet()) {
+            int operatorId = entry.getKey();
+            Metrics pipelineLevelMetrics = pipelineOperatorMetrics.getOrDefault(operatorId, Metrics.EMPTY);
+            OperatorStats summary = entry.getValue().build(pipelineLevelMetrics);
+            if (summary != null) {
+                operatorSummaries.put(operatorId, summary);
+            }
+        }
         // Expect the same number of operators as existing summaries, with one operator per driver context in the resulting multimap
         ListMultimap<Integer, OperatorStats> runningOperators = ArrayListMultimap.create(operatorSummaries.size(), driverContexts.size());
         ImmutableList.Builder<DriverStats> drivers = ImmutableList.builderWithExpectedSize(driverContexts.size());
