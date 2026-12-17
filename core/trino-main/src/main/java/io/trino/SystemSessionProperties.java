@@ -973,7 +973,7 @@ public final class SystemSessionProperties
                 doubleProperty(
                         FAULT_TOLERANT_EXECUTION_TASK_MEMORY_ESTIMATION_QUANTILE,
                         "What quantile of memory usage of completed tasks to look at when estimating memory usage for upcoming tasks",
-                        memoryManagerConfig.getFaultTolerantExecutionTaskMemoryEstimationQuantile(),
+                        memoryManagerConfig.getFaultTolerantExecutionTaskMemoryEstimationQuantile().toDouble(),
                         value -> validateDoubleRange(value, FAULT_TOLERANT_EXECUTION_TASK_MEMORY_ESTIMATION_QUANTILE, 0.0, 1.0),
                         true),
                 integerProperty(
