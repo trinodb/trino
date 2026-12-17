@@ -17,6 +17,7 @@ import io.trino.Session;
 import io.trino.cost.CachingTableStatsProvider;
 import io.trino.cost.CostCalculator;
 import io.trino.cost.StatsCalculator;
+import io.trino.execution.EnforcedFilterColumnsChecker;
 import io.trino.execution.querystats.PlanOptimizersStatsCollector;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.spi.NodeVersion;
@@ -74,6 +75,7 @@ public class QueryExplainer
     private final StatsCalculator statsCalculator;
     private final CostCalculator costCalculator;
     private final NodeVersion version;
+    private final EnforcedFilterColumnsChecker enforcedFilterColumnsChecker;
 
     QueryExplainer(
             PlanOptimizersFactory planOptimizersFactory,
@@ -82,7 +84,8 @@ public class QueryExplainer
             AnalyzerFactory analyzerFactory,
             StatsCalculator statsCalculator,
             CostCalculator costCalculator,
-            NodeVersion version)
+            NodeVersion version,
+            EnforcedFilterColumnsChecker enforcedFilterColumnsChecker)
     {
         this.planOptimizers = requireNonNull(planOptimizersFactory.getPlanOptimizers(), "planOptimizers is null");
         this.planFragmenter = requireNonNull(planFragmenter, "planFragmenter is null");
@@ -91,6 +94,7 @@ public class QueryExplainer
         this.statsCalculator = requireNonNull(statsCalculator, "statsCalculator is null");
         this.costCalculator = requireNonNull(costCalculator, "costCalculator is null");
         this.version = requireNonNull(version, "version is null");
+        this.enforcedFilterColumnsChecker = requireNonNull(enforcedFilterColumnsChecker, "enforcedFilterColumnsChecker is null");
     }
 
     public void validate(Session session, Statement statement, List<Expression> parameters, WarningCollector warningCollector, PlanOptimizersStatsCollector planOptimizersStatsCollector)
@@ -211,7 +215,9 @@ public class QueryExplainer
                 warningCollector,
                 planOptimizersStatsCollector,
                 new CachingTableStatsProvider(plannerContext.getMetadata(), session, () -> false));
-        return logicalPlanner.plan(analysis, OPTIMIZED_AND_VALIDATED, true);
+        Plan plan = logicalPlanner.plan(analysis, OPTIMIZED_AND_VALIDATED, true);
+        enforcedFilterColumnsChecker.validate(analysis, plan.getRoot(), session, plannerContext);
+        return plan;
     }
 
     private Analysis analyze(Session session, Statement statement, List<Expression> parameters, WarningCollector warningCollector, PlanOptimizersStatsCollector planOptimizersStatsCollector)
