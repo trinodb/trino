@@ -49,7 +49,7 @@ public final class JdbcJoinPushdownSessionProperties
                 .add(doubleProperty(
                         JOIN_PUSHDOWN_AUTOMATIC_MAX_JOIN_TO_TABLES_RATIO,
                         "If estimated join output size is greater than or equal to ratio * sum of table sizes, then join pushdown will not be performed",
-                        joinPushdownConfig.getJoinPushdownAutomaticMaxJoinToTablesRatio(),
+                        joinPushdownConfig.getJoinPushdownAutomaticMaxJoinToTablesRatio().toDouble(),
                         false))
                 .add(dataSizeProperty(
                         JOIN_PUSHDOWN_AUTOMATIC_MAX_TABLE_SIZE,

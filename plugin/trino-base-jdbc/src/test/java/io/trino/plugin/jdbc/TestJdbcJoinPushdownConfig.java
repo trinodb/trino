@@ -16,6 +16,7 @@ package io.trino.plugin.jdbc;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.configuration.testing.ConfigAssertions;
 import io.airlift.units.DataSize;
+import io.airlift.units.Ratio;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
@@ -32,7 +33,7 @@ public class TestJdbcJoinPushdownConfig
         ConfigAssertions.assertRecordedDefaults(ConfigAssertions.recordDefaults(JdbcJoinPushdownConfig.class)
                 .setJoinPushdownStrategy(AUTOMATIC)
                 .setJoinPushdownAutomaticMaxTableSize(null)
-                .setJoinPushdownAutomaticMaxJoinToTablesRatio(1.25));
+                .setJoinPushdownAutomaticMaxJoinToTablesRatio(Ratio.of(1.25)));
     }
 
     @Test
@@ -47,7 +48,7 @@ public class TestJdbcJoinPushdownConfig
         JdbcJoinPushdownConfig expected = new JdbcJoinPushdownConfig()
                 .setJoinPushdownStrategy(EAGER)
                 .setJoinPushdownAutomaticMaxTableSize(DataSize.valueOf("10MB"))
-                .setJoinPushdownAutomaticMaxJoinToTablesRatio(2.0);
+                .setJoinPushdownAutomaticMaxJoinToTablesRatio(Ratio.of(2.0));
 
         assertFullMapping(properties, expected);
     }

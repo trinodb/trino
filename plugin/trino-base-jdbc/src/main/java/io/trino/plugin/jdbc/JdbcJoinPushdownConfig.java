@@ -16,6 +16,8 @@ package io.trino.plugin.jdbc;
 import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
 import io.airlift.units.DataSize;
+import io.airlift.units.Ratio;
+import jakarta.validation.constraints.NotNull;
 
 import java.util.Optional;
 
@@ -25,7 +27,7 @@ public class JdbcJoinPushdownConfig
     private Optional<DataSize> joinPushdownAutomaticMaxTableSize = Optional.empty();
     // Normally we would put 1.0 as a default value here to only allow joins which do not expand data to be pushed down.
     // We use 1.25 to adjust for the fact that NDV estimations sometimes are off and joins which should be pushed down are not.
-    private double joinPushdownAutomaticMaxJoinToTablesRatio = 1.25;
+    private Ratio joinPushdownAutomaticMaxJoinToTablesRatio = Ratio.of(1.25);
 
     public JoinPushdownStrategy getJoinPushdownStrategy()
     {
@@ -52,14 +54,15 @@ public class JdbcJoinPushdownConfig
         return this;
     }
 
-    public double getJoinPushdownAutomaticMaxJoinToTablesRatio()
+    @NotNull
+    public Ratio getJoinPushdownAutomaticMaxJoinToTablesRatio()
     {
         return joinPushdownAutomaticMaxJoinToTablesRatio;
     }
 
     @Config("experimental.join-pushdown.automatic.max-join-to-tables-ratio")
     @ConfigDescription("If estimated join output size is greater than or equal to ratio * sum of table sizes, then join pushdown will not be performed")
-    public JdbcJoinPushdownConfig setJoinPushdownAutomaticMaxJoinToTablesRatio(double joinPushdownAutomaticMaxJoinToTablesRatio)
+    public JdbcJoinPushdownConfig setJoinPushdownAutomaticMaxJoinToTablesRatio(Ratio joinPushdownAutomaticMaxJoinToTablesRatio)
     {
         this.joinPushdownAutomaticMaxJoinToTablesRatio = joinPushdownAutomaticMaxJoinToTablesRatio;
         return this;
