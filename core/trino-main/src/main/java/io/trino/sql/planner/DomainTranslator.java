@@ -16,6 +16,7 @@ package io.trino.sql.planner;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.ByteSet;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.Session;
@@ -121,6 +122,8 @@ import static java.util.Objects.requireNonNull;
 
 public final class DomainTranslator
 {
+    private static final ByteSet BYTES_BELOW_SPACE = ByteSet.range(0, ' ' - 1);
+
     private final Metadata metadata;
 
     public DomainTranslator(Metadata metadata)
@@ -715,12 +718,10 @@ public final class DomainTranslator
             // Both coercions are declared neverFails
             Slice bound = (Slice) functionInvoker.invoke(varcharToChar, session.toConnectorSession(), constant);
             Slice boundAsVarchar = (Slice) functionInvoker.invoke(charToVarchar, session.toConnectorSession(), bound);
-            for (int i = 0; i < bound.length(); i++) {
-                if (Byte.toUnsignedInt(bound.getByte(i)) < ' ') {
-                    // Char comparison pads with spaces, so a character below the space makes a value sort before its
-                    // own prefix as a char and after it as a varchar. Such a bound is not usable.
-                    return Optional.empty();
-                }
+            if (bound.indexOfAnyByte(BYTES_BELOW_SPACE) >= 0) {
+                // Char comparison pads with spaces, so a character below the space makes a value sort before its
+                // own prefix as a char and after it as a varchar. Such a bound is not usable.
+                return Optional.empty();
             }
 
             // The bound is the char value the constant is rounded down to; it satisfies the comparison exactly when
