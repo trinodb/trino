@@ -572,7 +572,7 @@ public final class HiveSessionProperties
                 doubleProperty(
                         MINIMUM_ASSIGNED_SPLIT_WEIGHT,
                         "Minimum assigned split weight when size based split weighting is enabled",
-                        hiveConfig.getMinimumAssignedSplitWeight(),
+                        hiveConfig.getMinimumAssignedSplitWeight().toDouble(),
                         value -> {
                             if (!Double.isFinite(value) || value <= 0 || value > 1) {
                                 throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be > 0 and <= 1.0: %s", MINIMUM_ASSIGNED_SPLIT_WEIGHT, value));

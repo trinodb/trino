@@ -22,12 +22,13 @@ import io.airlift.configuration.LegacyConfig;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.airlift.units.MaxDataSize;
+import io.airlift.units.MaxRatio;
 import io.airlift.units.MinDataSize;
+import io.airlift.units.MinRatio;
+import io.airlift.units.Ratio;
 import io.trino.plugin.hive.HiveSessionProperties.InsertExistingPartitionsBehavior;
 import jakarta.annotation.Nullable;
 import jakarta.validation.constraints.AssertTrue;
-import jakarta.validation.constraints.DecimalMax;
-import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import org.joda.time.DateTimeZone;
@@ -171,7 +172,7 @@ public class HiveConfig
     private DataSize idleWriterMinFileSize = DataSize.of(16, MEGABYTE);
 
     private boolean sizeBasedSplitWeightsEnabled = true;
-    private double minimumAssignedSplitWeight = 0.05;
+    private Ratio minimumAssignedSplitWeight = Ratio.of(0.05);
     private boolean autoPurge;
 
     private boolean partitionProjectionEnabled = true;
@@ -1187,15 +1188,16 @@ public class HiveConfig
 
     @Config("hive.minimum-assigned-split-weight")
     @ConfigDescription("Minimum weight that a split can be assigned when size based split weights are enabled")
-    public HiveConfig setMinimumAssignedSplitWeight(double minimumAssignedSplitWeight)
+    public HiveConfig setMinimumAssignedSplitWeight(Ratio minimumAssignedSplitWeight)
     {
         this.minimumAssignedSplitWeight = minimumAssignedSplitWeight;
         return this;
     }
 
-    @DecimalMax("1")
-    @DecimalMin(value = "0", inclusive = false)
-    public double getMinimumAssignedSplitWeight()
+    @NotNull
+    @MinRatio(value = "0", inclusive = false)
+    @MaxRatio("1")
+    public Ratio getMinimumAssignedSplitWeight()
     {
         return minimumAssignedSplitWeight;
     }

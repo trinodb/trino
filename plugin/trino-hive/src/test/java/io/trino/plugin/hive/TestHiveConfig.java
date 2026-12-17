@@ -18,6 +18,9 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
 import io.airlift.units.DataSize.Unit;
 import io.airlift.units.Duration;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.MinRatio;
+import io.airlift.units.Ratio;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -29,6 +32,8 @@ import java.util.concurrent.TimeUnit;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.plugin.hive.HiveSessionProperties.InsertExistingPartitionsBehavior.APPEND;
@@ -113,7 +118,7 @@ public class TestHiveConfig
                 .setTimestampPrecision(HiveTimestampPrecision.DEFAULT_PRECISION)
                 .setIcebergCatalogName(null)
                 .setSizeBasedSplitWeightsEnabled(true)
-                .setMinimumAssignedSplitWeight(0.05)
+                .setMinimumAssignedSplitWeight(Ratio.of(0.05))
                 .setDeltaLakeCatalogName(null)
                 .setHudiCatalogName(null)
                 .setAutoPurge(false)
@@ -289,7 +294,7 @@ public class TestHiveConfig
                 .setTimestampPrecision(HiveTimestampPrecision.NANOSECONDS)
                 .setIcebergCatalogName("iceberg")
                 .setSizeBasedSplitWeightsEnabled(false)
-                .setMinimumAssignedSplitWeight(1.0)
+                .setMinimumAssignedSplitWeight(Ratio.ONE)
                 .setDeltaLakeCatalogName("delta")
                 .setHudiCatalogName("hudi")
                 .setAutoPurge(true)
@@ -302,5 +307,21 @@ public class TestHiveConfig
                 .setProtobufDescriptorsCacheRefreshInterval(new Duration(10, TimeUnit.SECONDS));
 
         assertFullMapping(properties, expected);
+    }
+
+    @Test
+    public void testMinimumAssignedSplitWeightValidation()
+    {
+        assertValidates(new HiveConfig().setMinimumAssignedSplitWeight(Ratio.ONE));
+        assertFailsValidation(
+                new HiveConfig().setMinimumAssignedSplitWeight(Ratio.ZERO),
+                "minimumAssignedSplitWeight",
+                "must be greater than 0",
+                MinRatio.class);
+        assertFailsValidation(
+                new HiveConfig().setMinimumAssignedSplitWeight(Ratio.of(1.1)),
+                "minimumAssignedSplitWeight",
+                "must be less than or equal to 1",
+                MaxRatio.class);
     }
 }
