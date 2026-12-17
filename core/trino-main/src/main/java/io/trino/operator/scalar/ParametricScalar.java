@@ -14,14 +14,15 @@
 package io.trino.operator.scalar;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import io.trino.metadata.FunctionBinding;
 import io.trino.metadata.SignatureBinder;
 import io.trino.metadata.SqlScalarFunction;
 import io.trino.operator.ParametricImplementationsGroup;
-import io.trino.operator.annotations.ImplementationDependency;
 import io.trino.operator.scalar.annotations.ColumnarScalarParser.Implementations;
 import io.trino.operator.scalar.annotations.ParametricScalarImplementation;
-import io.trino.operator.scalar.annotations.ParametricScalarImplementation.ParametricScalarImplementationChoice;
+import io.trino.operator.scalar.annotations.ParametricScalarPartialEvaluation;
+import io.trino.operator.scalar.annotations.ParametricScalarPartialEvaluation.ParametricPartialEvaluator;
 import io.trino.spi.TrinoException;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.ColumnarScalarFunction;
@@ -32,7 +33,7 @@ import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.FunctionNullability;
 import io.trino.spi.function.Signature;
 
-import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
 
 import static io.trino.spi.StandardErrorCode.AMBIGUOUS_FUNCTION_IMPLEMENTATION;
@@ -49,17 +50,29 @@ public class ParametricScalar
 {
     private final ParametricImplementationsGroup<ParametricScalarImplementation> implementations;
     private final Optional<Implementations> columnarImplementations;
+    private final List<ParametricPartialEvaluator> partialEvaluators;
+    private final List<ParametricScalarPartialEvaluation> partialEvaluations;
 
     public ParametricScalar(
             Signature signature,
             ScalarHeader details,
             ParametricImplementationsGroup<ParametricScalarImplementation> implementations,
             Optional<Implementations> columnarImplementations,
+            List<ParametricPartialEvaluator> partialEvaluators,
+            List<ParametricScalarPartialEvaluation> partialEvaluations,
             boolean deprecated)
     {
         super(createFunctionMetadata(signature, details, deprecated, implementations.getFunctionNullability()));
         this.implementations = requireNonNull(implementations);
         this.columnarImplementations = requireNonNull(columnarImplementations, "columnarImplementations is null");
+        this.partialEvaluators = ImmutableList.copyOf(requireNonNull(partialEvaluators, "partialEvaluators is null"));
+        this.partialEvaluations = ImmutableList.copyOf(requireNonNull(partialEvaluations, "partialEvaluations is null"));
+    }
+
+    @Override
+    public boolean supportsPartialEvaluation()
+    {
+        return !partialEvaluations.isEmpty() || !partialEvaluators.isEmpty();
     }
 
     private static FunctionMetadata createFunctionMetadata(Signature signature, ScalarHeader details, boolean deprecated, FunctionNullability functionNullability)
@@ -110,27 +123,12 @@ public class ParametricScalar
     public FunctionDependencyDeclaration getFunctionDependencies()
     {
         FunctionDependencyDeclarationBuilder builder = FunctionDependencyDeclaration.builder();
-        declareDependencies(builder, implementations.getExactImplementations().values());
-        declareDependencies(builder, implementations.getSpecializedImplementations());
-        declareDependencies(builder, implementations.getGenericImplementations());
+        ParametricScalarImplementation.declareDependencies(builder, implementations);
         columnarImplementations.ifPresent(implementations -> implementations.declareDependencies(builder));
-        return builder.build();
-    }
-
-    private static void declareDependencies(
-            FunctionDependencyDeclarationBuilder builder,
-            Collection<ParametricScalarImplementation> implementations)
-    {
-        for (ParametricScalarImplementation implementation : implementations) {
-            for (ParametricScalarImplementationChoice choice : implementation.getChoices()) {
-                for (ImplementationDependency dependency : choice.getDependencies()) {
-                    dependency.declareDependencies(builder);
-                }
-                for (ImplementationDependency dependency : choice.getConstructorDependencies()) {
-                    dependency.declareDependencies(builder);
-                }
-            }
+        for (ParametricScalarPartialEvaluation partialEvaluation : partialEvaluations) {
+            partialEvaluation.declareDependencies(builder);
         }
+        return builder.build();
     }
 
     @Override
@@ -149,7 +147,7 @@ public class ParametricScalar
                 throw new TrinoException(FUNCTION_IMPLEMENTATION_ERROR, "Expected implementation %s(%s):%s but java types do not match".formatted(
                         boundSignature.getName(), expectedTypes, boundSignature.getReturnType().getJavaType().getSimpleName()));
             }
-            return scalarFunctionImplementation.get();
+            return withPartialEvaluations(scalarFunctionImplementation.get(), functionBinding, functionDependencies);
         }
 
         SpecializedSqlScalarFunction selectedImplementation = null;
@@ -161,7 +159,7 @@ public class ParametricScalar
             }
         }
         if (selectedImplementation != null) {
-            return selectedImplementation;
+            return withPartialEvaluations(selectedImplementation, functionBinding, functionDependencies);
         }
         for (ParametricScalarImplementation implementation : implementations.getGenericImplementations()) {
             Optional<SpecializedSqlScalarFunction> scalarFunctionImplementation = implementation.specialize(functionBinding, functionDependencies);
@@ -171,7 +169,7 @@ public class ParametricScalar
             }
         }
         if (selectedImplementation != null) {
-            return selectedImplementation;
+            return withPartialEvaluations(selectedImplementation, functionBinding, functionDependencies);
         }
 
         throw new TrinoException(FUNCTION_IMPLEMENTATION_MISSING, format("Unsupported binding %s for signature %s", boundSignature, getFunctionMetadata().getSignature()));
@@ -181,5 +179,24 @@ public class ParametricScalar
     public Optional<ColumnarScalarFunction> getColumnarScalarFunction(BoundSignature boundSignature, FunctionDependencies functionDependencies)
     {
         return columnarImplementations.flatMap(implementations -> implementations.specialize(boundSignature, functionDependencies));
+    }
+
+    private SpecializedSqlScalarFunction withPartialEvaluations(
+            SpecializedSqlScalarFunction rowImplementation,
+            FunctionBinding functionBinding,
+            FunctionDependencies functionDependencies)
+    {
+        if (partialEvaluators.isEmpty() && partialEvaluations.isEmpty()) {
+            return rowImplementation;
+        }
+        return new PartiallyEvaluatedSqlScalarFunction(
+                rowImplementation,
+                partialEvaluators.stream()
+                        .map(evaluator -> evaluator.specialize(functionBinding.getBoundSignature()))
+                        .toList(),
+                partialEvaluations.stream()
+                        .map(partialEvaluation -> partialEvaluation.specialize(functionBinding, functionDependencies))
+                        .flatMap(Optional::stream)
+                        .toList());
     }
 }
