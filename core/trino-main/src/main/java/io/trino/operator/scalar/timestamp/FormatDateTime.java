@@ -13,6 +13,7 @@
  */
 package io.trino.operator.scalar.timestamp;
 
+import io.airlift.slice.ByteSet;
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
@@ -35,6 +36,8 @@ import static io.trino.spi.type.Timestamps.roundDiv;
 @ScalarFunction("format_datetime")
 public final class FormatDateTime
 {
+    private static final ByteSet ZONE_OR_QUOTE = ByteSet.of((byte) 'z', (byte) 'Z', (byte) '\'');
+
     private FormatDateTime() {}
 
     @LiteralParameters({"x", "p"})
@@ -74,26 +77,22 @@ public final class FormatDateTime
      */
     private static boolean datetimeFormatSpecifiesZone(Slice formatString)
     {
-        boolean quoted = false;
-        for (char c : formatString.toStringUtf8().toCharArray()) {
-            if (quoted) {
-                if (c == '\'') {
-                    quoted = false;
-                }
-                continue;
+        int index = 0;
+        while (true) {
+            index = formatString.indexOfAnyByte(ZONE_OR_QUOTE, index);
+            if (index < 0) {
+                return false;
             }
-
-            switch (c) {
-                case 'z', 'Z' -> {
-                    return true;
-                }
-                case '\'' -> {
-                    // '' (two apostrophes) in a pattern denote single apostrophe and here we interpret this as "start quote" + "end quote".
-                    // This has no impact on method's result value.
-                    quoted = true;
-                }
+            if (formatString.getByte(index) != '\'') {
+                return true;
             }
+            // '' (two apostrophes) in a pattern denote single apostrophe and here we interpret this as "start quote" + "end quote".
+            // This has no impact on method's result value.
+            index = formatString.indexOfByte('\'', index + 1, formatString.length() - index - 1);
+            if (index < 0) {
+                return false;
+            }
+            index++;
         }
-        return false;
     }
 }
