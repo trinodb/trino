@@ -2697,6 +2697,25 @@ public class TestStringFunctions
         assertThat(assertions.function("translate", "'abcd'", "'aac'", "'zq'"))
                 .hasType(VARCHAR)
                 .isEqualTo("zbd");
+
+        assertThat(assertions.function("translate", "'abcd'", "'cac'", "'zq'"))
+                .hasType(VARCHAR)
+                .isEqualTo("qbzd");
+
+        assertThat(assertions.function("translate", "'aaa'", "'a'", "''"))
+                .hasType(VARCHAR)
+                .isEqualTo("");
+
+        // the source is a part of a larger string
+        assertThat(assertions.expression("translate(substr(a, 3), 'ab', 'z')")
+                .binding("a", "'xxabcd'"))
+                .hasType(VARCHAR)
+                .isEqualTo("zcd");
+
+        // ASCII from and to strings, and a source that is not ASCII
+        assertThat(assertions.function("translate", "'São Paulo'", "'aS'", "'Ax'"))
+                .hasType(VARCHAR)
+                .isEqualTo("xão PAulo");
     }
 
     @Test

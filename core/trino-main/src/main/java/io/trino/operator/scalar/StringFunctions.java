@@ -48,6 +48,7 @@ import java.util.OptionalInt;
 import static com.google.common.math.LongMath.saturatedAdd;
 import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.airlift.slice.SliceUtf8.getCodePointAt;
+import static io.airlift.slice.SliceUtf8.isAscii;
 import static io.airlift.slice.SliceUtf8.lengthOfCodePoint;
 import static io.airlift.slice.SliceUtf8.lengthOfCodePointSafe;
 import static io.airlift.slice.SliceUtf8.offsetOfCodePoint;
@@ -75,6 +76,14 @@ public final class StringFunctions
 {
     public static final String OVERLAY_FUNCTION_NAME = "$overlay";
     public static final String SPACE_TRIMMED_LENGTH_FUNCTION_NAME = "$space_trimmed_length";
+
+    private static final byte[] ASCII_IDENTITY = new byte[128];
+
+    static {
+        for (int i = 0; i < ASCII_IDENTITY.length; i++) {
+            ASCII_IDENTITY[i] = (byte) i;
+        }
+    }
 
     private StringFunctions() {}
 
@@ -1117,6 +1126,10 @@ public final class StringFunctions
     @SqlType(StandardTypes.VARCHAR)
     public static Slice translate(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice from, @SqlType("varchar(z)") Slice to)
     {
+        if (isAscii(from) && isAscii(to) && isAscii(source)) {
+            return translateAscii(source, from, to);
+        }
+
         int[] fromCodePoints = castToCodePoints(from);
         int[] toCodePoints = castToCodePoints(to);
 
@@ -1150,6 +1163,28 @@ public final class StringFunctions
         }
 
         return target;
+    }
+
+    private static Slice translateAscii(Slice source, Slice from, Slice to)
+    {
+        // the translation of each ASCII character, or -1 to delete it
+        byte[] translations = ASCII_IDENTITY.clone();
+        // go backwards, so that the first occurrence of a character in from wins
+        for (int index = from.length() - 1; index >= 0; index--) {
+            translations[from.getByte(index)] = index < to.length() ? to.getByte(index) : -1;
+        }
+
+        byte[] sourceBytes = source.byteArray();
+        int sourceOffset = source.byteArrayOffset();
+        byte[] target = new byte[source.length()];
+        int targetLength = 0;
+        for (int index = 0; index < source.length(); index++) {
+            byte translation = translations[sourceBytes[sourceOffset + index]];
+            if (translation >= 0) {
+                target[targetLength++] = translation;
+            }
+        }
+        return Slices.wrappedBuffer(target, 0, targetLength);
     }
 
     @Description("Encodes a string into a Soundex value")
