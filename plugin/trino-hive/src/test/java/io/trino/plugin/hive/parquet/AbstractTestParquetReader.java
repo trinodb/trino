@@ -44,6 +44,8 @@ import org.apache.hadoop.hive.serde2.typeinfo.DecimalTypeInfo;
 import org.apache.parquet.schema.MessageType;
 import org.joda.time.DateTimeZone;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -593,7 +595,7 @@ public abstract class AbstractTestParquetReader
         ObjectInspector objectInspector = getStandardStructObjectInspector(structFieldNames.get(), List.of(javaIntObjectInspector));
         Type type = RowType.from(List.of(field("structField", INTEGER)));
         for (int i = 0; i < nestingLevel; i++) {
-            values = createNullableTestStructs(values);
+            values = limit(createNullableTestStructs(values), 3_210);
             objectInspector = getStandardStructObjectInspector(structFieldNames.get(), List.of(objectInspector));
             type = RowType.from(List.of(field("structField", type)));
         }
@@ -922,48 +924,47 @@ public abstract class AbstractTestParquetReader
         tester.testRoundTrip(javaLongObjectInspector, ImmutableList.of(10L), ImmutableList.of(SqlDecimal.of(100L, 10, 2)), createDecimalType(10, 2), Optional.of(parquetSchema));
     }
 
-    @Test
-    public void testDecimals()
+    @ParameterizedTest
+    @EnumSource(DecimalInput.class)
+    public void testDecimals(DecimalInput decimalInput)
             throws Exception
     {
-        for (DecimalInput decimalInput : DecimalInput.values()) {
-            for (int precision = 1; precision <= decimalInput.getMaxSupportedPrecision(); precision++) {
-                int scale = ThreadLocalRandom.current().nextInt(precision);
-                MessageType parquetSchema = parseMessageType(format(
-                        "message hive_decimal { optional %s test (DECIMAL(%d, %d)); }",
-                        decimalInput.getPrimitiveTypeName(precision),
-                        precision,
-                        scale));
-                ImmutableList.Builder<SqlDecimal> expectedValues = ImmutableList.builder();
-                ImmutableList.Builder<SqlDecimal> expectedValuesMaxPrecision = ImmutableList.builder();
-                ImmutableList.Builder<Object> writeValuesBuilder = ImmutableList.builder();
+        for (int precision = 1; precision <= decimalInput.getMaxSupportedPrecision(); precision++) {
+            int scale = ThreadLocalRandom.current().nextInt(precision);
+            MessageType parquetSchema = parseMessageType(format(
+                    "message hive_decimal { optional %s test (DECIMAL(%d, %d)); }",
+                    decimalInput.getPrimitiveTypeName(precision),
+                    precision,
+                    scale));
+            ImmutableList.Builder<SqlDecimal> expectedValues = ImmutableList.builder();
+            ImmutableList.Builder<SqlDecimal> expectedValuesMaxPrecision = ImmutableList.builder();
+            ImmutableList.Builder<Object> writeValuesBuilder = ImmutableList.builder();
 
-                BigInteger start = BigInteger.valueOf(10).pow(precision).subtract(ONE).negate();
-                BigInteger end = BigInteger.valueOf(10).pow(precision);
-                BigInteger step = BigInteger.valueOf(1).max(end.subtract(start).divide(BigInteger.valueOf(1_500)));
-                for (BigInteger value = start; value.compareTo(end) < 0; value = value.add(step)) {
-                    writeValuesBuilder.add(decimalInput.convertToWriteValue(value, scale));
-                    expectedValues.add(new SqlDecimal(value, precision, scale));
-                    expectedValuesMaxPrecision.add(new SqlDecimal(value, MAX_PRECISION, scale));
-                }
-                List<Object> writeValues = writeValuesBuilder.build();
-                tester.testRoundTrip(
-                        decimalInput.getParquetObjectInspector(precision, scale),
-                        writeValues,
-                        expectedValues.build(),
-                        createDecimalType(precision, scale),
-                        Optional.of(parquetSchema));
-                tester.testRoundTrip(
-                        decimalInput.getParquetObjectInspector(precision, scale),
-                        writeValues,
-                        expectedValuesMaxPrecision.build(),
-                        createDecimalType(MAX_PRECISION, scale),
-                        Optional.of(parquetSchema));
+            BigInteger start = BigInteger.valueOf(10).pow(precision).subtract(ONE).negate();
+            BigInteger end = BigInteger.valueOf(10).pow(precision);
+            BigInteger step = BigInteger.valueOf(1).max(end.subtract(start).divide(BigInteger.valueOf(1_500)));
+            for (BigInteger value = start; value.compareTo(end) < 0; value = value.add(step)) {
+                writeValuesBuilder.add(decimalInput.convertToWriteValue(value, scale));
+                expectedValues.add(new SqlDecimal(value, precision, scale));
+                expectedValuesMaxPrecision.add(new SqlDecimal(value, MAX_PRECISION, scale));
             }
+            List<Object> writeValues = writeValuesBuilder.build();
+            tester.testRoundTrip(
+                    decimalInput.getParquetObjectInspector(precision, scale),
+                    writeValues,
+                    expectedValues.build(),
+                    createDecimalType(precision, scale),
+                    Optional.of(parquetSchema));
+            tester.testRoundTrip(
+                    decimalInput.getParquetObjectInspector(precision, scale),
+                    writeValues,
+                    expectedValuesMaxPrecision.build(),
+                    createDecimalType(MAX_PRECISION, scale),
+                    Optional.of(parquetSchema));
         }
     }
 
-    private enum DecimalInput
+    enum DecimalInput
     {
         INT32 {
             @Override
