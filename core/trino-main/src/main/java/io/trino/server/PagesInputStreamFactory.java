@@ -13,7 +13,9 @@
  */
 package io.trino.server;
 
+import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
+import io.airlift.jaxrs.netty.ByteBufferListEntity;
 import io.airlift.slice.OutputStreamSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
@@ -24,6 +26,8 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.List;
 
 import static com.google.common.base.Throwables.getCausalChain;
@@ -40,6 +44,22 @@ public class PagesInputStreamFactory
     public PagesInputStreamFactory(FeaturesConfig featuresConfig)
     {
         this.dataIntegrityVerificationEnabled = featuresConfig.getExchangeDataIntegrityVerification() != DataIntegrityVerification.NONE;
+    }
+
+    public ByteBufferListEntity toByteBufferListEntity(List<Slice> serializedPages)
+    {
+        ByteBuffer header = ByteBuffer.allocate(Integer.BYTES + Long.BYTES + Integer.BYTES)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(SERIALIZED_PAGES_MAGIC)
+                .putLong(dataIntegrityVerificationEnabled ? calculateChecksum(serializedPages) : NO_CHECKSUM)
+                .putInt(serializedPages.size())
+                .flip();
+        ImmutableList.Builder<ByteBuffer> buffers = ImmutableList.builderWithExpectedSize(serializedPages.size() + 1);
+        buffers.add(header);
+        for (Slice page : serializedPages) {
+            buffers.add(page.toByteBuffer());
+        }
+        return new ByteBufferListEntity(buffers.build());
     }
 
     public void write(OutputStream stream, List<Slice> serializedPages)
