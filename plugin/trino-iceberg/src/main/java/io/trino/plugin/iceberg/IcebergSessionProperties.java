@@ -361,7 +361,7 @@ public final class IcebergSessionProperties
                 .add(doubleProperty(
                         MINIMUM_ASSIGNED_SPLIT_WEIGHT,
                         "Minimum assigned split weight",
-                        icebergConfig.getMinimumAssignedSplitWeight(),
+                        icebergConfig.getMinimumAssignedSplitWeight().toDouble(),
                         false))
                 .add(durationProperty(
                         EXPIRE_SNAPSHOTS_MIN_RETENTION,
