@@ -29,14 +29,20 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.Optional;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 import static io.trino.testing.TestingSession.testSession;
+import static io.trino.transaction.InMemoryTransactionManager.createTestTransactionManager;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestPartiallyEvaluateCall
 {
+    private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution(createTestTransactionManager(), PLANNER_CONTEXT);
+
     @Test
     void testRuleGuardsAndDirectProvider()
     {
@@ -88,6 +94,23 @@ public class TestPartiallyEvaluateCall
                     });
         });
         assertThat(apply(rule, recorded)).isEmpty();
+    }
+
+    @Test
+    void testNormalizePartiallyEvaluated()
+    {
+        PartiallyEvaluateCall rule = new PartiallyEvaluateCall(PLANNER_CONTEXT);
+        Reference text = new Reference(VARCHAR, "s");
+        Call normalize = new Call(
+                FUNCTIONS.resolveFunction("normalize", fromTypes(VARCHAR, VARCHAR)),
+                ImmutableList.of(text, new Constant(VARCHAR, utf8Slice("NFC"))));
+        assertThat(apply(rule, normalize))
+                .hasValueSatisfying(expression -> assertThat(expression).isInstanceOfSatisfying(Call.class, optimized -> {
+                    assertThat(optimized.function().neverFails()).isTrue();
+                    assertThat(optimized.arguments()).containsExactly(text);
+                    assertThat(optimized.function().partialApplication())
+                            .hasValueSatisfying(partial -> assertThat(partial.boundArguments().keySet()).containsExactly(1));
+                }));
     }
 
     private static Optional<Expression> apply(PartiallyEvaluateCall rule, Expression expression)

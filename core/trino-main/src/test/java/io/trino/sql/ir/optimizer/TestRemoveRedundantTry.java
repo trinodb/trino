@@ -34,11 +34,14 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.operator.scalar.TryFunction.TRY_FUNCTION_NAME;
 import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 import static io.trino.testing.TestingSession.testSession;
@@ -111,6 +114,67 @@ public class TestRemoveRedundantTry
 
         assertThat(optimize(expression))
                 .isEqualTo(Optional.of(new Let(firstParameter, firstValue, new Let(secondParameter, secondValue, body))));
+    }
+
+    @Test
+    void testPartiallyEvaluatedStringFunctionsUnwrapTry()
+    {
+        IrExpressionOptimizer fullOptimizer = IrExpressionOptimizer.newOptimizer(PLANNER_CONTEXT);
+
+        assertUnwrappedNeverFails(
+                fullOptimizer,
+                call("normalize", new Reference(VARCHAR, "s"), new Constant(VARCHAR, utf8Slice("NFC"))),
+                "normalize",
+                1);
+
+        assertUnwrappedNeverFails(
+                fullOptimizer,
+                call("from_utf8", new Reference(VARBINARY, "b"), new Constant(VARCHAR, utf8Slice("#"))),
+                "from_utf8",
+                1);
+
+        assertUnwrappedNeverFails(
+                fullOptimizer,
+                call("from_utf8", new Reference(VARBINARY, "b"), new Constant(BIGINT, 35L)),
+                "from_utf8",
+                1);
+
+        // invalid constant cannot be partially evaluated, so TRY(...) must be preserved
+        assertThat(fullOptimizer.process(
+                tryExpression(call("from_utf8", new Reference(VARBINARY, "b"), new Constant(BIGINT, -1L))),
+                testSession(),
+                emptySymbolAllocator(),
+                ImmutableMap.of()))
+                .isEmpty();
+
+        assertUnwrappedNeverFails(
+                fullOptimizer,
+                call("word_stem", new Reference(VARCHAR, "s"), new Constant(createVarcharType(2), utf8Slice("en"))),
+                "word_stem",
+                1);
+    }
+
+    private static Expression call(String name, Expression... arguments)
+    {
+        BuiltinFunctionCallBuilder builder = BuiltinFunctionCallBuilder.resolve(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(testSession()))
+                .setName(name);
+        for (Expression argument : arguments) {
+            builder.addArgument(argument.type(), argument);
+        }
+        return builder.build();
+    }
+
+    private static void assertUnwrappedNeverFails(IrExpressionOptimizer fullOptimizer, Expression callExpression, String expectedFunctionName, Integer... expectedConstantPositions)
+    {
+        assertThat(fullOptimizer.process(tryExpression(callExpression), testSession(), emptySymbolAllocator(), ImmutableMap.of()))
+                .hasValueSatisfying(expression -> assertThat(expression).isInstanceOfSatisfying(Call.class, call -> {
+                    assertThat(call.function().neverFails()).isTrue();
+                    assertThat(call.function().partialApplication())
+                            .hasValueSatisfying(partial -> {
+                                assertThat(partial.originalSignature().getName().functionName()).isEqualTo(expectedFunctionName);
+                                assertThat(partial.boundArguments().keySet()).containsExactly(expectedConstantPositions);
+                            });
+                }));
     }
 
     private static Expression tryExpression(Expression body)

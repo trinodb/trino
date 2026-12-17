@@ -53,6 +53,9 @@ final class TranslateBlockProjection
         Slice constantFrom = constantSlice(fromColumn);
         Slice constantTo = constantSlice(toColumn);
         boolean constantMapping = constantFrom != null && constantTo != null;
+        if (constantMapping && constantFrom.length() == 0) {
+            return selectedPositions.select(column);
+        }
 
         // Build constant translation tables lazily on the first non-null selected row so all-null selections do not fail
         int[] asciiMap = null;
