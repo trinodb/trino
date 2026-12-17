@@ -115,7 +115,7 @@ public class HeartbeatFailureDetector
         this.httpClient = httpClient;
         this.nodeInfo = nodeInfo;
 
-        this.failureRatioThreshold = failureDetectorConfig.getFailureRatioThreshold();
+        this.failureRatioThreshold = failureDetectorConfig.getFailureRatioThreshold().toDouble();
         this.heartbeat = failureDetectorConfig.getHeartbeatInterval();
         this.warmupInterval = failureDetectorConfig.getWarmupInterval();
         this.gcGraceInterval = failureDetectorConfig.getExpirationGraceInterval();

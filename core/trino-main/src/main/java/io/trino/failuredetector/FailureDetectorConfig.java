@@ -16,9 +16,9 @@ package io.trino.failuredetector;
 import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
 import io.airlift.units.Duration;
+import io.airlift.units.MaxRatio;
 import io.airlift.units.MinDuration;
-import jakarta.validation.constraints.DecimalMax;
-import jakarta.validation.constraints.DecimalMin;
+import io.airlift.units.Ratio;
 import jakarta.validation.constraints.NotNull;
 
 import java.util.concurrent.TimeUnit;
@@ -26,7 +26,7 @@ import java.util.concurrent.TimeUnit;
 public class FailureDetectorConfig
 {
     private boolean enabled = true;
-    private double failureRatioThreshold = 0.1; // ~6secs of failures, given default setting of heartbeatInterval = 500ms
+    private Ratio failureRatioThreshold = Ratio.of(0.1); // ~6secs of failures, given default setting of heartbeatInterval = 500ms
     private Duration heartbeatInterval = new Duration(500, TimeUnit.MILLISECONDS);
     private Duration warmupInterval = new Duration(5, TimeUnit.SECONDS);
     private Duration expirationGraceInterval = new Duration(10, TimeUnit.MINUTES);
@@ -85,15 +85,16 @@ public class FailureDetectorConfig
         return this;
     }
 
-    @DecimalMin("0.0")
-    @DecimalMax("1.0")
-    public double getFailureRatioThreshold()
+    @NotNull
+    @MaxRatio("1")
+    public Ratio getFailureRatioThreshold()
     {
         return failureRatioThreshold;
     }
 
     @Config("failure-detector.threshold")
-    public FailureDetectorConfig setFailureRatioThreshold(double threshold)
+    @ConfigDescription("Minimum ratio of failed heartbeats to consider a node failed")
+    public FailureDetectorConfig setFailureRatioThreshold(Ratio threshold)
     {
         this.failureRatioThreshold = threshold;
         return this;
