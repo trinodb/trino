@@ -31,6 +31,7 @@ import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.hdfs.ConfigurationUtils.copy;
+import static io.trino.hdfs.ConfigurationUtils.getInitialConfiguration;
 import static io.trino.hdfs.ConfigurationUtils.readConfiguration;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
@@ -85,6 +86,13 @@ public class HdfsConfigurationInitializer
         this.dfsReplication = config.getDfsReplication();
 
         this.configurationInitializers = ImmutableSet.copyOf(requireNonNull(configurationInitializers, "configurationInitializers is null"));
+    }
+
+    public Configuration getResourcesConfiguration()
+    {
+        Configuration configuration = getInitialConfiguration();
+        copy(resourcesConfiguration, configuration);
+        return configuration;
     }
 
     public void initializeConfiguration(Configuration config)

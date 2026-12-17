@@ -13,30 +13,40 @@
  */
 package io.trino.filesystem.hdfs;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.Injector;
 import com.google.inject.Module;
 import io.airlift.bootstrap.Bootstrap;
 import io.airlift.bootstrap.LifeCycleManager;
 import io.airlift.configuration.ConfigPropertyMetadata;
 import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.hdfs.ConfigurationInitializer;
+import io.trino.hdfs.HdfsConfigurationInitializer;
 import io.trino.hdfs.HdfsModule;
+import io.trino.hdfs.ViewFsConfigurationInitializer;
 import io.trino.hdfs.authentication.HdfsAuthenticationModule;
 import io.trino.plugin.base.ConnectorContextModule;
 import io.trino.plugin.base.jmx.ConnectorObjectNameGeneratorModule;
 import io.trino.plugin.base.jmx.MBeanServerModule;
 import io.trino.spi.connector.ConnectorContext;
+import org.apache.hadoop.conf.Configuration;
 import org.weakref.jmx.guice.MBeanModule;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
+import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.inject.multibindings.Multibinder.newSetBinder;
 
 public final class HdfsFileSystemManager
 {
+    private final ViewFsConfigurationInitializer viewFsConfigurationInitializer;
     private final Bootstrap bootstrap;
+    private HdfsConfigurationInitializer hdfsConfigurationInitializer;
     private LifeCycleManager lifecycleManager;
 
     public HdfsFileSystemManager(
@@ -44,6 +54,8 @@ public final class HdfsFileSystemManager
             String catalogName,
             ConnectorContext context)
     {
+        this.viewFsConfigurationInitializer = new ViewFsConfigurationInitializer();
+
         List<Module> modules = new ArrayList<>();
 
         modules.add(new MBeanModule());
@@ -54,6 +66,8 @@ public final class HdfsFileSystemManager
         modules.add(new HdfsModule());
         modules.add(new HdfsAuthenticationModule());
         modules.add(new ConnectorContextModule(catalogName, context));
+        modules.add(binder -> newSetBinder(binder, ConfigurationInitializer.class).addBinding()
+                .toInstance(viewFsConfigurationInitializer));
 
         bootstrap = new Bootstrap("io.trino.bootstrap.catalog." + catalogName, modules)
                 .doNotInitializeLogging()
@@ -68,11 +82,42 @@ public final class HdfsFileSystemManager
                 .collect(toImmutableMap(ConfigPropertyMetadata::name, ConfigPropertyMetadata::securitySensitive));
     }
 
+    public Map<String, String> getViewFsProperties()
+    {
+        checkState(hdfsConfigurationInitializer != null, "Not created");
+        Configuration configuration = hdfsConfigurationInitializer.getResourcesConfiguration();
+
+        ImmutableMap.Builder<String, String> result = ImmutableMap.builder();
+        for (Entry<String, String> entry : configuration) {
+            String key = entry.getKey();
+            if (isViewFsRelevantKey(key)) {
+                String value = configuration.get(key);
+                if (value != null) {
+                    result.put(key, value);
+                }
+            }
+        }
+        return result.buildOrThrow();
+    }
+
+    public void setUnwrappedViewFsSchemes(Set<String> unwrappedViewFsSchemes)
+    {
+        viewFsConfigurationInitializer.setUnwrappedSchemes(unwrappedViewFsSchemes);
+    }
+
+    private static boolean isViewFsRelevantKey(String key)
+    {
+        return key.startsWith("fs.viewfs.")
+                || (key.startsWith("fs.") && key.endsWith(".impl"))
+                || key.equals("fs.defaultFS");
+    }
+
     public TrinoFileSystemFactory create()
     {
         checkState(lifecycleManager == null, "Already created");
         Injector injector = bootstrap.initialize();
         lifecycleManager = injector.getInstance(LifeCycleManager.class);
+        hdfsConfigurationInitializer = injector.getInstance(HdfsConfigurationInitializer.class);
         return injector.getInstance(HdfsFileSystemFactory.class);
     }
 

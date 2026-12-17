@@ -20,6 +20,7 @@ import com.google.inject.Scopes;
 import com.google.inject.Singleton;
 import io.airlift.configuration.AbstractConfigurationAwareModule;
 import io.airlift.configuration.ConfigPropertyMetadata;
+import io.airlift.log.Logger;
 import io.opentelemetry.api.trace.Tracer;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystemFactory;
@@ -40,6 +41,9 @@ import io.trino.filesystem.s3.S3FileSystemModule;
 import io.trino.filesystem.switching.SwitchingFileSystemFactory;
 import io.trino.filesystem.tracing.TracingFileSystemFactory;
 import io.trino.filesystem.tracking.TrackingFileSystemFactory;
+import io.trino.filesystem.viewfs.ViewFileSystemFactory;
+import io.trino.filesystem.viewfs.ViewFsConfiguration;
+import io.trino.filesystem.viewfs.ViewFsConfiguration.ParseResult;
 import io.trino.spi.TrinoException;
 import io.trino.spi.cache.BlobCache;
 import io.trino.spi.cache.CacheRequirements;
@@ -61,6 +65,8 @@ import static java.util.Objects.requireNonNull;
 public class FileSystemModule
         extends AbstractConfigurationAwareModule
 {
+    private static final Logger log = Logger.get(FileSystemModule.class);
+
     // Table data working sets read by worker scans exceed memory by design
     private static final CacheRequirements DATA_CACHE_REQUIREMENTS = new CacheRequirements("filesystem.data", Set.of(CAN_EXCEED_HEAP_SIZE));
 
@@ -164,6 +170,24 @@ public class FileSystemModule
     {
         Optional<TrinoFileSystemFactory> hdfsFactory = hdfsFileSystemLoader.map(HdfsFileSystemLoader::create);
 
+        Optional<ViewFsConfiguration> viewFsConfiguration = Optional.empty();
+        if (hdfsFileSystemLoader.isPresent()) {
+            ParseResult parseResult = ViewFsConfiguration.parse(hdfsFileSystemLoader.get().getViewFsProperties());
+            switch (parseResult) {
+                case ParseResult.None _ -> {}
+                case ParseResult.Supported supported -> {
+                    ViewFsConfiguration configuration = supported.configuration();
+                    configuration.mountTableErrors().forEach((table, reason) ->
+                            log.warn("Native ViewFS mount table '%s' is unavailable: %s", table, reason));
+                    hdfsFileSystemLoader.get().setUnwrappedViewFsSchemes(configuration.overloadedSchemes());
+                    viewFsConfiguration = Optional.of(configuration);
+                }
+                case ParseResult.Unsupported unsupported -> log.warn(
+                        "Native ViewFS disabled, falling back to Hadoop ViewFS: %s",
+                        unsupported.reason());
+            }
+        }
+
         Function<Location, TrinoFileSystemFactory> loader = location -> location.scheme()
                 .map(factories::get)
                 .or(() -> hdfsFactory)
@@ -177,7 +201,11 @@ public class FileSystemModule
         }
 
         if (blobCache.isPresent()) {
-            return new CacheFileSystemFactory(tracer, delegate, blobCache.orElseThrow(), keyProvider.orElseThrow());
+            delegate = new CacheFileSystemFactory(tracer, delegate, blobCache.orElseThrow(), keyProvider.orElseThrow());
+        }
+
+        if (viewFsConfiguration.isPresent()) {
+            return new ViewFileSystemFactory(viewFsConfiguration.get(), delegate);
         }
         return delegate;
     }

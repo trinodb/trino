@@ -22,6 +22,7 @@ import jakarta.annotation.PreDestroy;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.reflect.InvocationTargetException;
 import java.net.MalformedURLException;
 import java.net.URISyntaxException;
 import java.net.URL;
@@ -29,6 +30,7 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.Streams.stream;
@@ -86,14 +88,56 @@ final class HdfsFileSystemLoader
         }
     }
 
+    @SuppressWarnings("unchecked")
+    public Map<String, String> getViewFsProperties()
+    {
+        try (var _ = new ThreadContextClassLoader(classLoader)) {
+            return (Map<String, String>) manager.getClass().getMethod("getViewFsProperties").invoke(manager);
+        }
+        catch (InvocationTargetException e) {
+            throw unwrapInvocationTargetException(e);
+        }
+        catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    public void setUnwrappedViewFsSchemes(Set<String> unwrappedViewFsSchemes)
+    {
+        try (var _ = new ThreadContextClassLoader(classLoader)) {
+            manager.getClass().getMethod("setUnwrappedViewFsSchemes", Set.class).invoke(manager, unwrappedViewFsSchemes);
+        }
+        catch (InvocationTargetException e) {
+            throw unwrapInvocationTargetException(e);
+        }
+        catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
     public TrinoFileSystemFactory create()
     {
         try (var _ = new ThreadContextClassLoader(classLoader)) {
             return (TrinoFileSystemFactory) manager.getClass().getMethod("create").invoke(manager);
         }
+        catch (InvocationTargetException e) {
+            throw unwrapInvocationTargetException(e);
+        }
         catch (ReflectiveOperationException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    private static RuntimeException unwrapInvocationTargetException(InvocationTargetException e)
+    {
+        Throwable cause = e.getCause();
+        if (cause instanceof RuntimeException runtimeException) {
+            throw runtimeException;
+        }
+        if (cause instanceof Error error) {
+            throw error;
+        }
+        return new RuntimeException(cause != null ? cause : e);
     }
 
     @PreDestroy
