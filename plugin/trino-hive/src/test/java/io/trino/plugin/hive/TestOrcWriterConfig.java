@@ -15,6 +15,9 @@ package io.trino.plugin.hive;
 
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.MinRatio;
+import io.airlift.units.Ratio;
 import io.trino.orc.OrcWriteValidation.OrcWriteValidationMode;
 import io.trino.orc.OrcWriterOptions.WriterIdentification;
 import io.trino.plugin.hive.orc.OrcWriterConfig;
@@ -25,6 +28,8 @@ import java.util.Map;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 
@@ -41,7 +46,7 @@ public class TestOrcWriterConfig
                 .setDictionaryMaxMemory(DataSize.of(16, MEGABYTE))
                 .setStringStatisticsLimit(DataSize.ofBytes(64))
                 .setMaxCompressionBufferSize(DataSize.of(256, KILOBYTE))
-                .setDefaultBloomFilterFpp(0.05)
+                .setDefaultBloomFilterFpp(Ratio.of(0.05))
                 .setWriterIdentification(WriterIdentification.TRINO)
                 .setValidationPercentage(0.0)
                 .setValidationMode(OrcWriteValidationMode.BOTH));
@@ -72,11 +77,27 @@ public class TestOrcWriterConfig
                 .setDictionaryMaxMemory(DataSize.of(13, MEGABYTE))
                 .setStringStatisticsLimit(DataSize.of(17, MEGABYTE))
                 .setMaxCompressionBufferSize(DataSize.of(19, MEGABYTE))
-                .setDefaultBloomFilterFpp(0.96)
+                .setDefaultBloomFilterFpp(Ratio.of(0.96))
                 .setWriterIdentification(WriterIdentification.LEGACY_HIVE_COMPATIBLE)
                 .setValidationPercentage(0.16)
                 .setValidationMode(OrcWriteValidationMode.DETAILED);
 
         assertFullMapping(properties, expected);
+    }
+
+    @Test
+    public void testDefaultBloomFilterFppValidation()
+    {
+        assertValidates(new OrcWriterConfig().setDefaultBloomFilterFpp(Ratio.of(0.5)));
+        assertFailsValidation(
+                new OrcWriterConfig().setDefaultBloomFilterFpp(Ratio.ZERO),
+                "defaultBloomFilterFpp",
+                "must be greater than 0",
+                MinRatio.class);
+        assertFailsValidation(
+                new OrcWriterConfig().setDefaultBloomFilterFpp(Ratio.ONE),
+                "defaultBloomFilterFpp",
+                "must be less than 1",
+                MaxRatio.class);
     }
 }
