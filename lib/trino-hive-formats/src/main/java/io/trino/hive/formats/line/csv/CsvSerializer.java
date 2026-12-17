@@ -38,7 +38,7 @@ public class CsvSerializer
     private final List<Column> columns;
     private final byte separatorChar;
     private final byte quoteChar;
-    private final int escapeChar;
+    private final byte escapeChar;
 
     public CsvSerializer(List<Column> columns, byte separatorChar, byte quoteChar, byte escapeChar)
     {
@@ -81,18 +81,21 @@ public class CsvSerializer
                 }
 
                 Slice value = VARCHAR.getSlice(block, position);
-                // if escape is zero, escaping is disabled; otherwise, check if value contains quote or escape character
-                if (escapeChar == '\0' || (value.indexOfByte(quoteChar) < 0 && (escapeChar == quoteChar || value.indexOfByte(escapeChar) < 0))) {
+                // if escape is zero, escaping is disabled; otherwise, escape quote and escape characters
+                if (escapeChar == '\0') {
                     sliceOutput.appendBytes(value);
                 }
                 else {
-                    for (int i = 0; i < value.length(); i++) {
-                        byte c = value.getByte(i);
-                        if (c == escapeChar || c == quoteChar) {
-                            sliceOutput.appendByte(escapeChar);
-                        }
-                        sliceOutput.appendByte(c);
+                    int start = 0;
+                    int match = value.indexOfAnyByte(quoteChar, escapeChar, 0);
+                    while (match >= 0) {
+                        sliceOutput.writeBytes(value, start, match - start);
+                        sliceOutput.appendByte(escapeChar);
+                        sliceOutput.appendByte(value.getByte(match));
+                        start = match + 1;
+                        match = value.indexOfAnyByte(quoteChar, escapeChar, start);
                     }
+                    sliceOutput.writeBytes(value, start, value.length() - start);
                 }
 
                 if (quoteChar != '\0') {
