@@ -431,6 +431,32 @@ public class TestDynamicFilter
         assertThat(joinDynamicFilters("SELECT 1 FROM (SELECT CAST(orderkey AS number) k FROM orders) o, (SELECT CAST(orderkey AS number) k FROM lineitem) l WHERE l.k = o.k")).isNotEmpty();
     }
 
+    @Test
+    public void testNullSafeEqualityPatternJoin()
+    {
+        for (String sql : ImmutableList.of(
+                "SELECT o.orderkey FROM orders o JOIN lineitem l ON l.orderkey = o.orderkey OR (l.orderkey IS NULL AND o.orderkey IS NULL)",
+                "SELECT o.orderkey FROM orders o, lineitem l WHERE l.orderkey = o.orderkey OR (l.orderkey IS NULL AND o.orderkey IS NULL)",
+                "SELECT o.orderkey FROM orders o JOIN lineitem l ON (l.orderkey = o.orderkey OR l.orderkey IS NULL) AND (l.orderkey = o.orderkey OR o.orderkey IS NULL)")) {
+            assertPlan(sql,
+                    anyTree(filter(
+                            comparison(IDENTICAL, new Reference(BIGINT, "O_ORDERKEY"), new Reference(BIGINT, "L_ORDERKEY")),
+                            join(INNER, builder -> builder
+                                    .addDynamicFilter("DF", "L_ORDERKEY")
+                                    .left(
+                                            filter(
+                                                    TRUE,
+                                                    dynamicFilters -> dynamicFilters.addConsumer(consumer -> consumer.alias("DF").expression(BIGINT, "O_ORDERKEY").nullAllowed(true)),
+                                                    tableScan("orders", ImmutableMap.of("O_ORDERKEY", "orderkey"))))
+                                    .right(
+                                            exchange(
+                                                    tableScan("lineitem", ImmutableMap.of("L_ORDERKEY", "orderkey"))))))));
+        }
+
+        // DOUBLE declares its own IDENTICAL operator, so the pattern is not rewritten to IS NOT DISTINCT FROM
+        assertThat(joinDynamicFilters("SELECT o.orderkey FROM orders o JOIN lineitem l ON l.extendedprice = o.totalprice OR (l.extendedprice IS NULL AND o.totalprice IS NULL)")).isEmpty();
+    }
+
     private List<PlanNode> joinDynamicFilters(@Language("SQL") String sql)
     {
         return searchFrom(plan(sql).getRoot())
