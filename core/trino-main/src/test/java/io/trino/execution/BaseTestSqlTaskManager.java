@@ -348,7 +348,8 @@ public abstract class BaseTestSqlTaskManager
                     ImmutableMap.of(),
                     ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), true)),
                     PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
-                    ImmutableMap.of(),
+                    Optional.empty(),
+                    0,
                     false);
             assertThat(reducesLimitsContext.isMemoryLimitsInitialized()).isTrue();
             assertThat(reducesLimitsContext.getMaxUserMemory()).isEqualTo(1);
@@ -364,7 +365,8 @@ public abstract class BaseTestSqlTaskManager
                     ImmutableMap.of(),
                     ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), true)),
                     PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
-                    ImmutableMap.of(),
+                    Optional.empty(),
+                    0,
                     false);
             assertThat(attemptsIncreaseContext.isMemoryLimitsInitialized()).isTrue();
             assertThat(attemptsIncreaseContext.getMaxUserMemory()).isEqualTo(memoryConfig.getMaxQueryMemoryPerNode().toBytes());
