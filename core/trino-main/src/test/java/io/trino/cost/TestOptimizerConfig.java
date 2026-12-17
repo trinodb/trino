@@ -16,6 +16,8 @@ package io.trino.cost;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.Ratio;
 import io.trino.sql.planner.OptimizerConfig;
 import io.trino.sql.planner.OptimizerConfig.JoinDistributionType;
 import io.trino.sql.planner.OptimizerConfig.JoinReorderingStrategy;
@@ -26,6 +28,8 @@ import java.util.Map;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.sql.planner.OptimizerConfig.DistinctAggregationsStrategy.MARK_DISTINCT;
@@ -45,7 +49,7 @@ public class TestOptimizerConfig
                 .setNetworkCostWeight(15)
                 .setJoinMaxBroadcastTableSize(DataSize.of(100, MEGABYTE))
                 .setJoinDistributionType(JoinDistributionType.AUTOMATIC)
-                .setJoinMultiClauseIndependenceFactor(0.25)
+                .setJoinMultiClauseIndependenceFactor(Ratio.of(0.25))
                 .setJoinReorderingStrategy(JoinReorderingStrategy.AUTOMATIC)
                 .setMaxReorderedJoins(8)
                 .setMaxPrefetchedInformationSchemaPrefixes(100)
@@ -57,7 +61,7 @@ public class TestOptimizerConfig
                 .setCollectPlanStatisticsForAllQueries(false)
                 .setIgnoreStatsCalculatorFailures(true)
                 .setDefaultFilterFactorEnabled(false)
-                .setFilterConjunctionIndependenceFactor(0.75)
+                .setFilterConjunctionIndependenceFactor(Ratio.of(0.75))
                 .setNonEstimatablePredicateApproximationEnabled(true)
                 .setOptimizeMetadataQueries(false)
                 .setPushTableWriteThroughUnion(true)
@@ -81,11 +85,11 @@ public class TestOptimizerConfig
                 .setOptimizeDuplicateInsensitiveJoins(true)
                 .setUseLegacyWindowFilterPushdown(false)
                 .setUseTableScanNodePartitioning(true)
-                .setTableScanNodePartitioningMinBucketToTaskRatio(0.5)
+                .setTableScanNodePartitioningMinBucketToTaskRatio(Ratio.of(0.5))
                 .setMergeProjectWithValues(true)
                 .setForceSingleNodeOutput(false)
                 .setAdaptivePartialAggregationEnabled(true)
-                .setAdaptivePartialAggregationUniqueRowsRatioThreshold(0.8)
+                .setAdaptivePartialAggregationUniqueRowsRatioThreshold(Ratio.of(0.8))
                 .setJoinPartitionedBuildMinRowCount(1_000_000)
                 .setMinInputSizePerTask(DataSize.of(5, GIGABYTE))
                 .setMinInputRowsPerTask(10_000_000L)
@@ -164,7 +168,7 @@ public class TestOptimizerConfig
                 .setIgnoreStatsCalculatorFailures(false)
                 .setJoinDistributionType(BROADCAST)
                 .setJoinMaxBroadcastTableSize(DataSize.of(42, GIGABYTE))
-                .setJoinMultiClauseIndependenceFactor(0.75)
+                .setJoinMultiClauseIndependenceFactor(Ratio.of(0.75))
                 .setJoinReorderingStrategy(NONE)
                 .setMaxReorderedJoins(5)
                 .setMaxPrefetchedInformationSchemaPrefixes(10)
@@ -174,7 +178,7 @@ public class TestOptimizerConfig
                 .setSpatialJoinsEnabled(false)
                 .setUsePreferredWritePartitioning(false)
                 .setDefaultFilterFactorEnabled(true)
-                .setFilterConjunctionIndependenceFactor(1.0)
+                .setFilterConjunctionIndependenceFactor(Ratio.ONE)
                 .setNonEstimatablePredicateApproximationEnabled(false)
                 .setOptimizeMetadataQueries(true)
                 .setPushTableWriteThroughUnion(false)
@@ -196,11 +200,11 @@ public class TestOptimizerConfig
                 .setOptimizeDuplicateInsensitiveJoins(false)
                 .setUseLegacyWindowFilterPushdown(true)
                 .setUseTableScanNodePartitioning(false)
-                .setTableScanNodePartitioningMinBucketToTaskRatio(0.0)
+                .setTableScanNodePartitioningMinBucketToTaskRatio(Ratio.ZERO)
                 .setMergeProjectWithValues(false)
                 .setForceSingleNodeOutput(true)
                 .setAdaptivePartialAggregationEnabled(false)
-                .setAdaptivePartialAggregationUniqueRowsRatioThreshold(0.99)
+                .setAdaptivePartialAggregationUniqueRowsRatioThreshold(Ratio.of(0.99))
                 .setJoinPartitionedBuildMinRowCount(1)
                 .setMinInputSizePerTask(DataSize.of(1, MEGABYTE))
                 .setMinInputRowsPerTask(1_000_000L)
@@ -209,5 +213,31 @@ public class TestOptimizerConfig
                 .setPushFilterIntoValuesMaxRowCount(5)
                 .setUnsafePushdownAllowed(true);
         assertFullMapping(properties, expected);
+    }
+
+    @Test
+    public void testRatioValidation()
+    {
+        assertValidates(new OptimizerConfig()
+                .setJoinMultiClauseIndependenceFactor(Ratio.ZERO)
+                .setFilterConjunctionIndependenceFactor(Ratio.ONE)
+                .setTableScanNodePartitioningMinBucketToTaskRatio(Ratio.ZERO)
+                .setAdaptivePartialAggregationUniqueRowsRatioThreshold(Ratio.ONE));
+
+        assertFailsValidation(
+                new OptimizerConfig().setJoinMultiClauseIndependenceFactor(Ratio.of(1.1)),
+                "joinMultiClauseIndependenceFactor",
+                "must be less than or equal to 1",
+                MaxRatio.class);
+        assertFailsValidation(
+                new OptimizerConfig().setFilterConjunctionIndependenceFactor(Ratio.of(1.1)),
+                "filterConjunctionIndependenceFactor",
+                "must be less than or equal to 1",
+                MaxRatio.class);
+        assertFailsValidation(
+                new OptimizerConfig().setAdaptivePartialAggregationUniqueRowsRatioThreshold(Ratio.of(1.1)),
+                "adaptivePartialAggregationUniqueRowsRatioThreshold",
+                "must be less than or equal to 1",
+                MaxRatio.class);
     }
 }
