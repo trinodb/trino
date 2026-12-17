@@ -80,14 +80,16 @@ public class DriverContext
 
     private final List<OperatorContext> operatorContexts = new CopyOnWriteArrayList<>();
     private final long splitWeight;
+    private final long driverId;
 
-    public DriverContext(
+    DriverContext(
             PipelineContext pipelineContext,
             Executor notificationExecutor,
             ScheduledExecutorService yieldExecutor,
             ScheduledExecutorService timeoutExecutor,
             MemoryTrackingContext driverMemoryContext,
-            long splitWeight)
+            long splitWeight,
+            long driverId)
     {
         this.pipelineContext = requireNonNull(pipelineContext, "pipelineContext is null");
         this.notificationExecutor = requireNonNull(notificationExecutor, "notificationExecutor is null");
@@ -96,7 +98,13 @@ public class DriverContext
         this.driverMemoryContext = requireNonNull(driverMemoryContext, "driverMemoryContext is null");
         this.yieldSignal = new DriverYieldSignal();
         this.splitWeight = splitWeight;
+        this.driverId = driverId;
         checkArgument(splitWeight >= 0, "splitWeight must be >= 0, found: %s", splitWeight);
+    }
+
+    long getDriverId()
+    {
+        return driverId;
     }
 
     public TaskId getTaskId()

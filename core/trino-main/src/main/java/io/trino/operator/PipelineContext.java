@@ -35,7 +35,8 @@ import java.util.List;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ConcurrentNavigableMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -62,7 +63,8 @@ public class PipelineContext
     private final boolean outputPipeline;
     private final boolean partitioned;
 
-    private final List<DriverContext> drivers = new CopyOnWriteArrayList<>();
+    private final AtomicLong nextDriverId = new AtomicLong();
+    private final ConcurrentNavigableMap<Long, DriverContext> drivers = new ConcurrentSkipListMap<>();
 
     private final AtomicInteger totalSplits = new AtomicInteger();
     private final AtomicLong totalSplitsWeight = new AtomicLong();
@@ -156,14 +158,16 @@ public class PipelineContext
     public DriverContext addDriverContext(long splitWeight)
     {
         checkArgument(partitioned || splitWeight == 0, "Only partitioned splits should have weights");
+        long driverId = nextDriverId.getAndIncrement();
         DriverContext driverContext = new DriverContext(
                 this,
                 notificationExecutor,
                 yieldExecutor,
                 timeoutExecutor,
                 pipelineMemoryContext.newMemoryTrackingContext(),
-                splitWeight);
-        drivers.add(driverContext);
+                splitWeight,
+                driverId);
+        drivers.put(driverId, driverContext);
         return driverContext;
     }
 
@@ -190,7 +194,7 @@ public class PipelineContext
     {
         requireNonNull(driverContext, "driverContext is null");
 
-        if (!drivers.remove(driverContext)) {
+        if (!drivers.remove(driverContext.getDriverId(), driverContext)) {
             throw new IllegalArgumentException("Unknown driver " + driverContext);
         }
 
@@ -300,7 +304,7 @@ public class PipelineContext
     public long getProcessedInputDataSize()
     {
         long total = processedInputDataSize.get();
-        for (DriverContext driver : drivers) {
+        for (DriverContext driver : drivers.values()) {
             total += driver.getInputDataSize();
         }
         return total;
@@ -309,7 +313,7 @@ public class PipelineContext
     public long getInputPositions()
     {
         long total = processedInputPositions.get();
-        for (DriverContext driver : drivers) {
+        for (DriverContext driver : drivers.values()) {
             total += driver.getInputPositions();
         }
         return total;
@@ -318,7 +322,7 @@ public class PipelineContext
     public long getOutputDataSize()
     {
         long total = outputDataSize.get();
-        for (DriverContext driver : drivers) {
+        for (DriverContext driver : drivers.values()) {
             total += driver.getOutputDataSize();
         }
         return total;
@@ -327,7 +331,7 @@ public class PipelineContext
     public long getOutputPositions()
     {
         long total = outputPositions.get();
-        for (DriverContext driver : drivers) {
+        for (DriverContext driver : drivers.values()) {
             total += driver.getOutputPositions();
         }
         return total;
@@ -337,7 +341,7 @@ public class PipelineContext
     {
         // Avoid using stream api due to performance reasons
         long writerInputDataSize = 0;
-        for (DriverContext context : drivers) {
+        for (DriverContext context : drivers.values()) {
             writerInputDataSize += context.getWriterInputDataSize();
         }
         return writerInputDataSize;
@@ -347,7 +351,7 @@ public class PipelineContext
     {
         // Avoid using stream api due to performance reasons
         long physicalWrittenBytes = 0;
-        for (DriverContext context : drivers) {
+        for (DriverContext context : drivers.values()) {
             physicalWrittenBytes += context.getPhysicalWrittenDataSize();
         }
         return physicalWrittenBytes;
@@ -355,7 +359,7 @@ public class PipelineContext
 
     public PipelineStatus getPipelineStatus()
     {
-        return getPipelineStatus(drivers.iterator(), totalSplits.get(), completedDrivers.get(), getActivePartitionedSplitsWeight(), partitioned);
+        return getPipelineStatus(drivers.values().iterator(), totalSplits.get(), completedDrivers.get(), getActivePartitionedSplitsWeight(), partitioned);
     }
 
     private long getActivePartitionedSplitsWeight()
@@ -377,7 +381,7 @@ public class PipelineContext
         }
 
         int completedDrivers = this.completedDrivers.get();
-        List<DriverContext> driverContexts = ImmutableList.copyOf(this.drivers);
+        List<DriverContext> driverContexts = ImmutableList.copyOf(this.drivers.values());
         int totalSplits = this.totalSplits.get();
         PipelineStatusBuilder pipelineStatusBuilder = new PipelineStatusBuilder(totalSplits, completedDrivers, getActivePartitionedSplitsWeight(), partitioned);
 
@@ -555,7 +559,7 @@ public class PipelineContext
 
     public <C, R> List<R> acceptChildren(QueryContextVisitor<C, R> visitor, C context)
     {
-        return drivers.stream()
+        return drivers.values().stream()
                 .map(driver -> driver.accept(visitor, context))
                 .collect(toList());
     }
