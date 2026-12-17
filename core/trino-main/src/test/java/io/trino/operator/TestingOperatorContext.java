@@ -54,6 +54,7 @@ public final class TestingOperatorContext
                 scheduledExecutor,
                 scheduledExecutor,
                 pipelineMemoryContext,
+                0L,
                 0L);
 
         OperatorContext operatorContext = driverContext.addOperatorContext(
@@ -92,6 +93,7 @@ public final class TestingOperatorContext
                 scheduledExecutor,
                 scheduledExecutor,
                 pipelineMemoryContext,
+                0L,
                 0L);
         return driverContext;
     }
