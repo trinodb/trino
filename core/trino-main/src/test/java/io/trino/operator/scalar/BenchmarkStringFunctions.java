@@ -38,6 +38,7 @@ import static io.trino.operator.scalar.StringFunctions.lower;
 import static io.trino.operator.scalar.StringFunctions.reverse;
 import static io.trino.operator.scalar.StringFunctions.rightTrim;
 import static io.trino.operator.scalar.StringFunctions.substring;
+import static io.trino.operator.scalar.StringFunctions.translate;
 import static io.trino.operator.scalar.StringFunctions.trim;
 import static io.trino.operator.scalar.StringFunctions.upper;
 import static java.lang.Character.MAX_CODE_POINT;
@@ -57,6 +58,10 @@ import static org.openjdk.jmh.annotations.Scope.Thread;
 @Measurement(iterations = 5, time = 500, timeUnit = MILLISECONDS)
 public class BenchmarkStringFunctions
 {
+    // replaces three characters and deletes two
+    private static final Slice TRANSLATE_FROM = utf8Slice("aeiou");
+    private static final Slice TRANSLATE_TO = utf8Slice("AEI");
+
     @Benchmark
     public long benchmarkLength(BenchmarkData data)
     {
@@ -129,6 +134,12 @@ public class BenchmarkStringFunctions
     public Slice benchmarkLower(BenchmarkData data)
     {
         return lower(data.getSlice());
+    }
+
+    @Benchmark
+    public Slice benchmarkTranslate(BenchmarkData data)
+    {
+        return translate(data.getSlice(), TRANSLATE_FROM, TRANSLATE_TO);
     }
 
     @State(Thread)
