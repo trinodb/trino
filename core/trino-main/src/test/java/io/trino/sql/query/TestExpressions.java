@@ -434,4 +434,20 @@ public class TestExpressions
                 """))
                 .matches("VALUES BIGINT '0'");
     }
+
+    @Test
+    public void testMergeMatchClausesPreservesFailureOrder()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT CASE x
+                    WHEN 0 THEN 'ok'
+                    WHEN 10 / x THEN 'ok'
+                    WHEN 1 THEN 'ok'
+                    ELSE 'bad'
+                END
+                FROM (VALUES 0, 1, 2, 10, CAST(NULL AS integer)) t(x)
+                """))
+                .matches("VALUES 'ok', 'ok', 'bad', 'bad', 'bad'");
+    }
 }
