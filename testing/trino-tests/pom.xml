@@ -491,6 +491,7 @@
                                 <exclude>io/trino/server/protocol/**/*.java</exclude>
                                 <exclude>io/trino/execution/**/*.java</exclude>
                                 <exclude>io/trino/sql/planner/**/*.java</exclude>
+                                <exclude>io/trino/tests/Test*Aggregation*.java</exclude>
                                 <exclude>io/trino/tests/Test*JoinQueries*.java</exclude>
                             </excludes>
                         </configuration>
@@ -511,6 +512,7 @@
                             <includes>
                                 <include>io/trino/execution/**/*.java</include>
                                 <include>io/trino/sql/planner/**/*.java</include>
+                                <include>io/trino/tests/Test*Aggregation*.java</include>
                                 <include>io/trino/tests/Test*JoinQueries*.java</include>
                             </includes>
                         </configuration>
