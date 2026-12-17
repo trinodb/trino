@@ -463,7 +463,7 @@ jobs:
       - name: Maven Tests
         id: tests
         run: |
-          $MAVEN test ${MAVEN_TEST} -pl '
+          $MAVEN test -T 2 ${MAVEN_TEST} -pl '
             !:trino-base-jdbc,
             !:trino-bigquery,
             !:trino-cassandra,
