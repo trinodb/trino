@@ -102,6 +102,7 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.execution.QueryState.QUEUED;
 import static io.trino.execution.StagesInfo.getAllStages;
+import static io.trino.execution.scheduler.ErrorCodes.isOutOfMemoryError;
 import static io.trino.sql.planner.planprinter.PlanPrinter.jsonDistributedPlan;
 import static io.trino.sql.planner.planprinter.PlanPrinter.textDistributedPlan;
 import static io.trino.util.MoreMath.firstNonNaN;
@@ -879,6 +880,12 @@ public class QueryMonitor
                             distributionSnapshot.total(),
                             distributionSnapshot.count());
                 }));
+        long outOfMemoryTaskCount = stageInfo.tasks().stream()
+                .map(TaskInfo::taskStatus)
+                .filter(status -> status.state() == TaskState.FAILED && !status.failures().isEmpty())
+                .filter(status -> isOutOfMemoryError(status.failures().getFirst().errorCode()))
+                .count();
+
         return new StageTaskStatistics(
                 stageInfo.stageId().id(),
                 stageInfo.tasks().size(),
@@ -905,7 +912,8 @@ public class QueryMonitor
                 terminatingStartTimeScaledDistribution,
                 lastEndTimeScaledDistribution,
                 endTimeScaledDistribution,
-                getSplitDistribution);
+                getSplitDistribution,
+                outOfMemoryTaskCount);
     }
 
     private static LongDistribution getTasksDistribution(StageInfo stageInfo, Function<TaskInfo, Optional<Long>> metricFunction)
