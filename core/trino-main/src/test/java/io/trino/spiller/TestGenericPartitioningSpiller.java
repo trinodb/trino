@@ -16,6 +16,7 @@ package io.trino.spiller;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.io.Closer;
+import io.airlift.units.Ratio;
 import io.trino.FeaturesConfig;
 import io.trino.RowPagesBuilder;
 import io.trino.SequencePageBuilder;
@@ -81,7 +82,7 @@ public class TestGenericPartitioningSpiller
         FeaturesConfig featuresConfig = new FeaturesConfig();
         featuresConfig.setSpillerSpillPaths(ImmutableList.of(tempDirectory.toString()));
         featuresConfig.setSpillerThreads("8");
-        featuresConfig.setSpillMaxUsedSpaceThreshold(1.0);
+        featuresConfig.setSpillMaxUsedSpaceThreshold(Ratio.ONE);
         SingleStreamSpillerFactory singleStreamSpillerFactory = new FileSingleStreamSpillerFactory(
                 TESTING_BLOCK_ENCODING_SERDE,
                 new SpillerStats(),

@@ -16,6 +16,8 @@ package io.trino.sql.analyzer;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.Ratio;
 import io.trino.FeaturesConfig;
 import io.trino.FeaturesConfig.DataIntegrityVerification;
 import org.junit.jupiter.api.Test;
@@ -25,6 +27,8 @@ import java.util.Map;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
@@ -50,9 +54,9 @@ public class TestFeaturesConfig
                 .setAggregationOperatorUnspillMemoryLimit(DataSize.valueOf("4MB"))
                 .setSpillerSpillPaths(ImmutableList.of())
                 .setSpillerThreads("4")
-                .setSpillMaxUsedSpaceThreshold(0.9)
-                .setMemoryRevokingThreshold(0.9)
-                .setMemoryRevokingTarget(0.5)
+                .setSpillMaxUsedSpaceThreshold(Ratio.of(0.9))
+                .setMemoryRevokingThreshold(Ratio.of(0.9))
+                .setMemoryRevokingTarget(Ratio.of(0.5))
                 .setExchangeCompressionCodec(NONE)
                 .setExchangeVectorizedSerdeEnabled(true)
                 .setExchangeDataIntegrityVerification(DataIntegrityVerification.ABORT)
@@ -89,7 +93,7 @@ public class TestFeaturesConfig
                 .put("aggregation-operator-unspill-memory-limit", "100MB")
                 .put("spiller-spill-path", "/tmp/custom/spill/path1,/tmp/custom/spill/path2")
                 .put("spiller-threads", "42")
-                .put("spiller-max-used-space-threshold", "0.8")
+                .put("spiller-max-used-space-threshold", "80%")
                 .put("memory-revoking-threshold", "0.2")
                 .put("memory-revoking-target", "0.8")
                 .put("exchange.compression-codec", "ZSTD")
@@ -125,9 +129,9 @@ public class TestFeaturesConfig
                 .setAggregationOperatorUnspillMemoryLimit(DataSize.valueOf("100MB"))
                 .setSpillerSpillPaths(ImmutableList.of("/tmp/custom/spill/path1", "/tmp/custom/spill/path2"))
                 .setSpillerThreads("42")
-                .setSpillMaxUsedSpaceThreshold(0.8)
-                .setMemoryRevokingThreshold(0.2)
-                .setMemoryRevokingTarget(0.8)
+                .setSpillMaxUsedSpaceThreshold(Ratio.of(0.8))
+                .setMemoryRevokingThreshold(Ratio.of(0.2))
+                .setMemoryRevokingTarget(Ratio.of(0.8))
                 .setExchangeCompressionCodec(ZSTD)
                 .setExchangeVectorizedSerdeEnabled(false)
                 .setExchangeDataIntegrityVerification(DataIntegrityVerification.RETRY)
@@ -148,5 +152,30 @@ public class TestFeaturesConfig
                 .setLegacyVarcharToCharCoercion(true)
                 .setExternalExchangeEncryptionEnabled(false);
         assertFullMapping(properties, expected);
+    }
+
+    @Test
+    public void testRatioValidation()
+    {
+        assertValidates(new FeaturesConfig()
+                .setMemoryRevokingThreshold(Ratio.ONE)
+                .setMemoryRevokingTarget(Ratio.ZERO)
+                .setSpillMaxUsedSpaceThreshold(Ratio.ONE));
+
+        assertFailsValidation(
+                new FeaturesConfig().setMemoryRevokingThreshold(Ratio.of(1.1)),
+                "memoryRevokingThreshold",
+                "must be less than or equal to 1",
+                MaxRatio.class);
+        assertFailsValidation(
+                new FeaturesConfig().setMemoryRevokingTarget(Ratio.of(1.1)),
+                "memoryRevokingTarget",
+                "must be less than or equal to 1",
+                MaxRatio.class);
+        assertFailsValidation(
+                new FeaturesConfig().setSpillMaxUsedSpaceThreshold(Ratio.of(1.1)),
+                "spillMaxUsedSpaceThreshold",
+                "must be less than or equal to 1",
+                MaxRatio.class);
     }
 }
