@@ -32,7 +32,7 @@
     - plugin/trino-redshift
     - plugin/trino-snowflake
 - { modules: core/trino-main, profile: test-core }
-- { modules: core/trino-main, profile: test-operators-and-types }
+- { modules: core/trino-main, profile: test-operators }
 - { modules: lib/trino-filesystem-azure, profile: cloud-tests }
 - { modules: lib/trino-filesystem-gcs, profile: cloud-tests }
 - { modules: lib/trino-filesystem-s3, profile: cloud-tests }
