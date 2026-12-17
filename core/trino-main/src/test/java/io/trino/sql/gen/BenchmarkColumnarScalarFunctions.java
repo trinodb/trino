@@ -484,7 +484,7 @@ public class BenchmarkColumnarScalarFunctions
         }
 
         @Override
-        public SelectedPositions filter(ConnectorSession session, SourcePage page)
+        public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
         {
             return selectedPositions;
         }
