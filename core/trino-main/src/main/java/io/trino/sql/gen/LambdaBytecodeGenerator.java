@@ -51,13 +51,16 @@ import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.bytecode.Access.FINAL;
 import static io.airlift.bytecode.Access.PRIVATE;
 import static io.airlift.bytecode.Access.PUBLIC;
 import static io.airlift.bytecode.Access.a;
 import static io.airlift.bytecode.Parameter.arg;
 import static io.airlift.bytecode.ParameterizedType.type;
 import static io.airlift.bytecode.expression.BytecodeExpressions.constantFalse;
+import static io.airlift.bytecode.expression.BytecodeExpressions.constantNull;
 import static io.airlift.bytecode.expression.BytecodeExpressions.invokeDynamic;
+import static io.airlift.bytecode.expression.BytecodeExpressions.newInstance;
 import static io.airlift.bytecode.expression.BytecodeExpressions.notEqual;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
@@ -322,33 +325,6 @@ public final class LambdaBytecodeGenerator
                 typeManager,
                 charVarcharCoercion);
 
-        MethodDefinition method = lambdaProviderClassDefinition.declareMethod(
-                a(PUBLIC),
-                "get",
-                type(Object.class),
-                ImmutableList.of());
-        method.getBody()
-                .append(method.getThis().getField(lambdaField))
-                .retObject();
-
-        // constructor
-        Parameter sessionParameter = arg("session", ConnectorSession.class);
-
-        MethodDefinition constructorDefinition = lambdaProviderClassDefinition.declareConstructor(a(PUBLIC), sessionParameter);
-        BytecodeBlock constructorBody = constructorDefinition.getBody();
-        Variable constructorThisVariable = constructorDefinition.getThis();
-
-        constructorBody.comment("super();")
-                .append(constructorThisVariable)
-                .invokeConstructor(Object.class);
-
-        cachedInstanceBinder.generateInitializations(constructorThisVariable, constructorBody);
-
-        // Built once here into a final field, rather than through generateLambda's own
-        // captureless-lambda field cache: the provider's session never changes after
-        // construction, but the instance is shared across every driver thread that owns an
-        // accumulator built from it, and that cache's unsynchronized field reads/writes are
-        // only safe for the single-threaded instances the rest of this class produces.
         CompiledLambda compiledLambda = compiledLambdaMap.get(lambdaExpression);
         Type instantiatedMethodAsmType = getMethodType(
                 compiledLambda.getReturnType().getAsmType(),
@@ -356,19 +332,99 @@ public final class LambdaBytecodeGenerator
                         .skip(1) // skip ConnectorSession; the provider never captures anything else
                         .map(ParameterizedType::getAsmType)
                         .toArray(Type[]::new));
-        BytecodeExpression createLambda = invokeDynamic(
-                LAMBDA_CAPTURE_METHOD,
-                ImmutableList.of(
-                        getType(getSingleApplyMethod(lambdaInterface)),
-                        compiledLambda.getMethodName(),
-                        compiledLambda.getMethodAsmType(),
-                        instantiatedMethodAsmType),
-                "apply",
-                type(lambdaInterface),
-                ImmutableList.of(constructorThisVariable.cast(Object.class), sessionParameter));
-        constructorBody.append(constructorThisVariable.setField(lambdaField, createLambda));
 
-        constructorBody.ret();
+        if (cachedInstanceBinder.hasCachedInstances()) {
+            // The provider is shared across every driver thread that owns an accumulator built from it.
+            // When the lambda body holds per-instance cached state, each get() call constructs a fresh
+            // instance with its own cached fields so drivers never share mutable state.
+            FieldDefinition sessionField = lambdaProviderClassDefinition.declareField(a(PRIVATE, FINAL), "session", type(ConnectorSession.class));
+
+            Parameter sessionParameter = arg("session", ConnectorSession.class);
+            MethodDefinition publicConstructor = lambdaProviderClassDefinition.declareConstructor(a(PUBLIC), sessionParameter);
+            publicConstructor.getBody()
+                    .comment("super();")
+                    .append(publicConstructor.getThis())
+                    .invokeConstructor(Object.class)
+                    .append(publicConstructor.getThis().setField(sessionField, sessionParameter))
+                    .append(publicConstructor.getThis().setField(lambdaField, constantNull(lambdaInterface)))
+                    .ret();
+
+            Parameter instanceSessionParameter = arg("session", ConnectorSession.class);
+            Parameter markerParameter = arg("marker", Void.class);
+            MethodDefinition instanceConstructor = lambdaProviderClassDefinition.declareConstructor(a(PRIVATE), instanceSessionParameter, markerParameter);
+            Variable instanceThis = instanceConstructor.getThis();
+            BytecodeBlock instanceConstructorBody = instanceConstructor.getBody();
+            instanceConstructorBody.comment("super();")
+                    .append(instanceThis)
+                    .invokeConstructor(Object.class)
+                    .append(instanceThis.setField(sessionField, instanceSessionParameter));
+            cachedInstanceBinder.generateInitializations(instanceThis, instanceConstructorBody);
+            BytecodeExpression createLambda = invokeDynamic(
+                    LAMBDA_CAPTURE_METHOD,
+                    ImmutableList.of(
+                            getType(getSingleApplyMethod(lambdaInterface)),
+                            compiledLambda.getMethodName(),
+                            compiledLambda.getMethodAsmType(),
+                            instantiatedMethodAsmType),
+                    "apply",
+                    type(lambdaInterface),
+                    ImmutableList.of(instanceThis.cast(Object.class), instanceSessionParameter));
+            instanceConstructorBody.append(instanceThis.setField(lambdaField, createLambda));
+            instanceConstructorBody.ret();
+
+            MethodDefinition method = lambdaProviderClassDefinition.declareMethod(
+                    a(PUBLIC),
+                    "get",
+                    type(Object.class),
+                    ImmutableList.of());
+            method.getBody()
+                    .append(newInstance(
+                            lambdaProviderClassDefinition.getType(),
+                            method.getThis().getField(sessionField),
+                            constantNull(Void.class))
+                            .getField(lambdaField))
+                    .retObject();
+        }
+        else {
+            MethodDefinition method = lambdaProviderClassDefinition.declareMethod(
+                    a(PUBLIC),
+                    "get",
+                    type(Object.class),
+                    ImmutableList.of());
+            method.getBody()
+                    .append(method.getThis().getField(lambdaField))
+                    .retObject();
+
+            // constructor
+            Parameter sessionParameter = arg("session", ConnectorSession.class);
+
+            MethodDefinition constructorDefinition = lambdaProviderClassDefinition.declareConstructor(a(PUBLIC), sessionParameter);
+            BytecodeBlock constructorBody = constructorDefinition.getBody();
+            Variable constructorThisVariable = constructorDefinition.getThis();
+
+            constructorBody.comment("super();")
+                    .append(constructorThisVariable)
+                    .invokeConstructor(Object.class);
+
+            // Built once here into a final field, rather than through generateLambda's own
+            // captureless-lambda field cache: the provider's session never changes after
+            // construction, but the instance is shared across every driver thread that owns an
+            // accumulator built from it, and that cache's unsynchronized field reads/writes are
+            // only safe for the single-threaded instances the rest of this class produces.
+            BytecodeExpression createLambda = invokeDynamic(
+                    LAMBDA_CAPTURE_METHOD,
+                    ImmutableList.of(
+                            getType(getSingleApplyMethod(lambdaInterface)),
+                            compiledLambda.getMethodName(),
+                            compiledLambda.getMethodAsmType(),
+                            instantiatedMethodAsmType),
+                    "apply",
+                    type(lambdaInterface),
+                    ImmutableList.of(constructorThisVariable.cast(Object.class), sessionParameter));
+            constructorBody.append(constructorThisVariable.setField(lambdaField, createLambda));
+
+            constructorBody.ret();
+        }
 
         //noinspection unchecked
         return (Class<? extends Supplier<Object>>) defineHiddenClass(lambdaProviderClassDefinition, Supplier.class, callSiteBinder.getClassData());

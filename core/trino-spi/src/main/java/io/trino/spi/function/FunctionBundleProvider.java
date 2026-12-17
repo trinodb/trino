@@ -14,6 +14,7 @@
 package io.trino.spi.function;
 
 import java.util.Optional;
+import java.util.Set;
 
 import static java.util.Objects.requireNonNull;
 
@@ -35,6 +36,33 @@ class FunctionBundleProvider
             InvocationConvention invocationConvention)
     {
         return bundle.getScalarFunctionImplementation(functionId, boundSignature, functionDependencies, invocationConvention);
+    }
+
+    @Override
+    public boolean supportsPartialEvaluation(FunctionId functionId)
+    {
+        return bundle.supportsPartialEvaluation(functionId);
+    }
+
+    @Override
+    public Optional<PartialEvaluationResult> partiallyEvaluate(
+            FunctionId functionId,
+            BoundSignature boundSignature,
+            FunctionDependencies functionDependencies,
+            PartialEvaluationContext context)
+    {
+        return bundle.partiallyEvaluate(functionId, boundSignature, functionDependencies, context);
+    }
+
+    @Override
+    public ScalarFunctionImplementation getPartiallyEvaluatedScalarFunctionImplementation(
+            FunctionId functionId,
+            BoundSignature boundSignature,
+            FunctionDependencies functionDependencies,
+            Set<Integer> constantPositions,
+            InvocationConvention invocationConvention)
+    {
+        return bundle.getPartiallyEvaluatedScalarFunctionImplementation(functionId, boundSignature, functionDependencies, constantPositions, invocationConvention);
     }
 
     @Override

@@ -22,6 +22,7 @@ import io.trino.spi.block.SqlRow;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.type.RowType;
 import io.trino.sql.InterpretedFunctionInvoker;
+import io.trino.sql.InterpretedFunctionInvoker.PreparedInvocation;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Array;
 import io.trino.sql.ir.Bind;
@@ -61,7 +62,6 @@ import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static java.lang.invoke.MethodType.methodType;
 import static java.util.Collections.singletonList;
-import static java.util.stream.Collectors.toList;
 
 public class IrExpressionEvaluator
 {
@@ -70,7 +70,7 @@ public class IrExpressionEvaluator
     static {
         try {
             LAMBDA_EVALUATOR = MethodHandles.lookup()
-                    .findVirtual(IrExpressionEvaluator.class, "evaluate", methodType(Object.class, Session.class, Expression.class, Map.class, Object[].class));
+                    .findVirtual(IrExpressionEvaluator.class, "evaluate", methodType(Object.class, Session.class, Expression.class, Map.class, Map.class, Object[].class));
         }
         catch (ReflectiveOperationException e) {
             throw new AssertionError(e);
@@ -88,41 +88,46 @@ public class IrExpressionEvaluator
 
     public Object evaluate(Expression expression, Session session, Map<String, Object> bindings)
     {
+        return evaluate(expression, session, bindings, new HashMap<>());
+    }
+
+    private Object evaluate(Expression expression, Session session, Map<String, Object> bindings, Map<ResolvedFunction, PreparedInvocation> preparedInvocations)
+    {
         return switch (expression) {
-            case Array e -> evaluateInternal(e, session, bindings);
-            case Bind e -> evaluateInternal(e, session, bindings);
-            case Call e -> evaluateInternal(e, session, bindings);
-            case Case e -> evaluateInternal(e, session, bindings);
-            case Cast e -> evaluateInternal(e, session, bindings);
-            case Coalesce e -> evaluateInternal(e, session, bindings);
+            case Array e -> evaluateInternal(e, session, bindings, preparedInvocations);
+            case Bind e -> evaluateInternal(e, session, bindings, preparedInvocations);
+            case Call e -> evaluateInternal(e, session, bindings, preparedInvocations);
+            case Case e -> evaluateInternal(e, session, bindings, preparedInvocations);
+            case Cast e -> evaluateInternal(e, session, bindings, preparedInvocations);
+            case Coalesce e -> evaluateInternal(e, session, bindings, preparedInvocations);
             case Constant e -> e.value();
-            case FieldReference e -> evaluateInternal(e, session, bindings);
-            case In e -> evaluateInternal(e, session, bindings);
-            case IsNull e -> evaluateInternal(e, session, bindings);
-            case Lambda e -> makeLambdaInvoker(session, e);
-            case Let e -> evaluateInternal(e, session, bindings);
-            case Logical e -> evaluateInternal(e, session, bindings);
+            case FieldReference e -> evaluateInternal(e, session, bindings, preparedInvocations);
+            case In e -> evaluateInternal(e, session, bindings, preparedInvocations);
+            case IsNull e -> evaluateInternal(e, session, bindings, preparedInvocations);
+            case Lambda e -> makeLambdaInvoker(session, e, preparedInvocations);
+            case Let e -> evaluateInternal(e, session, bindings, preparedInvocations);
+            case Logical e -> evaluateInternal(e, session, bindings, preparedInvocations);
             case Reference reference -> bindings.get(reference.name());
-            case Row e -> evaluateInternal(e, session, bindings);
-            case Match e -> evaluateInternal(e, session, bindings);
+            case Row e -> evaluateInternal(e, session, bindings, preparedInvocations);
+            case Match e -> evaluateInternal(e, session, bindings, preparedInvocations);
         };
     }
 
-    private Object evaluateInternal(Let let, Session session, Map<String, Object> assignments)
+    private Object evaluateInternal(Let let, Session session, Map<String, Object> assignments, Map<ResolvedFunction, PreparedInvocation> preparedInvocations)
     {
-        Object boundValue = evaluate(let.value(), session, assignments);
+        Object boundValue = evaluate(let.value(), session, assignments, preparedInvocations);
         Map<String, Object> extended = new HashMap<>(assignments);
         extended.put(let.name().name(), boundValue);
-        return evaluate(let.body(), session, extended);
+        return evaluate(let.body(), session, extended, preparedInvocations);
     }
 
-    private Object evaluateInternal(Bind bind, Session session, Map<String, Object> assignments)
+    private Object evaluateInternal(Bind bind, Session session, Map<String, Object> assignments, Map<ResolvedFunction, PreparedInvocation> preparedInvocations)
     {
         Map<String, Constant> bindings = new HashMap<>();
 
         for (int i = 0; i < bind.values().size(); i++) {
             Symbol argument = bind.function().arguments().get(i);
-            Object value = evaluate(bind.values().get(i), session, assignments);
+            Object value = evaluate(bind.values().get(i), session, assignments, preparedInvocations);
             bindings.put(argument.name(), new Constant(argument.type(), value));
         }
 
@@ -130,7 +135,8 @@ public class IrExpressionEvaluator
                 session,
                 new Lambda(
                         bind.function().arguments().subList(bind.values().size(), bind.function().arguments().size()),
-                        substituteBindings(bind.function().body(), bindings)));
+                        substituteBindings(bind.function().body(), bindings)),
+                preparedInvocations);
     }
 
     private Expression substituteBindings(Expression expression, Map<String, Constant> bindings)
@@ -149,10 +155,10 @@ public class IrExpressionEvaluator
         return rewriter.rewrite(expression, null);
     }
 
-    private Object evaluateInternal(Match expression, Session session, Map<String, Object> bindings)
+    private Object evaluateInternal(Match expression, Session session, Map<String, Object> bindings, Map<ResolvedFunction, PreparedInvocation> preparedInvocations)
     {
         Expression operand = expression.operand();
-        Object value = evaluate(operand, session, bindings);
+        Object value = evaluate(operand, session, bindings, preparedInvocations);
 
         for (MatchClause clause : expression.clauses()) {
             Lambda lambda = clause.lambda();
@@ -164,31 +170,31 @@ public class IrExpressionEvaluator
             Map<String, Object> clauseBindings = new HashMap<>(bindings);
             int captureCount = bind == null ? 0 : bind.values().size();
             for (int i = 0; i < captureCount; i++) {
-                clauseBindings.put(arguments.get(i).name(), evaluate(bind.values().get(i), session, bindings));
+                clauseBindings.put(arguments.get(i).name(), evaluate(bind.values().get(i), session, bindings, preparedInvocations));
             }
             clauseBindings.put(arguments.getLast().name(), value);
 
-            if (Boolean.TRUE.equals(evaluate(lambda.body(), session, clauseBindings))) {
-                return evaluate(clause.result(), session, bindings);
+            if (Boolean.TRUE.equals(evaluate(lambda.body(), session, clauseBindings, preparedInvocations))) {
+                return evaluate(clause.result(), session, bindings, preparedInvocations);
             }
         }
 
-        return evaluate(expression.defaultValue(), session, bindings);
+        return evaluate(expression.defaultValue(), session, bindings, preparedInvocations);
     }
 
-    private Object evaluateInternal(Row expression, Session session, Map<String, Object> bindings)
+    private Object evaluateInternal(Row expression, Session session, Map<String, Object> bindings, Map<ResolvedFunction, PreparedInvocation> preparedInvocations)
     {
         return buildRowValue((RowType) expression.type(), builders -> {
             for (int i = 0; i < expression.items().size(); ++i) {
                 writeNativeValue(
                         expression.items().get(i).type(),
                         builders.get(i),
-                        evaluate(expression.items().get(i), session, bindings));
+                        evaluate(expression.items().get(i), session, bindings, preparedInvocations));
             }
         });
     }
 
-    private Object evaluateInternal(Logical expression, Session session, Map<String, Object> bindings)
+    private Object evaluateInternal(Logical expression, Session session, Map<String, Object> bindings, Map<ResolvedFunction, PreparedInvocation> preparedInvocations)
     {
         Boolean shortCircuit = switch (expression.operator()) {
             case AND -> Boolean.FALSE;
@@ -197,7 +203,7 @@ public class IrExpressionEvaluator
 
         boolean hasNull = false;
         for (Expression term : expression.terms()) {
-            Object value = evaluate(term, session, bindings);
+            Object value = evaluate(term, session, bindings, preparedInvocations);
 
             if (shortCircuit.equals(value)) {
                 return shortCircuit;
@@ -215,14 +221,14 @@ public class IrExpressionEvaluator
         return !shortCircuit;
     }
 
-    private Object evaluateInternal(IsNull expression, Session session, Map<String, Object> bindings)
+    private Object evaluateInternal(IsNull expression, Session session, Map<String, Object> bindings, Map<ResolvedFunction, PreparedInvocation> preparedInvocations)
     {
-        return evaluate(expression.value(), session, bindings) == null;
+        return evaluate(expression.value(), session, bindings, preparedInvocations) == null;
     }
 
-    private Object evaluateInternal(In expression, Session session, Map<String, Object> bindings)
+    private Object evaluateInternal(In expression, Session session, Map<String, Object> bindings, Map<ResolvedFunction, PreparedInvocation> preparedInvocations)
     {
-        Object value = evaluate(expression.value(), session, bindings);
+        Object value = evaluate(expression.value(), session, bindings, preparedInvocations);
 
         if (expression.valueList().isEmpty()) {
             // an empty IN list is an empty disjunction, i.e. false, regardless of the value
@@ -239,7 +245,7 @@ public class IrExpressionEvaluator
         boolean hasNull = false;
 
         List<Object> candidates = expression.valueList().stream()
-                .map(item -> evaluate(item, session, bindings))
+                .map(item -> evaluate(item, session, bindings, preparedInvocations))
                 .toList();
 
         for (Object candidate : candidates) {
@@ -256,19 +262,19 @@ public class IrExpressionEvaluator
         return hasNull ? null : false;
     }
 
-    private Object evaluateInternal(FieldReference expression, Session session, Map<String, Object> bindings)
+    private Object evaluateInternal(FieldReference expression, Session session, Map<String, Object> bindings, Map<ResolvedFunction, PreparedInvocation> preparedInvocations)
     {
-        SqlRow row = (SqlRow) evaluate(expression.base(), session, bindings);
+        SqlRow row = (SqlRow) evaluate(expression.base(), session, bindings, preparedInvocations);
         if (row == null) {
             return null;
         }
         return readNativeValue(expression.type(), row.getRawFieldBlock(expression.field()), row.getRawIndex());
     }
 
-    private Object evaluateInternal(Coalesce expression, Session session, Map<String, Object> bindings)
+    private Object evaluateInternal(Coalesce expression, Session session, Map<String, Object> bindings, Map<ResolvedFunction, PreparedInvocation> preparedInvocations)
     {
         for (Expression operand : expression.operands()) {
-            Object value = evaluate(operand, session, bindings);
+            Object value = evaluate(operand, session, bindings, preparedInvocations);
             if (value != null) {
                 return value;
             }
@@ -277,35 +283,40 @@ public class IrExpressionEvaluator
         return null;
     }
 
-    private Object evaluateInternal(Cast cast, Session session, Map<String, Object> bindings)
+    private Object evaluateInternal(Cast cast, Session session, Map<String, Object> bindings, Map<ResolvedFunction, PreparedInvocation> preparedInvocations)
     {
         return functionInvoker.invoke(
                 metadata.getCoercion(getCharVarcharCoercion(session), cast.expression().type(), cast.type()),
                 session.toConnectorSession(),
-                singletonList(evaluate(cast.expression(), session, bindings)));
+                singletonList(evaluate(cast.expression(), session, bindings, preparedInvocations)));
     }
 
-    private Object evaluateInternal(Case expression, Session session, Map<String, Object> bindings)
+    private Object evaluateInternal(Case expression, Session session, Map<String, Object> bindings, Map<ResolvedFunction, PreparedInvocation> preparedInvocations)
     {
         for (WhenClause whenClause : expression.whenClauses()) {
-            Object operand = evaluate(whenClause.operand(), session, bindings);
+            Object operand = evaluate(whenClause.operand(), session, bindings, preparedInvocations);
 
             if (Boolean.TRUE.equals(operand)) {
-                return evaluate(whenClause.result(), session, bindings);
+                return evaluate(whenClause.result(), session, bindings, preparedInvocations);
             }
         }
 
-        return evaluate(expression.defaultValue(), session, bindings);
+        return evaluate(expression.defaultValue(), session, bindings, preparedInvocations);
     }
 
-    private Object evaluateInternal(Call call, Session session, Map<String, Object> bindings)
+    private Object evaluateInternal(Call call, Session session, Map<String, Object> bindings, Map<ResolvedFunction, PreparedInvocation> preparedInvocations)
     {
-        return functionInvoker.invoke(call.function(), session.toConnectorSession(), call.arguments().stream()
-                .map(argument -> evaluate(argument, session, bindings))
-                .collect(toList()));
+        List<Object> evaluatedArguments = call.arguments().stream()
+                .map(argument -> evaluate(argument, session, bindings, preparedInvocations))
+                .toList();
+        if (call.function().partialApplication().isPresent()) {
+            PreparedInvocation prepared = preparedInvocations.computeIfAbsent(call.function(), functionInvoker::prepare);
+            return functionInvoker.invoke(call.function(), session.toConnectorSession(), evaluatedArguments, prepared);
+        }
+        return functionInvoker.invoke(call.function(), session.toConnectorSession(), evaluatedArguments);
     }
 
-    private MethodHandle makeLambdaInvoker(Session session, Lambda lambda)
+    private MethodHandle makeLambdaInvoker(Session session, Lambda lambda, Map<ResolvedFunction, PreparedInvocation> preparedInvocations)
     {
         Map<String, Integer> mappings = new HashMap<>();
         for (int i = 0; i < lambda.arguments().size(); i++) {
@@ -316,23 +327,24 @@ public class IrExpressionEvaluator
                 .bindTo(session)
                 .bindTo(lambda.body())
                 .bindTo(mappings)
+                .bindTo(preparedInvocations)
                 .asVarargsCollector(Object[].class);
     }
 
-    private Object evaluate(Session session, Expression body, Map<String, Integer> mappings, Object... arguments)
+    private Object evaluate(Session session, Expression body, Map<String, Integer> mappings, Map<ResolvedFunction, PreparedInvocation> preparedInvocations, Object... arguments)
     {
         Map<String, Object> bindings = new HashMap<>();
         for (Entry<String, Integer> entry : mappings.entrySet()) {
             bindings.put(entry.getKey(), arguments[entry.getValue()]);
         }
 
-        return evaluate(body, session, bindings);
+        return evaluate(body, session, bindings, preparedInvocations);
     }
 
-    private Object evaluateInternal(Array expression, Session session, Map<String, Object> bindings)
+    private Object evaluateInternal(Array expression, Session session, Map<String, Object> bindings, Map<ResolvedFunction, PreparedInvocation> preparedInvocations)
     {
         List<Object> values = expression.elements().stream()
-                .map(e -> evaluate(e, session, bindings))
+                .map(e -> evaluate(e, session, bindings, preparedInvocations))
                 .toList();
 
         BlockBuilder builder = expression.elementType().createBlockBuilder(null, values.size());

@@ -14,9 +14,24 @@
 package io.trino.operator.scalar;
 
 import io.trino.spi.function.InvocationConvention;
+import io.trino.spi.function.PartialEvaluationContext;
+import io.trino.spi.function.PartialEvaluationResult;
 import io.trino.spi.function.ScalarFunctionImplementation;
+
+import java.util.Optional;
+import java.util.Set;
 
 public interface SpecializedSqlScalarFunction
 {
     ScalarFunctionImplementation getScalarFunctionImplementation(InvocationConvention invocationConvention);
+
+    default Optional<PartialEvaluationResult> partiallyEvaluate(PartialEvaluationContext context)
+    {
+        return Optional.empty();
+    }
+
+    default ScalarFunctionImplementation getPartiallyEvaluatedScalarFunctionImplementation(Set<Integer> constantPositions, InvocationConvention invocationConvention)
+    {
+        throw new UnsupportedOperationException("Function does not support partial evaluation");
+    }
 }

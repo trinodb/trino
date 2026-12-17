@@ -33,6 +33,8 @@ import io.trino.spi.function.FunctionDependencyDeclaration;
 import io.trino.spi.function.FunctionId;
 import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.InvocationConvention;
+import io.trino.spi.function.PartialEvaluationContext;
+import io.trino.spi.function.PartialEvaluationResult;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.ScalarFunctionImplementation;
 import io.trino.spi.function.ScalarOperator;
@@ -46,6 +48,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -166,9 +169,46 @@ public class InternalFunctionBundle
             FunctionDependencies functionDependencies,
             InvocationConvention invocationConvention)
     {
-        SpecializedSqlScalarFunction specializedSqlScalarFunction;
+        return getSpecializedScalarFunction(functionId, boundSignature, functionDependencies)
+                .getScalarFunctionImplementation(invocationConvention);
+    }
+
+    @Override
+    public boolean supportsPartialEvaluation(FunctionId functionId)
+    {
+        return getSqlFunction(functionId) instanceof SqlScalarFunction scalar && scalar.supportsPartialEvaluation();
+    }
+
+    @Override
+    public Optional<PartialEvaluationResult> partiallyEvaluate(
+            FunctionId functionId,
+            BoundSignature boundSignature,
+            FunctionDependencies functionDependencies,
+            PartialEvaluationContext context)
+    {
+        return getSpecializedScalarFunction(functionId, boundSignature, functionDependencies)
+                .partiallyEvaluate(context);
+    }
+
+    @Override
+    public ScalarFunctionImplementation getPartiallyEvaluatedScalarFunctionImplementation(
+            FunctionId functionId,
+            BoundSignature boundSignature,
+            FunctionDependencies functionDependencies,
+            Set<Integer> constantPositions,
+            InvocationConvention invocationConvention)
+    {
+        return getSpecializedScalarFunction(functionId, boundSignature, functionDependencies)
+                .getPartiallyEvaluatedScalarFunctionImplementation(constantPositions, invocationConvention);
+    }
+
+    private SpecializedSqlScalarFunction getSpecializedScalarFunction(
+            FunctionId functionId,
+            BoundSignature boundSignature,
+            FunctionDependencies functionDependencies)
+    {
         try {
-            specializedSqlScalarFunction = uncheckedCacheGet(
+            return uncheckedCacheGet(
                     specializedScalarCache,
                     new FunctionKey(functionId, boundSignature),
                     () -> specializeScalarFunction(functionId, boundSignature, functionDependencies));
@@ -177,7 +217,6 @@ public class InternalFunctionBundle
             throwIfInstanceOf(e.getCause(), TrinoException.class);
             throw new RuntimeException(e.getCause());
         }
-        return specializedSqlScalarFunction.getScalarFunctionImplementation(invocationConvention);
     }
 
     @Override
