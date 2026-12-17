@@ -534,6 +534,8 @@ class ParquetTester
                         compressionCodec != UNCOMPRESSED,
                         tableProperties,
                         () -> {});
+        ParquetHiveSerDe serde = new ParquetHiveSerDe();
+        serde.initialize(jobConf, tableProperties, null);
         Object row = objectInspector.create();
         List<StructField> fields = ImmutableList.copyOf(objectInspector.getAllStructFieldRefs());
         while (stream(valuesByField).allMatch(Iterator::hasNext)) {
@@ -541,8 +543,6 @@ class ParquetTester
                 Object value = valuesByField[field].next();
                 objectInspector.setStructFieldData(row, fields.get(field), value);
             }
-            ParquetHiveSerDe serde = new ParquetHiveSerDe();
-            serde.initialize(jobConf, tableProperties, null);
             Writable record = serde.serialize(row, objectInspector);
             recordWriter.write(record);
         }
