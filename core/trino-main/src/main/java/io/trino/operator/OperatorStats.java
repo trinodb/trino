@@ -434,11 +434,6 @@ public class OperatorStats
         return info;
     }
 
-    public OperatorStats addFillingPipelineMetrics(OperatorStats operators, Metrics pipelineMetrics)
-    {
-        return add(ImmutableList.of(operators), Optional.of(pipelineMetrics));
-    }
-
     public OperatorStats addFillingPipelineMetrics(Iterable<OperatorStats> operators, Metrics pipelineMetrics)
     {
         return add(operators, Optional.of(pipelineMetrics));
