@@ -281,7 +281,7 @@ public final class SystemSessionProperties
                         "Scales the strength of independence assumption for selectivity estimates of multi-clause joins",
                         DOUBLE,
                         Double.class,
-                        optimizerConfig.getJoinMultiClauseIndependenceFactor(),
+                        optimizerConfig.getJoinMultiClauseIndependenceFactor().toDouble(),
                         false,
                         value -> validateDoubleRange(value, JOIN_MULTI_CLAUSE_INDEPENDENCE_FACTOR, 0.0, 1.0),
                         value -> value),
@@ -475,7 +475,7 @@ public final class SystemSessionProperties
                 doubleProperty(
                         TABLE_SCAN_NODE_PARTITIONING_MIN_BUCKET_TO_TASK_RATIO,
                         "Min table scan bucket to task ratio for which plan will be adopted to node pre-partitioned tables",
-                        optimizerConfig.getTableScanNodePartitioningMinBucketToTaskRatio(),
+                        optimizerConfig.getTableScanNodePartitioningMinBucketToTaskRatio().toDouble(),
                         false),
                 enumProperty(
                         JOIN_REORDERING_STRATEGY,
@@ -669,7 +669,7 @@ public final class SystemSessionProperties
                         "Scales the strength of independence assumption for selectivity estimates of the conjunction of multiple filters",
                         DOUBLE,
                         Double.class,
-                        optimizerConfig.getFilterConjunctionIndependenceFactor(),
+                        optimizerConfig.getFilterConjunctionIndependenceFactor().toDouble(),
                         false,
                         value -> validateDoubleRange(value, FILTER_CONJUNCTION_INDEPENDENCE_FACTOR, 0.0, 1.0),
                         value -> value),
@@ -1083,7 +1083,8 @@ public final class SystemSessionProperties
                 doubleProperty(
                         ADAPTIVE_PARTIAL_AGGREGATION_UNIQUE_ROWS_RATIO_THRESHOLD,
                         "Ratio between aggregation output and input rows above which partial aggregation might be adaptively turned off",
-                        optimizerConfig.getAdaptivePartialAggregationUniqueRowsRatioThreshold(),
+                        optimizerConfig.getAdaptivePartialAggregationUniqueRowsRatioThreshold().toDouble(),
+                        value -> validateDoubleRange(value, ADAPTIVE_PARTIAL_AGGREGATION_UNIQUE_ROWS_RATIO_THRESHOLD, 0.0, 1.0),
                         false),
                 booleanProperty(
                         REMOTE_TASK_ADAPTIVE_UPDATE_REQUEST_SIZE_ENABLED,
