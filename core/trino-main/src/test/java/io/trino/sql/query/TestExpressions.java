@@ -410,4 +410,27 @@ public class TestExpressions
                 """))
                 .matches("VALUES true, false");
     }
+
+    @Test
+    public void testDistributeIsNullOverCaseAndMatch()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT
+                    (CASE WHEN x = 1 THEN 'a' WHEN x = 2 THEN NULL ELSE 'b' END) IS NULL,
+                    (CASE x WHEN 1 THEN 'a' WHEN 2 THEN NULL ELSE 'b' END) IS NULL
+                FROM (VALUES 1, 2, 3, CAST(NULL AS integer)) t(x)
+                """))
+                .matches("VALUES (false, false), (true, true), (false, false), (false, false)");
+
+        // Unselected failing branch must not be evaluated
+        assertThat(assertions.query(
+                """
+                SELECT
+                    (CASE WHEN x = 0 THEN NULL ELSE 1 / x END) IS NULL,
+                    (CASE x WHEN 0 THEN NULL ELSE 1 / x END) IS NULL
+                FROM (VALUES 0, 1) t(x)
+                """))
+                .matches("VALUES (true, true), (false, false)");
+    }
 }
