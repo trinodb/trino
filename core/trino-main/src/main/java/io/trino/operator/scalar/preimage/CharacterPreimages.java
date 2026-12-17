@@ -13,6 +13,7 @@
  */
 package io.trino.operator.scalar.preimage;
 
+import io.airlift.slice.ByteSet;
 import io.airlift.slice.InvalidUtf8Exception;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
@@ -40,6 +41,8 @@ import static io.trino.spi.type.Chars.trimTrailingSpaces;
 /// Domain boundaries for casts between CHAR and VARCHAR.
 final class CharacterPreimages
 {
+    private static final ByteSet BYTES_BELOW_SPACE = ByteSet.range(0, ' ' - 1);
+
     private CharacterPreimages() {}
 
     public static Optional<PreimageResult> legacyChar(Context context, Domain result, CharType source)
@@ -104,10 +107,9 @@ final class CharacterPreimages
     /// a char and after it as a varchar.
     static Slice prefixBeforeCharacterBelowSpace(Slice value)
     {
-        for (int position = 0; position < value.length(); position++) {
-            if (value.getUnsignedByte(position) < ' ') {
-                return trimTrailingSpaces(value.slice(0, position));
-            }
+        int position = value.indexOfAnyByte(BYTES_BELOW_SPACE);
+        if (position >= 0) {
+            return trimTrailingSpaces(value.slice(0, position));
         }
         return value;
     }
