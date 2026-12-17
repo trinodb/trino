@@ -16,6 +16,7 @@ package io.trino.sql.gen;
 import io.airlift.bytecode.BytecodeBlock;
 import io.airlift.bytecode.BytecodeNode;
 import io.airlift.bytecode.Variable;
+import io.trino.sql.gen.InputReferenceCompiler.InputReferenceNode;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IsNull;
 
@@ -43,9 +44,15 @@ public class IsNullCodeGenerator
         }
 
         BytecodeNode value = generatorContext.generate(argument);
+        Variable wasNull = generatorContext.wasNull();
+        if (value instanceof InputReferenceNode inputReferenceNode) {
+            return new BytecodeBlock()
+                    .comment("is null")
+                    .append(inputReferenceNode.generateIsNull())
+                    .append(wasNull.set(constantFalse()));
+        }
 
         // evaluate the expression, pop the produced value, and load the null flag
-        Variable wasNull = generatorContext.wasNull();
         BytecodeBlock block = new BytecodeBlock()
                 .comment("is null")
                 .append(value)

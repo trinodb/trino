@@ -77,6 +77,7 @@ import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.In;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Lambda;
+import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.Row;
@@ -93,6 +94,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.bytecode.Access.FINAL;
@@ -125,7 +127,9 @@ import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
 import static io.trino.sql.gen.RowConstructorCodeGenerator.MEGAMORPHIC_FIELD_COUNT;
+import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
+import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.sql.ir.IrExpressions.cast;
@@ -1408,6 +1412,313 @@ public class TestPageFunctionCompiler
                         Optional.empty())
                 .get();
         assertThat(generatedProjection).isInstanceOf(GeneratedPageProjection.class);
+    }
+
+    @Test
+    public void testNestedFieldReferenceFilterAndProjection()
+    {
+        RowType innerRowType = RowType.anonymous(ImmutableList.of(VARCHAR, BIGINT, BOOLEAN));
+        RowType middleRowType = RowType.anonymous(ImmutableList.of(BIGINT, innerRowType));
+        RowType outerRowType = RowType.anonymous(ImmutableList.of(VARCHAR, middleRowType));
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(outerRowType, "r"), 0);
+
+        Reference rowReference = new Reference(outerRowType, "r");
+        FieldReference outerString = new FieldReference(rowReference, 0);
+        FieldReference middle = new FieldReference(rowReference, 1);
+        FieldReference inner = new FieldReference(middle, 1);
+        FieldReference leafString = new FieldReference(inner, 0);
+        FieldReference leafNumber = new FieldReference(inner, 1);
+        FieldReference leafFlag = new FieldReference(inner, 2);
+
+        // 8 raw rows (index 0 and 7 are padding so getRegion(1, 6) tests non-zero offsetBase):
+        //   raw 0: padding
+        //   raw 1 (visible 0): ("match", (100, ("match", 20, true)))   -- leafString == outerString
+        //   raw 2 (visible 1): ("other", (150, ("match", 5, false)))   -- both non-null and unequal
+        //   raw 3 (visible 2): ("other", (200, (null, null, false)))   -- null leaf
+        //   raw 4 (visible 3): ("other", (300, null))                  -- null inner row
+        //   raw 5 (visible 4): ("other", null)                         -- null middle row
+        //   raw 6 (visible 5): null                                    -- null outer row
+        //   raw 7: padding
+        Block leafStringBlock = createStringsBlock("pad0", "match", "match", null, null, null, null, "pad7");
+        Block leafNumberBlock = createLongsBlock(0L, 20L, 5L, null, null, null, null, 0L);
+        Block leafFlagBlock = createBooleansBlock(false, true, false, false, null, null, null, false);
+        // inner valid at raw 0, 1, 2, 3, 7 -> 0b10001111
+        RowBlock innerBlock = RowBlock.fromNotNullSuppressedFieldBlocks(
+                8,
+                Optional.of(new long[] {0b10001111}),
+                new Block[] {leafStringBlock, leafNumberBlock, leafFlagBlock});
+
+        Block middleNumberBlock = createLongsBlock(0L, 100L, 150L, 200L, 300L, null, null, 0L);
+        // middle valid at raw 0, 1, 2, 3, 4, 7 -> 0b10011111
+        RowBlock middleBlock = RowBlock.fromNotNullSuppressedFieldBlocks(
+                8,
+                Optional.of(new long[] {0b10011111}),
+                new Block[] {middleNumberBlock, innerBlock});
+
+        Block outerStringBlock = createStringsBlock("pad0", "match", "other", "other", "other", "other", null, "pad7");
+        // outer valid at raw 0, 1, 2, 3, 4, 5, 7 -> 0b10111111
+        RowBlock fullOuterBlock = RowBlock.fromNotNullSuppressedFieldBlocks(
+                8,
+                Optional.of(new long[] {0b10111111}),
+                new Block[] {outerStringBlock, middleBlock});
+
+        RowBlock slicedOuterBlock = fullOuterBlock.getRegion(1, 6);
+
+        // Sliced DictionaryBlock wrapping a RowBlock whose child field blocks are regions with non-zero startOffset
+        RowBlock innerRegion = innerBlock.getRegion(1, 7);
+        // middle valid at 0, 1, 2, 3, 6 -> 0b1001111
+        RowBlock middleWithRegionField = RowBlock.fromNotNullSuppressedFieldBlocks(
+                7,
+                Optional.of(new long[] {0b1001111}),
+                new Block[] {middleNumberBlock.getRegion(1, 7), innerRegion});
+        // outer valid at 0, 1, 2, 3, 4, 6 -> 0b1011111
+        RowBlock outerWithRegionFields = RowBlock.fromNotNullSuppressedFieldBlocks(
+                7,
+                Optional.of(new long[] {0b1011111}),
+                new Block[] {outerStringBlock.getRegion(1, 7), middleWithRegionField});
+        Block slicedDictionaryOuter = DictionaryBlock.create(8, outerWithRegionFields, new int[] {6, 0, 1, 2, 3, 4, 5, 6}).getRegion(1, 6);
+
+        // Encodings below the root: dictionary-encoded middle row over a sliced RowBlock, and dictionary-encoded VARCHAR leaf
+        Block leafStringDictionary = DictionaryBlock.create(
+                8,
+                createStringsBlock("pad0", "match", null, "pad7"),
+                new int[] {0, 1, 1, 2, 2, 2, 2, 3});
+        // inner valid at raw 0, 1, 2, 3, 7 -> 0b10001111
+        RowBlock innerWithDictionaryLeaf = RowBlock.fromNotNullSuppressedFieldBlocks(
+                8,
+                Optional.of(new long[] {0b10001111}),
+                new Block[] {leafStringDictionary, leafNumberBlock, leafFlagBlock});
+        // middle valid at raw 0, 1, 2, 3, 4, 7 -> 0b10011111
+        RowBlock middleWithDictionaryLeaf = RowBlock.fromNotNullSuppressedFieldBlocks(
+                8,
+                Optional.of(new long[] {0b10011111}),
+                new Block[] {middleNumberBlock, innerWithDictionaryLeaf});
+        Block dictionaryMiddleBlock = DictionaryBlock.create(
+                6,
+                middleWithDictionaryLeaf.getRegion(1, 6),
+                new int[] {0, 1, 2, 3, 4, 5});
+        // outer valid at 0, 1, 2, 3, 4 -> 0b011111
+        Block nestedEncodedOuter = RowBlock.fromNotNullSuppressedFieldBlocks(
+                6,
+                Optional.of(new long[] {0b011111}),
+                new Block[] {outerStringBlock.getRegion(1, 6), dictionaryMiddleBlock});
+
+        // Compile expressions once and verify across plain, sliced, and nested dictionary encodings
+        PageFunctionCompiler compiler = FUNCTION_RESOLUTION.getPageFunctionCompiler();
+        PageFilter stringEqualsLiteralFilter = compiler.compileFilter(
+                comparison(EQUAL, leafString, new Constant(VARCHAR, utf8Slice("match"))),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        PageFilter twoFieldEqualsFilter = compiler.compileFilter(
+                comparison(EQUAL, leafString, outerString),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        PageFilter compoundFilter = compiler.compileFilter(
+                new Logical(Logical.Operator.AND, ImmutableList.of(
+                        comparison(GREATER_THAN, leafNumber, new Constant(BIGINT, 10L)),
+                        leafFlag)),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        PageFilter leafIsNullFilter = compiler.compileFilter(new IsNull(leafString), layout, SQL_STANDARD, Optional.empty()).get();
+        PageFilter leafIdenticalNullFilter = compiler.compileFilter(
+                comparison(IDENTICAL, leafString, constantNull(VARCHAR)),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        PageFilter innerIsNullFilter = compiler.compileFilter(new IsNull(inner), layout, SQL_STANDARD, Optional.empty()).get();
+        PageFilter outerIsNullFilter = compiler.compileFilter(new IsNull(rowReference), layout, SQL_STANDARD, Optional.empty()).get();
+
+        // REINTERPRET cast at root and in the middle of the dereference chain
+        RowType renamedOuterType = RowType.from(ImmutableList.of(
+                RowType.field("s", VARCHAR),
+                RowType.field("m", middleRowType)));
+        RowType renamedMiddleType = RowType.from(ImmutableList.of(
+                RowType.field("p", BIGINT),
+                RowType.field("i", innerRowType)));
+        Expression reinterpretRootExpression = new FieldReference(
+                new FieldReference(
+                        new FieldReference(
+                                cast(FUNCTION_RESOLUTION.getPlannerContext().getTypeManager(), SQL_STANDARD, rowReference, renamedOuterType),
+                                1),
+                        1),
+                0);
+        PageFilter reinterpretRootFilter = compiler.compileFilter(
+                comparison(EQUAL, reinterpretRootExpression, new Constant(VARCHAR, utf8Slice("match"))),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        Expression reinterpretMiddleExpression = new FieldReference(
+                new FieldReference(
+                        cast(FUNCTION_RESOLUTION.getPlannerContext().getTypeManager(), SQL_STANDARD, middle, renamedMiddleType),
+                        1),
+                1);
+        PageProjection reinterpretMiddleProjection = compiler.compileProjection(
+                call(FUNCTION_RESOLUTION.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT)), reinterpretMiddleExpression, new Constant(BIGINT, 1L)),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+
+        PageProjection addProjection = compiler.compileProjection(
+                call(FUNCTION_RESOLUTION.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT)), leafNumber, new Constant(BIGINT, 10L)),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        PageProjection concatProjection = compiler.compileProjection(
+                call(FUNCTION_RESOLUTION.resolveFunction("concat", fromTypes(VARCHAR, VARCHAR)), leafString, new Constant(VARCHAR, utf8Slice("_x"))),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        PageProjection coalesceInnerRowProjection = compiler.compileProjection(
+                new Coalesce(inner, new Row(ImmutableList.of(new Constant(VARCHAR, utf8Slice("fallback")), new Constant(BIGINT, -1L), new Constant(BOOLEAN, false)), innerRowType)),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+
+        Map<String, Block> encodedBlocks = ImmutableMap.of(
+                "plain", slicedOuterBlock.copyRegion(0, 6),
+                "sliced", slicedOuterBlock,
+                "sliced_dictionary", slicedDictionaryOuter,
+                "nested_dictionary_middle_and_leaf", nestedEncodedOuter);
+
+        for (Map.Entry<String, Block> entry : encodedBlocks.entrySet()) {
+            String encoding = entry.getKey();
+            Page page = new Page(entry.getValue());
+
+            assertThat(filterPositions(stringEqualsLiteralFilter, page)).as(encoding).containsExactly(0, 1);
+            assertThat(filterPositions(twoFieldEqualsFilter, page)).as(encoding).containsExactly(0);
+            assertThat(filterPositions(compoundFilter, page)).as(encoding).containsExactly(0);
+            assertThat(filterPositions(reinterpretRootFilter, page)).as(encoding).containsExactly(0, 1);
+            assertThat(filterPositions(leafIsNullFilter, page)).as(encoding).containsExactly(2, 3, 4, 5);
+            assertThat(filterPositions(leafIdenticalNullFilter, page)).as(encoding).containsExactly(2, 3, 4, 5);
+            assertThat(filterPositions(innerIsNullFilter, page)).as(encoding).containsExactly(3, 4, 5);
+            assertThat(filterPositions(outerIsNullFilter, page)).as(encoding).containsExactly(5);
+
+            Block addResult = project(addProjection, page, SelectedPositions.positionsRange(0, 6));
+            assertBlockValues(addResult, 30L, 15L, null, null, null, null);
+
+            Block reinterpretResult = project(reinterpretMiddleProjection, page, SelectedPositions.positionsRange(0, 6));
+            assertBlockValues(reinterpretResult, 21L, 6L, null, null, null, null);
+
+            Block concatResult = project(concatProjection, page, SelectedPositions.positionsRange(0, 6));
+            assertBlockEquals(VARCHAR, concatResult, createStringsBlock("match_x", "match_x", null, null, null, null));
+
+            Block coalesceInnerRowResult = project(coalesceInnerRowProjection, page, SelectedPositions.positionsRange(0, 6));
+            assertThat(innerRowType.getObjectValue(coalesceInnerRowResult, 0)).as(encoding).isEqualTo(ImmutableList.of("match", 20L, true));
+            assertThat(innerRowType.getObjectValue(coalesceInnerRowResult, 1)).as(encoding).isEqualTo(ImmutableList.of("match", 5L, false));
+            assertThat(innerRowType.getObjectValue(coalesceInnerRowResult, 2)).as(encoding).isEqualTo(Arrays.asList(null, null, false));
+            assertThat(innerRowType.getObjectValue(coalesceInnerRowResult, 3)).as(encoding).isEqualTo(ImmutableList.of("fallback", -1L, false));
+            assertThat(innerRowType.getObjectValue(coalesceInnerRowResult, 4)).as(encoding).isEqualTo(ImmutableList.of("fallback", -1L, false));
+            assertThat(innerRowType.getObjectValue(coalesceInnerRowResult, 5)).as(encoding).isEqualTo(ImmutableList.of("fallback", -1L, false));
+        }
+
+        // Nested RLE null row as the middle field (e.g. an all-null struct column batch from ORC or Parquet)
+        Block rleNullMiddle = RunLengthEncodedBlock.create(middleRowType, null, 3);
+        Block outerWithRleNullMiddle = RowBlock.fromFieldBlocks(3, new Block[] {createStringsBlock("a", "b", "c"), rleNullMiddle});
+        Page rleNullMiddlePage = new Page(outerWithRleNullMiddle);
+        assertThat(filterPositions(stringEqualsLiteralFilter, rleNullMiddlePage)).isEmpty();
+        assertThat(filterPositions(leafIsNullFilter, rleNullMiddlePage)).containsExactly(0, 1, 2);
+        assertThat(filterPositions(leafIdenticalNullFilter, rleNullMiddlePage)).containsExactly(0, 1, 2);
+        assertBlockValues(project(addProjection, rleNullMiddlePage, SelectedPositions.positionsRange(0, 3)), null, null, null);
+
+        // RunLengthEncodedBlock wrapping non-null and null outer rows
+        Block nonNullRle = RunLengthEncodedBlock.create(slicedOuterBlock.getRegion(0, 1), 3);
+        Block nullRle = RunLengthEncodedBlock.create(slicedOuterBlock.getRegion(5, 1), 3);
+        assertThat(filterPositions(stringEqualsLiteralFilter, new Page(nonNullRle))).containsExactly(0, 1, 2);
+        assertThat(filterPositions(stringEqualsLiteralFilter, new Page(nullRle))).isEmpty();
+        assertThat(filterPositions(leafIsNullFilter, new Page(nonNullRle))).isEmpty();
+        assertThat(filterPositions(leafIsNullFilter, new Page(nullRle))).containsExactly(0, 1, 2);
+        assertThat(filterPositions(leafIdenticalNullFilter, new Page(nonNullRle))).isEmpty();
+        assertThat(filterPositions(leafIdenticalNullFilter, new Page(nullRle))).containsExactly(0, 1, 2);
+        assertBlockValues(project(addProjection, new Page(nonNullRle), SelectedPositions.positionsRange(0, 3)), 30L, 30L, 30L);
+        assertBlockValues(project(addProjection, new Page(nullRle), SelectedPositions.positionsRange(0, 3)), null, null, null);
+    }
+
+    @Test
+    public void testNonInputRootedNestedFieldReference()
+    {
+        RowType innerRowType = RowType.anonymous(ImmutableList.of(VARCHAR, BIGINT));
+        RowType outerRowType = RowType.anonymous(ImmutableList.of(innerRowType));
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                new Symbol(outerRowType, "r1"), 0,
+                new Symbol(outerRowType, "r2"), 1);
+        Reference r1Reference = new Reference(outerRowType, "r1");
+
+        // r1: [(("a", 10)), null, (null)]
+        // r2: [(("b", 20)), (("fallback", 99)), (("unused", 30))]
+        RowBlock inner1 = RowBlock.fromNotNullSuppressedFieldBlocks(
+                3,
+                Optional.of(new long[] {0b001}),
+                new Block[] {createStringsBlock("a", null, null), createLongsBlock(10L, null, null)});
+        RowBlock r1 = RowBlock.fromNotNullSuppressedFieldBlocks(
+                3,
+                Optional.of(new long[] {0b101}),
+                new Block[] {inner1});
+
+        RowBlock inner2 = RowBlock.fromFieldBlocks(
+                3,
+                new Block[] {createStringsBlock("b", "fallback", "unused"), createLongsBlock(20L, 99L, 30L)});
+        RowBlock r2 = RowBlock.fromFieldBlocks(3, new Block[] {inner2});
+
+        // COALESCE(r1, r2).inner.str (non-InputReferenceNode root)
+        Expression coalesceBase = new Coalesce(r1Reference, new Reference(outerRowType, "r2"));
+        Expression coalesceLeafString = new FieldReference(new FieldReference(coalesceBase, 0), 0);
+        PageProjection coalesceProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(coalesceLeafString, layout, SQL_STANDARD, Optional.empty())
+                .get();
+
+        Block coalesceResult = project(coalesceProjection, new Page(r1, r2), SelectedPositions.positionsRange(0, 3));
+        assertBlockEquals(VARCHAR, coalesceResult, createStringsBlock("a", "fallback", null));
+
+        // LET x = r1 IN x.inner.num + 1 (Let-bound SqlRow root)
+        Symbol letSymbol = new Symbol(outerRowType, "x");
+        Reference letVariable = letSymbol.toSymbolReference();
+        Expression letExpression = new Let(
+                letSymbol,
+                r1Reference,
+                call(
+                        FUNCTION_RESOLUTION.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT)),
+                        new FieldReference(new FieldReference(letVariable, 0), 1),
+                        new Constant(BIGINT, 1L)));
+        PageProjection letProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(letExpression, layout, SQL_STANDARD, Optional.empty())
+                .get();
+        Block letResult = project(letProjection, new Page(r1), SelectedPositions.positionsRange(0, 3));
+        assertBlockValues(letResult, 11L, null, null);
+    }
+
+    @Test
+    public void testNestedFieldReferenceTemplateReuse()
+    {
+        RowType innerRowType = RowType.anonymous(ImmutableList.of(BIGINT));
+        RowType outerRowType = RowType.anonymous(ImmutableList.of(innerRowType));
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(outerRowType, "r"), 0);
+        FieldReference leafNumber = new FieldReference(new FieldReference(new Reference(outerRowType, "r"), 0), 0);
+
+        PageFunctionCompiler compiler = FUNCTION_RESOLUTION.getPageFunctionCompiler(100);
+        PageFilter greaterThan10 = compiler.compileFilter(comparison(GREATER_THAN, leafNumber, new Constant(BIGINT, 10L)), layout, SQL_STANDARD, Optional.empty()).get();
+        PageFilter greaterThan20 = compiler.compileFilter(comparison(GREATER_THAN, leafNumber, new Constant(BIGINT, 20L)), layout, SQL_STANDARD, Optional.empty()).get();
+
+        RowBlock inner = RowBlock.fromFieldBlocks(3, new Block[] {createLongsBlock(5L, 15L, 25L)});
+        Page page = new Page(RowBlock.fromFieldBlocks(3, new Block[] {inner}));
+        assertThat(filterPositions(greaterThan10, page)).containsExactly(1, 2);
+        assertThat(filterPositions(greaterThan20, page)).containsExactly(2);
+
+        assertThat(compiler.getFilterTemplateCache().getRequestCount()).isEqualTo(2);
+        assertThat(compiler.getFilterTemplateCache().size()).isEqualTo(1);
+        assertThat(compiler.getFilterTemplateCache().getHitRate()).isEqualTo(0.5);
+    }
+
+    private static int[] filterPositions(PageFilter filter, Page page)
+    {
+        SourcePage inputPage = filter.getInputChannels().getInputChannels(SourcePage.create(page));
+        SelectedPositions selected = filter.filter(SESSION, inputPage);
+        if (selected.isList()) {
+            return Arrays.copyOfRange(selected.getPositions(), selected.getOffset(), selected.getOffset() + selected.size());
+        }
+        return IntStream.range(selected.getOffset(), selected.getOffset() + selected.size()).toArray();
     }
 
     private static Page createLongBlockPage(long... values)
