@@ -806,7 +806,7 @@ public final class ConnectorExpressionTranslator
             }
 
             CatalogSchemaFunctionName functionName = node.function().name();
-            checkArgument(!isDynamicFilterFunction(functionName), "Dynamic filter has no meaning for a connector, it should not be translated into ConnectorExpression");
+            checkArgument(!isDynamicFilterFunction(node.function().originalSignature().getName()), "Dynamic filter has no meaning for a connector, it should not be translated into ConnectorExpression");
 
             if (functionName.equals(builtinFunctionName(LIKE_FUNCTION_NAME))) {
                 return translateLike(node, context);
@@ -835,26 +835,30 @@ public final class ConnectorExpressionTranslator
                         new io.trino.spi.expression.Call(node.type(), MODULO_FUNCTION_NAME, ImmutableList.of(left, right))));
             }
 
-            ImmutableList.Builder<ConnectorExpression> arguments = ImmutableList.builder();
+            ImmutableList.Builder<ConnectorExpression> remainingArguments = ImmutableList.builderWithExpectedSize(node.arguments().size());
             for (Expression argumentExpression : node.arguments()) {
                 Optional<ConnectorExpression> argument = process(argumentExpression, context);
                 if (argument.isEmpty()) {
                     return Optional.empty();
                 }
-                arguments.add(argument.get());
+                remainingArguments.add(argument.get());
             }
+            List<ConnectorExpression> arguments = node.function().interleaveArguments(
+                    remainingArguments.build(),
+                    bound -> bound);
 
+            CatalogSchemaFunctionName originalName = node.function().originalSignature().getName();
             FunctionName name;
-            if (isInlineFunction(functionName)) {
+            if (isInlineFunction(originalName)) {
                 return Optional.empty();
             }
-            if (isBuiltinFunctionName(functionName)) {
-                name = new FunctionName(functionName.functionName());
+            if (isBuiltinFunctionName(originalName)) {
+                name = new FunctionName(originalName.functionName());
             }
             else {
-                name = new FunctionName(Optional.of(new CatalogSchemaName(functionName.catalogName(), functionName.schemaName())), functionName.functionName());
+                name = new FunctionName(Optional.of(new CatalogSchemaName(originalName.catalogName(), originalName.schemaName())), originalName.functionName());
             }
-            return Optional.of(new io.trino.spi.expression.Call(node.type(), name, arguments.build()));
+            return Optional.of(new io.trino.spi.expression.Call(node.type(), name, arguments));
         }
 
         @Override

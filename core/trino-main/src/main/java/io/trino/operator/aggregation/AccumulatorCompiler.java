@@ -162,22 +162,27 @@ public final class AccumulatorCompiler
                 .collect(toImmutableList());
 
         int lambdaCount = implementation.getLambdaInterfaces().size();
-        List<FieldDefinition> lambdaProviderFields = new ArrayList<>(lambdaCount);
+        List<LambdaFields> lambdaFields = new ArrayList<>(lambdaCount);
         for (int i = 0; i < lambdaCount; i++) {
-            lambdaProviderFields.add(definition.declareField(a(PRIVATE, FINAL), "lambdaProvider_" + i, Supplier.class));
+            lambdaFields.add(new LambdaFields(
+                    definition.declareField(a(PRIVATE, FINAL), "lambdaProvider_" + i, Supplier.class),
+                    definition.declareField(a(PRIVATE, FINAL), "lambda_" + i, Object.class)));
         }
+        List<FieldDefinition> lambdaInstanceFields = lambdaFields.stream()
+                .map(LambdaFields::instanceField)
+                .collect(toImmutableList());
 
         // Generate constructors
         generateConstructor(
                 definition,
                 stateFieldAndDescriptors,
-                lambdaProviderFields,
+                lambdaFields,
                 callSiteBinder,
                 grouped);
         generateCopyConstructor(
                 definition,
                 stateFieldAndDescriptors,
-                lambdaProviderFields);
+                lambdaFields);
 
         // Generate methods
         generateCopy(definition, Accumulator.class);
@@ -187,7 +192,7 @@ public final class AccumulatorCompiler
                 specializedLoops,
                 stateFields,
                 argumentNullable,
-                lambdaProviderFields,
+                lambdaInstanceFields,
                 implementation.getInputFunction(),
                 callSiteBinder,
                 grouped);
@@ -201,7 +206,7 @@ public final class AccumulatorCompiler
         generateAddIntermediateAsCombine(
                 definition,
                 stateFieldAndDescriptors,
-                lambdaProviderFields,
+                lambdaInstanceFields,
                 implementation.getCombineFunction(),
                 callSiteBinder,
                 grouped);
@@ -275,21 +280,26 @@ public final class AccumulatorCompiler
                 .collect(toImmutableList());
 
         int lambdaCount = implementation.getLambdaInterfaces().size();
-        List<FieldDefinition> lambdaProviderFields = new ArrayList<>(lambdaCount);
+        List<LambdaFields> lambdaFields = new ArrayList<>(lambdaCount);
         for (int i = 0; i < lambdaCount; i++) {
-            lambdaProviderFields.add(definition.declareField(a(PRIVATE, FINAL), "lambdaProvider_" + i, Supplier.class));
+            lambdaFields.add(new LambdaFields(
+                    definition.declareField(a(PRIVATE, FINAL), "lambdaProvider_" + i, Supplier.class),
+                    definition.declareField(a(PRIVATE, FINAL), "lambda_" + i, Object.class)));
         }
+        List<FieldDefinition> lambdaInstanceFields = lambdaFields.stream()
+                .map(LambdaFields::instanceField)
+                .collect(toImmutableList());
 
         // Generate constructor
         generateWindowAccumulatorConstructor(
                 definition,
                 stateFieldAndDescriptors,
-                lambdaProviderFields,
+                lambdaFields,
                 callSiteBinder);
         generateCopyConstructor(
                 definition,
                 stateFieldAndDescriptors,
-                lambdaProviderFields);
+                lambdaFields);
 
         // Generate methods
         generateCopy(definition, WindowAccumulator.class);
@@ -297,7 +307,7 @@ public final class AccumulatorCompiler
                 definition,
                 stateFields,
                 argumentNullable,
-                lambdaProviderFields,
+                lambdaInstanceFields,
                 implementation.getInputFunction(),
                 callSiteBinder);
 
@@ -346,7 +356,7 @@ public final class AccumulatorCompiler
     private static void generateWindowAccumulatorConstructor(
             ClassDefinition definition,
             List<StateFieldAndDescriptor> stateFieldAndDescriptors,
-            List<FieldDefinition> lambdaProviderFields,
+            List<LambdaFields> lambdaFields,
             CallSiteBinder callSiteBinder)
     {
         Parameter lambdaProviders = arg("lambdaProviders", type(List.class, Supplier.class));
@@ -361,7 +371,7 @@ public final class AccumulatorCompiler
                 .append(thisVariable)
                 .invokeConstructor(Object.class);
         initializeStateFields(method, stateFieldAndDescriptors, callSiteBinder, false);
-        initializeLambdaProviderFields(method, lambdaProviderFields, lambdaProviders);
+        initializeLambdaProviderFields(method, lambdaFields, lambdaProviders);
         body.ret();
     }
 
@@ -417,7 +427,7 @@ public final class AccumulatorCompiler
             boolean specializedLoops,
             List<FieldDefinition> stateField,
             List<Boolean> argumentNullable,
-            List<FieldDefinition> lambdaProviderFields,
+            List<FieldDefinition> lambdaInstanceFields,
             MethodHandle inputFunction,
             CallSiteBinder callSiteBinder,
             boolean grouped)
@@ -454,7 +464,7 @@ public final class AccumulatorCompiler
                 inputFunction,
                 scope,
                 parameterVariables,
-                lambdaProviderFields,
+                lambdaInstanceFields,
                 mask,
                 callSiteBinder,
                 grouped);
@@ -467,7 +477,7 @@ public final class AccumulatorCompiler
             ClassDefinition definition,
             List<FieldDefinition> stateField,
             List<Boolean> argumentNullable,
-            List<FieldDefinition> lambdaProviderFields,
+            List<FieldDefinition> lambdaInstanceFields,
             MethodHandle inputFunction,
             CallSiteBinder callSiteBinder)
     {
@@ -512,7 +522,7 @@ public final class AccumulatorCompiler
                         stateField,
                         inputBlockPosition,
                         inputBlockVariables,
-                        lambdaProviderFields)));
+                        lambdaInstanceFields)));
 
         body.append(new ForLoop()
                         .initialize(position.set(startPosition))
@@ -544,7 +554,7 @@ public final class AccumulatorCompiler
             List<FieldDefinition> stateField,
             Variable inputBlockPosition,
             List<Variable> inputBlockVariables,
-            List<FieldDefinition> lambdaProviderFields)
+            List<FieldDefinition> lambdaInstanceFields)
     {
         List<BytecodeExpression> expressions = new ArrayList<>();
 
@@ -560,9 +570,8 @@ public final class AccumulatorCompiler
         }
 
         // lambda parameters
-        for (FieldDefinition lambdaProviderField : lambdaProviderFields) {
-            expressions.add(thisVariable.getField(lambdaProviderField)
-                    .invoke("get", Object.class));
+        for (FieldDefinition lambdaField : lambdaInstanceFields) {
+            expressions.add(thisVariable.getField(lambdaField));
         }
 
         return expressions;
@@ -574,7 +583,7 @@ public final class AccumulatorCompiler
             MethodHandle inputFunction,
             Scope scope,
             List<Variable> parameterVariables,
-            List<FieldDefinition> lambdaProviderFields,
+            List<FieldDefinition> lambdaInstanceFields,
             Variable mask,
             CallSiteBinder callSiteBinder,
             boolean grouped)
@@ -594,9 +603,8 @@ public final class AccumulatorCompiler
                 parameters.add(thisVariable.getField(fieldDefinition));
             }
             parameters.addAll(parameterVariables);
-            for (FieldDefinition lambdaProviderField : lambdaProviderFields) {
-                parameters.add(scope.getThis().getField(lambdaProviderField)
-                        .invoke("get", Object.class));
+            for (FieldDefinition lambdaField : lambdaInstanceFields) {
+                parameters.add(scope.getThis().getField(lambdaField));
             }
 
             newBlock.append(invoke(callSiteBinder.bind(mainLoop), "mainLoop", parameters.build()));
@@ -625,7 +633,7 @@ public final class AccumulatorCompiler
                         stateField,
                         positionVariable,
                         parameterVariables,
-                        lambdaProviderFields,
+                        lambdaInstanceFields,
                         inputFunction,
                         callSiteBinder,
                         grouped));
@@ -644,7 +652,7 @@ public final class AccumulatorCompiler
                                 stateField,
                                 selectedPositionVariable,
                                 parameterVariables,
-                                lambdaProviderFields,
+                                lambdaInstanceFields,
                                 inputFunction,
                                 callSiteBinder,
                                 grouped)));
@@ -662,7 +670,7 @@ public final class AccumulatorCompiler
             List<FieldDefinition> stateField,
             Variable position,
             List<Variable> parameterVariables,
-            List<FieldDefinition> lambdaProviderFields,
+            List<FieldDefinition> lambdaInstanceFields,
             MethodHandle inputFunction,
             CallSiteBinder callSiteBinder,
             boolean grouped)
@@ -689,9 +697,8 @@ public final class AccumulatorCompiler
         }
 
         // lambda parameters
-        for (FieldDefinition lambdaProviderField : lambdaProviderFields) {
-            parameters.add(scope.getThis().getField(lambdaProviderField)
-                    .invoke("get", Object.class));
+        for (FieldDefinition lambdaField : lambdaInstanceFields) {
+            parameters.add(scope.getThis().getField(lambdaField));
         }
 
         block.append(invoke(callSiteBinder.bind(inputFunction), "input", parameters));
@@ -701,7 +708,7 @@ public final class AccumulatorCompiler
     private static void generateAddIntermediateAsCombine(
             ClassDefinition definition,
             List<StateFieldAndDescriptor> stateFieldAndDescriptors,
-            List<FieldDefinition> lambdaProviderFields,
+            List<FieldDefinition> lambdaInstanceFields,
             Optional<MethodHandle> combineFunction,
             CallSiteBinder callSiteBinder,
             boolean grouped)
@@ -773,9 +780,8 @@ public final class AccumulatorCompiler
         for (int i = 0; i < stateCount; i++) {
             combineArguments.add(scratchStates.get(i));
         }
-        for (FieldDefinition lambdaProviderField : lambdaProviderFields) {
-            combineArguments.add(scope.getThis().getField(lambdaProviderField)
-                    .invoke("get", Object.class));
+        for (FieldDefinition lambdaField : lambdaInstanceFields) {
+            combineArguments.add(scope.getThis().getField(lambdaField));
         }
         loopBody.append(invoke(callSiteBinder.bind(combineFunction.get()), "combine", combineArguments));
 
@@ -1017,7 +1023,7 @@ public final class AccumulatorCompiler
     private static void generateConstructor(
             ClassDefinition definition,
             List<StateFieldAndDescriptor> stateFieldAndDescriptors,
-            List<FieldDefinition> lambdaProviderFields,
+            List<LambdaFields> lambdaFields,
             CallSiteBinder callSiteBinder,
             boolean grouped)
     {
@@ -1035,7 +1041,7 @@ public final class AccumulatorCompiler
 
         body.append(generateRequireNotNull(lambdaProviders));
         initializeStateFields(method, stateFieldAndDescriptors, callSiteBinder, grouped);
-        initializeLambdaProviderFields(method, lambdaProviderFields, lambdaProviders);
+        initializeLambdaProviderFields(method, lambdaFields, lambdaProviders);
 
         body.ret();
     }
@@ -1059,24 +1065,24 @@ public final class AccumulatorCompiler
         }
     }
 
-    private static void initializeLambdaProviderFields(MethodDefinition method, List<FieldDefinition> lambdaProviderFields, Parameter lambdaProviders)
+    private static void initializeLambdaProviderFields(MethodDefinition method, List<LambdaFields> lambdaFields, Parameter lambdaProviders)
     {
         BytecodeBlock body = method.getBody();
         Variable thisVariable = method.getThis();
 
-        for (int i = 0; i < lambdaProviderFields.size(); i++) {
-            body.append(thisVariable.setField(
-                    lambdaProviderFields.get(i),
-                    lambdaProviders.invoke("get", Object.class, constantInt(i))
-                            .cast(Supplier.class)));
-            body.append(generateRequireNotNull(thisVariable, lambdaProviderFields.get(i)));
+        for (int i = 0; i < lambdaFields.size(); i++) {
+            initializeLambdaFields(
+                    thisVariable,
+                    body,
+                    lambdaFields.get(i),
+                    lambdaProviders.invoke("get", Object.class, constantInt(i)).cast(Supplier.class));
         }
     }
 
     private static void generateCopyConstructor(
             ClassDefinition definition,
             List<StateFieldAndDescriptor> stateFieldAndDescriptors,
-            List<FieldDefinition> lambdaProviderFields)
+            List<LambdaFields> lambdaFields)
     {
         // The accumulator is a hidden class, which cannot appear in the descriptors of its
         // own declared methods, so the source is passed as Object and cast in the body
@@ -1102,13 +1108,24 @@ public final class AccumulatorCompiler
             body.append(generateRequireNotNull(thisVariable, stateField));
         }
 
-        for (FieldDefinition lambdaProviderField : lambdaProviderFields) {
-            body.append(thisVariable.setField(lambdaProviderField, source.getField(lambdaProviderField)));
-            body.append(generateRequireNotNull(thisVariable, lambdaProviderField));
+        for (LambdaFields fields : lambdaFields) {
+            initializeLambdaFields(thisVariable, body, fields, source.getField(fields.providerField()));
         }
 
         body.ret();
     }
+
+    private static void initializeLambdaFields(Variable thisVariable, BytecodeBlock body, LambdaFields fields, BytecodeExpression provider)
+    {
+        body.append(thisVariable.setField(fields.providerField(), provider));
+        body.append(generateRequireNotNull(thisVariable, fields.providerField()));
+        body.append(thisVariable.setField(
+                fields.instanceField(),
+                thisVariable.getField(fields.providerField()).invoke("get", Object.class)));
+        body.append(generateRequireNotNull(thisVariable, fields.instanceField()));
+    }
+
+    private record LambdaFields(FieldDefinition providerField, FieldDefinition instanceField) {}
 
     private static void generateCopy(ClassDefinition definition, Class<?> returnType)
     {

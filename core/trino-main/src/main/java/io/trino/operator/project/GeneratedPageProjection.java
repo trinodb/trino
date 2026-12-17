@@ -34,16 +34,30 @@ public class GeneratedPageProjection
     private final boolean isDeterministic;
     private final InputChannels inputChannels;
     private final MethodHandle pageProjectionWorkFactory;
+    @Nullable
+    private final Object[] cachedInstances;
 
     @Nullable
     private BlockBuilder blockBuilder;
 
-    public GeneratedPageProjection(Expression projection, boolean isDeterministic, InputChannels inputChannels, MethodHandle pageProjectionWorkFactory)
+    public GeneratedPageProjection(
+            Expression projection,
+            boolean isDeterministic,
+            InputChannels inputChannels,
+            MethodHandle pageProjectionWorkFactory,
+            MethodHandle cachedInstancesFactory)
     {
         this.projection = requireNonNull(projection, "projection is null");
         this.isDeterministic = isDeterministic;
         this.inputChannels = requireNonNull(inputChannels, "inputChannels is null");
         this.pageProjectionWorkFactory = requireNonNull(pageProjectionWorkFactory, "pageProjectionWorkFactory is null");
+        requireNonNull(cachedInstancesFactory, "cachedInstancesFactory is null");
+        try {
+            this.cachedInstances = (Object[]) cachedInstancesFactory.invokeExact();
+        }
+        catch (Throwable throwable) {
+            throw propagate(throwable);
+        }
     }
 
     @Override
@@ -68,7 +82,7 @@ public class GeneratedPageProjection
             blockBuilder = blockBuilder.newBlockBuilderLike(selectedPositions.size(), null);
         }
         try {
-            return ((PageProjectionWork) pageProjectionWorkFactory.invoke(blockBuilder, session, page, selectedPositions)).process();
+            return ((PageProjectionWork) pageProjectionWorkFactory.invoke(cachedInstances, blockBuilder, session, page, selectedPositions)).process();
         }
         catch (Throwable throwable) {
             throw propagate(throwable);

@@ -13,12 +13,19 @@
  */
 package io.trino.sql.ir;
 
+import com.google.common.collect.ImmutableSet;
+import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.TestingFunctionResolution;
 import io.trino.sql.planner.Symbol;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.testing.InterfaceTestUtils.assertAllMethodsOverridden;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -56,6 +63,27 @@ public class TestExpressionFormatter
                         new Constant(BIGINT, 1L),
                         new Reference(BIGINT, "x")),
                 "LET(x::[bigint] = bigint '1', x)");
+    }
+
+    @Test
+    public void testPartiallyEvaluatedCall()
+    {
+        TestingFunctionResolution functions = new TestingFunctionResolution();
+        ResolvedFunction splitPart = functions.resolveFunction("split_part", fromTypes(VARCHAR, VARCHAR, BIGINT));
+        Constant index = new Constant(BIGINT, 1L);
+        io.trino.spi.expression.Constant boundIndex = new io.trino.spi.expression.Constant(1L, BIGINT);
+        Reference input = new Reference(VARCHAR, "s");
+        Reference delimiter = new Reference(VARCHAR, "d");
+
+        assertFormattedExpression(
+                new Call(splitPart, List.of(input, delimiter, index)),
+                "split_part(s, d, bigint '1')");
+        assertFormattedExpression(
+                new Call(splitPart.withPartialEvaluation(Map.of(2, boundIndex), ImmutableSet.of(), false), List.of(input, delimiter)),
+                "split_part(s, d, [bigint '1'])");
+        assertFormattedExpression(
+                new Call(splitPart.withPartialEvaluation(Map.of(2, boundIndex), ImmutableSet.of(), true), List.of(input, delimiter)),
+                "split_part(s, d, [bigint '1']) [neverFails]");
     }
 
     private void assertFormattedExpression(Expression expression, String expected)

@@ -89,6 +89,7 @@ import static com.google.common.base.Throwables.throwIfInstanceOf;
 import static io.airlift.bytecode.Access.FINAL;
 import static io.airlift.bytecode.Access.PRIVATE;
 import static io.airlift.bytecode.Access.PUBLIC;
+import static io.airlift.bytecode.Access.STATIC;
 import static io.airlift.bytecode.Access.a;
 import static io.airlift.bytecode.Parameter.arg;
 import static io.airlift.bytecode.ParameterizedType.type;
@@ -114,6 +115,7 @@ import static io.trino.util.CompilerUtils.isClassDumpEnabled;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
 import static io.trino.util.CompilerUtils.makeClassName;
 import static io.trino.util.Reflection.constructorMethodHandle;
+import static io.trino.util.Reflection.methodHandle;
 import static java.util.Objects.requireNonNull;
 
 public class PageFunctionCompiler
@@ -122,7 +124,7 @@ public class PageFunctionCompiler
     private final Metadata metadata;
     private final TypeManager typeManager;
 
-    private record CompiledProjection(MethodHandle constructor, boolean deterministic) {}
+    private record CompiledProjection(MethodHandle constructor, MethodHandle cachedInstancesFactory, boolean deterministic) {}
 
     private record ProjectionArguments(InputChannels inputChannels, List<Argument> arguments) {}
 
@@ -301,8 +303,9 @@ public class PageFunctionCompiler
         // Always compute InputChannels from the caller's layout
         PageFieldsToInputParametersRewriter.Result result = rewritePageFieldsToInputParameters(projection, layout);
         MethodHandle constructor = compiled.constructor();
+        MethodHandle cachedInstancesFactory = compiled.cachedInstancesFactory();
         boolean deterministic = compiled.deterministic();
-        return () -> new GeneratedPageProjection(projection, deterministic, result.inputChannels(), constructor);
+        return () -> new GeneratedPageProjection(projection, deterministic, result.inputChannels(), constructor, cachedInstancesFactory);
     }
 
     private Optional<Supplier<PageProjection>> compileCastProjection(
@@ -331,7 +334,10 @@ public class PageFunctionCompiler
             List<Expression> expressionArguments,
             Map<Symbol, Integer> layout)
     {
-        Optional<ProjectionArguments> projectionArguments = createProjectionArguments(expressionArguments, layout);
+        List<Expression> columnarArguments = function.interleaveArguments(
+                expressionArguments,
+                bound -> new Constant(bound.getType(), bound.getValue()));
+        Optional<ProjectionArguments> projectionArguments = createProjectionArguments(columnarArguments, layout);
         if (projectionArguments.isEmpty()) {
             return Optional.empty();
         }
@@ -449,12 +455,18 @@ public class PageFunctionCompiler
 
         return new CompiledProjection(
                 projectionWorkConstructor(pageProjectionWorkClass),
+                cachedInstancesFactory(pageProjectionWorkClass),
                 isDeterministic(projection));
     }
 
     private static MethodHandle projectionWorkConstructor(Class<?> pageProjectionWorkClass)
     {
-        return constructorMethodHandle(pageProjectionWorkClass, BlockBuilder.class, ConnectorSession.class, SourcePage.class, SelectedPositions.class);
+        return constructorMethodHandle(pageProjectionWorkClass, Object[].class, BlockBuilder.class, ConnectorSession.class, SourcePage.class, SelectedPositions.class);
+    }
+
+    private static MethodHandle cachedInstancesFactory(Class<?> pageProjectionWorkClass)
+    {
+        return methodHandle(pageProjectionWorkClass, "createCachedInstances");
     }
 
     private static ParameterizedType generateProjectionWorkClassName(Optional<String> classNameSuffix)
@@ -484,13 +496,21 @@ public class PageFunctionCompiler
         Map<Lambda, CompiledLambda> compiledLambdaMap = generateMethodsForLambda(classDefinition, callSiteBinder, cachedInstanceBinder, projection, functionManager, metadata, typeManager, charVarcharCoercion);
         generateEvaluateMethod(classDefinition, callSiteBinder, cachedInstanceBinder, compiledLambdaMap, projection, compactLayout, inputChannels, charVarcharCoercion, blockBuilderField);
 
+        // createCachedInstances
+        MethodDefinition createCachedInstances = classDefinition.declareMethod(
+                a(PUBLIC, STATIC),
+                "createCachedInstances",
+                type(Object[].class));
+        cachedInstanceBinder.generateCreateCachedInstances(createCachedInstances.getScope(), createCachedInstances.getBody());
+
         // constructor
+        Parameter cachedInstances = arg("cachedInstances", Object[].class);
         Parameter blockBuilder = arg("blockBuilder", BlockBuilder.class);
         Parameter session = arg("session", ConnectorSession.class);
         Parameter page = arg("page", SourcePage.class);
         Parameter selectedPositions = arg("selectedPositions", SelectedPositions.class);
 
-        MethodDefinition constructorDefinition = classDefinition.declareConstructor(a(PUBLIC), blockBuilder, session, page, selectedPositions);
+        MethodDefinition constructorDefinition = classDefinition.declareConstructor(a(PUBLIC), cachedInstances, blockBuilder, session, page, selectedPositions);
 
         BytecodeBlock body = constructorDefinition.getBody();
         Variable thisVariable = constructorDefinition.getThis();
@@ -513,7 +533,7 @@ public class PageFunctionCompiler
             }
         }
 
-        cachedInstanceBinder.generateInitializations(thisVariable, body);
+        cachedInstanceBinder.generateInitializationsFromArray(thisVariable, cachedInstances, body);
         body.ret();
 
         return classDefinition;
