@@ -712,7 +712,7 @@ public final class SystemSessionProperties
                 doubleProperty(
                         DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD,
                         "Avoid using dynamic row filters when fraction of rows selected is above threshold",
-                        dynamicFilterConfig.getDynamicRowFilterSelectivityThreshold(),
+                        dynamicFilterConfig.getDynamicRowFilterSelectivityThreshold().toDouble(),
                         value -> {
                             if (value < 0 || value > 1) {
                                 throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be in the range [0, 1]: %s", DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD, value));
