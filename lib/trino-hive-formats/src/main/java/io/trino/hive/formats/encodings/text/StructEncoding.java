@@ -42,7 +42,7 @@ public class StructEncoding
             boolean lastColumnTakesRest,
             List<TextColumnEncoding> structFields)
     {
-        super(rowType, nullSequence, escapeByte);
+        super(rowType, nullSequence);
         this.rowType = rowType;
         this.separator = separator;
         this.delimiters = escapeByte == null ? ByteSet.of(separator) : ByteSet.of(separator, escapeByte);

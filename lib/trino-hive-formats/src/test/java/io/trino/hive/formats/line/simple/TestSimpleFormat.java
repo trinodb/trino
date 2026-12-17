@@ -525,6 +525,7 @@ public class TestSimpleFormat
         assertString(type, "escape " + escape + escape + " char", "escape " + escape + " char", options);
         assertString(type, "double " + escape + escape + escape + escape + " escape", "double " + escape + escape + " escape", options);
         assertString(type, "simple " + escape + "X char", "simple X char", options);
+        assertString(type, "end " + escape + "\2", "end \2", options);
 
         String allControlCharacters = IntStream.range(0, 32)
                 .mapToObj(i -> i + " " + ((char) i))

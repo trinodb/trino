@@ -32,7 +32,7 @@ public class ListEncoding
 
     public ListEncoding(ArrayType arrayType, Slice nullSequence, byte separator, Byte escapeByte, TextColumnEncoding elementEncoding)
     {
-        super(arrayType, nullSequence, escapeByte);
+        super(arrayType, nullSequence);
         this.arrayType = arrayType;
         this.separator = separator;
         this.delimiters = escapeByte == null ? ByteSet.of(separator) : ByteSet.of(separator, escapeByte);
