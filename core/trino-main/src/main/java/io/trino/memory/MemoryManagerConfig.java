@@ -18,6 +18,8 @@ import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.DefunctConfig;
 import io.airlift.configuration.LegacyConfig;
 import io.airlift.units.DataSize;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.Ratio;
 import jakarta.validation.constraints.NotNull;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -41,7 +43,7 @@ public class MemoryManagerConfig
     private DataSize faultTolerantExecutionCoordinatorTaskMemory = DataSize.of(2, GIGABYTE);
     private DataSize faultTolerantExecutionTaskMemory = DataSize.of(5, GIGABYTE);
     private double faultTolerantExecutionTaskMemoryGrowthFactor = 3.0;
-    private double faultTolerantExecutionTaskMemoryEstimationQuantile = 0.9;
+    private Ratio faultTolerantExecutionTaskMemoryEstimationQuantile = Ratio.of(0.9);
     private DataSize faultTolerantExecutionTaskRuntimeMemoryEstimationOverhead = DataSize.of(1, GIGABYTE);
     private boolean faultTolerantExecutionMemoryRequirementIncreaseOnWorkerCrashEnabled = true;
     private DataSize faultTolerantExecutionEagerSpeculativeTasksNodeMemoryOvercommit = DataSize.of(20, GIGABYTE);
@@ -119,17 +121,17 @@ public class MemoryManagerConfig
         return this;
     }
 
-    public double getFaultTolerantExecutionTaskMemoryEstimationQuantile()
+    @NotNull
+    @MaxRatio("1")
+    public Ratio getFaultTolerantExecutionTaskMemoryEstimationQuantile()
     {
         return faultTolerantExecutionTaskMemoryEstimationQuantile;
     }
 
     @Config("fault-tolerant-execution-task-memory-estimation-quantile")
     @ConfigDescription("What quantile of memory usage of completed tasks to look at when estimating memory usage for upcoming tasks")
-    public MemoryManagerConfig setFaultTolerantExecutionTaskMemoryEstimationQuantile(double faultTolerantExecutionTaskMemoryEstimationQuantile)
+    public MemoryManagerConfig setFaultTolerantExecutionTaskMemoryEstimationQuantile(Ratio faultTolerantExecutionTaskMemoryEstimationQuantile)
     {
-        checkArgument(faultTolerantExecutionTaskMemoryEstimationQuantile >= 0.0 && faultTolerantExecutionTaskMemoryEstimationQuantile <= 1.0,
-                "fault-tolerant-execution-task-memory-estimation-quantile must not be in [0.0, 1.0] range");
         this.faultTolerantExecutionTaskMemoryEstimationQuantile = faultTolerantExecutionTaskMemoryEstimationQuantile;
         return this;
     }
