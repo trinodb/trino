@@ -140,6 +140,11 @@ public final class ParquetMetadataConverter
 
     public static LogicalTypeAnnotation getLogicalTypeAnnotation(LogicalType type)
     {
+        if (type.getSetField() == null) {
+            // A LogicalType added to parquet.thrift after this reader was built: Thrift leaves the
+            // union unset. Treat the column as having no logical type (converted_type, if any, still applies).
+            return null;
+        }
         return switch (type.getSetField()) {
             case MAP -> mapType();
             case BSON -> bsonType();
