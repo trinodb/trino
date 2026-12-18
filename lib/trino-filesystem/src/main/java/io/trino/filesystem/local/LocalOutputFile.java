@@ -27,6 +27,7 @@ import java.nio.file.StandardOpenOption;
 
 import static io.trino.filesystem.local.LocalUtils.handleException;
 import static java.util.Objects.requireNonNull;
+import static java.util.UUID.randomUUID;
 
 public class LocalOutputFile
         implements TrinoOutputFile
@@ -68,6 +69,32 @@ public class LocalOutputFile
             OutputStream stream = Files.newOutputStream(path);
             try (OutputStream out = new LocalOutputStream(location, path, stream)) {
                 out.write(data);
+            }
+        }
+        catch (IOException e) {
+            throw handleException(location, e);
+        }
+    }
+
+    @Override
+    public void createExclusive(byte[] data)
+            throws IOException
+    {
+        try {
+            Files.createDirectories(path.getParent());
+            // A link to a complete file makes the content visible all at once, and fails if the target exists
+            Path tempPath = path.resolveSibling(".tmp.%s.%s".formatted(path.getFileName(), randomUUID()));
+            try {
+                Files.write(tempPath, data, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+                Files.createLink(path, tempPath);
+            }
+            finally {
+                try {
+                    Files.deleteIfExists(tempPath);
+                }
+                catch (IOException _) {
+                    // A leftover temporary file is never read
+                }
             }
         }
         catch (IOException e) {
