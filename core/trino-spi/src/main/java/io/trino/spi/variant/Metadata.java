@@ -41,7 +41,9 @@ import static java.util.Objects.requireNonNull;
 
 public final class Metadata
 {
-    public static final Slice EMPTY_METADATA_SLICE = Slices.wrappedBuffer(metadataHeader(false, 1), (byte) 0, (byte) 0);
+    private static final byte EMPTY_METADATA_HEADER = metadataHeader(false, 1);
+
+    public static final Slice EMPTY_METADATA_SLICE = Slices.wrappedBuffer(EMPTY_METADATA_HEADER, (byte) 0, (byte) 0);
     public static final Metadata EMPTY_METADATA = new Metadata(EMPTY_METADATA_SLICE, false, 0, 1);
 
     private final Slice metadata;
@@ -61,9 +63,16 @@ public final class Metadata
         this.dictionaryStart = 1 + offsetSize + (dictionarySize + 1) * offsetSize;
     }
 
+    public static boolean isEmptyMetadata(Slice metadata, int offset, int length)
+    {
+        return length >= 3 &&
+                metadata.getByte(offset) == EMPTY_METADATA_HEADER &&
+                metadata.getByte(offset + 1) == 0;
+    }
+
     public static Metadata from(Slice metadata)
     {
-        if (metadata == EMPTY_METADATA_SLICE) {
+        if (metadata == EMPTY_METADATA_SLICE || isEmptyMetadata(metadata, 0, metadata.length())) {
             return EMPTY_METADATA;
         }
 

@@ -23,7 +23,10 @@ import io.trino.operator.scalar.TrimBlockProjection.Trim;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.block.VariableWidthBlockBuilder;
+import io.trino.spi.function.BlockIndex;
+import io.trino.spi.function.BlockPosition;
 import io.trino.spi.function.ColumnarScalar;
 import io.trino.spi.function.Constraint;
 import io.trino.spi.function.Description;
@@ -117,6 +120,14 @@ public final class StringFunctions
     public static long length(@SqlType("varchar(x)") Slice slice)
     {
         return countCodePoints(slice);
+    }
+
+    @ScalarFunction("length")
+    @LiteralParameters("x")
+    @SqlType(StandardTypes.BIGINT)
+    public static long length(@BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock block, @BlockIndex int position)
+    {
+        return countCodePoints(block.getRawSlice(), block.getRawSliceOffset(position), block.getSliceLength(position));
     }
 
     @Description("Count of code points of the given string")
@@ -255,7 +266,18 @@ public final class StringFunctions
     @SqlType(StandardTypes.BIGINT)
     public static long stringPosition(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice substring)
     {
-        return stringPosition(string, substring, 1);
+        return stringPosition(string, 0, string.length(), substring, 1);
+    }
+
+    @ScalarFunction("strpos")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.BIGINT)
+    public static long stringPosition(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock stringBlock,
+            @BlockIndex int position,
+            @SqlType("varchar(y)") Slice substring)
+    {
+        return stringPosition(stringBlock.getRawSlice(), stringBlock.getRawSliceOffset(position), stringBlock.getSliceLength(position), substring, 1);
     }
 
     @Description("Returns index of n-th occurrence of a substring (or 0 if not found)")
@@ -264,61 +286,96 @@ public final class StringFunctions
     @SqlType(StandardTypes.BIGINT)
     public static long stringPosition(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice substring, @SqlType(StandardTypes.BIGINT) long instance)
     {
+        return stringPosition(string, 0, string.length(), substring, instance);
+    }
+
+    @ScalarFunction("strpos")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.BIGINT)
+    public static long stringPosition(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock stringBlock,
+            @BlockIndex int position,
+            @SqlType("varchar(y)") Slice substring,
+            @SqlType(StandardTypes.BIGINT) long instance)
+    {
+        return stringPosition(stringBlock.getRawSlice(), stringBlock.getRawSliceOffset(position), stringBlock.getSliceLength(position), substring, instance);
+    }
+
+    private static long stringPosition(Slice string, int stringOffset, int stringLength, Slice substring, long instance)
+    {
+        if (instance == 0) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "'instance' must be a positive or negative number.");
+        }
+        int substringLength = substring.length();
+        if (substringLength == 0) {
+            return 1;
+        }
+        if (substringLength > stringLength) {
+            return 0;
+        }
+
         if (instance < 0) {
             // Negate, clamping Long.MIN_VALUE, whose negation overflows. No string has Long.MAX_VALUE
             // occurrences of a substring, so the clamp does not change the result.
             long instanceFromEnd = -max(instance, -Long.MAX_VALUE);
-            return stringPositionFromEnd(string, substring, instanceFromEnd);
+            return stringPositionFromEnd(string, stringOffset, stringLength, substring, instanceFromEnd);
         }
-        return stringPositionFromStart(string, substring, instance);
+        return stringPositionFromStart(string, stringOffset, stringLength, substring, instance);
     }
 
-    private static long stringPositionFromStart(Slice string, Slice substring, long instance)
+    private static long stringPositionFromStart(Slice string, int stringOffset, int stringLength, Slice substring, long instance)
     {
-        if (instance <= 0) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "'instance' must be a positive or negative number.");
-        }
-        if (substring.length() == 0) {
-            return 1;
-        }
-
+        int stringEnd = stringOffset + stringLength;
         int foundInstances = 0;
+        int searchStart = stringOffset;
         int index = -1;
         do {
-            // step forwards through string
-            index = string.indexOf(substring, index + 1);
+            index = string.indexOf(substring, searchStart, stringEnd - searchStart);
             if (index < 0) {
                 return 0;
             }
             foundInstances++;
+            searchStart = index + 1;
         }
         while (foundInstances < instance);
 
-        return countCodePoints(string, 0, index) + 1;
+        return countCodePoints(string, stringOffset, index - stringOffset) + 1;
     }
 
-    private static long stringPositionFromEnd(Slice string, Slice substring, long instance)
+    private static long stringPositionFromEnd(Slice string, int stringOffset, int stringLength, Slice substring, long instance)
     {
-        if (instance <= 0) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "'instance' must be a positive or negative number.");
-        }
-        if (substring.length() == 0) {
-            return 1;
-        }
-
+        int substringLength = substring.length();
+        byte firstByte = substring.getByte(0);
         int foundInstances = 0;
-        int index = string.length();
+        int searchFrom = stringOffset + stringLength - substringLength;
+        int index = -1;
         do {
-            // step backwards through string
-            index = string.lastIndexOf(substring, index - 1);
+            index = lastIndexOf(string, stringOffset, searchFrom, substring, substringLength, firstByte);
             if (index < 0) {
                 return 0;
             }
             foundInstances++;
+            searchFrom = index - 1;
         }
         while (foundInstances < instance);
 
-        return countCodePoints(string, 0, index + 1);
+        return countCodePoints(string, stringOffset, index - stringOffset) + 1;
+    }
+
+    private static int lastIndexOf(Slice haystack, int haystackOffset, int fromIndex, Slice needle, int needleLength, byte firstByte)
+    {
+        int candidate = fromIndex;
+        while (candidate >= haystackOffset) {
+            candidate = haystack.lastIndexOfByte(firstByte, candidate);
+            if (candidate < haystackOffset) {
+                return -1;
+            }
+            if (haystack.equals(candidate, needleLength, needle, 0, needleLength)) {
+                return candidate;
+            }
+            candidate--;
+        }
+        return -1;
     }
 
     @ColumnarScalar
@@ -1102,10 +1159,24 @@ public final class StringFunctions
     @SqlType(StandardTypes.BOOLEAN)
     public static boolean startsWith(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice prefix)
     {
-        if (source.length() < prefix.length()) {
-            return false;
-        }
-        return source.compareTo(0, prefix.length(), prefix, 0, prefix.length()) == 0;
+        return startsWith(source, 0, source.length(), prefix);
+    }
+
+    @ScalarFunction("starts_with")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.BOOLEAN)
+    public static boolean startsWith(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock sourceBlock,
+            @BlockIndex int position,
+            @SqlType("varchar(y)") Slice prefix)
+    {
+        return startsWith(sourceBlock.getRawSlice(), sourceBlock.getRawSliceOffset(position), sourceBlock.getSliceLength(position), prefix);
+    }
+
+    private static boolean startsWith(Slice source, int sourceOffset, int sourceLength, Slice prefix)
+    {
+        int prefixLength = prefix.length();
+        return sourceLength >= prefixLength && source.equals(sourceOffset, prefixLength, prefix, 0, prefixLength);
     }
 
     @Description("Determine whether source ends with suffix or not")
@@ -1114,10 +1185,24 @@ public final class StringFunctions
     @SqlType(StandardTypes.BOOLEAN)
     public static boolean endsWith(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice suffix)
     {
-        if (source.length() < suffix.length()) {
-            return false;
-        }
-        return source.compareTo(source.length() - suffix.length(), suffix.length(), suffix, 0, suffix.length()) == 0;
+        return endsWith(source, 0, source.length(), suffix);
+    }
+
+    @ScalarFunction("ends_with")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.BOOLEAN)
+    public static boolean endsWith(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock sourceBlock,
+            @BlockIndex int position,
+            @SqlType("varchar(y)") Slice suffix)
+    {
+        return endsWith(sourceBlock.getRawSlice(), sourceBlock.getRawSliceOffset(position), sourceBlock.getSliceLength(position), suffix);
+    }
+
+    private static boolean endsWith(Slice source, int sourceOffset, int sourceLength, Slice suffix)
+    {
+        int suffixLength = suffix.length();
+        return sourceLength >= suffixLength && source.equals(sourceOffset + sourceLength - suffixLength, suffixLength, suffix, 0, suffixLength);
     }
 
     @Description("Translate characters from the source string based on original and translations strings")

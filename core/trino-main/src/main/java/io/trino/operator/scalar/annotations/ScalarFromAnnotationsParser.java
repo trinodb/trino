@@ -20,15 +20,20 @@ import io.trino.operator.annotations.FunctionsParserHelper;
 import io.trino.operator.scalar.ParametricScalar;
 import io.trino.operator.scalar.ScalarHeader;
 import io.trino.operator.scalar.annotations.ParametricScalarImplementation.SpecializedSignature;
+import io.trino.spi.function.BlockPosition;
 import io.trino.spi.function.ColumnarScalar;
 import io.trino.spi.function.ColumnarScalarSpecializer;
+import io.trino.spi.function.OperatorType;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.ScalarOperator;
 import io.trino.spi.function.Signature;
 import io.trino.spi.function.SqlType;
+import io.trino.spi.type.TypeTemplate;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.lang.reflect.Parameter;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -37,6 +42,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.concat;
 import static io.trino.operator.scalar.annotations.OperatorValidator.validateOperator;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
@@ -68,11 +74,12 @@ public final class ScalarFromAnnotationsParser
     {
         List<Method> columnarMethods = findColumnarMethods(clazz);
         Set<Method> matchedColumnarMethods = new HashSet<>();
+        Optional<Constructor<?>> constructor = FunctionsParserHelper.findConstructor(clazz);
         ImmutableList.Builder<SqlScalarFunction> builder = ImmutableList.builder();
-        for (ScalarHeaderAndMethods methods : findScalarsInFunctionSetClass(clazz, columnarMethods)) {
+        for (ScalarHeaderAndMethods methods : findScalarsInFunctionSetClass(clazz, constructor, columnarMethods)) {
             boolean deprecated = methods.methods().iterator().next().getAnnotationsByType(Deprecated.class).length > 0;
             // Non-static function only makes sense in classes annotated with @ScalarFunction or @ScalarOperator.
-            builder.add(parseParametricScalar(methods, FunctionsParserHelper.findConstructor(clazz), deprecated, matchedColumnarMethods));
+            builder.add(parseParametricScalar(methods, constructor, deprecated, matchedColumnarMethods));
         }
         for (Method method : columnarMethods) {
             checkCondition(matchedColumnarMethods.contains(method),
@@ -105,33 +112,116 @@ public final class ScalarFromAnnotationsParser
         return builder.build();
     }
 
-    private static List<ScalarHeaderAndMethods> findScalarsInFunctionSetClass(Class<?> annotated, List<Method> columnarMethods)
+    private static List<ScalarHeaderAndMethods> findScalarsInFunctionSetClass(Class<?> annotated, Optional<Constructor<?>> constructor, List<Method> columnarMethods)
     {
-        ImmutableList.Builder<ScalarHeaderAndMethods> builder = ImmutableList.builder();
         for (Method columnarMethod : columnarMethods) {
             checkCondition(columnarMethod.getAnnotation(ScalarFunction.class) != null || columnarMethod.getAnnotation(ScalarOperator.class) != null,
                     FUNCTION_IMPLEMENTATION_ERROR,
                     "Columnar method [%s] in a function set is missing @ScalarFunction or @ScalarOperator",
                     columnarMethod);
         }
-        for (Method method : FunctionsParserHelper.findPublicMethodsWithAnnotation(annotated, ScalarFunction.class, ScalarOperator.class, SqlType.class).stream()
+
+        List<Method> scalarMethods = FunctionsParserHelper.findPublicMethodsWithAnnotation(annotated, ScalarFunction.class, ScalarOperator.class, SqlType.class).stream()
                 .filter(candidate -> !isColumnarMethod(candidate))
-                .toList()) {
+                .toList();
+
+        List<Method> plainMethods = new ArrayList<>();
+        List<Method> blockPositionMethods = new ArrayList<>();
+        for (Method method : scalarMethods) {
             checkCondition((method.getAnnotation(ScalarFunction.class) != null) || (method.getAnnotation(ScalarOperator.class) != null),
                     FUNCTION_IMPLEMENTATION_ERROR,
                     "Method [%s] annotated with @SqlType is missing @ScalarFunction or @ScalarOperator",
                     method);
-            for (ScalarHeader header : ScalarHeader.fromAnnotatedElement(method)) {
-                List<Method> matchingColumnarMethods = columnarMethods.stream()
-                        .filter(columnarMethod -> ScalarHeader.fromAnnotatedElement(columnarMethod).stream()
-                                .anyMatch(columnarHeader -> columnarHeader.getName().equals(header.getName()) && columnarHeader.getOperatorType().equals(header.getOperatorType())))
-                        .toList();
-                builder.add(new ScalarHeaderAndMethods(header, ImmutableList.of(method), matchingColumnarMethods));
+            if (hasBlockPositionParameter(method)) {
+                blockPositionMethods.add(method);
+            }
+            else {
+                plainMethods.add(method);
             }
         }
-        List<ScalarHeaderAndMethods> methods = builder.build();
-        checkArgument(!methods.isEmpty(), "Class [%s] does not have any methods annotated with @ScalarFunction or @ScalarOperator", annotated.getName());
-        return methods;
+
+        if (blockPositionMethods.isEmpty()) {
+            ImmutableList.Builder<ScalarHeaderAndMethods> builder = ImmutableList.builder();
+            for (Method method : plainMethods) {
+                for (ScalarHeader header : ScalarHeader.fromAnnotatedElement(method)) {
+                    builder.add(new ScalarHeaderAndMethods(header, ImmutableList.of(method), matchingColumnarMethods(columnarMethods, header)));
+                }
+            }
+            List<ScalarHeaderAndMethods> entries = builder.build();
+            checkArgument(!entries.isEmpty(), "Class [%s] does not have any methods annotated with @ScalarFunction or @ScalarOperator", annotated.getName());
+            return entries;
+        }
+
+        // Pair @BlockPosition overloads with their matching plain overload in two passes so a
+        // function-set class can provide multiple calling conventions for the same scalar signature.
+        // The plain overload's ScalarHeader (description, aliases, hidden, deterministic, neverFails) wins.
+        List<ScalarHeaderAndMethodsBuilder> entryBuilders = new ArrayList<>();
+        Map<FunctionSignatureKey, List<Method>> methodsByKey = new HashMap<>();
+        for (Method method : plainMethods) {
+            SpecializedSignature specializedSignature = new ParametricScalarImplementation.Parser(method, constructor).getSpecializedSignature();
+            for (ScalarHeader header : ScalarHeader.fromAnnotatedElement(method)) {
+                List<Method> choiceMethods = new ArrayList<>();
+                choiceMethods.add(method);
+                entryBuilders.add(new ScalarHeaderAndMethodsBuilder(header, choiceMethods, matchingColumnarMethods(columnarMethods, header)));
+                methodsByKey.putIfAbsent(FunctionSignatureKey.from(header, specializedSignature), choiceMethods);
+            }
+        }
+
+        for (Method method : blockPositionMethods) {
+            SpecializedSignature specializedSignature = new ParametricScalarImplementation.Parser(method, constructor).getSpecializedSignature();
+            for (ScalarHeader header : ScalarHeader.fromAnnotatedElement(method)) {
+                List<Method> choiceMethods = methodsByKey.get(FunctionSignatureKey.from(header, specializedSignature));
+                checkCondition(
+                        choiceMethods != null,
+                        FUNCTION_IMPLEMENTATION_ERROR,
+                        "Block position method [%s] does not match a scalar overload",
+                        method);
+                choiceMethods.add(method);
+            }
+        }
+
+        checkArgument(!entryBuilders.isEmpty(), "Class [%s] does not have any methods annotated with @ScalarFunction or @ScalarOperator", annotated.getName());
+        return entryBuilders.stream()
+                .map(entry -> new ScalarHeaderAndMethods(entry.header(), ImmutableList.copyOf(entry.methods()), entry.columnarMethods()))
+                .collect(toImmutableList());
+    }
+
+    private static List<Method> matchingColumnarMethods(List<Method> columnarMethods, ScalarHeader header)
+    {
+        return columnarMethods.stream()
+                .filter(columnarMethod -> ScalarHeader.fromAnnotatedElement(columnarMethod).stream()
+                        .anyMatch(columnarHeader -> columnarHeader.getName().equals(header.getName()) && columnarHeader.getOperatorType().equals(header.getOperatorType())))
+                .toList();
+    }
+
+    private static boolean hasBlockPositionParameter(Method method)
+    {
+        for (Parameter parameter : method.getParameters()) {
+            if (parameter.isAnnotationPresent(BlockPosition.class)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private record ScalarHeaderAndMethodsBuilder(ScalarHeader header, List<Method> methods, List<Method> columnarMethods) {}
+
+    private record FunctionSignatureKey(
+            String name,
+            Optional<OperatorType> operatorType,
+            Optional<TypeTemplate> receiverType,
+            boolean instanceMethod,
+            SpecializedSignature specializedSignature)
+    {
+        private static FunctionSignatureKey from(ScalarHeader header, SpecializedSignature specializedSignature)
+        {
+            return new FunctionSignatureKey(
+                    header.getName(),
+                    header.getOperatorType(),
+                    header.getReceiverType(),
+                    header.isInstanceMethod(),
+                    specializedSignature);
+        }
     }
 
     private static SqlScalarFunction parseParametricScalar(

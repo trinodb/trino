@@ -25,6 +25,7 @@ import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.DictionaryId;
 import io.trino.spi.block.MapHashTables;
 import io.trino.spi.block.ValueBlock;
+import io.trino.spi.block.VariantMetadataCache;
 import io.trino.spi.type.Type;
 
 import java.lang.invoke.MethodHandle;
@@ -236,6 +237,12 @@ public abstract class AbstractTestBlock
                 }
                 else if (type == MapHashTables.class) {
                     retainedSize += ((MapHashTables) field.get(block)).getRetainedSizeInBytes();
+                }
+                else if (type == VariantMetadataCache.class) {
+                    VariantMetadataCache metadataCache = (VariantMetadataCache) field.get(block);
+                    if (metadataCache != null) {
+                        retainedSize += metadataCache.getRetainedSizeInBytes();
+                    }
                 }
                 else if (type == MethodHandle.class) {
                     // MethodHandles are only used in MapBlock,

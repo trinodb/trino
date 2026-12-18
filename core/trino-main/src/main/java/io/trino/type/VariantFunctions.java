@@ -14,11 +14,15 @@
 package io.trino.type;
 
 import io.airlift.slice.Slice;
+import io.trino.spi.block.VariantBlock;
+import io.trino.spi.function.BlockIndex;
+import io.trino.spi.function.BlockPosition;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.variant.Metadata;
 import io.trino.spi.variant.Variant;
+import io.trino.spi.variant.VariantDecoder;
 
 public final class VariantFunctions
 {
@@ -40,5 +44,16 @@ public final class VariantFunctions
     public static boolean variantIsNull(@SqlType(StandardTypes.VARIANT) Variant value)
     {
         return value.isNull();
+    }
+
+    @ScalarFunction
+    @SqlType(StandardTypes.BOOLEAN)
+    public static boolean variantIsNull(@BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block, @BlockIndex int position)
+    {
+        int valueOffset = block.getValueOffset(position);
+        if (block.getValueLength(position) < 1) {
+            throw new IndexOutOfBoundsException("Empty variant value");
+        }
+        return VariantDecoder.isNull(block.getValueSlice(), valueOffset);
     }
 }

@@ -128,9 +128,9 @@ public class ParametricScalarImplementation
         }
 
         ParametricScalarImplementationChoice defaultChoice = choices.get(0);
-        boolean hasBlockPositionArgument = defaultChoice.getArgumentConventions().stream()
+        boolean defaultChoiceHasNoBlockPosition = defaultChoice.getArgumentConventions().stream()
                 .noneMatch(argumentConvention -> BLOCK_POSITION == argumentConvention || BLOCK_POSITION_NOT_NULL == argumentConvention);
-        checkArgument(hasBlockPositionArgument, "default choice can not use the block and position calling convention: %s", signature);
+        checkArgument(defaultChoiceHasNoBlockPosition, "default choice can not use the block and position calling convention: %s", signature);
 
         boolean returnNullability = defaultChoice.getReturnConvention().isNullable();
         checkArgument(choices.stream().allMatch(choice -> choice.getReturnConvention().isNullable() == returnNullability), "all choices must have the same nullable flag: %s", signature);
@@ -144,6 +144,14 @@ public class ParametricScalarImplementation
                 choices.stream().allMatch(choice -> matches(argumentNullability, choice.getArgumentConventions())),
                 "all choices must have the same nullable parameter flags: %s",
                 signature);
+    }
+
+    private static boolean isBlockPositionConvention(InvocationArgumentConvention argumentConvention)
+    {
+        return argumentConvention == BLOCK_POSITION ||
+                argumentConvention == BLOCK_POSITION_NOT_NULL ||
+                argumentConvention == VALUE_BLOCK_POSITION ||
+                argumentConvention == VALUE_BLOCK_POSITION_NOT_NULL;
     }
 
     @Override
@@ -363,7 +371,7 @@ public class ParametricScalarImplementation
             this.constructorDependencies = ImmutableList.copyOf(requireNonNull(constructorDependencies, "constructorDependencies is null"));
 
             this.numberOfBlockPositionArguments = (int) argumentConventions.stream()
-                    .filter(argumentConvention -> BLOCK_POSITION == argumentConvention || BLOCK_POSITION_NOT_NULL == argumentConvention)
+                    .filter(ParametricScalarImplementation::isBlockPositionConvention)
                     .count();
         }
 
@@ -412,10 +420,7 @@ public class ParametricScalarImplementation
         @Override
         public int compareTo(ParametricScalarImplementationChoice choice)
         {
-            if (choice.numberOfBlockPositionArguments < this.numberOfBlockPositionArguments) {
-                return 1;
-            }
-            return -1;
+            return Integer.compare(this.numberOfBlockPositionArguments, choice.numberOfBlockPositionArguments);
         }
     }
 
@@ -652,7 +657,7 @@ public class ParametricScalarImplementation
                             }
                         }
 
-                        if (argumentConvention == BLOCK_POSITION || argumentConvention == BLOCK_POSITION_NOT_NULL || argumentConvention == VALUE_BLOCK_POSITION || argumentConvention == VALUE_BLOCK_POSITION_NOT_NULL) {
+                        if (isBlockPositionConvention(argumentConvention)) {
                             argumentNativeContainerTypes.add(Optional.of(type.nativeContainerType()));
                         }
                         else {

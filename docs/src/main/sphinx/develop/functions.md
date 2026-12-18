@@ -291,7 +291,11 @@ implementation must not call `SourcePage.selectPositions()`.
 In a function-set class, annotate a columnar method or specializer with the
 same `@ScalarFunction` or `@ScalarOperator` annotation as the scalar overloads
 to associate them. A function cannot mix direct columnar methods and a
-columnar specializer for the same SQL signature.
+columnar specializer for the same SQL signature. Similarly, `@BlockPosition`
+overloads in a function-set class pair with their matching plain scalar
+overload by function identity and specialized signature, inheriting the plain
+overload's header attributes (`@Description`, aliases, `hidden`,
+`deterministic`, and `neverFails`).
 
 ## Another scalar function example
 

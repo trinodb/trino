@@ -95,8 +95,19 @@ public final class VariantDecoder
 
     public static int valueSize(Slice data, int offset)
     {
+        return valueSize(data, offset, data.length() - offset);
+    }
+
+    /// Returns the encoded byte length of the variant value at {@code offset}, validating that the
+    /// value's header and payload fit within {@code length} bytes.
+    ///
+    /// @throws IndexOutOfBoundsException if the encoded value extends past {@code offset + length}
+    public static int valueSize(Slice data, int offset, int length)
+    {
+        checkFromIndexSize(offset, length, data.length());
+        checkFromIndexSize(0, 1, length);
         byte header = data.getByte(offset);
-        return switch (Header.getBasicType(header)) {
+        int size = switch (Header.getBasicType(header)) {
             case PRIMITIVE -> switch (getPrimitiveType(header)) {
                 case NULL -> ENCODED_NULL_SIZE;
                 case BOOLEAN_TRUE, BOOLEAN_FALSE -> ENCODED_BOOLEAN_SIZE;
@@ -111,36 +122,57 @@ public final class VariantDecoder
                 case DATE -> ENCODED_DATE_SIZE;
                 case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS, TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> ENCODED_TIMESTAMP_SIZE;
                 case FLOAT -> ENCODED_FLOAT_SIZE;
-                case BINARY, STRING -> 5 + data.getInt(offset + 1);
+                case BINARY, STRING -> {
+                    checkFromIndexSize(0, 5, length);
+                    int payloadLength = data.getInt(offset + 1);
+                    checkFromIndexSize(5, payloadLength, length);
+                    yield 5 + payloadLength;
+                }
                 case TIME_NTZ_MICROS -> ENCODED_TIME_SIZE;
                 case UUID -> ENCODED_UUID_SIZE;
             };
             case SHORT_STRING -> 1 + shortStringLength(header);
-            case ARRAY -> arraySize(data, offset, header);
-            case OBJECT -> objectSize(data, offset, header);
+            case ARRAY -> arraySize(data, offset, length, header);
+            case OBJECT -> objectSize(data, offset, length, header);
         };
+        checkFromIndexSize(0, size, length);
+        return size;
     }
 
-    private static int arraySize(Slice data, int offset, byte header)
+    private static int arraySize(Slice data, int offset, int length, byte header)
     {
         boolean large = arrayIsLarge(header);
         int offsetSize = arrayFieldOffsetSize(header);
+        int headerPrefix = 1 + (large ? 4 : 1);
+        checkFromIndexSize(0, headerPrefix, length);
         int count = large ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
-        int offsetsStart = offset + 1 + (large ? 4 : 1);
-        int valuesStart = offsetsStart + (count + 1) * offsetSize;
-        return valuesStart - offset + readOffset(data, offsetsStart + count * offsetSize, offsetSize);
+        checkState(count >= 0, () -> "Corrupt array count: " + count);
+        long valuesRelativeStart = (long) headerPrefix + (long) (count + 1) * offsetSize;
+        if (valuesRelativeStart > length) {
+            throw new IndexOutOfBoundsException("Array header exceeds value length");
+        }
+        int totalValuesSize = readOffset(data, offset + headerPrefix + count * offsetSize, offsetSize);
+        checkFromIndexSize((int) valuesRelativeStart, totalValuesSize, length);
+        return (int) valuesRelativeStart + totalValuesSize;
     }
 
-    private static int objectSize(Slice data, int offset, byte header)
+    private static int objectSize(Slice data, int offset, int length, byte header)
     {
         boolean large = objectIsLarge(header);
         int offsetSize = objectFieldOffsetSize(header);
         int idSize = objectFieldIdSize(header);
+        int headerPrefix = 1 + (large ? 4 : 1);
+        checkFromIndexSize(0, headerPrefix, length);
         int count = large ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
-        int idsStart = offset + 1 + (large ? 4 : 1);
-        int offsetsStart = idsStart + count * idSize;
-        int valuesStart = offsetsStart + (count + 1) * offsetSize;
-        return valuesStart - offset + readOffset(data, offsetsStart + count * offsetSize, offsetSize);
+        checkState(count >= 0, () -> "Corrupt object field count: " + count);
+        long offsetsRelativeStart = (long) headerPrefix + (long) count * idSize;
+        long valuesRelativeStart = offsetsRelativeStart + (long) (count + 1) * offsetSize;
+        if (valuesRelativeStart > length) {
+            throw new IndexOutOfBoundsException("Object header exceeds value length");
+        }
+        int totalValuesSize = readOffset(data, offset + (int) offsetsRelativeStart + count * offsetSize, offsetSize);
+        checkFromIndexSize((int) valuesRelativeStart, totalValuesSize, length);
+        return (int) valuesRelativeStart + totalValuesSize;
     }
 
     public static boolean isNull(Slice data, int offset)
