@@ -1114,6 +1114,13 @@ public class DeltaLakeMetadata
     }
 
     @Override
+    public boolean mayListUnresolvedRelation(ConnectorSession session, SchemaTableName name)
+    {
+        // Unsupported reader versions and features cause getTableHandle to return null for existing tables.
+        return metastore.getRawMetastoreTable(name.getSchemaName(), name.getTableName()).isPresent();
+    }
+
+    @Override
     public Map<SchemaTableName, RelationType> getRelationTypes(ConnectorSession session, Optional<String> schemaName)
     {
         return streamTables(session, schemaName)

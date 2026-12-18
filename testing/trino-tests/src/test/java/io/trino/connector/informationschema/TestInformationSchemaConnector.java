@@ -234,6 +234,8 @@ public class TestInformationSchemaConnector
                         .add("ConnectorMetadata.getTableHandle(schema=test_schema2, table=test_table1)")
                         .add("ConnectorMetadata.getTableHandle(schema=test_schema3_empty, table=test_table1)")
                         .add("ConnectorMetadata.getTableHandle(schema=test_schema4_empty, table=test_table1)")
+                        .add("ConnectorMetadata.mayListUnresolvedRelation(schema=test_schema3_empty, table=test_table1)")
+                        .add("ConnectorMetadata.mayListUnresolvedRelation(schema=test_schema4_empty, table=test_table1)")
                         .build());
         assertMetadataCalls(
                 "SELECT count(table_name), count(table_type) from test_catalog.information_schema.tables WHERE table_name LIKE 'test_t_ble1'",
@@ -270,6 +272,8 @@ public class TestInformationSchemaConnector
                         .add("ConnectorMetadata.getTableHandle(schema=test_schema2, table=test_table1)")
                         .add("ConnectorMetadata.getTableHandle(schema=test_schema3_empty, table=test_table1)")
                         .add("ConnectorMetadata.getTableHandle(schema=test_schema4_empty, table=test_table1)")
+                        .add("ConnectorMetadata.mayListUnresolvedRelation(schema=test_schema3_empty, table=test_table1)")
+                        .add("ConnectorMetadata.mayListUnresolvedRelation(schema=test_schema4_empty, table=test_table1)")
                         .build());
         assertMetadataCalls(
                 "SELECT count(*) from test_catalog.information_schema.columns WHERE table_schema = 'test_schema1' AND table_name = 'test_table1'",

@@ -316,6 +316,14 @@ public class ClassLoaderSafeConnectorMetadata
     }
 
     @Override
+    public boolean mayListUnresolvedRelation(ConnectorSession session, SchemaTableName name)
+    {
+        try (ThreadContextClassLoader _ = new ThreadContextClassLoader(classLoader)) {
+            return delegate.mayListUnresolvedRelation(session, name);
+        }
+    }
+
+    @Override
     public Map<SchemaTableName, RelationType> getRelationTypes(ConnectorSession session, Optional<String> schemaName)
     {
         try (ThreadContextClassLoader _ = new ThreadContextClassLoader(classLoader)) {

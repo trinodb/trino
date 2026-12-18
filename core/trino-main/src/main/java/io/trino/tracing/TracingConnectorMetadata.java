@@ -289,6 +289,15 @@ public class TracingConnectorMetadata
     }
 
     @Override
+    public boolean mayListUnresolvedRelation(ConnectorSession session, SchemaTableName name)
+    {
+        Span span = startSpan("mayListUnresolvedRelation", name);
+        try (var _ = scopedSpan(span)) {
+            return delegate.mayListUnresolvedRelation(session, name);
+        }
+    }
+
+    @Override
     public Map<SchemaTableName, RelationType> getRelationTypes(ConnectorSession session, Optional<String> schemaName)
     {
         Span span = startSpan("getRelationTypes", schemaName);
