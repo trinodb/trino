@@ -24,6 +24,7 @@ import java.util.Arrays;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
+import static io.airlift.slice.SizeOf.sizeOfByteArray;
 import static java.lang.Math.addExact;
 import static java.lang.Math.clamp;
 import static java.lang.Math.max;
@@ -51,6 +52,8 @@ public final class AppendOnlyVariableWidthData
     private int openChunkOffset;
 
     private long chunksRetainedSizeInBytes;
+    // counted in the retained size only while beforeNewChunk runs
+    private long pendingChunkRetainedSizeInBytes;
 
     private long allocatedBytes;
     private long freeBytes;
@@ -74,7 +77,7 @@ public final class AppendOnlyVariableWidthData
     {
         return addExact(
                 INSTANCE_SIZE,
-                addExact(chunksRetainedSizeInBytes, sizeOf(chunks.elements())));
+                addExact(addExact(chunksRetainedSizeInBytes, pendingChunkRetainedSizeInBytes), sizeOf(chunks.elements())));
     }
 
     public long getFreeBytes()
@@ -84,6 +87,17 @@ public final class AppendOnlyVariableWidthData
 
     public byte[] allocate(byte[] pointer, int pointerOffset, int size)
     {
+        return allocate(pointer, pointerOffset, size, () -> {});
+    }
+
+    /**
+     * Before allocating a chunk, calls {@code beforeNewChunk} while {@link #getRetainedSizeBytes()}
+     * counts the chunk. If {@code beforeNewChunk} throws, the chunks and the pointer are unchanged.
+     * Adding the chunk can grow the list of chunks, which {@link #getRetainedSizeBytes()} counts
+     * only afterward.
+     */
+    byte[] allocate(byte[] pointer, int pointerOffset, int size, Runnable beforeNewChunk)
+    {
         if (size == 0) {
             writePointer(pointer, pointerOffset, 0, 0);
             return EMPTY_CHUNK;
@@ -91,15 +105,23 @@ public final class AppendOnlyVariableWidthData
 
         byte[] openChunk = chunks.isEmpty() ? EMPTY_CHUNK : chunks.getLast();
         if (openChunk.length - openChunkOffset < size) {
-            // record unused space as free bytes
-            freeBytes += (openChunk.length - openChunkOffset);
-
             // allocate enough space for 32 values of the current size, or 1.5x the current chunk size, whichever is larger
             int newSize = Ints.saturatedCast(max(size * 32L, nextChunkSize(openChunk.length)));
             // constrain to be between min and max chunk size
             newSize = clamp(newSize, MIN_CHUNK_SIZE, MAX_CHUNK_SIZE);
             // jumbo rows get a separate allocation
             newSize = max(newSize, size);
+
+            pendingChunkRetainedSizeInBytes = sizeOfByteArray(newSize);
+            try {
+                beforeNewChunk.run();
+            }
+            finally {
+                pendingChunkRetainedSizeInBytes = 0;
+            }
+
+            // record unused space as free bytes
+            freeBytes += (openChunk.length - openChunkOffset);
             openChunk = new byte[newSize];
             chunks.add(openChunk);
             allocatedBytes += newSize;

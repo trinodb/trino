@@ -23,10 +23,12 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 
 import static io.airlift.slice.SizeOf.instanceSize;
-import static io.airlift.slice.SizeOf.sizeOf;
+import static io.airlift.slice.SizeOf.sizeOfByteArray;
+import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.operator.AppendOnlyVariableWidthData.POINTER_SIZE;
 import static io.trino.operator.AppendOnlyVariableWidthData.getChunkOffset;
 import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
+import static java.lang.Math.min;
 import static java.lang.Math.multiplyExact;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static java.util.Objects.requireNonNull;
@@ -68,6 +70,7 @@ final class FlatSet
 
     private int size;
     private int maxFill;
+    private long temporaryRehashRetainedSize;
 
     public FlatSet(
             Type type,
@@ -109,11 +112,20 @@ final class FlatSet
         return groups;
     }
 
+    private static long calculateTablesSize(int capacity, int recordSize)
+    {
+        int recordGroupCount = capacity < RECORDS_PER_GROUP ? 1 : (capacity + 1) >> RECORDS_PER_GROUP_SHIFT;
+        int recordGroupSize = multiplyExact(min(capacity, RECORDS_PER_GROUP), recordSize);
+        return sizeOfByteArray(capacity + VECTOR_LENGTH) +
+                sizeOfObjectArray(recordGroupCount) +
+                recordGroupCount * sizeOfByteArray(recordGroupSize);
+    }
+
     public long getEstimatedSize()
     {
         return INSTANCE_SIZE +
-                sizeOf(control) +
-                (sizeOf(recordGroups[0]) * recordGroups.length) +
+                calculateTablesSize(capacity, recordSize) +
+                temporaryRehashRetainedSize +
                 (variableWidthData == null ? 0 : variableWidthData.getRetainedSizeBytes());
     }
 
@@ -143,16 +155,20 @@ final class FlatSet
         return getIndex(block, position, hash) >= 0;
     }
 
-    public void add(Block block, int position)
+    /**
+     * Calls {@code updateMemoryReservation} before each larger table or chunk is allocated, with
+     * {@link #getEstimatedSize()} counting it, and again once a rehash frees the old tables.
+     */
+    public void add(Block block, int position, Runnable updateMemoryReservation)
     {
         if (block.isNull(position)) {
             hasNull = true;
             return;
         }
-        addNonNull(block, position, valueHashCode(block, position));
+        addNonNull(block, position, valueHashCode(block, position), updateMemoryReservation);
     }
 
-    private void addNonNull(Block block, int position, long hash)
+    private void addNonNull(Block block, int position, long hash, Runnable updateMemoryReservation)
     {
         int index = getIndex(block, position, hash);
         if (index >= 0) {
@@ -160,10 +176,10 @@ final class FlatSet
         }
 
         index = -index - 1;
-        insert(index, block, position, hash);
+        insert(index, block, position, hash, updateMemoryReservation);
         size++;
         if (size >= maxFill) {
-            rehash();
+            rehash(updateMemoryReservation);
         }
     }
 
@@ -217,10 +233,8 @@ final class FlatSet
         return bucket(vectorStartBucket + slot);
     }
 
-    private void insert(int index, Block block, int position, long hash)
+    private void insert(int index, Block block, int position, long hash, Runnable updateMemoryReservation)
     {
-        setControl(index, (byte) ((hash & 0x7F) | 0x80));
-
         byte[] records = getRecords(index);
         int recordOffset = getRecordOffset(index);
 
@@ -229,7 +243,7 @@ final class FlatSet
         int variableWidthChunkOffset = 0;
         if (variableWidthData != null) {
             int variableWidthLength = type.getFlatVariableWidthSize(block, position);
-            variableWidthChunk = variableWidthData.allocate(records, recordOffset, variableWidthLength);
+            variableWidthChunk = variableWidthData.allocate(records, recordOffset, variableWidthLength, updateMemoryReservation);
             variableWidthChunkOffset = getChunkOffset(records, recordOffset);
         }
 
@@ -240,6 +254,9 @@ final class FlatSet
             Throwables.throwIfUnchecked(throwable);
             throw new RuntimeException(throwable);
         }
+
+        // publish the slot only once its record is complete
+        setControl(index, (byte) ((hash & 0x7F) | 0x80));
     }
 
     private void setControl(int index, byte hashPrefix)
@@ -250,7 +267,7 @@ final class FlatSet
         }
     }
 
-    private void rehash()
+    private void rehash(Runnable updateMemoryReservation)
     {
         int oldCapacity = capacity;
         byte[] oldControl = control;
@@ -259,6 +276,15 @@ final class FlatSet
         long newCapacityLong = capacity * 2L;
         if (newCapacityLong > MAX_ARRAY_SIZE) {
             throw new TrinoException(GENERIC_INSUFFICIENT_RESOURCES, "Size of hash table cannot exceed 1 billion entries");
+        }
+
+        // count the new tables on top of the old ones, which stay live until the copy completes
+        temporaryRehashRetainedSize = calculateTablesSize((int) newCapacityLong, recordSize);
+        try {
+            updateMemoryReservation.run();
+        }
+        finally {
+            temporaryRehashRetainedSize = 0;
         }
 
         capacity = (int) newCapacityLong;
@@ -297,6 +323,9 @@ final class FlatSet
                 }
             }
         }
+
+        // release the reservation for the old tables
+        updateMemoryReservation.run();
     }
 
     private int bucket(int hash)

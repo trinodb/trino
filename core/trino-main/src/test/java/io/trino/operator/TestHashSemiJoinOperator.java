@@ -17,8 +17,11 @@ import com.google.common.collect.ImmutableList;
 import io.airlift.units.DataSize;
 import io.trino.ExceededMemoryLimitException;
 import io.trino.RowPagesBuilder;
+import io.trino.memory.context.LocalMemoryContext;
+import io.trino.operator.ChannelSet.ChannelSetBuilder;
 import io.trino.operator.SetBuilderOperator.SetBuilderOperatorFactory;
 import io.trino.spi.Page;
+import io.trino.spi.block.Block;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.JoinCompiler;
@@ -36,9 +39,14 @@ import java.util.concurrent.ScheduledExecutorService;
 
 import static com.google.common.collect.Iterables.concat;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.airlift.concurrent.MoreFutures.getDone;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.slice.SizeOf.instanceSize;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.block.BlockAssertions.createStringSequenceBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -46,6 +54,7 @@ import static io.trino.testing.MaterializedResult.resultBuilder;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
 
@@ -398,5 +407,81 @@ public class TestHashSemiJoinOperator
         })
                 .isInstanceOf(ExceededMemoryLimitException.class)
                 .hasMessageMatching("Query exceeded per-node memory limit of.*");
+    }
+
+    @Test
+    public void testSetGrowthReservesOldAndNewTables()
+    {
+        DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
+        SetBuilderOperatorFactory setBuilderOperatorFactory = new SetBuilderOperatorFactory(
+                1,
+                new PlanNodeId("test"),
+                BIGINT,
+                0,
+                10,
+                new JoinCompiler(typeOperators),
+                typeOperators);
+        Operator setBuilderOperator = setBuilderOperatorFactory.createOperator(driverContext);
+        OperatorContext operatorContext = setBuilderOperator.getOperatorContext();
+
+        // the set grows when it is 15/16 full, so 959 values fit in 1,024 slots and 1,919 values grow it once more, to 2,048 slots
+        setBuilderOperator.addInput(new Page(createLongSequenceBlock(0, 959)));
+        long before = operatorContext.getOperatorStats().getUserMemoryReservation().toBytes();
+        setBuilderOperator.addInput(new Page(createLongSequenceBlock(959, 1919)));
+        long after = operatorContext.getOperatorStats().getUserMemoryReservation().toBytes();
+
+        // while copying, the set holds both the old and the new tables, but only one set instance
+        long expectedPeak = before + after - instanceSize(FlatSet.class);
+        assertThat(operatorContext.getOperatorStats().getPeakUserMemoryReservation().toBytes()).isEqualTo(expectedPeak);
+
+        // the published set is the one the reservation counts
+        setBuilderOperator.finish();
+        assertThat(operatorContext.getOperatorStats().getUserMemoryReservation().toBytes()).isEqualTo(after);
+        assertThat(getDone(setBuilderOperatorFactory.getSetProvider().getChannelSet()).getEstimatedSizeInBytes()).isEqualTo(after);
+    }
+
+    @Test
+    public void testRefusedSetGrowthAllocatesNothing()
+    {
+        // in one page, the set grows to 1,024 slots, then needs about 28 kB while growing to 2,048 slots
+        assertRefusedSetGrowth(BIGINT, createLongSequenceBlock(0, 960), 24_000);
+        // the value would need a new 128 kB chunk
+        assertRefusedSetGrowth(VARCHAR, createStringsBlock("x".repeat(4096)), 64 * 1024);
+    }
+
+    private void assertRefusedSetGrowth(Type type, Block values, long memoryLimit)
+    {
+        LocalMemoryContext memoryContext = createLimitedMemoryContext(memoryLimit);
+        ChannelSetBuilder channelSetBuilder = new ChannelSetBuilder(type, typeOperators, memoryContext);
+
+        assertThatThrownBy(() -> channelSetBuilder.addAll(values))
+                .isInstanceOf(ExceededMemoryLimitException.class)
+                .hasMessageMatching("Query exceeded per-node memory limit of.*");
+        // the set did not allocate the refused tables or chunk
+        assertThat(channelSetBuilder.build().getEstimatedSizeInBytes()).isEqualTo(memoryContext.getBytes());
+    }
+
+    @Test
+    public void testSetUsableAfterRefusedChunk()
+    {
+        LocalMemoryContext memoryContext = createLimitedMemoryContext(64 * 1024);
+        ChannelSetBuilder channelSetBuilder = new ChannelSetBuilder(VARCHAR, typeOperators, memoryContext);
+        assertThatThrownBy(() -> channelSetBuilder.addAll(createStringsBlock("x".repeat(4096))))
+                .isInstanceOf(ExceededMemoryLimitException.class);
+
+        // 20 values grow the set past 16 slots, which copies every published slot
+        channelSetBuilder.addAll(createStringSequenceBlock(0, 20));
+        ChannelSet channelSet = channelSetBuilder.build();
+        assertThat(channelSet.size()).isEqualTo(20);
+        assertThat(channelSet.contains(createStringsBlock(""), 0)).isFalse();
+    }
+
+    private LocalMemoryContext createLimitedMemoryContext(long memoryLimit)
+    {
+        return createTaskContext(executor, scheduledExecutor, TEST_SESSION, DataSize.ofBytes(memoryLimit))
+                .addPipelineContext(0, true, true, false)
+                .addDriverContext()
+                .addOperatorContext(0, new PlanNodeId("test"), SetBuilderOperator.class.getSimpleName())
+                .localUserMemoryContext();
     }
 }
