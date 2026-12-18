@@ -25,6 +25,7 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import jakarta.annotation.Nullable;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -61,22 +62,11 @@ public class JoinDomainBuilder
     private static final VarHandle LONG_HANDLE = MethodHandles.byteArrayViewVarHandle(long[].class, LITTLE_ENDIAN);
 
     private final Type type;
+    private final Operators operators;
 
     private final int maxDistinctValues;
     private final long maxFilterSizeInBytes;
     private final Runnable notifyStateChange;
-
-    private final MethodHandle readFlat;
-    private final MethodHandle writeFlat;
-
-    private final MethodHandle hashFlat;
-    private final MethodHandle hashBlock;
-
-    private final MethodHandle identicalFlatFlat;
-    private final MethodHandle identicalFlatBlock;
-
-    private final MethodHandle compareFlatFlat;
-    private final MethodHandle compareBlockBlock;
 
     private final int distinctRecordSize;
     private final int distinctRecordValueOffset;
@@ -107,38 +97,59 @@ public class JoinDomainBuilder
      */
     private boolean nullAllowed;
 
-    public JoinDomainBuilder(
+    public record Operators(
             Type type,
+            boolean minMaxSupported,
+            MethodHandle readFlat,
+            MethodHandle writeFlat,
+            MethodHandle hashFlat,
+            MethodHandle hashBlock,
+            MethodHandle identicalFlatFlat,
+            MethodHandle identicalFlatBlock,
+            @Nullable MethodHandle compareFlatFlat,
+            @Nullable MethodHandle compareBlockBlock)
+    {
+        public static Operators create(Type type, TypeOperators typeOperators)
+        {
+            requireNonNull(type, "type is null");
+            requireNonNull(typeOperators, "typeOperators is null");
+            // Skipping REAL, DOUBLE and NUMBER in min/max collection to avoid dealing with NaN values
+            boolean minMaxSupported = type.isOrderable() && type != REAL && type != DOUBLE && type != NUMBER;
+            MethodHandle compareFlatFlat = null;
+            MethodHandle compareBlockBlock = null;
+            if (minMaxSupported) {
+                compareFlatFlat = typeOperators.getComparisonUnorderedLastOperator(type, simpleConvention(FAIL_ON_NULL, FLAT, FLAT));
+                compareBlockBlock = typeOperators.getComparisonUnorderedLastOperator(type, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, VALUE_BLOCK_POSITION_NOT_NULL));
+            }
+            return new Operators(
+                    type,
+                    minMaxSupported,
+                    typeOperators.getReadValueOperator(type, simpleConvention(BLOCK_BUILDER, FLAT)),
+                    typeOperators.getReadValueOperator(type, simpleConvention(FLAT_RETURN, VALUE_BLOCK_POSITION_NOT_NULL)),
+                    typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, FLAT)),
+                    typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL)),
+                    typeOperators.getIdenticalOperator(type, simpleConvention(FAIL_ON_NULL, FLAT, FLAT)),
+                    typeOperators.getIdenticalOperator(type, simpleConvention(FAIL_ON_NULL, FLAT, VALUE_BLOCK_POSITION_NOT_NULL)),
+                    compareFlatFlat,
+                    compareBlockBlock);
+        }
+    }
+
+    public JoinDomainBuilder(
+            Operators operators,
             int maxDistinctValues,
             DataSize maxFilterSize,
             boolean minMaxEnabled,
-            Runnable notifyStateChange,
-            TypeOperators typeOperators)
+            Runnable notifyStateChange)
     {
-        this.type = requireNonNull(type, "type is null");
+        this.operators = requireNonNull(operators, "operators is null");
+        this.type = operators.type();
 
         this.maxDistinctValues = maxDistinctValues;
         this.maxFilterSizeInBytes = maxFilterSize.toBytes();
         this.notifyStateChange = requireNonNull(notifyStateChange, "notifyStateChange is null");
 
-        // Skipping REAL, DOUBLE and NUMBER in collectMinMaxValues to avoid dealing with NaN values
-        this.collectMinMax = minMaxEnabled && type.isOrderable() && type != REAL && type != DOUBLE && type != NUMBER;
-
-        this.readFlat = typeOperators.getReadValueOperator(type, simpleConvention(BLOCK_BUILDER, FLAT));
-        this.writeFlat = typeOperators.getReadValueOperator(type, simpleConvention(FLAT_RETURN, VALUE_BLOCK_POSITION_NOT_NULL));
-
-        this.hashFlat = typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, FLAT));
-        this.hashBlock = typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL));
-        this.identicalFlatFlat = typeOperators.getIdenticalOperator(type, simpleConvention(FAIL_ON_NULL, FLAT, FLAT));
-        this.identicalFlatBlock = typeOperators.getIdenticalOperator(type, simpleConvention(FAIL_ON_NULL, FLAT, VALUE_BLOCK_POSITION_NOT_NULL));
-        if (collectMinMax) {
-            this.compareFlatFlat = typeOperators.getComparisonUnorderedLastOperator(type, simpleConvention(FAIL_ON_NULL, FLAT, FLAT));
-            this.compareBlockBlock = typeOperators.getComparisonUnorderedLastOperator(type, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, VALUE_BLOCK_POSITION_NOT_NULL));
-        }
-        else {
-            this.compareFlatFlat = null;
-            this.compareBlockBlock = null;
-        }
+        this.collectMinMax = minMaxEnabled && operators.minMaxSupported();
 
         distinctCapacity = DEFAULT_DISTINCT_HASH_CAPACITY;
         distinctMaxFill = (distinctCapacity / 16) * 15;
@@ -408,7 +419,7 @@ public class JoinDomainBuilder
         }
 
         try {
-            writeFlat.invokeExact(
+            operators.writeFlat().invokeExact(
                     block,
                     position,
                     distinctRecords,
@@ -529,7 +540,7 @@ public class JoinDomainBuilder
                 variableChunkOffset = getChunkOffset(distinctRecords, recordOffset);
             }
 
-            readFlat.invokeExact(
+            operators.readFlat().invokeExact(
                     distinctRecords,
                     recordOffset + distinctRecordValueOffset,
                     variableWidthChunk,
@@ -561,7 +572,7 @@ public class JoinDomainBuilder
                 variableWidthOffset = getChunkOffset(values, recordOffset);
             }
 
-            return (long) hashFlat.invokeExact(
+            return (long) operators.hashFlat().invokeExact(
                     values,
                     recordOffset + distinctRecordValueOffset,
                     variableWidthChunk,
@@ -576,7 +587,7 @@ public class JoinDomainBuilder
     private long valueHashCode(ValueBlock right, int rightPosition)
     {
         try {
-            return (long) hashBlock.invokeExact(right, rightPosition);
+            return (long) operators.hashBlock().invokeExact(right, rightPosition);
         }
         catch (Throwable throwable) {
             Throwables.throwIfUnchecked(throwable);
@@ -596,7 +607,7 @@ public class JoinDomainBuilder
         }
 
         try {
-            return (boolean) identicalFlatBlock.invokeExact(
+            return (boolean) operators.identicalFlatBlock().invokeExact(
                     leftFixedRecordChunk,
                     leftRecordOffset + distinctRecordValueOffset,
                     leftVariableWidthChunk,
@@ -631,7 +642,7 @@ public class JoinDomainBuilder
         }
 
         try {
-            return (boolean) identicalFlatFlat.invokeExact(
+            return (boolean) operators.identicalFlatFlat().invokeExact(
                     leftFixedRecordChunk,
                     leftRecordOffset + distinctRecordValueOffset,
                     leftVariableWidthChunk,
@@ -650,7 +661,7 @@ public class JoinDomainBuilder
     private int valueCompare(ValueBlock left, int leftPosition, ValueBlock right, int rightPosition)
     {
         try {
-            return (int) (long) compareBlockBlock.invokeExact(
+            return (int) (long) operators.compareBlockBlock().invokeExact(
                     left,
                     leftPosition,
                     right,
@@ -679,7 +690,7 @@ public class JoinDomainBuilder
         }
 
         try {
-            return (int) (long) compareFlatFlat.invokeExact(
+            return (int) (long) operators.compareFlatFlat().invokeExact(
                     distinctRecords,
                     leftRecordOffset + distinctRecordValueOffset,
                     leftVariableWidthChunk,

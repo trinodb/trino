@@ -752,9 +752,17 @@ public class TestDynamicFilterSourceOperator
     {
         OperatorFactory operatorFactory = createOperatorFactory(channel(0, BIGINT), channel(1, BIGINT));
         try (Operator operator = createOperator(operatorFactory)) {
-            final long initialMemoryUsage = operator.getOperatorContext().getOperatorMemoryContext().getUserMemory();
+            assertMemory(operator).isZero();
 
+            // Builders are allocated on first input, so measure initial memory after one page
             List<Page> inputPages = ImmutableList.of(new Page(
+                    createLongsBlock(51),
+                    createLongsBlock(200)));
+            toPagesPartial(operator, inputPages.iterator());
+            final long initialMemoryUsage = operator.getOperatorContext().getOperatorMemoryContext().getUserMemory();
+            assertThat(initialMemoryUsage).isPositive();
+
+            inputPages = ImmutableList.of(new Page(
                     createLongSequenceBlock(51, 151),
                     createLongRepeatBlock(200, 100)));
             toPagesPartial(operator, inputPages.iterator());
@@ -813,7 +821,7 @@ public class TestDynamicFilterSourceOperator
             assertThat(stopsOnFinish.getOutput()).isNotNull();
             assertMemory(stopsOnFinish).isPositive();
             assertMemory(stopsOnInput).isPositive();
-            assertMemory(stopsOnFirstInput).isPositive();
+            assertMemory(stopsOnFirstInput).isZero();
 
             consumerCollectionComplete = true;
             Page firstInputPage = new Page(createLongsBlock(3, 4), createLongsBlock(13, 14));
