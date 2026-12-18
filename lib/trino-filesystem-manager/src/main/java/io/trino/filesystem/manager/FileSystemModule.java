@@ -13,6 +13,8 @@
  */
 package io.trino.filesystem.manager;
 
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Maps;
 import com.google.inject.Binder;
 import com.google.inject.Key;
 import com.google.inject.Provides;
@@ -66,6 +68,17 @@ public class FileSystemModule
 
     // Small, hot metadata files on the coordinator planning path: hits must not do I/O
     private static final CacheRequirements METADATA_CACHE_REQUIREMENTS = new CacheRequirements("filesystem.metadata", Set.of(LOW_LATENCY));
+
+    // Object storage schemes whose native file system is exposed to Hadoop; file systems for local files (file, local) are not exposed
+    private static final Set<String> HADOOP_NATIVE_SCHEMES = ImmutableSet.of(
+            "abfs",
+            "abfss",
+            "gs",
+            "s3",
+            "s3a",
+            "s3n",
+            "wasb",
+            "wasbs");
 
     private final String catalogName;
     private final ConnectorContext context;
@@ -162,7 +175,10 @@ public class FileSystemModule
             Optional<CacheKeyProvider> keyProvider,
             Tracer tracer)
     {
-        Optional<TrinoFileSystemFactory> hdfsFactory = hdfsFileSystemLoader.map(HdfsFileSystemLoader::create);
+        // Expose the native object storage file systems to Hadoop, for Hadoop file systems that
+        // resolve child file systems by scheme, such as ViewFS mount links
+        Map<String, TrinoFileSystemFactory> hadoopNativeFactories = Maps.filterKeys(factories, HADOOP_NATIVE_SCHEMES::contains);
+        Optional<TrinoFileSystemFactory> hdfsFactory = hdfsFileSystemLoader.map(hdfsLoader -> hdfsLoader.create(hadoopNativeFactories));
 
         Function<Location, TrinoFileSystemFactory> loader = location -> location.scheme()
                 .map(factories::get)

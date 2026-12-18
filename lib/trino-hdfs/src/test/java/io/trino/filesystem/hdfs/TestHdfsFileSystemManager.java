@@ -17,15 +17,21 @@ import com.google.common.collect.ImmutableMap;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.filesystem.TrinoInputStream;
+import io.trino.filesystem.memory.MemoryFileSystemFactory;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.testing.TestingConnectorContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 import java.io.IOException;
 import java.util.UUID;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 
+// Registers native file systems for the class loader, see TestTrinoFileSystemHadoopAdapter
+@ResourceLock("native-file-system-registry")
 class TestHdfsFileSystemManager
 {
     @Test
@@ -43,12 +49,34 @@ class TestHdfsFileSystemManager
 
         assertThat(manager.configure().keySet()).containsExactly("hive.dfs.verify-checksum");
 
-        TrinoFileSystemFactory factory = manager.create();
+        TrinoFileSystemFactory factory = manager.create(ImmutableMap.of());
         TrinoFileSystem fileSystem = factory.create(ConnectorIdentity.ofUser("test"));
 
         Location location = Location.of("/tmp/" + UUID.randomUUID());
         assertThat(fileSystem.newInputFile(location).exists()).isFalse();
 
         manager.stop();
+    }
+
+    @Test
+    void testNativeFileSystems()
+            throws IOException
+    {
+        MemoryFileSystemFactory memoryFactory = new MemoryFileSystemFactory();
+        TrinoFileSystem memory = memoryFactory.create(ConnectorIdentity.ofUser("test"));
+        memory.newOutputFile(Location.of("memory:///data/file.txt")).createOrOverwrite("content".getBytes(UTF_8));
+
+        HdfsFileSystemManager manager = new HdfsFileSystemManager(ImmutableMap.of(), "test", new TestingConnectorContext());
+        manager.configure();
+        TrinoFileSystem fileSystem = manager.create(ImmutableMap.of("memory", memoryFactory)).create(ConnectorIdentity.ofUser("test"));
+        try {
+            // The HDFS file system serves the location with the native file system passed to the manager
+            try (TrinoInputStream input = fileSystem.newInputFile(Location.of("memory:///data/file.txt")).newStream()) {
+                assertThat(new String(input.readAllBytes(), UTF_8)).isEqualTo("content");
+            }
+        }
+        finally {
+            manager.stop();
+        }
     }
 }
