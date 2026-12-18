@@ -178,7 +178,7 @@ public class SqlTaskExecution
             if (taskStateMachine.getState().isTerminatingOrDone()) {
                 taskHandle = null;
                 try (var closer = UncheckedCloser.create()) {
-                    registerDriverFactoryCleanup(closer, driverFactories);
+                    registerPipelineCleanup(closer, driverFactories, driverAndTaskTerminationTracker);
                 }
             }
             else {
@@ -202,18 +202,16 @@ public class SqlTaskExecution
     public synchronized void start()
     {
         try (SetThreadName _ = new SetThreadName("Task-" + getTaskId())) {
-            // Signal immediate termination complete if task termination has started
-            if (taskStateMachine.getState().isTerminating()) {
-                taskStateMachine.terminationComplete();
+            // Pipeline cleanup completes termination of a terminating task; a done task has nothing to schedule
+            if (taskHandle == null || taskStateMachine.getState().isTerminatingOrDone()) {
+                return;
             }
-            else if (taskHandle != null) {
-                // The scheduleDriversForTaskLifeCycle method calls enqueueDriverSplitRunner, which registers a callback with access to this object.
-                // The call back is accessed from another thread, so this code cannot be placed in the constructor. This must also happen before outputBuffer
-                // callbacks are registered to prevent a task completion check before task lifecycle splits are created
-                scheduleDriversForTaskLifeCycle();
-                // Output buffer state change listener callback must not run in the constructor to avoid leaking a reference to "this" across to another thread
-                outputBuffer.addStateChangeListener(new CheckTaskCompletionOnBufferFinish(SqlTaskExecution.this));
-            }
+            // The scheduleDriversForTaskLifeCycle method calls enqueueDriverSplitRunner, which registers a callback with access to this object.
+            // The call back is accessed from another thread, so this code cannot be placed in the constructor. This must also happen before outputBuffer
+            // callbacks are registered to prevent a task completion check before task lifecycle splits are created
+            scheduleDriversForTaskLifeCycle();
+            // Output buffer state change listener callback must not run in the constructor to avoid leaking a reference to "this" across to another thread
+            outputBuffer.addStateChangeListener(new CheckTaskCompletionOnBufferFinish(SqlTaskExecution.this));
         }
     }
 
@@ -238,24 +236,21 @@ public class SqlTaskExecution
             if (!state.isTerminatingOrDone()) {
                 return;
             }
-            // Every cleanup step runs even if an earlier one fails. The closer runs steps in reverse, so the task leaves the
-            // executor first, and termination is checked last, since there may be no live driver left to complete it
+            // Every cleanup step runs even if an earlier one fails. Removing the task from the executor is registered last,
+            // so it runs first
             try (var closer = UncheckedCloser.create()) {
-                if (state.isTerminating()) {
-                    closer.register(driverAndTaskTerminationTracker::checkTaskTermination);
-                }
-                if (!taskHandle.isDestroyed()) {
-                    registerDriverFactoryCleanup(closer, driverFactories);
-                    closer.register(() -> taskExecutor.removeTask(taskHandle));
-                }
+                registerPipelineCleanup(closer, driverFactories, driverAndTaskTerminationTracker);
+                closer.register(() -> taskExecutor.removeTask(taskHandle));
             }
         });
         return taskHandle;
     }
 
-    private static void registerDriverFactoryCleanup(UncheckedCloser closer, List<DriverFactory> driverFactories)
+    private static void registerPipelineCleanup(UncheckedCloser closer, List<DriverFactory> driverFactories, DriverAndTaskTerminationTracker driverAndTaskTerminationTracker)
     {
-        // The closer runs in reverse registration order, so register in reverse to close the factories in plan order
+        // The closer runs steps in reverse, so register completion first to run it after every pipeline has had its chance to close,
+        // and the factories in reverse to close them in plan order
+        closer.register(driverAndTaskTerminationTracker::pipelineCleanupComplete);
         for (DriverFactory driverFactory : driverFactories.reversed()) {
             closer.register(driverFactory::noMoreDrivers);
         }
@@ -545,7 +540,7 @@ public class SqlTaskExecution
             return;
         }
 
-        // have all drivers finished terminating?
+        // have all drivers exited and has pipeline cleanup finished?
         if (taskState.isTerminating()) {
             driverAndTaskTerminationTracker.checkTaskTermination();
             return;
@@ -1001,6 +996,9 @@ public class SqlTaskExecution
     {
         private final TaskStateMachine taskStateMachine;
         private final AtomicLong liveCreatedDrivers = new AtomicLong();
+        // Volatile, so a thread setting this and then reading the live driver count, and a thread
+        // updating the count and then reading this, cannot both miss the other's write
+        private volatile boolean pipelineCleanupComplete;
 
         private DriverAndTaskTerminationTracker(TaskStateMachine taskStateMachine)
         {
@@ -1031,9 +1029,16 @@ public class SqlTaskExecution
             return liveCreatedDrivers.get();
         }
 
+        public void pipelineCleanupComplete()
+        {
+            pipelineCleanupComplete = true;
+            checkTaskTermination();
+        }
+
         public void checkTaskTermination()
         {
-            if (taskStateMachine.getState().isTerminating()) {
+            // Pipelines hold task memory until they are closed, so termination must wait until every pipeline has had its chance to close
+            if (pipelineCleanupComplete && taskStateMachine.getState().isTerminating()) {
                 long liveCreatedDrivers = this.liveCreatedDrivers.get();
                 // Allow unexpectedly negative values to complete task termination to avoid having stuck tasks, but
                 // throw an exception afterwards to avoid masking bugs
