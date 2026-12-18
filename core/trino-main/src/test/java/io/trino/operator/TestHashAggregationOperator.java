@@ -40,6 +40,7 @@ import io.trino.operator.aggregation.partial.PartialAggregationController;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.spi.Page;
+import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.LongArrayBlock;
@@ -1007,9 +1008,22 @@ public class TestHashAggregationOperator
     public void testVarcharStateReleasesInputPages()
             throws Exception
     {
+        assertStateReleasesInputPages(VARCHAR);
+    }
+
+    @Test
+    public void testArrayStateReleasesInputPages()
+            throws Exception
+    {
+        assertStateReleasesInputPages(new ArrayType(VARCHAR));
+    }
+
+    private void assertStateReleasesInputPages(Type valueType)
+            throws Exception
+    {
         // Every page has a value of about 500 bytes for each of 1,024 groups with a random ordering key.
         // Once the maximums settle, a page holds a few winners, which must not keep the rest of it alive.
-        TestingAggregationFunction maxBy = FUNCTION_RESOLUTION.getAggregateFunction("max_by", fromTypes(VARCHAR, BIGINT));
+        TestingAggregationFunction maxBy = FUNCTION_RESOLUTION.getAggregateFunction("max_by", fromTypes(valueType, BIGINT));
         int groups = 1024;
         Random random = new Random(42);
         String[] maxValues = new String[groups];
@@ -1032,11 +1046,16 @@ public class TestHashAggregationOperator
                 }
             }
             Block values = valueBuilder.build();
+            if (valueType instanceof ArrayType) {
+                int[] offsets = new int[groups + 1];
+                Arrays.setAll(offsets, index -> index);
+                values = ArrayBlock.fromElementBlock(groups, Optional.empty(), offsets, values);
+            }
             input.add(new Page(groupBuilder.build(), values, keyBuilder.build()));
         }
-        MaterializedResult.Builder expectedBuilder = resultBuilder(BIGINT, VARCHAR);
+        MaterializedResult.Builder expectedBuilder = resultBuilder(BIGINT, valueType);
         for (int group = 0; group < groups; group++) {
-            expectedBuilder.row((long) group, maxValues[group]);
+            expectedBuilder.row((long) group, valueType instanceof ArrayType ? ImmutableList.of(maxValues[group]) : maxValues[group]);
         }
         MaterializedResult expected = expectedBuilder.build();
 
