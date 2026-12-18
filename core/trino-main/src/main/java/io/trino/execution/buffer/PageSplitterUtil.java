@@ -42,22 +42,16 @@ public final class PageSplitterUtil
         return serializedPages.build();
     }
 
+    /**
+     * Splits the page in halves until each page is within the limit or has a single position.
+     * RLE values do not count towards the limit, as every split page serializes its own copy of them.
+     */
     public static List<Page> splitPage(Page page, long maxPageSizeInBytes)
-    {
-        return splitPage(page, maxPageSizeInBytes, Long.MAX_VALUE);
-    }
-
-    private static List<Page> splitPage(Page page, long maxPageSizeInBytes, long previousPageSize)
     {
         checkArgument(page.getPositionCount() > 0, "page is empty");
         checkArgument(maxPageSizeInBytes > 0, "maxPageSizeInBytes must be > 0");
 
-        // In case the size in bytes remains constant through the recursive calls,
-        // the recursion would only terminate when page.getPositionCount() == 1
-        // and create potentially a large number of Page's of size 1. So we check here that
-        // if the size of the page doesn't improve from the previous call we terminate the recursion.
-        long currentPageSize = estimateSerializedSizeInBytes(page);
-        if (currentPageSize == previousPageSize || currentPageSize <= maxPageSizeInBytes || page.getPositionCount() == 1) {
+        if (getSplittableSizeInBytes(page) <= maxPageSizeInBytes || page.getPositionCount() == 1) {
             return ImmutableList.of(page);
         }
 
@@ -66,10 +60,10 @@ public final class PageSplitterUtil
         int half = positionCount / 2;
 
         Page leftHalf = page.getRegion(0, half);
-        outputPages.addAll(splitPage(leftHalf, maxPageSizeInBytes, currentPageSize));
+        outputPages.addAll(splitPage(leftHalf, maxPageSizeInBytes));
 
         Page rightHalf = page.getRegion(half, positionCount - half);
-        outputPages.addAll(splitPage(rightHalf, maxPageSizeInBytes, currentPageSize));
+        outputPages.addAll(splitPage(rightHalf, maxPageSizeInBytes));
 
         return outputPages.build();
     }
@@ -85,14 +79,30 @@ public final class PageSplitterUtil
     {
         long size = 0;
         for (int channel = 0; channel < page.getChannelCount(); channel++) {
+            size += estimateSerializedSizeInBytes(page.getBlock(channel));
+        }
+        return size;
+    }
+
+    private static long getSplittableSizeInBytes(Page page)
+    {
+        long size = 0;
+        for (int channel = 0; channel < page.getChannelCount(); channel++) {
             Block block = page.getBlock(channel);
-            switch (block) {
-                case RunLengthEncodedBlock rleBlock -> size += rleBlock.getUnderlyingValueBlock().getSizeInBytes();
-                case DictionaryBlock dictionaryBlock -> size += getDictionaryBlockSizeForSplit(dictionaryBlock);
-                case ValueBlock _ -> size += block.getSizeInBytes();
+            if (!(block instanceof RunLengthEncodedBlock)) {
+                size += estimateSerializedSizeInBytes(block);
             }
         }
         return size;
+    }
+
+    private static long estimateSerializedSizeInBytes(Block block)
+    {
+        return switch (block) {
+            case RunLengthEncodedBlock rleBlock -> rleBlock.getUnderlyingValueBlock().getSizeInBytes();
+            case DictionaryBlock dictionaryBlock -> getDictionaryBlockSizeForSplit(dictionaryBlock);
+            case ValueBlock _ -> block.getSizeInBytes();
+        };
     }
 
     private static long getDictionaryBlockSizeForSplit(DictionaryBlock dictionaryBlock)
