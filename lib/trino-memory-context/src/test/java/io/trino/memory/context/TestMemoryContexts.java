@@ -18,8 +18,12 @@ import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.units.DataSize;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.memory.context.AggregatedMemoryContext.newAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -249,6 +253,26 @@ public class TestMemoryContexts
         })
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("SimpleAggregatedMemoryContext is already closed");
+    }
+
+    @Test
+    public void testRefusedReportLeavesNoCharge()
+    {
+        List<Long> reports = new ArrayList<>();
+        long granule = DataSize.of(1, MEGABYTE).toBytes();
+        RuntimeException refusal = new IllegalStateException("limit exceeded");
+        AggregatedMemoryContext aggregateContext = newAggregatedMemoryContext(bytes -> {
+            if (bytes > granule) {
+                throw refusal;
+            }
+            reports.add(bytes);
+        });
+        LocalMemoryContext localContext = aggregateContext.newLocalMemoryContext("test");
+        localContext.setBytes(granule);
+        assertThatThrownBy(() -> localContext.setBytes(granule + 1)).isSameAs(refusal);
+
+        localContext.close();
+        assertThat(reports).containsExactly(granule, 0L);
     }
 
     private static class TestMemoryReservationHandler
