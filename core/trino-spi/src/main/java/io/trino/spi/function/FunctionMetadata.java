@@ -96,8 +96,8 @@ public class FunctionMetadata
             if (signature.isVariableArity() || signature.getArgumentTypes().isEmpty()) {
                 throw new IllegalArgumentException("domain projection requires a nonempty fixed-arity signature");
             }
-            if (functionNullability.isReturnNullable() || functionNullability.getArgumentNullable().contains(true)) {
-                throw new IllegalArgumentException("domain projection requires a non-nullable return and null-propagating arguments");
+            if (functionNullability.getArgumentNullable().contains(true)) {
+                throw new IllegalArgumentException("domain projection requires non-nullable arguments");
             }
         });
     }

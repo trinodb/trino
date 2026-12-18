@@ -20,6 +20,7 @@ import io.trino.spi.function.DomainPreimage.Context;
 import io.trino.spi.function.DomainProjection;
 import io.trino.spi.function.InvocationConvention;
 import io.trino.spi.function.PreimageFunctionDependencies;
+import io.trino.spi.function.PreimageFunctionDependencies.CoercionPreimage;
 import io.trino.spi.function.PreimageResult;
 import io.trino.spi.function.PreimageResult.Exactness;
 import io.trino.spi.function.ScalarFunctionImplementation;
@@ -35,6 +36,8 @@ import io.trino.type.TypeCoercion;
 
 import java.lang.invoke.MethodHandle;
 import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -47,6 +50,7 @@ import static io.trino.SystemSessionProperties.isUnsafePushdownAllowed;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.function.PreimageResult.Exactness.CONSERVATIVE;
 import static io.trino.spi.function.PreimageResult.Exactness.EXACT;
@@ -96,49 +100,76 @@ public final class FunctionPreimages
             return Optional.empty();
         }
         return projection(session, function).flatMap(projection -> {
-            ConnectorSession connectorSession = session.toConnectorSession(function.catalogHandle());
-            CharVarcharCoercion charVarcharCoercion = getCharVarcharCoercion(session);
-            Context context = new Context(connectorSession, function.signature(), argument, constants, exactness, new PreimageFunctionDependencies()
-            {
-                @Override
-                public Object invoke(List<Object> values)
-                {
-                    return invoker(function).invoke(connectorSession, values);
-                }
-
-                @Override
-                public Optional<Function<Object, Object>> coercion(Type source, Type target)
-                {
-                    return FunctionPreimages.this.coercion(charVarcharCoercion, source, target).map(coercion -> {
-                        Invoker invoker = invoker(coercion);
-                        ConnectorSession coercionSession = session.toConnectorSession(coercion.catalogHandle());
-                        return value -> invoker.invoke(coercionSession, List.of(value));
-                    });
-                }
-
-                @Override
-                public Comparator<Object> resultComparator()
-                {
-                    return comparator(function.signature().getReturnType());
-                }
-
-                @Override
-                public boolean canCoerce(Type source, Type target)
-                {
-                    return typeCoercions.computeIfAbsent(charVarcharCoercion, policy -> new TypeCoercion(typeManager::getType, policy))
-                            .canCoerce(source, target);
-                }
-            });
+            Context context = createContext(session, function, argument, constants, exactness);
             // Without the defined inputs of a function that may fail, an answer could replace a failure with a result
             return definedInputs(session, function, context, projection)
                     .map(defined -> new BoundPreimage(projection, context, defined));
         });
     }
 
+    private Context createContext(Session session, ResolvedFunction function, int argument, List<Optional<NullableValue>> constants, Exactness exactness)
+    {
+        ConnectorSession connectorSession = session.toConnectorSession(function.catalogHandle());
+        CharVarcharCoercion charVarcharCoercion = getCharVarcharCoercion(session);
+        return new Context(connectorSession, function.signature(), argument, constants, exactness, new PreimageFunctionDependencies()
+        {
+            private Map<CoercionKey, Optional<CoercionPreimage>> boundCoercions;
+
+            @Override
+            public Object invoke(List<Object> values)
+            {
+                return invoker(function).invoke(connectorSession, values);
+            }
+
+            @Override
+            public Optional<Function<Object, Object>> coercion(Type source, Type target)
+            {
+                return FunctionPreimages.this.coercion(charVarcharCoercion, source, target).map(coercion -> {
+                    Invoker invoker = invoker(coercion);
+                    ConnectorSession coercionSession = session.toConnectorSession(coercion.catalogHandle());
+                    return value -> invoker.invoke(coercionSession, List.of(value));
+                });
+            }
+
+            @Override
+            public synchronized Optional<CoercionPreimage> coercionPreimage(Type source, Type target)
+            {
+                if (boundCoercions == null) {
+                    boundCoercions = new HashMap<>();
+                }
+                return boundCoercions.computeIfAbsent(
+                        new CoercionKey(charVarcharCoercion, source, target),
+                        key -> FunctionPreimages.this.coercion(key.charVarcharCoercion(), key.source(), key.target())
+                                .map(coercion -> new BoundCoercionPreimage(session, coercion)));
+            }
+
+            @Override
+            public Comparator<Object> resultComparator()
+            {
+                return comparator(function.signature().getReturnType());
+            }
+
+            @Override
+            public boolean canCoerce(Type source, Type target)
+            {
+                return typeCoercions.computeIfAbsent(charVarcharCoercion, policy -> new TypeCoercion(typeManager::getType, policy))
+                        .canCoerce(source, target);
+            }
+        });
+    }
+
     private Optional<ValueSet> definedInputs(Session session, ResolvedFunction function, Context context, DomainProjection projection)
     {
         // Allowing unsafe pushdown accepts that failures of the function may be replaced with results
-        if (function.neverFails() || isUnsafePushdownAllowed(session)) {
+        if (isUnsafePushdownAllowed(session)) {
+            return Optional.of(ValueSet.all(function.signature().getArgumentTypes().get(context.inputArgument())));
+        }
+        return exactDefinedInputs(session, function, context, projection);
+    }
+
+    private Optional<ValueSet> exactDefinedInputs(Session session, ResolvedFunction function, Context context, DomainProjection projection)
+    {
+        if (function.neverFails()) {
             return Optional.of(ValueSet.all(function.signature().getArgumentTypes().get(context.inputArgument())));
         }
         // Providers may evaluate the function repeatedly to find these inputs, and some depend on the session time zone
@@ -191,11 +222,15 @@ public final class FunctionPreimages
 
     private Invoker createInvoker(ResolvedFunction function)
     {
-        // Preimage functions never accept nulls and never return null for non-null arguments.
+        // Preimage functions have non-nullable arguments, though their return may be nullable.
         int arity = function.signature().getArgumentTypes().size();
         ScalarFunctionImplementation implementation = functionManager.getScalarFunctionImplementation(
                 function,
-                new InvocationConvention(nCopies(arity, NEVER_NULL), FAIL_ON_NULL, true, true));
+                new InvocationConvention(
+                        nCopies(arity, NEVER_NULL),
+                        function.functionNullability().isReturnNullable() ? NULLABLE_RETURN : FAIL_ON_NULL,
+                        true,
+                        true));
         MethodHandle method = implementation.getMethodHandle();
         if (implementation.getInstanceFactory().isPresent()) {
             try {
@@ -244,6 +279,73 @@ public final class FunctionPreimages
     private interface Invoker
     {
         Object invoke(ConnectorSession session, List<Object> arguments);
+    }
+
+    private final class BoundCoercionPreimage
+            implements CoercionPreimage
+    {
+        private final Session session;
+        private final ResolvedFunction coercion;
+        private final Map<Exactness, Context> contexts = new EnumMap<>(Exactness.class);
+        private Optional<ValueSet> cachedDefinedInputs;
+
+        private BoundCoercionPreimage(Session session, ResolvedFunction coercion)
+        {
+            this.session = session;
+            this.coercion = coercion;
+        }
+
+        @Override
+        public synchronized Optional<ValueSet> definedInputs()
+        {
+            if (cachedDefinedInputs != null) {
+                return cachedDefinedInputs;
+            }
+            if (coercion.neverFails()) {
+                cachedDefinedInputs = Optional.of(ValueSet.all(coercion.signature().getArgumentTypes().getFirst()));
+            }
+            else {
+                cachedDefinedInputs = projection(session, coercion)
+                        .flatMap(projection -> exactDefinedInputs(session, coercion, context(EXACT), projection));
+            }
+            return cachedDefinedInputs;
+        }
+
+        @Override
+        public Optional<PreimageResult> preimage(Domain resultDomain, Exactness requiredExactness)
+        {
+            Optional<DomainProjection> projection = projection(session, coercion);
+            if (projection.isEmpty()) {
+                return Optional.empty();
+            }
+            Optional<ValueSet> defined = definedInputs();
+            if (requiredExactness == EXACT && defined.isEmpty()) {
+                return Optional.empty();
+            }
+            return projection.get().preimage(context(requiredExactness), resultDomain)
+                    .map(answer -> {
+                        if (defined.isEmpty() || defined.get().isAll()) {
+                            return answer;
+                        }
+                        ValueSet values = answer.inputDomain().getValues().intersect(defined.get());
+                        return new PreimageResult(Domain.create(values, answer.inputDomain().isNullAllowed()), answer.exactness());
+                    });
+        }
+
+        @Override
+        public Optional<NullableValue> comparisonConstant(NullableValue constant)
+        {
+            if (!definedInputs().map(ValueSet::isAll).orElse(false)) {
+                return Optional.empty();
+            }
+            return projection(session, coercion)
+                    .flatMap(projection -> projection.comparisonConstant(context(EXACT), constant));
+        }
+
+        private synchronized Context context(Exactness exactness)
+        {
+            return contexts.computeIfAbsent(exactness, key -> createContext(session, coercion, 0, List.of(Optional.empty()), key));
+        }
     }
 
     private record CoercionKey(CharVarcharCoercion charVarcharCoercion, Type source, Type target) {}

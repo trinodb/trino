@@ -35,13 +35,14 @@ import static java.util.Objects.requireNonNull;
 /// when a call is unsupported, including when a known boundary conversion cannot be performed.
 /// Unrelated implementation errors must propagate rather than being treated as unsupported calls.
 ///
-/// The function must return null exactly when the selected input is null, with the other
-/// arguments fixed. On every input where the function succeeds, the provider's answer must
-/// preserve the result and must not introduce a failure. Inputs on which the function fails
-/// do not constrain the provider's answer, but the engine never replaces such a failure with
-/// a result: it limits exact answers to [#definedInputs] and adds every other input to
-/// conservative answers. A provider for a function that can fail must therefore report its
-/// defined inputs, or the engine does not use it.
+/// All arguments are non-nullable, so a null input always evaluates to null. A function with a
+/// nullable return may also evaluate to null for non-null inputs. On every input where the
+/// function succeeds, the provider's answer must preserve the result (including null results)
+/// and must not introduce a failure. Inputs on which the function fails do not constrain the
+/// provider's answer, but the engine never replaces such a failure with a result: it limits
+/// exact answers to [#definedInputs] and adds every other input to conservative answers. A
+/// provider for a function that can fail must therefore report its defined inputs, or the
+/// engine does not use it.
 public interface DomainPreimage
 {
     /// Returns the input values whose function results belong to `resultDomain`.
@@ -52,8 +53,14 @@ public interface DomainPreimage
     /// Honor [Context#requiredExactness]:
     /// return an empty optional if the requested accuracy cannot be provided.
     ///
-    /// Null belongs to the exact input set if and only if it belongs to the requested result
-    /// set. A conservative answer must also include null when the requested set includes it.
+    /// Null membership in the returned domain follows two rules:
+    /// - A null input always evaluates to null, so null belongs to an `EXACT` preimage if and
+    ///   only if `resultDomain.isNullAllowed()` is true, and a `CONSERVATIVE` preimage must
+    ///   include null when `resultDomain.isNullAllowed()` is true.
+    /// - For a function with a nullable return, non-null inputs that evaluate to null belong to
+    ///   an `EXACT` preimage if and only if `resultDomain.isNullAllowed()` is true, and must be
+    ///   included in a `CONSERVATIVE` preimage when `resultDomain.isNullAllowed()` is true.
+    ///
     /// An empty optional means unsupported; a result containing [Domain#none] means
     /// that no input matches. These have different meanings for callers.
     Optional<PreimageResult> preimage(Context context, Domain resultDomain);

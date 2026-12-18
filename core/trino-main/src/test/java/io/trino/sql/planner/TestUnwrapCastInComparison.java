@@ -22,6 +22,11 @@ import io.airlift.slice.Slices;
 import io.trino.Session;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.spi.function.OperatorType;
+import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.TimeZoneKey;
 import io.trino.sql.ir.Call;
@@ -39,9 +44,11 @@ import io.trino.sql.planner.assertions.BasePlanTest;
 import io.trino.sql.planner.iterative.IterativeOptimizer;
 import io.trino.sql.planner.iterative.rule.RemoveRedundantIdentityProjections;
 import io.trino.sql.planner.iterative.rule.UnwrapFunctionInComparison;
+import io.trino.sql.planner.optimizations.PlanNodeSearcher;
 import io.trino.sql.planner.optimizations.PlanOptimizer;
 import io.trino.sql.planner.optimizations.PredicatePushDown;
 import io.trino.sql.planner.optimizations.UnaliasSymbolReferences;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.type.DateTimes;
 import io.trino.util.DateTimeUtils;
 import org.junit.jupiter.api.Test;
@@ -71,6 +78,7 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
@@ -1209,6 +1217,113 @@ public class TestUnwrapCastInComparison
                                                 comparison(LESS_THAN, new Reference(DATE, "orderdate"), new Constant(DATE, LocalDate.of(1996, 1, 1).toEpochDay())))),
                                         tableScan("orders", ImmutableMap.of("orderdate", "orderdate"))))),
                 optimizers);
+    }
+
+    @Test
+    public void testTryCast()
+    {
+        // Narrowing integral TRY_CAST in a filter simplifies directly onto the source column
+        assertPlan("SELECT orderkey FROM orders WHERE TRY_CAST(orderkey AS TINYINT) = TINYINT '5'",
+                output(
+                        filter(
+                                comparison(EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 5L)),
+                                tableScan("orders", ImmutableMap.of("orderkey", "orderkey")))));
+
+        assertPlan("SELECT orderkey FROM orders WHERE TRY_CAST(orderkey AS TINYINT) > TINYINT '10'",
+                output(
+                        filter(
+                                new Logical(AND, ImmutableList.of(
+                                        comparison(GREATER_THAN_OR_EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 11L)),
+                                        comparison(LESS_THAN_OR_EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 127L)))),
+                                tableScan("orders", ImmutableMap.of("orderkey", "orderkey")))));
+
+        assertPlan("SELECT orderkey FROM orders WHERE TRY_CAST(orderkey AS TINYINT) IS NOT NULL",
+                output(
+                        filter(
+                                new Logical(AND, ImmutableList.of(
+                                        comparison(GREATER_THAN_OR_EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, -128L)),
+                                        comparison(LESS_THAN_OR_EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 127L)))),
+                                tableScan("orders", ImmutableMap.of("orderkey", "orderkey")))));
+
+        assertPlan("SELECT orderkey FROM orders WHERE TRY_CAST(orderkey AS TINYINT) IS NULL",
+                output(
+                        filter(
+                                new Logical(OR, ImmutableList.of(
+                                        new IsNull(new Reference(BIGINT, "orderkey")),
+                                        comparison(LESS_THAN, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, -128L)),
+                                        comparison(GREATER_THAN, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 127L)))),
+                                tableScan("orders", ImmutableMap.of("orderkey", "orderkey")))));
+
+        assertPlan("SELECT orderkey FROM orders WHERE NOT (TRY_CAST(orderkey AS TINYINT) > TINYINT '10')",
+                output(
+                        filter(
+                                new Logical(AND, ImmutableList.of(
+                                        comparison(GREATER_THAN_OR_EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, -128L)),
+                                        comparison(LESS_THAN_OR_EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 10L)))),
+                                tableScan("orders", ImmutableMap.of("orderkey", "orderkey")))));
+
+        // Negated equality simplifies out of CASE/TRY_CAST into the expected ranges over orderkey
+        Plan negatedEqualityPlan = plan("SELECT orderkey FROM orders WHERE NOT (TRY_CAST(orderkey AS TINYINT) = TINYINT '5')");
+        FilterNode negatedEqualityFilter = (FilterNode) PlanNodeSearcher.searchFrom(negatedEqualityPlan.getRoot())
+                .where(FilterNode.class::isInstance)
+                .findOnlyElement();
+        assertThat(negatedEqualityFilter.getPredicate().toString()).doesNotContain("$try_cast");
+        DomainTranslator.ExtractionResult negatedEqualityExtracted = DomainTranslator.getExtractionResult(
+                getPlanTester().getPlannerContext(),
+                getPlanTester().getDefaultSession(),
+                negatedEqualityFilter.getPredicate());
+        assertThat(negatedEqualityExtracted.tupleDomain()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
+                negatedEqualityFilter.getOutputSymbols().getFirst(), Domain.create(
+                        ValueSet.ofRanges(
+                                Range.range(BIGINT, -128L, true, 4L, true),
+                                Range.range(BIGINT, 6L, true, 127L, true)),
+                        false))));
+        assertThat(negatedEqualityExtracted.remainingExpression()).isEqualTo(TRUE);
+
+        // Compound AND and OR predicates over TRY_CAST simplify cleanly onto orderkey
+        assertPlan("SELECT orderkey FROM orders WHERE TRY_CAST(orderkey AS TINYINT) > TINYINT '1' AND TRY_CAST(orderkey AS TINYINT) < TINYINT '5'",
+                output(
+                        filter(
+                                new Logical(AND, ImmutableList.of(
+                                        comparison(GREATER_THAN_OR_EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 2L)),
+                                        comparison(LESS_THAN_OR_EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 4L)))),
+                                tableScan("orders", ImmutableMap.of("orderkey", "orderkey")))));
+
+        assertPlan("SELECT orderkey FROM orders WHERE TRY_CAST(orderkey AS TINYINT) = TINYINT '1' OR TRY_CAST(orderkey AS TINYINT) = TINYINT '5'",
+                output(
+                        filter(
+                                new In(new Reference(BIGINT, "orderkey"), ImmutableList.of(new Constant(BIGINT, 1L), new Constant(BIGINT, 5L))),
+                                tableScan("orders", ImmutableMap.of("orderkey", "orderkey")))));
+
+        // Filter pushed through a projection of TRY_CAST simplifies onto the source column
+        assertPlan("SELECT t FROM (SELECT TRY_CAST(orderkey AS TINYINT) t FROM orders) WHERE t = TINYINT '5'",
+                output(
+                        project(
+                                filter(
+                                        comparison(EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 5L)),
+                                        tableScan("orders", ImmutableMap.of("orderkey", "orderkey"))))));
+
+        assertPlan("SELECT t FROM (SELECT TRY_CAST(orderkey AS TINYINT) t FROM orders) WHERE t IS NULL",
+                output(
+                        project(
+                                filter(
+                                        new Logical(OR, ImmutableList.of(
+                                                new IsNull(new Reference(BIGINT, "orderkey")),
+                                                comparison(LESS_THAN, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, -128L)),
+                                                comparison(GREATER_THAN, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 127L)))),
+                                        tableScan("orders", ImmutableMap.of("orderkey", "orderkey"))))));
+
+        // IS NOT DISTINCT FROM against a non-null constant simplifies to IDENTICAL over the source column
+        testUnwrap("bigint", "TRY_CAST(a AS TINYINT) IS NOT DISTINCT FROM TINYINT '5'", comparison(IDENTICAL, new Reference(BIGINT, "a"), new Constant(BIGINT, 5L)));
+
+        // Non-trivial expression in a filter simplifies through Let + Case and inlines the single-use Let binding
+        ResolvedFunction addBigint = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(BIGINT, BIGINT));
+        assertPlan("SELECT orderkey FROM orders WHERE TRY_CAST(orderkey + custkey AS TINYINT) = TINYINT '5'",
+                output(
+                        project(
+                                filter(
+                                        comparison(IDENTICAL, new Call(addBigint, ImmutableList.of(new Reference(BIGINT, "orderkey"), new Reference(BIGINT, "custkey"))), new Constant(BIGINT, 5L)),
+                                        tableScan("orders", ImmutableMap.of("orderkey", "orderkey", "custkey", "custkey"))))));
     }
 
     private static int occurrences(Expression tree, Expression target)
