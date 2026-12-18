@@ -30,7 +30,7 @@ cause JVM to pause for lengthy periods, causing queries to fail.
 
 ## `spiller-max-used-space-threshold`
 
-- **Type:** {ref}`prop-type-double`
+- **Type:** {ref}`prop-type-ratio`
 - **Default value:** `0.9`
 
 If disk space usage ratio of a given spill path is above this threshold,
