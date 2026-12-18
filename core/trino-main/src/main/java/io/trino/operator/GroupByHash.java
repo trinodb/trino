@@ -18,15 +18,13 @@ import io.trino.Session;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
-import io.trino.spi.type.ArrayType;
-import io.trino.spi.type.MapType;
-import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 
 import java.util.List;
 
 import static io.trino.SystemSessionProperties.isDictionaryAggregationEnabled;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.TypeUtils.isStructural;
 
 @NotThreadSafe
 public interface GroupByHash
@@ -64,7 +62,7 @@ public interface GroupByHash
         for (Type type : types) {
             // The presence of any container types should trigger hash value caching since computing the hash and
             // checking valueIdentical is so much more expensive for these values
-            if (type instanceof MapType || type instanceof ArrayType || type instanceof RowType) {
+            if (isStructural(type)) {
                 return true;
             }
             // Cache hash values when more than 2 or more variable width types are present
