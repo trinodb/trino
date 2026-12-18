@@ -13,6 +13,7 @@
  */
 package io.trino.operator.aggregation;
 
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.UpdateMemory;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
@@ -21,6 +22,11 @@ import io.trino.spi.block.BlockBuilder;
 public interface GroupedAccumulator
 {
     long getEstimatedSize();
+
+    /**
+     * Compact state between input pages. Release any temporary reservation before returning.
+     */
+    void compactIfNecessary(LocalMemoryContext memoryContext);
 
     void setGroupCount(int groupCount);
 

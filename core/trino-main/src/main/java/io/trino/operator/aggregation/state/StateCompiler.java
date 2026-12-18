@@ -23,15 +23,18 @@ import io.airlift.bytecode.ClassDefinition;
 import io.airlift.bytecode.FieldDefinition;
 import io.airlift.bytecode.MethodDefinition;
 import io.airlift.bytecode.Parameter;
+import io.airlift.bytecode.ParameterizedType;
 import io.airlift.bytecode.Scope;
 import io.airlift.bytecode.Variable;
 import io.airlift.bytecode.control.IfStatement;
 import io.airlift.bytecode.expression.BytecodeExpression;
 import io.airlift.slice.SizeOf;
 import io.airlift.slice.Slice;
+import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.array.BlockBigArray;
 import io.trino.array.BooleanBigArray;
 import io.trino.array.ByteBigArray;
+import io.trino.array.CompactableBigArray;
 import io.trino.array.DoubleBigArray;
 import io.trino.array.IntBigArray;
 import io.trino.array.LongBigArray;
@@ -39,6 +42,7 @@ import io.trino.array.ObjectBigArray;
 import io.trino.array.SliceBigArray;
 import io.trino.array.SqlMapBigArray;
 import io.trino.array.SqlRowBigArray;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
@@ -124,6 +128,11 @@ import static java.util.Objects.requireNonNull;
 public final class StateCompiler
 {
     private StateCompiler() {}
+
+    private static boolean isCompactable(Class<?> bigArrayType)
+    {
+        return CompactableBigArray.class.isAssignableFrom(bigArrayType);
+    }
 
     private static Class<?> getBigArrayType(Class<?> type)
     {
@@ -502,12 +511,14 @@ public final class StateCompiler
 
     private static ClassDefinition generateInOutGroupedStateClass(Type type, CallSiteBinder callSiteBinder)
     {
+        Class<?> bigArrayType = getBigArrayType(type.getJavaType());
+        boolean compactable = isCompactable(bigArrayType);
         ClassDefinition definition = new ClassDefinition(
                 a(PUBLIC, FINAL),
                 makeClassName("GroupedInOut"), // todo add type
                 type(Object.class),
                 type(InOut.class),
-                type(GroupedAccumulatorState.class),
+                type(compactable ? CompactableGroupedState.class : GroupedAccumulatorState.class),
                 type(InternalDataAccessor.class));
 
         MethodDefinition constructor = definition.declareConstructor(a(PUBLIC));
@@ -517,7 +528,6 @@ public final class StateCompiler
 
         ImmutableList.Builder<FieldDefinition> fieldDefinitions = ImmutableList.builder();
         FieldDefinition groupIdField = definition.declareField(a(PRIVATE), "groupId", int.class);
-        Class<?> bigArrayType = getBigArrayType(type.getJavaType());
         Class<?> valueElementType = bigArrayElementType(bigArrayType);
         FieldDefinition valueField = definition.declareField(a(PRIVATE, FINAL), "value", bigArrayType);
         fieldDefinitions.add(valueField);
@@ -543,6 +553,9 @@ public final class StateCompiler
 
         // Generate getEstimatedSize
         estimatedSize(definition, fieldDefinitions.build());
+        if (compactable) {
+            generateCompactIfNecessary(definition, ImmutableList.of(valueField));
+        }
 
         inOutGroupedSetGroupId(definition, groupIdField);
         inOutGroupedEnsureCapacity(definition, valueField, nullField);
@@ -613,6 +626,32 @@ public final class StateCompiler
 
         // return size
         body.append(size.ret());
+    }
+
+    private static void generateCompactIfNecessary(ClassDefinition definition, List<FieldDefinition> fieldDefinitions)
+    {
+        Parameter memoryContext = arg("memoryContext", LocalMemoryContext.class);
+        MethodDefinition method = definition.declareMethod(a(PUBLIC), "compactIfNecessary", type(void.class), memoryContext);
+        for (FieldDefinition field : fieldDefinitions) {
+            method.getBody().append(invokeStatic(StateCompiler.class, "reserveAndCompact", void.class, method.getThis().getField(field).cast(CompactableBigArray.class), memoryContext));
+        }
+        method.getBody().ret();
+    }
+
+    @UsedByGeneratedCode
+    public static void reserveAndCompact(CompactableBigArray<?> array, LocalMemoryContext memoryContext)
+    {
+        long bytes = array.requiredCompactionMemory();
+        if (bytes == 0 || !memoryContext.trySetBytes(bytes)) {
+            return;
+        }
+
+        try {
+            array.compact();
+        }
+        finally {
+            memoryContext.setBytes(0);
+        }
     }
 
     private static void inOutSingleCopy(ClassDefinition definition, FieldDefinition valueField, Optional<FieldDefinition> nullField)
@@ -944,13 +983,16 @@ public final class StateCompiler
 
     private static <T> Class<? extends T> generateGroupedStateClass(Class<T> clazz, Map<String, Type> fieldTypes)
     {
+        List<StateField> fields = enumerateFields(clazz, fieldTypes);
+        boolean compactable = fields.stream().anyMatch(field -> isCompactable(getBigArrayType(field.getType())));
+        ParameterizedType[] interfaces = compactable
+                ? new ParameterizedType[] {type(CompactableGroupedState.class), type(clazz)}
+                : new ParameterizedType[] {type(clazz)};
         ClassDefinition definition = new ClassDefinition(
                 a(PUBLIC, FINAL),
                 makeClassName("Grouped" + clazz.getSimpleName()),
                 type(AbstractGroupedAccumulatorState.class),
-                type(clazz));
-
-        List<StateField> fields = enumerateFields(clazz, fieldTypes);
+                interfaces);
 
         // Create constructor
         MethodDefinition constructor = definition.declareConstructor(a(PUBLIC));
@@ -963,8 +1005,13 @@ public final class StateCompiler
 
         // Generate fields, constructor, and ensureCapacity
         List<FieldDefinition> fieldDefinitions = new ArrayList<>();
+        List<FieldDefinition> compactableFields = new ArrayList<>();
         for (StateField field : fields) {
-            fieldDefinitions.add(generateGroupedField(definition, constructor, ensureCapacity, field));
+            FieldDefinition fieldDefinition = generateGroupedField(definition, constructor, ensureCapacity, field);
+            fieldDefinitions.add(fieldDefinition);
+            if (isCompactable(getBigArrayType(field.getType()))) {
+                compactableFields.add(fieldDefinition);
+            }
         }
 
         constructor.getBody().ret();
@@ -972,6 +1019,9 @@ public final class StateCompiler
 
         // Generate getEstimatedSize
         estimatedSize(definition, fieldDefinitions);
+        if (compactable) {
+            generateCompactIfNecessary(definition, compactableFields);
+        }
 
         // the state class implements the plugin-defined state interface
         return defineHiddenClass(definition, clazz, clazz, ImmutableList.of());
