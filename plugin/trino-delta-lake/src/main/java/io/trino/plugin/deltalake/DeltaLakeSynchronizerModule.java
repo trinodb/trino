@@ -18,8 +18,10 @@ import com.google.inject.Binder;
 import com.google.inject.Module;
 import com.google.inject.Scopes;
 import io.airlift.configuration.AbstractConfigurationAwareModule;
+import io.trino.filesystem.manager.FileSystemConfig;
 import io.trino.plugin.deltalake.transactionlog.writer.AzureTransactionLogSynchronizer;
 import io.trino.plugin.deltalake.transactionlog.writer.GcsTransactionLogSynchronizer;
+import io.trino.plugin.deltalake.transactionlog.writer.LocalTransactionLogSynchronizer;
 import io.trino.plugin.deltalake.transactionlog.writer.S3ConditionalWriteLogSynchronizer;
 import io.trino.plugin.deltalake.transactionlog.writer.S3LockBasedTransactionLogSynchronizer;
 import io.trino.plugin.deltalake.transactionlog.writer.TransactionLogSynchronizer;
@@ -34,6 +36,12 @@ public class DeltaLakeSynchronizerModule
     protected void setup(Binder binder)
     {
         var synchronizerBinder = newMapBinder(binder, String.class, TransactionLogSynchronizer.class);
+
+        // Local file system. Without it, these schemes fall back to HDFS, which cannot create a file exclusively.
+        if (buildConfigObject(FileSystemConfig.class).isLocalEnabled()) {
+            synchronizerBinder.addBinding("file").to(LocalTransactionLogSynchronizer.class).in(Scopes.SINGLETON);
+            synchronizerBinder.addBinding("local").to(LocalTransactionLogSynchronizer.class).in(Scopes.SINGLETON);
+        }
 
         // Azure
         synchronizerBinder.addBinding("abfs").to(AzureTransactionLogSynchronizer.class).in(Scopes.SINGLETON);

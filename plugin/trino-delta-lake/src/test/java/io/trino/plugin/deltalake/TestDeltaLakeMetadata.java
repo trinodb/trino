@@ -107,11 +107,14 @@ import static io.trino.plugin.deltalake.metastore.DeltaTableType.MANAGED_TABLE;
 import static io.trino.plugin.deltalake.metastore.HiveMetastoreBackedDeltaLakeMetastore.TABLE_PROVIDER_PROPERTY;
 import static io.trino.plugin.deltalake.metastore.HiveMetastoreBackedDeltaLakeMetastore.TABLE_PROVIDER_VALUE;
 import static io.trino.plugin.hive.TableType.EXTERNAL_TABLE;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
+import static io.trino.spi.connector.RetryMode.NO_RETRIES;
 import static io.trino.spi.connector.SaveMode.FAIL;
 import static io.trino.spi.security.PrincipalType.USER;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.nio.file.Files.createTempDirectory;
 import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -480,6 +483,20 @@ public class TestDeltaLakeMetadata
     }
 
     @Test
+    public void testInsertIntoFileSystemWithoutSynchronizer()
+    {
+        DeltaLakeMetadata deltaLakeMetadata = deltaLakeMetadataFactory.create(SESSION.getIdentity());
+
+        // These file systems have no transaction log synchronizer, so enabling non-concurrent writes would not help
+        for (String location : ImmutableList.of("wasb://container@account.blob.core.windows.net/table", "hdfs://namenode/table")) {
+            String scheme = location.substring(0, location.indexOf(':'));
+            assertTrinoExceptionThrownBy(() -> deltaLakeMetadata.beginInsert(SESSION, createDeltaLakeTableHandle(location), ImmutableList.of(), NO_RETRIES))
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessage("Cannot write to table in %s; %s not supported".formatted(location, scheme));
+        }
+    }
+
+    @Test
     public void testGetInputInfoForPartitionedTable()
     {
         DeltaLakeMetadata deltaLakeMetadata = deltaLakeMetadataFactory.create(SESSION.getIdentity());
@@ -632,17 +649,27 @@ public class TestDeltaLakeMetadata
 
     private static DeltaLakeTableHandle createDeltaLakeTableHandle(Set<DeltaLakeColumnHandle> projectedColumns, Set<DeltaLakeColumnHandle> constrainedColumns)
     {
+        return createDeltaLakeTableHandle("test_location", Optional.of(projectedColumns), createConstrainedColumnsTuple(constrainedColumns));
+    }
+
+    private static DeltaLakeTableHandle createDeltaLakeTableHandle(String location)
+    {
+        return createDeltaLakeTableHandle(location, Optional.empty(), TupleDomain.all());
+    }
+
+    private static DeltaLakeTableHandle createDeltaLakeTableHandle(String location, Optional<Set<DeltaLakeColumnHandle>> projectedColumns, TupleDomain<DeltaLakeColumnHandle> enforcedPartitionConstraint)
+    {
         return new DeltaLakeTableHandle(
                 "test_schema_name",
                 "test_table_name",
                 MANAGED_TABLE,
-                "test_location",
+                location,
                 createMetadataEntry(),
                 new ProtocolEntry(1, 2, Optional.empty(), Optional.empty()),
-                createConstrainedColumnsTuple(constrainedColumns),
+                enforcedPartitionConstraint,
                 TupleDomain.all(),
                 false,
-                Optional.of(projectedColumns),
+                projectedColumns,
                 Optional.empty(),
                 0,
                 false);
