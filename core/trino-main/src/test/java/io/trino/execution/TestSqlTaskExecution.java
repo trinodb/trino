@@ -54,7 +54,9 @@ import io.trino.sql.planner.LocalExecutionPlanner.LocalExecutionPlan;
 import io.trino.sql.planner.plan.PlanNodeId;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayDeque;
 import java.util.OptionalInt;
+import java.util.Queue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
@@ -75,6 +77,7 @@ import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createStringSequenceBlock;
 import static io.trino.execution.TaskState.CANCELED;
+import static io.trino.execution.TaskState.CANCELING;
 import static io.trino.execution.TaskState.FINISHED;
 import static io.trino.execution.TaskState.FLUSHING;
 import static io.trino.execution.TaskState.RUNNING;
@@ -253,6 +256,95 @@ public class TestSqlTaskExecution
             taskExecutor.stop();
             driverExecutor.shutdownNow();
         }
+    }
+
+    @Test
+    public void testTerminationCompletesAfterPipelinesClose()
+    {
+        for (CancelPoint cancelPoint : CancelPoint.values()) {
+            testTerminationCompletesAfterPipelinesClose(cancelPoint);
+        }
+    }
+
+    private void testTerminationCompletesAfterPipelinesClose(CancelPoint cancelPoint)
+    {
+        ScheduledExecutorService driverExecutor = newScheduledThreadPool(1, threadsNamed("driver-%s"));
+        TaskExecutor taskExecutor = new TimeSharingTaskExecutor(5, 10, 3, 4, Ticker.systemTicker());
+        try {
+            // run every notification inline, so the test controls the order of events; for a cancel before start, queue them
+            // instead, so the execution learns of the cancel only after start, as when the notification thread runs it late
+            Queue<Runnable> notifications = new ArrayDeque<>();
+            Executor notificationExecutor = cancelPoint == CancelPoint.BEFORE_START ? notifications::add : directExecutor();
+            TaskStateMachine taskStateMachine = new TaskStateMachine(TASK_ID, notificationExecutor);
+            PartitionedOutputBuffer outputBuffer = newTestingOutputBuffer(directExecutor());
+
+            //
+            // TaskOutput
+            //      |
+            //    Scan
+            //
+            TestingScanOperatorFactory testingScanOperatorFactory = new TestingScanOperatorFactory(0, TABLE_SCAN_NODE_ID);
+            LocalExecutionPlan localExecutionPlan = new LocalExecutionPlan(
+                    ImmutableList.of(newScanToTaskOutputPipeline(0, testingScanOperatorFactory, outputBuffer)),
+                    ImmutableList.of(TABLE_SCAN_NODE_ID));
+
+            // like SqlTask, destroy the output buffer when termination starts, and record the final state of the pipeline when the task is done
+            AtomicBoolean pipelineClosedWhenDone = new AtomicBoolean();
+            taskStateMachine.addStateChangeListener(state -> {
+                if (state.isTerminating()) {
+                    outputBuffer.destroy();
+                }
+                else if (state.isDone()) {
+                    pipelineClosedWhenDone.set(testingScanOperatorFactory.isOverallNoMoreOperators());
+                }
+            });
+
+            TaskContext taskContext = newTestingTaskContext(directExecutor(), driverExecutor, taskStateMachine);
+            if (cancelPoint == CancelPoint.BEFORE_EXECUTION_CREATED) {
+                // like a cancel that lands while SqlTask plans the task, so the execution closes the pipeline as it is created
+                taskStateMachine.cancel();
+            }
+            SqlTaskExecution sqlTaskExecution = new SqlTaskExecution(
+                    taskStateMachine,
+                    taskContext,
+                    Span.getInvalid(),
+                    outputBuffer,
+                    localExecutionPlan,
+                    taskExecutor,
+                    noopTracer(),
+                    directExecutor());
+            if (cancelPoint == CancelPoint.BEFORE_START) {
+                // like a cancel that lands between SqlTask creating and starting the execution
+                taskStateMachine.cancel();
+            }
+            sqlTaskExecution.start();
+            if (cancelPoint == CancelPoint.AFTER_START) {
+                // no splits were added, so no driver is live, and the destroyed output buffer checks for termination before the pipeline is closed
+                taskStateMachine.cancel();
+            }
+
+            if (cancelPoint == CancelPoint.BEFORE_START) {
+                // start leaves completing termination to pipeline cleanup, which runs when the execution is notified of the cancel
+                assertThat(taskStateMachine.getState()).isEqualTo(CANCELING);
+                while (!notifications.isEmpty()) {
+                    notifications.poll().run();
+                }
+            }
+
+            assertThat(taskStateMachine.getState()).isEqualTo(CANCELED);
+            assertThat(pipelineClosedWhenDone.get()).isTrue();
+        }
+        finally {
+            taskExecutor.stop();
+            driverExecutor.shutdownNow();
+        }
+    }
+
+    private enum CancelPoint
+    {
+        BEFORE_EXECUTION_CREATED,
+        BEFORE_START,
+        AFTER_START,
     }
 
     private static DriverFactory newScanToTaskOutputPipeline(int pipelineId, TestingScanOperatorFactory scanOperatorFactory, OutputBuffer outputBuffer)

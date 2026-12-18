@@ -41,7 +41,7 @@ public enum TaskState
      */
     FINISHED(true, false),
     /**
-     * Task was canceled, but not all drivers have finishing exiting
+     * Task was canceled; drivers may still be exiting or pipeline cleanup may still be in progress
      */
     CANCELING(false, true),
     /**
@@ -49,7 +49,7 @@ public enum TaskState
      */
     CANCELED(true, false),
     /**
-     * Task was told to abort, but not all drivers have finishing exiting
+     * Task was told to abort; drivers may still be exiting or pipeline cleanup may still be in progress
      */
     ABORTING(false, true),
     /**
@@ -58,7 +58,7 @@ public enum TaskState
      */
     ABORTED(true, false),
     /**
-     * Task has been marked as failed, but not all drivers have finishing exiting
+     * Task has been marked as failed; drivers may still be exiting or pipeline cleanup may still be in progress
      */
     FAILING(false, true),
     /**
