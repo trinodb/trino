@@ -44,6 +44,8 @@ import org.objectweb.asm.Type;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -87,7 +89,8 @@ public final class LambdaBytecodeGenerator
             CharVarcharCoercion charVarcharCoercion)
     {
         Set<Lambda> lambdaExpressions = ImmutableSet.copyOf(extractLambdaExpressions(expression));
-        ImmutableMap.Builder<Lambda, CompiledLambda> compiledLambdaMap = ImmutableMap.builder();
+        Map<Lambda, CompiledLambda> compiledLambdaMap = new HashMap<>();
+        Map<Lambda, CompiledLambda> unmodifiableCompiledLambdaMap = Collections.unmodifiableMap(compiledLambdaMap);
 
         int counter = 0;
         for (Lambda lambdaExpression : lambdaExpressions) {
@@ -95,7 +98,7 @@ public final class LambdaBytecodeGenerator
                     lambdaExpression,
                     "lambda_" + counter,
                     containerClassDefinition,
-                    compiledLambdaMap.buildOrThrow(),
+                    unmodifiableCompiledLambdaMap,
                     callSiteBinder,
                     cachedInstanceBinder,
                     functionManager,
@@ -106,7 +109,7 @@ public final class LambdaBytecodeGenerator
             counter++;
         }
 
-        return compiledLambdaMap.buildOrThrow();
+        return ImmutableMap.copyOf(compiledLambdaMap);
     }
 
     /**
