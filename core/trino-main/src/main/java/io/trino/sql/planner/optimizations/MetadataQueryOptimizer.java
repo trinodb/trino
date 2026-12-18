@@ -30,6 +30,7 @@ import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.Row;
 import io.trino.sql.planner.DeterminismEvaluator;
 import io.trino.sql.planner.PlanNodeIdAllocator;
@@ -48,12 +49,25 @@ import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.TopNNode;
 import io.trino.sql.planner.plan.ValuesNode;
 
+import java.lang.invoke.MethodHandle;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
 
+import static com.google.common.base.Throwables.throwIfUnchecked;
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
+import static io.trino.spi.function.InvocationConvention.simpleConvention;
+import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
+import static io.trino.util.MinMaxCompare.comparisonToMinMaxResult;
+import static java.lang.invoke.MethodType.methodType;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -103,8 +117,7 @@ public class MetadataQueryOptimizer
         public PlanNode visitDistinctLimit(DistinctLimitNode node, RewriteContext<Void> context)
         {
             return findTableScan(node.getSource())
-                    .flatMap(this::optimize)
-                    .map(values -> SimplePlanRewriter.rewriteWith(new Replacer(values), node))
+                    .flatMap(tableScan -> optimize(node, tableScan))
                     .orElseGet(() -> context.defaultRewrite(node));
         }
 
@@ -119,13 +132,13 @@ public class MetadataQueryOptimizer
             }
 
             return findTableScan(node.getSource())
-                    .flatMap(this::optimize)
-                    .map(values -> SimplePlanRewriter.rewriteWith(new Replacer(values), node))
+                    .flatMap(tableScan -> optimize(node, tableScan))
                     .orElseGet(() -> context.defaultRewrite(node));
         }
 
-        private Optional<ValuesNode> optimize(TableScanNode tableScan)
+        private Optional<PlanNode> optimize(PlanNode node, TableScanNode tableScan)
         {
+            boolean reducible = node instanceof AggregationNode aggregation && isReducible(aggregation);
             ImmutableMap.Builder<Symbol, Type> typesBuilder = ImmutableMap.builder();
             ImmutableMap.Builder<Symbol, ColumnHandle> columnBuilder = ImmutableMap.builder();
 
@@ -157,10 +170,14 @@ public class MetadataQueryOptimizer
                 return Optional.empty();
             }
 
+            if (reducible) {
+                return reduce((AggregationNode) node, columns, predicates).map(PlanNode.class::cast);
+            }
+
             ImmutableList.Builder<Expression> rowsBuilder = ImmutableList.builder();
             for (TupleDomain<ColumnHandle> domain : predicates.getPredicates()) {
                 if (!domain.isNone()) {
-                    Map<ColumnHandle, NullableValue> entries = TupleDomain.extractFixedValues(domain).get();
+                    Map<ColumnHandle, NullableValue> entries = TupleDomain.extractFixedValues(domain).orElseThrow();
 
                     ImmutableList.Builder<Expression> rowBuilder = ImmutableList.builder();
                     // for each input column, add a literal expression using the entry value
@@ -179,7 +196,76 @@ public class MetadataQueryOptimizer
             }
 
             // replace the tablescan node with a values node
-            return Optional.of(new ValuesNode(idAllocator.getNextId(), inputs, rowsBuilder.build()));
+            ValuesNode values = new ValuesNode(idAllocator.getNextId(), inputs, rowsBuilder.build());
+            return Optional.of(SimplePlanRewriter.rewriteWith(new Replacer(values), node));
+        }
+
+        private static boolean isReducible(AggregationNode node)
+        {
+            return node.getStep() == SINGLE &&
+                    node.hasSingleGlobalAggregation() &&
+                    node.getSource() instanceof TableScanNode &&
+                    !node.getAggregations().isEmpty() &&
+                    node.getAggregations().values().stream().allMatch(aggregation -> {
+                        CatalogSchemaFunctionName name = aggregation.getResolvedFunction().signature().getName();
+                        return (name.equals(builtinFunctionName("min")) || name.equals(builtinFunctionName("max"))) &&
+                                aggregation.getArguments().size() == 1 &&
+                                getOnlyElement(aggregation.getArguments()) instanceof Reference &&
+                                aggregation.getFilter().isEmpty() &&
+                                aggregation.getMask().isEmpty() &&
+                                aggregation.getOrderingScheme().isEmpty();
+                    });
+        }
+
+        private MethodHandle minMaxComparison(Type type, Aggregation aggregation)
+        {
+            boolean min = aggregation.getResolvedFunction().signature().getName().equals(builtinFunctionName("min"));
+            MethodHandle comparison = min ?
+                    plannerContext.getTypeOperators().getComparisonUnorderedLastOperator(type, simpleConvention(FAIL_ON_NULL, NEVER_NULL, NEVER_NULL)) :
+                    plannerContext.getTypeOperators().getComparisonUnorderedFirstOperator(type, simpleConvention(FAIL_ON_NULL, NEVER_NULL, NEVER_NULL));
+            return comparisonToMinMaxResult(min, comparison)
+                    .asType(methodType(boolean.class, Object.class, Object.class));
+        }
+
+        private Optional<ValuesNode> reduce(AggregationNode node, Map<Symbol, ColumnHandle> columns, DiscretePredicates predicates)
+        {
+            Map<Symbol, MethodHandle> comparisons = node.getAggregations().entrySet().stream()
+                    .collect(toImmutableMap(Entry::getKey, entry -> minMaxComparison(entry.getKey().type(), entry.getValue())));
+
+            Map<Symbol, Object> results = new HashMap<>();
+            for (TupleDomain<ColumnHandle> domain : predicates.getPredicates()) {
+                if (domain.isNone()) {
+                    continue;
+                }
+                Map<ColumnHandle, NullableValue> entries = TupleDomain.extractFixedValues(domain).orElseThrow();
+                for (Entry<Symbol, Aggregation> entry : node.getAggregations().entrySet()) {
+                    Symbol output = entry.getKey();
+                    Symbol input = Symbol.from(getOnlyElement(entry.getValue().getArguments()));
+                    NullableValue value = entries.get(columns.get(input));
+                    if (value == null) {
+                        return Optional.empty();
+                    }
+                    if (value.isNull()) {
+                        continue;
+                    }
+
+                    Object current = results.get(output);
+                    try {
+                        if (current == null || (boolean) comparisons.get(output).invokeExact(value.getValue(), current)) {
+                            results.put(output, value.getValue());
+                        }
+                    }
+                    catch (Throwable throwable) {
+                        throwIfUnchecked(throwable);
+                        throw new RuntimeException(throwable);
+                    }
+                }
+            }
+
+            List<Expression> values = node.getOutputSymbols().stream()
+                    .map(output -> (Expression) new Constant(output.type(), results.get(output)))
+                    .collect(toImmutableList());
+            return Optional.of(new ValuesNode(idAllocator.getNextId(), node.getOutputSymbols(), ImmutableList.of(new Row(values))));
         }
 
         private Optional<TableScanNode> findTableScan(PlanNode source)

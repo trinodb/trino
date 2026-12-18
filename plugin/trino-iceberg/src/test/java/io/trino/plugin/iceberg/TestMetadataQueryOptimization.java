@@ -37,6 +37,7 @@ import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static io.trino.SystemSessionProperties.TASK_MAX_WRITER_COUNT;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.output;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.testing.TestingSession.testSessionBuilder;
@@ -126,6 +127,30 @@ public class TestMetadataQueryOptimization
                 session,
                 anyTree(
                         values(ImmutableList.of("b", "c"), ImmutableList.of())));
+    }
+
+    @Test
+    public void testMinMaxConstantFolding()
+    {
+        String testTable = "test_metadata_min_max";
+        getPlanTester().executeStatement(format(
+                "CREATE TABLE %s (a, b) WITH (PARTITIONING = ARRAY['b']) AS VALUES (1, 2), (3, 4), (5, CAST(NULL AS INTEGER))",
+                testTable));
+
+        Session session = Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty("optimize_metadata_queries", "true")
+                .build();
+
+        assertPlan(
+                format("SELECT min(b), max(b) FROM %s", testTable),
+                session,
+                output(values(
+                        ImmutableList.of("min", "max"),
+                        ImmutableList.of(ImmutableList.of(new Constant(INTEGER, 2L), new Constant(INTEGER, 4L))))));
+        assertPlan(
+                format("SELECT min(b), max(b) FROM %s WHERE a > 1", testTable),
+                session,
+                anyTree(tableScan(testTable)));
     }
 
     @Test
