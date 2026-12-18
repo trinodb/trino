@@ -1554,14 +1554,18 @@ public class EventDrivenFaultTolerantQueryScheduler
                 }
 
                 Map<PlanFragmentId, Exchange> sourceExchanges = sourceExchangesBuilder.buildOrThrow();
+                Map<PlanNodeId, OutputDataSizeEstimate> sourceSizes = outputDataSizeEstimates.buildOrThrow();
+                FaultTolerantPartitioningScheme sourcePartitioningScheme = partitioningSchemeFactory.get(fragment.getPartitioning(), fragment.getPartitionCount());
+                TaskSizing taskSizing = taskSourceFactory.taskSizing(session, fragment.getPartitioning());
                 EventDrivenTaskSource taskSource = closer.register(taskSourceFactory.create(
                         session,
                         stage.getStageSpan(),
                         fragment,
                         sourceExchanges,
-                        partitioningSchemeFactory.get(fragment.getPartitioning(), fragment.getPartitionCount()),
+                        sourcePartitioningScheme,
                         stage::recordSplitSourceMetrics,
-                        outputDataSizeEstimates.buildOrThrow()));
+                        sourceSizes,
+                        taskSizing));
 
                 FaultTolerantPartitioningScheme sinkPartitioningScheme = partitioningSchemeFactory.get(
                         fragment.getOutputPartitioningScheme().getPartitioning().getHandle(),
