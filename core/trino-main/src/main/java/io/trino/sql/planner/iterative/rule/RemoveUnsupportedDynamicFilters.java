@@ -39,6 +39,7 @@ import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.SpatialJoinNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.type.CharVarcharCoercion;
+import io.trino.type.CoercionFailures;
 import io.trino.type.TypeCoercion;
 
 import java.util.HashSet;
@@ -330,6 +331,10 @@ public class RemoveUnsupportedDynamicFilters
             }
             if (functionPreimagesEnabled) {
                 return preimages.bindCast(session, castSourceType, castTargetType, CONSERVATIVE).isPresent();
+            }
+            // Saturated casts would prune probe values on which the coercion fails, suppressing their failure
+            if (CoercionFailures.mayFail(castSourceType, castTargetType)) {
+                return false;
             }
             try {
                 plannerContext.getMetadata().getCoercion(charVarcharCoercion, SATURATED_FLOOR_CAST, castTargetType, castSourceType);

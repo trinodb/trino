@@ -49,12 +49,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 /// `date_trunc` fails when the start of the unit falls below the minimum of its type, so a
 /// comparison over it keeps the function unless the unit cannot fail. Domain extraction still
 /// prunes through the function; see `TestComparisonPreimages`.
-public class TestUnwrapDateTruncInComparison
+public class TestUnwrapFunctionInComparisonWithDateTrunc
         extends BasePlanTest
 {
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
 
-    public TestUnwrapDateTruncInComparison()
+    public TestUnwrapFunctionInComparisonWithDateTrunc()
     {
         super(ImmutableMap.of(FUNCTION_PREIMAGES_ENABLED, "true"));
     }

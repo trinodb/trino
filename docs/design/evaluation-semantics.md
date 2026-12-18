@@ -103,7 +103,9 @@ These rules follow from the contract above:
 
 [Function preimages](function-preimages.md) remove functions and casts from comparisons
 and project domains through them. A provider reports the inputs on which its function
-is defined, and the engine uses that set to apply rule 4.
+is defined, and the engine uses that set to apply rule 4. The legacy unwrap rules,
+legacy domain extraction, and legacy dynamic-filter coercion, selected when function
+preimages are disabled, decline coercions that can fail.
 
 `CoercionFailures` records which implicit coercions can fail. Most widen their input
 and cannot, but `DATE` to `TIMESTAMP`, `DATE` or `TIMESTAMP` to a `TIMESTAMP WITH TIME

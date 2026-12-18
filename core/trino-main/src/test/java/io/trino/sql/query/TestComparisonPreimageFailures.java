@@ -44,7 +44,7 @@ public class TestComparisonPreimageFailures
     @ValueSource(strings = {"= 1.00", "> 0.00", "< 2.00", "<> 1.00"})
     public void testDecimalScaleIncrease(String comparison)
     {
-        assertFailsWithPreimages(
+        assertFails(
                 """
                 SELECT d
                 FROM (SELECT CAST(x AS decimal(5, 0)) d FROM UNNEST(ARRAY[1, 99999]) t(x))
@@ -67,7 +67,7 @@ public class TestComparisonPreimageFailures
     @Test
     public void testDateToTimestamp()
     {
-        assertFailsWithPreimages(
+        assertFails(
                 "SELECT d FROM UNNEST(ARRAY[DATE '2020-01-01', DATE '1000000-01-01']) t(d) WHERE d = TIMESTAMP '2020-01-01 00:00:00'",
                 "Date cannot be represented as timestamp");
     }
@@ -75,7 +75,7 @@ public class TestComparisonPreimageFailures
     @Test
     public void testTimestampToTimestampWithTimeZone()
     {
-        assertFailsWithPreimages(
+        assertFails(
                 "SELECT t FROM UNNEST(ARRAY[TIMESTAMP '2020-01-01 00:00:00.000', TIMESTAMP '100000-01-01 00:00:00.000']) u(t) WHERE t = TIMESTAMP '2020-01-01 00:00:00.000 UTC'",
                 "Out of range for timestamp with time zone");
     }
@@ -84,33 +84,36 @@ public class TestComparisonPreimageFailures
     public void testDateTruncBelowMinimum()
     {
         // The truncation overflows with an internal error rather than a user error
-        assertThatThrownBy(() -> assertions.execute("SELECT t FROM UNNEST(ARRAY[TIMESTAMP '2020-01-01 00:00:00.000000', TIMESTAMP '-290308-12-21 19:59:05.224192']) u(t) WHERE date_trunc('year', t) = TIMESTAMP '2020-01-01 00:00:00.000000'"))
+        String query = "SELECT t FROM UNNEST(ARRAY[TIMESTAMP '2020-01-01 00:00:00.000000', TIMESTAMP '-290308-12-21 19:59:05.224192']) u(t) WHERE date_trunc('year', t) = TIMESTAMP '2020-01-01 00:00:00.000000'";
+        assertThatThrownBy(() -> assertions.execute(query))
+                .hasMessageContaining("overflow");
+        assertThatThrownBy(() -> assertions.execute(withoutPreimages(), query))
                 .hasMessageContaining("overflow");
     }
 
     @Test
     public void testArrayElementCast()
     {
-        assertFailsWithPreimages(
+        assertFails(
                 "SELECT a FROM UNNEST(ARRAY[ARRAY[DATE '2020-01-01'], ARRAY[DATE '1000000-01-01']]) t(a) WHERE CAST(a AS array(timestamp(0))) = ARRAY[TIMESTAMP '2020-01-01 00:00:00']",
                 "Date cannot be represented as timestamp");
     }
 
-    private void assertFailsWithPreimages(String query, String message)
+    /// Both the function preimages and the legacy unwrap rules must keep the failure
+    private void assertFails(String query, String message)
     {
         assertThat(assertions.query(query))
                 .failure()
                 .hasMessageContaining(message);
+        assertThat(assertions.query(withoutPreimages(), query))
+                .failure()
+                .hasMessageContaining(message);
     }
 
-    @Test
-    public void testDecimalScaleIncreaseWithoutPreimages()
+    private Session withoutPreimages()
     {
-        Session withoutPreimages = Session.builder(assertions.getDefaultSession())
+        return Session.builder(assertions.getDefaultSession())
                 .setSystemProperty(FUNCTION_PREIMAGES_ENABLED, "false")
                 .build();
-        assertThat(assertions.query(withoutPreimages, "SELECT d FROM (SELECT CAST(x AS decimal(5, 0)) d FROM UNNEST(ARRAY[1, 99999]) t(x)) WHERE CAST(d AS decimal(5, 2)) = 1.00"))
-                .failure()
-                .hasMessageContaining("Cannot cast DECIMAL(5, 0) '99999' to DECIMAL(5, 2)");
     }
 }

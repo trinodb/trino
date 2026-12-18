@@ -57,7 +57,6 @@ import static java.util.Objects.requireNonNull;
  * rewritten this way.
  *
  * @see UnwrapCastInComparison
- * @see UnwrapDateTruncInComparison
  */
 public class UnwrapAtTimeZoneInComparison
         extends ExpressionRewriteRuleSet
