@@ -56,6 +56,7 @@ public class KafkaEventListenerConfig
     private DataSize maxRequestSize = DataSize.of(5, MEGABYTE); // Greater than default value because the size of completed events are quite large
     private DataSize batchSize = DataSize.of(16, KILOBYTE); // Default value of batch.size
     private Set<String> excludedFields = ImmutableSet.of();
+    private KafkaRecordKey recordKey = KafkaRecordKey.NONE;
     private Duration requestTimeout = new Duration(10, SECONDS);
     private boolean terminateOnInitializationFailure = true;
     private Optional<String> environmentVariablePrefix = Optional.empty();
@@ -186,6 +187,20 @@ public class KafkaEventListenerConfig
         this.excludedFields = requireNonNull(excludedFields, "excludedFields is null").stream()
                 .filter(field -> !field.isBlank())
                 .collect(toImmutableSet());
+        return this;
+    }
+
+    @NotNull
+    public KafkaRecordKey getRecordKey()
+    {
+        return recordKey;
+    }
+
+    @ConfigDescription("Field of the query event used as the Kafka record key: NONE, QUERY_ID, USER, SOURCE, CATALOG or ENVIRONMENT")
+    @Config("kafka-event-listener.record-key")
+    public KafkaEventListenerConfig setRecordKey(KafkaRecordKey recordKey)
+    {
+        this.recordKey = recordKey;
         return this;
     }
 
