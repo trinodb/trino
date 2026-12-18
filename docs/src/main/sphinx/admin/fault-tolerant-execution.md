@@ -666,6 +666,56 @@ exchange-manager.name=filesystem
 exchange.base-directories=/tmp/trino-exchange-manager
 ```
 
+### Exchange storage cleanup
+
+Over time, exchange storage can accumulate orphan directories left behind
+by queries that are no longer active, for example after a coordinator
+restart. The orphan cleanup job periodically removes these stale
+directories, including empty ones.
+
+The job is disabled by default. When enabled, it runs on a fixed interval
+and only deletes exchange directories of queries that are no longer active
+and were created more than the configured retention period ago.
+
+:::{warning}
+In deployments with two or more coordinators, each coordinator must use a
+unique value of `exchange.base-directories` in `exchange-manager.properties`.
+If coordinators share the same base directory, one coordinator can remove
+files still required by another, which may cause query failures.
+:::
+
+The following configuration properties control the orphan cleanup job:
+
+:::{list-table}
+:widths: 40, 15, 45
+:header-rows: 1
+
+* - Property name
+  - Default value
+  - Description
+* - `exchange-manager.remove-orphan-files.enabled`
+  - `false`
+  - Enables the orphan cleanup job.
+* - `exchange-manager.remove-orphan-files.interval`
+  - `4h`
+  - Time to wait between successive cleanup runs. A run that does not finish
+    within this time is cancelled, and the next run deletes the remaining
+    directories. Must be at least `1s`.
+* - `exchange-manager.remove-orphan-files.min-retention`
+  - `12h`
+  - Minimum time since a query was created before its exchange directories
+    become eligible for deletion. Directories of active queries are never
+    deleted. Must be at least `1s`.
+:::
+
+These properties are set in `config.properties`:
+
+```properties
+exchange-manager.remove-orphan-files.enabled=true
+exchange-manager.remove-orphan-files.interval=3h
+exchange-manager.remove-orphan-files.min-retention=12h
+```
+
 ## Adaptive plan optimizations
 
 Fault-tolerant execution mode offers several adaptive plan 
