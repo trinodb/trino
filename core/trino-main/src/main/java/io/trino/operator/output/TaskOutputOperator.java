@@ -13,6 +13,7 @@
  */
 package io.trino.operator.output;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
 import io.trino.exchange.ExchangeEncryptionKey;
@@ -160,7 +161,7 @@ public class TaskOutputOperator
             serializer = serdeFactory.createSerializer(effectiveKey.map(Ciphers::deserializeAesEncryptionKey));
         }
 
-        outputBuffer.enqueue(splitAndSerializePage(page, serializer));
+        splitAndSerializePage(page, serializer, serializedPage -> outputBuffer.enqueue(ImmutableList.of(serializedPage)));
         operatorContext.localUserMemoryContext().setBytes(serializer.getRetainedSizeInBytes());
         operatorContext.recordOutput(page.getSizeInBytes(), page.getPositionCount());
         updateMetrics();

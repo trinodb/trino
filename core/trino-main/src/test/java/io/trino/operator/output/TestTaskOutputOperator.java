@@ -19,10 +19,12 @@ import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.execution.buffer.ArbitraryOutputBuffer;
 import io.trino.execution.buffer.OutputBufferStateMachine;
+import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PageSerializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.memory.context.SimpleLocalMemoryContext;
 import io.trino.operator.OperatorContext;
+import io.trino.operator.output.TestPagePartitioner.TestOutputBuffer;
 import io.trino.plugin.base.util.Lazy;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
@@ -75,11 +77,7 @@ public class TestTaskOutputOperator
     public void testMemoryReservationTracksSerializer()
     {
         PagesSerdeFactory serdeFactory = createTestingPagesSerdeFactory(LZ4);
-        OperatorContext operatorContext = TestingTaskContext.builder(directExecutor(), scheduledExecutor, TEST_SESSION)
-                .build()
-                .addPipelineContext(0, true, true, false)
-                .addDriverContext()
-                .addOperatorContext(0, new PlanNodeId("test"), TaskOutputOperator.class.getSimpleName());
+        OperatorContext operatorContext = createOperatorContext();
         ArbitraryOutputBuffer outputBuffer = new ArbitraryOutputBuffer(
                 0,
                 new OutputBufferStateMachine(new TaskId(new StageId(new QueryId("query"), 0), 0, 0), directExecutor()),
@@ -95,5 +93,29 @@ public class TestTaskOutputOperator
             assertThat(operatorContext.getOperatorStats().getUserMemoryReservation().toBytes())
                     .isEqualTo(serializer.getRetainedSizeInBytes());
         }
+    }
+
+    @Test
+    public void testSplitPagesAreEnqueuedSeparately()
+    {
+        PagesSerdeFactory serdeFactory = createTestingPagesSerdeFactory(LZ4);
+        TestOutputBuffer outputBuffer = new TestOutputBuffer();
+        TaskOutputOperator operator = new TaskOutputOperator(createOperatorContext(), outputBuffer, Function.identity(), serdeFactory);
+        Page page = createSequencePage(TYPES, 1_000_000);
+
+        operator.addInput(page);
+
+        assertThat(outputBuffer.getEnqueuedPageCounts()).hasSizeGreaterThan(1).containsOnly(1);
+        PageDeserializer deserializer = serdeFactory.createDeserializer(Optional.empty());
+        assertThat(outputBuffer.getEnqueued().stream().map(deserializer::deserialize).mapToInt(Page::getPositionCount).sum()).isEqualTo(page.getPositionCount());
+    }
+
+    private OperatorContext createOperatorContext()
+    {
+        return TestingTaskContext.builder(directExecutor(), scheduledExecutor, TEST_SESSION)
+                .build()
+                .addPipelineContext(0, true, true, false)
+                .addDriverContext()
+                .addOperatorContext(0, new PlanNodeId("test"), TaskOutputOperator.class.getSimpleName());
     }
 }
