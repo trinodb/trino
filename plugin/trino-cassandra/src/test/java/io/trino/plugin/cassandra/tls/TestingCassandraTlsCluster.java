@@ -15,6 +15,10 @@ package io.trino.plugin.cassandra.tls;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.io.Resources;
+import dev.failsafe.Failsafe;
+import dev.failsafe.RetryPolicy;
+import io.airlift.log.Logger;
+import org.testcontainers.containers.ContainerLaunchException;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.wait.strategy.Wait;
@@ -37,6 +41,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -57,10 +62,20 @@ import static org.testcontainers.utility.MountableFile.forHostPath;
 final class TestingCassandraTlsCluster
         implements AutoCloseable
 {
+    private static final Logger log = Logger.get(TestingCassandraTlsCluster.class);
+
     private static final String IMAGE = "cassandra:4.0";
     private static final String KEYSTORE_PASSWORD = "cassandra";
     private static final String SEED_ALIAS = "cassandra-tls-1";
     private static final Pattern PRIVATE_KEY = Pattern.compile("-----BEGIN PRIVATE KEY-----(.*?)-----END PRIVATE KEY-----", Pattern.DOTALL);
+    // The ephemeral port range starts at 32768 on Linux and at 49152 on macOS
+    private static final int MIN_PORT = 20000;
+    private static final int MAX_PORT = 32767;
+    private static final RetryPolicy<TestingCassandraTlsCluster> START_RETRY_POLICY = RetryPolicy.<TestingCassandraTlsCluster>builder()
+            .handle(ContainerLaunchException.class)
+            .withMaxAttempts(3)
+            .onRetry(event -> log.warn(event.getLastException(), "Cassandra cluster did not start, attempt %s", event.getAttemptCount()))
+            .build();
 
     private final Network network = Network.newNetwork();
     private final List<Path> directories = new ArrayList<>();
@@ -68,22 +83,26 @@ final class TestingCassandraTlsCluster
     private final List<Integer> ports;
 
     /// @param nodeCertificates the certificate of every node, as names of the PEM files in the `cassandra-tls` test resources
-    TestingCassandraTlsCluster(List<String> nodeCertificates)
-            throws Exception
+    static TestingCassandraTlsCluster create(List<String> nodeCertificates)
     {
-        this(nodeCertificates, Optional.empty());
+        return create(nodeCertificates, Optional.empty());
     }
 
     /// @param nodeCertificates the certificate of every node, as names of the PEM files in the `cassandra-tls` test resources
     /// @param trustedClientCertificate the only certificate the nodes accept from a client. When present, the nodes require a client certificate.
-    TestingCassandraTlsCluster(List<String> nodeCertificates, Optional<String> trustedClientCertificate)
+    static TestingCassandraTlsCluster create(List<String> nodeCertificates, Optional<String> trustedClientCertificate)
+    {
+        return Failsafe.with(START_RETRY_POLICY).get(() -> new TestingCassandraTlsCluster(nodeCertificates, trustedClientCertificate));
+    }
+
+    private TestingCassandraTlsCluster(List<String> nodeCertificates, Optional<String> trustedClientCertificate)
             throws Exception
     {
         List<GenericContainer<?>> nodes = new ArrayList<>();
         ImmutableList.Builder<Integer> ports = ImmutableList.builder();
         try {
             for (int index = 0; index < nodeCertificates.size(); index++) {
-                int port = findFreePort();
+                int port = findMaybeFreePort();
                 GenericContainer<?> node = createNode(index, port, nodeCertificates.get(index), trustedClientCertificate);
                 nodes.add(node);
                 ports.add(port);
@@ -95,6 +114,7 @@ final class TestingCassandraTlsCluster
             awaitAllNodesUp();
         }
         catch (Throwable e) {
+            logNodes(nodes);
             closeAllSuppress(e, resources(nodes));
             throw e;
         }
@@ -128,7 +148,8 @@ final class TestingCassandraTlsCluster
                 .withEnv("JVM_EXTRA_OPTS", "-Dcassandra.skip_wait_for_gossip_to_settle=0 -Dcassandra.ring_delay_ms=5000")
                 .withExposedPorts(port)
                 .waitingFor(Wait.forLogMessage(".*Starting listening for CQL clients.*", 1))
-                .withStartupTimeout(Duration.ofMinutes(10));
+                // The wait for the log message does not end when the node exits, so this also bounds a failed start
+                .withStartupTimeout(Duration.ofMinutes(2));
         // The node advertises this port to clients, so it has to be the same on the host
         node.setPortBindings(List.of(port + ":" + port));
         return node;
@@ -215,14 +236,41 @@ final class TestingCassandraTlsCluster
             }
             Thread.sleep(1000);
         }
-        throw new IllegalStateException("Cassandra nodes did not join the cluster: " + status);
+        throw new ContainerLaunchException("Cassandra nodes did not join the cluster: " + status);
     }
 
-    private static int findFreePort()
-            throws IOException
+    /// Finds a port below the ephemeral port range which is free at the moment.
+    ///
+    /// This is inherently unreliable: nothing reserves the port, so it can be taken by the time it is used.
+    /// The port is not from the ephemeral port range, as Docker publishes the ports of other containers on ports from that range.
+    private static int findMaybeFreePort()
     {
-        try (ServerSocket socket = new ServerSocket(0)) {
-            return socket.getLocalPort();
+        for (int attempt = 0; attempt < 100; attempt++) {
+            int port = ThreadLocalRandom.current().nextInt(MIN_PORT, MAX_PORT + 1);
+            try (ServerSocket _ = new ServerSocket(port)) {
+                return port;
+            }
+            catch (IOException _) {
+                // The port is in use
+            }
+        }
+        throw new IllegalStateException("No free port between %s and %s".formatted(MIN_PORT, MAX_PORT));
+    }
+
+    /// Logs the output of all nodes, as the reason a node did not start may be in the output of another node.
+    private static void logNodes(List<GenericContainer<?>> nodes)
+    {
+        for (int index = 0; index < nodes.size(); index++) {
+            GenericContainer<?> node = nodes.get(index);
+            if (node.getContainerId() == null) {
+                continue;
+            }
+            try {
+                log.error("Output of Cassandra node %s:\n%s", index + 1, node.getLogs());
+            }
+            catch (RuntimeException e) {
+                log.warn(e, "Could not read the output of Cassandra node %s", index + 1);
+            }
         }
     }
 
