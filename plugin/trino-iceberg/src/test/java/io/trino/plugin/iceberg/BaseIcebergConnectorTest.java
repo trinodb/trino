@@ -3962,6 +3962,22 @@ public abstract class BaseIcebergConnectorTest
     }
 
     @Test
+    public void testPartitionedTimestampNanoBoundOutsideRange()
+    {
+        assertUpdate("CREATE TABLE test_nano_bound_outside_range (d TIMESTAMP(9), b INTEGER) WITH (format_version = 3, partitioning = ARRAY['hour(d)'])");
+        assertUpdate("INSERT INTO test_nano_bound_outside_range VALUES (TIMESTAMP '2024-01-15 10:00:00.000000001', 1)", 1);
+
+        // Nanosecond timestamps cannot hold values this far from the epoch, so no partition lies beyond these bounds
+        assertThat(query("SELECT b FROM test_nano_bound_outside_range WHERE d > TIMESTAMP '-290000-01-01 00:00:00.000000000'"))
+                .matches("VALUES 1");
+        assertThat(query("SELECT b FROM test_nano_bound_outside_range WHERE d < TIMESTAMP '290000-01-01 00:00:00.000000000'"))
+                .matches("VALUES 1");
+        assertQueryReturnsEmptyResult("SELECT b FROM test_nano_bound_outside_range WHERE d < TIMESTAMP '-290000-01-01 00:00:00.000000000'");
+
+        assertUpdate("DROP TABLE test_nano_bound_outside_range");
+    }
+
+    @Test
     public void testHourTransformTimestampNanoWithTimeZone()
     {
         assertUpdate("CREATE TABLE test_hour_transform_ts_nano_tz (d TIMESTAMP(9) WITH TIME ZONE, b INTEGER) WITH (format_version = 3, partitioning = ARRAY['hour(d)'])");
