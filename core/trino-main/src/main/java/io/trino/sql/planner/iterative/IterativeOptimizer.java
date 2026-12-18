@@ -15,8 +15,10 @@ package io.trino.sql.planner.iterative;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.errorprone.annotations.MustBeClosed;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
+import io.opentelemetry.api.trace.Span;
 import io.trino.Session;
 import io.trino.SystemSessionProperties;
 import io.trino.cost.CachingCostProvider;
@@ -43,6 +45,8 @@ import io.trino.sql.planner.optimizations.PlanOptimizer;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.planprinter.PlanPrinter;
+import io.trino.tracing.ScopedSpan;
+import io.trino.tracing.TrinoAttributes;
 
 import java.util.HashSet;
 import java.util.List;
@@ -53,8 +57,10 @@ import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
 import static io.trino.spi.StandardErrorCode.OPTIMIZER_TIMEOUT;
+import static io.trino.tracing.ScopedSpan.scopedSpan;
 import static java.lang.String.format;
 import static java.lang.System.nanoTime;
 import static java.util.Objects.requireNonNull;
@@ -70,17 +76,26 @@ public class IterativeOptimizer
     private final StatsCalculator statsCalculator;
     private final CostCalculator costCalculator;
     private final List<PlanOptimizer> legacyRules;
-    private final Set<Rule<?>> rules;
-    private final RuleIndex ruleIndex;
+    private final List<IndexedRuleGroup> ruleGroups;
     private final Predicate<Session> useLegacyRules;
     private final PlannerContext plannerContext;
 
     public IterativeOptimizer(String name, PlannerContext plannerContext, RuleStatsRecorder stats, StatsCalculator statsCalculator, CostCalculator costCalculator, Set<Rule<?>> rules)
     {
-        this(name, plannerContext, stats, statsCalculator, costCalculator, _ -> false, ImmutableList.of(), rules);
+        this(name, plannerContext, stats, statsCalculator, costCalculator, ImmutableList.of(new RuleGroup(name, rules)));
+    }
+
+    public IterativeOptimizer(String name, PlannerContext plannerContext, RuleStatsRecorder stats, StatsCalculator statsCalculator, CostCalculator costCalculator, List<RuleGroup> ruleGroups)
+    {
+        this(name, plannerContext, stats, statsCalculator, costCalculator, _ -> false, ImmutableList.of(), ruleGroups);
     }
 
     public IterativeOptimizer(String name, PlannerContext plannerContext, RuleStatsRecorder stats, StatsCalculator statsCalculator, CostCalculator costCalculator, Predicate<Session> useLegacyRules, List<PlanOptimizer> legacyRules, Set<Rule<?>> newRules)
+    {
+        this(name, plannerContext, stats, statsCalculator, costCalculator, useLegacyRules, legacyRules, ImmutableList.of(new RuleGroup(name, newRules)));
+    }
+
+    private IterativeOptimizer(String name, PlannerContext plannerContext, RuleStatsRecorder stats, StatsCalculator statsCalculator, CostCalculator costCalculator, Predicate<Session> useLegacyRules, List<PlanOptimizer> legacyRules, List<RuleGroup> ruleGroups)
     {
         this.name = requireNonNull(name, "name is null");
         this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
@@ -88,13 +103,15 @@ public class IterativeOptimizer
         this.statsCalculator = requireNonNull(statsCalculator, "statsCalculator is null");
         this.costCalculator = requireNonNull(costCalculator, "costCalculator is null");
         this.useLegacyRules = requireNonNull(useLegacyRules, "useLegacyRules is null");
-        this.rules = requireNonNull(newRules, "rules is null");
+        checkArgument(!ruleGroups.isEmpty(), "ruleGroups is empty");
+        this.ruleGroups = ruleGroups.stream()
+                .map(IndexedRuleGroup::new)
+                .collect(toImmutableList());
         this.legacyRules = ImmutableList.copyOf(legacyRules);
-        this.ruleIndex = RuleIndex.builder()
-                .register(newRules)
-                .build();
 
-        stats.registerAll(newRules);
+        for (RuleGroup ruleGroup : ruleGroups) {
+            stats.registerAll(ruleGroup.rules());
+        }
     }
 
     @Override
@@ -113,36 +130,51 @@ public class IterativeOptimizer
         Lookup lookup = Lookup.from(planNode -> Stream.of(memo.resolve(planNode)));
 
         Duration timeout = SystemSessionProperties.getOptimizerTimeout(context.session());
-        Context optimizerContext = new Context(
-                memo,
-                lookup,
-                context.idAllocator(),
-                context.symbolAllocator(),
-                nanoTime(),
-                timeout.toMillis(),
-                context.session(),
-                context.warningCollector(),
-                context.tableStatsProvider(),
-                context.runtimeInfoProvider());
-        exploreGroup(memo.getRootGroup(), optimizerContext, changedPlanNodeIds);
-        context.planOptimizersStatsCollector().add(optimizerContext.getIterativeOptimizerStatsCollector());
+        for (IndexedRuleGroup ruleGroup : ruleGroups) {
+            // per rule group, so each rule group gets the full optimizer time budget
+            Context optimizerContext = new Context(
+                    memo,
+                    lookup,
+                    ruleGroup.ruleIndex(),
+                    context.idAllocator(),
+                    context.symbolAllocator(),
+                    nanoTime(),
+                    timeout.toMillis(),
+                    context.session(),
+                    context.warningCollector(),
+                    context.tableStatsProvider(),
+                    context.runtimeInfoProvider());
+            try (var _ = ruleGroupSpan(ruleGroup.ruleGroup())) {
+                exploreGroup(memo.getRootGroup(), optimizerContext, changedPlanNodeIds);
+            }
+            context.planOptimizersStatsCollector().add(optimizerContext.getIterativeOptimizerStatsCollector());
+        }
         return new Result(memo.extract(), ImmutableSet.copyOf(changedPlanNodeIds));
+    }
+
+    @MustBeClosed
+    private ScopedSpan ruleGroupSpan(RuleGroup ruleGroup)
+    {
+        // the optimizer span covers a single rule group
+        if (ruleGroups.size() == 1 || !Span.current().isRecording()) {
+            return null;
+        }
+        return scopedSpan(plannerContext.getTracer().spanBuilder("optimize-rule-group")
+                .setAttribute(TrinoAttributes.OPTIMIZER_NAME, "Iterative:" + ruleGroup.name())
+                .startSpan());
     }
 
     public IterativeOptimizer withName(String name)
     {
-        return new IterativeOptimizer(name, plannerContext, stats, statsCalculator, costCalculator, useLegacyRules, legacyRules, rules);
+        List<RuleGroup> ruleGroups = this.ruleGroups.stream()
+                .map(IndexedRuleGroup::ruleGroup)
+                .collect(toImmutableList());
+        return new IterativeOptimizer(name, plannerContext, stats, statsCalculator, costCalculator, useLegacyRules, legacyRules, ruleGroups);
     }
 
     public String getName()
     {
         return name;
-    }
-
-    // Used for diagnostics.
-    public Set<Rule<?>> getRules()
-    {
-        return rules;
     }
 
     private boolean exploreGroup(int group, Context context, Set<PlanNodeId> changedPlanNodeIds)
@@ -176,7 +208,7 @@ public class IterativeOptimizer
             context.checkTimeoutNotExhausted();
 
             done = true;
-            for (Rule<?> rule : ruleIndex.getCandidates(node)) {
+            for (Rule<?> rule : context.ruleIndex.getCandidates(node)) {
                 long timeStart = nanoTime();
                 long timeEnd;
                 boolean invoked = false;
@@ -334,6 +366,7 @@ public class IterativeOptimizer
     {
         private final Memo memo;
         private final Lookup lookup;
+        private final RuleIndex ruleIndex;
         private final PlanNodeIdAllocator idAllocator;
         private final SymbolAllocator symbolAllocator;
         private final long startTimeInNanos;
@@ -348,6 +381,7 @@ public class IterativeOptimizer
         public Context(
                 Memo memo,
                 Lookup lookup,
+                RuleIndex ruleIndex,
                 PlanNodeIdAllocator idAllocator,
                 SymbolAllocator symbolAllocator,
                 long startTimeInNanos,
@@ -361,6 +395,7 @@ public class IterativeOptimizer
 
             this.memo = memo;
             this.lookup = lookup;
+            this.ruleIndex = ruleIndex;
             this.idAllocator = idAllocator;
             this.symbolAllocator = symbolAllocator;
             this.startTimeInNanos = startTimeInNanos;
@@ -409,6 +444,26 @@ public class IterativeOptimizer
         void recordRuleInvocation(Rule<?> rule, boolean invoked, boolean applied, long elapsedNanos)
         {
             iterativeOptimizerStatsCollector.recordRule(rule, invoked, applied, elapsedNanos);
+        }
+    }
+
+    /// A set of rules that is applied until it reaches a fixpoint before the next rule group is applied.
+    public record RuleGroup(String name, Set<Rule<?>> rules)
+    {
+        public RuleGroup
+        {
+            requireNonNull(name, "name is null");
+            rules = ImmutableSet.copyOf(rules);
+        }
+    }
+
+    private record IndexedRuleGroup(RuleGroup ruleGroup, RuleIndex ruleIndex)
+    {
+        public IndexedRuleGroup(RuleGroup ruleGroup)
+        {
+            this(ruleGroup, RuleIndex.builder()
+                    .register(ruleGroup.rules())
+                    .build());
         }
     }
 }

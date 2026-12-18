@@ -51,11 +51,7 @@ import io.trino.sql.planner.OptimizerConfig.JoinReorderingStrategy;
 import io.trino.sql.planner.assertions.BasePlanTest;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
 import io.trino.sql.planner.assertions.RowNumberSymbolMatcher;
-import io.trino.sql.planner.iterative.IterativeOptimizer;
-import io.trino.sql.planner.iterative.rule.PushPredicateIntoTableScan.PushPredicateIntoTableScanWithoutProject;
-import io.trino.sql.planner.optimizations.AddLocalExchanges;
 import io.trino.sql.planner.optimizations.CheckSubqueryNodesAreRewritten;
-import io.trino.sql.planner.optimizations.PlanOptimizer;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.ApplyNode;
 import io.trino.sql.planner.plan.CorrelatedJoinNode;
@@ -1414,26 +1410,12 @@ public class TestLogicalPlanner
                                                                 "O", "orderkey",
                                                                 "C", "custkey"))),
                                                 project(
-                                                        any(
+                                                        anyTree(
                                                                 tableScan("lineitem", ImmutableMap.of("L", "orderkey")))))))),
-                optimizer -> !
-                        (optimizer instanceof AddLocalExchanges
-                                || optimizer instanceof CheckSubqueryNodesAreRewritten
-                                || isPushPredicateIntoTableScanWithPrunePredicateOperation(optimizer)));
-    }
-
-    private boolean isPushPredicateIntoTableScanWithPrunePredicateOperation(PlanOptimizer optimizer)
-    {
-        if (optimizer instanceof IterativeOptimizer iterativeOptimizer) {
-            return iterativeOptimizer.getRules().stream().anyMatch(rule -> {
-                if (rule instanceof PushPredicateIntoTableScanWithoutProject pushPredicateIntoTableScan) {
-                    return pushPredicateIntoTableScan.getPruneWithPredicateExpression();
-                }
-                return false;
-            });
-        }
-
-        return false;
+                // the subquery cannot be decorrelated, so stop where the planner would reject it
+                getPlanTester().getPlanOptimizers(false).stream()
+                        .takeWhile(optimizer -> !(optimizer instanceof CheckSubqueryNodesAreRewritten))
+                        .collect(toImmutableList()));
     }
 
     @Test
