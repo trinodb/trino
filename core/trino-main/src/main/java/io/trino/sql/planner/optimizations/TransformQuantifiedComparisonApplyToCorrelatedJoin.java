@@ -15,9 +15,12 @@ package io.trino.sql.planner.optimizations;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.metadata.Metadata;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.BigintType;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Case;
@@ -61,6 +64,7 @@ import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
 import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrExpressions.equalityClause;
+import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.or;
 import static io.trino.sql.planner.plan.AggregationNode.globalAggregation;
@@ -110,10 +114,89 @@ public class TransformQuantifiedComparisonApplyToCorrelatedJoin
 
             ApplyNode.SetExpression expression = getOnlyElement(node.getSubqueryAssignments().values());
             if (expression instanceof ApplyNode.QuantifiedComparison comparison) {
-                return rewriteQuantifiedApplyNode(node, comparison, context);
+                if (isComparisonWithBoundsExact(comparison.reference().type())) {
+                    return rewriteQuantifiedApplyNode(node, comparison, context);
+                }
+                return rewriteUsingCounts(node, comparison, context);
             }
 
             return context.defaultRewrite(node);
+        }
+
+        private static boolean isComparisonWithBoundsExact(Type type)
+        {
+            // Comparing with min and max is exact if every element compares definitely with them. A ROW or ARRAY
+            // containing a null can compare as unknown with them while comparing false with another element.
+            return type.isOrderable() && !(type instanceof RowType) && !(type instanceof ArrayType);
+        }
+
+        private PlanNode rewriteUsingCounts(ApplyNode node, ApplyNode.QuantifiedComparison quantifiedComparison, RewriteContext<PlanNode> context)
+        {
+            PlanNode subqueryPlan = context.rewrite(node.getSubquery());
+
+            // ALL is decided by an element comparing false, ANY by an element comparing true
+            Expression elementComparison = comparison(
+                    metadata,
+                    getCharVarcharCoercion(session),
+                    mapOperator(quantifiedComparison),
+                    quantifiedComparison.value().toSymbolReference(),
+                    quantifiedComparison.reference().toSymbolReference());
+            Expression decidingComparison;
+            Constant decidedResult;
+            Constant undecidedResult;
+            if (quantifiedComparison.quantifier() == ALL) {
+                decidingComparison = not(metadata, getCharVarcharCoercion(session), elementComparison);
+                decidedResult = FALSE;
+                undecidedResult = TRUE;
+            }
+            else {
+                decidingComparison = elementComparison;
+                decidedResult = TRUE;
+                undecidedResult = FALSE;
+            }
+
+            Symbol deciding = symbolAllocator.newSymbol("deciding", BOOLEAN);
+            Symbol unknown = symbolAllocator.newSymbol("unknown", BOOLEAN);
+            PlanNode elementComparisons = new ProjectNode(
+                    idAllocator.getNextId(),
+                    subqueryPlan,
+                    Assignments.builder()
+                            .put(deciding, decidingComparison)
+                            .put(unknown, new IsNull(elementComparison))
+                            .build());
+
+            Symbol decidingCount = symbolAllocator.newSymbol("deciding_count", BIGINT);
+            Symbol unknownCount = symbolAllocator.newSymbol("unknown_count", BIGINT);
+            PlanNode counts = singleAggregation(
+                    idAllocator.getNextId(),
+                    elementComparisons,
+                    ImmutableMap.of(
+                            decidingCount, countWithMask(deciding),
+                            unknownCount, countWithMask(unknown)),
+                    globalAggregation());
+
+            // The compared value is used by the subquery
+            List<Symbol> correlation = ImmutableSet.<Symbol>builder()
+                    .addAll(node.getCorrelation())
+                    .add(quantifiedComparison.value())
+                    .build()
+                    .asList();
+            PlanNode join = new CorrelatedJoinNode(
+                    node.getId(),
+                    context.rewrite(node.getInput()),
+                    counts,
+                    correlation,
+                    JoinType.INNER,
+                    TRUE,
+                    node.getOriginSubquery());
+
+            Expression result = new Case(
+                    ImmutableList.of(
+                            new WhenClause(isPositive(decidingCount), decidedResult),
+                            new WhenClause(isPositive(unknownCount), new Constant(BOOLEAN, null))),
+                    undecidedResult);
+
+            return projectExpressions(join, Assignments.of(getOnlyElement(node.getSubqueryAssignments().keySet()), result));
         }
 
         private PlanNode rewriteQuantifiedApplyNode(ApplyNode node, ApplyNode.QuantifiedComparison quantifiedComparison, RewriteContext<PlanNode> context)
@@ -219,7 +302,7 @@ public class TransformQuantifiedComparisonApplyToCorrelatedJoin
                 comparisonWithExtremeValue = combineConjuncts(
                         comparisonWithExtremeValue,
                         or(
-                                comparison(metadata, getCharVarcharCoercion(session), EQUAL, countNanValue.get().toSymbolReference(), new Constant(BIGINT, 0L)),
+                                not(metadata, getCharVarcharCoercion(session), isPositive(countNanValue.get())),
                                 new IsNull(quantifiedComparison.value().toSymbolReference())));
             }
 
@@ -311,6 +394,11 @@ public class TransformQuantifiedComparisonApplyToCorrelatedJoin
                     Optional.empty(),
                     Optional.empty(),
                     Optional.of(mask));
+        }
+
+        private Expression isPositive(Symbol count)
+        {
+            return comparison(metadata, getCharVarcharCoercion(session), GREATER_THAN, count.toSymbolReference(), new Constant(BIGINT, 0L));
         }
     }
 }
