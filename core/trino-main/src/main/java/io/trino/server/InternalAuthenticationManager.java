@@ -66,6 +66,7 @@ public class InternalAuthenticationManager
     private static final Function<Instant, Instant> TOKEN_REUSE_THRESHOLD = instant -> instant.minus(5, MINUTES);
 
     private static final HeaderName TRINO_INTERNAL_BEARER = HeaderName.of("X-Trino-Internal-Bearer");
+    private static final String INTERNAL_USER = "<internal>";
 
     // Entries are only retained to avoid re-verifying a token that is still being sent. Only tokens
     // signed with the shared secret enter the cache, and each sender mints a new token roughly once
@@ -135,9 +136,9 @@ public class InternalAuthenticationManager
 
     public void handleInternalRequest(ContainerRequestContext request)
     {
-        String subject;
+        Identity identity;
         try {
-            subject = parseJwt(request.getHeaders().getFirst(TRINO_INTERNAL_BEARER.toString()));
+            identity = authenticate(request.getHeaders().getFirst(TRINO_INTERNAL_BEARER.toString()));
         }
         catch (JwtException e) {
             log.error(e, "Internal authentication failed");
@@ -158,9 +159,6 @@ public class InternalAuthenticationManager
             return;
         }
 
-        Identity identity = Identity.forUser("<internal>")
-                .withPrincipal(new InternalPrincipal(subject))
-                .build();
         setAuthenticatedIdentity(request, identity);
     }
 
@@ -199,7 +197,7 @@ public class InternalAuthenticationManager
     }
 
     /**
-     * Returns the subject for the given internal token, or throws {@link JwtException} when it is
+     * Returns the internal identity for the given token, or throws {@link JwtException} when it is
      * invalid or expired (or {@link IllegalArgumentException} if null or empty).
      * <p>
      * Checking the signature is a pure function of the token and the HMAC key, which is fixed for
@@ -211,12 +209,12 @@ public class InternalAuthenticationManager
      * its expiration.
      */
     @VisibleForTesting
-    String parseJwt(String jwt)
+    Identity authenticate(String jwt)
     {
         if (jwt != null) {
             VerifiedToken verified = verifiedTokens.getIfPresent(jwt);
             if (verified != null && clock.instant().isBefore(verified.expiration())) {
-                return verified.subject();
+                return verified.identity();
             }
         }
 
@@ -226,9 +224,12 @@ public class InternalAuthenticationManager
             throw new InvalidClaimException("JWT is missing expiration claim");
         }
 
-        String subject = claims.getSubject();
-        verifiedTokens.put(jwt, new VerifiedToken(subject, expiration.toInstant()));
-        return subject;
+        // This identity is immutable and has no destroy hook, so a single instance can be shared by every request carrying this token
+        Identity identity = Identity.forUser(INTERNAL_USER)
+                .withPrincipal(new InternalPrincipal(claims.getSubject()))
+                .build();
+        verifiedTokens.put(jwt, new VerifiedToken(identity, expiration.toInstant()));
+        return identity;
     }
 
     private record InternalToken(Instant expiration, String token)
@@ -245,11 +246,11 @@ public class InternalAuthenticationManager
         }
     }
 
-    private record VerifiedToken(String subject, Instant expiration)
+    private record VerifiedToken(Identity identity, Instant expiration)
     {
         public VerifiedToken
         {
-            requireNonNull(subject, "subject is null");
+            requireNonNull(identity, "identity is null");
             requireNonNull(expiration, "expiration is null");
         }
     }
