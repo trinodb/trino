@@ -80,6 +80,20 @@ public class TestDeltaLakeOptimizeFileLevelConflicts
     }
 
     @Test
+    public void testConcurrentRemoveOfScannedFileWithEscapedPartitionValueConflicts()
+    {
+        String tableName = "test_optimize_conflicts_escaped_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " (a INT, part VARCHAR) WITH (partitioned_by = ARRAY['part'])");
+        assertUpdate("INSERT INTO " + tableName + " VALUES (1, 'a b%c')", 1);
+        assertUpdate("INSERT INTO " + tableName + " VALUES (2, 'a b%c')", 1);
+        try (TestTable table = new TestTable(tableName)) {
+            Set<String> scannedFiles = getActiveFiles(table.name);
+            assertUpdate("DELETE FROM " + table.name + " WHERE a = 1", 1);
+            assertConflict(table, scannedFiles);
+        }
+    }
+
+    @Test
     public void testConcurrentRemoveOfUnrelatedFileDoesNotConflict()
     {
         try (TestTable table = createPartitionedTable()) {
