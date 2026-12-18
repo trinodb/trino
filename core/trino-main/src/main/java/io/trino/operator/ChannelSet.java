@@ -79,7 +79,7 @@ public class ChannelSet
                     typeOperators.getIdenticalOperator(type, simpleConvention(FAIL_ON_NULL, FLAT, BLOCK_POSITION_NOT_NULL)),
                     typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL)));
             this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
-            this.memoryContext.setBytes(set.getEstimatedSize());
+            updateMemoryReservation();
         }
 
         public ChannelSet build()
@@ -93,15 +93,23 @@ public class ChannelSet
                 return;
             }
 
+            // passed with each value, so the published set keeps no reference to this builder
+            Runnable updateMemoryReservation = this::updateMemoryReservation;
             if (valueBlock instanceof RunLengthEncodedBlock rleBlock) {
-                set.add(rleBlock.getValue(), 0);
+                set.add(rleBlock.getValue(), 0, updateMemoryReservation);
             }
             else {
                 for (int position = 0; position < valueBlock.getPositionCount(); position++) {
-                    set.add(valueBlock, position);
+                    set.add(valueBlock, position, updateMemoryReservation);
                 }
             }
 
+            updateMemoryReservation();
+        }
+
+        private void updateMemoryReservation()
+        {
+            // while the set grows, its estimate also counts the tables or chunk it is about to allocate
             memoryContext.setBytes(set.getEstimatedSize());
         }
     }
