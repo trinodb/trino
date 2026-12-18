@@ -33,6 +33,7 @@ import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.optimizer.IrExpressionOptimizer;
 import io.trino.sql.planner.SymbolAllocator;
 
+import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -213,7 +214,13 @@ public class UnwrapYearInComparison
                 return Optional.empty();
             }
 
-            int year = toIntExact((Long) rightValue);
+            // The bounds must be representable in the argument type. Otherwise, e.g. for a year beyond the range of
+            // the type, the comparison is kept as is and evaluated by year() itself.
+            Optional<Integer> representableYear = representableYear((Long) rightValue, argumentType);
+            if (representableYear.isEmpty()) {
+                return Optional.empty();
+            }
+            int year = representableYear.get();
             return Optional.of(switch (operator) {
                 case EQUAL -> between(
                         metadata,
@@ -255,6 +262,32 @@ public class UnwrapYearInComparison
                 }
             });
         }
+    }
+
+    // Returns the year if the first and last values of the year are representable in the type
+    private static Optional<Integer> representableYear(long value, Type type)
+    {
+        // The last value of a year is computed from the start of the next one
+        if (value < Integer.MIN_VALUE || value >= Integer.MAX_VALUE) {
+            return Optional.empty();
+        }
+        int year = (int) value;
+        try {
+            Object start = calculateRangeStartInclusive(year, type);
+            Object end = calculateRangeEndInclusive(year, type);
+            if (type == DATE && !(isDate((long) start) && isDate((long) end))) {
+                return Optional.empty();
+            }
+            return Optional.of(year);
+        }
+        catch (ArithmeticException | DateTimeException _) {
+            return Optional.empty();
+        }
+    }
+
+    private static boolean isDate(long epochDay)
+    {
+        return epochDay >= Integer.MIN_VALUE && epochDay <= Integer.MAX_VALUE;
     }
 
     private static Object calculateRangeStartInclusive(int year, Type type)

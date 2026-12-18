@@ -44,7 +44,7 @@ public class TestComparisonPreimageFailures
     @ValueSource(strings = {"= 1.00", "> 0.00", "< 2.00", "<> 1.00"})
     public void testDecimalScaleIncrease(String comparison)
     {
-        assertFailsWithPreimages(
+        assertFails(
                 """
                 SELECT d
                 FROM (SELECT CAST(x AS decimal(5, 0)) d FROM UNNEST(ARRAY[1, 99999]) t(x))
@@ -72,10 +72,34 @@ public class TestComparisonPreimageFailures
                 .hasMessageContaining("Value cannot be cast to date: bad");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "= DECIMAL '1.00000000000000000000'",
+            "IS NOT DISTINCT FROM DECIMAL '1.00000000000000000000'",
+            "IN (DECIMAL '1.00000000000000000000', DECIMAL '2.00000000000000000000')",
+            "BETWEEN DECIMAL '0.50000000000000000000' AND DECIMAL '1.50000000000000000000'",
+    })
+    public void testImplicitDecimalCoercionAtMaximumPrecision(String comparison)
+    {
+        // The common type of decimal(38, 0) and decimal(38, 20) keeps the scale and has 18 integer digits, so the
+        // implicit coercion of the column fails on a value with 19 digits
+        assertFails(
+                "SELECT d FROM UNNEST(ARRAY[CAST(1 AS decimal(38, 0)), CAST('1000000000000000000' AS decimal(38, 0))]) t(d) WHERE d " + comparison,
+                "Cannot cast DECIMAL(38, 0) '1000000000000000000' to DECIMAL(38, 20)");
+    }
+
+    @Test
+    public void testImplicitDecimalCoercionOfArrayElements()
+    {
+        assertFails(
+                "SELECT a FROM UNNEST(ARRAY[ARRAY[CAST(1 AS decimal(38, 0))], ARRAY[CAST('1000000000000000000' AS decimal(38, 0))]]) t(a) WHERE a = ARRAY[DECIMAL '1.00000000000000000000']",
+                "Cannot cast DECIMAL(38, 0) '1000000000000000000' to DECIMAL(38, 20)");
+    }
+
     @Test
     public void testDateToTimestamp()
     {
-        assertFailsWithPreimages(
+        assertFails(
                 "SELECT d FROM UNNEST(ARRAY[DATE '2020-01-01', DATE '1000000-01-01']) t(d) WHERE d = TIMESTAMP '2020-01-01 00:00:00'",
                 "Date cannot be represented as timestamp");
     }
@@ -83,16 +107,36 @@ public class TestComparisonPreimageFailures
     @Test
     public void testTimestampToTimestampWithTimeZone()
     {
-        assertFailsWithPreimages(
+        assertFails(
                 "SELECT t FROM UNNEST(ARRAY[TIMESTAMP '2020-01-01 00:00:00.000', TIMESTAMP '100000-01-01 00:00:00.000']) u(t) WHERE t = TIMESTAMP '2020-01-01 00:00:00.000 UTC'",
                 "Out of range for timestamp with time zone");
+    }
+
+    @Test
+    public void testFallibleCoercionNotMovedBelowJoin()
+    {
+        // The join removes the date that does not fit a timestamp, so the comparison above it never sees that date.
+        // Moving the comparison below the join would evaluate the failing coercion on it. The comparison is against
+        // another column, so no rule removes the coercion before the comparison is pushed down.
+        String query =
+                """
+                SELECT t.d
+                FROM UNNEST(ARRAY[DATE '2020-01-01', DATE '1000000-01-01'], ARRAY[TIMESTAMP '2020-01-01 00:00:00', TIMESTAMP '2020-01-01 00:00:00']) t(d, ts)
+                JOIN (SELECT e FROM UNNEST(ARRAY[DATE '2020-01-01']) u(e)) u ON t.d = u.e
+                WHERE CAST(t.d AS timestamp(6)) = ts
+                """;
+        assertThat(assertions.query(query)).matches("VALUES DATE '2020-01-01'");
+        assertThat(assertions.query(withoutPreimages(), query)).matches("VALUES DATE '2020-01-01'");
     }
 
     @Test
     public void testDateTruncBelowMinimum()
     {
         // The truncation overflows with an internal error rather than a user error
-        assertThatThrownBy(() -> assertions.execute("SELECT t FROM UNNEST(ARRAY[TIMESTAMP '2020-01-01 00:00:00.000000', TIMESTAMP '-290308-12-21 19:59:05.224192']) u(t) WHERE date_trunc('year', t) = TIMESTAMP '2020-01-01 00:00:00.000000'"))
+        String query = "SELECT t FROM UNNEST(ARRAY[TIMESTAMP '2020-01-01 00:00:00.000000', TIMESTAMP '-290308-12-21 19:59:05.224192']) u(t) WHERE date_trunc('year', t) = TIMESTAMP '2020-01-01 00:00:00.000000'";
+        assertThatThrownBy(() -> assertions.execute(query))
+                .hasMessageContaining("overflow");
+        assertThatThrownBy(() -> assertions.execute(withoutPreimages(), query))
                 .hasMessageContaining("overflow");
     }
 
@@ -102,34 +146,63 @@ public class TestComparisonPreimageFailures
         // The start of the year of the minimum date is below the minimum date, so the truncation fails whether its
         // result is projected or compared
         String dates = "UNNEST(ARRAY[DATE '2020-01-01', DATE '-5877641-06-23']) t(d)";
-        assertFailsWithPreimages("SELECT date_trunc('year', d) FROM " + dates, "truncation falls below the minimum date");
-        assertFailsWithPreimages("SELECT d FROM " + dates + " WHERE date_trunc('year', d) < DATE '2021-01-01'", "truncation falls below the minimum date");
-        assertFailsWithPreimages("SELECT d FROM " + dates + " WHERE date_trunc('year', d) = DATE '2020-01-01'", "truncation falls below the minimum date");
+        assertFails("SELECT date_trunc('year', d) FROM " + dates, "truncation falls below the minimum date");
+        assertFails("SELECT d FROM " + dates + " WHERE date_trunc('year', d) < DATE '2021-01-01'", "truncation falls below the minimum date");
+        assertFails("SELECT d FROM " + dates + " WHERE date_trunc('year', d) = DATE '2020-01-01'", "truncation falls below the minimum date");
     }
 
     @Test
     public void testArrayElementCast()
     {
-        assertFailsWithPreimages(
+        assertFails(
                 "SELECT a FROM UNNEST(ARRAY[ARRAY[DATE '2020-01-01'], ARRAY[DATE '1000000-01-01']]) t(a) WHERE CAST(a AS array(timestamp(0))) = ARRAY[TIMESTAMP '2020-01-01 00:00:00']",
                 "Date cannot be represented as timestamp");
     }
 
-    private void assertFailsWithPreimages(String query, String message)
+    @ParameterizedTest
+    @ValueSource(strings = {"= BIGINT '2147483648'", "= BIGINT '100000000'", "= BIGINT '1000000000'", "> BIGINT '100000000'", "< BIGINT '-100000000'"})
+    public void testYearBeyondType(String comparison)
+    {
+        // No value of the column satisfies the comparison, which matches no rows instead of failing to build its bounds
+        for (String type : new String[] {"date", "timestamp(3)", "timestamp(6)", "timestamp(9)"}) {
+            String query = "SELECT t FROM UNNEST(ARRAY[CAST('2020-01-01' AS %s)]) u(t) WHERE year(t) %s".formatted(type, comparison);
+            assertThat(assertions.query(query)).returnsEmptyResult();
+            assertThat(assertions.query(withoutPreimages(), query)).returnsEmptyResult();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "IS NOT DISTINCT FROM BIGINT '2147483648'",
+            "= BIGINT '2147483648'",
+            "<> BIGINT '2147483648'",
+            "IN (BIGINT '2147483648', BIGINT '2147483649')",
+            "BETWEEN BIGINT '2147483648' AND BIGINT '2147483649'",
+            "BETWEEN BIGINT '-2147483649' AND BIGINT '2147483648'",
+    })
+    public void testFailingCastInput(String comparison)
+    {
+        // No integer satisfies the comparison, but the inner cast fails on 'bad', which decides the comparison
+        assertFails(
+                "SELECT s FROM UNNEST(ARRAY['1', 'bad']) t(s) WHERE CAST(CAST(s AS integer) AS bigint) " + comparison,
+                "Cannot cast 'bad' to INT");
+    }
+
+    /// Both the function preimages and the legacy unwrap rules must keep the failure
+    private void assertFails(String query, String message)
     {
         assertThat(assertions.query(query))
                 .failure()
                 .hasMessageContaining(message);
+        assertThat(assertions.query(withoutPreimages(), query))
+                .failure()
+                .hasMessageContaining(message);
     }
 
-    @Test
-    public void testDecimalScaleIncreaseWithoutPreimages()
+    private Session withoutPreimages()
     {
-        Session withoutPreimages = Session.builder(assertions.getDefaultSession())
+        return Session.builder(assertions.getDefaultSession())
                 .setSystemProperty(FUNCTION_PREIMAGES_ENABLED, "false")
                 .build();
-        assertThat(assertions.query(withoutPreimages, "SELECT d FROM (SELECT CAST(x AS decimal(5, 0)) d FROM UNNEST(ARRAY[1, 99999]) t(x)) WHERE CAST(d AS decimal(5, 2)) = 1.00"))
-                .failure()
-                .hasMessageContaining("Cannot cast DECIMAL(5, 0) '99999' to DECIMAL(5, 2)");
     }
 }

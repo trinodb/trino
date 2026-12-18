@@ -115,11 +115,17 @@ These rules follow from the contract above:
 
 [Function preimages](function-preimages.md) remove functions and casts from comparisons
 and project domains through them. A provider reports the inputs on which its function
-is defined, and the engine uses that set to apply rule 4.
+is defined, and the engine uses that set to apply rule 4. The legacy unwrap rules,
+legacy domain extraction, and legacy dynamic-filter coercion, selected when function
+preimages are disabled, decline coercions that can fail. Neither implementation drops the
+input of a function when the input may fail, even when no value of the input could satisfy
+the comparison: the input decides the comparison where it fails.
 
-`CoercionFailures` records which implicit coercions can fail. Most widen their input
-and cannot, but `DATE` to `TIMESTAMP`, `DATE` or `TIMESTAMP` to a `TIMESTAMP WITH TIME
-ZONE` with a precision of at most 3, and map coercions can.
+`CoercionFailures` records which implicit coercions cannot fail, and treats every other
+coercion as fallible. Most implicit coercions widen their input, but `DATE` to
+`TIMESTAMP`, `DATE` or `TIMESTAMP` to `TIMESTAMP WITH TIME ZONE`, decimal coercions that
+lose integer digits at the maximum precision, string coercions to patterns, and map
+coercions can fail. `IrExpressions.mayFail` consults it for implicit coercions.
 
 The `allow_unsafe_pushdown` session property knowingly relaxes rule 2 in exchange for
 pushdown: predicate pushdown moves potentially failing conjuncts below inner joins. It
