@@ -16,6 +16,7 @@ package io.trino.spi.function;
 import io.trino.spi.function.DomainPreimage.Context;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.NullableValue;
+import io.trino.spi.predicate.ValueSet;
 
 import java.util.Optional;
 
@@ -44,6 +45,17 @@ public final class DomainProjection
     public boolean isComparisonIdentity(Context context)
     {
         return provider.isComparisonIdentity(context);
+    }
+
+    public Optional<ValueSet> definedInputs(Context context)
+    {
+        Optional<ValueSet> result = provider.definedInputs(context);
+        result.ifPresent(values -> {
+            if (!values.getType().equals(context.signature().getArgumentTypes().get(context.inputArgument()))) {
+                throw new IllegalArgumentException("defined inputs must match the input argument type");
+            }
+        });
+        return result;
     }
 
     public Optional<NullableValue> comparisonConstant(Context context, NullableValue constant)

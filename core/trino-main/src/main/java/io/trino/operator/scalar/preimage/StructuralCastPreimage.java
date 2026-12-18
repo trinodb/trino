@@ -24,6 +24,7 @@ import io.trino.spi.function.PreimageResult;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.LongTimestampWithTimeZone;
@@ -32,6 +33,7 @@ import io.trino.spi.type.RowType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
+import io.trino.type.CoercionFailures;
 
 import java.util.Optional;
 import java.util.function.Function;
@@ -160,5 +162,19 @@ public final class StructuralCastPreimage
             }
             return Optional.empty();
         }
+    }
+
+    @Override
+    public Optional<ValueSet> definedInputs(Context context)
+    {
+        if (context.signature().getArgumentTypes().size() != 1) {
+            return Optional.empty();
+        }
+        Type source = context.signature().getArgumentTypes().getFirst();
+        Type target = context.signature().getReturnType();
+        if (!context.functions().canCoerce(source, target) || CoercionFailures.mayFail(source, target)) {
+            return Optional.empty();
+        }
+        return CastPreimages.allInputs(context);
     }
 }

@@ -19,6 +19,7 @@ import io.trino.spi.function.DomainPreimage.Context;
 import io.trino.spi.function.PreimageResult;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.Type;
 
 import java.util.Comparator;
@@ -103,5 +104,15 @@ public final class IntegralToFloatingPointCastPreimage
                     (number > -(1L << 23) && number < (1L << 23));
         }
         return true;
+    }
+
+    @Override
+    public Optional<ValueSet> definedInputs(Context context)
+    {
+        if (context.signature().getArgumentTypes().size() != 1 || !supports(context.signature().getArgumentTypes().getFirst(), context.signature().getReturnType())) {
+            return Optional.empty();
+        }
+        // Rounding to the nearest floating-point value cannot fail
+        return CastPreimages.allInputs(context);
     }
 }

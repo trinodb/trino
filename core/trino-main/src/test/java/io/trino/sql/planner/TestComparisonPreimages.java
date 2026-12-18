@@ -59,6 +59,7 @@ import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.optimizer.IrExpressionEvaluator;
 import io.trino.testing.services.junit.SequentialMethods;
+import io.trino.type.CoercionFailures;
 import io.trino.type.DateTimes;
 import org.junit.jupiter.api.Test;
 
@@ -391,8 +392,8 @@ public class TestComparisonPreimages
     @Test
     void testInferredNontrivialInputIsEvaluatedOnce()
     {
-        Expression truncated = call("date_trunc", new Constant(VarcharType.VARCHAR, utf8Slice("year")), call("preimage_counter_date"));
-        Expression rewritten = rewrite(compare(EQUAL, truncated, new Constant(DATE, date("2025-01-01"))));
+        Expression year = call("year", call("preimage_counter_date"));
+        Expression rewritten = rewrite(compare(EQUAL, year, new Constant(BIGINT, 2025L)));
         EVALUATIONS.set(0);
         assertThat(evaluator.evaluate(rewritten, SESSION, singletonMap("value", null))).isEqualTo(true);
         assertThat(EVALUATIONS.get()).isEqualTo(1);
@@ -481,6 +482,31 @@ public class TestComparisonPreimages
                 // assertEquivalent also accepts an unchanged expression, so check that the cast is removed
                 assertThat(rewrite(original)).isNotEqualTo(original);
                 assertEquivalent(original, values);
+            }
+        }
+    }
+
+    /// A function that fails on some inputs is not removed. Domain extraction keeps the comparison and
+    /// admits every input that matches or on which the function fails, because its failure must be raised.
+    private void assertPrunedWithResidual(Expression original, Reference input, List<?> inputs)
+    {
+        assertThat(unwrap(FUNCTIONS.getPlannerContext(), SESSION, emptySymbolAllocator(), original)).isEqualTo(original);
+        var extracted = getExtractionResult(FUNCTIONS.getPlannerContext(), SESSION, original);
+        assertThat(extracted.remainingExpression()).isEqualTo(original);
+        for (Object value : inputs) {
+            boolean admitted = extracted.tupleDomain().getDomains()
+                    .map(domains -> !domains.containsKey(Symbol.from(input)) || domains.get(Symbol.from(input)).includesNullableValue(value))
+                    .orElse(false);
+            Object result;
+            try {
+                result = evaluator.evaluate(original, SESSION, Map.of("value", value));
+            }
+            catch (RuntimeException e) {
+                assertThat(admitted).describedAs("%s fails for %s", original, value).isTrue();
+                continue;
+            }
+            if (Boolean.TRUE.equals(result)) {
+                assertThat(admitted).describedAs("%s matches %s", original, value).isTrue();
             }
         }
     }
@@ -655,12 +681,13 @@ public class TestComparisonPreimages
         for (long value : List.of(0L, 1L, 2L)) {
             assertThat(evaluator.evaluate(rewritten, SESSION, Map.of("value", value))).isEqualTo(value == 1);
         }
+        // The failing inputs stay in the domain, and the original comparison raises their failure
         var extracted = getExtractionResult(FUNCTIONS.getPlannerContext(), SESSION, original);
         Domain domain = extracted.tupleDomain().getDomains().orElseThrow().get(Symbol.from(BIGINT_INPUT));
         assertThat(domain.includesNullableValue(1L)).isTrue();
         assertThat(domain.includesNullableValue(2L)).isFalse();
         assertThat(domain.includesNullableValue(-1L)).isTrue();
-        assertThat(extracted.remainingExpression()).isEqualTo(TRUE);
+        assertThat(extracted.remainingExpression()).isEqualTo(original);
     }
 
     @Test
@@ -779,6 +806,8 @@ public class TestComparisonPreimages
             var type = TimestampType.createTimestampType(precision);
             Reference input = new Reference(type, "value");
             List<Object> values = new ArrayList<>();
+            // Truncating the minimum falls below the range of the type and fails
+            values.add(type.getRange().orElseThrow().getMin());
             values.add(type.getRange().orElseThrow().getMax());
             for (String timestamp : List.of("2023-12-31 23:59:59", "2024-01-01 00:00:00", "2024-01-02 12:00:00", "2024-01-07 23:59:59", "2024-04-01 00:00:00", "2025-01-01 00:00:00")) {
                 values.add(DateTimes.parseTimestamp(precision, timestamp + (precision == 0 ? "" : "." + "0".repeat(precision))));
@@ -786,7 +815,7 @@ public class TestComparisonPreimages
             for (String unit : List.of("hour", "day", "week", "month", "quarter", "year")) {
                 Expression truncated = call("date_trunc", new Constant(VarcharType.createVarcharType(unit.length()), utf8Slice(unit)), input);
                 for (ComparisonOperator operator : ComparisonOperator.values()) {
-                    assertEquivalent(compare(operator, truncated, new Constant(type, DateTimes.parseTimestamp(precision, "2024-01-01 00:00:00" + (precision == 0 ? "" : "." + "0".repeat(precision))))), values);
+                    assertPrunedWithResidual(compare(operator, truncated, new Constant(type, DateTimes.parseTimestamp(precision, "2024-01-01 00:00:00" + (precision == 0 ? "" : "." + "0".repeat(precision))))), input, values);
                 }
             }
         }
@@ -870,8 +899,10 @@ public class TestComparisonPreimages
                 null,
                 new SqlMap(target, STRICT_NOT_DISTINCT_FROM, array(BIGINT, 1L), array(target.getValueType(), array(BIGINT, 2L))),
                 new SqlMap(target, STRICT_NOT_DISTINCT_FROM, array(BIGINT, 1L), array(target.getValueType(), (Object) null)))) {
+            // Rebuilding a map can fail on duplicate keys, so the cast is kept
             for (ComparisonOperator operator : List.of(EQUAL, NOT_EQUAL, IDENTICAL)) {
-                assertEquivalent(compare(operator, new Cast(new Reference(source, "value"), target), new Constant(target, constant)), inputs);
+                Reference input = new Reference(source, "value");
+                assertPrunedWithResidual(compare(operator, new Cast(input, target), new Constant(target, constant)), input, inputs);
             }
         }
     }
@@ -888,7 +919,14 @@ public class TestComparisonPreimages
             ArrayType target = new ArrayType(targets.get(index));
             List<Block> inputs = List.of(array(source.getElementType()), array(source.getElementType(), sourceValues.get(index)), array(source.getElementType(), (Object) null));
             for (ComparisonOperator operator : ComparisonOperator.values()) {
-                assertEquivalent(compare(operator, new Cast(new Reference(source, "value"), target), new Constant(target, array(target.getElementType(), targetValues.get(index)))), inputs);
+                Reference input = new Reference(source, "value");
+                Expression original = compare(operator, new Cast(input, target), new Constant(target, array(target.getElementType(), targetValues.get(index))));
+                if (CoercionFailures.mayFail(source, target)) {
+                    assertPrunedWithResidual(original, input, inputs);
+                }
+                else {
+                    assertEquivalent(original, inputs);
+                }
             }
         }
     }
@@ -1139,6 +1177,12 @@ public class TestComparisonPreimages
         {
             Domain failures = Domain.create(ValueSet.ofRanges(Range.lessThan(BIGINT, 0L)), false);
             return Optional.of(new PreimageResult(resultDomain.union(failures), EXACT));
+        }
+
+        @Override
+        public Optional<ValueSet> definedInputs(Context context)
+        {
+            return Optional.of(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, 0L)));
         }
     }
 

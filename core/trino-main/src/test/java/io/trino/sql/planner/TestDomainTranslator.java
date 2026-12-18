@@ -67,6 +67,7 @@ import java.util.concurrent.TimeUnit;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.ALLOW_UNSAFE_PUSHDOWN;
 import static io.trino.SystemSessionProperties.FUNCTION_PREIMAGES_ENABLED;
 import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
@@ -186,6 +187,9 @@ public class TestDomainTranslator
 
     private static final Session LEGACY_CHAR_VARCHAR_COERCION_SESSION = Session.builder(TEST_SESSION)
             .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
+            .build();
+    private static final Session UNSAFE_PUSHDOWN_SESSION = Session.builder(TEST_SESSION)
+            .setSystemProperty(ALLOW_UNSAFE_PUSHDOWN, "true")
             .build();
     private static final Session LEGACY_PREIMAGES_SESSION = Session.builder(TEST_SESSION)
             .setSystemProperty(FUNCTION_PREIMAGES_ENABLED, "false")
@@ -1133,8 +1137,9 @@ public class TestDomainTranslator
     }
 
     @Test
-    public void testPredicateWithVarcharCastToDate()
+    public void testPredicateWithVarcharCastToDateAllowingUnsafePushdown()
     {
+        // Allowing unsafe pushdown accepts pruning strings on which the cast fails
         long date = (long) DateTimeUtils.parseDate(utf8Slice("2005-9-10"));
         Domain spellings = Domain.create(ValueSet.ofRanges(
                         Range.lessThan(VARCHAR, utf8Slice("1")),
@@ -1142,11 +1147,11 @@ public class TestDomainTranslator
                         Range.range(VARCHAR, utf8Slice("2005-9-10"), true, utf8Slice("2005-9-11"), false),
                         Range.greaterThanOrEqual(VARCHAR, utf8Slice(":"))),
                 false);
-        assertPredicateDerives(equal(cast(C_VARCHAR, DATE), new Constant(DATE, date)), tupleDomain(C_VARCHAR, spellings));
-        assertPredicateDerives(comparison(IDENTICAL, cast(C_VARCHAR, DATE), new Constant(DATE, date)), tupleDomain(C_VARCHAR, spellings));
+        assertPredicateDerives(UNSAFE_PUSHDOWN_SESSION, equal(cast(C_VARCHAR, DATE), new Constant(DATE, date)), tupleDomain(C_VARCHAR, spellings));
+        assertPredicateDerives(UNSAFE_PUSHDOWN_SESSION, comparison(IDENTICAL, cast(C_VARCHAR, DATE), new Constant(DATE, date)), tupleDomain(C_VARCHAR, spellings));
 
         // A two-digit day cannot be extended into another valid day, so its spellings can be excluded
-        assertPredicateDerives(
+        assertPredicateDerives(UNSAFE_PUSHDOWN_SESSION,
                 notEqual(cast(C_VARCHAR, DATE), new Constant(DATE, date)),
                 tupleDomain(C_VARCHAR, Domain.create(ValueSet.ofRanges(
                                 Range.lessThan(VARCHAR, utf8Slice("2005-09-10")),
@@ -1155,7 +1160,7 @@ public class TestDomainTranslator
                         false)));
 
         // A bounded range includes the strings of every year it touches
-        assertPredicateDerives(
+        assertPredicateDerives(UNSAFE_PUSHDOWN_SESSION,
                 between(cast(C_VARCHAR, DATE), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2001-01-31"))), new Constant(DATE, date)),
                 tupleDomain(C_VARCHAR, Domain.create(ValueSet.ofRanges(
                                 Range.lessThan(VARCHAR, utf8Slice("1")),
@@ -1165,6 +1170,20 @@ public class TestDomainTranslator
 
         // String order does not follow year order across year lengths, so '305-01-01' sorts between '2006' and '9'.
         // A one-sided range includes years of every length and is not translated.
+        assertUnsupportedPredicate(UNSAFE_PUSHDOWN_SESSION, lessThan(cast(C_VARCHAR, DATE), new Constant(DATE, date)));
+        assertUnsupportedPredicate(UNSAFE_PUSHDOWN_SESSION, greaterThan(cast(C_VARCHAR, DATE), new Constant(DATE, date)));
+    }
+
+    @Test
+    public void testPredicateWithVarcharCastToDate()
+    {
+        // Strings that are not dates make the cast fail, and any string range that excludes dates
+        // also excludes such strings, so no comparison is translated
+        long date = (long) DateTimeUtils.parseDate(utf8Slice("2005-9-10"));
+        assertUnsupportedPredicate(equal(cast(C_VARCHAR, DATE), new Constant(DATE, date)));
+        assertUnsupportedPredicate(comparison(IDENTICAL, cast(C_VARCHAR, DATE), new Constant(DATE, date)));
+        assertUnsupportedPredicate(notEqual(cast(C_VARCHAR, DATE), new Constant(DATE, date)));
+        assertUnsupportedPredicate(between(cast(C_VARCHAR, DATE), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2001-01-31"))), new Constant(DATE, date)));
         assertUnsupportedPredicate(lessThan(cast(C_VARCHAR, DATE), new Constant(DATE, date)));
         assertUnsupportedPredicate(greaterThan(cast(C_VARCHAR, DATE), new Constant(DATE, date)));
     }

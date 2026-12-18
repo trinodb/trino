@@ -76,4 +76,18 @@ public final class IntegralCastPreimage
         }
         return Optional.of(new PreimageResult(Domain.create(ValueSet.copyOfRanges(source, ranges), resultDomain.isNullAllowed()), EXACT));
     }
+
+    @Override
+    public Optional<ValueSet> definedInputs(Context context)
+    {
+        if (context.signature().getArgumentTypes().size() != 1) {
+            return Optional.empty();
+        }
+        int sourceRank = INTEGRAL_TYPES.indexOf(context.signature().getArgumentTypes().getFirst());
+        // Only widening casts are projected, and they cannot fail
+        if (sourceRank < 0 || sourceRank >= INTEGRAL_TYPES.indexOf(context.signature().getReturnType())) {
+            return Optional.empty();
+        }
+        return CastPreimages.allInputs(context);
+    }
 }

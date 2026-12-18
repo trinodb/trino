@@ -37,6 +37,8 @@ import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.LongTimestampWithTimeZone;
+import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 import io.trino.sql.InterpretedFunctionInvoker;
@@ -58,6 +60,7 @@ import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.ALLOW_UNSAFE_PUSHDOWN;
 import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.operator.scalar.CharToVarcharCast.charToVarcharCast;
@@ -73,12 +76,17 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.Chars.trimTrailingSpaces;
 import static io.trino.spi.type.Chars.truncateToLengthAndTrimSpaces;
+import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.TimestampType.createTimestampType;
+import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType;
+import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_DAY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
@@ -88,6 +96,8 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 
 public class TestDomainPreimages
 {
+    private static final Session UNSAFE_PUSHDOWN = Session.builder(TEST_SESSION).setSystemProperty(ALLOW_UNSAFE_PUSHDOWN, "true").build();
+
     @Test
     public void testNone()
     {
@@ -221,7 +231,11 @@ public class TestDomainPreimages
                                 range(createDecimalType(6, 3), 123456L, true, 234567L, false)),
                         true),
                 createDecimalType(6, 1))).isEqualTo(Domain.create(
-                ValueSet.ofRanges(range(createDecimalType(6, 1), 1235L, true, 2346L, false)),
+                ValueSet.ofRanges(
+                        // The cast fails beyond three integer digits, so a filter must keep those inputs
+                        lessThan(createDecimalType(6, 1), -9999L),
+                        range(createDecimalType(6, 1), 1235L, true, 2346L, false),
+                        greaterThan(createDecimalType(6, 1), 9999L)),
                 true));
     }
 
@@ -1008,49 +1022,78 @@ public class TestDomainPreimages
     }
 
     @Test
-    public void testVarcharToDate()
+    public void testCastPreimagesKeepFailingInputs()
     {
+        // DATE to TIMESTAMP fails beyond the microseconds of a timestamp, so a filter keeps those dates
+        long day = LocalDate.of(2020, 1, 1).toEpochDay();
+        long lastDefinedDay = Long.MAX_VALUE / MICROSECONDS_PER_DAY;
+        Domain dates = castPreimage(Domain.singleValue(createTimestampType(6), day * MICROSECONDS_PER_DAY), DATE);
+        assertThat(dates.includesNullableValue(day)).isTrue();
+        assertThat(dates.includesNullableValue(day + 1)).isFalse();
+        assertThat(dates.includesNullableValue(lastDefinedDay)).isFalse();
+        assertThat(dates.includesNullableValue(lastDefinedDay + 1)).isTrue();
+        assertThat(dates.includesNullableValue(-lastDefinedDay - 1)).isTrue();
+
+        // TIMESTAMP(3) to TIMESTAMP(3) WITH TIME ZONE fails beyond the packed milliseconds
+        Session utc = Session.builder(TEST_SESSION).setTimeZoneKey(UTC_KEY).build();
+        TimestampType timestamp = createTimestampType(3);
+        long micros = day * MICROSECONDS_PER_DAY;
+        Domain timestamps = castPreimage(utc, Domain.singleValue(createTimestampWithTimeZoneType(3), packDateTimeWithZone(micros / 1000, UTC_KEY)), timestamp);
+        assertThat(timestamps.includesNullableValue(micros)).isTrue();
+        assertThat(timestamps.includesNullableValue(micros + 1000)).isFalse();
+        assertThat(timestamps.includesNullableValue((long) timestamp.getRange().orElseThrow().getMax())).isTrue();
+        assertThat(timestamps.includesNullableValue((long) timestamp.getRange().orElseThrow().getMin())).isTrue();
+
+        // TIMESTAMP(6) to TIMESTAMP(6) WITH TIME ZONE cannot fail, so the preimage stays exact
+        assertThat(castPreimage(utc, Domain.singleValue(createTimestampWithTimeZoneType(6), LongTimestampWithTimeZone.fromEpochMillisAndFraction(micros / 1000, 0, UTC_KEY)), createTimestampType(6)))
+                .isEqualTo(Domain.singleValue(createTimestampType(6), micros));
+    }
+
+    @Test
+    public void testVarcharToDateAllowingUnsafePushdown()
+    {
+        // Allowing unsafe pushdown accepts pruning strings on which the cast fails
         Type varchar = createVarcharType(20);
         long date = LocalDate.of(2005, 9, 10).toEpochDay();
         // The common spellings of one date, plus strings starting with whitespace, a sign, or a leading zero
-        assertThat(castPreimage(Domain.singleValue(DATE, date), varchar)).isEqualTo(Domain.create(ValueSet.ofRanges(
+        assertThat(castPreimage(UNSAFE_PUSHDOWN, Domain.singleValue(DATE, date), varchar)).isEqualTo(Domain.create(ValueSet.ofRanges(
                 lessThan(varchar, utf8Slice("1")),
                 range(varchar, utf8Slice("2005-09-10"), true, utf8Slice("2005-09-11"), false),
                 range(varchar, utf8Slice("2005-9-10"), true, utf8Slice("2005-9-11"), false),
                 greaterThanOrEqual(varchar, utf8Slice(":"))), false));
 
         // A bounded range includes the strings of every year it touches
-        Domain decade = castPreimage(Domain.create(ValueSet.ofRanges(range(DATE, LocalDate.of(2000, 1, 1).toEpochDay(), true, LocalDate.of(2010, 12, 31).toEpochDay(), true)), false), varchar);
+        Domain decade = castPreimage(UNSAFE_PUSHDOWN, Domain.create(ValueSet.ofRanges(range(DATE, LocalDate.of(2000, 1, 1).toEpochDay(), true, LocalDate.of(2010, 12, 31).toEpochDay(), true)), false), varchar);
         assertThat(decade).isEqualTo(Domain.create(ValueSet.ofRanges(
                 lessThan(varchar, utf8Slice("1")),
                 range(varchar, utf8Slice("2000-"), true, utf8Slice("2010."), false),
                 greaterThanOrEqual(varchar, utf8Slice(":"))), false));
         // Years of different lengths sort apart, so a range across lengths includes each of them
-        Domain acrossLengths = castPreimage(Domain.create(ValueSet.ofRanges(range(DATE, LocalDate.of(950, 1, 1).toEpochDay(), true, LocalDate.of(1005, 1, 1).toEpochDay(), true)), false), varchar);
+        Domain acrossLengths = castPreimage(UNSAFE_PUSHDOWN, Domain.create(ValueSet.ofRanges(range(DATE, LocalDate.of(950, 1, 1).toEpochDay(), true, LocalDate.of(1005, 1, 1).toEpochDay(), true)), false), varchar);
         assertThat(acrossLengths.includesNullableValue(utf8Slice("999-12-31"))).isTrue();
         assertThat(acrossLengths.includesNullableValue(utf8Slice("1004-06-07"))).isTrue();
         assertThat(acrossLengths.includesNullableValue(utf8Slice("1999-01-01"))).isFalse();
 
         // String order does not follow year order across lengths: '305-01-01' sorts between '2299' and '2301'.
         // A range unbounded on either side would include nearly every string, so the provider declines it.
-        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThan(DATE, LocalDate.of(2300, 1, 1).toEpochDay())), false), varchar))
+        assertThat(castPreimage(UNSAFE_PUSHDOWN, Domain.create(ValueSet.ofRanges(lessThan(DATE, LocalDate.of(2300, 1, 1).toEpochDay())), false), varchar))
                 .isEqualTo(Domain.all(varchar));
-        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(DATE, LocalDate.of(2300, 1, 1).toEpochDay())), false), varchar))
+        assertThat(castPreimage(UNSAFE_PUSHDOWN, Domain.create(ValueSet.ofRanges(greaterThan(DATE, LocalDate.of(2300, 1, 1).toEpochDay())), false), varchar))
                 .isEqualTo(Domain.all(varchar));
 
         // Excluding a date removes only its spellings that cannot cast to another date
-        Domain excluded = castPreimage(Domain.create(ValueSet.of(DATE, date).complement(), false), varchar);
+        Domain excluded = castPreimage(UNSAFE_PUSHDOWN, Domain.create(ValueSet.of(DATE, date).complement(), false), varchar);
         assertThat(excluded.includesNullableValue(utf8Slice("2005-09-10"))).isFalse();
         assertThat(excluded.includesNullableValue(utf8Slice("2005-09-11"))).isTrue();
         // A one-digit day is a prefix of other days, so it cannot be excluded
         long singleDigitDay = LocalDate.of(2005, 9, 1).toEpochDay();
-        Domain excludedSingleDigit = castPreimage(Domain.create(ValueSet.of(DATE, singleDigitDay).complement(), false), varchar);
+        Domain excludedSingleDigit = castPreimage(UNSAFE_PUSHDOWN, Domain.create(ValueSet.of(DATE, singleDigitDay).complement(), false), varchar);
         assertThat(excludedSingleDigit.includesNullableValue(utf8Slice("2005-9-1"))).isTrue();
         assertThat(excludedSingleDigit.includesNullableValue(utf8Slice("2005-09-01"))).isFalse();
 
         // An excluded spelling longer than the source type is skipped: shortened to fit, it would also remove
         // '2005-09-1', which casts to 2005-09-01
-        Domain excludedShort = castPreimage(Domain.create(ValueSet.of(DATE, date).complement(), false), createVarcharType(9));
+        Domain excludedShort = castPreimage(UNSAFE_PUSHDOWN, Domain.create(ValueSet.of(DATE, date).complement(), false), createVarcharType(9));
         assertThat(excludedShort.includesNullableValue(utf8Slice("2005-09-1"))).isTrue();
         assertThat(excludedShort.includesNullableValue(utf8Slice("2005-9-10"))).isFalse();
 
@@ -1060,11 +1103,21 @@ public class TestDomainPreimages
                 Domain.create(ValueSet.of(DATE, date), true),
                 Domain.create(ValueSet.of(DATE, date).complement(), false),
                 Domain.create(ValueSet.ofRanges(range(DATE, date, true, date + 400, true)), true))) {
-            assertThat(castPreimage(domain, createVarcharType(0))).isEqualTo(Domain.create(ValueSet.none(createVarcharType(0)), domain.isNullAllowed()));
+            assertThat(castPreimage(UNSAFE_PUSHDOWN, domain, createVarcharType(0))).isEqualTo(Domain.create(ValueSet.none(createVarcharType(0)), domain.isNullAllowed()));
         }
 
         // A bound longer than the source type keeps every value of the type in range
-        assertThat(castPreimage(Domain.singleValue(DATE, date), createVarcharType(9)).includesNullableValue(utf8Slice("2005-9-10"))).isTrue();
+        assertThat(castPreimage(UNSAFE_PUSHDOWN, Domain.singleValue(DATE, date), createVarcharType(9)).includesNullableValue(utf8Slice("2005-9-10"))).isTrue();
+    }
+
+    @Test
+    public void testVarcharToDate()
+    {
+        // Strings that are not dates make the cast fail, and any string range that excludes dates
+        // also excludes such strings, so no input can be pruned
+        Type varchar = createVarcharType(20);
+        long date = LocalDate.of(2005, 9, 10).toEpochDay();
+        assertThat(castPreimage(Domain.singleValue(DATE, date), varchar)).isEqualTo(Domain.all(varchar));
     }
 
     @Test

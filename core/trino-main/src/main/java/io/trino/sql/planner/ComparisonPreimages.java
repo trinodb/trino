@@ -259,12 +259,16 @@ public final class ComparisonPreimages
                 return rewriteComparisonConstants(expression);
             }
             BoundProjection bound = predicate.get().projection();
+            if (bound.preimage().mayFail()) {
+                // Removing the function would replace its failures with results. Domain extraction
+                // can still prune with a conservative domain while the original comparison remains.
+                return Optional.empty();
+            }
             Optional<PreimageResult> trueResult = bound.project(predicate.get().domains().trueDomain());
             Optional<PreimageResult> falseResult = bound.project(predicate.get().domains().falseDomain());
             if (trueResult.isEmpty() || falseResult.isEmpty()) {
                 return Optional.empty();
             }
-            // Exact projections may overlap on inputs where the original function fails.
             if (trueResult.get().inputDomain().overlaps(falseResult.get().inputDomain())) {
                 return Optional.empty();
             }
@@ -328,7 +332,7 @@ public final class ComparisonPreimages
         private Optional<Expression> rewriteLargeIn(In in)
         {
             Optional<BoundProjection> bound = bind(in.value(), EXACT);
-            if (bound.isEmpty()) {
+            if (bound.isEmpty() || bound.get().preimage().mayFail()) {
                 return Optional.empty();
             }
             List<Object> resultValues = new ArrayList<>();
