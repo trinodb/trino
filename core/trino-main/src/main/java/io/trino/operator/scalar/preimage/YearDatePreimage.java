@@ -45,4 +45,13 @@ public final class YearDatePreimage
         List<Range> ranges = CastPreimages.bucketRanges(resultDomain.getValues(), DATE, MIN_YEAR, MAX_YEAR, year -> LocalDate.of(toIntExact(year), 1, 1).toEpochDay());
         return Optional.of(new PreimageResult(Domain.create(ValueSet.copyOfRanges(DATE, ranges), resultDomain.isNullAllowed()), EXACT));
     }
+
+    @Override
+    public Optional<ValueSet> definedInputs(Context context)
+    {
+        if (context.signature().getArgumentTypes().equals(List.of(DATE)) && context.signature().getReturnType().equals(BIGINT)) {
+            return CastPreimages.allInputs(context);
+        }
+        return Optional.empty();
+    }
 }

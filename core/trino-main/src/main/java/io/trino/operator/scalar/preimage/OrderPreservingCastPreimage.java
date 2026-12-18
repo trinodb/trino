@@ -19,6 +19,7 @@ import io.trino.spi.function.DomainPreimage.Context;
 import io.trino.spi.function.PreimageResult;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.Type;
 
 import java.util.Comparator;
@@ -72,5 +73,19 @@ public final class OrderPreservingCastPreimage
                                 : RangeProjection.none());
                     }
                 }));
+    }
+
+    @Override
+    public Optional<ValueSet> definedInputs(Context context)
+    {
+        if (context.signature().getArgumentTypes().size() != 1) {
+            return Optional.empty();
+        }
+        Type source = context.signature().getArgumentTypes().getFirst();
+        Type target = context.signature().getReturnType();
+        if (!CastPreimages.eligible(context, source, target)) {
+            return Optional.empty();
+        }
+        return CastPreimages.definedInputs(source, target);
     }
 }

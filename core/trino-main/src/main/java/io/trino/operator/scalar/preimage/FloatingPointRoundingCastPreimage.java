@@ -19,6 +19,7 @@ import io.trino.spi.function.DomainPreimage.Context;
 import io.trino.spi.function.PreimageResult;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.Type;
@@ -153,5 +154,20 @@ public final class FloatingPointRoundingCastPreimage
             return unscaled.longValueExact();
         }
         return Int128.valueOf(unscaled);
+    }
+
+    @Override
+    public Optional<ValueSet> definedInputs(Context context)
+    {
+        if (context.signature().getArgumentTypes().size() != 1) {
+            return Optional.empty();
+        }
+        Type source = context.signature().getArgumentTypes().getFirst();
+        Type target = context.signature().getReturnType();
+        if ((source.equals(DOUBLE) && target.equals(REAL)) || (source instanceof DecimalType && (target.equals(DOUBLE) || target.equals(REAL)))) {
+            // Rounding cannot fail: a double beyond the range of REAL becomes an infinity
+            return CastPreimages.allInputs(context);
+        }
+        return Optional.empty();
     }
 }

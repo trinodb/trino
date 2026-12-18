@@ -27,6 +27,7 @@ import io.trino.plugin.jdbc.JdbcMetadataConfig;
 import io.trino.plugin.jdbc.JdbcMetadataSessionProperties;
 import io.trino.plugin.jdbc.JdbcStatisticsConfig;
 import io.trino.plugin.jdbc.JdbcTypeHandle;
+import io.trino.plugin.jdbc.PredicatePushdownController.DomainPushdownResult;
 import io.trino.plugin.jdbc.QueryParameter;
 import io.trino.plugin.jdbc.expression.ParameterizedExpression;
 import io.trino.plugin.jdbc.logging.RemoteQueryModifier;
@@ -36,7 +37,11 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.Variable;
 import io.trino.spi.function.OperatorType;
+import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.session.PropertyMetadata;
+import io.trino.spi.type.TimestampType;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.ComparisonOperator;
@@ -52,6 +57,8 @@ import io.trino.type.CharVarcharCoercion;
 import org.junit.jupiter.api.Test;
 
 import java.sql.Types;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
@@ -502,5 +509,29 @@ public class TestPostgreSqlClient
     {
         return ConnectorExpressionTranslator.translate(TEST_SESSION, expression)
                 .orElseThrow();
+    }
+
+    @Test
+    public void testTimestampPushdownLimitedToStorableRange()
+    {
+        // A domain bound beyond the timestamps PostgreSQL stores is not valid PostgreSQL, so ranges beyond them are removed.
+        // No stored row lies beyond it, so the cut domain still enforces the original one.
+        JdbcTypeHandle timestamp = new JdbcTypeHandle(Types.TIMESTAMP, Optional.of("timestamp"), Optional.of(26), Optional.of(6), Optional.empty(), Optional.empty());
+        ColumnMapping mapping = JDBC_CLIENT.toColumnMapping(SESSION, null, timestamp).orElseThrow();
+        TimestampType type = (TimestampType) mapping.getType();
+        long value = LocalDateTime.of(2019, 1, 1, 0, 0).toEpochSecond(ZoneOffset.UTC) * 1_000_000;
+        // The minimum of timestamp with time zone, which a conservative preimage of a cast to it keeps
+        long beyondMinimum = (Long.MIN_VALUE >> 12) * 1_000;
+        Domain domain = Domain.create(ValueSet.ofRanges(Range.lessThan(type, beyondMinimum), Range.greaterThanOrEqual(type, value)), false);
+
+        DomainPushdownResult result = mapping.getPredicatePushdownController().apply(SESSION, domain);
+        assertThat(result.getPushedDown()).isEqualTo(Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(type, value)), false));
+        assertThat(result.getRemainingFilter().isAll()).isTrue();
+
+        // A range that reaches below that range loses its low bound instead of gaining one PostgreSQL cannot read
+        Domain notEqual = Domain.create(ValueSet.ofRanges(Range.range(type, beyondMinimum, true, value, false), Range.greaterThan(type, value)), false);
+        result = mapping.getPredicatePushdownController().apply(SESSION, notEqual);
+        assertThat(result.getPushedDown()).isEqualTo(Domain.create(ValueSet.ofRanges(Range.lessThan(type, value), Range.greaterThan(type, value)), false));
+        assertThat(result.getRemainingFilter().isAll()).isTrue();
     }
 }

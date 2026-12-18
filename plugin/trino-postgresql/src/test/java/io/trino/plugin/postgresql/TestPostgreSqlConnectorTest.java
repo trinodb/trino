@@ -1139,13 +1139,15 @@ public class TestPostgreSqlConnectorTest
                     "(1, timestamp '2020-01-01 01:01:01.000')," +
                     "(2, timestamp '2019-01-01 01:01:01.000')");
 
+            // The cast to timestamp with time zone fails beyond the milliseconds it holds, so the comparison remains,
+            // while the domain pushed down to PostgreSQL is limited to the timestamps PostgreSQL can store
             assertThat(query(format("SELECT id FROM %s WHERE ts_col >= TIMESTAMP '2019-01-01 00:00:00 %s'", table.getName(), getSession().getTimeZoneKey().getId())))
                     .matches("VALUES 1, 2")
-                    .isFullyPushedDown();
+                    .isNotFullyPushedDown(FilterNode.class);
 
             assertThat(query(format("SELECT id FROM %s WHERE ts_col >= TIMESTAMP '2019-01-01 00:00:00 %s'", table.getName(), "UTC")))
                     .matches("VALUES 1")
-                    .isFullyPushedDown();
+                    .isNotFullyPushedDown(FilterNode.class);
         }
     }
 

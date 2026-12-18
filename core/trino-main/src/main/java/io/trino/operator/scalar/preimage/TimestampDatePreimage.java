@@ -49,4 +49,14 @@ public final class TimestampDatePreimage
         List<Range> ranges = CastPreimages.bucketRanges(resultDomain.getValues(), source, minimum, maximum, day -> conversion.apply(day));
         return Optional.of(new PreimageResult(Domain.create(ValueSet.copyOfRanges(source, ranges), resultDomain.isNullAllowed()), EXACT));
     }
+
+    @Override
+    public Optional<ValueSet> definedInputs(Context context)
+    {
+        if (context.signature().getArgumentTypes().getFirst() instanceof TimestampType && context.signature().getReturnType().equals(DATE)) {
+            // Every timestamp falls on a representable date
+            return CastPreimages.allInputs(context);
+        }
+        return Optional.empty();
+    }
 }

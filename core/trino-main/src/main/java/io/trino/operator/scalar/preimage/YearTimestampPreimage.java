@@ -54,4 +54,13 @@ public final class YearTimestampPreimage
         long micros = multiplyExact(LocalDate.of(toIntExact(year), 1, 1).toEpochDay(), 86_400_000_000L);
         return type.isShort() ? micros : new LongTimestamp(micros, 0);
     }
+
+    @Override
+    public Optional<ValueSet> definedInputs(Context context)
+    {
+        if (context.signature().getArgumentTypes().size() == 1 && context.signature().getArgumentTypes().getFirst() instanceof TimestampType && context.signature().getReturnType().equals(BIGINT)) {
+            return CastPreimages.allInputs(context);
+        }
+        return Optional.empty();
+    }
 }

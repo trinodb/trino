@@ -26,16 +26,10 @@ import java.util.List;
 import java.util.Optional;
 
 import static io.trino.spi.function.PreimageResult.Exactness.EXACT;
-import static io.trino.spi.type.BigintType.BIGINT;
-import static io.trino.spi.type.IntegerType.INTEGER;
-import static io.trino.spi.type.SmallintType.SMALLINT;
-import static io.trino.spi.type.TinyintType.TINYINT;
 
 public final class IntegralCastPreimage
         implements DomainPreimage
 {
-    private static final List<Type> INTEGRAL_TYPES = List.of(TINYINT, SMALLINT, INTEGER, BIGINT);
-
     @Override
     public Optional<PreimageResult> preimage(Context context, Domain resultDomain)
     {
@@ -44,8 +38,7 @@ public final class IntegralCastPreimage
         }
         Type source = context.signature().getArgumentTypes().getFirst();
         Type target = resultDomain.getType();
-        int sourceRank = INTEGRAL_TYPES.indexOf(source);
-        if (sourceRank < 0 || sourceRank >= INTEGRAL_TYPES.indexOf(target)) {
+        if (!CastPreimages.isWideningIntegralCast(source, target)) {
             return Optional.empty();
         }
         Type.Range bounds = source.getRange().orElseThrow();
@@ -75,5 +68,18 @@ public final class IntegralCastPreimage
             }
         }
         return Optional.of(new PreimageResult(Domain.create(ValueSet.copyOfRanges(source, ranges), resultDomain.isNullAllowed()), EXACT));
+    }
+
+    @Override
+    public Optional<ValueSet> definedInputs(Context context)
+    {
+        if (context.signature().getArgumentTypes().size() != 1) {
+            return Optional.empty();
+        }
+        // Only widening casts are projected, and they cannot fail
+        if (!CastPreimages.isWideningIntegralCast(context.signature().getArgumentTypes().getFirst(), context.signature().getReturnType())) {
+            return Optional.empty();
+        }
+        return CastPreimages.allInputs(context);
     }
 }
