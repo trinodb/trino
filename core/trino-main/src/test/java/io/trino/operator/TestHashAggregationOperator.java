@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
+import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
 import io.airlift.units.DataSize.Unit;
@@ -45,6 +46,7 @@ import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.PageBuilderStatus;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
 import io.trino.spi.type.ArrayType;
@@ -52,6 +54,7 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.Spiller;
 import io.trino.spiller.SpillerFactory;
+import io.trino.sql.planner.plan.AggregationNode.Step;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.TestingTaskContext;
@@ -62,11 +65,13 @@ import org.junit.jupiter.api.parallel.Execution;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
+import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 
@@ -85,6 +90,7 @@ import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
 import static io.trino.operator.AggregationMetrics.INPUT_ROWS_WITH_PARTIAL_AGGREGATION_DISABLED_METRIC_NAME;
 import static io.trino.operator.GroupByHashYieldAssertion.createPages;
@@ -103,6 +109,7 @@ import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.testing.MaterializedResult.resultBuilder;
@@ -114,6 +121,7 @@ import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.within;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
@@ -1030,6 +1038,156 @@ public class TestHashAggregationOperator
     }
 
     @Test
+    public void testVarcharStateReleasesInputPages()
+            throws Exception
+    {
+        // Every page has a value of about 500 bytes for each of 1,024 groups with a random ordering key.
+        // Once the maximums settle, a page holds a few winners, which must not keep the rest of it alive.
+        TestingAggregationFunction maxBy = FUNCTION_RESOLUTION.getAggregateFunction("max_by", fromTypes(VARCHAR, BIGINT));
+        int groups = 1024;
+        Random random = new Random(42);
+        String[] maxValues = new String[groups];
+        long[] maxKeys = new long[groups];
+        Arrays.fill(maxKeys, Long.MIN_VALUE);
+        List<Page> input = new ArrayList<>();
+        for (int page = 0; page < 64; page++) {
+            BlockBuilder groupBuilder = BIGINT.createBlockBuilder(null, groups);
+            BlockBuilder valueBuilder = VARCHAR.createBlockBuilder(null, groups, 512);
+            BlockBuilder keyBuilder = BIGINT.createBlockBuilder(null, groups);
+            for (int group = 0; group < groups; group++) {
+                String value = "%s:%s:%s".formatted(page, group, "x".repeat(500));
+                long key = random.nextLong();
+                BIGINT.writeLong(groupBuilder, group);
+                VARCHAR.writeSlice(valueBuilder, Slices.utf8Slice(value));
+                BIGINT.writeLong(keyBuilder, key);
+                if (key > maxKeys[group]) {
+                    maxKeys[group] = key;
+                    maxValues[group] = value;
+                }
+            }
+            Block values = valueBuilder.build();
+            input.add(new Page(groupBuilder.build(), values, keyBuilder.build()));
+        }
+        MaterializedResult.Builder expectedBuilder = resultBuilder(BIGINT, VARCHAR);
+        for (int group = 0; group < groups; group++) {
+            expectedBuilder.row((long) group, maxValues[group]);
+        }
+        MaterializedResult expected = expectedBuilder.build();
+
+        // values replace each other in the state of a single step
+        HashAggregationOperatorFactory singleFactory = maxByOperatorFactory(maxBy, SINGLE, ImmutableList.of(1, 2), groups);
+        assertPagesEqualIgnoreOrder(createDriverContext(), aggregateAndAssertInputReleased(singleFactory, input), expected);
+
+        // states from partial aggregations are combined in the final step
+        List<Page> intermediate = new ArrayList<>();
+        HashAggregationOperatorFactory partialFactory = maxByOperatorFactory(maxBy, PARTIAL, ImmutableList.of(1, 2), groups);
+        for (Page page : input) {
+            intermediate.addAll(toPages(partialFactory, createDriverContext(), ImmutableList.of(page), false, false));
+        }
+        HashAggregationOperatorFactory finalFactory = maxByOperatorFactory(maxBy, FINAL, ImmutableList.of(1), groups);
+        assertPagesEqualIgnoreOrder(createDriverContext(), aggregateAndAssertInputReleased(finalFactory, intermediate), expected);
+    }
+
+    @Test
+    public void testVarcharCompactionRequiresMemory()
+            throws Exception
+    {
+        TestingAggregationFunction maxBy = FUNCTION_RESOLUTION.getAggregateFunction("max_by", fromTypes(VARCHAR, BIGINT));
+        OperatorFactory factory = maxByOperatorFactory(maxBy, SINGLE, ImmutableList.of(1, 2), 2);
+        DriverContext driver = createDriverContext();
+        MemoryPool pool = driver.getPipelineContext().getTaskContext().getQueryContext().getMemoryPool();
+        TaskId other = new TaskId(new StageId("other_query", 0), 0, 0);
+        try (Operator operator = factory.createOperator(driver)) {
+            for (long group = 0; group < 2; group++) {
+                operator.addInput(new Page(
+                        createLongsBlock(group),
+                        varcharWithLargeBacking("winner"),
+                        createLongsBlock(1L)));
+            }
+            long before = driver.getMemoryUsage();
+            assertThat(before).isGreaterThanOrEqualTo(6L << 20);
+
+            // Neither input changes the winners. The first compaction must defer.
+            Page losingRow = new Page(createLongsBlock(0L), createStringsBlock("unused"), createLongsBlock(0L));
+            long reserved = pool.getFreeBytes() - 1;
+            pool.reserve(other, "test", reserved);
+            try {
+                operator.addInput(losingRow);
+                assertThat(driver.getMemoryUsage()).isEqualTo(before);
+                assertThat(operator.getOperatorContext().isWaitingForMemory().isDone()).isTrue();
+            }
+            finally {
+                pool.free(other, "test", reserved);
+            }
+
+            operator.addInput(losingRow);
+            assertThat(operator.getOperatorContext().getOperatorStats().getPeakUserMemoryReservation().toBytes()).isGreaterThan(before);
+            assertThat(driver.getMemoryUsage()).isLessThan(before - (2L << 20));
+        }
+        assertThat(driver.getMemoryUsage()).isZero();
+    }
+
+    @Test
+    public void testVarcharCompactionAcrossAggregations()
+            throws Exception
+    {
+        TestingAggregationFunction maxBy = FUNCTION_RESOLUTION.getAggregateFunction("max_by", fromTypes(VARCHAR, VARCHAR));
+        OperatorFactory factory = aggregationOperatorFactory(
+                SINGLE,
+                ImmutableList.of(
+                        maxBy.createAggregatorFactory(SINGLE, ImmutableList.of(1, 2), OptionalInt.empty()),
+                        maxBy.createAggregatorFactory(SINGLE, ImmutableList.of(3, 4), OptionalInt.empty())),
+                2);
+
+        DriverContext driver = createDriverContext();
+        MemoryPool pool = driver.getPipelineContext().getTaskContext().getQueryContext().getMemoryPool();
+        TaskId other = new TaskId(new StageId("other_query", 0), 0, 0);
+        try (Operator operator = factory.createOperator(driver)) {
+            for (long group = 0; group < 2; group++) {
+                operator.addInput(new Page(
+                        createLongsBlock(group),
+                        varcharWithLargeBacking("left" + group),
+                        varcharWithLargeBacking("z".repeat(16 * 1024)),
+                        varcharWithLargeBacking("right" + group),
+                        varcharWithLargeBacking("z")));
+            }
+            long before = driver.getMemoryUsage();
+            assertThat(before).isGreaterThanOrEqualTo(24L << 20);
+
+            // Each of the four states pins two 3 MiB inputs. Leave room for one small
+            // compaction at a time, but too little for the first aggregation's large keys.
+            Page losingRow = new Page(
+                    createLongsBlock(0L),
+                    createStringsBlock("unused"),
+                    createStringsBlock("a"),
+                    createStringsBlock("unused"),
+                    createStringsBlock("a"));
+            long headroom = 12 * 1024;
+            long reserved = pool.getFreeBytes() - headroom;
+            pool.reserve(other, "test", reserved);
+            try {
+                operator.addInput(losingRow);
+                // Both values and the second key should release their older input on this page.
+                assertThat(before - driver.getMemoryUsage()).isCloseTo(9L << 20, within(DEFAULT_GRANULARITY));
+                assertThat(operator.getOperatorContext().getOperatorStats().getPeakUserMemoryReservation().toBytes() - before)
+                        .isPositive()
+                        .isLessThanOrEqualTo(headroom);
+            }
+            finally {
+                pool.free(other, "test", reserved);
+            }
+
+            operator.addInput(losingRow);
+            assertThat(before - driver.getMemoryUsage()).isCloseTo(12L << 20, within(DEFAULT_GRANULARITY));
+            assertPagesEqualIgnoreOrder(driver, toPages(operator, emptyIterator()), resultBuilder(BIGINT, VARCHAR, VARCHAR)
+                    .row(0L, "left0", "right0")
+                    .row(1L, "left1", "right1")
+                    .build());
+        }
+        assertThat(driver.getMemoryUsage()).isZero();
+    }
+
+    @Test
     public void testMemoryTracking()
             throws Exception
     {
@@ -1426,6 +1584,58 @@ public class TestHashAggregationOperator
                 .build()
                 .addPipelineContext(0, true, true, false)
                 .addDriverContext();
+    }
+
+    private HashAggregationOperatorFactory maxByOperatorFactory(TestingAggregationFunction maxBy, Step step, List<Integer> inputChannels, int expectedGroups)
+    {
+        return aggregationOperatorFactory(
+                step,
+                ImmutableList.of(maxBy.createAggregatorFactory(step, inputChannels, OptionalInt.empty())),
+                expectedGroups);
+    }
+
+    private HashAggregationOperatorFactory aggregationOperatorFactory(Step step, List<AggregatorFactory> aggregatorFactories, int expectedGroups)
+    {
+        return new HashAggregationOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(0),
+                ImmutableList.of(),
+                step,
+                aggregatorFactories,
+                OptionalInt.empty(),
+                expectedGroups,
+                Optional.empty(),
+                hashStrategyCompiler,
+                Optional.empty());
+    }
+
+    private static VariableWidthBlock varcharWithLargeBacking(String value)
+    {
+        Slice text = Slices.utf8Slice(value);
+        Slice backing = Slices.allocate(3 * 1024 * 1024);
+        backing.setBytes(0, text);
+        return new VariableWidthBlock(1, backing, new int[] {0, text.length()}, Optional.empty());
+    }
+
+    private List<Page> aggregateAndAssertInputReleased(OperatorFactory operatorFactory, List<Page> input)
+            throws Exception
+    {
+        long inputSize = input.stream()
+                .mapToLong(Page::getRetainedSizeInBytes)
+                .sum();
+        DriverContext driverContext = createDriverContext();
+        List<Page> output;
+        try (Operator operator = operatorFactory.createOperator(driverContext)) {
+            for (Page page : input) {
+                operator.addInput(page);
+            }
+            assertThat(driverContext.getMemoryUsage()).isLessThan(inputSize / 4);
+            output = toPages(operator, emptyIterator());
+        }
+        assertThat(driverContext.getMemoryUsage()).isEqualTo(0);
+        return output;
     }
 
     private int getHashCapacity(Operator operator)

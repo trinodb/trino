@@ -25,7 +25,10 @@ import io.airlift.bytecode.control.ForLoop;
 import io.airlift.bytecode.control.IfStatement;
 import io.airlift.bytecode.expression.BytecodeExpression;
 import io.airlift.bytecode.expression.BytecodeExpressions;
+import io.trino.annotation.UsedByGeneratedCode;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.UpdateMemory;
+import io.trino.operator.aggregation.state.CompactableGroupedState;
 import io.trino.operator.window.InternalWindowIndex;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
@@ -192,6 +195,7 @@ public final class AccumulatorCompiler
 
         if (grouped) {
             generateSetGroupCount(definition, stateFields);
+            generateCompactIfNecessary(definition, stateFields);
         }
 
         generateAddIntermediateAsCombine(
@@ -375,6 +379,24 @@ public final class AccumulatorCompiler
                                     method.getThis().getField(stateField).invoke("getEstimatedSize", long.class))));
         }
         method.getBody().append(estimatedSize.ret());
+    }
+
+    private static void generateCompactIfNecessary(ClassDefinition definition, List<FieldDefinition> stateFields)
+    {
+        Parameter memoryContext = arg("memoryContext", LocalMemoryContext.class);
+        MethodDefinition method = definition.declareMethod(a(PUBLIC), "compactIfNecessary", type(void.class), memoryContext);
+        for (FieldDefinition field : stateFields) {
+            method.getBody().append(invokeStatic(AccumulatorCompiler.class, "compactIfNecessary", void.class, method.getThis().getField(field), memoryContext));
+        }
+        method.getBody().ret();
+    }
+
+    @UsedByGeneratedCode
+    public static void compactIfNecessary(GroupedAccumulatorState state, LocalMemoryContext memoryContext)
+    {
+        if (state instanceof CompactableGroupedState groupedState) {
+            groupedState.compactIfNecessary(memoryContext);
+        }
     }
 
     private static void generateSetGroupCount(ClassDefinition definition, List<FieldDefinition> stateFields)

@@ -17,6 +17,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Ints;
 import io.airlift.units.DataSize;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndex.Factory;
 import io.trino.operator.PagesIndexOrdering;
@@ -286,6 +287,12 @@ public class OrderedAccumulatorFactory
                 estimatedSize += batch.getEstimatedSize();
             }
             return estimatedSize;
+        }
+
+        @Override
+        public void compactIfNecessary(LocalMemoryContext memoryContext)
+        {
+            // Input pages are buffered in PagesIndex and replayed in batches during prepareFinal.
         }
 
         @Override
