@@ -1851,7 +1851,10 @@ public class SemiTransactionalHiveMetastore
             metastoreDeleteOperations.add(new IrreversibleMetastoreOperation(
                     format("drop partition %s.%s %s", schemaTableName.getSchemaName(), schemaTableName.getTableName(), partitionValues),
                     () -> {
-                        Optional<Partition> droppedPartition = getOptionalPartition(delegate, schemaTableName, partitionValues);
+                        Optional<Partition> droppedPartition = Optional.empty();
+                        if (tableInvalidationCallback.isCachedAcrossTransactions(schemaTableName)) {
+                            droppedPartition = getOptionalPartition(delegate, schemaTableName, partitionValues);
+                        }
                         try {
                             delegate.dropPartition(schemaTableName.getSchemaName(), schemaTableName.getTableName(), partitionValues, deleteData);
                         }

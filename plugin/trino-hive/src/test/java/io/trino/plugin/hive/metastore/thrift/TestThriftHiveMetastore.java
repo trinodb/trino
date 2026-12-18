@@ -28,6 +28,7 @@ import io.trino.hive.thrift.metastore.StorageDescriptor;
 import io.trino.hive.thrift.metastore.Table;
 import io.trino.metastore.HiveColumnStatistics;
 import io.trino.metastore.PartitionStatistics;
+import io.trino.plugin.hive.PartitionNotFoundException;
 import io.trino.spi.TrinoException;
 import org.apache.thrift.TException;
 import org.apache.thrift.transport.TTransportException;
@@ -50,6 +51,7 @@ import static io.trino.plugin.hive.metastore.thrift.MockThriftMetastoreClient.TE
 import static io.trino.plugin.hive.metastore.thrift.MockThriftMetastoreClient.TEST_DATABASE;
 import static io.trino.plugin.hive.metastore.thrift.MockThriftMetastoreClient.TEST_PARTITION1;
 import static io.trino.plugin.hive.metastore.thrift.MockThriftMetastoreClient.TEST_PARTITION2;
+import static io.trino.plugin.hive.metastore.thrift.MockThriftMetastoreClient.TEST_PARTITION_VALUES1;
 import static io.trino.plugin.hive.metastore.thrift.MockThriftMetastoreClient.TEST_TABLE;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -142,6 +144,39 @@ final class TestThriftHiveMetastore
         assertThat(client.partitionCalls).containsExactly("getPartitionsByNames[key=testpartition1, key=missing]", "close");
     }
 
+    @Test
+    void testDropPartitionDoesNotLoadPartition()
+    {
+        RecordingClient client = new RecordingClient(ImmutableMap.of());
+        createMetastore(client).dropPartition(TEST_DATABASE, TEST_TABLE, TEST_PARTITION_VALUES1, true);
+        assertThat(client.partitionCalls).containsExactly("dropPartition[testpartition1]", "close");
+    }
+
+    @Test
+    void testDropPartitionLoadsPartitionToDeleteFiles()
+    {
+        RecordingClient client = new RecordingClient(ImmutableMap.of());
+        createMetastore(client, true).dropPartition(TEST_DATABASE, TEST_TABLE, TEST_PARTITION_VALUES1, true);
+        assertThat(client.partitionCalls).containsExactly("getPartition[testpartition1]", "dropPartition[testpartition1]", "close");
+    }
+
+    @Test
+    void testDropPartitionKeepingDataDoesNotLoadPartition()
+    {
+        RecordingClient client = new RecordingClient(ImmutableMap.of());
+        createMetastore(client, true).dropPartition(TEST_DATABASE, TEST_TABLE, TEST_PARTITION_VALUES1, false);
+        assertThat(client.partitionCalls).containsExactly("dropPartition[testpartition1]", "close");
+    }
+
+    @Test
+    void testDropMissingPartition()
+    {
+        RecordingClient client = new RecordingClient(ImmutableMap.of());
+        assertThatThrownBy(() -> createMetastore(client).dropPartition(TEST_DATABASE, TEST_TABLE, ImmutableList.of("missing"), true))
+                .isInstanceOf(PartitionNotFoundException.class);
+        assertThat(client.partitionCalls).containsExactly("dropPartition[missing]", "close");
+    }
+
     private void clearColumnStatistics(ThriftMetastoreClient client)
     {
         createMetastore(client).updateTableStatistics(TEST_DATABASE, TEST_TABLE, OptionalLong.empty(), OVERWRITE_ALL, EMPTY_STATISTICS);
@@ -149,11 +184,17 @@ final class TestThriftHiveMetastore
 
     private ThriftMetastore createMetastore(ThriftMetastoreClient client)
     {
+        return createMetastore(client, false);
+    }
+
+    private ThriftMetastore createMetastore(ThriftMetastoreClient client, boolean deleteFilesOnDrop)
+    {
         return testingThriftHiveMetastoreBuilder()
                 .metastoreClient(client)
                 .thriftMetastoreConfig(new ThriftMetastoreConfig()
                         .setMinBackoffDelay(new Duration(1, MILLISECONDS))
-                        .setMaxBackoffDelay(new Duration(1, MILLISECONDS)))
+                        .setMaxBackoffDelay(new Duration(1, MILLISECONDS))
+                        .setDeleteFilesOnDrop(deleteFilesOnDrop))
                 .build(resources::add);
     }
 
@@ -189,6 +230,25 @@ final class TestThriftHiveMetastore
         public void close()
         {
             partitionCalls.add("close");
+        }
+
+        @Override
+        public Partition getPartition(String databaseName, String tableName, List<String> partitionValues)
+                throws TException
+        {
+            partitionCalls.add("getPartition" + partitionValues);
+            return super.getPartition(databaseName, tableName, partitionValues);
+        }
+
+        @Override
+        public boolean dropPartition(String databaseName, String tableName, List<String> partitionValues, boolean deleteData)
+                throws TException
+        {
+            partitionCalls.add("dropPartition" + partitionValues);
+            if (!partitionValues.equals(TEST_PARTITION_VALUES1)) {
+                throw new NoSuchObjectException();
+            }
+            return true;
         }
 
         @Override

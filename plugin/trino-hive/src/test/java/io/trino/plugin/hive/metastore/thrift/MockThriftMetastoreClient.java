@@ -434,6 +434,7 @@ public class MockThriftMetastoreClient
 
     @Override
     public boolean dropPartition(String databaseName, String tableName, List<String> partitionValues, boolean deleteData)
+            throws TException
     {
         throw new UnsupportedOperationException();
     }

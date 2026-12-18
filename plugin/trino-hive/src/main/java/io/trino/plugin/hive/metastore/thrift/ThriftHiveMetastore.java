@@ -1274,10 +1274,14 @@ public final class ThriftHiveMetastore
                     .stopOnIllegalExceptions()
                     .run("dropPartition", stats.getDropPartition().wrap(() -> {
                         try (ThriftMetastoreClient client = createMetastoreClient()) {
+                            if (!deleteFilesOnDrop || !deleteData) {
+                                client.dropPartition(databaseName, tableName, parts, deleteData);
+                                return null;
+                            }
                             Partition partition = client.getPartition(databaseName, tableName, parts);
                             client.dropPartition(databaseName, tableName, parts, deleteData);
                             String partitionLocation = partition.getSd().getLocation();
-                            if (deleteFilesOnDrop && deleteData && !isNullOrEmpty(partitionLocation) && isManagedTable(client.getTable(databaseName, tableName))) {
+                            if (!isNullOrEmpty(partitionLocation) && isManagedTable(client.getTable(databaseName, tableName))) {
                                 deleteDirRecursive(Location.of(partitionLocation));
                             }
                         }
