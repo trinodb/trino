@@ -18,6 +18,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import static io.trino.SystemSessionProperties.EVALUATE_UNNEST_OVER_VALUES_MAX_ROW_COUNT;
+import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -26,7 +28,10 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 @Execution(CONCURRENT)
 public class TestUnnest
 {
-    private final QueryAssertions assertions = new QueryAssertions();
+    // keeps UNNEST in the plan, so that the queries run UnnestOperator
+    private final QueryAssertions assertions = new QueryAssertions(testSessionBuilder()
+            .setSystemProperty(EVALUATE_UNNEST_OVER_VALUES_MAX_ROW_COUNT, "0")
+            .build());
 
     @AfterAll
     public void teardown()
