@@ -399,7 +399,7 @@ public class TrinoGlueCatalog
             ConnectorSession session,
             Optional<String> namespace,
             UnaryOperator<Set<SchemaTableName>> relationFilter,
-            Predicate<SchemaTableName> isRedirected)
+            Optional<String> hiveCatalogName)
     {
         ImmutableList.Builder<RelationColumnsMetadata> unfilteredResult = ImmutableList.builder();
         ImmutableList.Builder<RelationColumnsMetadata> filteredResult = ImmutableList.builder();
@@ -421,7 +421,7 @@ public class TrinoGlueCatalog
                         ConnectorViewDefinition definition = ViewReaderUtil.PrestoViewReader.decodeViewData(table.viewOriginalText());
                         unfilteredResult.add(RelationColumnsMetadata.forView(name, definition.getColumns()));
                     }
-                    else if (isRedirected.test(name)) {
+                    else if (isRedirected(name, table, hiveCatalogName)) {
                         unfilteredResult.add(RelationColumnsMetadata.forRedirectedTable(name));
                     }
                     else if (!isIcebergTable(tableParameters)) {
@@ -486,7 +486,7 @@ public class TrinoGlueCatalog
             ConnectorSession session,
             Optional<String> namespace,
             UnaryOperator<Set<SchemaTableName>> relationFilter,
-            Predicate<SchemaTableName> isRedirected)
+            Optional<String> hiveCatalogName)
     {
         if (!cacheTableMetadata) {
             return Optional.empty();
@@ -512,7 +512,7 @@ public class TrinoGlueCatalog
                         Optional<String> comment = ViewReaderUtil.PrestoViewReader.decodeViewData(table.viewOriginalText()).getComment();
                         unfilteredResult.add(RelationCommentMetadata.forRelation(name, comment));
                     }
-                    else if (isRedirected.test(name)) {
+                    else if (isRedirected(name, table, hiveCatalogName)) {
                         unfilteredResult.add(RelationCommentMetadata.forRedirectedTable(name));
                     }
                     else if (!isIcebergTable(tableParameters)) {
@@ -1498,11 +1498,24 @@ public class TrinoGlueCatalog
                 tableName.getTableName().substring(0, metadataMarkerIndex));
 
         Optional<Table> table = getTableAndCacheMetadata(session, new SchemaTableName(tableNameBase.getSchemaName(), tableNameBase.getTableName()));
+        return table.flatMap(glueTable -> redirectTable(tableName, glueTable, hiveCatalogName));
+    }
 
-        if (table.isEmpty() || VIRTUAL_VIEW.name().equals(getTableTypeNullable(table.get()))) {
+    private static boolean isRedirected(SchemaTableName tableName, Table table, Optional<String> hiveCatalogName)
+    {
+        if (hiveCatalogName.isEmpty() || isHiveSystemSchema(tableName.getSchemaName())) {
+            return false;
+        }
+        // Decide as redirectTable does, but on the table returned by GetTables, so that listing does not look up every table again
+        return redirectTable(tableName, table, hiveCatalogName.get()).isPresent();
+    }
+
+    private static Optional<CatalogSchemaTableName> redirectTable(SchemaTableName tableName, Table table, String hiveCatalogName)
+    {
+        if (VIRTUAL_VIEW.name().equals(getTableTypeNullable(table))) {
             return Optional.empty();
         }
-        if (!isIcebergTable(table.get().parameters())) {
+        if (!isIcebergTable(table.parameters())) {
             // After redirecting, use the original table name, with "$partitions" and similar suffixes
             return Optional.of(new CatalogSchemaTableName(hiveCatalogName, tableName));
         }

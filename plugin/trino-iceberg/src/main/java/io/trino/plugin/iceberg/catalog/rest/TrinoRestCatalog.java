@@ -92,7 +92,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
@@ -468,7 +467,7 @@ public class TrinoRestCatalog
             ConnectorSession session,
             Optional<String> namespace,
             UnaryOperator<Set<SchemaTableName>> relationFilter,
-            Predicate<SchemaTableName> isRedirected)
+            Optional<String> hiveCatalogName)
     {
         return Optional.empty();
     }
@@ -478,7 +477,7 @@ public class TrinoRestCatalog
             ConnectorSession session,
             Optional<String> namespace,
             UnaryOperator<Set<SchemaTableName>> relationFilter,
-            Predicate<SchemaTableName> isRedirected)
+            Optional<String> hiveCatalogName)
     {
         return Optional.empty();
     }
