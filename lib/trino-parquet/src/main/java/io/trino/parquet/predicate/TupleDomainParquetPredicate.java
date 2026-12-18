@@ -34,7 +34,9 @@ import io.trino.spi.type.DecimalConversions;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.UuidType;
 import io.trino.spi.type.VarbinaryType;
@@ -78,17 +80,25 @@ import static io.trino.parquet.reader.ColumnReaderFactory.isDecimalRescaled;
 import static io.trino.plugin.base.type.TrinoTimestampEncoderFactory.createTimestampEncoder;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.Decimals.longTenToNth;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.LongTimestampWithTimeZone.fromEpochMillisAndFraction;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.TimestampType.createTimestampType;
+import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
+import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
 import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Float.intBitsToFloat;
+import static java.lang.Math.floorDiv;
+import static java.lang.Math.floorMod;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
@@ -518,7 +528,45 @@ public class TupleDomainParquetPredicate
             }
         }
 
+        if (type instanceof TimestampWithTimeZoneType timestampWithTimeZoneType && column.getPrimitiveType().getPrimitiveTypeName().equals(INT64)) {
+            if (!(column.getPrimitiveType().getLogicalTypeAnnotation() instanceof TimestampLogicalTypeAnnotation timestampTypeAnnotation) || timestampTypeAnnotation.getUnit() == null) {
+                // Invalid statistics. The unit is not known
+                return Domain.create(ValueSet.all(type), hasNullValue);
+            }
+            // Match ColumnReaderFactory: the stored value is an instant whether or not it is marked as adjusted to UTC, so the time zone does not matter and the order is kept
+            TrinoTimestampEncoder<? extends Comparable<?>> timestampEncoder = createTimestampEncoder(createTimestampType(timestampWithTimeZoneType.getPrecision()), DateTimeZone.UTC);
+            SortedRangeSet.Builder rangesBuilder = SortedRangeSet.builder(type, minimums.size());
+            for (int i = 0; i < minimums.size(); i++) {
+                DecodedTimestamp min = decodeInt64Timestamp((long) minimums.get(i), timestampTypeAnnotation.getUnit());
+                DecodedTimestamp max = decodeInt64Timestamp((long) maximums.get(i), timestampTypeAnnotation.getUnit());
+                rangesBuilder.addRangeInclusive(
+                        toTimestampWithTimeZone(timestampWithTimeZoneType, timestampEncoder.getTimestamp(min)),
+                        toTimestampWithTimeZone(timestampWithTimeZoneType, timestampEncoder.getTimestamp(max)));
+            }
+            return Domain.create(rangesBuilder.build(), hasNullValue);
+        }
+
         return Domain.create(ValueSet.all(type), hasNullValue);
+    }
+
+    private static Object toTimestampWithTimeZone(TimestampWithTimeZoneType type, Comparable<?> utcTimestamp)
+    {
+        long epochMicros;
+        int picosOfMicro;
+        if (utcTimestamp instanceof LongTimestamp longTimestamp) {
+            epochMicros = longTimestamp.getEpochMicros();
+            picosOfMicro = longTimestamp.getPicosOfMicro();
+        }
+        else {
+            epochMicros = (Long) utcTimestamp;
+            picosOfMicro = 0;
+        }
+        long epochMillis = floorDiv(epochMicros, MICROSECONDS_PER_MILLISECOND);
+        if (type.isShort()) {
+            return packDateTimeWithZone(epochMillis, UTC_KEY);
+        }
+        int picosOfMilli = floorMod(epochMicros, MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND + picosOfMicro;
+        return fromEpochMillisAndFraction(epochMillis, picosOfMilli, UTC_KEY);
     }
 
     private static long getShortDecimal(Object value, DecimalType columnType, ColumnDescriptor column)
