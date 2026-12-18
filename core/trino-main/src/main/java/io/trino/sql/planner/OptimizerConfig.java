@@ -832,7 +832,7 @@ public class OptimizerConfig
     }
 
     @Config("optimizer.allow-unsafe-pushdown")
-    @ConfigDescription("Allow pushing down expressions that mail fail for some inputs")
+    @ConfigDescription("Allow pushing down expressions that may fail for some inputs")
     public OptimizerConfig setUnsafePushdownAllowed(boolean value)
     {
         this.allowUnsafePushdown = value;
