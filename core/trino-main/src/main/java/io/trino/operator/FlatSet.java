@@ -135,14 +135,6 @@ final class FlatSet
         return getIndex(block, position, valueHashCode(block, position)) >= 0;
     }
 
-    public boolean contains(Block block, int position, long hash)
-    {
-        if (block.isNull(position)) {
-            return hasNull;
-        }
-        return getIndex(block, position, hash) >= 0;
-    }
-
     public void add(Block block, int position)
     {
         if (block.isNull(position)) {
