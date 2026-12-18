@@ -13,6 +13,8 @@
  */
 package io.trino.server;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
 import io.airlift.http.client.HeaderName;
@@ -20,10 +22,13 @@ import io.airlift.http.client.HttpRequestFilter;
 import io.airlift.http.client.Request;
 import io.airlift.log.Logger;
 import io.airlift.node.NodeInfo;
+import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtException;
 import io.jsonwebtoken.JwtParser;
+import io.trino.cache.NonEvictableCache;
 import io.trino.server.security.InternalPrincipal;
 import io.trino.server.security.SecurityConfig;
+import io.trino.server.security.jwt.InvalidClaimException;
 import io.trino.spi.security.Identity;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.Response;
@@ -33,14 +38,15 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.HKDFParameterSpec;
 
 import java.security.spec.AlgorithmParameterSpec;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
-import java.time.ZonedDateTime;
 import java.util.Date;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
-import java.util.function.Supplier;
 
 import static io.airlift.http.client.Request.Builder.fromRequest;
+import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.server.ServletSecurityUtils.setAuthenticatedIdentity;
 import static io.trino.server.security.jwt.JwtUtil.newJwtBuilder;
 import static io.trino.server.security.jwt.JwtUtil.newJwtParserBuilder;
@@ -55,17 +61,29 @@ public class InternalAuthenticationManager
         implements HttpRequestFilter
 {
     private static final Logger log = Logger.get(InternalAuthenticationManager.class);
-    private static final Supplier<Instant> DEFAULT_EXPIRATION_SUPPLIER = () -> ZonedDateTime.now().plusMinutes(6).toInstant();
+    private static final Duration TOKEN_LIFETIME = Duration.ofMinutes(6);
     // Leave a 5 minute buffer to allow for clock skew and GC pauses
     private static final Function<Instant, Instant> TOKEN_REUSE_THRESHOLD = instant -> instant.minus(5, MINUTES);
 
     private static final HeaderName TRINO_INTERNAL_BEARER = HeaderName.of("X-Trino-Internal-Bearer");
+    private static final String INTERNAL_USER = "<internal>";
+
+    // Entries are only retained to avoid re-verifying a token that is still being sent. Only tokens
+    // signed with the shared secret enter the cache, and each sender mints a new token roughly once
+    // per minute, so retaining entries for the token lifetime bounds the cache to roughly six entries
+    // per active sender. Correctness does not depend on cache eviction, because the expiration of
+    // every entry is checked on each use.
+    private static final Duration VERIFIED_TOKEN_RETENTION = TOKEN_LIFETIME;
 
     private final SecretKey hmac;
     private final String nodeId;
     private final JwtParser jwtParser;
     private final AtomicReference<InternalToken> currentToken;
     private final StartupStatus startupStatus;
+    private final Clock clock;
+    private final NonEvictableCache<String, VerifiedToken> verifiedTokens = buildNonEvictableCache(
+            CacheBuilder.newBuilder()
+                    .expireAfterWrite(VERIFIED_TOKEN_RETENTION));
 
     @Inject
     public InternalAuthenticationManager(InternalCommunicationConfig internalCommunicationConfig, SecurityConfig securityConfig, NodeInfo nodeInfo, StartupStatus startupStatus)
@@ -92,12 +110,22 @@ public class InternalAuthenticationManager
 
     public InternalAuthenticationManager(String sharedSecret, String nodeId, StartupStatus startupStatus)
     {
+        this(sharedSecret, nodeId, startupStatus, Clock.systemUTC());
+    }
+
+    @VisibleForTesting
+    InternalAuthenticationManager(String sharedSecret, String nodeId, StartupStatus startupStatus, Clock clock)
+    {
         requireNonNull(sharedSecret, "sharedSecret is null");
         requireNonNull(nodeId, "nodeId is null");
         this.startupStatus = requireNonNull(startupStatus, "startupStatus is null");
+        this.clock = requireNonNull(clock, "clock is null");
         this.hmac = expandKey(sharedSecret);
         this.nodeId = nodeId;
-        this.jwtParser = newJwtParserBuilder().verifyWith(hmac).build();
+        this.jwtParser = newJwtParserBuilder()
+                .verifyWith(hmac)
+                .clock(() -> Date.from(clock.instant()))
+                .build();
         this.currentToken = new AtomicReference<>(createJwt());
     }
 
@@ -108,9 +136,9 @@ public class InternalAuthenticationManager
 
     public void handleInternalRequest(ContainerRequestContext request)
     {
-        String subject;
+        Identity identity;
         try {
-            subject = parseJwt(request.getHeaders().getFirst(TRINO_INTERNAL_BEARER.toString()));
+            identity = authenticate(request.getHeaders().getFirst(TRINO_INTERNAL_BEARER.toString()));
         }
         catch (JwtException e) {
             log.error(e, "Internal authentication failed");
@@ -131,9 +159,6 @@ public class InternalAuthenticationManager
             return;
         }
 
-        Identity identity = Identity.forUser("<internal>")
-                .withPrincipal(new InternalPrincipal(subject))
-                .build();
         setAuthenticatedIdentity(request, identity);
     }
 
@@ -148,7 +173,7 @@ public class InternalAuthenticationManager
     private String getOrGenerateJwt()
     {
         InternalToken token = currentToken.get();
-        if (token.isExpired()) {
+        if (token.isExpired(clock.instant())) {
             InternalToken newToken = createJwt();
             if (currentToken.compareAndSet(token, newToken)) {
                 token = newToken;
@@ -163,7 +188,7 @@ public class InternalAuthenticationManager
 
     private InternalToken createJwt()
     {
-        Instant expiration = DEFAULT_EXPIRATION_SUPPLIER.get();
+        Instant expiration = clock.instant().plus(TOKEN_LIFETIME);
         return new InternalToken(expiration, newJwtBuilder()
                 .signWith(hmac)
                 .subject(nodeId)
@@ -171,12 +196,40 @@ public class InternalAuthenticationManager
                 .compact());
     }
 
-    private String parseJwt(String jwt)
+    /**
+     * Returns the internal identity for the given token, or throws {@link JwtException} when it is
+     * invalid or expired (or {@link IllegalArgumentException} if null or empty).
+     * <p>
+     * Checking the signature is a pure function of the token and the HMAC key, which is fixed for
+     * the lifetime of the process, so the result can be cached. The sending node reuses a token for
+     * about a minute, which means the same token is otherwise re-verified on every request.
+     * <p>
+     * Only tokens signed with the shared secret are cached. Expiration is checked against the claim
+     * on every use rather than being left to the cache, so the cache never accepts a token after
+     * its expiration.
+     */
+    @VisibleForTesting
+    Identity authenticate(String jwt)
     {
-        return jwtParser
-                .parseSignedClaims(jwt)
-                .getPayload()
-                .getSubject();
+        if (jwt != null) {
+            VerifiedToken verified = verifiedTokens.getIfPresent(jwt);
+            if (verified != null && clock.instant().isBefore(verified.expiration())) {
+                return verified.identity();
+            }
+        }
+
+        Claims claims = jwtParser.parseSignedClaims(jwt).getPayload();
+        Date expiration = claims.getExpiration();
+        if (expiration == null) {
+            throw new InvalidClaimException("JWT is missing expiration claim");
+        }
+
+        // This identity is immutable and has no destroy hook, so a single instance can be shared by every request carrying this token
+        Identity identity = Identity.forUser(INTERNAL_USER)
+                .withPrincipal(new InternalPrincipal(claims.getSubject()))
+                .build();
+        verifiedTokens.put(jwt, new VerifiedToken(identity, expiration.toInstant()));
+        return identity;
     }
 
     private record InternalToken(Instant expiration, String token)
@@ -187,13 +240,23 @@ public class InternalAuthenticationManager
             requireNonNull(token, "token is null");
         }
 
-        public boolean isExpired()
+        public boolean isExpired(Instant now)
         {
-            return Instant.now().isAfter(expiration);
+            return now.isAfter(expiration);
         }
     }
 
-    private static SecretKey expandKey(String sharedSecret)
+    private record VerifiedToken(Identity identity, Instant expiration)
+    {
+        public VerifiedToken
+        {
+            requireNonNull(identity, "identity is null");
+            requireNonNull(expiration, "expiration is null");
+        }
+    }
+
+    @VisibleForTesting
+    static SecretKey expandKey(String sharedSecret)
     {
         try {
             KDF hkdf = KDF.getInstance("HKDF-SHA256");
