@@ -297,7 +297,7 @@
         <dependency>
             <groupId>org.json</groupId>
             <artifactId>json</artifactId>
-            <version>20260814</version>
+            <version>20261213</version>
         </dependency>
 
         <dependency>
