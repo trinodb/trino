@@ -177,6 +177,15 @@ public final class ParquetColumnChunkIterator
     }
 
     /**
+     * Releases the input chunks after every page of the column chunk has been read.
+     */
+    void releaseInput()
+    {
+        checkState(!hasNext(), "Column (%s) has pages left to read", descriptor);
+        input.close();
+    }
+
+    /**
      * Skips the next data page without reading it, using the location of the page after it from the offset index.
      * The chunks of the column chunk which are covered by the skipped pages are not read.
      *

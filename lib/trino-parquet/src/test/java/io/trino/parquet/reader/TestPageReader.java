@@ -15,6 +15,7 @@ package io.trino.parquet.reader;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.primitives.Bytes;
 import io.airlift.compress.v3.snappy.SnappyCompressor;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
@@ -62,6 +63,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
@@ -321,6 +323,71 @@ public class TestPageReader
 
         pageReader.releaseCurrentPage();
         assertThat(pageReader.getNextDataPages(valueCount, 8, Long.MAX_VALUE)).hasSize(1);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("inputReleaseCases")
+    public void testInputReleasedOnceExhausted(String description, CompressionCodec compressionCodec, boolean hasDictionary, byte[] columnChunk, Consumer<PageReader> read, boolean released)
+    {
+        TestingChunkReader chunk = new TestingChunkReader(Slices.wrappedBuffer(columnChunk));
+        // Every column chunk has two data pages of ten values
+        PageReader pageReader = createPageReader(20, compressionCodec, hasDictionary, new ChunkedInputStream(ImmutableList.of(chunk)), Long.MAX_VALUE);
+        pageReader.readDictionaryPage();
+        read.accept(pageReader);
+        assertThat(pageReader.hasNext()).isFalse();
+
+        pageReader.releaseInputIfExhausted();
+        assertThat(chunk.isFreed()).isEqualTo(released);
+    }
+
+    @Test
+    public void testInputKeptForBufferedPage()
+            throws IOException
+    {
+        PageHeader uncompressedPageHeader = dataPageHeader(V2, DATA_PAGE.length);
+        uncompressedPageHeader.getData_page_header_v2().setIs_compressed(false);
+        TestingChunkReader chunk = new TestingChunkReader(Slices.wrappedBuffer(Bytes.concat(page(uncompressedPageHeader, DATA_PAGE), snappyPage(V2))));
+        PageReader pageReader = createPageReader(20, SNAPPY, false, new ChunkedInputStream(ImmutableList.of(chunk)), Long.MAX_VALUE);
+        pageReader.readDictionaryPage();
+        // Reading ahead buffers the last page as a view of the input, after the column chunk is exhausted
+        assertThat(pageReader.getNextDataPages(20, 8, Long.MAX_VALUE)).hasSize(2);
+
+        pageReader.readPage();
+        pageReader.releaseInputIfExhausted();
+        assertThat(chunk.isFreed()).isFalse();
+
+        pageReader.readPage();
+        pageReader.releaseInputIfExhausted();
+        assertThat(chunk.isFreed()).isTrue();
+    }
+
+    public static Stream<Arguments> inputReleaseCases()
+            throws IOException
+    {
+        byte[] compressedPage = snappyPage(V1);
+        byte[] compressedV2Page = snappyPage(V2);
+        byte[] uncompressedPage = page(dataPageHeader(V1, DATA_PAGE.length), DATA_PAGE);
+        PageHeader uncompressedV2PageHeader = dataPageHeader(V2, DATA_PAGE.length);
+        uncompressedV2PageHeader.getData_page_header_v2().setIs_compressed(false);
+        // A V2 page marked compressed is copied when the codec is UNCOMPRESSED
+        byte[] copiedV2Page = page(dataPageHeader(V2, DATA_PAGE.length), DATA_PAGE);
+        PageHeader dictionaryPageHeader = new PageHeader(DICTIONARY_PAGE, 1, 1);
+        dictionaryPageHeader.setDictionary_page_header(new DictionaryPageHeader(1, Encoding.PLAIN));
+
+        Consumer<PageReader> readPages = pageReader -> {
+            pageReader.readPage();
+            pageReader.readPage();
+        };
+        Consumer<PageReader> skipFirstPage = pageReader -> {
+            pageReader.skipNextPage();
+            pageReader.readPage();
+        };
+        return Stream.of(
+                Arguments.of("decompressed pages", SNAPPY, false, Bytes.concat(compressedPage, compressedPage), readPages, true),
+                Arguments.of("page refers to input", UNCOMPRESSED, false, Bytes.concat(uncompressedPage, uncompressedPage), readPages, false),
+                Arguments.of("V2 page refers to input", SNAPPY, false, Bytes.concat(compressedV2Page, page(uncompressedV2PageHeader, DATA_PAGE)), readPages, false),
+                Arguments.of("dictionary refers to input", UNCOMPRESSED, true, Bytes.concat(page(dictionaryPageHeader, new byte[] {4}), copiedV2Page, copiedV2Page), readPages, false),
+                Arguments.of("page skipped", SNAPPY, false, Bytes.concat(compressedPage, compressedPage), skipFirstPage, true));
     }
 
     @ParameterizedTest
@@ -686,6 +753,12 @@ public class TestPageReader
 
     private static PageReader createPageReader(int valueCount, CompressionCodec compressionCodec, boolean hasDictionary, List<Slice> slices, long maxPageSize)
     {
+        ChunkedInputStream columnChunk = new ChunkedInputStream(slices.stream().map(TestingChunkReader::new).collect(toImmutableList()));
+        return createPageReader(valueCount, compressionCodec, hasDictionary, columnChunk, maxPageSize);
+    }
+
+    private static PageReader createPageReader(int valueCount, CompressionCodec compressionCodec, boolean hasDictionary, ChunkedInputStream columnChunk, long maxPageSize)
+    {
         EncodingStats.Builder encodingStats = new EncodingStats.Builder();
         if (hasDictionary) {
             encodingStats.addDictEncoding(PLAIN);
@@ -705,7 +778,7 @@ public class TestPageReader
                 0);
         return PageReader.createPageReader(
                 new ParquetDataSourceId("test"),
-                new ChunkedInputStream(slices.stream().map(TestingChunkReader::new).collect(toImmutableList())),
+                columnChunk,
                 columnChunkMetaData,
                 new ColumnDescriptor(new String[] {}, new PrimitiveType(REQUIRED, INT32, ""), 0, 0),
                 null,
@@ -714,6 +787,29 @@ public class TestPageReader
                 Optional.empty(),
                 Optional.empty(),
                 maxPageSize);
+    }
+
+    private static PageHeader dataPageHeader(DataPageType dataPageType, int compressedPageSize)
+    {
+        PageHeader pageHeader = new PageHeader(dataPageType.pageType(), DATA_PAGE.length, compressedPageSize);
+        dataPageType.setDataPageHeader(pageHeader, 10);
+        return pageHeader;
+    }
+
+    private static byte[] snappyPage(DataPageType dataPageType)
+            throws IOException
+    {
+        byte[] data = dataPageType.compress(SNAPPY, DATA_PAGE);
+        return page(dataPageHeader(dataPageType, data.length), data);
+    }
+
+    private static byte[] page(PageHeader pageHeader, byte[] data)
+            throws IOException
+    {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        Util.writePageHeader(pageHeader, out);
+        out.write(data);
+        return out.toByteArray();
     }
 
     private static void assertDataPageEquals(PageHeader pageHeader, byte[] dataPage, byte[] compressedDataPage, DataPage decompressedPage)

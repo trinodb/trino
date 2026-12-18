@@ -76,6 +76,9 @@ public final class PageReader
     private long bufferedPageRetainedBytes;
     private long currentPageRetainedBytes;
     private boolean currentPageOwned;
+    // Cleared once a page may refer to the column chunk input rather than to a copy. The input then stays until the reader
+    // moves past the row group, as it always does for a column chunk read for offset index validation.
+    private boolean inputReleasable = true;
     @Nullable
     private Page currentPage;
     @Nullable
@@ -297,6 +300,10 @@ public final class PageReader
             }
             DataPageV2 dataPageV2 = (DataPageV2) compressedPage;
             if (!dataPageV2.isCompressed() && blockDecryptor.isEmpty()) {
+                if (!currentPageOwned) {
+                    // The page and its levels may refer to the input
+                    inputReleasable = false;
+                }
                 return dataPageV2;
             }
             int uncompressedDataSize = dataPageV2.getUncompressedSize()
@@ -368,6 +375,10 @@ public final class PageReader
         return !bufferedPages.isEmpty() || compressedPages.hasNext();
     }
 
+    /**
+     * Returns the next data page without consuming it. The page may refer to the column chunk input, which may be released
+     * once the page is read, so the page must not be used after it is read or skipped.
+     */
     public DataPage getNextPage()
     {
         verifyDictionaryPageRead();
@@ -401,6 +412,10 @@ public final class PageReader
         return getNextPage().getPageIndex();
     }
 
+    /**
+     * Returns the next data pages without consuming them. A page may refer to the column chunk input, which may be released
+     * once the pages are read, so a page must not be used after it is read or skipped.
+     */
     public List<DataPage> getNextDataPages(int valueCount, int maxPageCount, long maxBufferedBytes)
     {
         verifyDictionaryPageRead();
@@ -476,6 +491,18 @@ public final class PageReader
         currentPageOwned = false;
     }
 
+    /**
+     * Releases the column chunk input once all of its pages were read, before the reader moves past the row group.
+     * The caller has to charge the pages it read first, as they are retained after the input is released.
+     */
+    public void releaseInputIfExhausted()
+    {
+        if (inputReleasable && columnChunkIterator != null && !hasNext()) {
+            inputReleasable = false;
+            columnChunkIterator.releaseInput();
+        }
+    }
+
     public void close()
     {
         releaseCurrentPage();
@@ -489,6 +516,10 @@ public final class PageReader
         currentPage = requireNonNull(page, "page is null");
         currentPageRetainedBytes = retainedBytes;
         currentPageOwned = owned;
+        if (!owned) {
+            // The page may refer to the input, and so may the decoders and the blocks read from it
+            inputReleasable = false;
+        }
     }
 
     private void addBufferedPage(Page page)
