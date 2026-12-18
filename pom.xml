@@ -252,7 +252,7 @@
             <dependency>
                 <groupId>com.google.cloud</groupId>
                 <artifactId>libraries-bom</artifactId>
-                <version>26.95.0</version>
+                <version>26.97.0</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
@@ -418,18 +418,6 @@
                 <artifactId>zstd-jni</artifactId>
                 <version>${dep.zstd-jni.version}</version>
                 <classifier>cloud</classifier>
-            </dependency>
-
-            <dependency>
-                <groupId>com.google.api</groupId>
-                <artifactId>api-common</artifactId>
-                <version>2.75.0</version>
-                <exclusions>
-                    <exclusion>
-                        <groupId>javax.annotation</groupId>
-                        <artifactId>javax.annotation-api</artifactId>
-                    </exclusion>
-                </exclusions>
             </dependency>
 
             <dependency>
@@ -2445,6 +2433,18 @@
                                 <resources>
                                     <resource>dependencies.properties</resource>
                                 </resources>
+                            </exception>
+                            <exception>
+                                <conflictingDependencies>
+                                    <dependency>
+                                        <groupId>com.google.cloud.opentelemetry</groupId>
+                                        <artifactId>shared-resourcemapping</artifactId>
+                                    </dependency>
+                                    <dependency>
+                                        <groupId>io.opentelemetry</groupId>
+                                        <artifactId>opentelemetry-common</artifactId>
+                                    </dependency>
+                                </conflictingDependencies>
                             </exception>
                             <exception>
                                 <conflictingDependencies>
