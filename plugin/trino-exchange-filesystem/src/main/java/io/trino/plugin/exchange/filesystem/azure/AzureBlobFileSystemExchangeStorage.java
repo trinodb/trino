@@ -492,7 +492,7 @@ public class AzureBlobFileSystemExchangeStorage
         private final Queue<ExchangeSourceFile> sourceFiles;
         private final int blockSize;
         private final int bufferSize;
-        CounterMetricBuilder sourceFilesProcessedMetric;
+        private final CounterMetricBuilder sourceFilesProcessedMetric;
 
         @GuardedBy("this")
         private ExchangeSourceFile currentFile;
