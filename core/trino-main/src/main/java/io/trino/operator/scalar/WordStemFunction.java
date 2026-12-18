@@ -16,6 +16,7 @@ package io.trino.operator.scalar;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
@@ -78,8 +79,9 @@ public final class WordStemFunction
     @Description("Returns the stem of a word in the English language")
     @ScalarFunction
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice wordStem(@SqlType("varchar(x)") Slice slice)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice wordStem(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return wordStem(slice, new EnglishStemmer());
     }
@@ -87,8 +89,9 @@ public final class WordStemFunction
     @Description("Returns the stem of a word in the given language")
     @ScalarFunction
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice wordStem(@SqlType("varchar(x)") Slice slice, @SqlType("varchar(2)") Slice language)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters({"c", "d"})
+    public static Slice wordStem(@SqlType("varchar(x) COLLATE c") Slice slice, @SqlType("varchar(2) COLLATE d") Slice language)
     {
         Supplier<SnowballStemmer> stemmer = STEMMERS.get(language);
         if (stemmer == null) {

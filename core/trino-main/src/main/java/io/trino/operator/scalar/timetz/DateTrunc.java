@@ -15,6 +15,7 @@ package io.trino.operator.scalar.timetz;
 
 import io.airlift.slice.Slice;
 import io.trino.operator.scalar.TimeField;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
@@ -38,8 +39,9 @@ public final class DateTrunc
 
     @LiteralParameters({"x", "p"})
     @SqlType("time(p) with time zone")
+    @CollationParameters("c")
     public static long truncate(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType("time(p) with time zone") long packedTime)
     {
         long picos = unpackTimeNanos(packedTime) * PICOSECONDS_PER_NANOSECOND;
@@ -48,8 +50,9 @@ public final class DateTrunc
 
     @LiteralParameters({"x", "p"})
     @SqlType("time(p) with time zone")
+    @CollationParameters("c")
     public static LongTimeWithTimeZone truncate(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType("time(p) with time zone") LongTimeWithTimeZone time)
     {
         return new LongTimeWithTimeZone(truncate(time.getPicoseconds(), unit), time.getOffsetMinutes());

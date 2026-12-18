@@ -38,6 +38,7 @@ import static io.trino.SystemSessionProperties.isOptimizeDuplicateInsensitiveJoi
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.sql.planner.plan.Patterns.aggregation;
+import static io.trino.type.collation.Collations.hasNonDefaultCollation;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -132,6 +133,12 @@ public class OptimizeDuplicateInsensitiveJoins
         @Override
         public Optional<PlanNode> visitJoin(JoinNode node, Void context)
         {
+            // build rows matching a probe row under a collation can hold different strings, so
+            // their output rows are not duplicates of each other
+            if (node.getCriteria().stream().anyMatch(clause -> hasNonDefaultCollation(clause.getLeft().type()))) {
+                return Optional.empty();
+            }
+
             // LookupJoinOperator will evaluate non-deterministic condition on output rows until one of the
             // rows matches. Therefore it's safe to set maySkipOutputDuplicates for joins with non-deterministic
             // filters.

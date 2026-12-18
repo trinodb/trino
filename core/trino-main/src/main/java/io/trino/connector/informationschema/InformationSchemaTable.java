@@ -38,6 +38,9 @@ public enum InformationSchemaTable
             .column("column_default", createUnboundedVarcharType())
             .column("is_nullable", createUnboundedVarcharType())
             .column("data_type", createUnboundedVarcharType())
+            .column("collation_catalog", createUnboundedVarcharType())
+            .column("collation_schema", createUnboundedVarcharType())
+            .column("collation_name", createUnboundedVarcharType())
             .hiddenColumn("comment", createUnboundedVarcharType()) // non-standard
             .hiddenColumn("extra_info", createUnboundedVarcharType()) // non-standard
             .hiddenColumn("column_comment", createUnboundedVarcharType()) // MySQL compatible
@@ -82,6 +85,30 @@ public enum InformationSchemaTable
             .build()),
     ENABLED_ROLES(table("enabled_roles")
             .column("role_name", createUnboundedVarcharType())
+            .build()),
+    COLLATIONS(table("collations")
+            .column("collation_catalog", createUnboundedVarcharType())
+            .column("collation_schema", createUnboundedVarcharType())
+            .column("collation_name", createUnboundedVarcharType())
+            .column("pad_attribute", createUnboundedVarcharType())
+            .build()),
+    CHARACTER_SETS(table("character_sets")
+            .column("character_set_catalog", createUnboundedVarcharType())
+            .column("character_set_schema", createUnboundedVarcharType())
+            .column("character_set_name", createUnboundedVarcharType())
+            .column("character_repertoire", createUnboundedVarcharType())
+            .column("form_of_use", createUnboundedVarcharType())
+            .column("default_collate_catalog", createUnboundedVarcharType())
+            .column("default_collate_schema", createUnboundedVarcharType())
+            .column("default_collate_name", createUnboundedVarcharType())
+            .build()),
+    COLLATION_CHARACTER_SET_APPLICABILITY(table("collation_character_set_applicability")
+            .column("collation_catalog", createUnboundedVarcharType())
+            .column("collation_schema", createUnboundedVarcharType())
+            .column("collation_name", createUnboundedVarcharType())
+            .column("character_set_catalog", createUnboundedVarcharType())
+            .column("character_set_schema", createUnboundedVarcharType())
+            .column("character_set_name", createUnboundedVarcharType())
             .build());
 
     public static final String INFORMATION_SCHEMA = "information_schema";

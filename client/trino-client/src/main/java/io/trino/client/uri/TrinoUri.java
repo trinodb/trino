@@ -50,6 +50,7 @@ import static io.trino.client.uri.ConnectionProperties.ASSUME_NULL_CATALOG_MEANS
 import static io.trino.client.uri.ConnectionProperties.CATALOG;
 import static io.trino.client.uri.ConnectionProperties.CLIENT_INFO;
 import static io.trino.client.uri.ConnectionProperties.CLIENT_TAGS;
+import static io.trino.client.uri.ConnectionProperties.COLLATION;
 import static io.trino.client.uri.ConnectionProperties.DISABLE_COMPRESSION;
 import static io.trino.client.uri.ConnectionProperties.DISALLOW_LOCAL_REDIRECT;
 import static io.trino.client.uri.ConnectionProperties.DNS_RESOLVER;
@@ -263,6 +264,11 @@ public class TrinoUri
     public Optional<List<String>> getPath()
     {
         return resolveOptional(SQL_PATH);
+    }
+
+    public Optional<String> getCollation()
+    {
+        return resolveOptional(COLLATION);
     }
 
     public Optional<HostAndPort> getSocksProxy()
@@ -552,6 +558,7 @@ public class TrinoUri
                 .server(getHttpUri())
                 .user(getUser())
                 .path(getPath().orElse(ImmutableList.of()))
+                .collation(getCollation())
                 .clientRequestTimeout(getTimeout())
                 .sessionUser(getSessionUser())
                 .clientTags(getClientTags().orElse(ImmutableSet.of()))
@@ -1125,6 +1132,11 @@ public class TrinoUri
         public Builder setPath(List<String> path)
         {
             return setProperty(SQL_PATH, requireNonNull(path, "path is null"));
+        }
+
+        public Builder setCollation(String collation)
+        {
+            return setProperty(COLLATION, requireNonNull(collation, "collation is null"));
         }
 
         public Builder setValidateConnection(boolean value)

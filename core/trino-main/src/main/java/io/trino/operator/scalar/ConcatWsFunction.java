@@ -21,6 +21,7 @@ import io.trino.metadata.SqlScalarFunction;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.function.BoundSignature;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.FunctionDependencies;
 import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.InvocationConvention;
@@ -36,6 +37,7 @@ import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTE
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BOXED_NULLABLE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
+import static io.trino.spi.type.TypeTemplates.collatedVarchar;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.util.Reflection.methodHandle;
 import static java.lang.Math.addExact;
@@ -62,8 +64,9 @@ public final class ConcatWsFunction
     {
         private ConcatArrayWs() {}
 
-        @SqlType("varchar")
-        public static Slice concatWsArray(@SqlType("varchar") Slice separator, @SqlType("array(varchar)") Block elements)
+        @SqlType("varchar COLLATE c")
+        @CollationParameters("c")
+        public static Slice concatWsArray(@SqlType("varchar COLLATE c") Slice separator, @SqlType("array(varchar COLLATE c)") Block elements)
         {
             return concatWs(
                     separator,
@@ -91,9 +94,10 @@ public final class ConcatWsFunction
     {
         super(FunctionMetadata.scalarBuilder("concat_ws")
                 .signature(Signature.builder()
-                        .returnType(VARCHAR)
-                        .argumentType(VARCHAR)
-                        .argumentType(VARCHAR)
+                        .collationVariable("c")
+                        .returnType(collatedVarchar("c"))
+                        .argumentType(collatedVarchar("c"))
+                        .argumentType(collatedVarchar("c"))
                         .variableArity()
                         .build())
                 .argumentNullability(false, true)

@@ -15,6 +15,7 @@ package io.trino.operator.scalar.timestamptz;
 
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
@@ -40,9 +41,10 @@ public final class DateAdd
 
     @LiteralParameters({"x", "p"})
     @SqlType("timestamp(p) with time zone")
+    @CollationParameters("c")
     public static long add(
             @LiteralParameter("p") long precision,
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType(StandardTypes.BIGINT) long value,
             @SqlType("timestamp(p) with time zone") long packedEpochMillis)
     {
@@ -61,8 +63,9 @@ public final class DateAdd
 
     @LiteralParameters({"x", "p"})
     @SqlType("timestamp(p) with time zone")
+    @CollationParameters("c")
     public static LongTimestampWithTimeZone add(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType(StandardTypes.BIGINT) long value,
             @SqlType("timestamp(p) with time zone") LongTimestampWithTimeZone timestamp)
     {

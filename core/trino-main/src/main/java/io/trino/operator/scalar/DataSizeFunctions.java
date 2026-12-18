@@ -15,6 +15,7 @@ package io.trino.operator.scalar;
 
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
@@ -38,7 +39,8 @@ public final class DataSizeFunctions
     @ScalarFunction(value = "parse_data_size", alias = "parse_presto_data_size")
     @LiteralParameters("x")
     @SqlType("decimal(38,0)")
-    public static Int128 parsePrestoDataSize(@SqlType("varchar(x)") Slice input)
+    @CollationParameters("c")
+    public static Int128 parsePrestoDataSize(@SqlType("varchar(x) COLLATE c") Slice input)
     {
         String dataSize = input.toStringUtf8();
 

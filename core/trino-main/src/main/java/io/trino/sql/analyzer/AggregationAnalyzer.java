@@ -30,6 +30,8 @@ import io.trino.sql.tree.AtLocal;
 import io.trino.sql.tree.AtTimeZone;
 import io.trino.sql.tree.Cast;
 import io.trino.sql.tree.CoalesceExpression;
+import io.trino.sql.tree.CollateExpression;
+import io.trino.sql.tree.CollationFor;
 import io.trino.sql.tree.CurrentCatalog;
 import io.trino.sql.tree.CurrentDate;
 import io.trino.sql.tree.CurrentPath;
@@ -100,6 +102,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -206,19 +209,32 @@ class AggregationAnalyzer
         // Copying this map may lead to quadratic time complexity
         this.columnReferences = analysis.getColumnReferenceFields();
 
-        this.groupingFields = groupByExpressions.stream()
+        Set<FieldId> columnGroupingFields = groupByExpressions.stream()
                 .map(NodeRef::of)
                 .filter(columnReferences::containsKey)
                 .map(columnReferences::get)
                 .map(ResolvedField::getFieldId)
                 .collect(toImmutableSet());
 
-        this.groupingFields.forEach(fieldId -> {
+        columnGroupingFields.forEach(fieldId -> {
             checkState(isFieldFromScope(fieldId, sourceScope),
                     "Grouping field %s should originate from %s",
                     fieldId,
                     sourceScope.getRelationType());
         });
+
+        // a column grouped under a collation, as in GROUP BY x COLLATE c, is a grouping column too
+        // (ISO/IEC 9075-2 7.13 SR 1), and a reference to it denotes a value of its group
+        this.groupingFields = Stream.concat(
+                        columnGroupingFields.stream(),
+                        groupByExpressions.stream()
+                                .filter(CollateExpression.class::isInstance)
+                                .map(expression -> NodeRef.of(((CollateExpression) expression).getValue()))
+                                .filter(columnReferences::containsKey)
+                                .map(columnReferences::get)
+                                .map(ResolvedField::getFieldId)
+                                .filter(fieldId -> isFieldFromScope(fieldId, sourceScope)))
+                .collect(toImmutableSet());
     }
 
     private void analyze(Expression expression)
@@ -246,6 +262,8 @@ class AggregationAnalyzer
                 case AtTimeZone node -> process(node.getValue(), context);
                 case Cast node -> process(node.getExpression(), context);
                 case CoalesceExpression node -> node.getOperands().stream().allMatch(expression -> process(expression, context));
+                case CollateExpression node -> process(node.getValue(), context);
+                case CollationFor node -> process(node.getValue(), context);
                 case CurrentCatalog _,
                      CurrentDate _,
                      CurrentPath _,

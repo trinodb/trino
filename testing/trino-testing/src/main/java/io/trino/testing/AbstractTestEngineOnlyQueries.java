@@ -5585,6 +5585,7 @@ public abstract class AbstractTestEngineOnlyQueries
                 getSession().getCatalog(),
                 getSession().getSchema(),
                 getSession().getPath(),
+                getSession().getCollation(),
                 getSession().getTraceToken(),
                 getSession().getTimeZoneKey(),
                 getSession().getLocale(),
@@ -5723,7 +5724,7 @@ public abstract class AbstractTestEngineOnlyQueries
     public void testShowInformationSchemaTables()
     {
         assertThat(computeActual("SHOW TABLES FROM information_schema").getOnlyColumnAsSet())
-                .isEqualTo(Set.of("applicable_roles", "columns", "enabled_roles", "roles", "schemata", "table_privileges", "tables", "views"));
+                .isEqualTo(Set.of("applicable_roles", "character_sets", "collation_character_set_applicability", "collations", "columns", "enabled_roles", "roles", "schemata", "table_privileges", "tables", "views"));
     }
 
     @Test
@@ -6590,7 +6591,7 @@ public abstract class AbstractTestEngineOnlyQueries
                 .describedAs("Expected function names " + functions + " to contain 'split_part'")
                 .isTrue();
         assertThat(functions.get("split_part").asList().get(0).getField(1)).isEqualTo("varchar(x)");
-        assertThat(functions.get("split_part").asList().get(0).getField(2)).isEqualTo("varchar(x), varchar(y), bigint");
+        assertThat(functions.get("split_part").asList().get(0).getField(2)).isEqualTo("varchar(x) COLLATE c, varchar(y) COLLATE c, bigint");
         assertThat(functions.get("split_part").asList().get(0).getField(3)).isEqualTo("scalar");
 
         assertThat(functions.containsKey("like"))

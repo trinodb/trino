@@ -16,13 +16,13 @@ package io.trino.operator.scalar.timestamp;
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimestamp;
-import io.trino.spi.type.StandardTypes;
 import org.joda.time.chrono.ISOChronology;
 import org.joda.time.format.DateTimeFormat;
 
@@ -38,8 +38,9 @@ public final class FormatDateTime
     private FormatDateTime() {}
 
     @LiteralParameters({"x", "p"})
-    @SqlType(StandardTypes.VARCHAR)
-    public static Slice format(ConnectorSession session, @SqlType("timestamp(p)") long timestamp, @SqlType("varchar(x)") Slice formatString)
+    @SqlType("varchar COLLATE c")
+    @CollationParameters("c")
+    public static Slice format(ConnectorSession session, @SqlType("timestamp(p)") long timestamp, @SqlType("varchar(x) COLLATE c") Slice formatString)
     {
         // TODO: currently, date formatting only supports up to millis, so we round to that unit
         timestamp = roundDiv(timestamp, MICROSECONDS_PER_MILLISECOND);
@@ -62,8 +63,9 @@ public final class FormatDateTime
     }
 
     @LiteralParameters({"x", "p"})
-    @SqlType(StandardTypes.VARCHAR)
-    public static Slice formatDatetime(@LiteralParameter("p") long precision, ConnectorSession session, @SqlType("timestamp(p)") LongTimestamp timestamp, @SqlType("varchar(x)") Slice formatString)
+    @SqlType("varchar COLLATE c")
+    @CollationParameters("c")
+    public static Slice formatDatetime(@LiteralParameter("p") long precision, ConnectorSession session, @SqlType("timestamp(p)") LongTimestamp timestamp, @SqlType("varchar(x) COLLATE c") Slice formatString)
     {
         // Currently, date formatting only supports up to millis, so anything in the microsecond fraction is irrelevant
         return format(session, timestamp.getEpochMicros(), formatString);

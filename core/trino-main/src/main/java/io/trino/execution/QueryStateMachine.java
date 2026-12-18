@@ -168,6 +168,8 @@ public class QueryStateMachine
 
     private final AtomicReference<String> setAuthorizationUser = new AtomicReference<>();
     private final AtomicBoolean resetAuthorizationUser = new AtomicBoolean();
+    private final AtomicReference<String> setCollation = new AtomicReference<>();
+    private final AtomicBoolean resetCollation = new AtomicBoolean();
     private final Set<SelectedRole> setOriginalRoles = ConcurrentHashMap.newKeySet();
 
     private final Map<String, String> setSessionProperties = new ConcurrentHashMap<>();
@@ -614,6 +616,8 @@ public class QueryStateMachine
                 Optional.ofNullable(setPath.get()),
                 Optional.ofNullable(setAuthorizationUser.get()),
                 resetAuthorizationUser.get(),
+                Optional.ofNullable(setCollation.get()),
+                resetCollation.get(),
                 setOriginalRoles,
                 setSessionProperties,
                 resetSessionProperties,
@@ -708,6 +712,8 @@ public class QueryStateMachine
                 Optional.ofNullable(setPath.get()),
                 Optional.ofNullable(setAuthorizationUser.get()),
                 resetAuthorizationUser.get(),
+                Optional.ofNullable(setCollation.get()),
+                resetCollation.get(),
                 setOriginalRoles,
                 setSessionProperties,
                 resetSessionProperties,
@@ -1144,6 +1150,29 @@ public class QueryStateMachine
         resetAuthorizationUser.set(true);
     }
 
+    /// Sets the SQL-session collation the client carries, by its name.
+    public void setSetCollation(String collation)
+    {
+        checkState(!resetCollation.get(), "Cannot set and reset the collation in the same request");
+        setCollation.set(requireNonNull(collation, "collation is null"));
+    }
+
+    public void resetCollation()
+    {
+        checkState(setCollation.get() == null, "Cannot set and reset the collation in the same request");
+        resetCollation.set(true);
+    }
+
+    public Optional<String> getSetCollation()
+    {
+        return Optional.ofNullable(setCollation.get());
+    }
+
+    public boolean isResetCollation()
+    {
+        return resetCollation.get();
+    }
+
     public void addSetOriginalRoles(SelectedRole role)
     {
         setOriginalRoles.add(requireNonNull(role, "role is null"));
@@ -1543,6 +1572,8 @@ public class QueryStateMachine
                 queryInfo.getSetPath(),
                 queryInfo.getSetAuthorizationUser(),
                 queryInfo.isResetAuthorizationUser(),
+                queryInfo.getSetCollation(),
+                queryInfo.isResetCollation(),
                 queryInfo.getSetOriginalRoles(),
                 queryInfo.getSetSessionProperties(),
                 queryInfo.getResetSessionProperties(),

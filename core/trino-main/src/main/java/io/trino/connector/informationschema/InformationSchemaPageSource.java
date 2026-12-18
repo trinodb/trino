@@ -33,7 +33,9 @@ import io.trino.spi.security.AccessDeniedException;
 import io.trino.spi.security.GrantInfo;
 import io.trino.spi.security.RoleGrant;
 import io.trino.spi.security.TrinoPrincipal;
+import io.trino.spi.type.Collation;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.VarcharType;
 
 import java.util.ArrayDeque;
 import java.util.Iterator;
@@ -62,12 +64,17 @@ import static io.trino.metadata.MetadataListing.listTableColumns;
 import static io.trino.metadata.MetadataListing.listTablePrivileges;
 import static io.trino.metadata.MetadataListing.listTables;
 import static io.trino.spi.security.PrincipalType.USER;
+import static io.trino.spi.type.Collation.UCS_BASIC;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static java.util.Objects.requireNonNull;
 
 public class InformationSchemaPageSource
         implements ConnectorPageSource
 {
+    // the SQL name of the character set of character strings
+    private static final String CHARACTER_SET = "UTF8";
+
     private final Session session;
     private final Metadata metadata;
     private final AccessControl accessControl;
@@ -221,11 +228,24 @@ public class InformationSchemaPageSource
                 case ROLES -> addRolesRecords();
                 case APPLICABLE_ROLES -> addApplicableRolesRecords();
                 case ENABLED_ROLES -> addEnabledRolesRecords();
+                case COLLATIONS -> addCollationsRecords();
+                case CHARACTER_SETS -> addCharacterSetsRecords();
+                case COLLATION_CHARACTER_SET_APPLICABILITY -> addCollationCharacterSetApplicabilityRecords();
             }
         }
         if (!prefixIterator.get().hasNext() || isLimitExhausted()) {
             flushPageBuilder();
         }
+    }
+
+    // The collation of a character string column, including the default collation, or null for
+    // other types; collations are not schema objects, so their catalog and schema are null
+    private static String collationName(Type type)
+    {
+        if (type instanceof VarcharType varcharType) {
+            return varcharType.getCollation().name();
+        }
+        return null;
     }
 
     private void addColumnsRecords(QualifiedTablePrefix prefix)
@@ -247,6 +267,9 @@ public class InformationSchemaPageSource
                         column.getDefaultValue().orElse(null),
                         column.isNullable() ? "YES" : "NO",
                         column.getType().getDisplayName(),
+                        null,
+                        null,
+                        collationName(column.getType()),
                         column.getComment().orElse(null),
                         column.getExtraInfo().orElse(null),
                         column.getComment().orElse(null));
@@ -367,6 +390,33 @@ public class InformationSchemaPageSource
                     grant.getGrantee().getType().toString(),
                     grant.getRoleName(),
                     grant.isGrantable() ? "YES" : "NO");
+            if (isLimitExhausted()) {
+                return;
+            }
+        }
+    }
+
+    // Collations and the character set are not schema objects, so their catalog and schema are null
+    private void addCollationsRecords()
+    {
+        for (String name : collationRegistry().collationNames()) {
+            addRecord(null, null, name, collationRegistry().isPadSpace(Collation.of(name)) ? "PAD SPACE" : "NO PAD");
+            if (isLimitExhausted()) {
+                return;
+            }
+        }
+    }
+
+    // Character strings have one character set: Unicode, encoded as UTF-8
+    private void addCharacterSetsRecords()
+    {
+        addRecord(null, null, CHARACTER_SET, "UCS", CHARACTER_SET, null, null, UCS_BASIC.name());
+    }
+
+    private void addCollationCharacterSetApplicabilityRecords()
+    {
+        for (String name : collationRegistry().collationNames()) {
+            addRecord(null, null, name, null, null, CHARACTER_SET);
             if (isLimitExhausted()) {
                 return;
             }

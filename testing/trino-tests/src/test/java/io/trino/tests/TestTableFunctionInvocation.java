@@ -16,6 +16,7 @@ package io.trino.tests;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import io.trino.Session;
 import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.MockConnectorPlugin;
 import io.trino.connector.TestingTableFunctions;
@@ -35,9 +36,12 @@ import java.util.Optional;
 
 import static io.trino.connector.MockConnector.MockConnectorSplit.MOCK_CONNECTOR_SPLIT;
 import static io.trino.connector.TestingTableFunctions.ConstantFunction.getConstantFunctionSplitSource;
+import static io.trino.spi.StandardErrorCode.COLLATION_MISMATCH;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.testing.TestingAccessControlManager.TestingPrivilegeType.SELECT_COLUMN;
 import static io.trino.testing.TestingAccessControlManager.privilege;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestTableFunctionInvocation
@@ -337,6 +341,63 @@ public class TestTableFunctionInvocation
     }
 
     @Test
+    public void testCollatedPartitioning()
+    {
+        // strings equal under the partitioning key's collation form one partition, and each row
+        // keeps its own spelling in the columns passed through
+        assertThat(query(
+                """
+                SELECT count(*)
+                FROM TABLE(system.test_inputs_function(
+                               input_1 => TABLE(VALUES 1),
+                               input_2 => TABLE(VALUES 'A' COLLATE unicode_ci, 'a' COLLATE unicode_ci) t2(x2) PARTITION BY x2,
+                               input_3 => TABLE(VALUES 6) t3(x3) PARTITION BY x3,
+                               input_4 => TABLE(VALUES 8)))
+                """))
+                .matches("VALUES BIGINT '1'");
+        assertThat(query(
+                """
+                SELECT count(*)
+                FROM TABLE(system.test_inputs_function(
+                               input_1 => TABLE(VALUES 1),
+                               input_2 => TABLE(VALUES 'A', 'a') t2(x2) PARTITION BY x2,
+                               input_3 => TABLE(VALUES 6) t3(x3) PARTITION BY x3,
+                               input_4 => TABLE(VALUES 8)))
+                """))
+                .matches("VALUES BIGINT '2'");
+        assertThat(query("SELECT payload FROM TABLE(system.identity_pass_through_function(input => TABLE(VALUES ('A' COLLATE unicode_ci, 'A'), ('a' COLLATE unicode_ci, 'a')) t(k, payload) PARTITION BY k))"))
+                .matches("VALUES 'A', 'a'");
+
+        // copartitioned inputs match under the collation, and null keys match each other
+        assertThat(query(
+                """
+                SELECT count(*)
+                FROM TABLE(system.test_inputs_function(
+                               input_1 => TABLE(VALUES 1),
+                               input_2 => TABLE(VALUES 'A' COLLATE unicode_ci, NULL) t2(x2) PARTITION BY x2,
+                               input_3 => TABLE(VALUES 6) t3(x3),
+                               input_4 => TABLE(VALUES 'a' COLLATE unicode_ci, NULL) t4(x4) PARTITION BY x4
+                               COPARTITION (t2, t4)))
+                """))
+                .matches("VALUES BIGINT '2'");
+        assertThat(query(
+                """
+                SELECT count(*)
+                FROM TABLE(system.test_inputs_function(
+                               input_1 => TABLE(VALUES 1),
+                               input_2 => TABLE(VALUES 'A', NULL) t2(x2) PARTITION BY x2,
+                               input_3 => TABLE(VALUES 6) t3(x3),
+                               input_4 => TABLE(VALUES 'a', NULL) t4(x4) PARTITION BY x4
+                               COPARTITION (t2, t4)))
+                """))
+                .matches("VALUES BIGINT '3'");
+
+        // a partitioning key without a collation is an error
+        assertThat(query("SELECT * FROM TABLE(system.identity_pass_through_function(input => TABLE(SELECT CASE WHEN true THEN u ELSE ci END k FROM (VALUES ('a' COLLATE unicode, 'b' COLLATE unicode_ci)) v(u, ci)) t PARTITION BY k))"))
+                .failure().hasErrorCode(COLLATION_MISMATCH);
+    }
+
+    @Test
     public void testInputPartitioning()
     {
         // table function test_inputs_function has four table arguments. input_1 has row semantics. input_2, input_3 and input_4 have set semantics.
@@ -478,6 +539,45 @@ public class TestTableFunctionInvocation
                                input_4 => TABLE(VALUES 4, 5) t4(x4) PARTITION BY x4))
                 """))
                 .returnsEmptyResult();
+    }
+
+    @Test
+    public void testSessionCollationPartitioning()
+    {
+        // a table argument is partitioned under its columns' own collations, which COLLATE cannot
+        // change for a column reference, so a SQL-session collation that would compare them
+        // otherwise is not supported
+        Session ci = Session.builder(getSession())
+                .setCollation(Optional.of(collationRegistry().parseCollation("unicode_ci")))
+                .build();
+        assertThat(query(ci, "SELECT payload FROM TABLE(system.identity_pass_through_function(input => TABLE(VALUES ('A', 'A')) t(k, payload) PARTITION BY k))"))
+                .failure().hasErrorCode(NOT_SUPPORTED).hasMessageContaining("differs from the column's collation");
+        Session basic = Session.builder(getSession())
+                .setCollation(Optional.of(collationRegistry().parseCollation("ucs_basic")))
+                .build();
+        assertThat(query(basic, "SELECT payload FROM TABLE(system.identity_pass_through_function(input => TABLE(VALUES ('A', 'A')) t(k, payload) PARTITION BY k))"))
+                .matches("VALUES 'A'");
+        // a collated column under another session collation, even the default one, would be
+        // partitioned under its own, so it is not supported either
+        assertThat(query(basic, "SELECT payload FROM TABLE(system.identity_pass_through_function(input => TABLE(VALUES ('A' COLLATE unicode_ci, 'A')) t(k, payload) PARTITION BY k))"))
+                .failure().hasErrorCode(NOT_SUPPORTED).hasMessageContaining("differs from the column's collation");
+        assertThat(query(basic, "SELECT payload FROM TABLE(system.identity_pass_through_function(input => TABLE(VALUES ('A' COLLATE unicode_ci, 'A')) t(k, payload) ORDER BY k))"))
+                .failure().hasErrorCode(NOT_SUPPORTED);
+        // and a session collation that agrees with the column's is
+        assertThat(query(ci, "SELECT payload FROM TABLE(system.identity_pass_through_function(input => TABLE(VALUES ('A' COLLATE unicode_ci, 'A'), ('a' COLLATE unicode_ci, 'a')) t(k, payload) PARTITION BY k))"))
+                .matches("VALUES 'A', 'a'");
+        // copartitioned columns need one collation
+        assertThat(query(
+                """
+                SELECT count(*)
+                FROM TABLE(system.test_inputs_function(
+                               input_1 => TABLE(VALUES 1),
+                               input_2 => TABLE(VALUES 'A' COLLATE unicode_ci) t2(x2) PARTITION BY x2,
+                               input_3 => TABLE(VALUES 6) t3(x3),
+                               input_4 => TABLE(VALUES 'a' COLLATE unicode) t4(x4) PARTITION BY x4
+                               COPARTITION (t2, t4)))
+                """))
+                .failure().hasErrorCode(NOT_SUPPORTED);
     }
 
     @Test

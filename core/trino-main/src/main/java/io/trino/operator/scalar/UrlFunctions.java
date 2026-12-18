@@ -19,6 +19,7 @@ import com.google.common.net.UrlEscapers;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Constraint;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
@@ -49,8 +50,9 @@ public final class UrlFunctions
     @Description("Extract protocol from url")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice urlExtractProtocol(@SqlType("varchar(x)") Slice url)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice urlExtractProtocol(@SqlType("varchar(x) COLLATE c") Slice url)
     {
         URI uri = parseUrl(url);
         return (uri == null) ? null : slice(uri.getScheme());
@@ -60,8 +62,9 @@ public final class UrlFunctions
     @Description("Extract host from url")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice urlExtractHost(@SqlType("varchar(x)") Slice url)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice urlExtractHost(@SqlType("varchar(x) COLLATE c") Slice url)
     {
         URI uri = parseUrl(url);
         return (uri == null) ? null : slice(uri.getHost());
@@ -72,7 +75,8 @@ public final class UrlFunctions
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
     @SqlType(StandardTypes.BIGINT)
-    public static Long urlExtractPort(@SqlType("varchar(x)") Slice url)
+    @CollationParameters("c")
+    public static Long urlExtractPort(@SqlType("varchar(x) COLLATE c") Slice url)
     {
         URI uri = parseUrl(url);
         if ((uri == null) || (uri.getPort() < 0)) {
@@ -85,8 +89,9 @@ public final class UrlFunctions
     @Description("Extract part from url")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice urlExtractPath(@SqlType("varchar(x)") Slice url)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice urlExtractPath(@SqlType("varchar(x) COLLATE c") Slice url)
     {
         URI uri = parseUrl(url);
         return (uri == null) ? null : slice(uri.getPath());
@@ -96,8 +101,9 @@ public final class UrlFunctions
     @Description("Extract query from url")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice urlExtractQuery(@SqlType("varchar(x)") Slice url)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice urlExtractQuery(@SqlType("varchar(x) COLLATE c") Slice url)
     {
         URI uri = parseUrl(url);
         return (uri == null) ? null : slice(uri.getQuery());
@@ -107,8 +113,9 @@ public final class UrlFunctions
     @Description("Extract fragment from url")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice urlExtractFragment(@SqlType("varchar(x)") Slice url)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice urlExtractFragment(@SqlType("varchar(x) COLLATE c") Slice url)
     {
         URI uri = parseUrl(url);
         return (uri == null) ? null : slice(uri.getFragment());
@@ -119,7 +126,8 @@ public final class UrlFunctions
     @ScalarFunction
     @LiteralParameters({"x", "y"})
     @SqlType("varchar(x)")
-    public static Slice urlExtractParameter(@SqlType("varchar(x)") Slice url, @SqlType("varchar(y)") Slice parameterName)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice urlExtractParameter(@SqlType("varchar(x) COLLATE c") Slice url, @SqlType("varchar(y) COLLATE c") Slice parameterName)
     {
         URI uri = parseUrl(url);
         if ((uri == null) || (uri.getRawQuery() == null)) {
@@ -148,8 +156,9 @@ public final class UrlFunctions
     @ScalarFunction
     @LiteralParameters({"x", "y"})
     @Constraint(variable = "y", expression = "min(2147483647, x * 12)")
-    @SqlType("varchar(y)")
-    public static Slice urlEncode(@SqlType("varchar(x)") Slice value)
+    @SqlType("varchar(y) COLLATE c")
+    @CollationParameters("c")
+    public static Slice urlEncode(@SqlType("varchar(x) COLLATE c") Slice value)
     {
         Escaper escaper = UrlEscapers.urlFormParameterEscaper();
         return slice(escaper.escape(value.toStringUtf8()));
@@ -158,8 +167,9 @@ public final class UrlFunctions
     @Description("Unescape a URL-encoded string")
     @ScalarFunction
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice urlDecode(@SqlType("varchar(x)") Slice value)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice urlDecode(@SqlType("varchar(x) COLLATE c") Slice value)
     {
         return decodeUrl(value.toStringUtf8());
     }

@@ -13,6 +13,7 @@
  */
 package io.trino.server;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -29,6 +30,7 @@ import jakarta.ws.rs.core.MultivaluedMap;
 import org.assertj.core.api.AbstractThrowableAssert;
 import org.junit.jupiter.api.Test;
 
+import java.net.URLEncoder;
 import java.util.Optional;
 
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
@@ -37,6 +39,7 @@ import static io.trino.SystemSessionProperties.QUERY_MAX_MEMORY;
 import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
 import static io.trino.client.ProtocolHeaders.createProtocolHeaders;
 import static io.trino.metadata.TestingMetadataManager.createTestingMetadataManager;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -175,6 +178,46 @@ public class TestHttpRequestSessionContextFactory
 
         assertInvalidSession(protocolHeaders, headers)
                 .hasMessageMatching("Invalid " + protocolHeaders.requestPreparedStatement() + " header: line 1:1: mismatched input 'abcdefg'. Expecting: .*");
+    }
+
+    @Test
+    public void testCollationHeader()
+    {
+        MultivaluedMap<String, String> headers = new GuavaMultivaluedMap<>(ImmutableListMultimap.<String, String>builder()
+                .put(TRINO_HEADERS.requestUser(), "testUser")
+                .put(TRINO_HEADERS.requestCollation(), "unicode_ci_pad")
+                .build());
+        SessionContext context = sessionContextFactory(TRINO_HEADERS).createSessionContext(headers, Optional.of("testRemote"), Optional.empty());
+        assertThat(context.getCollation()).contains("unicode_ci_pad");
+
+        MultivaluedMap<String, String> invalid = new GuavaMultivaluedMap<>(ImmutableListMultimap.<String, String>builder()
+                .put(TRINO_HEADERS.requestUser(), "testUser")
+                .put(TRINO_HEADERS.requestCollation(), "no_such_collation")
+                .build());
+        assertInvalidSession(TRINO_HEADERS, invalid)
+                .hasMessageStartingWith("Invalid " + TRINO_HEADERS.requestCollation() + " header: ");
+    }
+
+    @Test
+    public void testPreparedStatementCollationHeader()
+    {
+        // a statement prepared under a SQL-session collation carries it
+        MultivaluedMap<String, String> headers = new GuavaMultivaluedMap<>(ImmutableListMultimap.<String, String>builder()
+                .put(TRINO_HEADERS.requestUser(), "testUser")
+                .put(TRINO_HEADERS.requestPreparedStatement(), "query1=" + URLEncoder.encode("$collation=unicode_ci;select 1", UTF_8))
+                .build());
+        SessionContext context = sessionContextFactory(TRINO_HEADERS).createSessionContext(headers, Optional.of("testRemote"), Optional.empty());
+        assertThat(context.getPreparedStatements()).isEqualTo(ImmutableMap.of("query1", "$collation=unicode_ci;select 1"));
+
+        // a malformed envelope, or one naming no collation, is a bad request
+        for (String stored : ImmutableList.of("$collation=unicode_ci", "$collation=no_such_collation;select 1")) {
+            MultivaluedMap<String, String> invalid = new GuavaMultivaluedMap<>(ImmutableListMultimap.<String, String>builder()
+                    .put(TRINO_HEADERS.requestUser(), "testUser")
+                    .put(TRINO_HEADERS.requestPreparedStatement(), "query1=" + URLEncoder.encode(stored, UTF_8))
+                    .build());
+            assertInvalidSession(TRINO_HEADERS, invalid)
+                    .hasMessageStartingWith("Invalid " + TRINO_HEADERS.requestPreparedStatement() + " header: ");
+        }
     }
 
     @Test

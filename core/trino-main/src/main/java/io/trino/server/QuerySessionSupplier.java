@@ -35,6 +35,7 @@ import java.util.Optional;
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.SystemSessionProperties.TIME_ZONE_ID;
 import static io.trino.server.HttpRequestSessionContextFactory.addEnabledRoles;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static java.util.Objects.requireNonNull;
 
 @ThreadSafe
@@ -103,6 +104,7 @@ public class QuerySessionSupplier
                 .setIdentity(identity)
                 .setOriginalIdentity(originalIdentity)
                 .setPath(path)
+                .setCollation(context.getCollation().map(collationRegistry()::parseCollation))
                 .setSource(context.getSource())
                 .setRemoteUserAddress(context.getRemoteUserAddress())
                 .setUserAgent(context.getUserAgent())

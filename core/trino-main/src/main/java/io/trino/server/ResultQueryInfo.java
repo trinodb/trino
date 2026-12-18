@@ -63,6 +63,10 @@ public record ResultQueryInfo(
         @JsonProperty
         boolean resetAuthorizationUser,
         @JsonProperty
+        Optional<String> setCollation,
+        @JsonProperty
+        boolean resetCollation,
+        @JsonProperty
         Set<SelectedRole> setOriginalRoles,
         @JsonProperty
         Map<String, String> setSessionProperties,
@@ -97,6 +101,8 @@ public record ResultQueryInfo(
             @JsonProperty("setPath") Optional<String> setPath,
             @JsonProperty("setAuthorizationUser") Optional<String> setAuthorizationUser,
             @JsonProperty("resetAuthorizationUser") boolean resetAuthorizationUser,
+            @JsonProperty("setCollation") Optional<String> setCollation,
+            @JsonProperty("resetCollation") boolean resetCollation,
             @JsonProperty("setOriginalRoles") Set<SelectedRole> setOriginalRoles,
             @JsonProperty("setSessionProperties") Map<String, String> setSessionProperties,
             @JsonProperty("resetSessionProperties") Set<String> resetSessionProperties,
@@ -121,6 +127,8 @@ public record ResultQueryInfo(
         this.setPath = requireNonNull(setPath, "setPath is null");
         this.setAuthorizationUser = requireNonNull(setAuthorizationUser, "setAuthorizationUser is null");
         this.resetAuthorizationUser = resetAuthorizationUser;
+        this.setCollation = requireNonNull(setCollation, "setCollation is null");
+        this.resetCollation = resetCollation;
         this.setOriginalRoles = requireNonNull(setOriginalRoles, "setOriginalRoles is null");
         this.setSessionProperties = requireNonNull(setSessionProperties, "setSessionProperties is null");
         this.resetSessionProperties = requireNonNull(resetSessionProperties, "resetSessionProperties is null");
@@ -148,6 +156,8 @@ public record ResultQueryInfo(
                 queryInfo.getSetPath(),
                 queryInfo.getSetAuthorizationUser(),
                 queryInfo.isResetAuthorizationUser(),
+                queryInfo.getSetCollation(),
+                queryInfo.isResetCollation(),
                 queryInfo.getSetOriginalRoles(),
                 queryInfo.getSetSessionProperties(),
                 queryInfo.getResetSessionProperties(),

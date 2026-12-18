@@ -26,6 +26,7 @@ import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Constraint;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
@@ -53,7 +54,8 @@ public final class JoniRegexpFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType(StandardTypes.BOOLEAN)
-    public static boolean regexpLike(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static boolean regexpLike(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
     {
         Matcher matcher = matcher(source, pattern);
         return search(matcher, source, 0) != -1;
@@ -94,7 +96,8 @@ public final class JoniRegexpFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType("varchar(x)")
-    public static Slice regexpReplace(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice regexpReplace(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
     {
         return regexpReplace(source, pattern, Slices.EMPTY_SLICE);
     }
@@ -109,7 +112,8 @@ public final class JoniRegexpFunctions
     // to get the formula: x + max(x * y / 2, y) * (x + 1)
     @Constraint(variable = "z", expression = "min(2147483647, x + max(x * y / 2, y) * (x + 1))")
     @SqlType("varchar(z)")
-    public static Slice regexpReplace(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern, @SqlType("varchar(y)") Slice replacement)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice regexpReplace(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern, @SqlType("varchar(y)") Slice replacement)
     {
         Matcher matcher = matcher(source, pattern);
         SliceOutput sliceOutput = new DynamicSliceOutput(source.length() + replacement.length() * 5);
@@ -215,7 +219,8 @@ public final class JoniRegexpFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType("array(varchar(x))")
-    public static Block regexpExtractAll(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Block regexpExtractAll(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
     {
         return regexpExtractAll(source, pattern, 0);
     }
@@ -224,7 +229,8 @@ public final class JoniRegexpFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType("array(varchar(x))")
-    public static Block regexpExtractAll(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern, @SqlType(StandardTypes.BIGINT) long groupIndex)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Block regexpExtractAll(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern, @SqlType(StandardTypes.BIGINT) long groupIndex)
     {
         Matcher matcher = matcher(source, pattern);
         validateGroup(groupIndex, matcher.getEagerRegion());
@@ -256,7 +262,8 @@ public final class JoniRegexpFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType("varchar(x)")
-    public static Slice regexpExtract(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice regexpExtract(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
     {
         return regexpExtract(source, pattern, 0);
     }
@@ -266,7 +273,8 @@ public final class JoniRegexpFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType("varchar(x)")
-    public static Slice regexpExtract(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern, @SqlType(StandardTypes.BIGINT) long groupIndex)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Slice regexpExtract(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern, @SqlType(StandardTypes.BIGINT) long groupIndex)
     {
         Matcher matcher = matcher(source, pattern);
         validateGroup(groupIndex, matcher.getEagerRegion());
@@ -290,7 +298,8 @@ public final class JoniRegexpFunctions
     @LiteralParameters("x")
     @Description("Returns array of strings split by pattern")
     @SqlType("array(varchar(x))")
-    public static Block regexpSplit(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Block regexpSplit(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
     {
         Matcher matcher = matcher(source, pattern);
         BlockBuilder blockBuilder = VARCHAR.createBlockBuilder(null, 32);
@@ -325,7 +334,8 @@ public final class JoniRegexpFunctions
     @Description("Returns the index of the matched substring")
     @LiteralParameters("x")
     @SqlType(StandardTypes.INTEGER)
-    public static long regexpPosition(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static long regexpPosition(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
     {
         return regexpPosition(source, pattern, 1);
     }
@@ -334,8 +344,9 @@ public final class JoniRegexpFunctions
     @Description("Returns the index of the matched substring starting from the specified position")
     @LiteralParameters("x")
     @SqlType(StandardTypes.INTEGER)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
     public static long regexpPosition(
-            @SqlType("varchar(x)") Slice source,
+            @SqlType("varchar(x) COLLATE c") Slice source,
             @SqlType(JoniRegexpType.NAME) JoniRegexp pattern,
             @SqlType(StandardTypes.INTEGER) long start)
     {
@@ -346,8 +357,9 @@ public final class JoniRegexpFunctions
     @Description("Returns the index of the n-th matched substring starting from the specified position")
     @LiteralParameters("x")
     @SqlType(StandardTypes.INTEGER)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
     public static long regexpPosition(
-            @SqlType("varchar(x)") Slice source,
+            @SqlType("varchar(x) COLLATE c") Slice source,
             @SqlType(JoniRegexpType.NAME) JoniRegexp pattern,
             @SqlType(StandardTypes.INTEGER) long start,
             @SqlType(StandardTypes.INTEGER) long occurrence)
@@ -389,7 +401,8 @@ public final class JoniRegexpFunctions
     @Description("Returns the number of times that a pattern occurs in a string")
     @LiteralParameters("x")
     @SqlType(StandardTypes.BIGINT)
-    public static long regexpCount(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static long regexpCount(@SqlType("varchar(x) COLLATE c") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
     {
         Matcher matcher = matcher(source, pattern);
 

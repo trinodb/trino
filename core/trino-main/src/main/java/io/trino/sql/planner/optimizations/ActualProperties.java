@@ -38,8 +38,10 @@ import java.util.Set;
 import java.util.function.Function;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.sql.planner.SystemPartitioningHandle.COORDINATOR_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
+import static io.trino.type.collation.Collations.hasNonDefaultCollation;
 import static io.trino.util.MoreLists.filteredCopy;
 import static java.util.Objects.requireNonNull;
 
@@ -57,6 +59,11 @@ public class ActualProperties
         requireNonNull(global, "globalProperties is null");
         requireNonNull(localProperties, "localProperties is null");
         requireNonNull(constants, "constants is null");
+        // A constant of a collated string is not compared or transferred: NullableValue compares
+        // without collations, and a join key equal to it under its collation can be a different string
+        constants = constants.entrySet().stream()
+                .filter(entry -> !hasNonDefaultCollation(entry.getValue().getType()))
+                .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
 
         this.global = global;
 

@@ -188,6 +188,8 @@ public class TestQueryStateInfo
                 Optional.empty(),
                 Optional.empty(),
                 false,
+                Optional.empty(),
+                false,
                 ImmutableSet.of(),
                 ImmutableMap.of(),
                 ImmutableSet.of(),

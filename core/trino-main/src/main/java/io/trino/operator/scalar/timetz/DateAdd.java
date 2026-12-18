@@ -16,6 +16,7 @@ package io.trino.operator.scalar.timetz;
 import io.airlift.slice.Slice;
 import io.trino.operator.scalar.TimeField;
 import io.trino.operator.scalar.time.TimeOperators;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
@@ -48,9 +49,10 @@ public final class DateAdd
 
     @LiteralParameters({"x", "p"})
     @SqlType("time(p) with time zone")
+    @CollationParameters("c")
     public static long add(
             @LiteralParameter("p") long precision,
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType(StandardTypes.BIGINT) long value,
             @SqlType("time(p) with time zone") long packedTime)
     {
@@ -66,8 +68,9 @@ public final class DateAdd
 
     @LiteralParameters({"x", "p"})
     @SqlType("time(p) with time zone")
+    @CollationParameters("c")
     public static LongTimeWithTimeZone add(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType(StandardTypes.BIGINT) long value,
             @SqlType("time(p) with time zone") LongTimeWithTimeZone time)
     {

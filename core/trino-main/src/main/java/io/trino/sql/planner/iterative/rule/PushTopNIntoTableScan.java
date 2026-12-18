@@ -34,10 +34,12 @@ import java.util.Optional;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.SystemSessionProperties.isAllowPushdownIntoConnectors;
 import static io.trino.matching.Capture.newCapture;
+import static io.trino.sql.planner.ConnectorExpressionTranslator.supportsCollatedOperations;
 import static io.trino.sql.planner.iterative.rule.Rules.deriveTableStatisticsForPushdown;
 import static io.trino.sql.planner.plan.Patterns.source;
 import static io.trino.sql.planner.plan.Patterns.tableScan;
 import static io.trino.sql.planner.plan.Patterns.topN;
+import static io.trino.type.collation.Collations.hasNonDefaultCollation;
 
 public class PushTopNIntoTableScan
         implements Rule<TopNNode>
@@ -75,6 +77,13 @@ public class PushTopNIntoTableScan
     public Result apply(TopNNode topNNode, Captures captures, Context context)
     {
         TableScanNode tableScan = captures.get(TABLE_SCAN);
+
+        if (topNNode.getOrderingScheme().orderBy().stream().anyMatch(symbol -> hasNonDefaultCollation(symbol.type()))
+                && !supportsCollatedOperations(metadata, context.getSession(), tableScan.getTable().catalogHandle())) {
+            // a connector that ignores collations would order by bytes and could discard rows the
+            // collation keeps
+            return Result.empty();
+        }
 
         long topNCount = topNNode.getCount();
         List<SortItem> sortItems = topNNode.getOrderingScheme().toSortItems();

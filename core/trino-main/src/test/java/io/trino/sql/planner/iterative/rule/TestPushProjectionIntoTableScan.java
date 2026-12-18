@@ -15,6 +15,7 @@ package io.trino.sql.planner.iterative.rule;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.MockConnectorTableHandle;
@@ -27,6 +28,7 @@ import io.trino.plugin.tpch.TpchColumnHandle;
 import io.trino.spi.connector.Assignment;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
+import io.trino.spi.connector.ConnectorCapabilities;
 import io.trino.spi.connector.ConnectorPartitioningHandle;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorTableHandle;
@@ -64,18 +66,25 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.operator.scalar.ArrayTransformFunction.ARRAY_TRANSFORM_NAME;
+import static io.trino.spi.connector.ConnectorCapabilities.COLLATED_COLUMNS;
+import static io.trino.spi.connector.ConnectorCapabilities.COLLATED_OPERATIONS;
 import static io.trino.spi.expression.StandardFunctions.ADD_FUNCTION_NAME;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.RowType.field;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.ConnectorExpressionTranslator.translate;
 import static io.trino.sql.planner.ExpressionSymbolInliner.inlineSymbols;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
@@ -86,6 +95,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static java.util.Arrays.asList;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -387,7 +397,71 @@ public class TestPushProjectionIntoTableScan
         }
     }
 
+    @Test
+    public void testCollatedComparisonRequestsItsColumn()
+    {
+        // the engine evaluates a collated comparison, so the connector supplies the column it reads,
+        // while a comparison of plain strings is offered to the connector as a whole
+        Type collated = VARCHAR.withCollation(collationRegistry().getCollation("unicode_ci"));
+        assertThat(projectionsOffered(collated, name -> comparison(EQUAL, name, new Constant(collated, utf8Slice("alice")))))
+                .containsExactly(new Variable("name", collated));
+        assertThat(projectionsOffered(VARCHAR, name -> comparison(EQUAL, name, new Constant(VARCHAR, utf8Slice("alice")))))
+                .singleElement().isInstanceOf(Call.class);
+    }
+
+    @Test
+    public void testFieldsOfCollatedRows()
+    {
+        // selecting the collated field of a row is evaluated by the engine, so only the row is
+        // offered, while a field without a collated string is offered as of any other row
+        Type collatedRow = RowType.from(ImmutableList.of(field("label", VARCHAR.withCollation(collationRegistry().getCollation("unicode_ci"))), field("id", BIGINT)));
+        assertThat(projectionsOffered(collatedRow, row -> new FieldReference(row, 0)))
+                .containsExactly(new Variable("name", collatedRow));
+        assertThat(projectionsOffered(collatedRow, row -> new FieldReference(row, 1)))
+                .singleElement().isInstanceOf(FieldDereference.class);
+        Type plainRow = RowType.from(ImmutableList.of(field("label", VARCHAR), field("id", BIGINT)));
+        assertThat(projectionsOffered(plainRow, row -> new FieldReference(row, 1)))
+                .singleElement().isInstanceOf(FieldDereference.class);
+        // a connector that applies collations is offered the collated field too
+        assertThat(projectionsOffered(collatedRow, row -> new FieldReference(row, 0), ImmutableSet.of(COLLATED_COLUMNS, COLLATED_OPERATIONS)))
+                .singleElement().isInstanceOf(FieldDereference.class);
+    }
+
+    // the expressions the connector receives for a projection of an expression over the column name
+    private List<ConnectorExpression> projectionsOffered(Type columnType, Function<Reference, Expression> projection)
+    {
+        return projectionsOffered(columnType, projection, ImmutableSet.of());
+    }
+
+    private List<ConnectorExpression> projectionsOffered(Type columnType, Function<Reference, Expression> projection, Set<ConnectorCapabilities> capabilities)
+    {
+        AtomicReference<List<ConnectorExpression>> offered = new AtomicReference<>();
+        ColumnHandle columnHandle = new TpchColumnHandle("name", columnType);
+        MockConnectorFactory factory = createMockFactory(ImmutableMap.of("name", columnHandle), Optional.of((session, table, projections, assignments) -> {
+            offered.set(ImmutableList.copyOf(projections));
+            return mockApplyProjection(session, table, projections, assignments);
+        }), capabilities);
+        try (RuleTester ruleTester = RuleTester.builder().withDefaultCatalogConnectorFactory(factory).build()) {
+            ruleTester.assertThat(createRule(ruleTester))
+                    .withSession(MOCK_SESSION)
+                    .on(p -> {
+                        Symbol name = p.symbol("name", columnType);
+                        Expression expression = projection.apply(name.toSymbolReference());
+                        return p.project(
+                                Assignments.of(p.symbol("result", expression.type()), expression),
+                                p.tableScan(ruleTester.getCurrentCatalogTableHandle(TEST_SCHEMA, TEST_TABLE), ImmutableList.of(name), ImmutableMap.of(name, columnHandle)));
+                    })
+                    .matches(project(node(TableScanNode.class)));
+        }
+        return offered.get();
+    }
+
     private MockConnectorFactory createMockFactory(Map<String, ColumnHandle> assignments, Optional<MockConnectorFactory.ApplyProjection> applyProjection)
+    {
+        return createMockFactory(assignments, applyProjection, ImmutableSet.of());
+    }
+
+    private MockConnectorFactory createMockFactory(Map<String, ColumnHandle> assignments, Optional<MockConnectorFactory.ApplyProjection> applyProjection, Set<ConnectorCapabilities> capabilities)
     {
         List<ColumnMetadata> metadata = assignments.entrySet().stream()
                 .map(entry -> new ColumnMetadata(entry.getKey(), ((TpchColumnHandle) entry.getValue()).type()))
@@ -414,7 +488,7 @@ public class TestPushProjectionIntoTableScan
             builder = builder.withApplyProjection(applyProjection.get());
         }
 
-        return builder.build();
+        return builder.withCapabilities(() -> capabilities).build();
     }
 
     private Optional<ProjectionApplicationResult<ConnectorTableHandle>> mockApplyProjection(

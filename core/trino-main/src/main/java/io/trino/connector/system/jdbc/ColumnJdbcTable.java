@@ -48,6 +48,7 @@ import io.trino.spi.type.TimeWithTimeZoneType;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeSyntax;
 import io.trino.spi.type.VarcharType;
 
 import java.sql.DatabaseMetaData;
@@ -86,6 +87,8 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.planner.EngineExpressions.containsEngineExpression;
+import static io.trino.type.collation.Collations.hasNonDefaultCollation;
+import static io.trino.type.collation.Collations.withoutCollations;
 import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 
@@ -93,6 +96,14 @@ public class ColumnJdbcTable
         extends JdbcTable
 {
     public static final SchemaTableName NAME = new SchemaTableName("jdbc", "columns");
+
+    private static String typeName(Type type)
+    {
+        if (hasNonDefaultCollation(type)) {
+            return TypeSyntax.toSql(withoutCollations(type.getTypeDescriptor()));
+        }
+        return type.getDisplayName();
+    }
 
     private static final int MAX_DOMAIN_SIZE = 100;
     private static final int MAX_TIMEZONE_LENGTH = ZoneId.getAvailableZoneIds().stream()
@@ -360,8 +371,8 @@ public class ColumnJdbcTable
                     column.getName(),
                     // data_type
                     jdbcDataType(column.getType()),
-                    // type_name
-                    column.getType().getDisplayName(),
+                    // type_name: as clients see the type, without its collation
+                    typeName(column.getType()),
                     // column_size
                     columnSize(column.getType()),
                     // buffer_length

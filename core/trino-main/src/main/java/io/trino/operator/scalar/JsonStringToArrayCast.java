@@ -35,8 +35,8 @@ import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
 import static io.trino.spi.type.TypeTemplates.arrayType;
+import static io.trino.spi.type.TypeTemplates.collatedVarchar;
 import static io.trino.spi.type.TypeTemplates.numericVariable;
-import static io.trino.spi.type.TypeTemplates.type;
 import static io.trino.spi.type.TypeTemplates.typeVariable;
 import static io.trino.util.Failures.checkCondition;
 import static io.trino.util.JsonUtil.canCastFromJson;
@@ -56,7 +56,8 @@ public final class JsonStringToArrayCast
                         .typeVariable("T")
                         .numericVariable("N")
                         .returnType(arrayType(typeVariable("T")))
-                        .argumentType(type("varchar", numericVariable("N")))
+                        .collationVariable("c")
+                        .argumentType(collatedVarchar(numericVariable("N"), "c"))
                         .build())
                 .nullable()
                 .hidden()

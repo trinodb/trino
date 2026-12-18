@@ -14,6 +14,7 @@
 package io.trino.operator.scalar;
 
 import io.airlift.slice.Slice;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
@@ -29,7 +30,8 @@ public final class LuhnCheckFunction
     @Description("Checks that a string of digits is valid according to the Luhn algorithm")
     @ScalarFunction("luhn_check")
     @SqlType(StandardTypes.BOOLEAN)
-    public static boolean luhnCheck(@SqlType(StandardTypes.VARCHAR) Slice slice)
+    @CollationParameters("c")
+    public static boolean luhnCheck(@SqlType("varchar COLLATE c") Slice slice)
     {
         if (slice.length() == 0) {
             return false;

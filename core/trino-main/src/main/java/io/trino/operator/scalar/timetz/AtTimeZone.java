@@ -16,6 +16,7 @@ package io.trino.operator.scalar.timetz;
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
@@ -46,10 +47,11 @@ public final class AtTimeZone
 
     @LiteralParameters({"x", "p"})
     @SqlType("time(p) with time zone")
+    @CollationParameters("c")
     public static long atTimeZone(
             ConnectorSession session,
             @SqlType("time(p) with time zone") long packedTime,
-            @SqlType("varchar(x)") Slice zoneId)
+            @SqlType("varchar(x) COLLATE c") Slice zoneId)
     {
         TimeZoneKey zoneKey;
         try {
@@ -66,10 +68,11 @@ public final class AtTimeZone
 
     @LiteralParameters({"x", "p"})
     @SqlType("time(p) with time zone")
+    @CollationParameters("c")
     public static LongTimeWithTimeZone atTimeZone(
             ConnectorSession session,
             @SqlType("time(p) with time zone") LongTimeWithTimeZone time,
-            @SqlType("varchar(x)") Slice zoneId)
+            @SqlType("varchar(x) COLLATE c") Slice zoneId)
     {
         TimeZoneKey zoneKey;
         try {

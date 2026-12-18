@@ -127,6 +127,7 @@ import io.trino.operator.scalar.BitwiseFunctions;
 import io.trino.operator.scalar.CharMethods;
 import io.trino.operator.scalar.CharToVarcharCast;
 import io.trino.operator.scalar.CharacterStringCasts;
+import io.trino.operator.scalar.CollationKeyFunction;
 import io.trino.operator.scalar.ColorFunctions;
 import io.trino.operator.scalar.CombineHashFunction;
 import io.trino.operator.scalar.ConcatWsFunction;
@@ -291,6 +292,7 @@ import io.trino.type.setdigest.BuildSetDigestAggregation;
 import io.trino.type.setdigest.MergeSetDigestAggregation;
 import io.trino.type.setdigest.SetDigestFunctions;
 import io.trino.type.setdigest.SetDigestOperators;
+import io.trino.type.setdigest.VarcharBuildSetDigestAggregation;
 
 import static io.trino.operator.aggregation.ReduceAggregationFunction.REDUCE_AGG;
 import static io.trino.operator.scalar.ArrayConcatFunction.ARRAY_CONCAT_FUNCTION;
@@ -668,6 +670,7 @@ public final class SystemFunctionBundle
                 .function(ROW_FIELDS_FUNCTION)
                 .function(new GenericReadValueOperator(typeOperators))
                 .function(new GenericEqualOperator(typeOperators))
+                .function(CollationKeyFunction.COLLATION_KEY)
                 .function(new GenericHashCodeOperator(typeOperators))
                 .function(new GenericXxHash64Operator(typeOperators))
                 .function(new GenericIdenticalOperator(typeOperators))
@@ -679,6 +682,7 @@ public final class SystemFunctionBundle
                 .function(new VersionFunction(nodeVersion.version()))
                 .aggregates(MergeSetDigestAggregation.class)
                 .aggregates(BuildSetDigestAggregation.class)
+                .aggregates(VarcharBuildSetDigestAggregation.class)
                 .scalars(SetDigestFunctions.class)
                 .scalars(SetDigestOperators.class)
                 .scalars(WilsonInterval.class)

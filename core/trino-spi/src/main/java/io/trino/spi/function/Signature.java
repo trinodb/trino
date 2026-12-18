@@ -141,6 +141,9 @@ public class Signature
                 .map(variable -> switch (variable) {
                     case VariableDeclaration.TypeVariable typeVariable -> typeVariable.constraint().toString();
                     case VariableDeclaration.NumericVariable numericVariable -> numericVariable.constraint().toString();
+                    case VariableDeclaration.CollationVariable(String name, boolean compared, Optional<String> comparedIn) -> comparedIn
+                            .map(collation -> "collation " + name + " compared in " + collation)
+                            .orElse((compared ? "compared collation " : "collation ") + name);
                 })
                 .collect(joining(",", "<", ">"));
 
@@ -270,6 +273,28 @@ public class Signature
             return this;
         }
 
+        /// Declares a collation variable whose strings the function does not compare.
+        public Builder collationVariable(String name)
+        {
+            variables.add(new VariableDeclaration.CollationVariable(name, false, Optional.empty()));
+            return this;
+        }
+
+        /// Declares a collation variable whose strings the function compares.
+        public Builder comparedCollationVariable(String name)
+        {
+            variables.add(new VariableDeclaration.CollationVariable(name, true, Optional.empty()));
+            return this;
+        }
+
+        /// Declares a collation variable whose strings the function compares in one collation, as a
+        /// function that compares code points does in `ucs_basic`: it binds only that collation.
+        public Builder collationVariableComparedIn(String name, String collation)
+        {
+            variables.add(new VariableDeclaration.CollationVariable(name, true, Optional.of(collation)));
+            return this;
+        }
+
         public Builder variable(VariableDeclaration variable)
         {
             variables.add(requireNonNull(variable, "variable is null"));
@@ -361,13 +386,15 @@ public class Signature
 
         public Signature build()
         {
-            // Canonicalize the declaration order: type variables before numeric variables, each kind
+            // Canonicalize the declaration order: type, then numeric, then collation variables, each kind
             // sorted by name. Equality and hashCode are set-based, so they do not depend on the order
             // the builder methods were called in; sorting here makes toString -- and the FunctionId
             // derived from it -- independent of that order too, so equal signatures always render alike.
             List<VariableDeclaration> orderedVariables = concat(
-                    variables.stream().filter(VariableDeclaration.TypeVariable.class::isInstance).sorted(comparing(VariableDeclaration::name)),
-                    variables.stream().filter(VariableDeclaration.NumericVariable.class::isInstance).sorted(comparing(VariableDeclaration::name)))
+                    concat(
+                            variables.stream().filter(VariableDeclaration.TypeVariable.class::isInstance).sorted(comparing(VariableDeclaration::name)),
+                            variables.stream().filter(VariableDeclaration.NumericVariable.class::isInstance).sorted(comparing(VariableDeclaration::name))),
+                    variables.stream().filter(VariableDeclaration.CollationVariable.class::isInstance).sorted(comparing(VariableDeclaration::name)))
                     .collect(toUnmodifiableList());
 
             // A declared type variable must be referenced as a TypeVariable node. A parameterless

@@ -15,10 +15,12 @@ package io.trino.operator.scalar;
 
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.function.CastDependency;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Convention;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.ScalarFunction;
@@ -31,24 +33,67 @@ import java.lang.invoke.MethodHandle;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.util.Reflection.methodHandle;
+import static java.lang.invoke.MethodHandles.dropArguments;
 
 public final class ArrayJoin
 {
     private static final String NAME = "array_join";
     private static final String DESCRIPTION = "Concatenates the elements of the given array using a delimiter and an optional string to replace nulls";
 
+    // reads a string element; joining strings needs no cast, and keeps their collation
+    private static final MethodHandle VARCHAR_ELEMENT = dropArguments(
+            methodHandle(ArrayJoin.class, "varcharElement", Block.class, int.class),
+            0,
+            ConnectorSession.class);
+
     private ArrayJoin() {}
+
+    @ScalarFunction(NAME)
+    @Description(DESCRIPTION)
+    @SqlNullable
+    @SqlType("varchar COLLATE c")
+    @CollationParameters("c")
+    public static Slice varcharArrayJoin(
+            ConnectorSession session,
+            @SqlType("array(varchar COLLATE c)") Block array,
+            @SqlType("varchar COLLATE c") Slice delimiter)
+    {
+        return arrayJoin(VARCHAR_ELEMENT, session, array, delimiter, null);
+    }
+
+    @ScalarFunction(NAME)
+    @Description(DESCRIPTION)
+    @SqlNullable
+    @SqlType("varchar COLLATE c")
+    @CollationParameters("c")
+    public static Slice varcharArrayJoin(
+            ConnectorSession session,
+            @SqlType("array(varchar COLLATE c)") Block array,
+            @SqlType("varchar COLLATE c") Slice delimiter,
+            @SqlType("varchar COLLATE c") Slice nullReplacement)
+    {
+        return arrayJoin(VARCHAR_ELEMENT, session, array, delimiter, nullReplacement);
+    }
+
+    @UsedByGeneratedCode
+    public static Slice varcharElement(Block array, int position)
+    {
+        return VARCHAR.getSlice(array, position);
+    }
 
     @ScalarFunction(NAME)
     @Description(DESCRIPTION)
     @TypeParameter("E")
     @SqlNullable
-    @SqlType("varchar")
+    @SqlType("varchar COLLATE c")
+    @CollationParameters("c")
     public static Slice arrayJoin(
             @CastDependency(fromType = "E", toType = "varchar", convention = @Convention(arguments = BLOCK_POSITION_NOT_NULL, result = NULLABLE_RETURN, session = true)) MethodHandle castFunction,
             ConnectorSession session,
             @SqlType("array(E)") Block array,
-            @SqlType("varchar") Slice delimiter)
+            @SqlType("varchar COLLATE c") Slice delimiter)
     {
         return arrayJoin(castFunction, session, array, delimiter, null);
     }
@@ -57,13 +102,14 @@ public final class ArrayJoin
     @Description(DESCRIPTION)
     @TypeParameter("E")
     @SqlNullable
-    @SqlType("varchar")
+    @SqlType("varchar COLLATE c")
+    @CollationParameters("c")
     public static Slice arrayJoin(
             @CastDependency(fromType = "E", toType = "varchar", convention = @Convention(arguments = BLOCK_POSITION_NOT_NULL, result = NULLABLE_RETURN, session = true)) MethodHandle castFunction,
             ConnectorSession session,
             @SqlType("array(E)") Block array,
-            @SqlType("varchar") Slice delimiter,
-            @SqlType("varchar") Slice nullReplacement)
+            @SqlType("varchar COLLATE c") Slice delimiter,
+            @SqlType("varchar COLLATE c") Slice nullReplacement)
     {
         int numElements = array.getPositionCount();
 

@@ -16,6 +16,7 @@ package io.trino.type;
 import io.airlift.slice.Slice;
 import io.trino.operator.scalar.preimage.VarcharToDatePreimage;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.FunctionPreimage;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
@@ -59,7 +60,8 @@ public final class DateOperators
     @ScalarOperator(CAST)
     @LiteralParameters("x")
     @SqlType(StandardTypes.DATE)
-    public static long castFromVarchar(@SqlType("varchar(x)") Slice value)
+    @CollationParameters("c")
+    public static long castFromVarchar(@SqlType("varchar(x) COLLATE c") Slice value)
     {
         // Note: update VarcharToDatePreimage and DomainTranslator.Visitor.createVarcharCastToDateComparisonExtractionResult whenever CAST behavior changes.
 

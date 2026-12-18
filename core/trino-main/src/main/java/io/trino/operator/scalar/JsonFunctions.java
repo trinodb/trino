@@ -19,6 +19,7 @@ import io.trino.json.JsonItemEncoding.TypeTag;
 import io.trino.json.JsonItems;
 import io.trino.json.TypedValue;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.OperatorType;
@@ -88,7 +89,8 @@ public final class JsonFunctions
     @ScalarFunction("is_json_scalar")
     @LiteralParameters("x")
     @SqlType(StandardTypes.BOOLEAN)
-    public static boolean varcharIsJsonScalar(@SqlType("varchar(x)") Slice json)
+    @CollationParameters("c")
+    public static boolean varcharIsJsonScalar(@SqlType("varchar(x) COLLATE c") Slice json)
     {
         // Operate on raw text directly: parsing first would report malformed input as the
         // generic "invalid JSON: ..." from JsonItems.fromText, rather than this function's
@@ -137,7 +139,8 @@ public final class JsonFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType(StandardTypes.JSON)
-    public static Json jsonParse(@SqlType("varchar(x)") Slice slice)
+    @CollationParameters("c")
+    public static Json jsonParse(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         try {
             return JsonItems.fromText(slice);
@@ -152,7 +155,8 @@ public final class JsonFunctions
     @ScalarFunction("json_array_length")
     @LiteralParameters("x")
     @SqlType(StandardTypes.BIGINT)
-    public static Long varcharJsonArrayLength(@SqlType("varchar(x)") Slice json)
+    @CollationParameters("c")
+    public static Long varcharJsonArrayLength(@SqlType("varchar(x) COLLATE c") Slice json)
     {
         return jsonArrayLengthText(json);
     }
@@ -404,7 +408,8 @@ public final class JsonFunctions
     @ScalarFunction("json_array_contains")
     @LiteralParameters({"x", "y"})
     @SqlType(StandardTypes.BOOLEAN)
-    public static Boolean varcharJsonArrayContains(@SqlType("varchar(x)") Slice json, @SqlType("varchar(y)") Slice value)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Boolean varcharJsonArrayContains(@SqlType("varchar(x)") Slice json, @SqlType("varchar(y) COLLATE c") Slice value)
     {
         return jsonArrayContainsText(json, value);
     }
@@ -413,7 +418,8 @@ public final class JsonFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType(StandardTypes.BOOLEAN)
-    public static Boolean jsonArrayContains(@SqlType(StandardTypes.JSON) Json jsonValue, @SqlType("varchar(x)") Slice value)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
+    public static Boolean jsonArrayContains(@SqlType(StandardTypes.JSON) Json jsonValue, @SqlType("varchar(x) COLLATE c") Slice value)
     {
         if (jsonValue.isRawText()) {
             return jsonArrayContainsText(jsonValue.rawText(), value);
@@ -466,7 +472,8 @@ public final class JsonFunctions
     @ScalarFunction("json_array_get")
     @LiteralParameters("x")
     @SqlType(StandardTypes.JSON)
-    public static Json varcharJsonArrayGet(@SqlType("varchar(x)") Slice json, @SqlType(StandardTypes.BIGINT) long index)
+    @CollationParameters("c")
+    public static Json varcharJsonArrayGet(@SqlType("varchar(x) COLLATE c") Slice json, @SqlType(StandardTypes.BIGINT) long index)
     {
         // jsonArrayGetText emits valid JSON text; wrap raw to skip the fromText
         // round-trip on the way to writeObject.
@@ -555,8 +562,9 @@ public final class JsonFunctions
     @ScalarFunction("json_extract_scalar")
     @SqlNullable
     @LiteralParameters("x")
-    @SqlType("varchar(x)")
-    public static Slice varcharJsonExtractScalar(@SqlType("varchar(x)") Slice json, @SqlType(JsonPathType.NAME) JsonPath jsonPath)
+    @SqlType("varchar(x) COLLATE c")
+    @CollationParameters("c")
+    public static Slice varcharJsonExtractScalar(@SqlType("varchar(x) COLLATE c") Slice json, @SqlType(JsonPathType.NAME) JsonPath jsonPath)
     {
         return JsonExtract.extract(json, jsonPath.getScalarExtractor());
     }
@@ -583,7 +591,8 @@ public final class JsonFunctions
     @LiteralParameters("x")
     @SqlNullable
     @SqlType(StandardTypes.JSON)
-    public static Json varcharJsonExtract(@SqlType("varchar(x)") Slice json, @SqlType(JsonPathType.NAME) JsonPath jsonPath)
+    @CollationParameters("c")
+    public static Json varcharJsonExtract(@SqlType("varchar(x) COLLATE c") Slice json, @SqlType(JsonPathType.NAME) JsonPath jsonPath)
     {
         // JsonExtract emits valid JSON text; wrap raw to skip the fromText / typed-encoding
         // round-trip on the way to writeObject. Consumers that need structural access
@@ -607,7 +616,8 @@ public final class JsonFunctions
     @LiteralParameters("x")
     @SqlNullable
     @SqlType(StandardTypes.BIGINT)
-    public static Long varcharJsonSize(@SqlType("varchar(x)") Slice json, @SqlType(JsonPathType.NAME) JsonPath jsonPath)
+    @CollationParameters("c")
+    public static Long varcharJsonSize(@SqlType("varchar(x) COLLATE c") Slice json, @SqlType(JsonPathType.NAME) JsonPath jsonPath)
     {
         return JsonExtract.extract(json, jsonPath.getSizeExtractor());
     }

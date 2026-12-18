@@ -200,6 +200,74 @@ you need to use `\+01F600` for a grinning face emoji.
 Single quotes in string literals can be escaped by using another single quote: 
 `'I am big, it''s the pictures that got small!'`
 
+(varchar-collations)=
+#### Collations
+
+A `VARCHAR` type can have a collation, a rule for comparing strings, written after the
+type:
+
+```sql
+CREATE TABLE users (email varchar(320) COLLATE unicode_ci, name varchar COLLATE unicode)
+```
+
+The collation decides how values of the type compare, sort, and group. A value is
+unchanged by its collation: `'Alice'` and `'ALICE'` are different strings that a
+case-insensitive collation considers equal. Without a collation, a `VARCHAR` uses the
+default collation, `ucs_basic`, which compares strings by Unicode code point.
+
+Trino supports these collations:
+
+| Name             | Ordering                                         | Distinguishes                   |
+| ---------------- | ------------------------------------------------ | ------------------------------- |
+| `ucs_basic`      | Unicode code points                              | Every code point                |
+| `unicode`        | Unicode Collation Algorithm, CLDR root order     | Base letters, accents, and case |
+| `unicode_ci`     | Unicode Collation Algorithm, case-insensitive    | Base letters and accents        |
+| `ucs_basic_pad`  | As `ucs_basic`, `PAD SPACE`                      | As `ucs_basic`, except trailing spaces |
+| `unicode_pad`    | As `unicode`, `PAD SPACE`                        | As `unicode`, except trailing spaces |
+| `unicode_ci_pad` | As `unicode_ci`, `PAD SPACE`                     | As `unicode_ci`, except trailing spaces |
+
+`ucs_basic` and `unicode` are the collations the SQL standard defines for Unicode text.
+Trino's `unicode` uses ICU's root collation, the CLDR root order, which differs slightly
+from the ISO/IEC 14651 table the standard refers to.
+A collation name is an identifier: unquoted, it is case-insensitive, and quoted, it must be
+written in lower case. A name that is not in the list is an error.
+Use {doc}`/sql/show-collations` to list the names.
+
+The `_pad` collations disregard trailing spaces: they have the `PAD SPACE` pad attribute,
+and the others have `NO PAD`. A collation's pad attribute is part of the collation, so
+each has its own name:
+
+```sql
+CREATE TABLE codes (code varchar(10) COLLATE ucs_basic_pad)
+SELECT * FROM t WHERE code COLLATE unicode_ci_pad = 'A1'
+```
+
+A `PAD SPACE` collation compares the shorter of two strings as though it were extended
+with spaces to the length of the longer. `'A1  '` equals `'A1'`, and grouping and sorting
+treat them as one value. Leading and inner spaces remain significant, and so do other
+trailing characters: a tab sorts below a space, so `'A1' || chr(9)` sorts before `'A1'`,
+as it does for `char` values. `ucs_basic_pad` pads with the space character.
+`unicode_pad` and `unicode_ci_pad` pad the collation's weights, so a
+character the collation ignores, such as a zero-width space, does not count toward the
+padding. Padding weights rather than characters departs from the SQL standard: under
+`unicode_ci_pad`, `'a' || chr(8203)` equals `'a '`, though the strings have the same
+length. A character with the same weights as a space also counts toward the padding: under
+`unicode_ci_pad`, which disregards the difference between a no-break space and a space,
+`'a' = 'a' || chr(160)` is true. A `NO PAD` collation distinguishes trailing spaces, but does not make significant
+the characters it ignores: under `unicode_ci`, `'a'` and `'a' || chr(8203)` are equal, as
+ISO/IEC 14651 requires. Collations that differ only in their pad attribute are different
+collations.
+
+Changing a collation uses `x COLLATE unicode`, described in {doc}`/functions/collation`.
+Values of different collations never convert implicitly. A cast cannot name a
+collation: `CAST(x AS varchar)` has the default collation, and
+`CAST(x AS varchar COLLATE unicode)` is an error.
+
+The order and equality a collation produces can change when Trino upgrades the ICU
+library it uses; see {ref}`collation-upgrades`.
+Only the memory connector stores collated columns. Clients see collated columns as
+their type without the collation.
+
 #### Methods
 
 The following instance methods are available on `VARCHAR` values. Each returns a

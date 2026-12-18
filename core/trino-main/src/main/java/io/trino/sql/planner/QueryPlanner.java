@@ -45,6 +45,7 @@ import io.trino.sql.analyzer.Analysis.ResolvedWindow;
 import io.trino.sql.analyzer.Analysis.SelectExpression;
 import io.trino.sql.analyzer.FieldId;
 import io.trino.sql.analyzer.RelationType;
+import io.trino.sql.analyzer.ResolvedField;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
@@ -53,6 +54,7 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.IsNull;
+import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.Row;
 import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.RelationPlanner.PatternRecognitionComponents;
@@ -84,6 +86,7 @@ import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.sql.planner.plan.WindowFrameType;
 import io.trino.sql.planner.plan.WindowNode;
 import io.trino.sql.tree.CallArgument;
+import io.trino.sql.tree.CollateExpression;
 import io.trino.sql.tree.Delete;
 import io.trino.sql.tree.FetchFirst;
 import io.trino.sql.tree.FrameBound;
@@ -134,6 +137,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -250,7 +254,9 @@ class QueryPlanner
                 .collect(toImmutableList());
         builder = builder.appendProjections(Iterables.concat(orderBy, outputs), symbolAllocator, idAllocator);
 
-        Optional<OrderingScheme> orderingScheme = orderingScheme(builder, query.getOrderBy(), analysis.getOrderByExpressions(query));
+        Map<NodeRef<io.trino.sql.tree.Expression>, Symbol> sortKeys = new HashMap<>();
+        builder = relabelKeys(builder, analysis.getOrderByExpressions(query), sortKeys);
+        Optional<OrderingScheme> orderingScheme = orderingScheme(builder, query.getOrderBy(), analysis.getOrderByExpressions(query), sortKeys);
         builder = sort(builder, orderingScheme);
         builder = offset(builder, query.getOffset());
         builder = limit(builder, query.getLimit(), orderingScheme);
@@ -485,7 +491,9 @@ class QueryPlanner
         builder = builder.appendProjections(Iterables.concat(orderBy, outputs), symbolAllocator, idAllocator);
 
         builder = distinct(builder, node, outputs);
-        Optional<OrderingScheme> orderingScheme = orderingScheme(builder, node.getOrderBy(), analysis.getOrderByExpressions(node));
+        Map<NodeRef<io.trino.sql.tree.Expression>, Symbol> sortKeys = new HashMap<>();
+        builder = relabelKeys(builder, analysis.getOrderByExpressions(node), sortKeys);
+        Optional<OrderingScheme> orderingScheme = orderingScheme(builder, node.getOrderBy(), analysis.getOrderByExpressions(node), sortKeys);
         builder = sort(builder, orderingScheme);
         builder = offset(builder, node.getOffset());
         builder = limit(builder, node.getLimit(), orderingScheme);
@@ -547,7 +555,9 @@ class QueryPlanner
             for (int i = 0; i < node.getPivotColumns().size(); i++) {
                 Symbol columnSymbol = coercions.get(node.getPivotColumns().get(i));
                 Symbol valueSymbol = coercions.get(valueGroup.getValues().get(i));
-                Type commonType = typeCoercion.getCommonSuperType(columnSymbol.type(), valueSymbol.type()).orElseThrow();
+                // the column relabeled to the collation this value compares under
+                Type columnType = analysis.getPivotColumnComparisonType(valueGroup.getValues().get(i)).orElse(columnSymbol.type());
+                Type commonType = typeCoercion.getCommonSuperType(columnType, valueSymbol.type()).orElseThrow();
                 Expression columnExpression = columnSymbol.toSymbolReference();
                 if (!columnSymbol.type().equals(commonType)) {
                     columnExpression = cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), columnExpression, commonType);
@@ -598,7 +608,7 @@ class QueryPlanner
             Map<NodeRef<FunctionCall>, Symbol> perGroup = new LinkedHashMap<>();
             Map<NodeRef<FunctionCall>, Symbol> groupPredicates = predicateSymbols.get(NodeRef.of(valueGroup));
             for (FunctionCall function : aggregateCalls) {
-                Symbol output = symbolAllocator.newSymbol(function.getName().toString(), analysis.getType(function));
+                Symbol output = symbolAllocator.newSymbol(function.getName().toString(), resultType(function));
                 Aggregation aggregation = new Aggregation(
                         analysis.getResolvedFunction(function).orElseThrow(),
                         argumentsInSignatureOrder(function).stream()
@@ -643,7 +653,20 @@ class QueryPlanner
                 ImmutableList.of(),
                 AggregationNode.Step.SINGLE,
                 groupingSets.getGroupIdSymbol());
-        subPlan = new PlanBuilder(subPlan.getTranslations(), aggregationNode);
+        // relabel string results whose analyzed type has their arguments' collation
+        Map<Symbol, Symbol> relabeledSymbols = new LinkedHashMap<>();
+        Map<Symbol, io.trino.sql.tree.Expression> calls = new LinkedHashMap<>();
+        aggregateSymbolsByGroup.values().forEach(perGroup -> perGroup.forEach((function, symbol) -> calls.put(symbol, function.getNode())));
+        PlanNode relabeled = relabelCollations(aggregationNode, calls, (_, _) -> {});
+        if (relabeled != aggregationNode) {
+            for (Map.Entry<Symbol, io.trino.sql.ir.Expression> assignment : ((ProjectNode) relabeled).getAssignments().entrySet()) {
+                if (assignment.getValue() instanceof Cast cast && cast.expression() instanceof Reference reference) {
+                    relabeledSymbols.put(Symbol.from(reference), assignment.getKey());
+                }
+            }
+        }
+        subPlan = relabelBack(new PlanBuilder(subPlan.getTranslations(), relabeled), groupingSets.getRestoredKeys());
+        subPlan = projectCollatedColumns(subPlan, groupingSets.getCollatedColumns());
 
         // Subqueries in the non-aggregate part of a slot are rejected during analysis, and the ones
         // inside aggregate calls were planned with the inputs; nothing more to plan here.
@@ -667,7 +690,8 @@ class QueryPlanner
             Map<NodeRef<FunctionCall>, Symbol> perGroupSymbols = aggregateSymbolsByGroup.get(valueGroup);
             ImmutableMap.Builder<ScopeAware<io.trino.sql.tree.Expression>, Symbol> mappings = ImmutableMap.builder();
             for (FunctionCall function : aggregateCalls) {
-                mappings.put(scopeAwareKey(function, analysis, subPlan.getScope()), perGroupSymbols.get(NodeRef.of(function)));
+                Symbol symbol = perGroupSymbols.get(NodeRef.of(function));
+                mappings.put(scopeAwareKey(function, analysis, subPlan.getScope()), relabeledSymbols.getOrDefault(symbol, symbol));
             }
             TranslationMap groupTranslations = subPlan.getTranslations().withAdditionalMappings(mappings.buildKeepingLast());
 
@@ -1404,6 +1428,8 @@ class QueryPlanner
         GroupingSetsPlan groupingSets = planGroupingSets(subPlan, distinctGroupingSets, groupingSetAnalysis);
 
         subPlan = planAggregation(groupingSets.getSubPlan(), groupingSets.getGroupingSets(), groupingSets.getGroupIdSymbol(), analysis.getAggregates(node), coercions::get);
+        subPlan = relabelBack(subPlan, groupingSets.getRestoredKeys());
+        subPlan = projectCollatedColumns(subPlan, groupingSets.getCollatedColumns());
 
         return planGroupingOperations(subPlan, node, groupingSets.getGroupIdSymbol(), groupingSets.getColumnOnlyGroupingSets());
     }
@@ -1411,6 +1437,18 @@ class QueryPlanner
     private GroupingSetsPlan planGroupingSets(PlanBuilder subPlan, boolean distinctGroupingSets, GroupingSetAnalysis groupingSetAnalysis)
     {
         Map<Symbol, Symbol> groupingSetMappings = new LinkedHashMap<>();
+
+        // A key compared under a SQL-session collation is grouped by a copy relabeled to it, and
+        // the grouping column, which keeps its type, is the grouped copy relabeled back
+        Map<FieldId, Type> fieldComparisonTypes = new HashMap<>();
+        for (io.trino.sql.tree.Expression expression : groupingSetAnalysis.getOriginalExpressions()) {
+            ResolvedField field = analysis.getColumnReferenceFields().get(NodeRef.of(expression));
+            if (field != null) {
+                analysis.getKeyComparisonType(expression).ifPresent(type -> fieldComparisonTypes.put(field.getFieldId(), type));
+            }
+        }
+        Map<Symbol, io.trino.sql.ir.Expression> relabelings = new LinkedHashMap<>();
+        Map<Symbol, Symbol> groupedKeys = new LinkedHashMap<>();
 
         // Compute a set of artificial columns that will contain the values of the original columns
         // filtered by whether the column is included in the grouping set
@@ -1420,7 +1458,15 @@ class QueryPlanner
             Symbol input = subPlan.getTranslations().getFieldSymbols().get(field.getFieldIndex());
             Symbol output = symbolAllocator.newSymbol(input.name() + "_gid", input.type());
             fields[field.getFieldIndex()] = output;
-            groupingSetMappings.put(output, input);
+            Type comparisonType = fieldComparisonTypes.get(field);
+            if (comparisonType == null) {
+                groupingSetMappings.put(output, input);
+            }
+            else {
+                Symbol grouped = symbolAllocator.newSymbol(output.name(), comparisonType);
+                groupingSetMappings.put(grouped, relabel(input, comparisonType, relabelings));
+                groupedKeys.put(output, grouped);
+            }
         }
 
         Map<ScopeAware<io.trino.sql.tree.Expression>, Symbol> complexExpressions = new LinkedHashMap<>();
@@ -1429,8 +1475,40 @@ class QueryPlanner
                 Symbol input = subPlan.translate(expression);
                 Symbol output = symbolAllocator.newSymbol("gid", analysis.getType(expression));
                 complexExpressions.put(scopeAwareKey(expression, analysis, subPlan.getScope()), output);
-                groupingSetMappings.put(output, input);
+                Optional<Type> comparisonType = analysis.getKeyComparisonType(expression);
+                if (comparisonType.isEmpty()) {
+                    groupingSetMappings.put(output, input);
+                }
+                else {
+                    Symbol grouped = symbolAllocator.newSymbol(output.name(), comparisonType.get());
+                    groupingSetMappings.put(grouped, relabel(input, comparisonType.get(), relabelings));
+                    groupedKeys.put(output, grouped);
+                }
             }
+        }
+
+        // A column grouped only under a collation, as in GROUP BY x COLLATE c, is a grouping column:
+        // its rows' keys are equal, so the group's key is one of its values, which, relabeled to the
+        // column's type after the aggregation, is the column's value for the group (ISO/IEC 9075-2
+        // 6.7)
+        Map<Symbol, Symbol> collatedColumns = new LinkedHashMap<>();
+        for (io.trino.sql.tree.Expression expression : groupingSetAnalysis.getComplexExpressions()) {
+            if (expression instanceof CollateExpression collate) {
+                ResolvedField field = analysis.getColumnReferenceFields().get(NodeRef.of(collate.getValue()));
+                if (field != null && field.isLocal() && fields[field.getFieldId().getFieldIndex()] == null) {
+                    int index = field.getFieldId().getFieldIndex();
+                    Symbol input = subPlan.getTranslations().getFieldSymbols().get(index);
+                    Symbol column = symbolAllocator.newSymbol(input.name() + "_gid", input.type());
+                    fields[index] = column;
+                    collatedColumns.put(column, complexExpressions.get(scopeAwareKey(expression, analysis, subPlan.getScope())));
+                }
+            }
+        }
+        if (!relabelings.isEmpty()) {
+            subPlan = subPlan.withNewRoot(new ProjectNode(
+                    idAllocator.getNextId(),
+                    subPlan.getRoot(),
+                    Assignments.builder().putIdentities(subPlan.getRoot().getOutputSymbols()).putAll(relabelings).build()));
         }
 
         // For the purpose of "distinct", we need to canonicalize column references that may have varying
@@ -1450,19 +1528,22 @@ class QueryPlanner
                     .collect(toImmutableList());
         }
 
-        // translate from FieldIds to Symbols
+        // translate from FieldIds to Symbols, grouped by the relabeled copies
         List<List<Symbol>> sets = columnOnlyGroupingSets.stream()
                 .map(set -> set.stream()
                         .map(FieldId::getFieldIndex)
-                        .map(index -> fields[index])
+                        .map(index -> groupedKeys.getOrDefault(fields[index], fields[index]))
                         .collect(toImmutableList()))
                 .collect(toImmutableList());
 
         // combine (cartesian product) with complex expressions
+        List<Symbol> complexKeys = complexExpressions.values().stream()
+                .map(symbol -> groupedKeys.getOrDefault(symbol, symbol))
+                .collect(toImmutableList());
         List<List<Symbol>> groupingSets = sets.stream()
                 .map(set -> ImmutableList.<Symbol>builder()
                         .addAll(set)
-                        .addAll(complexExpressions.values())
+                        .addAll(complexKeys)
                         .build())
                 .collect(toImmutableList());
 
@@ -1492,7 +1573,10 @@ class QueryPlanner
                         .withNewMappings(complexExpressions, Arrays.asList(fields)),
                 groupId);
 
-        return new GroupingSetsPlan(subPlan, columnOnlyGroupingSets, groupingSets, groupIdSymbol);
+        // the grouping columns are the grouped copies relabeled back, after the aggregation
+        Map<Symbol, Symbol> restoredKeys = new LinkedHashMap<>();
+        groupedKeys.forEach((output, grouped) -> restoredKeys.put(grouped, output));
+        return new GroupingSetsPlan(subPlan, columnOnlyGroupingSets, groupingSets, groupIdSymbol, restoredKeys, collatedColumns);
     }
 
     private PlanBuilder planAggregation(PlanBuilder subPlan, List<List<Symbol>> groupingSets, Optional<Symbol> groupIdSymbol, List<FunctionCall> aggregates, Function<io.trino.sql.tree.Expression, Symbol> coercions)
@@ -1501,7 +1585,7 @@ class QueryPlanner
 
         // deduplicate based on scope-aware equality
         for (FunctionCall function : scopeAwareDistinct(subPlan, aggregates)) {
-            Symbol symbol = symbolAllocator.newSymbol(function.getName().toString(), analysis.getType(function));
+            Symbol symbol = symbolAllocator.newSymbol(function.getName().toString(), resultType(function));
 
             // TODO: for ORDER BY arguments, rewrite them such that they match the actual arguments to the function. This is necessary to maintain the semantics of DISTINCT + ORDER BY,
             //   which requires that ORDER BY be a subset of arguments
@@ -1552,11 +1636,16 @@ class QueryPlanner
                 AggregationNode.Step.SINGLE,
                 groupIdSymbol);
 
+        Map<ScopeAware<io.trino.sql.tree.Expression>, Symbol> mappings = new LinkedHashMap<>();
+        PlanNode root = relabelCollations(
+                aggregationNode,
+                aggregateMappings.stream()
+                        .collect(toImmutableMap(AggregationAssignment::getSymbol, AggregationAssignment::getAstExpression)),
+                (expression, symbol) -> mappings.put(scopeAwareKey(expression, analysis, subPlan.getScope()), symbol));
         return new PlanBuilder(
                 subPlan.getTranslations()
-                        .withAdditionalMappings(aggregateMappings.stream()
-                                .collect(toImmutableMap(assignment -> scopeAwareKey(assignment.getAstExpression(), analysis, subPlan.getScope()), AggregationAssignment::getSymbol))),
-                aggregationNode);
+                        .withAdditionalMappings(ImmutableMap.copyOf(mappings)),
+                root);
     }
 
     private <T extends io.trino.sql.tree.Expression> List<T> scopeAwareDistinct(PlanBuilder subPlan, List<T> expressions)
@@ -2020,9 +2109,10 @@ class QueryPlanner
 
         ImmutableMap.Builder<ScopeAware<io.trino.sql.tree.Expression>, Symbol> mappings = ImmutableMap.builder();
         ImmutableMap.Builder<Symbol, WindowNode.Function> functions = ImmutableMap.builder();
+        ImmutableMap.Builder<Symbol, io.trino.sql.tree.Expression> calls = ImmutableMap.builder();
 
         for (FunctionCall windowFunction : windowFunctions) {
-            Symbol newSymbol = symbolAllocator.newSymbol(windowFunction.getName().toString(), analysis.getType(windowFunction));
+            Symbol newSymbol = symbolAllocator.newSymbol(windowFunction.getName().toString(), resultType(windowFunction));
 
             NullTreatment nullTreatment = windowFunction.getNullTreatment()
                     .orElse(NullTreatment.RESPECT);
@@ -2043,20 +2133,22 @@ class QueryPlanner
                     windowFunction.isDistinct());
 
             functions.put(newSymbol, function);
-            mappings.put(scopeAwareKey(windowFunction, analysis, subPlan.getScope()), newSymbol);
+            calls.put(newSymbol, windowFunction);
         }
 
         // create window node
+        WindowNode windowNode = new WindowNode(
+                idAllocator.getNextId(),
+                subPlan.getRoot(),
+                specification,
+                functions.buildOrThrow(),
+                ImmutableSet.of(),
+                0);
+        PlanNode root = relabelCollations(windowNode, calls.buildOrThrow(), (expression, symbol) -> mappings.put(scopeAwareKey(expression, analysis, subPlan.getScope()), symbol));
         return new PlanBuilder(
                 subPlan.getTranslations()
                         .withAdditionalMappings(mappings.buildOrThrow()),
-                new WindowNode(
-                        idAllocator.getNextId(),
-                        subPlan.getRoot(),
-                        specification,
-                        functions.buildOrThrow(),
-                        ImmutableSet.of(),
-                        0));
+                root);
     }
 
     private static WindowFrameType mapWindowFrameType(WindowFrame.Type type)
@@ -2114,9 +2206,10 @@ class QueryPlanner
 
         ImmutableMap.Builder<ScopeAware<io.trino.sql.tree.Expression>, Symbol> mappings = ImmutableMap.builder();
         ImmutableMap.Builder<Symbol, WindowNode.Function> functions = ImmutableMap.builder();
+        ImmutableMap.Builder<Symbol, io.trino.sql.tree.Expression> calls = ImmutableMap.builder();
 
         for (FunctionCall windowFunction : windowFunctions) {
-            Symbol newSymbol = symbolAllocator.newSymbol(windowFunction.getName().toString(), analysis.getType(windowFunction));
+            Symbol newSymbol = symbolAllocator.newSymbol(windowFunction.getName().toString(), resultType(windowFunction));
 
             NullTreatment nullTreatment = windowFunction.getNullTreatment()
                     .orElse(NullTreatment.RESPECT);
@@ -2137,7 +2230,7 @@ class QueryPlanner
                     false);
 
             functions.put(newSymbol, function);
-            mappings.put(scopeAwareKey(windowFunction, analysis, subPlan.getScope()), newSymbol);
+            calls.put(newSymbol, windowFunction);
         }
 
         PatternRecognitionComponents components = new RelationPlanner(analysis, symbolAllocator, idAllocator, lambdaDeclarationToSymbolMap, plannerContext, outerContext, session, recursiveSubqueries)
@@ -2151,24 +2244,57 @@ class QueryPlanner
                         frame.getVariableDefinitions());
 
         // create pattern recognition node
+        PlanNode patternRecognition = new PatternRecognitionNode(
+                idAllocator.getNextId(),
+                subPlan.getRoot(),
+                specification,
+                ImmutableSet.of(),
+                0,
+                functions.buildOrThrow(),
+                components.getMeasures(),
+                Optional.of(baseFrame),
+                WINDOW,
+                components.getSkipToLabels(),
+                components.getSkipToPosition(),
+                components.isInitial(),
+                components.getPattern(),
+                components.getVariableDefinitions());
+        PlanNode root = relabelCollations(patternRecognition, calls.buildOrThrow(), (expression, symbol) -> mappings.put(scopeAwareKey(expression, analysis, subPlan.getScope()), symbol));
         return new PlanBuilder(
                 subPlan.getTranslations()
                         .withAdditionalMappings(mappings.buildOrThrow()),
-                new PatternRecognitionNode(
-                        idAllocator.getNextId(),
-                        subPlan.getRoot(),
-                        specification,
-                        ImmutableSet.of(),
-                        0,
-                        functions.buildOrThrow(),
-                        components.getMeasures(),
-                        Optional.of(baseFrame),
-                        WINDOW,
-                        components.getSkipToLabels(),
-                        components.getSkipToPosition(),
-                        components.isInitial(),
-                        components.getPattern(),
-                        components.getVariableDefinitions()));
+                root);
+    }
+
+    // The type an aggregation or window function returns. The analysis types a string result in
+    // the collation of its arguments, while the function returns its declared type.
+    private Type resultType(FunctionCall call)
+    {
+        return analysis.getResolvedFunction(call).orElseThrow().signature().getReturnType();
+    }
+
+    // Projects the results of aggregation or window functions whose analyzed type is in another
+    // collation than the function returns, by relabeling them, and maps each call to its result
+    private PlanNode relabelCollations(PlanNode node, Map<Symbol, io.trino.sql.tree.Expression> calls, BiConsumer<io.trino.sql.tree.Expression, Symbol> mapping)
+    {
+        Assignments.Builder assignments = Assignments.builder().putIdentities(node.getOutputSymbols());
+        boolean relabeled = false;
+        for (Map.Entry<Symbol, io.trino.sql.tree.Expression> entry : calls.entrySet()) {
+            Symbol symbol = entry.getKey();
+            Type analyzed = analysis.getType(entry.getValue());
+            if (analyzed.equals(symbol.type())) {
+                mapping.accept(entry.getValue(), symbol);
+                continue;
+            }
+            Symbol result = symbolAllocator.newSymbol(symbol.name(), analyzed);
+            assignments.put(result, cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), symbol.toSymbolReference(), analyzed));
+            mapping.accept(entry.getValue(), result);
+            relabeled = true;
+        }
+        if (!relabeled) {
+            return node;
+        }
+        return new ProjectNode(idAllocator.getNextId(), node, assignments.build());
     }
 
     public static DataOrganizationSpecification planWindowSpecification(List<io.trino.sql.tree.Expression> partitionBy, Optional<OrderBy> orderBy, Function<io.trino.sql.tree.Expression, Symbol> expressionRewrite)
@@ -2219,6 +2345,10 @@ class QueryPlanner
             subPlan = subqueryPlanner.handleSubqueries(subPlan, inputs, analysis.getSubqueries(node));
             subPlan = subPlan.appendProjections(inputs, symbolAllocator, idAllocator);
 
+            // Add projection to coerce the keys, such as to a SQL-session collation they are compared under
+            PlanAndMappings coercions = coerce(plannerContext.getTypeManager(), session, subPlan, inputs, analysis, idAllocator, symbolAllocator);
+            subPlan = coercions.getSubPlan();
+
             // Add projection for frame end, since WindowNode expects a symbol and does not support literals
             // We don't use appendProjects because we don't want a mapping to be added for the literal
             Optional<Symbol> endValueSymbol = Optional.empty();
@@ -2239,7 +2369,7 @@ class QueryPlanner
             Optional<Symbol> frameEnd = plan.getFrameOffsetSymbol();
 
             subPlan = subqueryPlanner.handleSubqueries(subPlan, extractPatternRecognitionExpressions(frame.getVariableDefinitions(), frame.getMeasures()), analysis.getSubqueries(node));
-            subPlan = planPatternRecognition(subPlan, windowMeasure, window, frameEnd);
+            subPlan = planPatternRecognition(subPlan, windowMeasure, window, coercions, frameEnd);
         }
 
         return subPlan;
@@ -2264,9 +2394,10 @@ class QueryPlanner
             PlanBuilder subPlan,
             WindowOperation windowMeasure,
             ResolvedWindow window,
+            PlanAndMappings coercions,
             Optional<Symbol> frameEndSymbol)
     {
-        DataOrganizationSpecification specification = planWindowSpecification(window.getPartitionBy(), window.getOrderBy(), subPlan::translate);
+        DataOrganizationSpecification specification = planWindowSpecification(window.getPartitionBy(), window.getOrderBy(), coercions::get);
 
         // in window frame with pattern recognition, the frame extent is specified as `ROWS BETWEEN CURRENT ROW AND ... `
         WindowFrame frame = window.getFrame().orElseThrow();
@@ -2436,22 +2567,119 @@ class QueryPlanner
     private PlanBuilder distinct(PlanBuilder subPlan, QuerySpecification node, List<io.trino.sql.tree.Expression> expressions)
     {
         if (node.getSelect().isDistinct()) {
+            Map<NodeRef<io.trino.sql.tree.Expression>, Symbol> relabeledKeys = new HashMap<>();
+            PlanBuilder keyed = relabelKeys(subPlan, expressions, relabeledKeys);
             List<Symbol> symbols = expressions.stream()
-                    .map(subPlan::translate)
+                    .map(expression -> Optional.ofNullable(relabeledKeys.get(NodeRef.of(expression)))
+                            .orElseGet(() -> keyed.translate(expression)))
                     .collect(Collectors.toList());
 
-            return subPlan.withNewRoot(
+            PlanBuilder distinct = keyed.withNewRoot(
                     singleAggregation(
                             idAllocator.getNextId(),
-                            subPlan.getRoot(),
+                            keyed.getRoot(),
                             ImmutableMap.of(),
                             singleGroupingSet(symbols)));
+            if (relabeledKeys.isEmpty()) {
+                return distinct;
+            }
+            // the outputs keep their types: each relabeled key is relabeled back, and the
+            // expressions are mapped to it
+            Map<Symbol, Symbol> restored = new LinkedHashMap<>();
+            Map<Symbol, Symbol> replacements = new HashMap<>();
+            for (io.trino.sql.tree.Expression expression : expressions) {
+                Symbol key = relabeledKeys.get(NodeRef.of(expression));
+                if (key != null && !restored.containsKey(key)) {
+                    Symbol original = subPlan.translate(expression);
+                    Symbol output = symbolAllocator.newSymbol(original.name(), original.type());
+                    restored.put(key, output);
+                    replacements.put(original, output);
+                }
+            }
+            PlanBuilder relabeled = relabelBack(distinct, restored);
+            return new PlanBuilder(relabeled.getTranslations().withReplacedSymbols(replacements), relabeled.getRoot());
         }
 
         return subPlan;
     }
 
-    private Optional<OrderingScheme> orderingScheme(PlanBuilder subPlan, Optional<OrderBy> orderBy, List<io.trino.sql.tree.Expression> orderByExpressions)
+    // Projects copies of the keys compared under a SQL-session collation, relabeled to it, and
+    // maps each such key to its copy; the keys keep their values and types
+    private PlanBuilder relabelKeys(PlanBuilder subPlan, List<io.trino.sql.tree.Expression> keys, Map<NodeRef<io.trino.sql.tree.Expression>, Symbol> relabeledKeys)
+    {
+        return relabelKeys(plannerContext, session, analysis, symbolAllocator, idAllocator, subPlan, keys, relabeledKeys);
+    }
+
+    public static PlanBuilder relabelKeys(
+            PlannerContext plannerContext,
+            Session session,
+            Analysis analysis,
+            SymbolAllocator symbolAllocator,
+            PlanNodeIdAllocator idAllocator,
+            PlanBuilder subPlan,
+            List<io.trino.sql.tree.Expression> keys,
+            Map<NodeRef<io.trino.sql.tree.Expression>, Symbol> relabeledKeys)
+    {
+        record Relabeling(Symbol symbol, Type type) {}
+
+        Map<Relabeling, Symbol> copies = new LinkedHashMap<>();
+        for (io.trino.sql.tree.Expression key : keys) {
+            Optional<Type> comparisonType = analysis.getKeyComparisonType(key);
+            if (comparisonType.isPresent()) {
+                Symbol symbol = subPlan.translate(key);
+                Symbol copy = copies.computeIfAbsent(new Relabeling(symbol, comparisonType.get()), relabeling -> symbolAllocator.newSymbol(symbol.name(), relabeling.type()));
+                relabeledKeys.put(NodeRef.of(key), copy);
+            }
+        }
+        if (copies.isEmpty()) {
+            return subPlan;
+        }
+        // the identities are projected only once a key is relabeled
+        Assignments.Builder assignments = Assignments.builder().putIdentities(subPlan.getRoot().getOutputSymbols());
+        copies.forEach((relabeling, copy) -> assignments.put(copy, cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), relabeling.symbol().toSymbolReference(), relabeling.type())));
+        return subPlan.withNewRoot(new ProjectNode(idAllocator.getNextId(), subPlan.getRoot(), assignments.build()));
+    }
+
+    // Adds a copy of a key relabeled to the type it is compared in
+    private Symbol relabel(Symbol key, Type type, Map<Symbol, io.trino.sql.ir.Expression> assignments)
+    {
+        Symbol relabeled = symbolAllocator.newSymbol(key.name(), type);
+        assignments.put(relabeled, cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), key.toSymbolReference(), type));
+        return relabeled;
+    }
+
+    // Projects each relabeled key's target, the key relabeled back to the target's type, in place
+    // of the key
+    // projects each column grouped under a collation as its group's key relabeled to the column's type
+    private PlanBuilder projectCollatedColumns(PlanBuilder subPlan, Map<Symbol, Symbol> columns)
+    {
+        if (columns.isEmpty()) {
+            return subPlan;
+        }
+        Assignments.Builder assignments = Assignments.builder().putIdentities(subPlan.getRoot().getOutputSymbols());
+        columns.forEach((column, key) -> assignments.put(column, cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), key.toSymbolReference(), column.type())));
+        return subPlan.withNewRoot(new ProjectNode(idAllocator.getNextId(), subPlan.getRoot(), assignments.build()));
+    }
+
+    private PlanBuilder relabelBack(PlanBuilder subPlan, Map<Symbol, Symbol> targets)
+    {
+        if (targets.isEmpty()) {
+            return subPlan;
+        }
+        Assignments.Builder assignments = Assignments.builder();
+        for (Symbol symbol : subPlan.getRoot().getOutputSymbols()) {
+            Symbol target = targets.get(symbol);
+            if (target == null) {
+                assignments.putIdentity(symbol);
+            }
+            else {
+                assignments.put(target, cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), symbol.toSymbolReference(), target.type()));
+            }
+        }
+        return subPlan.withNewRoot(new ProjectNode(idAllocator.getNextId(), subPlan.getRoot(), assignments.build()));
+    }
+
+    private Optional<OrderingScheme> orderingScheme(PlanBuilder subPlan, Optional<OrderBy> orderBy, List<io.trino.sql.tree.Expression> orderByExpressions, Map<NodeRef<io.trino.sql.tree.Expression>, Symbol> relabeledKeys)
     {
         if (orderBy.isEmpty() || (isSkipRedundantSort(session) && analysis.isOrderByRedundant(orderBy.get()))) {
             return Optional.empty();
@@ -2462,7 +2690,8 @@ class QueryPlanner
         ImmutableList.Builder<Symbol> orderBySymbols = ImmutableList.builder();
         Map<Symbol, SortOrder> orderings = new HashMap<>();
         for (io.trino.sql.tree.Expression fieldOrExpression : orderByExpressions) {
-            Symbol symbol = subPlan.translate(fieldOrExpression);
+            Symbol symbol = Optional.ofNullable(relabeledKeys.get(NodeRef.of(fieldOrExpression)))
+                    .orElseGet(() -> subPlan.translate(fieldOrExpression));
 
             SortItem sortItem = sortItems.next();
             if (!orderings.containsKey(symbol)) {
@@ -2525,13 +2754,31 @@ class QueryPlanner
         private final List<Set<FieldId>> columnOnlyGroupingSets;
         private final List<List<Symbol>> groupingSets;
         private final Optional<Symbol> groupIdSymbol;
+        private final Map<Symbol, Symbol> restoredKeys;
+        private final Map<Symbol, Symbol> collatedColumns;
 
-        public GroupingSetsPlan(PlanBuilder subPlan, List<Set<FieldId>> columnOnlyGroupingSets, List<List<Symbol>> groupingSets, Optional<Symbol> groupIdSymbol)
+        public GroupingSetsPlan(PlanBuilder subPlan, List<Set<FieldId>> columnOnlyGroupingSets, List<List<Symbol>> groupingSets, Optional<Symbol> groupIdSymbol, Map<Symbol, Symbol> restoredKeys, Map<Symbol, Symbol> collatedColumns)
         {
             this.columnOnlyGroupingSets = columnOnlyGroupingSets;
             this.groupingSets = groupingSets;
             this.groupIdSymbol = groupIdSymbol;
             this.subPlan = subPlan;
+            this.restoredKeys = ImmutableMap.copyOf(restoredKeys);
+            this.collatedColumns = ImmutableMap.copyOf(collatedColumns);
+        }
+
+        /// The key each column grouped only under a collation is projected from after the
+        /// aggregation.
+        public Map<Symbol, Symbol> getCollatedColumns()
+        {
+            return collatedColumns;
+        }
+
+        /// The grouping columns each key grouped under a SQL-session collation is relabeled back
+        /// to after the aggregation.
+        public Map<Symbol, Symbol> getRestoredKeys()
+        {
+            return restoredKeys;
         }
 
         public PlanBuilder getSubPlan()
