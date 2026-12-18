@@ -229,8 +229,15 @@ final class TestIcebergS3TablesConnectorSmokeTest
     public void testDropTableWithMissingDataFile() {}
 
     @Test
-    @Override // The TrinoFileSystem.listFiles is unsupported
-    public void testDropTablePreservesDataWhenGcDisabled() {}
+    @Override
+    public void testDropTablePreservesDataWhenGcDisabled()
+    {
+        // S3 Tables always purges data on drop, even when garbage collection is disabled.
+        String tableName = "test_drop_table_gc_disabled_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " (id integer) WITH (gc_enabled = false)");
+        assertUpdate("DROP TABLE " + tableName);
+        assertThat(getQueryRunner().tableExists(getSession(), tableName)).isFalse();
+    }
 
     @Test
     @Override // The TrinoFileSystem.deleteDirectory is unsupported

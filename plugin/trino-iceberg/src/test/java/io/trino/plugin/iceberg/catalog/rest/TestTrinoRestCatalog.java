@@ -68,6 +68,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.catalog.ViewCatalog;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.RESTException;
+import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.rest.DelegatingRestSessionCatalog;
 import org.apache.iceberg.rest.Endpoint;
 import org.apache.iceberg.rest.HTTPRequest;
@@ -76,6 +77,7 @@ import org.apache.iceberg.rest.RESTResponse;
 import org.apache.iceberg.rest.RESTSessionCatalog;
 import org.apache.iceberg.rest.responses.ConfigResponse;
 import org.apache.iceberg.rest.responses.ErrorResponse;
+import org.apache.iceberg.rest.responses.LoadTableResponse;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.view.View;
 import org.intellij.lang.annotations.Language;
@@ -128,6 +130,7 @@ import static java.util.Locale.ENGLISH;
 import static java.util.concurrent.TimeUnit.DAYS;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
+import static org.apache.iceberg.TableProperties.GC_ENABLED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.InstanceOfAssertFactories.INTEGER;
@@ -225,18 +228,14 @@ public class TestTrinoRestCatalog
                 .build();
     }
 
-    /**
-     * Delegating catalog that counts invocations of {@code methodName} with a single argument,
-     * so tests can assert on the REST-layer traffic actually reaching the backend.
-     */
-    private Catalog countingBackend(Catalog backend, String methodName, AtomicInteger counter)
+    private Catalog observingBackend(Catalog backend, String methodName, int parameterCount, Consumer<Object[]> observer)
     {
         return (Catalog) Proxy.newProxyInstance(
                 getClass().getClassLoader(),
                 new Class<?>[] {Catalog.class, SupportsNamespaces.class, ViewCatalog.class, Closeable.class},
                 (_, method, args) -> {
-                    if (method.getName().equals(methodName) && args != null && args.length == 1) {
-                        counter.incrementAndGet();
+                    if (method.getName().equals(methodName) && method.getParameterCount() == parameterCount) {
+                        observer.accept(args);
                     }
                     try {
                         return method.invoke(backend, args);
@@ -314,7 +313,6 @@ public class TestTrinoRestCatalog
 
             assertUnsupportedOperation(() -> catalog.registerTable(SESSION, tableName, metadata), Endpoint.V1_REGISTER_TABLE);
             assertUnsupportedOperation(() -> catalog.unregisterTable(SESSION, tableName), Endpoint.V1_DELETE_TABLE);
-            assertUnsupportedOperation(() -> catalog.dropTable(SESSION, tableName), Endpoint.V1_DELETE_TABLE);
             assertUnsupportedOperation(() -> catalog.renameTable(SESSION, tableName, new SchemaTableName("test", "renamed_table")), Endpoint.V1_RENAME_TABLE);
             assertUnsupportedOperation(
                     () -> catalog.newCreateTableTransaction(SESSION, tableName, schema, PartitionSpec.unpartitioned(), SortOrder.unsorted(), Optional.of("file:///unused"), ImmutableMap.of()),
@@ -322,6 +320,36 @@ public class TestTrinoRestCatalog
             assertUnsupportedOperation(
                     () -> catalog.newCreateOrReplaceTableTransaction(SESSION, tableName, schema, PartitionSpec.unpartitioned(), SortOrder.unsorted(), "file:///unused", ImmutableMap.of()),
                     Endpoint.V1_UPDATE_TABLE);
+        }
+    }
+
+    @Test
+    public void testDropTableWhenLoadTableReturnsNotImplemented()
+            throws IOException
+    {
+        InMemoryCatalog backend = new InMemoryCatalog();
+        backend.initialize("backend", ImmutableMap.of());
+        RESTCatalogAdapter adapter = new RESTCatalogAdapter(backend)
+        {
+            @Override
+            protected <T extends RESTResponse> T execute(HTTPRequest request, Class<T> responseType, Consumer<ErrorResponse> errorHandler, Consumer<Map<String, String>> responseHeaders)
+            {
+                if (responseType == LoadTableResponse.class) {
+                    errorHandler.accept(ErrorResponse.builder()
+                            .responseCode(501)
+                            .withType("UnsupportedOperationException")
+                            .withMessage(Endpoint.V1_LOAD_TABLE.toString())
+                            .build());
+                }
+                return super.execute(request, responseType, errorHandler, responseHeaders);
+            }
+        };
+
+        try (backend; RESTSessionCatalog restSessionCatalog = new RESTSessionCatalog(_ -> adapter, null)) {
+            restSessionCatalog.initialize("iceberg_rest", ImmutableMap.of());
+            TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, false);
+
+            assertUnsupportedOperation(() -> catalog.dropTable(SESSION, new SchemaTableName("test", "test_table")), Endpoint.V1_LOAD_TABLE);
         }
     }
 
@@ -365,7 +393,7 @@ public class TestTrinoRestCatalog
     }
 
     @Test
-    public void testUnsupportedUpdateEndpoints()
+    public void testUnsupportedUpdateAndDeleteEndpoints()
             throws IOException
     {
         Catalog backend = backendCatalog(Files.createTempDirectory(null));
@@ -390,6 +418,7 @@ public class TestTrinoRestCatalog
             assertUnsupportedOperation(() -> catalog.updateViewColumnComment(SESSION, viewName, "c", Optional.of("comment")), Endpoint.V1_UPDATE_VIEW);
             assertUnsupportedOperation(() -> catalog.updateTableComment(SESSION, tableName, Optional.of("comment")), Endpoint.V1_UPDATE_TABLE);
             assertUnsupportedOperation(() -> catalog.updateColumnComment(SESSION, tableName, primitiveColumnIdentity(1, "c"), Optional.of("comment")), Endpoint.V1_UPDATE_TABLE);
+            assertUnsupportedOperation(() -> catalog.dropTable(SESSION, tableName), Endpoint.V1_DELETE_TABLE);
 
             ConnectorMetadata metadata = createIcebergMetadata(catalog);
             var tableHandle = metadata.getTableHandle(SESSION, tableName, Optional.empty(), Optional.empty());
@@ -696,7 +725,7 @@ public class TestTrinoRestCatalog
         AtomicInteger listTablesCount = new AtomicInteger();
 
         RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
-                .delegate(countingBackend(backend, "listTables", listTablesCount))
+                .delegate(observingBackend(backend, "listTables", 1, _ -> listTablesCount.incrementAndGet()))
                 .build();
         restSessionCatalog.initialize(catalogName, ImmutableMap.of());
 
@@ -749,7 +778,7 @@ public class TestTrinoRestCatalog
         AtomicInteger listTablesCount = new AtomicInteger();
 
         RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
-                .delegate(countingBackend(backend, "listTables", listTablesCount))
+                .delegate(observingBackend(backend, "listTables", 1, _ -> listTablesCount.incrementAndGet()))
                 .build();
         restSessionCatalog.initialize(catalogName, ImmutableMap.of());
 
@@ -846,7 +875,7 @@ public class TestTrinoRestCatalog
         AtomicInteger listViewsCount = new AtomicInteger();
 
         RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
-                .delegate(countingBackend(backend, "listViews", listViewsCount))
+                .delegate(observingBackend(backend, "listViews", 1, _ -> listViewsCount.incrementAndGet()))
                 .build();
         restSessionCatalog.initialize(catalogName, ImmutableMap.of());
 
@@ -905,7 +934,7 @@ public class TestTrinoRestCatalog
         AtomicInteger listViewsCount = new AtomicInteger();
 
         RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
-                .delegate(countingBackend(backend, "listViews", listViewsCount))
+                .delegate(observingBackend(backend, "listViews", 1, _ -> listViewsCount.incrementAndGet()))
                 .build();
         restSessionCatalog.initialize(catalogName, ImmutableMap.of());
 
@@ -1034,6 +1063,53 @@ public class TestTrinoRestCatalog
 
         catalog.dropView(SESSION, viewName);
         catalog.dropNamespace(SESSION, namespace);
+    }
+
+    @Test
+    public void testDropTableRespectsGcEnabled()
+            throws IOException
+    {
+        InMemoryCatalog backend = new InMemoryCatalog();
+        backend.initialize("backend", ImmutableMap.of());
+        Map<TableIdentifier, Boolean> purgeFlags = new ConcurrentHashMap<>();
+        try (RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
+                .delegate(observingBackend(backend, "dropTable", 2, args -> purgeFlags.put((TableIdentifier) args[0], (Boolean) args[1])))
+                .build()) {
+            restSessionCatalog.initialize("iceberg_rest", ImmutableMap.of());
+            TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, false);
+
+            String schema = "test";
+            TableIdentifier gcEnabled = TableIdentifier.of(schema, "gc_enabled");
+            TableIdentifier gcDisabled = TableIdentifier.of(schema, "gc_disabled");
+            TableIdentifier s3Tables = TableIdentifier.of(schema, "s3_tables");
+            catalog.createNamespace(SESSION, schema, ImmutableMap.of(), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
+            try {
+                Schema tableSchema = new Schema(Types.NestedField.required(1, "c", Types.IntegerType.get()));
+                backend.buildTable(gcEnabled, tableSchema).create();
+                backend.buildTable(gcDisabled, tableSchema)
+                        .withProperty(GC_ENABLED, "false")
+                        .create();
+                backend.buildTable(s3Tables, tableSchema)
+                        .withLocation("s3://test--table-s3")
+                        .withProperty(GC_ENABLED, "false")
+                        .create();
+
+                for (TableIdentifier table : List.of(gcEnabled, gcDisabled, s3Tables)) {
+                    catalog.dropTable(SESSION, new SchemaTableName(schema, table.name()));
+                }
+
+                assertThat(purgeFlags)
+                        .containsEntry(gcEnabled, true)
+                        .containsEntry(gcDisabled, false)
+                        .containsEntry(s3Tables, true);
+            }
+            finally {
+                for (TableIdentifier table : backend.listTables(Namespace.of(schema))) {
+                    backend.dropTable(table, false);
+                }
+                catalog.dropNamespace(SESSION, schema);
+            }
+        }
     }
 
     private static ConnectorViewDefinition viewDefinition(@Language("SQL") String sql, ViewColumn... columns)
