@@ -211,21 +211,6 @@ public final class CompilerUtils
         return GENERATED_CLASS_DEFINER.defineCompiledClass(compiled).asSubclass(superType);
     }
 
-    public static <T> Class<? extends T> defineNamedClass(ClassDefinition classDefinition, Class<T> superType)
-    {
-        log.debug("Defining named class: %s", classDefinition.getName());
-        byte[] bytecode = hiddenClassGenerator(GENERATED_CLASS_LOOKUP)
-                .omitDebugInfo(DUMP_CLASSES_DIRECTORY.isEmpty())
-                .dumpClassFilesTo(DUMP_CLASSES_DIRECTORY)
-                .generateBytes(classDefinition);
-        try {
-            return GENERATED_CLASS_LOOKUP.defineClass(bytecode).asSubclass(superType);
-        }
-        catch (IllegalAccessException e) {
-            throw new RuntimeException("Failed to define class " + classDefinition.getName(), e);
-        }
-    }
-
     public static boolean isClassDumpEnabled()
     {
         return DUMP_CLASSES_DIRECTORY.isPresent();
