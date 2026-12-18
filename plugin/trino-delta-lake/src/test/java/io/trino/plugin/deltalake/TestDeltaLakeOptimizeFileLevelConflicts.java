@@ -24,12 +24,16 @@ import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.plugin.deltalake.DeltaLakeMetadata.checkForConcurrentOptimizeConflicts;
 import static io.trino.plugin.deltalake.TestingDeltaLakeUtils.getConnectorService;
@@ -165,6 +169,39 @@ public class TestDeltaLakeOptimizeFileLevelConflicts
             assertThat(query("SELECT a, part FROM " + table.name))
                     .matches("VALUES (1, 10), (2, 10), (11, 20), (12, 20), (21, 30), (121, 40), (221, 50)");
             assertQuery("SELECT count(*) FROM \"" + table.name + "$history\" WHERE operation = 'OPTIMIZE'", "VALUES 1");
+        }
+        finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    public void testConcurrentOptimizeOfSameFiles()
+            throws Exception
+    {
+        int threads = 3;
+        CyclicBarrier barrier = new CyclicBarrier(threads);
+        ExecutorService executor = newFixedThreadPool(threads);
+        try (TestTable table = createPartitionedTable()) {
+            List<Future<Boolean>> futures = IntStream.range(0, threads)
+                    .mapToObj(_ -> executor.submit(() -> {
+                        barrier.await(10, SECONDS);
+                        try {
+                            getQueryRunner().execute("ALTER TABLE " + table.name + " EXECUTE OPTIMIZE");
+                            return true;
+                        }
+                        catch (RuntimeException e) {
+                            return false;
+                        }
+                    }))
+                    .collect(toImmutableList());
+            long successes = futures.stream()
+                    .map(MoreFutures::getFutureValue)
+                    .filter(success -> success)
+                    .count();
+            assertThat(successes).isGreaterThanOrEqualTo(1);
+            assertThat(query("SELECT a, part FROM " + table.name)).matches("VALUES (1, 10), (2, 10), (11, 20), (12, 20)");
         }
         finally {
             executor.shutdownNow();
