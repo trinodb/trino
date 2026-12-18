@@ -13,26 +13,35 @@
  */
 package io.trino.operator;
 
+import com.google.common.base.Throwables;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import jakarta.annotation.Nullable;
+
+import java.lang.invoke.MethodHandle;
 
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FLAT;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FLAT_RETURN;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
+import static io.trino.spi.type.TypeUtils.containsTypeWithNaN;
 import static java.util.Objects.requireNonNull;
 
 public class ChannelSet
 {
     private final FlatSet set;
+    @Nullable
+    private final MethodHandle equalOperator;
 
-    private ChannelSet(FlatSet set)
+    private ChannelSet(FlatSet set, @Nullable MethodHandle equalOperator)
     {
         this.set = set;
+        this.equalOperator = equalOperator;
     }
 
     public long getEstimatedSizeInBytes()
@@ -57,13 +66,32 @@ public class ChannelSet
 
     public boolean contains(Block valueBlock, int position)
     {
-        return set.contains(valueBlock, position);
+        return set.contains(valueBlock, position) && !isNotEqualToItself(valueBlock, position);
+    }
+
+    // The set matches values with IS NOT DISTINCT FROM, but IN compares them with =,
+    // so a value that is not equal to itself, such as NaN, is not equal to any value in the set
+    private boolean isNotEqualToItself(Block valueBlock, int position)
+    {
+        if (equalOperator == null) {
+            return false;
+        }
+        try {
+            Boolean equal = (Boolean) equalOperator.invokeExact(valueBlock, position, valueBlock, position);
+            return Boolean.FALSE.equals(equal);
+        }
+        catch (Throwable throwable) {
+            Throwables.throwIfUnchecked(throwable);
+            throw new RuntimeException(throwable);
+        }
     }
 
     public static class ChannelSetBuilder
     {
         private final LocalMemoryContext memoryContext;
         private final FlatSet set;
+        @Nullable
+        private final MethodHandle equalOperator;
 
         public ChannelSetBuilder(Type type, TypeOperators typeOperators, LocalMemoryContext memoryContext)
         {
@@ -73,13 +101,20 @@ public class ChannelSet
                     typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, FLAT)),
                     typeOperators.getIdenticalOperator(type, simpleConvention(FAIL_ON_NULL, FLAT, BLOCK_POSITION_NOT_NULL)),
                     typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL)));
+            // Only a type that can hold NaN has values that are identical but not equal
+            if (containsTypeWithNaN(type)) {
+                equalOperator = typeOperators.getEqualOperator(type, simpleConvention(NULLABLE_RETURN, BLOCK_POSITION_NOT_NULL, BLOCK_POSITION_NOT_NULL));
+            }
+            else {
+                equalOperator = null;
+            }
             this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
             this.memoryContext.setBytes(set.getEstimatedSize());
         }
 
         public ChannelSet build()
         {
-            return new ChannelSet(set);
+            return new ChannelSet(set, equalOperator);
         }
 
         public void addAll(Block valueBlock)
