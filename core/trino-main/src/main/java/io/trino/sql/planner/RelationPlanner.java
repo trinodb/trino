@@ -45,6 +45,7 @@ import io.trino.sql.analyzer.Analysis;
 import io.trino.sql.analyzer.Analysis.CorrespondingAnalysis;
 import io.trino.sql.analyzer.Analysis.JsonTableAnalysis;
 import io.trino.sql.analyzer.Analysis.NearestAnalysis;
+import io.trino.sql.analyzer.Analysis.OperandAndPredicate;
 import io.trino.sql.analyzer.Analysis.TableArgumentAnalysis;
 import io.trino.sql.analyzer.Analysis.TableFunctionInvocationAnalysis;
 import io.trino.sql.analyzer.Analysis.UnnestAnalysis;
@@ -194,6 +195,7 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.NodeUtils.getSortItemsFromOrderBy;
 import static io.trino.sql.analyzer.PatternRecognitionAnalysis.NavigationAnchor.LAST;
 import static io.trino.sql.analyzer.PatternRecognitionAnalysis.NavigationMode.RUNNING;
+import static io.trino.sql.analyzer.ScopeReferenceExtractor.hasReferencesToScope;
 import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
@@ -1348,22 +1350,45 @@ class RelationPlanner
         // planning subqueries so that handleSubqueries can rewrite a subquery's operand against the correct
         // mappings — e.g. an IN-subquery whose left-hand side is a NEAREST relation column, which planInPredicate
         // rewrites eagerly against the side builder rather than via candidateTranslations.
+        Scope leftScope = leftPlan.getScope();
+        Scope nearestScope = analysis.getScope(nearest);
         PlanBuilder leftPlanBuilder = newPlanBuilder(leftPlanWithId, analysis, lambdaDeclarationToSymbolMap, session, plannerContext, symbolAllocator)
-                .withScope(analysis.getScope(nearest), candidateOutputs);
+                .withScope(nearestScope, candidateOutputs);
         PlanBuilder rightPlanBuilder = newPlanBuilder(rightPlan, analysis, lambdaDeclarationToSymbolMap, session, plannerContext, symbolAllocator)
-                .withScope(analysis.getScope(nearest), candidateOutputs);
+                .withScope(nearestScope, candidateOutputs);
         Analysis.SubqueryAnalysis subqueries = analysis.getSubqueries(nearest);
-        for (io.trino.sql.tree.Expression predicate : predicates) {
-            Set<QualifiedName> dependencies = NamesExtractor.extractNamesNoSubqueries(predicate, analysis.getColumnReferences());
-            if (dependencies.stream().allMatch(leftPlan.getScope().getRelationType()::canResolve)) {
-                leftPlanBuilder = subqueryPlanner.handleSubqueries(leftPlanBuilder, predicate, subqueries);
+        // Correlated subqueries in NEAREST predicates are rejected during analysis, so every subquery here is
+        // uncorrelated and can be planned on whichever join side produces its operand before building the
+        // candidate join, keeping the rewritten predicate in the join condition for LEFT JOIN NEAREST semantics.
+        List<OperandAndPredicate> operandPredicates = Stream.of(
+                        subqueries.getInPredicates(),
+                        subqueries.getQuantifiedComparisons(),
+                        subqueries.getMatchPredicates())
+                .flatMap(List::stream)
+                .toList();
+        for (OperandAndPredicate entry : operandPredicates) {
+            boolean referencesLeft = hasReferencesToScope(entry.operand(), analysis, leftScope);
+            boolean referencesRight = hasReferencesToScope(entry.operand(), analysis, nearestScope);
+            if (referencesLeft && referencesRight) {
+                throw semanticException(NOT_SUPPORTED, entry.operand(), "Subquery predicate in %s JOIN NEAREST criteria involving both sides of the join is not supported", join.getType().name());
+            }
+            if (referencesLeft) {
+                leftPlanBuilder = subqueryPlanner.handleSubqueries(leftPlanBuilder, entry.predicate(), subqueries);
             }
             else {
-                // Correlated subqueries in NEAREST predicates are rejected during analysis.
-                // Any subquery reaching this mixed-predicate path is therefore uncorrelated and can be planned
-                // on one side before building the combined candidate join, so the rewritten predicate can still
-                // be attached to the join condition, which matters for LEFT JOIN NEAREST semantics.
-                rightPlanBuilder = subqueryPlanner.handleSubqueries(rightPlanBuilder, predicate, subqueries);
+                rightPlanBuilder = subqueryPlanner.handleSubqueries(rightPlanBuilder, entry.predicate(), subqueries);
+            }
+        }
+        List<io.trino.sql.tree.Expression> standaloneSubqueries = Stream.of(
+                        subqueries.getSubqueries(),
+                        subqueries.getExistsSubqueries(),
+                        subqueries.getUniquePredicates())
+                .flatMap(List::stream)
+                .map(io.trino.sql.tree.Expression.class::cast)
+                .toList();
+        for (io.trino.sql.tree.Expression subquery : standaloneSubqueries) {
+            if (!leftPlanBuilder.canTranslate(subquery) && !rightPlanBuilder.canTranslate(subquery)) {
+                rightPlanBuilder = subqueryPlanner.handleSubqueries(rightPlanBuilder, subquery, subqueries);
             }
         }
 

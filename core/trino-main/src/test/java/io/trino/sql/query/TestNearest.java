@@ -18,6 +18,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -615,5 +616,122 @@ public class TestNearest
                 )
                 """))
                 .matches("VALUES 10, 10");
+    }
+
+    @Test
+    public void testNearestWithMixedFilterAndLeftSideInSubquery()
+    {
+        assertThat(assertions.query(
+                """
+                WITH
+                    t(id, g, k) AS (VALUES (1, 1, 5), (2, 2, 5), (3, 1, 6)),
+                    q(id, g, k) AS (VALUES (11, 1, 4), (22, 2, 4))
+                SELECT t.id, q.id
+                FROM t
+                LEFT JOIN NEAREST (
+                    FROM q
+                    WHERE q.g = t.g
+                        AND t.k IN (VALUES 5)
+                    MATCH q.k <= t.k
+                ) q ON TRUE
+                ORDER BY t.id
+                """))
+                .matches("VALUES (1, 11), (2, 22), (3, CAST(null AS integer))");
+    }
+
+    @Test
+    public void testNearestWithMixedSubqueryCombinations()
+    {
+        // OR combining left-side IN and right-side IN, plus standalone EXISTS and scalar subquery
+        assertThat(assertions.query(
+                """
+                WITH
+                    t(id, g, k) AS (VALUES (1, 1, 5), (2, 2, 6)),
+                    q(id, g, k) AS (VALUES (11, 1, 3), (22, 2, 4))
+                SELECT t.id, q.id
+                FROM t
+                LEFT JOIN NEAREST (
+                    FROM q
+                    WHERE q.g = t.g
+                        AND (t.k IN (VALUES 5) OR q.k IN (VALUES 4))
+                        AND EXISTS (SELECT 1)
+                        AND t.g <= (SELECT 2)
+                    MATCH q.k <= t.k
+                ) q ON TRUE
+                ORDER BY t.id
+                """))
+                .matches("VALUES (1, 11), (2, 22)");
+
+        // Quantified comparison and extended CASE with left-side operand, plus nested scalar subquery
+        assertThat(assertions.query(
+                """
+                WITH
+                    t(id, g, k) AS (VALUES (1, 1, 5), (2, 2, 6)),
+                    q(id, g, k) AS (VALUES (11, 1, 4), (22, 2, 4))
+                SELECT t.id, q.id
+                FROM t
+                INNER JOIN NEAREST (
+                    FROM q
+                    WHERE q.g = t.g
+                        AND (t.k + (SELECT 0)) <= ALL (VALUES 5)
+                        AND CASE t.k WHEN IN (VALUES 5) THEN true ELSE false END
+                    MATCH q.k <= t.k
+                ) q ON TRUE
+                """))
+                .matches("VALUES (1, 11)");
+
+        // Unqualified column name shared by both sides resolves to the NEAREST FROM relation
+        assertThat(assertions.query(
+                """
+                WITH
+                    t(id, g, k) AS (VALUES (1, 1, 5), (2, 2, 5)),
+                    q(id, g, k) AS (VALUES (11, 1, 4), (22, 2, 3))
+                SELECT t.id, q.id
+                FROM t
+                CROSS JOIN NEAREST (
+                    FROM q
+                    WHERE q.g = t.g
+                        AND k IN (VALUES 4)
+                    MATCH q.k <= t.k
+                ) q
+                """))
+                .matches("VALUES (1, 11)");
+
+        // Left-side IN subquery inside MATCH
+        assertThat(assertions.query(
+                """
+                WITH
+                    t(id, g, k) AS (VALUES (1, 1, 5), (2, 2, 6)),
+                    q(id, g, k) AS (VALUES (11, 1, 4), (22, 2, 4))
+                SELECT t.id, q.id
+                FROM t,
+                NEAREST (
+                    FROM q
+                    WHERE q.g = t.g
+                    MATCH q.k <= CASE WHEN t.k IN (VALUES 5) THEN t.k ELSE 0 END
+                ) q
+                """))
+                .matches("VALUES (1, 11)");
+    }
+
+    @Test
+    public void testNearestWithBothSidesSubqueryOperandNotSupported()
+    {
+        assertThat(assertions.query(
+                """
+                WITH
+                    t(id, g, k) AS (VALUES (1, 1, 5)),
+                    q(id, g, k) AS (VALUES (11, 1, 4))
+                SELECT t.id, q.id
+                FROM t
+                LEFT JOIN NEAREST (
+                    FROM q
+                    WHERE (t.k + q.k) IN (VALUES 9)
+                    MATCH q.k <= t.k
+                ) q ON TRUE
+                """))
+                .failure()
+                .hasErrorCode(NOT_SUPPORTED)
+                .hasMessageContaining("Subquery predicate in LEFT JOIN NEAREST criteria involving both sides of the join is not supported");
     }
 }

@@ -130,7 +130,7 @@ class SubqueryPlanner
         return builder;
     }
 
-    public PlanBuilder handleSubqueries(PlanBuilder builder, io.trino.sql.tree.Expression expression, Analysis.SubqueryAnalysis subqueries)
+    public PlanBuilder handleSubqueries(PlanBuilder builder, Node expression, Analysis.SubqueryAnalysis subqueries)
     {
         List<Node> allSubExpressions = ImmutableList.copyOf(Traverser.forTree(recurseExpression(builder)).depthFirstPreOrder(expression));
 
