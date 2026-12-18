@@ -155,6 +155,15 @@ public abstract class AbstractTestEngineOnlyQueries
     protected static final List<TpchTable<?>> REQUIRED_TPCH_TABLES = List.of(CUSTOMER, LINE_ITEM, NATION, ORDERS, PART, PART_SUPPLIER, REGION, SUPPLIER);
 
     @Test
+    public void testLargeNonConstantArray()
+    {
+        // too many non-constant elements to be generated inline in a single method
+        String array = nCopies(5000, "nationkey").stream().collect(joining(", ", "ARRAY[", "]"));
+        assertThat(query("SELECT cardinality(%s), %s[5000] FROM nation WHERE nationkey = 7".formatted(array, array)))
+                .matches("VALUES (BIGINT '5000', BIGINT '7')");
+    }
+
+    @Test
     public void testDateLiterals()
     {
         Session chicago = Session.builder(getSession()).setTimeZoneKey(TimeZoneKey.getTimeZoneKey("America/Chicago")).build();
