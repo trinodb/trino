@@ -23,6 +23,7 @@ import io.trino.sql.gen.OrderingCompiler;
 import io.trino.type.BlockTypeOperators;
 import org.junit.jupiter.api.Test;
 
+import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.IntStream;
@@ -31,6 +32,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.RowPageBuilder.rowPageBuilder;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
+import static io.trino.block.BlockAssertions.createLongRepeatBlock;
 import static io.trino.operator.PageAssertions.assertPageEquals;
 import static io.trino.operator.UpdateMemory.NOOP;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_FIRST;
@@ -370,6 +372,35 @@ public class TestGroupedTopNRankBuilder
                 .row(false, null, 1L)
                 .build();
         assertPageEquals(ImmutableList.of(BOOLEAN, TINYINT, BIGINT), getOnlyElement(output), expected);
+    }
+
+    @Test
+    public void testEstimatedSizeCountsOutputBuffers()
+    {
+        // All rows tie for rank 1, so despite the limit of 1 the builder drains a row ID and a rank for every row
+        int rowCount = 10_000;
+        List<Type> types = ImmutableList.of(BIGINT);
+        GroupedTopNBuilder groupedTopNBuilder = new GroupedTopNRankBuilder(
+                types,
+                ORDERING_COMPILER.compilePageOrdering(types, ImmutableList.of(0), ImmutableList.of(ASC_NULLS_LAST)),
+                new SimplePageWithPositionEqualsAndHash(types, ImmutableList.of(0), BLOCK_TYPE_OPERATORS),
+                1,
+                true,
+                new int[0],
+                new NoChannelGroupByHash());
+        assertThat(groupedTopNBuilder.processPage(new Page(createLongRepeatBlock(0, rowCount))).process()).isTrue();
+
+        Iterator<Page> output = groupedTopNBuilder.buildResult();
+        Page page = output.next();
+        assertThat(page.getPositionCount()).isEqualTo(rowCount);
+        long sizeWhileProducingOutput = groupedTopNBuilder.getEstimatedSizeInBytes();
+        assertThat(output.hasNext()).isFalse();
+
+        // The estimate drops by the drained row IDs and ranks, and never counted the page handed to the caller
+        long drainedBytes = 2L * rowCount * Long.BYTES;
+        assertThat(sizeWhileProducingOutput - groupedTopNBuilder.getEstimatedSizeInBytes())
+                .isGreaterThanOrEqualTo(drainedBytes)
+                .isLessThan(drainedBytes + page.getRetainedSizeInBytes());
     }
 
     private static PageOrdering createOrdering(
