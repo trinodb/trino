@@ -29,13 +29,16 @@ import io.trino.spi.connector.FixedSplitSource;
 import io.trino.spi.predicate.TupleDomain;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.plugin.jdbc.JdbcDynamicFilteringSessionProperties.getDynamicFilteringWaitTimeout;
+import static io.trino.plugin.jdbc.PredicatePushdownController.pushdownResults;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -54,6 +57,8 @@ public class DynamicFilteringJdbcSplitSource
     private static final Logger log = Logger.get(DynamicFilteringJdbcSplitSource.class);
 
     private final ConnectorSplitManager delegateSplitManager;
+    private final JdbcClient jdbcClient;
+    private final boolean delegateRendersConstraint;
     private final ConnectorTransactionHandle transaction;
     private final ConnectorSession session;
     private final JdbcTableHandle table;
@@ -66,6 +71,7 @@ public class DynamicFilteringJdbcSplitSource
 
     DynamicFilteringJdbcSplitSource(
             ConnectorSplitManager delegateSplitManager,
+            JdbcClient jdbcClient,
             ConnectorTransactionHandle transaction,
             ConnectorSession session,
             JdbcTableHandle table,
@@ -73,6 +79,8 @@ public class DynamicFilteringJdbcSplitSource
             Constraint constraint)
     {
         this.delegateSplitManager = requireNonNull(delegateSplitManager, "delegateSplitManager is null");
+        this.jdbcClient = requireNonNull(jdbcClient, "jdbcClient is null");
+        this.delegateRendersConstraint = delegateSplitManager instanceof ConstraintRenderingSplitManager;
         this.transaction = requireNonNull(transaction, "transaction is null");
         this.session = requireNonNull(session, "session is null");
         this.table = requireNonNull(table, "table is null");
@@ -133,12 +141,17 @@ public class DynamicFilteringJdbcSplitSource
             return delegateSplitSource.get();
         }
 
-        JdbcTableHandle intersected = table.intersectedWithConstraint(dynamicFilterSnapshot.currentPredicate());
+        TupleDomain<ColumnHandle> dynamicFilter = dynamicFilterSnapshot.currentPredicate();
+        JdbcTableHandle intersected = table.intersectedWithConstraint(dynamicFilter);
         if (intersected.getConstraint().isNone()) {
             delegateSplitSource = Optional.of(new FixedSplitSource(ImmutableList.of()));
             return delegateSplitSource.get();
         }
 
+        // Approximate only the dynamic filter. The table constraint may already be enforced.
+        if (delegateRendersConstraint) {
+            intersected = table.intersectedWithConstraint(pushableDynamicFilter(session, jdbcClient, dynamicFilter));
+        }
         delegateSplitSource = Optional.of(delegateSplitManager.getSplits(
                 transaction,
                 session,
@@ -151,5 +164,15 @@ public class DynamicFilteringJdbcSplitSource
     private synchronized Optional<ConnectorSplitSource> getOptionalDelegateSplitSource()
     {
         return delegateSplitSource;
+    }
+
+    /// Returns the part of the dynamic filter that the column [PredicatePushdownController]s push down, since the engine enforces the whole filter.
+    public static TupleDomain<ColumnHandle> pushableDynamicFilter(ConnectorSession session, JdbcClient jdbcClient, TupleDomain<ColumnHandle> dynamicFilter)
+    {
+        if (dynamicFilter.isAll() || dynamicFilter.isNone()) {
+            return dynamicFilter;
+        }
+        return TupleDomain.withColumnDomains(pushdownResults(session, jdbcClient, dynamicFilter.getDomains().orElseThrow()).entrySet().stream()
+                .collect(toImmutableMap(Map.Entry::getKey, entry -> entry.getValue().getPushedDown())));
     }
 }

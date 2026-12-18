@@ -170,6 +170,23 @@ final class TestRedshiftUnload
                 .isLessThan(physicalInputPositions(dynamicFilteringDisabled, query));
     }
 
+    @Test
+    void testUnloadWithCompactedDynamicFilter()
+    {
+        Session session = Session.builder(getSession())
+                .setCatalogSessionProperty("redshift", "join_pushdown_enabled", "false")
+                .build();
+        Session lowCompactionThreshold = Session.builder(session)
+                .setCatalogSessionProperty("redshift", "domain_compaction_threshold", "1")
+                .build();
+
+        // The build side yields nationkey 3 and 18, which compaction turns into the range from 3 to 18
+        String query = "SELECT n.name FROM nation n JOIN nation r ON n.nationkey = r.nationkey WHERE r.name BETWEEN 'CANADA' AND 'CHINA'";
+        assertQuery(lowCompactionThreshold, query, "VALUES 'CANADA', 'CHINA'");
+        assertThat(physicalInputPositions(lowCompactionThreshold, query))
+                .isGreaterThan(physicalInputPositions(session, query));
+    }
+
     private long physicalInputPositions(Session session, String query)
     {
         QueryRunner queryRunner = getDistributedQueryRunner();

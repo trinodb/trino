@@ -13,6 +13,8 @@
  */
 package io.trino.plugin.jdbc;
 
+import com.google.common.collect.ImmutableMap;
+import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.FloatingPointValueSet;
@@ -24,9 +26,12 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 
 import java.util.Collection;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.plugin.jdbc.JdbcMetadataSessionProperties.getDomainCompactionThreshold;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.NumberType.NUMBER;
@@ -119,6 +124,25 @@ public interface PredicatePushdownController
     }
 
     DomainPushdownResult apply(ConnectorSession session, Domain domain);
+
+    /// Applies the pushdown controller of each column to its domain, using one `toColumnMappings` call that can open a connection.
+    static Map<ColumnHandle, DomainPushdownResult> pushdownResults(ConnectorSession session, JdbcClient jdbcClient, Map<ColumnHandle, Domain> domains)
+    {
+        List<JdbcColumnHandle> columns = domains.keySet().stream()
+                .map(JdbcColumnHandle.class::cast)
+                .collect(toImmutableList());
+        List<ColumnMapping> mappings = jdbcClient.toColumnMappings(
+                session,
+                columns.stream()
+                        .map(JdbcColumnHandle::getJdbcTypeHandle)
+                        .collect(toImmutableList()));
+        ImmutableMap.Builder<ColumnHandle, DomainPushdownResult> results = ImmutableMap.builder();
+        for (int index = 0; index < columns.size(); index++) {
+            JdbcColumnHandle column = columns.get(index);
+            results.put(column, mappings.get(index).getPredicatePushdownController().apply(session, domains.get(column)));
+        }
+        return results.buildOrThrow();
+    }
 
     final class DomainPushdownResult
     {
