@@ -14,6 +14,7 @@
 package io.trino.plugin.deltalake;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.airlift.concurrent.MoreFutures;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
@@ -23,7 +24,6 @@ import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
 
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -187,7 +187,7 @@ public class TestDeltaLakeOptimizeFileLevelConflicts
         long currentVersion = getCurrentVersion(table.name);
         assertThat(currentVersion).isGreaterThan(table.readVersion);
         Set<DeltaLakeScannedDataFile> scannedDataFiles = scannedFiles.stream()
-                .map(path -> new DeltaLakeScannedDataFile(path, Map.of(), Optional.empty()))
+                .map(path -> new DeltaLakeScannedDataFile(path, ImmutableMap.of(), Optional.empty()))
                 .collect(toImmutableSet());
         checkForConcurrentOptimizeConflicts(fileSystem(), table.location, scannedDataFiles, table.readVersion, currentVersion);
     }
