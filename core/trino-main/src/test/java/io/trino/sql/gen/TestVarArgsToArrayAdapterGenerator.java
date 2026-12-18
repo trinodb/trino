@@ -14,6 +14,8 @@
 package io.trino.sql.gen;
 
 import com.google.common.base.Joiner;
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.metadata.InternalFunctionBundle;
 import io.trino.metadata.SqlScalarFunction;
@@ -37,6 +39,8 @@ import java.util.stream.IntStream;
 
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.gen.TestVarArgsToArrayAdapterGenerator.TestVarArgsJoin.VAR_ARGS_JOIN;
 import static io.trino.sql.gen.TestVarArgsToArrayAdapterGenerator.TestVarArgsSum.VAR_ARGS_SUM;
 import static io.trino.sql.gen.VarArgsToArrayAdapterGenerator.generateVarArgsToArrayAdapter;
 import static io.trino.util.Reflection.methodHandle;
@@ -57,7 +61,7 @@ public class TestVarArgsToArrayAdapterGenerator
     public void init()
     {
         assertions = new QueryAssertions();
-        assertions.addFunctions(new InternalFunctionBundle(VAR_ARGS_SUM));
+        assertions.addFunctions(new InternalFunctionBundle(VAR_ARGS_SUM, VAR_ARGS_JOIN));
     }
 
     @AfterAll
@@ -93,6 +97,18 @@ public class TestVarArgsToArrayAdapterGenerator
         String expression = format("var_args_sum(%s)", Joiner.on(",").join(IntStream.rangeClosed(1, k).boxed().collect(toSet())));
         assertThat(assertions.expression(expression))
                 .isEqualTo((1 + k) * k / 2);
+    }
+
+    @Test
+    public void testReferenceArrayElements()
+    {
+        assertThat(assertions.function("var_args_join"))
+                .hasType(VARCHAR)
+                .isEqualTo("");
+
+        assertThat(assertions.function("var_args_join", "'a'", "'b'", "'c'"))
+                .hasType(VARCHAR)
+                .isEqualTo("a,b,c");
     }
 
     public static class TestVarArgsSum
@@ -147,6 +163,64 @@ public class TestVarArgsToArrayAdapterGenerator
                 sum += value;
             }
             return sum;
+        }
+    }
+
+    public static class TestVarArgsJoin
+            extends SqlScalarFunction
+    {
+        public static final TestVarArgsJoin VAR_ARGS_JOIN = new TestVarArgsJoin();
+
+        private static final MethodHandle METHOD_HANDLE = methodHandle(TestVarArgsJoin.class, "varArgsJoin", Object.class, Slice[].class);
+        private static final MethodHandle USER_STATE_FACTORY = methodHandle(TestVarArgsJoin.class, "createState");
+
+        private TestVarArgsJoin()
+        {
+            super(FunctionMetadata.scalarBuilder("var_args_join")
+                    .signature(Signature.builder()
+                            .returnType(VARCHAR)
+                            .argumentType(VARCHAR)
+                            .variableArity()
+                            .build())
+                    .nondeterministic()
+                    .description("join all varchar parameters with commas")
+                    .build());
+        }
+
+        @Override
+        public SpecializedSqlScalarFunction specialize(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+        {
+            VarArgsToArrayAdapterGenerator.MethodHandleAndConstructor methodHandleAndConstructor = generateVarArgsToArrayAdapter(
+                    Slice.class,
+                    Slice.class,
+                    boundSignature.getArity(),
+                    METHOD_HANDLE,
+                    USER_STATE_FACTORY);
+            return new ChoicesSpecializedSqlScalarFunction(
+                    boundSignature,
+                    InvocationReturnConvention.FAIL_ON_NULL,
+                    nCopies(boundSignature.getArity(), NEVER_NULL),
+                    methodHandleAndConstructor.getMethodHandle(),
+                    Optional.of(methodHandleAndConstructor.getConstructor()));
+        }
+
+        @UsedByGeneratedCode
+        public static Object createState()
+        {
+            return null;
+        }
+
+        @UsedByGeneratedCode
+        public static Slice varArgsJoin(Object state, Slice[] values)
+        {
+            StringBuilder builder = new StringBuilder();
+            for (int i = 0; i < values.length; i++) {
+                if (i > 0) {
+                    builder.append(',');
+                }
+                builder.append(values[i].toStringUtf8());
+            }
+            return Slices.utf8Slice(builder.toString());
         }
     }
 }
