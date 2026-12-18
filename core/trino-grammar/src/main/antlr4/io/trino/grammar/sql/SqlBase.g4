@@ -27,8 +27,9 @@ tokens {
     DELIMITER
 }
 
+// Match the terminator as a token set so inline recovery keeps the parser's context.
 singleStatement
-    : statement EOF
+    : statement (SEMICOLON | EOF) EOF
     ;
 
 standaloneExpression
