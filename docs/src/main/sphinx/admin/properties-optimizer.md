@@ -98,6 +98,17 @@ in an already heavily loaded system.
 The number of rows in [](/sql/values) below which the planner evaluates a filter
 on top of `VALUES` to optimize the query plan.
 
+## `optimizer.push-unnest-into-values-max-row-count`
+
+- **Type:** {ref}`prop-type-integer`
+- **Default value:** `100`
+- **Minimum value:** `0`
+- **Session property:** `push_unnest_into_values_max_row_count`
+
+The maximum number of rows the planner produces when it replaces `UNNEST` of
+constant arrays and maps over [](/sql/values) with `VALUES` to optimize the
+query plan.
+
 ## `optimizer.join-reordering-strategy`
 
 - **Type:** {ref}`prop-type-string`

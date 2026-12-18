@@ -96,6 +96,7 @@ public class OptimizerConfig
     private boolean useExactPartitioning;
     private boolean useCostBasedPartitioning = true;
     private int pushFilterIntoValuesMaxRowCount = 100;
+    private int pushUnnestIntoValuesMaxRowCount = 100;
     // adaptive partial aggregation
     private boolean adaptivePartialAggregationEnabled = true;
     private Ratio adaptivePartialAggregationUniqueRowsRatioThreshold = Ratio.of(0.8);
@@ -827,6 +828,20 @@ public class OptimizerConfig
     public OptimizerConfig setPushFilterIntoValuesMaxRowCount(int pushFilterIntoValuesMaxRowCount)
     {
         this.pushFilterIntoValuesMaxRowCount = pushFilterIntoValuesMaxRowCount;
+        return this;
+    }
+
+    @Min(0)
+    public int getPushUnnestIntoValuesMaxRowCount()
+    {
+        return pushUnnestIntoValuesMaxRowCount;
+    }
+
+    @Config("optimizer.push-unnest-into-values-max-row-count")
+    @ConfigDescription("Maximum number of rows produced by replacing unnest of constant arrays and maps with values")
+    public OptimizerConfig setPushUnnestIntoValuesMaxRowCount(int pushUnnestIntoValuesMaxRowCount)
+    {
+        this.pushUnnestIntoValuesMaxRowCount = pushUnnestIntoValuesMaxRowCount;
         return this;
     }
 
