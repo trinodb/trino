@@ -112,6 +112,7 @@ import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -127,6 +128,7 @@ public class TestHashJoinOperator
     private static final long SMALL_MEMORY_POOL_BYTES = DataSize.of(1, DataSize.Unit.MEGABYTE).toBytes();
 
     private final ExecutorService executor = newCachedThreadPool(daemonThreadsNamed("test-executor-%s"));
+    private final ExecutorService notificationExecutor = newCachedThreadPool(daemonThreadsNamed("test-notification-executor-%s"));
     private final ScheduledExecutorService scheduledExecutor = newScheduledThreadPool(2, daemonThreadsNamed(getClass().getSimpleName() + "-scheduledExecutor-%s"));
     private static final NullSafeHashCompiler HASH_COMPILER = new NullSafeHashCompiler(new TypeOperators());
     private final PartitionFunctionProvider partitionFunctionProvider = new PartitionFunctionProvider(
@@ -135,9 +137,19 @@ public class TestHashJoinOperator
 
     @AfterAll
     public void tearDown()
+            throws InterruptedException
     {
-        executor.shutdownNow();
-        scheduledExecutor.shutdownNow();
+        executor.shutdown();
+        try {
+            assertThat(executor.awaitTermination(10, SECONDS))
+                    .describedAs("Build drivers did not finish within 10 seconds; check for an unclosed probe operator factory")
+                    .isTrue();
+        }
+        finally {
+            executor.shutdownNow();
+            notificationExecutor.shutdownNow();
+            scheduledExecutor.shutdownNow();
+        }
     }
 
     @Test
@@ -283,6 +295,7 @@ public class TestHashJoinOperator
         instantiateBuildDrivers(buildSideSetup, taskContext);
         buildLookupSource(executor, buildSideSetup);
         try (Operator operator = joinOperatorFactory.createOperator(driverContext)) {
+            joinOperatorFactory.noMoreOperators();
             assertThat(operator.needsInput()).isTrue();
             operator.addInput(probeInput);
             operator.finish();
@@ -383,8 +396,8 @@ public class TestHashJoinOperator
     private void innerJoinWithSpill(List<WhenSpill> whenSpill, SingleStreamSpillerFactory buildSpillerFactory, PartitioningSpillerFactory joinSpillerFactory)
             throws Exception
     {
-        TaskStateMachine taskStateMachine = new TaskStateMachine(new TaskId(new StageId("query", 0), 0, 0), executor);
-        TaskContext taskContext = TestingTaskContext.createTaskContext(executor, scheduledExecutor, TEST_SESSION, taskStateMachine);
+        TaskStateMachine taskStateMachine = new TaskStateMachine(new TaskId(new StageId("query", 0), 0, 0), notificationExecutor);
+        TaskContext taskContext = TestingTaskContext.createTaskContext(notificationExecutor, scheduledExecutor, TEST_SESSION, taskStateMachine);
 
         DriverContext joinDriverContext = taskContext.addPipelineContext(2, true, true, false).addDriverContext();
 
@@ -562,8 +575,8 @@ public class TestHashJoinOperator
     public void testBuildGracefulSpill()
             throws Exception
     {
-        TaskStateMachine taskStateMachine = new TaskStateMachine(new TaskId(new StageId("query", 0), 0, 0), executor);
-        TaskContext taskContext = TestingTaskContext.createTaskContext(executor, scheduledExecutor, TEST_SESSION, taskStateMachine);
+        TaskStateMachine taskStateMachine = new TaskStateMachine(new TaskId(new StageId("query", 0), 0, 0), notificationExecutor);
+        TaskContext taskContext = TestingTaskContext.createTaskContext(notificationExecutor, scheduledExecutor, TEST_SESSION, taskStateMachine);
 
         // build factory
         RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(VARCHAR, BIGINT))
@@ -1197,7 +1210,7 @@ public class TestHashJoinOperator
 
     private void testMemoryLimit(boolean parallelBuild)
     {
-        TaskContext taskContext = TestingTaskContext.createTaskContext(executor, scheduledExecutor, TEST_SESSION, DataSize.ofBytes(100));
+        TaskContext taskContext = TestingTaskContext.createTaskContext(notificationExecutor, scheduledExecutor, TEST_SESSION, DataSize.ofBytes(100));
 
         RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(VARCHAR, BIGINT, BIGINT))
                 .addSequencePage(10, 20, 30, 40);
@@ -1456,6 +1469,7 @@ public class TestHashJoinOperator
         instantiateBuildDrivers(buildSideSetup, taskContext);
         buildLookupSource(executor, buildSideSetup);
         try (Operator operator = joinOperatorFactory.createOperator(taskContext.addPipelineContext(0, true, true, false).addDriverContext())) {
+            joinOperatorFactory.noMoreOperators();
             operator.addInput(probePages.row("test").buildPage());
             Page outputPage = operator.getOutput();
             assertThat(outputPage).isNull();
@@ -1501,6 +1515,7 @@ public class TestHashJoinOperator
         instantiateBuildDrivers(buildSideSetup, taskContext);
         buildLookupSource(executor, buildSideSetup);
         try (Operator operator = joinOperatorFactory.createOperator(taskContext.addPipelineContext(0, true, true, false).addDriverContext())) {
+            joinOperatorFactory.noMoreOperators();
             operator.addInput(probePages.row("test").buildPage());
             Page outputPage = operator.getOutput();
             assertThat(outputPage).isNull();
@@ -1790,6 +1805,7 @@ public class TestHashJoinOperator
         instantiateBuildDrivers(buildSideSetup, taskContext);
         buildLookupSource(executor, buildSideSetup);
         try (Operator operator = joinOperatorFactory.createOperator(taskContext.addPipelineContext(0, true, true, false).addDriverContext())) {
+            joinOperatorFactory.noMoreOperators();
             for (int i = 0; i < 3 && !operator.isFinished(); i++) {
                 assertThat(operator.getOutput()).isNull();
             }
@@ -1879,7 +1895,7 @@ public class TestHashJoinOperator
 
     private TaskContext createTaskContext()
     {
-        return TestingTaskContext.createTaskContext(executor, scheduledExecutor, TEST_SESSION);
+        return TestingTaskContext.createTaskContext(notificationExecutor, scheduledExecutor, TEST_SESSION);
     }
 
     private OperatorFactory probeOuterJoinOperatorFactory(
@@ -1902,7 +1918,7 @@ public class TestHashJoinOperator
 
     private DriverTestContext createDriverTestContext()
     {
-        TaskContext taskContext = TestingTaskContext.builder(executor, scheduledExecutor, TEST_SESSION)
+        TaskContext taskContext = TestingTaskContext.builder(notificationExecutor, scheduledExecutor, TEST_SESSION)
                 .setMemoryPoolSize(DataSize.ofBytes(SMALL_MEMORY_POOL_BYTES))
                 .build();
         DriverContext driverContext = taskContext
