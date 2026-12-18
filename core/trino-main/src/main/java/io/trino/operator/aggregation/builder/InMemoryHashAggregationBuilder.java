@@ -186,7 +186,8 @@ public class InMemoryHashAggregationBuilder
             sizeInMemory += groupedAggregator.getEstimatedSize();
         }
 
-        updateIsFull(sizeInMemory);
+        // a flush does not free the dictionary look-back, since the next page with that dictionary rebuilds it
+        updateIsFull(sizeInMemory - groupByHash.getDictionaryLookBackSizeInBytes());
         return sizeInMemory;
     }
 

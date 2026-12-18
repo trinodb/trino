@@ -33,9 +33,11 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringSequenceBlock;
@@ -44,6 +46,7 @@ import static io.trino.operator.GroupByHash.shouldCacheHashValue;
 import static io.trino.operator.UpdateMemory.NOOP;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -440,6 +443,135 @@ public class TestGroupByHash
         // rehash count is the same as above
         assertThat(currentQuota.get()).isEqualTo(2 * expectedRehash);
         assertThat(currentQuota.get() / 3 / 2).isEqualTo(yields);
+    }
+
+    @Test
+    public void testInputChargedUntilHashIsDone()
+    {
+        // a small region shares, and so retains, its block's whole backing array
+        Page page = new Page(createLongSequenceBlock(0, 1_000_000).getRegion(0, 10_000));
+        Page compactPage = new Page(page.getBlock(0).copyRegion(0, page.getPositionCount()));
+        for (GroupByHashType groupByHashType : GroupByHashType.values()) {
+            var compactAdded = groupByHashType.createGroupByHash(1, NOOP);
+            assertThat(compactAdded.addPage(compactPage).process()).isTrue();
+
+            var added = measurePageCharges(groupByHashType, page, false);
+            var compact = measurePageCharges(groupByHashType, compactPage, false);
+            var groupIds = measurePageCharges(groupByHashType, page, true);
+
+            // while it waits, the hash is charged for the page and, when requested, for the group ids it will return
+            assertThat(added.whileWaiting() - compact.whileWaiting()).isEqualTo(page.getRetainedSizeInBytes() - compactPage.getRetainedSizeInBytes());
+            assertThat(groupIds.whileWaiting() - added.whileWaiting()).isEqualTo(sizeOfIntArray(page.getPositionCount()));
+
+            // once the caller has the group ids, or the page is added, the hash is charged only for what it keeps
+            assertThat(added.whenDone()).isEqualTo(compactAdded.getEstimatedSize());
+            assertThat(groupIds.whenDone()).isEqualTo(compactAdded.getEstimatedSize());
+        }
+    }
+
+    @Test
+    public void testRefusedGrowthReleasedWithOutput()
+    {
+        // FlatGroupByHash checks capacity before inserting, so only the bigint hash can finish a page after a refused growth
+        GroupByHash groupByHash = new BigintGroupByHash(1, () -> false);
+        long emptySize = groupByHash.getEstimatedSize();
+
+        // the first value reaches maxFill, which asks to grow and is refused, but the page is done
+        Work<int[]> work = groupByHash.getGroupIds(new Page(RunLengthEncodedBlock.create(createLongsBlock(42L), 10_000)));
+        assertThat(work.process()).isTrue();
+        work.getResult();
+        assertThat(groupByHash.getEstimatedSize()).isGreaterThan(emptySize);
+
+        // a hash releasing its output no longer grows, so it is charged only for what it keeps
+        groupByHash.startReleasingOutput();
+        assertThat(groupByHash.getEstimatedSize()).isEqualTo(emptySize);
+    }
+
+    @Test
+    public void testDictionaryChargedOnce()
+    {
+        Block backingBlock = createLongSequenceBlock(0, 1_000_000);
+        Block compactDictionary = createLongSequenceBlock(0, 1_000);
+        // a small region shares, and so retains, its block's whole backing array
+        Block largeDictionary = backingBlock.getRegion(0, 1_000);
+        // the same backing block, with dictionary entries the page does not use
+        Block widerDictionary = backingBlock.getRegion(0, 2_000);
+        long dictionarySizeDifference = largeDictionary.getRetainedSizeInBytes() - compactDictionary.getRetainedSizeInBytes();
+        int[] ids = IntStream.range(0, 1_000).toArray();
+        for (GroupByHashType groupByHashType : GroupByHashType.values()) {
+            PageCharges compact = measurePageCharges(groupByHashType, new Page(DictionaryBlock.create(ids.length, compactDictionary, ids)), true);
+            PageCharges large = measurePageCharges(groupByHashType, new Page(DictionaryBlock.create(ids.length, largeDictionary, ids)), true);
+            PageCharges wider = measurePageCharges(groupByHashType, new Page(DictionaryBlock.create(ids.length, widerDictionary, ids)), true);
+
+            // while waiting, the dictionary is charged once: the page in progress excludes the dictionary the look-back holds
+            assertThat(large.whileWaiting() - compact.whileWaiting()).isEqualTo(dictionarySizeDifference);
+            // the hash keeps the dictionary of the page to look up later pages that share it
+            assertThat(large.whenDone() - compact.whenDone()).isEqualTo(dictionarySizeDifference);
+            // along with a group id slot for every dictionary entry
+            assertThat(wider.whenDone() - large.whenDone()).isEqualTo(sizeOfIntArray(2_000) - sizeOfIntArray(1_000));
+        }
+    }
+
+    private static PageCharges measurePageCharges(GroupByHashType groupByHashType, Page page, boolean getGroupIds)
+    {
+        var memoryAvailable = new AtomicBoolean();
+        var groupByHash = groupByHashType.createGroupByHash(1, memoryAvailable::get);
+
+        // the page outgrows the table, which reports its size and waits for memory
+        Work<?> work = getGroupIds ? groupByHash.getGroupIds(page) : groupByHash.addPage(page);
+        assertThat(work.process()).isFalse();
+        long whileWaiting = groupByHash.getEstimatedSize();
+
+        memoryAvailable.set(true);
+        assertThat(work.process()).isTrue();
+        if (getGroupIds) {
+            work.getResult();
+        }
+        return new PageCharges(whileWaiting, groupByHash.getEstimatedSize());
+    }
+
+    private record PageCharges(long whileWaiting, long whenDone) {}
+
+    @Test
+    public void testEncodedInputReleasedWhenDone()
+    {
+        Block dictionary = createLongSequenceBlock(0, 10);
+        // each large block retains a backing array its rows do not use
+        Block largeRle = RunLengthEncodedBlock.create(createLongSequenceBlock(0, 1_000_000).getRegion(0, 1), 10_000);
+        Block compactRle = RunLengthEncodedBlock.create(createLongsBlock(0L), 10_000);
+        Block largeIds = DictionaryBlock.create(10_000, dictionary, new int[1_000_000]);
+        Block compactIds = DictionaryBlock.create(10_000, dictionary, new int[10_000]);
+        for (boolean getGroupIds : new boolean[] {false, true}) {
+            // run-length encoded, dictionary, and low-cardinality dictionary pages
+            assertReleasedWhenDone(new Page(largeRle), new Page(compactRle), getGroupIds);
+            assertReleasedWhenDone(new Page(largeIds), new Page(compactIds), getGroupIds);
+            assertReleasedWhenDone(new Page(largeIds, largeRle), new Page(compactIds, compactRle), getGroupIds);
+        }
+    }
+
+    private static void assertReleasedWhenDone(Page page, Page compactPage, boolean getGroupIds)
+    {
+        assertThat(estimatedSizeWhenDone(page, getGroupIds)).isEqualTo(estimatedSizeWhenDone(compactPage, getGroupIds));
+    }
+
+    private static long estimatedSizeWhenDone(Page page, boolean getGroupIds)
+    {
+        GroupByHash groupByHash = new FlatGroupByHash(
+                ImmutableList.copyOf(nCopies(page.getChannelCount(), BIGINT)),
+                false,
+                1,
+                true,
+                new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())),
+                NOOP);
+        if (getGroupIds) {
+            Work<int[]> work = groupByHash.getGroupIds(page);
+            assertThat(work.process()).isTrue();
+            work.getResult();
+        }
+        else {
+            assertThat(groupByHash.addPage(page).process()).isTrue();
+        }
+        return groupByHash.getEstimatedSize();
     }
 
     @Test

@@ -35,6 +35,7 @@ import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
+import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.jmh.Benchmarks.benchmark;
 import static io.trino.operator.aggregation.AggregationMaskCompiler.generateAggregationMaskBuilder;
 import static io.trino.spi.block.Bitmap.set;
@@ -333,6 +334,12 @@ public class BenchmarkAggregationMaskBuilder
             }
             return mask;
         }
+
+        @Override
+        public long getRetainedSizeInBytes()
+        {
+            throw new UnsupportedOperationException();
+        }
     }
 
     private static class HandCodedAggregationMaskBuilder
@@ -418,6 +425,12 @@ public class BenchmarkAggregationMaskBuilder
                 }
             }
             return AggregationMask.createSelectedPositions(positionCount, selectedPositions, selectedPositionsIndex);
+        }
+
+        @Override
+        public long getRetainedSizeInBytes()
+        {
+            return sizeOf(selectedPositions);
         }
     }
 

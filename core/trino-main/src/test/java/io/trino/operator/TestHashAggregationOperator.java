@@ -39,7 +39,9 @@ import io.trino.operator.aggregation.partial.PartialAggregationController;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.spi.Page;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.PageBuilderStatus;
 import io.trino.spi.block.RunLengthEncodedBlock;
@@ -73,6 +75,7 @@ import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.slice.SizeOf.SIZE_OF_DOUBLE;
 import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
@@ -836,6 +839,38 @@ public class TestHashAggregationOperator
 
         assertThat(driverContext.getMemoryUsage()).isEqualTo(0);
         assertThat(driverContext.getRevocableMemoryUsage()).isEqualTo(0);
+    }
+
+    @Test
+    public void testPartialAggregationNotFullFromDictionaryLookBack()
+            throws Exception
+    {
+        HashAggregationOperatorFactory operatorFactory = new HashAggregationOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                ImmutableList.of(BIGINT),
+                Ints.asList(0),
+                ImmutableList.of(),
+                PARTIAL,
+                ImmutableList.of(LONG_MIN.createAggregatorFactory(PARTIAL, ImmutableList.of(0), OptionalInt.empty())),
+                OptionalInt.empty(),
+                100,
+                Optional.of(DataSize.of(1, MEGABYTE)),
+                hashStrategyCompiler,
+                Optional.empty());
+
+        // the look-back over this dictionary exceeds the partial limit, but a flush would not free it
+        Block dictionary = createLongSequenceBlock(0, 200_000);
+        try (Operator operator = operatorFactory.createOperator(createDriverContext())) {
+            for (int page = 0; page < 3; page++) {
+                assertThat(operator.needsInput()).isTrue();
+                operator.addInput(new Page(DictionaryBlock.create(4, dictionary, new int[] {0, 1, 2, 1})));
+                assertThat(operator.getOutput()).isNull();
+            }
+            // the look-back is still reserved
+            assertThat(operator.getOperatorContext().getOperatorStats().getUserMemoryReservation().toBytes())
+                    .isGreaterThan(dictionary.getRetainedSizeInBytes() + sizeOfIntArray(dictionary.getPositionCount()));
+        }
     }
 
     @Test

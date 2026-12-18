@@ -39,6 +39,12 @@ public class NoChannelGroupByHash
     }
 
     @Override
+    public long getDictionaryLookBackSizeInBytes()
+    {
+        return 0;
+    }
+
+    @Override
     public int getGroupCount()
     {
         return groupCount;

@@ -15,6 +15,7 @@ package io.trino.operator.aggregation;
 
 import io.trino.spi.Page;
 import io.trino.spi.block.BitArrayBlock;
+import io.trino.spi.block.Bitmap;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.IntArrayBlock;
@@ -27,7 +28,9 @@ import java.util.Optional;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.operator.aggregation.AggregationMaskCompiler.generateAggregationMaskBuilder;
+import static io.trino.operator.aggregation.AggregationMaskCompiler.selectPositionsByWord;
 import static io.trino.spi.block.Bitmap.allocateWords;
 import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.Bitmap.wordsForBits;
@@ -77,6 +80,11 @@ public class TestAggregationMaskCompiler
         AggregationMaskBuilder maskBuilder = maskBuilderSupplier.get();
         assertThat(maskBuilder.buildAggregationMask(pageWithNulls, Optional.empty()).getSelectedPositions())
                 .isSameAs(maskBuilder.buildAggregationMask(pageWithNulls, Optional.empty()).getSelectedPositions());
+        assertThat(maskBuilder.getRetainedSizeInBytes()).isEqualTo(sizeOfIntArray(5));
+
+        // the shared array is kept for later builds, even when a smaller page selects every position
+        assertAggregationMaskAll(maskBuilder.buildAggregationMask(buildSingleColumnPage(3), Optional.empty()), 3);
+        assertThat(maskBuilder.getRetainedSizeInBytes()).isEqualTo(sizeOfIntArray(5));
     }
 
     @Test
@@ -195,6 +203,29 @@ public class TestAggregationMaskCompiler
             assertAggregationMaskAll(maskBuilder.buildAggregationMask(buildSingleColumnPage(positionCount), Optional.of(createMaskBlockNullsRle(positionCount, false))), positionCount);
             assertAggregationMaskPositions(maskBuilder.buildAggregationMask(buildSingleColumnPage(positionCount), Optional.of(createMaskBlockNullsRle(positionCount, true))), positionCount);
         }
+    }
+
+    @Test
+    public void testSelectPositionsByWordClearsValidityBitmaps()
+            throws ReflectiveOperationException
+    {
+        boolean[] nulls = new boolean[9];
+        nulls[2] = true;
+        nulls[7] = true;
+        Block valueBlock = new IntArrayBlock(9, Optional.of(toValidity(nulls)), new int[9]);
+        int[] selectedPositions = new int[9];
+
+        Bitmap[] validities = new Bitmap[1];
+        assertThat(selectPositionsByWord(selectedPositions, 9, null, new Page(valueBlock), new int[] {0}, validities)).isEqualTo(7);
+        assertThat(selectedPositions).startsWith(0, 1, 3, 4, 5, 6, 8);
+        assertThat(validities).containsOnlyNulls();
+
+        // the first argument's bitmap is stored before the dictionary argument forces row-by-row selection
+        Page arguments = new Page(valueBlock, DictionaryBlock.create(9, valueBlock, new int[] {0, 2, 0, 2, 0, 2, 0, 2, 0}));
+        validities = new Bitmap[2];
+        assertThat(selectPositionsByWord(selectedPositions, 9, null, arguments, new int[] {0, 1}, validities)).isEqualTo(-1);
+        assertThat(validities).containsOnlyNulls();
+        assertAggregationMaskPositions(generateAggregationMaskBuilder(0, 1).newInstance().buildAggregationMask(arguments, Optional.empty()), 9, 0, 4, 6, 8);
     }
 
     private static Block createMaskBlock(int positionCount, byte[] mask)
