@@ -1582,12 +1582,10 @@ public class TestLogicalPlanner
                                         project(
                                                 ImmutableMap.of("CASE_KEY", expression(new Case(
                                                         ImmutableList.of(new WhenClause(
-                                                                comparison(EQUAL, new Reference(BIGINT, "C_NATIONKEY"), new Constant(BIGINT, 1L)),
-                                                                new Case(
-                                                                        ImmutableList.of(new WhenClause(
-                                                                                comparison(GREATER_THAN, new Reference(DOUBLE, "C_ACCTBAL"), new Constant(DOUBLE, 0.0)),
-                                                                                new Constant(BIGINT, null))),
-                                                                        new Reference(BIGINT, "C_CUSTKEY")))),
+                                                                new Logical(AND, ImmutableList.of(
+                                                                        comparison(EQUAL, new Reference(BIGINT, "C_NATIONKEY"), new Constant(BIGINT, 1L)),
+                                                                        comparison(GREATER_THAN, new Reference(DOUBLE, "C_ACCTBAL"), new Constant(DOUBLE, 0.0)))),
+                                                                new Constant(BIGINT, null))),
                                                         new Reference(BIGINT, "C_CUSTKEY")))),
                                                 anyTree(
                                                         tableScan("customer", ImmutableMap.of("C_CUSTKEY", "custkey", "C_NATIONKEY", "nationkey", "C_ACCTBAL", "acctbal")))))

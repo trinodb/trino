@@ -367,4 +367,23 @@ public class TestExpressions
                 """))
                 .matches("VALUES (true, true, true, true, true, true)");
     }
+
+    @Test
+    public void testFlattenCasePreservesFailureOrder()
+    {
+        // Flattening a nested CASE in the last clause of a filter must not let
+        // SimplifyFilterPredicate convert a guarded failing WHEN clause into an
+        // unordered AND pushed down onto a join input.
+        assertThat(assertions.query(
+                """
+                SELECT count(*)
+                FROM UNNEST(ARRAY[0, 1]) n(nationkey)
+                CROSS JOIN (VALUES (0, 'ASIA'), (1, 'EUROPE')) r(regionkey, name)
+                WHERE CASE
+                    WHEN n.nationkey >= 0 THEN false
+                    WHEN 10 / (r.regionkey * 0) > 1 THEN CASE WHEN r.name = 'ASIA' THEN true END
+                END
+                """))
+                .matches("VALUES BIGINT '0'");
+    }
 }

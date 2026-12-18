@@ -129,7 +129,7 @@ public class IrExpressionOptimizer
                 new SimplifyCharLength(context),
                 new SimplifyStackedNot(),
                 new SimplifyStackedArithmeticNegation(),
-                new FlattenCase(),
+                new FlattenCase(context),
                 new FlattenMatch(),
                 new FlattenCoalesce(),
                 new FlattenConcat(context),
