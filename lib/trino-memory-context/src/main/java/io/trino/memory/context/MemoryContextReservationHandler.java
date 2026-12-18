@@ -48,12 +48,12 @@ final class MemoryContextReservationHandler
     {
         if (delta != 0) {
             synchronized (this) {
-                memoryUsage += delta;
-                long roundedUsage = roundUpToGranularity(memoryUsage);
+                long roundedUsage = roundUpToGranularity(memoryUsage + delta);
                 if (roundedUsage != reportedUsage) {
                     memoryContext.setBytes(roundedUsage);
                     reportedUsage = roundedUsage;
                 }
+                memoryUsage += delta;
             }
         }
         return NOT_BLOCKED;
