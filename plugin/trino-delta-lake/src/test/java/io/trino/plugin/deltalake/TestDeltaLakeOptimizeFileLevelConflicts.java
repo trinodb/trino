@@ -127,8 +127,7 @@ public class TestDeltaLakeOptimizeFileLevelConflicts
             // A single file, so OPTIMIZE leaves partition 30 alone and never conflicts with the INSERTs reading it
             assertUpdate("INSERT INTO " + table.name + " VALUES (21, 30)", 1);
             Set<String> beforeOptimizeFiles = getActiveFiles(table.name, "part IN (10, 20)");
-            // End-to-end check of the OPTIMIZE commit path. Timing-dependent: with partition-level conflict detection, the full-table
-            // OPTIMIZE failed only when one of these non-blind INSERTs committed between its read and its commit, which rarely happens locally.
+            // Non-blind INSERTs read partition 30 while OPTIMIZE rewrites partitions 10 and 20
             executor.invokeAll(ImmutableList.<Callable<Void>>builder()
                             .add(() -> {
                                 barrier.await(10, SECONDS);
