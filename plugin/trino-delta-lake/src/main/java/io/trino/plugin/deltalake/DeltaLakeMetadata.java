@@ -2659,11 +2659,7 @@ public class DeltaLakeMetadata
     }
 
     /**
-     * Conflict detection for OPTIMIZE, which only compacts files and does not change the data of the table.
-     * Like Delta Lake's own conflict checker for transactions without data changes, it ignores files added by
-     * concurrent commits whatever the isolation level, and fails only when a concurrent commit removed a file
-     * the OPTIMIZE rewrote (e.g. a DELETE, MERGE, UPDATE, another OPTIMIZE, or a deletion vector update,
-     * which removes and re-adds the same path).
+     * Fails when a concurrent commit changes the metadata or protocol, or removes a file this OPTIMIZE rewrote.
      */
     private void checkForConcurrentOptimizeConflicts(
             ConnectorSession session,
