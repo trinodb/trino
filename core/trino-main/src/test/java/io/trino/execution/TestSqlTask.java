@@ -54,10 +54,13 @@ import org.junit.jupiter.api.parallel.Execution;
 
 import java.net.URI;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static io.airlift.concurrent.Threads.threadsNamed;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
@@ -80,6 +83,7 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
+import static java.util.concurrent.Executors.newSingleThreadExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -240,10 +244,15 @@ public class TestSqlTask
         assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.RUNNING);
         assertThat(taskInfo.stats().endTime()).isNull();
 
+        // a consumer that stops early closes the output before the task has finished its work
+        taskInfo = sqlTask.destroyTaskResults(OUT);
+        assertThat(taskInfo.outputBuffers().state()).isEqualTo(BufferState.FINISHED);
+        assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.RUNNING);
+
         taskInfo = sqlTask.cancel();
         // This call can race and report either cancelling or cancelled
         assertThat(taskInfo.taskStatus().state().isTerminatingOrDone()).isTrue();
-        // Task cancellation can race with output buffer state updates, but should transition to cancelled quickly
+        // Task cancellation completes asynchronously, but should transition to cancelled quickly
         int attempts = 1;
         while (!taskInfo.taskStatus().state().isDone() && attempts < 3) {
             taskInfo = Futures.getUnchecked(sqlTask.getTaskInfo(taskInfo.taskStatus().version()));
@@ -257,6 +266,39 @@ public class TestSqlTask
         taskInfo = sqlTask.getTaskInfo();
         assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.CANCELED);
         assertThat(taskInfo.stats().endTime()).isNotNull();
+    }
+
+    @Test
+    @Timeout(30)
+    public void testCancelAfterOutputClosed()
+            throws Exception
+    {
+        try (ExecutorService notificationExecutor = newSingleThreadExecutor(threadsNamed("task-notification-stalled-%s"))) {
+            SqlTask sqlTask = createInitialTask(notificationExecutor);
+            // with no more splits and none assigned, the task finishes its work during the update and waits for its consumer
+            OutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds();
+            TaskInfo taskInfo = updateTask(sqlTask, ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(), true)), outputBuffers);
+            assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.FLUSHING);
+
+            // hold the notification thread, so the buffer listener that would finish the task stays queued
+            CountDownLatch notificationsStalled = new CountDownLatch(1);
+            CountDownLatch releaseNotifications = new CountDownLatch(1);
+            notificationExecutor.execute(() -> {
+                notificationsStalled.countDown();
+                awaitUninterruptibly(releaseNotifications);
+            });
+            try {
+                notificationsStalled.await();
+                // the consumer closes the output, and the coordinator cancels the task before the buffer listener runs
+                taskInfo = sqlTask.destroyTaskResults(OUT);
+                assertThat(taskInfo.outputBuffers().state()).isEqualTo(BufferState.FINISHED);
+                assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.FLUSHING);
+                assertThat(sqlTask.cancel().taskStatus().state()).isEqualTo(TaskState.FINISHED);
+            }
+            finally {
+                releaseNotifications.countDown();
+            }
+        }
     }
 
     @Test
@@ -439,6 +481,11 @@ public class TestSqlTask
 
     private SqlTask createInitialTask()
     {
+        return createInitialTask(taskNotificationExecutor);
+    }
+
+    private SqlTask createInitialTask(ExecutorService notificationExecutor)
+    {
         TaskId taskId = new TaskId(new StageId("query", 0), nextTaskId.incrementAndGet(), 0);
         URI location = URI.create("fake://task/" + taskId);
 
@@ -447,13 +494,13 @@ public class TestSqlTask
                 DataSize.of(1, MEGABYTE),
                 new MemoryPool(DataSize.of(1, GIGABYTE)),
                 new TestingGcMonitor(),
-                taskNotificationExecutor,
+                notificationExecutor,
                 DriverYieldScanner.NOOP,
                 driverTimeoutExecutor,
                 DataSize.of(1, MEGABYTE),
                 new SpillSpaceTracker(DataSize.of(1, GIGABYTE)));
 
-        queryContext.addTaskContext(new TaskStateMachine(taskId, taskNotificationExecutor), ImmutableMap.of(), testSessionBuilder().build(), () -> {}, false, false);
+        queryContext.addTaskContext(new TaskStateMachine(taskId, notificationExecutor), ImmutableMap.of(), testSessionBuilder().build(), () -> {}, false, false);
 
         return createSqlTask(
                 taskId,
@@ -462,7 +509,7 @@ public class TestSqlTask
                 queryContext,
                 noopTracer(),
                 sqlTaskExecutionFactory,
-                taskNotificationExecutor,
+                notificationExecutor,
                 _ -> {},
                 _ -> {},
                 DataSize.of(32, MEGABYTE),
