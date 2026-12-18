@@ -50,6 +50,7 @@ public class GroupedTopNRankBuilder
     private final RowReferencePageManager pageManager = new RowReferencePageManager();
     private final GroupedTopNRankAccumulator groupedTopNRankAccumulator;
     private final PageSortKeyPrefixBuffer prefixBuffer;
+    private long outputBufferSize;
 
     public GroupedTopNRankBuilder(
             List<Type> sourceTypes,
@@ -139,6 +140,7 @@ public class GroupedTopNRankBuilder
                 + (groupByHash == null ? 0L : groupByHash.getEstimatedSize())
                 + pageManager.sizeOf()
                 + prefixBuffer.sizeOf()
+                + outputBufferSize
                 + groupedTopNRankAccumulator.sizeOf();
     }
 
@@ -182,19 +184,21 @@ public class GroupedTopNRankBuilder
                 sourceTypesBuilders.add(BIGINT);
             }
             pageBuilder = new PageBuilder(sourceTypesBuilders.build());
+            outputBufferSize = bufferSize();
+        }
+
+        private long bufferSize()
+        {
+            return pageBuilder.getRetainedSizeInBytes() + rowIdOutput.sizeOf() + rankingOutput.sizeOf();
         }
 
         @Override
         protected Page computeNext()
         {
-            pageBuilder.reset();
             while (!pageBuilder.isFull()) {
                 while (currentIndexInGroup >= currentGroupSize) {
                     if (currentGroupId + 1 >= groupIdCount) {
-                        if (pageBuilder.isEmpty()) {
-                            return endOfData();
-                        }
-                        return pageBuilder.build();
+                        return buildPage();
                     }
                     currentGroupId++;
                     currentGroupSize = produceRanking
@@ -220,10 +224,20 @@ public class GroupedTopNRankBuilder
                 pageManager.dereference(rowId);
             }
 
+            return buildPage();
+        }
+
+        private Page buildPage()
+        {
             if (pageBuilder.isEmpty()) {
+                outputBufferSize = 0;
                 return endOfData();
             }
-            return pageBuilder.build();
+            Page page = pageBuilder.build();
+            // Reset before measuring so the estimate does not count the page the caller now owns
+            pageBuilder.reset();
+            outputBufferSize = bufferSize();
+            return page;
         }
     }
 }
