@@ -50,6 +50,7 @@ import io.trino.sql.planner.iterative.rule.DetermineSemiJoinDistributionType;
 import io.trino.sql.planner.iterative.rule.DetermineTableScanNodePartitioning;
 import io.trino.sql.planner.iterative.rule.EliminateCrossJoins;
 import io.trino.sql.planner.iterative.rule.EvaluateEmptyIntersect;
+import io.trino.sql.planner.iterative.rule.EvaluateUnnestOverValues;
 import io.trino.sql.planner.iterative.rule.EvaluateZeroSample;
 import io.trino.sql.planner.iterative.rule.ExtractDereferencesFromFilterAboveScan;
 import io.trino.sql.planner.iterative.rule.ExtractSpatialJoins;
@@ -601,6 +602,7 @@ public class PlanOptimizers
                                 new EvaluateEmptyIntersect(),
                                 new RemoveEmptyExceptBranches(),
                                 new PushFilterIntoValues(plannerContext), // must run after de-correlation
+                                new EvaluateUnnestOverValues(),
                                 new ReplaceJoinOverConstantWithProject(),
                                 new TransformFilteringSemiJoinToInnerJoin(), // must run after PredicatePushDown
                                 new RemoveRedundantDistinctAggregation())), // must also be run after TransformFilteringSemiJoinToInnerJoin
@@ -754,6 +756,7 @@ public class PlanOptimizers
                                 new PushdownFilterIntoRowNumber(plannerContext),
                                 new PushdownFilterIntoWindow(plannerContext),
                                 new PushFilterIntoValues(plannerContext),
+                                new EvaluateUnnestOverValues(),
                                 new ReplaceJoinOverConstantWithProject(),
                                 new ReplaceWindowWithRowNumber())),
                 new IterativeOptimizer(
@@ -844,6 +847,7 @@ public class PlanOptimizers
                         .addAll(new ExtractSpatialJoins(plannerContext, splitManager, pageSourceManager).rules())
                         .add(new InlineProjections())
                         .add(new PushFilterIntoValues(plannerContext))
+                        .add(new EvaluateUnnestOverValues())
                         .add(new ReplaceJoinOverConstantWithProject())
                         .add(new ReplaceDecimalSumAndAvgWithSumAndCount(plannerContext)) // must run after unreferenced columns are pruned
                         .add(new ReplaceStddevWithSqrtOfVariance(metadata)) // must run after unreferenced columns are pruned and symbols are unaliased
@@ -955,6 +959,7 @@ public class PlanOptimizers
                 ImmutableSet.<Rule<?>>builder()
                         .addAll(simplifyOptimizerRules) // Should be always run after PredicatePushDown
                         .add(new PushFilterIntoValues(plannerContext))
+                        .add(new EvaluateUnnestOverValues())
                         .add(new ReplaceJoinOverConstantWithProject())
                         .add(new RemoveRedundantPredicateAboveTableScan(plannerContext))
                         .build()));
@@ -981,6 +986,7 @@ public class PlanOptimizers
                         .addAll(simplifyOptimizerRules) // Should be always run after PredicatePushDown
                         .addAll(new PushPredicateIntoTableScan(plannerContext, false).rules())
                         .add(new PushFilterIntoValues(plannerContext))
+                        .add(new EvaluateUnnestOverValues())
                         .add(new ReplaceJoinOverConstantWithProject())
                         .add(new RemoveRedundantPredicateAboveTableScan(plannerContext))
                         .add(new RemoveEmptyUnionBranches())
