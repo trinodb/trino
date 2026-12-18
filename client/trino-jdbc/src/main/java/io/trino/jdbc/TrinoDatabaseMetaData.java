@@ -28,7 +28,6 @@ import java.sql.ResultSet;
 import java.sql.RowIdLifetime;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -1519,7 +1518,10 @@ public class TrinoDatabaseMetaData
     private ResultSet select(String sql)
             throws SQLException
     {
-        Statement statement = getConnection().createStatement();
+        TrinoStatement statement = (TrinoStatement) getConnection().createStatement();
+        // the metadata calls match names as stored, whatever the SQL-session collation; a query
+        // the user writes over the metadata tables uses it
+        statement.withoutCollation();
         TrinoResultSet resultSet;
         try {
             resultSet = (TrinoResultSet) statement.executeQuery(sql);

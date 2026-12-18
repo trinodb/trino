@@ -15,6 +15,7 @@ package io.trino.operator.scalar.timetz;
 
 import io.airlift.slice.Slice;
 import io.trino.operator.scalar.TimeField;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
@@ -40,8 +41,9 @@ public final class DateDiff
 
     @LiteralParameters({"x", "p"})
     @SqlType(StandardTypes.BIGINT)
+    @CollationParameters("c")
     public static long diff(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType("time(p) with time zone") long left,
             @SqlType("time(p) with time zone") long right)
     {
@@ -56,8 +58,9 @@ public final class DateDiff
 
     @LiteralParameters({"x", "p"})
     @SqlType(StandardTypes.BIGINT)
+    @CollationParameters("c")
     public static long diff(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType("time(p) with time zone") LongTimeWithTimeZone left,
             @SqlType("time(p) with time zone") LongTimeWithTimeZone right)
     {

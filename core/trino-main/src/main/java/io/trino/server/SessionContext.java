@@ -21,6 +21,7 @@ import io.trino.client.ProtocolHeaders;
 import io.trino.spi.security.Identity;
 import io.trino.spi.security.SelectedRole;
 import io.trino.spi.session.ResourceEstimates;
+import io.trino.spi.type.Collation;
 import io.trino.transaction.TransactionId;
 
 import java.util.HashMap;
@@ -39,6 +40,7 @@ public class SessionContext
     private final Optional<String> catalog;
     private final Optional<String> schema;
     private final Optional<String> path;
+    private final Optional<String> collation;
 
     private final Optional<Identity> authenticatedIdentity;
     private final Identity identity;
@@ -70,6 +72,7 @@ public class SessionContext
             Optional<String> catalog,
             Optional<String> schema,
             Optional<String> path,
+            Optional<String> collation,
             Optional<Identity> authenticatedIdentity,
             Identity identity,
             Identity originalIdentity,
@@ -95,6 +98,7 @@ public class SessionContext
         this.catalog = requireNonNull(catalog, "catalog is null");
         this.schema = requireNonNull(schema, "schema is null");
         this.path = requireNonNull(path, "path is null");
+        this.collation = requireNonNull(collation, "collation is null");
         this.authenticatedIdentity = requireNonNull(authenticatedIdentity, "authenticatedIdentity is null");
         this.identity = requireNonNull(identity, "identity is null");
         this.originalIdentity = requireNonNull(originalIdentity, "originalIdentity is null");
@@ -157,6 +161,12 @@ public class SessionContext
     public Optional<String> getPath()
     {
         return path;
+    }
+
+    /// The SQL-session collation the client carries, in its SQL form.
+    public Optional<String> getCollation()
+    {
+        return collation;
     }
 
     public Optional<String> getSource()
@@ -248,6 +258,7 @@ public class SessionContext
                 catalog,
                 schema,
                 path,
+                collation,
                 authenticatedIdentity,
                 identity,
                 originalIdentity,
@@ -292,6 +303,7 @@ public class SessionContext
                 session.getCatalog(),
                 session.getSchema(),
                 Optional.of(session.getPath().getRawPath()),
+                session.getCollation().map(Collation::name),
                 Optional.empty(),
                 session.getIdentity(),
                 session.getOriginalIdentity(),

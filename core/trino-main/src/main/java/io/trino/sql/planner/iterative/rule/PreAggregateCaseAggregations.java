@@ -73,6 +73,7 @@ import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
 import static io.trino.sql.planner.plan.Patterns.aggregation;
 import static io.trino.sql.planner.plan.Patterns.project;
 import static io.trino.sql.planner.plan.Patterns.source;
+import static io.trino.type.collation.Collations.hasNonDefaultCollation;
 import static java.util.Objects.requireNonNull;
 import static java.util.function.Function.identity;
 import static java.util.function.Predicate.not;
@@ -159,6 +160,11 @@ public class PreAggregateCaseAggregations
                 .collect(toImmutableSet());
         if (extraGroupingKeys.size() != 1) {
             // pre-aggregation can have single extra symbol
+            return Result.empty();
+        }
+        if (hasNonDefaultCollation(getOnlyElement(extraGroupingKeys).type())) {
+            // grouping by a collated string keeps one of the strings equal under the collation, but
+            // the case conditions can tell them apart
             return Result.empty();
         }
 

@@ -20,6 +20,7 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BufferedArrayValueBuilder;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
@@ -44,8 +45,9 @@ public final class JoniRegexpReplaceLambdaFunction
     @LiteralParameters("x")
     @SqlType("varchar")
     @SqlNullable
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
     public Slice regexpReplace(
-            @SqlType("varchar") Slice source,
+            @SqlType("varchar COLLATE c") Slice source,
             @SqlType(JoniRegexpType.NAME) JoniRegexp pattern,
             @SqlType("function(array(varchar), varchar(x))") UnaryFunctionInterface replaceFunction)
     {

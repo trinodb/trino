@@ -18,6 +18,7 @@ import io.trino.json.Json;
 import io.trino.json.JsonItemBuilder;
 import io.trino.json.JsonItems;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.StandardTypes;
@@ -73,7 +74,8 @@ public final class JsonInputFunctions
 
     @ScalarFunction(value = VARCHAR_TO_JSON, hidden = true)
     @SqlType(StandardTypes.JSON)
-    public static Json varcharToJson(@SqlType(StandardTypes.VARCHAR) Slice inputExpression, @SqlType(StandardTypes.BOOLEAN) boolean failOnError)
+    @CollationParameters("c")
+    public static Json varcharToJson(@SqlType("varchar COLLATE c") Slice inputExpression, @SqlType(StandardTypes.BOOLEAN) boolean failOnError)
     {
         // Pass the raw UTF-8 bytes directly to the byte-mode Jackson parser instead
         // of wrapping in InputStreamReader (which would force decode-to-chars).

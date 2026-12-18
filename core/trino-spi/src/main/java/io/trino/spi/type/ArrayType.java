@@ -108,6 +108,10 @@ public class ArrayType
     @Override
     public TypeOperatorDeclaration getTypeOperatorDeclaration(TypeOperators typeOperators)
     {
+        if (CollatedStrings.containsCollatedString(this)) {
+            // the nested operators compare under the collations of typeOperators
+            return buildTypeOperators(typeOperators);
+        }
         if (operatorDeclaration == null) {
             generateTypeOperators(typeOperators);
         }
@@ -119,7 +123,12 @@ public class ArrayType
         if (operatorDeclaration != null) {
             return;
         }
-        operatorDeclaration = TypeOperatorDeclaration.builder(getJavaType())
+        operatorDeclaration = buildTypeOperators(typeOperators);
+    }
+
+    private TypeOperatorDeclaration buildTypeOperators(TypeOperators typeOperators)
+    {
+        return TypeOperatorDeclaration.builder(getJavaType())
                 .addReadValueOperators(getReadValueOperatorMethodHandles(typeOperators, elementType))
                 .addEqualOperators(getEqualOperatorMethodHandles(typeOperators, elementType))
                 .addHashCodeOperators(getHashCodeOperatorMethodHandles(typeOperators, elementType))

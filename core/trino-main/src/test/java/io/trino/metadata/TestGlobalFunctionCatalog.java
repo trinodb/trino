@@ -30,6 +30,7 @@ import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.Signature;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.function.TypeVariableConstraint;
+import io.trino.spi.function.VariableDeclaration;
 import io.trino.spi.function.table.ConnectorTableFunctionHandle;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.NumericExpression;
@@ -47,6 +48,7 @@ import org.junit.jupiter.api.Test;
 import java.lang.invoke.MethodHandles;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Stream;
 
@@ -54,6 +56,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.metadata.InternalFunctionBundle.extractFunctions;
+import static io.trino.metadata.OperatorNameUtil.mangleOperatorName;
 import static io.trino.metadata.OperatorNameUtil.unmangleOperator;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
@@ -62,6 +65,7 @@ import static io.trino.spi.function.TypeVariableConstraint.typeVariable;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.HyperLogLogType.HYPER_LOG_LOG;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypeDescriptors;
 import static io.trino.sql.analyzer.TypeDescriptorTranslator.parseTypeTemplate;
@@ -144,7 +148,88 @@ public class TestGlobalFunctionCatalog
             case TypeTemplate.TypeApplication(_, List<TemplateParameter> parameters) -> parameters.stream().allMatch(parameter -> switch (parameter) {
                 case TemplateParameter.TypeArgument(_, TypeTemplate type) -> isGround(type);
                 case TemplateParameter.NumericArgument(NumericExpression value) -> value instanceof NumericExpression.Literal;
+                case TemplateParameter.TextArgument _ -> true;
+                case TemplateParameter.TextVariable _ -> false;
             });
+        };
+    }
+
+    // A plain varchar parameter takes a string of the default collation that the function does not
+    // compare, and a function that compares its strings by code point declares a collation variable
+    // compared in ucs_basic. Every other built-in declares a collation variable it combines or
+    // determines, so a new built-in is classified deliberately.
+    @Test
+    public void testFunctionsOverDefaultCollationStrings()
+    {
+        TypeOperators typeOperators = new TypeOperators();
+        FunctionBundle functions = SystemFunctionBundle.create(new FeaturesConfig(), typeOperators, new BlockTypeOperators(typeOperators), NodeVersion.UNKNOWN);
+        Set<String> plain = functions.getFunctions().stream()
+                .filter(function -> !isCast(function))
+                .filter(function -> function.getSignature().getArgumentTypes().stream().anyMatch(TestGlobalFunctionCatalog::hasPlainVarchar))
+                .map(FunctionMetadata::getCanonicalName)
+                .collect(toImmutableSet());
+        assertThat(plain).containsExactlyInAnyOrder(
+                "$internal$dynamic_filter_function",
+                "$internal$dynamic_filter_nullable_function",
+                "$like",
+                "$like_pattern",
+                "$operator$SUBSCRIPT",
+                "json_array_contains",
+                "normalize",
+                "regexp_replace",
+                "replace",
+                "translate");
+        Set<String> comparedInCodePoints = functions.getFunctions().stream()
+                .filter(function -> function.getSignature().getVariables().stream()
+                        .anyMatch(variable -> variable instanceof VariableDeclaration.CollationVariable(_, _, Optional<String> comparedIn) && comparedIn.equals(Optional.of("ucs_basic"))))
+                .map(FunctionMetadata::getCanonicalName)
+                .collect(toImmutableSet());
+        assertThat(comparedInCodePoints).containsExactlyInAnyOrder(
+                "approx_most_frequent",
+                "approx_set",
+                "cosine_distance",
+                "cosine_similarity",
+                "ends_with",
+                "hamming_distance",
+                "json_array_contains",
+                "levenshtein_distance",
+                "ltrim",
+                "regexp_count",
+                "regexp_extract",
+                "regexp_extract_all",
+                "regexp_like",
+                "regexp_position",
+                "regexp_replace",
+                "regexp_split",
+                "replace",
+                "rtrim",
+                "split",
+                "split_part",
+                "split_to_map",
+                "split_to_multimap",
+                "starts_with",
+                "strpos",
+                "translate",
+                "trim",
+                "url_extract_parameter");
+    }
+
+    private static boolean isCast(FunctionMetadata function)
+    {
+        String name = function.getCanonicalName();
+        return name.equals(mangleOperatorName(OperatorType.CAST)) || name.equals(mangleOperatorName(OperatorType.SATURATED_FLOOR_CAST));
+    }
+
+    private static boolean hasPlainVarchar(TypeTemplate template)
+    {
+        return switch (template) {
+            case TypeTemplate.TypeVariable _ -> false;
+            case TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters) -> {
+                if (base.equalsIgnoreCase(StandardTypes.VARCHAR)) {
+                    yield parameters.stream().noneMatch(parameter -> parameter instanceof TemplateParameter.TextVariable || parameter instanceof TemplateParameter.TextArgument);
+                }
+                yield parameters.stream().anyMatch(parameter -> parameter instanceof TemplateParameter.TypeArgument(_, TypeTemplate type) && hasPlainVarchar(type));
+            }
         };
     }
 
@@ -197,6 +282,116 @@ public class TestGlobalFunctionCatalog
                 .among(functionSignature(ImmutableList.of("T", "T"), "boolean", ImmutableList.of(typeVariable("T"))))
                 .forParameters(BIGINT, BIGINT)
                 .returns(functionSignature("bigint", "bigint"));
+    }
+
+    @Test
+    public void testResolveFunctionPrefersDeclaredTypeOverTypeVariable()
+    {
+        // each generic declaration binds the argument exactly, and each binds the other's declared
+        // argument, so the one declaring a type where the other declares a variable is chosen,
+        // whatever the order of the candidates
+        assertThatResolveFunction()
+                .among(
+                        functionSignature(ImmutableList.of("T"), "bigint", ImmutableList.of(typeVariable("T"))),
+                        functionSignature(ImmutableList.of("array(E)"), "boolean", ImmutableList.of(typeVariable("E"))))
+                .forParameters(new ArrayType(BIGINT))
+                .returns(functionSignature(ImmutableList.of("array(bigint)"), "boolean"));
+        assertThatResolveFunction()
+                .among(
+                        functionSignature(ImmutableList.of("array(E)"), "boolean", ImmutableList.of(typeVariable("E"))),
+                        functionSignature(ImmutableList.of("T"), "bigint", ImmutableList.of(typeVariable("T"))))
+                .forParameters(new ArrayType(BIGINT))
+                .returns(functionSignature(ImmutableList.of("array(bigint)"), "boolean"));
+        // other arguments still choose the declaration over the variable
+        assertThatResolveFunction()
+                .among(
+                        functionSignature(ImmutableList.of("T"), "bigint", ImmutableList.of(typeVariable("T"))),
+                        functionSignature(ImmutableList.of("array(E)"), "boolean", ImmutableList.of(typeVariable("E"))))
+                .forParameters(BIGINT)
+                .returns(functionSignature(ImmutableList.of("bigint"), "bigint"));
+    }
+
+    @Test
+    public void testResolveFunctionAmbiguousWithRecurringTypeVariable()
+    {
+        // f(bigint, U) names a type where f(T, T) declares T, but T also requires the arguments to
+        // agree, so neither is more specific, in either order of the candidates
+        for (boolean reversed : new boolean[] {false, true}) {
+            Signature.Builder same = functionSignature(ImmutableList.of("T", "T"), "bigint", ImmutableList.of(typeVariable("T")));
+            Signature.Builder first = functionSignature(ImmutableList.of("bigint", "U"), "boolean", ImmutableList.of(typeVariable("U")));
+            assertThatThrownBy(() -> assertThatResolveFunction()
+                    .among(reversed ? new Signature.Builder[] {first, same} : new Signature.Builder[] {same, first})
+                    .forParameters(BIGINT, BIGINT)
+                    .returns(functionSignature(ImmutableList.of("bigint", "bigint"), "bigint")))
+                    .hasMessageContaining("Could not choose a best candidate operator");
+        }
+    }
+
+    @Test
+    public void testResolveFunctionAmbiguousWithConstrainedVariable()
+    {
+        // f(U, V) requires V to be orderable, which f(bigint, T) does not, while f(bigint, T) names a
+        // type where f(U, V) declares U: neither is more specific, in either order of the candidates
+        for (boolean reversed : new boolean[] {false, true}) {
+            Signature.Builder named = functionSignature(ImmutableList.of("bigint", "T"), "bigint", ImmutableList.of(typeVariable("T")));
+            Signature.Builder orderable = functionSignature(
+                    ImmutableList.of("U", "V"),
+                    "boolean",
+                    ImmutableList.of(typeVariable("U"), TypeVariableConstraint.builder("V").orderableRequired().build()));
+            assertThatThrownBy(() -> assertThatResolveFunction()
+                    .among(reversed ? new Signature.Builder[] {orderable, named} : new Signature.Builder[] {named, orderable})
+                    .forParameters(BIGINT, BIGINT)
+                    .returns(functionSignature(ImmutableList.of("bigint", "bigint"), "bigint")))
+                    .hasMessageContaining("Could not choose a best candidate operator");
+        }
+    }
+
+    @Test
+    public void testResolveFunctionAmbiguousWithAgreementElsewhere()
+    {
+        // f(bigint, U, W) names a type where f(T, V, V) declares T, but f(T, V, V) requires its last
+        // two arguments to agree, which f(bigint, U, W) does not, so neither is more specific
+        for (boolean reversed : new boolean[] {false, true}) {
+            Signature.Builder agreeing = functionSignature(ImmutableList.of("T", "V", "V"), "bigint", ImmutableList.of(typeVariable("T"), typeVariable("V")));
+            Signature.Builder first = functionSignature(ImmutableList.of("bigint", "U", "W"), "boolean", ImmutableList.of(typeVariable("U"), typeVariable("W")));
+            assertThatThrownBy(() -> assertThatResolveFunction()
+                    .among(reversed ? new Signature.Builder[] {first, agreeing} : new Signature.Builder[] {agreeing, first})
+                    .forParameters(BIGINT, BIGINT, BIGINT)
+                    .returns(functionSignature(ImmutableList.of("bigint", "bigint", "bigint"), "bigint")))
+                    .hasMessageContaining("Could not choose a best candidate operator");
+        }
+    }
+
+    @Test
+    public void testResolveFunctionKeepsChoiceAmongIncomparableCoercedCandidates()
+    {
+        // f(bigint, bigint) and f(T, T) each bind the other once the integer is coerced, and their
+        // declarations are incomparable by the structural rule, so the comparison does not make
+        // the call ambiguous: the candidates are chosen among as without it
+        for (boolean reversed : new boolean[] {false, true}) {
+            Signature.Builder declared = functionSignature(ImmutableList.of("bigint", "bigint"), "boolean");
+            Signature.Builder same = functionSignature(ImmutableList.of("T", "T"), "boolean", ImmutableList.of(typeVariable("T")));
+            assertThatResolveFunction()
+                    .among(reversed ? new Signature.Builder[] {same, declared} : new Signature.Builder[] {declared, same})
+                    .forParameters(INTEGER, BIGINT)
+                    .returns(functionSignature(ImmutableList.of("bigint", "bigint"), "boolean"));
+        }
+    }
+
+    @Test
+    public void testResolveFunctionAmbiguousWithoutStrictlyMoreSpecific()
+    {
+        // each declaration binds the other's arguments and neither declares a type where the other
+        // declares a variable, so the call is ambiguous in either order of the candidates
+        for (boolean reversed : new boolean[] {false, true}) {
+            Signature.Builder pair = functionSignature(ImmutableList.of("T", "U"), "bigint", ImmutableList.of(typeVariable("T"), typeVariable("U")));
+            Signature.Builder same = functionSignature(ImmutableList.of("T", "T"), "boolean", ImmutableList.of(typeVariable("T")));
+            assertThatThrownBy(() -> assertThatResolveFunction()
+                    .among(reversed ? new Signature.Builder[] {same, pair} : new Signature.Builder[] {pair, same})
+                    .forParameters(BIGINT, BIGINT)
+                    .returns(functionSignature(ImmutableList.of("bigint", "bigint"), "bigint")))
+                    .hasMessageContaining("Could not choose a best candidate operator");
+        }
     }
 
     @Test

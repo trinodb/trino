@@ -25,6 +25,7 @@ import io.airlift.units.Duration;
 import io.opentelemetry.api.trace.Span;
 import io.trino.client.ProtocolHeaders;
 import io.trino.connector.CatalogHandle;
+import io.trino.execution.StoredPreparedStatement;
 import io.trino.metadata.SessionPropertyManager;
 import io.trino.security.AccessControl;
 import io.trino.security.SecurityContext;
@@ -35,6 +36,7 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.security.Identity;
 import io.trino.spi.security.SelectedRole;
 import io.trino.spi.session.ResourceEstimates;
+import io.trino.spi.type.Collation;
 import io.trino.spi.type.TimeZoneKey;
 import io.trino.sql.SqlPath;
 import io.trino.sql.tree.Execute;
@@ -76,6 +78,7 @@ public final class Session
     private final Optional<String> catalog;
     private final Optional<String> schema;
     private final SqlPath path;
+    private final Optional<Collation> collation;
     private final TimeZoneKey timeZoneKey;
     private final Locale locale;
     private final Optional<String> remoteUserAddress;
@@ -110,6 +113,7 @@ public final class Session
             Optional<String> catalog,
             Optional<String> schema,
             SqlPath path,
+            Optional<Collation> collation,
             Optional<String> traceToken,
             TimeZoneKey timeZoneKey,
             Locale locale,
@@ -140,6 +144,7 @@ public final class Session
         this.catalog = requireNonNull(catalog, "catalog is null");
         this.schema = requireNonNull(schema, "schema is null");
         this.path = requireNonNull(path, "path is null");
+        this.collation = requireNonNull(collation, "collation is null");
         this.traceToken = requireNonNull(traceToken, "traceToken is null");
         this.timeZoneKey = requireNonNull(timeZoneKey, "timeZoneKey is null");
         this.locale = requireNonNull(locale, "locale is null");
@@ -212,6 +217,12 @@ public final class Session
     public SqlPath getPath()
     {
         return path;
+    }
+
+    /// The SQL-session collation, which `SET COLLATION` sets (ISO/IEC 9075-2 19.10).
+    public Optional<Collation> getCollation()
+    {
+        return collation;
     }
 
     public TimeZoneKey getTimeZoneKey()
@@ -315,9 +326,15 @@ public final class Session
 
     public String getPreparedStatement(String name)
     {
-        String sql = preparedStatements.get(name);
-        checkCondition(sql != null, NOT_FOUND, "Prepared statement not found: %s", name);
-        return sql;
+        return getStoredPreparedStatement(name).sql();
+    }
+
+    /// A prepared statement with the SQL-session collation it was prepared in.
+    public StoredPreparedStatement getStoredPreparedStatement(String name)
+    {
+        String stored = preparedStatements.get(name);
+        checkCondition(stored != null, NOT_FOUND, "Prepared statement not found: %s", name);
+        return StoredPreparedStatement.parse(stored);
     }
 
     public ProtocolHeaders getProtocolHeaders()
@@ -390,6 +407,7 @@ public final class Session
                 catalog,
                 schema,
                 path,
+                collation,
                 traceToken,
                 timeZoneKey,
                 locale,
@@ -465,6 +483,7 @@ public final class Session
                 catalog,
                 schema,
                 path,
+                collation,
                 traceToken,
                 timeZoneKey,
                 locale,
@@ -500,6 +519,7 @@ public final class Session
                 catalog,
                 schema,
                 path,
+                collation,
                 traceToken,
                 timeZoneKey,
                 locale,
@@ -534,6 +554,7 @@ public final class Session
                 catalog,
                 schema,
                 path,
+                collation,
                 traceToken,
                 timeZoneKey,
                 locale,
@@ -553,6 +574,48 @@ public final class Session
                 protocolHeaders,
                 exchangeEncryptionKey,
                 Optional.empty());
+    }
+
+    /// This session with another SQL-session collation, or without one, as for analysis that must
+    /// not depend on it.
+    public Session withCollation(Optional<Collation> collation)
+    {
+        return new Session(
+                queryId,
+                querySpan,
+                transactionId,
+                clientTransactionSupport,
+                identity,
+                originalIdentity,
+                source,
+                catalog,
+                schema,
+                path,
+                requireNonNull(collation, "collation is null"),
+                traceToken,
+                timeZoneKey,
+                locale,
+                remoteUserAddress,
+                userAgent,
+                clientInfo,
+                clientTags,
+                clientCapabilities,
+                resourceEstimates,
+                start,
+                systemProperties,
+                defaultedSystemProperties,
+                catalogProperties,
+                defaultedCatalogProperties,
+                sessionPropertyManager,
+                preparedStatements,
+                protocolHeaders,
+                exchangeEncryptionKey,
+                queryDataEncoding);
+    }
+
+    public Session withoutCollation()
+    {
+        return withCollation(Optional.empty());
     }
 
     public ConnectorSession toConnectorSession()
@@ -592,6 +655,7 @@ public final class Session
                 catalog,
                 schema,
                 path,
+                collation.map(Collation::name),
                 traceToken,
                 timeZoneKey,
                 locale,
@@ -623,6 +687,7 @@ public final class Session
                 .add("catalog", catalog.orElse(null))
                 .add("schema", schema.orElse(null))
                 .add("path", path)
+                .add("collation", collation.orElse(null))
                 .add("traceToken", traceToken.orElse(null))
                 .add("timeZoneKey", timeZoneKey)
                 .add("locale", locale)
@@ -733,6 +798,7 @@ public final class Session
         private String catalog;
         private String schema;
         private SqlPath path = EMPTY_PATH;
+        private Optional<Collation> collation = Optional.empty();
         private Optional<String> traceToken = Optional.empty();
         private TimeZoneKey timeZoneKey;
         private Locale locale;
@@ -770,6 +836,7 @@ public final class Session
             this.source = session.source.orElse(null);
             this.catalog = session.catalog.orElse(null);
             this.path = session.path;
+            this.collation = session.collation;
             this.schema = session.schema.orElse(null);
             this.traceToken = requireNonNull(session.traceToken, "traceToken is null");
             this.timeZoneKey = session.timeZoneKey;
@@ -873,6 +940,13 @@ public final class Session
         public SessionBuilder setPath(SqlPath path)
         {
             this.path = path;
+            return this;
+        }
+
+        @CanIgnoreReturnValue
+        public SessionBuilder setCollation(Optional<Collation> collation)
+        {
+            this.collation = requireNonNull(collation, "collation is null");
             return this;
         }
 
@@ -1042,6 +1116,7 @@ public final class Session
                     Optional.ofNullable(catalog),
                     Optional.ofNullable(schema),
                     path,
+                    collation,
                     traceToken,
                     timeZoneKey != null ? timeZoneKey : TimeZoneKey.getTimeZoneKey(TimeZone.getDefault().getID()),
                     locale != null ? locale : Locale.getDefault(),

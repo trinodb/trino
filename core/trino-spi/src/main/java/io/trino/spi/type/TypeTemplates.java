@@ -14,6 +14,8 @@
 package io.trino.spi.type;
 
 import io.trino.spi.type.TemplateParameter.NumericArgument;
+import io.trino.spi.type.TemplateParameter.TextArgument;
+import io.trino.spi.type.TemplateParameter.TextVariable;
 import io.trino.spi.type.TemplateParameter.TypeArgument;
 import io.trino.spi.type.TypeTemplate.TypeApplication;
 import io.trino.spi.type.TypeTemplate.TypeVariable;
@@ -32,6 +34,14 @@ public final class TypeTemplates
     /// Substitutes the given type- and numeric-variable bindings, producing a ground type descriptor.
     public static TypeDescriptor bind(TypeTemplate template, Map<String, TypeDescriptor> typeBindings, Map<String, Long> numericBindings)
     {
+        return bind(template, typeBindings, numericBindings, Map.of());
+    }
+
+    /// Substitutes the given type-, numeric-, and text-variable bindings, producing a ground type
+    /// descriptor. A text variable bound to empty is the parameter's absence, such as the default
+    /// collation of a character string type.
+    public static TypeDescriptor bind(TypeTemplate template, Map<String, TypeDescriptor> typeBindings, Map<String, Long> numericBindings, Map<String, Optional<String>> textBindings)
+    {
         return switch (template) {
             case TypeVariable(String name) -> {
                 TypeDescriptor binding = typeBindings.get(name);
@@ -43,18 +53,28 @@ public final class TypeTemplates
             case TypeApplication(String base, List<TemplateParameter> parameters) -> {
                 List<TypeParameter> bound = new ArrayList<>(parameters.size());
                 for (TemplateParameter parameter : parameters) {
-                    bound.add(bind(parameter, typeBindings, numericBindings));
+                    if (parameter instanceof TextVariable(String name)) {
+                        Optional<String> value = textBindings.get(name);
+                        if (value == null) {
+                            throw new IllegalArgumentException("No binding for text variable " + name);
+                        }
+                        value.map(TypeParameter::textParameter).ifPresent(bound::add);
+                        continue;
+                    }
+                    bound.add(bind(parameter, typeBindings, numericBindings, textBindings));
                 }
                 yield new TypeDescriptor(base, bound);
             }
         };
     }
 
-    private static TypeParameter bind(TemplateParameter parameter, Map<String, TypeDescriptor> typeBindings, Map<String, Long> numericBindings)
+    private static TypeParameter bind(TemplateParameter parameter, Map<String, TypeDescriptor> typeBindings, Map<String, Long> numericBindings, Map<String, Optional<String>> textBindings)
     {
         return switch (parameter) {
-            case TypeArgument(Optional<String> name, TypeTemplate type) -> TypeParameter.typeParameter(name, bind(type, typeBindings, numericBindings));
+            case TypeArgument(Optional<String> name, TypeTemplate type) -> TypeParameter.typeParameter(name, bind(type, typeBindings, numericBindings, textBindings));
             case NumericArgument(NumericExpression value) -> TypeParameter.numericParameter(NumericExpressions.evaluate(value, numericBindings).longValueExact());
+            case TextArgument(String value) -> TypeParameter.textParameter(value);
+            case TextVariable(String name) -> throw new IllegalArgumentException("Unbound text variable: " + name);
         };
     }
 
@@ -87,6 +107,8 @@ public final class TypeTemplates
         return switch (parameter) {
             case TypeArgument(Optional<String> _, TypeTemplate type) -> isCalculated(type);
             case NumericArgument(NumericExpression value) -> !(value instanceof NumericExpression.Literal);
+            case TextArgument _ -> false;
+            case TextVariable _ -> true;
         };
     }
 
@@ -106,6 +128,7 @@ public final class TypeTemplates
         return switch (parameter) {
             case TypeParameter.Type(Optional<String> name, TypeDescriptor type) -> new TypeArgument(name, fromTypeDescriptor(type));
             case TypeParameter.Numeric(long value) -> new NumericArgument(new NumericExpression.Literal(value));
+            case TypeParameter.Text(String value) -> new TextArgument(value);
         };
     }
 
@@ -117,6 +140,20 @@ public final class TypeTemplates
     public static NumericExpression numericVariable(String name)
     {
         return new NumericExpression.Variable(name);
+    }
+
+    /// An unbounded `varchar` of the collation a collation variable binds: `varchar COLLATE c`
+    /// in an annotated signature.
+    public static TypeTemplate collatedVarchar(String collationVariable)
+    {
+        return collatedVarchar(new NumericExpression.Literal(VarcharType.UNBOUNDED_LENGTH), collationVariable);
+    }
+
+    /// A `varchar` of the given length and of the collation a collation variable binds:
+    /// `varchar(x) COLLATE c` in an annotated signature.
+    public static TypeTemplate collatedVarchar(NumericExpression length, String collationVariable)
+    {
+        return new TypeApplication(StandardTypes.VARCHAR, List.of(new NumericArgument(length), new TextVariable(collationVariable)));
     }
 
     public static TemplateParameter argument(TypeTemplate type)

@@ -15,6 +15,7 @@ package io.trino.operator.scalar.timestamptz;
 
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
@@ -38,8 +39,9 @@ public final class DateTrunc
 
     @LiteralParameters({"x", "p"})
     @SqlType("timestamp(p) with time zone")
+    @CollationParameters("c")
     public static long truncate(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType("timestamp(p) with time zone") long packedEpochMillis)
     {
         ISOChronology chronology = unpackChronology(packedEpochMillis);
@@ -57,8 +59,9 @@ public final class DateTrunc
 
     @LiteralParameters({"x", "p"})
     @SqlType("timestamp(p) with time zone")
+    @CollationParameters("c")
     public static LongTimestampWithTimeZone truncate(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType("varchar(x) COLLATE c") Slice unit,
             @SqlType("timestamp(p) with time zone") LongTimestampWithTimeZone timestamp)
     {
         ISOChronology chronology = getChronology(getTimeZoneKey(timestamp.getTimeZoneKey()));

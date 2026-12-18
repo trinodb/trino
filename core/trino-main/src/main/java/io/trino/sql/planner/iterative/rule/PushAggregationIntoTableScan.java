@@ -17,10 +17,13 @@ import com.google.common.collect.ImmutableBiMap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
+import io.trino.connector.system.GlobalSystemConnector;
 import io.trino.matching.Capture;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
+import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TableHandle;
+import io.trino.operator.aggregation.CountColumn;
 import io.trino.spi.connector.AggregateFunction;
 import io.trino.spi.connector.AggregationApplicationResult;
 import io.trino.spi.connector.Assignment;
@@ -29,6 +32,7 @@ import io.trino.spi.connector.SortItem;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.Variable;
 import io.trino.spi.function.BoundSignature;
+import io.trino.spi.function.FunctionId;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Expression;
@@ -53,18 +57,25 @@ import java.util.stream.IntStream;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.SystemSessionProperties.isAllowPushdownIntoConnectors;
 import static io.trino.matching.Capture.newCapture;
+import static io.trino.operator.aggregation.AggregationFromAnnotationsParser.parseFunctionDefinitions;
+import static io.trino.sql.planner.ConnectorExpressionTranslator.supportsCollatedOperations;
 import static io.trino.sql.planner.iterative.rule.Rules.deriveTableStatisticsForPushdown;
 import static io.trino.sql.planner.plan.Patterns.Aggregation.step;
 import static io.trino.sql.planner.plan.Patterns.aggregation;
 import static io.trino.sql.planner.plan.Patterns.source;
 import static io.trino.sql.planner.plan.Patterns.tableScan;
+import static io.trino.type.collation.Collations.hasNonDefaultCollation;
 import static java.util.Objects.requireNonNull;
 
 public class PushAggregationIntoTableScan
         implements Rule<AggregationNode>
 {
+    // the built-in count over a column, by its id, which no other function shares
+    private static final FunctionId COUNT_COLUMN = getOnlyElement(parseFunctionDefinitions(CountColumn.class)).getFunctionMetadata().getFunctionId();
+
     private static final Capture<TableScanNode> TABLE_SCAN = newCapture();
 
     private static final Pattern<AggregationNode> PATTERN =
@@ -130,6 +141,13 @@ public class PushAggregationIntoTableScan
 
         if (groupingKeys.isEmpty() && aggregations.isEmpty()) {
             // Global aggregation with no aggregate functions. No point to push this down into connector.
+            return Optional.empty();
+        }
+
+        if ((groupingKeys.stream().anyMatch(symbol -> hasNonDefaultCollation(symbol.type()))
+                || aggregations.values().stream().anyMatch(aggregation -> comparesCollatedStrings(aggregation)))
+                && !supportsCollatedOperations(plannerContext.getMetadata(), session, tableScan.getTable().catalogHandle())) {
+            // a connector that ignores collations would group, deduplicate, or order collated strings by their bytes
             return Optional.empty();
         }
 
@@ -224,6 +242,25 @@ public class PushAggregationIntoTableScan
                                 // table scan partitioning might have changed with new table handle
                                 Optional.empty()),
                         assignmentBuilder.build()));
+    }
+
+    /// Whether an aggregation compares a collated string: as a `DISTINCT` or ordering argument, or
+    /// as an argument of a function that compares its arguments, such as `max`. The built-in
+    /// `count` is pushed with its collated argument, because it only tests the values for null.
+    private static boolean comparesCollatedStrings(AggregationNode.Aggregation aggregation)
+    {
+        boolean collatedArgument = aggregation.getArguments().stream().anyMatch(argument -> hasNonDefaultCollation(argument.type()));
+        if (aggregation.getOrderingScheme().map(ordering -> ordering.orderBy().stream().anyMatch(symbol -> hasNonDefaultCollation(symbol.type()))).orElse(false)) {
+            return true;
+        }
+        return collatedArgument && (aggregation.isDistinct() || !isNonComparingAggregation(aggregation.getResolvedFunction()));
+    }
+
+    // the built-in count(T), which only tests its argument's values for null; any other function of
+    // the same name, such as a plugin's count over a type variable of its own, may compare them
+    private static boolean isNonComparingAggregation(ResolvedFunction function)
+    {
+        return function.catalogHandle().equals(GlobalSystemConnector.CATALOG_HANDLE) && function.functionId().equals(COUNT_COLUMN);
     }
 
     private static AggregateFunction toAggregateFunction(AggregationNode.Aggregation aggregation)

@@ -16,6 +16,7 @@ package io.trino.operator.scalar;
 import com.google.common.primitives.Ints;
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
@@ -37,7 +38,8 @@ public final class IpAddressFunctions
     @Description("Determines whether given IP address exists in the CIDR")
     @ScalarFunction
     @SqlType(StandardTypes.BOOLEAN)
-    public static boolean contains(@SqlType(StandardTypes.VARCHAR) Slice network, @SqlType(StandardTypes.IPADDRESS) Slice address)
+    @CollationParameters("c")
+    public static boolean contains(@SqlType("varchar COLLATE c") Slice network, @SqlType(StandardTypes.IPADDRESS) Slice address)
     {
         String cidr = network.toStringUtf8();
 

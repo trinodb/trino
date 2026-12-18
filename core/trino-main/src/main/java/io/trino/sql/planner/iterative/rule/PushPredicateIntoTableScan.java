@@ -67,6 +67,7 @@ import static io.trino.matching.Capture.newCapture;
 import static io.trino.sql.DynamicFilters.isDynamicFilter;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
+import static io.trino.sql.planner.ConnectorExpressionTranslator.supportsCollatedOperations;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.sql.planner.iterative.rule.Rules.deriveTableStatisticsForPushdown;
 import static io.trino.sql.planner.plan.Patterns.filter;
@@ -205,7 +206,8 @@ public class PushPredicateIntoTableScan
         ConnectorExpressionTranslation expressionTranslation = ConnectorExpressionTranslator.translateConjuncts(
                 session,
                 decomposedPredicate.remainingExpression(),
-                connectorExpressionAssignments.keySet());
+                connectorExpressionAssignments.keySet(),
+                supportsCollatedOperations(plannerContext.getMetadata(), session, node.getTable().catalogHandle()));
 
         Map<ColumnHandle, Symbol> assignments = ImmutableBiMap.copyOf(node.getAssignments()).inverse();
 

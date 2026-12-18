@@ -56,4 +56,9 @@ public enum ClientCapabilities
      * Whether clients support the session authorization set/reset feature
      */
     SESSION_AUTHORIZATION,
+
+    /// Whether the client carries the SQL-session collation that `SET COLLATION` sets: it sends the
+    /// collation in the collation request header and applies the set and reset collation response
+    /// headers. When this capability is not set, `SET COLLATION` fails.
+    COLLATION,
 }

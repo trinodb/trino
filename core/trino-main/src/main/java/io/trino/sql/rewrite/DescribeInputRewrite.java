@@ -17,9 +17,11 @@ import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
 import io.trino.Session;
 import io.trino.client.ClientCapabilities;
+import io.trino.execution.StoredPreparedStatement;
 import io.trino.execution.querystats.PlanOptimizersStatsCollector;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.spi.type.Type;
+import io.trino.sql.SessionPropertyResolver;
 import io.trino.sql.analyzer.Analysis;
 import io.trino.sql.analyzer.Analyzer;
 import io.trino.sql.analyzer.AnalyzerFactory;
@@ -63,11 +65,13 @@ public final class DescribeInputRewrite
         implements StatementRewrite.Rewrite
 {
     private final SqlParser parser;
+    private final SessionPropertyResolver sessionPropertyResolver;
 
     @Inject
-    public DescribeInputRewrite(SqlParser parser)
+    public DescribeInputRewrite(SqlParser parser, SessionPropertyResolver sessionPropertyResolver)
     {
         this.parser = requireNonNull(parser, "parser is null");
+        this.sessionPropertyResolver = requireNonNull(sessionPropertyResolver, "sessionPropertyResolver is null");
     }
 
     @Override
@@ -80,7 +84,7 @@ public final class DescribeInputRewrite
             WarningCollector warningCollector,
             PlanOptimizersStatsCollector planOptimizersStatsCollector)
     {
-        return new Rewriter(session, parser, analyzerFactory, parameters, parameterLookup, warningCollector, planOptimizersStatsCollector).process(node);
+        return new Rewriter(session, parser, sessionPropertyResolver, analyzerFactory, parameters, parameterLookup, warningCollector, planOptimizersStatsCollector).process(node);
     }
 
     private static final class Rewriter
@@ -94,6 +98,7 @@ public final class DescribeInputRewrite
 
         private final Session session;
         private final SqlParser parser;
+        private final SessionPropertyResolver sessionPropertyResolver;
         private final AnalyzerFactory analyzerFactory;
         private final List<Expression> parameters;
         private final Map<NodeRef<Parameter>, Expression> parameterLookup;
@@ -103,6 +108,7 @@ public final class DescribeInputRewrite
         public Rewriter(
                 Session session,
                 SqlParser parser,
+                SessionPropertyResolver sessionPropertyResolver,
                 AnalyzerFactory analyzerFactory,
                 List<Expression> parameters,
                 Map<NodeRef<Parameter>, Expression> parameterLookup,
@@ -111,6 +117,7 @@ public final class DescribeInputRewrite
         {
             this.session = requireNonNull(session, "session is null");
             this.parser = requireNonNull(parser, "parser is null");
+            this.sessionPropertyResolver = requireNonNull(sessionPropertyResolver, "sessionPropertyResolver is null");
             this.analyzerFactory = requireNonNull(analyzerFactory, "analyzerFactory is null");
             this.parameters = parameters;
             this.parameterLookup = parameterLookup;
@@ -128,11 +135,12 @@ public final class DescribeInputRewrite
 
         private Query rewriteDescribeInput(DescribeInput node)
         {
-            String sqlString = session.getPreparedStatement(node.getName().getValue());
-            Statement statement = parser.createStatement(sqlString);
+            StoredPreparedStatement preparedStatement = session.getStoredPreparedStatement(node.getName().getValue());
+            Statement statement = parser.createStatement(preparedStatement.sql());
 
-            // create  analysis for the query we are describing.
-            Analyzer analyzer = analyzerFactory.createAnalyzer(session, parameters, parameterLookup, warningCollector, planOptimizersStatsCollector);
+            // create  analysis for the query we are describing, in the SQL-session collation it
+            // is executed in
+            Analyzer analyzer = analyzerFactory.createAnalyzer(sessionPropertyResolver.getDescribedSessionPropertiesApplier(preparedStatement).apply(session), parameters, parameterLookup, warningCollector, planOptimizersStatsCollector);
             Analysis analysis = analyzer.analyze(statement, DESCRIBE);
 
             // get all parameters in query

@@ -23,6 +23,7 @@ import io.airlift.slice.Slices;
 import io.airlift.slice.SpookyHashV2;
 import io.airlift.slice.XxHash64;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
@@ -67,7 +68,8 @@ public final class VarbinaryFunctions
     @ScalarFunction("from_base64")
     @LiteralParameters("x")
     @SqlType(StandardTypes.VARBINARY)
-    public static Slice fromBase64Varchar(@SqlType("varchar(x)") Slice slice)
+    @CollationParameters("c")
+    public static Slice fromBase64Varchar(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         try {
             return Slices.wrappedHeapBuffer(Base64.getDecoder().decode(slice.toByteBuffer()));
@@ -102,7 +104,8 @@ public final class VarbinaryFunctions
     @ScalarFunction("from_base64url")
     @LiteralParameters("x")
     @SqlType(StandardTypes.VARBINARY)
-    public static Slice fromBase64UrlVarchar(@SqlType("varchar(x)") Slice slice)
+    @CollationParameters("c")
+    public static Slice fromBase64UrlVarchar(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         try {
             return Slices.wrappedHeapBuffer(Base64.getUrlDecoder().decode(slice.toByteBuffer()));
@@ -138,7 +141,8 @@ public final class VarbinaryFunctions
     @ScalarFunction("from_base32")
     @LiteralParameters("x")
     @SqlType(StandardTypes.VARBINARY)
-    public static Slice fromBase32Varchar(@SqlType("varchar(x)") Slice slice)
+    @CollationParameters("c")
+    public static Slice fromBase32Varchar(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         return decodeBase32(slice);
     }
@@ -185,7 +189,8 @@ public final class VarbinaryFunctions
     @ScalarFunction("from_hex")
     @LiteralParameters("x")
     @SqlType(StandardTypes.VARBINARY)
-    public static Slice fromHexVarchar(@SqlType("varchar(x)") Slice slice)
+    @CollationParameters("c")
+    public static Slice fromHexVarchar(@SqlType("varchar(x) COLLATE c") Slice slice)
     {
         int resultLength = slice.length() / 2;
         if (resultLength * 2 != slice.length()) {

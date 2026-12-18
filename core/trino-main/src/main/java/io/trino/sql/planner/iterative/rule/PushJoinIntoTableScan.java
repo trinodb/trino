@@ -54,6 +54,7 @@ import static io.trino.SystemSessionProperties.isAllowPushdownIntoConnectors;
 import static io.trino.matching.Capture.newCapture;
 import static io.trino.spi.predicate.Domain.onlyNull;
 import static io.trino.sql.ir.IrUtils.and;
+import static io.trino.sql.planner.ConnectorExpressionTranslator.supportsCollatedOperations;
 import static io.trino.sql.planner.iterative.rule.Rules.deriveTableStatisticsForPushdown;
 import static io.trino.sql.planner.plan.JoinType.FULL;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
@@ -118,7 +119,8 @@ public class PushJoinIntoTableScan
         ConnectorExpressionTranslation translation = ConnectorExpressionTranslator.translateConjuncts(
                 context.getSession(),
                 effectiveFilter,
-                Sets.union(leftAssignments.keySet(), rightAssignments.keySet()));
+                Sets.union(leftAssignments.keySet(), rightAssignments.keySet()),
+                supportsCollatedOperations(plannerContext.getMetadata(), context.getSession(), left.getTable().catalogHandle()));
 
         if (!translation.remainingExpression().equals(Booleans.TRUE)) {
             // TODO add extra filter node above join

@@ -48,6 +48,7 @@ public class ClientSession
     private final Optional<String> catalog;
     private final Optional<String> schema;
     private final List<String> path;
+    private final Optional<String> collation;
     private final ZoneId timeZone;
     private final Locale locale;
     private final Map<String, String> resourceEstimates;
@@ -93,6 +94,7 @@ public class ClientSession
             Optional<String> catalog,
             Optional<String> schema,
             List<String> path,
+            Optional<String> collation,
             ZoneId timeZone,
             Locale locale,
             Map<String, String> resourceEstimates,
@@ -119,6 +121,7 @@ public class ClientSession
         this.catalog = catalog;
         this.schema = schema;
         this.path = ImmutableList.copyOf(requireNonNull(path, "path is null"));
+        this.collation = requireNonNull(collation, "collation is null");
         this.locale = locale;
         this.timeZone = requireNonNull(timeZone, "timeZone is null");
         this.transactionId = transactionId;
@@ -226,6 +229,12 @@ public class ClientSession
         return path;
     }
 
+    /// The SQL-session collation, by name, such as `unicode_ci_pad`.
+    public Optional<String> getCollation()
+    {
+        return collation;
+    }
+
     public ZoneId getTimeZone()
     {
         return timeZone;
@@ -308,6 +317,7 @@ public class ClientSession
                 .add("catalog", catalog)
                 .add("schema", schema)
                 .add("path", path)
+                .add("collation", collation.orElse(null))
                 .add("traceToken", traceToken.orElse(null))
                 .add("timeZone", timeZone)
                 .add("locale", locale)
@@ -338,6 +348,7 @@ public class ClientSession
         private String catalog;
         private String schema;
         private List<String> path = ImmutableList.of();
+        private Optional<String> collation = Optional.empty();
         private ZoneId timeZone;
         private Locale locale;
         private Map<String, String> resourceEstimates = ImmutableMap.of();
@@ -369,6 +380,7 @@ public class ClientSession
             catalog = clientSession.getCatalog().orElse(null);
             schema = clientSession.getSchema().orElse(null);
             path = clientSession.getPath();
+            collation = clientSession.getCollation();
             timeZone = clientSession.getTimeZone();
             locale = clientSession.getLocale();
             resourceEstimates = clientSession.getResourceEstimates();
@@ -451,6 +463,12 @@ public class ClientSession
         public Builder schema(String schema)
         {
             this.schema = schema;
+            return this;
+        }
+
+        public Builder collation(Optional<String> collation)
+        {
+            this.collation = requireNonNull(collation, "collation is null");
             return this;
         }
 
@@ -548,6 +566,7 @@ public class ClientSession
                     Optional.ofNullable(catalog),
                     Optional.ofNullable(schema),
                     path,
+                    collation,
                     timeZone,
                     locale,
                     resourceEstimates,

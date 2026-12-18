@@ -50,6 +50,7 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spi.security.PrincipalType;
 import io.trino.spi.security.TrinoPrincipal;
 import io.trino.spi.session.PropertyMetadata;
+import io.trino.spi.type.Collation;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeSyntax;
 import io.trino.sql.SqlEnvironmentConfig;
@@ -87,6 +88,7 @@ import io.trino.sql.tree.Row;
 import io.trino.sql.tree.SelectItem;
 import io.trino.sql.tree.ShowBranches;
 import io.trino.sql.tree.ShowCatalogs;
+import io.trino.sql.tree.ShowCollations;
 import io.trino.sql.tree.ShowColumns;
 import io.trino.sql.tree.ShowCreate;
 import io.trino.sql.tree.ShowFunctions;
@@ -168,6 +170,7 @@ import static io.trino.sql.tree.CreateView.Security.DEFINER;
 import static io.trino.sql.tree.CreateView.Security.INVOKER;
 import static io.trino.sql.tree.LogicalExpression.and;
 import static io.trino.sql.tree.SaveMode.FAIL;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.joining;
@@ -235,6 +238,7 @@ public final class ShowQueriesRewrite
                 case ExplainAnalyze node -> visitExplainAnalyze(node);
                 case ShowBranches node -> visitShowBranches(node);
                 case ShowCatalogs node -> visitShowCatalogs(node);
+                case ShowCollations node -> visitShowCollations(node);
                 case ShowColumns node -> visitShowColumns(node);
                 case ShowCreate node -> visitShowCreate(node);
                 case ShowFunctions node -> visitShowFunctions(node);
@@ -255,15 +259,23 @@ public final class ShowQueriesRewrite
             this.session = requireNonNull(session, "session is null");
         }
 
+        // an explained statement that is not rewritten stays the user's own, so it keeps the
+        // SQL-session collation of the user's queries
         private Node visitExplain(Explain node)
         {
             Statement statement = (Statement) process(node.getStatement());
+            if (statement == node.getStatement()) {
+                return node;
+            }
             return new Explain(node.getLocation().orElseThrow(), statement, node.getOptions());
         }
 
         private Node visitExplainAnalyze(ExplainAnalyze node)
         {
             Statement statement = (Statement) process(node.getStatement());
+            if (statement == node.getStatement()) {
+                return node;
+            }
             return new ExplainAnalyze(node.getLocation().orElseThrow(), statement, node.isVerbose());
         }
 
@@ -429,6 +441,22 @@ public final class ShowQueriesRewrite
                     from(catalog, SCHEMATA.getSchemaTableName()),
                     predicate,
                     Optional.of(ordering(ascending("schema_name"))));
+        }
+
+        private Node visitShowCollations(ShowCollations node)
+        {
+            List<Expression> rows = collationRegistry().collationNames().stream()
+                    .map(name -> row(new StringLiteral(name), new StringLiteral(collationRegistry().isPadSpace(Collation.of(name)) ? "PAD SPACE" : "NO PAD")))
+                    .collect(toImmutableList());
+
+            Optional<Expression> predicate = node.getLikePattern().map(pattern ->
+                    new Predicated(null, identifier("Collation"), new LikePredicate(null, false, new StringLiteral(pattern), node.getEscape().map(StringLiteral::new))));
+
+            return simpleQuery(
+                    selectList(new AllColumns()),
+                    aliased(new Values(rows), "collations", ImmutableList.of("Collation", "Pad Attribute")),
+                    predicate,
+                    Optional.of(ordering(ascending("Collation"))));
         }
 
         private Node visitShowCatalogs(ShowCatalogs node)

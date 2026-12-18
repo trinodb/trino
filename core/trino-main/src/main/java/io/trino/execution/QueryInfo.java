@@ -63,6 +63,8 @@ public class QueryInfo
     private final Optional<String> setPath;
     private final Optional<String> setAuthorizationUser;
     private final boolean resetAuthorizationUser;
+    private final Optional<String> setCollation;
+    private final boolean resetCollation;
     private final Set<SelectedRole> setOriginalRoles;
     private final Map<String, String> setSessionProperties;
     private final Set<String> resetSessionProperties;
@@ -104,6 +106,8 @@ public class QueryInfo
             @JsonProperty("setPath") Optional<String> setPath,
             @JsonProperty("setAuthorizationUser") Optional<String> setAuthorizationUser,
             @JsonProperty("resetAuthorizationUser") boolean resetAuthorizationUser,
+            @JsonProperty("setCollation") Optional<String> setCollation,
+            @JsonProperty("resetCollation") boolean resetCollation,
             @JsonProperty("setOriginalRoles") Set<SelectedRole> setOriginalRoles,
             @JsonProperty("setSessionProperties") Map<String, String> setSessionProperties,
             @JsonProperty("resetSessionProperties") Set<String> resetSessionProperties,
@@ -172,6 +176,8 @@ public class QueryInfo
         this.setPath = setPath;
         this.setAuthorizationUser = setAuthorizationUser;
         this.resetAuthorizationUser = resetAuthorizationUser;
+        this.setCollation = requireNonNull(setCollation, "setCollation is null");
+        this.resetCollation = resetCollation;
         this.setOriginalRoles = setOriginalRoles;
         this.setSessionProperties = ImmutableMap.copyOf(setSessionProperties);
         this.resetSessionProperties = ImmutableSet.copyOf(resetSessionProperties);
@@ -300,6 +306,18 @@ public class QueryInfo
     public boolean isResetAuthorizationUser()
     {
         return resetAuthorizationUser;
+    }
+
+    @JsonProperty
+    public Optional<String> getSetCollation()
+    {
+        return setCollation;
+    }
+
+    @JsonProperty
+    public boolean isResetCollation()
+    {
+        return resetCollation;
     }
 
     @JsonProperty

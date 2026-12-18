@@ -21,6 +21,7 @@ import static io.trino.client.ProtocolHeaders.Headers.REQUEST_CATALOG;
 import static io.trino.client.ProtocolHeaders.Headers.REQUEST_CLIENT_CAPABILITIES;
 import static io.trino.client.ProtocolHeaders.Headers.REQUEST_CLIENT_INFO;
 import static io.trino.client.ProtocolHeaders.Headers.REQUEST_CLIENT_TAGS;
+import static io.trino.client.ProtocolHeaders.Headers.REQUEST_COLLATION;
 import static io.trino.client.ProtocolHeaders.Headers.REQUEST_EXTRA_CREDENTIAL;
 import static io.trino.client.ProtocolHeaders.Headers.REQUEST_LANGUAGE;
 import static io.trino.client.ProtocolHeaders.Headers.REQUEST_ORIGINAL_ROLES;
@@ -43,8 +44,10 @@ import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_CLEAR_TRANSACTION
 import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_DEALLOCATED_PREPARE;
 import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_QUERY_DATA_ENCODING;
 import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_RESET_AUTHORIZATION_USER;
+import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_RESET_COLLATION;
 import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_SET_AUTHORIZATION_USER;
 import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_SET_CATALOG;
+import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_SET_COLLATION;
 import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_SET_ORIGINAL_ROLES;
 import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_SET_PATH;
 import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_SET_ROLE;
@@ -67,6 +70,7 @@ public final class ProtocolHeaders
         REQUEST_CATALOG("Catalog"),
         REQUEST_SCHEMA("Schema"),
         REQUEST_PATH("Path"),
+        REQUEST_COLLATION("Collation"),
         REQUEST_TIME_ZONE("Time-Zone"),
         REQUEST_LANGUAGE("Language"),
         REQUEST_TRACE_TOKEN("Trace-Token"),
@@ -93,7 +97,9 @@ public final class ProtocolHeaders
         RESPONSE_STARTED_TRANSACTION_ID("Started-Transaction-Id"),
         RESPONSE_CLEAR_TRANSACTION_ID("Clear-Transaction-Id"),
         RESPONSE_SET_AUTHORIZATION_USER("Set-Authorization-User"),
-        RESPONSE_RESET_AUTHORIZATION_USER("Reset-Authorization-User");
+        RESPONSE_RESET_AUTHORIZATION_USER("Reset-Authorization-User"),
+        RESPONSE_SET_COLLATION("Set-Collation"),
+        RESPONSE_RESET_COLLATION("Reset-Collation");
 
         private final String headerName;
 
@@ -116,6 +122,7 @@ public final class ProtocolHeaders
     private final String requestCatalog;
     private final String requestSchema;
     private final String requestPath;
+    private final String requestCollation;
     private final String requestTimeZone;
     private final String requestLanguage;
     private final String requestTraceToken;
@@ -142,6 +149,8 @@ public final class ProtocolHeaders
     private final String responseClearTransactionId;
     private final String responseSetAuthorizationUser;
     private final String responseResetAuthorizationUser;
+    private final String responseSetCollation;
+    private final String responseResetCollation;
     private final String responseOriginalRole;
 
     public static ProtocolHeaders createProtocolHeaders(String name)
@@ -165,6 +174,7 @@ public final class ProtocolHeaders
         requestCatalog = REQUEST_CATALOG.withProtocolName(name);
         requestSchema = REQUEST_SCHEMA.withProtocolName(name);
         requestPath = REQUEST_PATH.withProtocolName(name);
+        requestCollation = REQUEST_COLLATION.withProtocolName(name);
         requestTimeZone = REQUEST_TIME_ZONE.withProtocolName(name);
         requestLanguage = REQUEST_LANGUAGE.withProtocolName(name);
         requestTraceToken = REQUEST_TRACE_TOKEN.withProtocolName(name);
@@ -191,6 +201,8 @@ public final class ProtocolHeaders
         responseClearTransactionId = RESPONSE_CLEAR_TRANSACTION_ID.withProtocolName(name);
         responseSetAuthorizationUser = RESPONSE_SET_AUTHORIZATION_USER.withProtocolName(name);
         responseResetAuthorizationUser = RESPONSE_RESET_AUTHORIZATION_USER.withProtocolName(name);
+        responseSetCollation = RESPONSE_SET_COLLATION.withProtocolName(name);
+        responseResetCollation = RESPONSE_RESET_COLLATION.withProtocolName(name);
         responseOriginalRole = RESPONSE_SET_ORIGINAL_ROLES.withProtocolName(name);
     }
 
@@ -242,6 +254,11 @@ public final class ProtocolHeaders
     public String requestPath()
     {
         return requestPath;
+    }
+
+    public String requestCollation()
+    {
+        return requestCollation;
     }
 
     public String requestTimeZone()
@@ -372,6 +389,16 @@ public final class ProtocolHeaders
     public String responseResetAuthorizationUser()
     {
         return responseResetAuthorizationUser;
+    }
+
+    public String responseSetCollation()
+    {
+        return responseSetCollation;
+    }
+
+    public String responseResetCollation()
+    {
+        return responseResetCollation;
     }
 
     public String responseOriginalRole()

@@ -57,6 +57,7 @@ import io.trino.execution.RevokeRolesTask;
 import io.trino.execution.RevokeTask;
 import io.trino.execution.RollbackTask;
 import io.trino.execution.SetAuthorizationTask;
+import io.trino.execution.SetCollationTask;
 import io.trino.execution.SetColumnTypeTask;
 import io.trino.execution.SetDefaultValueTask;
 import io.trino.execution.SetPathTask;
@@ -122,6 +123,7 @@ import io.trino.sql.tree.Revoke;
 import io.trino.sql.tree.RevokeRoles;
 import io.trino.sql.tree.Rollback;
 import io.trino.sql.tree.SetAuthorizationStatement;
+import io.trino.sql.tree.SetCollation;
 import io.trino.sql.tree.SetColumnType;
 import io.trino.sql.tree.SetDefaultValue;
 import io.trino.sql.tree.SetPath;
@@ -132,6 +134,7 @@ import io.trino.sql.tree.SetSessionAuthorization;
 import io.trino.sql.tree.SetTimeZone;
 import io.trino.sql.tree.ShowBranches;
 import io.trino.sql.tree.ShowCatalogs;
+import io.trino.sql.tree.ShowCollations;
 import io.trino.sql.tree.ShowColumns;
 import io.trino.sql.tree.ShowCreate;
 import io.trino.sql.tree.ShowFunctions;
@@ -186,6 +189,7 @@ public final class StatementUtils
             .add(basicStatement(DescribeInput.class, DESCRIBE))
             .add(basicStatement(DescribeOutput.class, DESCRIBE))
             .add(basicStatement(ShowCatalogs.class, DESCRIBE))
+            .add(basicStatement(ShowCollations.class, DESCRIBE))
             .add(basicStatement(ShowColumns.class, DESCRIBE))
             .add(basicStatement(ShowCreate.class, DESCRIBE))
             .add(basicStatement(ShowFunctions.class, DESCRIBE))
@@ -259,6 +263,7 @@ public final class StatementUtils
             .add(dataDefinitionStatement(SetSessionAuthorization.class, SetSessionAuthorizationTask.class))
             .add(dataDefinitionStatement(SetProperties.class, SetPropertiesTask.class))
             .add(dataDefinitionStatement(SetTimeZone.class, SetTimeZoneTask.class))
+            .add(dataDefinitionStatement(SetCollation.class, SetCollationTask.class))
             .add(dataDefinitionStatement(StartTransaction.class, StartTransactionTask.class))
             .add(dataDefinitionStatement(Use.class, UseTask.class))
             .build().stream()

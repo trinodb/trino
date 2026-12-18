@@ -61,6 +61,7 @@ sql/revoke
 sql/revoke-roles
 sql/rollback
 sql/select
+sql/set-collation
 sql/set-path
 sql/set-role
 sql/set-session
@@ -68,6 +69,7 @@ sql/set-session-authorization
 sql/set-time-zone
 sql/show-branches
 sql/show-catalogs
+sql/show-collations
 sql/show-columns
 sql/show-create-function
 sql/show-create-materialized-view

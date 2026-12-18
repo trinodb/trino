@@ -20,6 +20,7 @@ import io.trino.metadata.SqlScalarFunction;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.SqlMap;
+import io.trino.spi.function.CollationParameters;
 import io.trino.spi.function.Constraint;
 import io.trino.spi.function.Convention;
 import io.trino.spi.function.Description;
@@ -1508,7 +1509,8 @@ public final class MathFunctions
     @ScalarFunction
     @LiteralParameters("x")
     @SqlType(StandardTypes.BIGINT)
-    public static long fromBase(@SqlType("varchar(x)") Slice value, @SqlType(StandardTypes.BIGINT) long radix)
+    @CollationParameters("c")
+    public static long fromBase(@SqlType("varchar(x) COLLATE c") Slice value, @SqlType(StandardTypes.BIGINT) long radix)
     {
         checkRadix(radix);
         try {
@@ -1609,6 +1611,7 @@ public final class MathFunctions
     @ScalarFunction(neverFails = true)
     @SqlNullable
     @SqlType(StandardTypes.DOUBLE)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
     public static Double cosineSimilarity(
             @OperatorDependency(
                     operator = IDENTICAL,
@@ -1620,8 +1623,8 @@ public final class MathFunctions
                     argumentTypes = "varchar",
                     convention = @Convention(arguments = BLOCK_POSITION_NOT_NULL, result = FAIL_ON_NULL))
             BlockPositionHashCode varcharHashCode,
-            @SqlType("map(varchar,double)") SqlMap leftMap,
-            @SqlType("map(varchar,double)") SqlMap rightMap)
+            @SqlType("map(varchar COLLATE c,double)") SqlMap leftMap,
+            @SqlType("map(varchar COLLATE c,double)") SqlMap rightMap)
     {
         Double normLeftMap = mapL2Norm(leftMap);
         Double normRightMap = mapL2Norm(rightMap);
@@ -1639,6 +1642,7 @@ public final class MathFunctions
     @ScalarFunction(neverFails = true)
     @SqlNullable
     @SqlType(StandardTypes.DOUBLE)
+    @CollationParameters(value = "c", comparedIn = "ucs_basic")
     public static Double cosineDistance(
             @OperatorDependency(
                     operator = IDENTICAL,
@@ -1650,8 +1654,8 @@ public final class MathFunctions
                     argumentTypes = "varchar",
                     convention = @Convention(arguments = BLOCK_POSITION_NOT_NULL, result = FAIL_ON_NULL))
             BlockPositionHashCode varcharHashCode,
-            @SqlType("map(varchar,double)") SqlMap leftMap,
-            @SqlType("map(varchar,double)") SqlMap rightMap)
+            @SqlType("map(varchar COLLATE c,double)") SqlMap leftMap,
+            @SqlType("map(varchar COLLATE c,double)") SqlMap rightMap)
     {
         Double cosineSimilarity = cosineSimilarity(varcharIdentical, varcharHashCode, leftMap, rightMap);
         if (cosineSimilarity == null) {

@@ -207,6 +207,10 @@ public class ExecutingStatementResource
         if (resultsResponse.resetAuthorizationUser()) {
             response.header(protocolHeaders.responseResetAuthorizationUser(), true);
         }
+        resultsResponse.setCollation().ifPresent(collation -> response.header(protocolHeaders.responseSetCollation(), collation));
+        if (resultsResponse.resetCollation()) {
+            response.header(protocolHeaders.responseResetCollation(), true);
+        }
 
         // add set original roles
         resultsResponse.setOriginalRoles()

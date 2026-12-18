@@ -20,6 +20,7 @@ import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.LinkedHashMultimap;
 import com.google.common.collect.ListMultimap;
@@ -27,6 +28,7 @@ import com.google.common.collect.Multimap;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import io.airlift.slice.Slice;
 import io.trino.Session;
+import io.trino.connector.system.GlobalSystemConnector;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.metadata.CatalogFunctionMetadata;
 import io.trino.metadata.FunctionResolver;
@@ -40,11 +42,16 @@ import io.trino.spi.ErrorCodeSupplier;
 import io.trino.spi.TrinoException;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.CatalogSchemaFunctionName;
+import io.trino.spi.function.FunctionDependencyDeclaration;
 import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.function.Signature;
+import io.trino.spi.function.TypeVariableConstraint;
+import io.trino.spi.function.VariableDeclaration;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.BooleanType;
 import io.trino.spi.type.CharType;
+import io.trino.spi.type.Collation;
 import io.trino.spi.type.DateType;
 import io.trino.spi.type.DecimalParseResult;
 import io.trino.spi.type.DecimalType;
@@ -52,7 +59,10 @@ import io.trino.spi.type.Decimals;
 import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
+import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
+import io.trino.spi.type.StandardTypes;
+import io.trino.spi.type.TemplateParameter;
 import io.trino.spi.type.TimeType;
 import io.trino.spi.type.TimeWithTimeZoneType;
 import io.trino.spi.type.TimestampType;
@@ -62,12 +72,21 @@ import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeNotFoundException;
 import io.trino.spi.type.TypeParameter;
 import io.trino.spi.type.TypeTemplate;
+import io.trino.spi.type.TypeTemplates;
 import io.trino.spi.type.VarcharType;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.analyzer.Analysis.OperandAndPredicate;
 import io.trino.sql.analyzer.Analysis.PredicateCoercions;
 import io.trino.sql.analyzer.Analysis.Range;
 import io.trino.sql.analyzer.Analysis.ResolvedWindow;
+import io.trino.sql.analyzer.CollationSemantics.Collated;
+import io.trino.sql.analyzer.CollationSemantics.CollationConflictException;
+import io.trino.sql.analyzer.CollationSemantics.CollationShape;
+import io.trino.sql.analyzer.CollationSemantics.CollationShape.ArrayShape;
+import io.trino.sql.analyzer.CollationSemantics.CollationShape.Leaf;
+import io.trino.sql.analyzer.CollationSemantics.CollationShape.MapShape;
+import io.trino.sql.analyzer.CollationSemantics.CollationShape.RowShape;
+import io.trino.sql.analyzer.CollationSemantics.Derivation;
 import io.trino.sql.analyzer.JsonPathAnalyzer.JsonPathAnalysis;
 import io.trino.sql.analyzer.PatternRecognitionAnalysis.AggregationDescriptor;
 import io.trino.sql.analyzer.PatternRecognitionAnalysis.ClassifierDescriptor;
@@ -91,6 +110,8 @@ import io.trino.sql.tree.BooleanTestPredicate;
 import io.trino.sql.tree.CallArgument;
 import io.trino.sql.tree.Cast;
 import io.trino.sql.tree.CoalesceExpression;
+import io.trino.sql.tree.CollateExpression;
+import io.trino.sql.tree.CollationFor;
 import io.trino.sql.tree.ComparisonPredicate;
 import io.trino.sql.tree.CompositeIntervalQualifier;
 import io.trino.sql.tree.CurrentCatalog;
@@ -185,14 +206,19 @@ import io.trino.sql.tree.WhenClause;
 import io.trino.sql.tree.WindowFrame;
 import io.trino.sql.tree.WindowOperation;
 import io.trino.type.CharVarcharCoercion;
+import io.trino.type.CodePointsType;
 import io.trino.type.IntervalDayTimeType;
 import io.trino.type.IntervalYearMonthType;
+import io.trino.type.JoniRegexpType;
+import io.trino.type.Re2JRegexpType;
 import io.trino.type.SqlJsonPathType;
 import io.trino.type.TypeCoercion;
 import io.trino.type.UnknownType;
+import io.trino.type.collation.Collations;
 import jakarta.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -209,6 +235,7 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -220,6 +247,8 @@ import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
+import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
+import static io.trino.metadata.LanguageFunctionManager.isTrinoSqlLanguageFunction;
 import static io.trino.operator.scalar.FormatFunction.FORMAT_FUNCTION_NAME;
 import static io.trino.operator.scalar.StringFunctions.OVERLAY_FUNCTION_NAME;
 import static io.trino.operator.scalar.json.JsonArrayFunction.JSON_ARRAY_FUNCTION_NAME;
@@ -240,6 +269,8 @@ import static io.trino.operator.scalar.json.JsonOutputFunctions.JSON_TO_VARCHAR;
 import static io.trino.operator.scalar.json.JsonQueryFunction.JSON_QUERY_FUNCTION_NAME;
 import static io.trino.operator.scalar.json.JsonValueFunction.JSON_VALUE_FUNCTION_NAME;
 import static io.trino.spi.StandardErrorCode.AMBIGUOUS_NAME;
+import static io.trino.spi.StandardErrorCode.COLLATION_MISMATCH;
+import static io.trino.spi.StandardErrorCode.COLLATION_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.COLUMN_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.DUPLICATE_PARAMETER_NAME;
 import static io.trino.spi.StandardErrorCode.EXPRESSION_NOT_CONSTANT;
@@ -339,6 +370,9 @@ import static io.trino.type.DateTimes.timeHasTimeZone;
 import static io.trino.type.DateTimes.timestampHasTimeZone;
 import static io.trino.type.JsonType.JSON;
 import static io.trino.type.UnknownType.UNKNOWN;
+import static io.trino.type.collation.CollationRegistry.collationRegistry;
+import static io.trino.type.collation.Collations.hasNonDefaultCollation;
+import static io.trino.type.collation.Collations.withoutCollations;
 import static java.lang.Math.floorMod;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
@@ -347,6 +381,8 @@ import static java.util.Collections.unmodifiableMap;
 import static java.util.Collections.unmodifiableSet;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
+import static java.util.stream.Collectors.joining;
+import static java.util.stream.Collectors.toList;
 
 public class ExpressionAnalyzer
 {
@@ -387,6 +423,36 @@ public class ExpressionAnalyzer
     private final Map<NodeRef<Expression>, ResolvedField> columnReferences = new LinkedHashMap<>();
     private final Map<NodeRef<Expression>, Type> expressionTypes = new LinkedHashMap<>();
     private final Map<NodeRef<NullIfExpression>, Type> nullIfComparisonTypes = new LinkedHashMap<>();
+    private final Map<NodeRef<WhenClause>, Type> caseOperandComparisonTypes = new LinkedHashMap<>();
+    private final Map<NodeRef<Expression>, Type> betweenOperandComparisonTypes = new LinkedHashMap<>();
+    // The collation derivation of character string expressions whose derivation is not implicit from
+    // their type: literals are coercible, COLLATE is explicit, and combinations can be either or none
+    private final Map<NodeRef<Expression>, CollationShape> collationDerivations = new LinkedHashMap<>();
+    // the shapes of the type variables of calls, from their arguments, until the result is typed
+    private final Map<NodeRef<Expression>, Map<String, CollationShape>> argumentResultShapes = new LinkedHashMap<>();
+    // for each call, the collation variables whose strings combined into none before alignment
+    // relabeled them to the default collation
+    private final Map<NodeRef<Expression>, Map<String, CollationShape>> noneCollationVariables = new LinkedHashMap<>();
+    // the shapes of the values each lambda's parameters receive
+    private final Map<NodeRef<LambdaExpression>, List<CollationShape>> lambdaArgumentShapes = new LinkedHashMap<>();
+    private final Map<NodeRef<LambdaArgumentDeclaration>, CollationShape> lambdaParameterShapes = new LinkedHashMap<>();
+    // the shapes of the columns of subqueries
+    private final Map<NodeRef<SubqueryExpression>, List<CollationShape>> scalarSubqueryShapes = new LinkedHashMap<>();
+
+    private static final Set<OperatorType> COMPARISON_OPERATORS = ImmutableSet.of(
+            OperatorType.EQUAL,
+            OperatorType.IDENTICAL,
+            OperatorType.LESS_THAN,
+            OperatorType.LESS_THAN_OR_EQUAL,
+            OperatorType.COMPARISON_UNORDERED_LAST,
+            OperatorType.COMPARISON_UNORDERED_FIRST,
+            OperatorType.HASH_CODE,
+            OperatorType.XX_HASH_64);
+
+    // collation variables are keyed apart from type variables among the variables a call binds
+    private static final String COLLATION_VARIABLE_PREFIX = "$collation:";
+    // the strings of formals declared in one collation are keyed by it
+    private static final String DECLARED_COLLATION_PREFIX = "$collation=";
     private final List<OperandAndPredicate> quantifiedComparisons = new ArrayList<>();
     private final List<OperandAndPredicate> matchPredicates = new ArrayList<>();
     // For lambda argument references, maps each QualifiedNameReference to the referenced LambdaArgumentDeclaration
@@ -422,7 +488,10 @@ public class ExpressionAnalyzer
     private final Map<NodeRef<Parameter>, Expression> parameters;
     private final WarningCollector warningCollector;
     private final TypeCoercion typeCoercion;
+    // the SQL-session collation, which determination uses where implicit collations conflict
+    private final Optional<Collation> sessionCollation;
     private final Function<Expression, Type> getPreanalyzedType;
+    private final Function<Expression, Optional<CollationShape>> getPreanalyzedCollation;
     private final Function<Node, ResolvedWindow> getResolvedWindow;
     private final List<Field> sourceFields = new ArrayList<>();
     private final FunctionResolver functionResolver;
@@ -447,6 +516,7 @@ public class ExpressionAnalyzer
                 warningCollector,
                 analysis.isDescribe(),
                 analysis::getType,
+                analysis::getFieldCollation,
                 analysis::getWindow);
     }
 
@@ -459,6 +529,7 @@ public class ExpressionAnalyzer
             WarningCollector warningCollector,
             boolean isDescribe,
             Function<Expression, Type> getPreanalyzedType,
+            Function<Expression, Optional<CollationShape>> getPreanalyzedCollation,
             Function<Node, ResolvedWindow> getResolvedWindow)
     {
         this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
@@ -471,7 +542,9 @@ public class ExpressionAnalyzer
         this.isDescribe = isDescribe;
         this.warningCollector = requireNonNull(warningCollector, "warningCollector is null");
         this.typeCoercion = new TypeCoercion(plannerContext.getTypeManager()::getType, charVarcharCoercion);
+        this.sessionCollation = session.getCollation();
         this.getPreanalyzedType = requireNonNull(getPreanalyzedType, "getPreanalyzedType is null");
+        this.getPreanalyzedCollation = requireNonNull(getPreanalyzedCollation, "getPreanalyzedCollation is null");
         this.getResolvedWindow = requireNonNull(getResolvedWindow, "getResolvedWindow is null");
         this.functionResolver = plannerContext.getFunctionResolver(warningCollector);
     }
@@ -520,9 +593,39 @@ public class ExpressionAnalyzer
         return unmodifiableMap(expressionCoercions);
     }
 
+    /// The shapes of expressions whose strings' derivations are not implicit from their type: an
+    /// explicitly collated string, a string computed only from literals, which is coercible, and
+    /// one combining different implicit collations, which has derivation none. A relation field
+    /// keeps them, as the select output's declared type (ISO/IEC 9075-2 7.16 SR 16), until a
+    /// reference to the column makes them implicit.
+    public Map<NodeRef<Expression>, CollationShape> getFieldCollations()
+    {
+        return unmodifiableMap(collationDerivations);
+    }
+
+    /// The expressions with a string that has no collation because it combines different implicit
+    /// collations. They cannot be compared, grouped, or ordered.
+    public Set<NodeRef<Expression>> getUncollatedExpressions()
+    {
+        return collationDerivations.entrySet().stream()
+                .filter(entry -> entry.getValue().firstNone().isPresent())
+                .map(Map.Entry::getKey)
+                .collect(toImmutableSet());
+    }
+
     public Map<NodeRef<NullIfExpression>, Type> getNullIfComparisonTypes()
     {
         return unmodifiableMap(nullIfComparisonTypes);
+    }
+
+    public Map<NodeRef<WhenClause>, Type> getCaseOperandComparisonTypes()
+    {
+        return unmodifiableMap(caseOperandComparisonTypes);
+    }
+
+    public Map<NodeRef<Expression>, Type> getBetweenOperandComparisonTypes()
+    {
+        return unmodifiableMap(betweenOperandComparisonTypes);
     }
 
     public Map<NodeRef<Expression>, Type> getSortKeyCoercionsForFrameBoundCalculation()
@@ -797,6 +900,8 @@ public class ExpressionAnalyzer
                 case BinaryLiteral node -> setExpressionType(node, VARBINARY);
                 case BooleanLiteral node -> setExpressionType(node, BOOLEAN);
                 case Cast node -> visitCast(node, context);
+                case CollateExpression node -> visitCollateExpression(node, context);
+                case CollationFor node -> visitCollationFor(node, context);
                 case CoalesceExpression node -> visitCoalesceExpression(node, context);
                 case CurrentCatalog node -> setExpressionType(node, VARCHAR);
                 case CurrentDate node -> setExpressionType(node, DATE);
@@ -895,6 +1000,9 @@ public class ExpressionAnalyzer
                     .collect(toImmutableList());
 
             Type type = RowType.from(fields);
+            recordShape(node, new RowShape(node.getFields().stream()
+                    .map(field -> shape(field.getExpression()))
+                    .collect(toImmutableList())), type);
             return setExpressionType(node, type);
         }
 
@@ -965,6 +1073,10 @@ public class ExpressionAnalyzer
                 if (lambdaArgumentDeclaration != null) {
                     // Lambda argument reference is not a column reference
                     lambdaArgumentReferences.put(NodeRef.of((Identifier) node), lambdaArgumentDeclaration);
+                    CollationShape parameterShape = lambdaParameterShapes.get(NodeRef.of(lambdaArgumentDeclaration));
+                    if (parameterShape != null) {
+                        collationDerivations.put(NodeRef.of(node), parameterShape);
+                    }
                     return setExpressionType(node, field.getType());
                 }
             }
@@ -974,6 +1086,12 @@ public class ExpressionAnalyzer
             ResolvedField previous = columnReferences.put(NodeRef.of(node), resolvedField);
             checkState(previous == null, "%s already known to refer to %s", node, previous);
 
+            // a reference to a column is implicit with its collation; a field combining implicit
+            // collations keeps derivation none
+            field.getCollation()
+                    .map(CollationShape::asReference)
+                    .filter(shape -> !shape.equals(CollationShapes.implicit(field.getType())))
+                    .ifPresent(shape -> collationDerivations.put(NodeRef.of(node), shape));
             return setExpressionType(node, field.getType());
         }
 
@@ -1046,13 +1164,16 @@ public class ExpressionAnalyzer
 
             boolean foundFieldName = false;
             Type rowFieldType = null;
-            for (RowType.Field rowField : rowType.getFields()) {
+            int fieldIndex = -1;
+            for (int i = 0; i < rowType.getFields().size(); i++) {
+                RowType.Field rowField = rowType.getFields().get(i);
                 if (fieldName.equalsIgnoreCase(rowField.getName().orElse(null))) {
                     if (foundFieldName) {
                         throw semanticException(AMBIGUOUS_NAME, field, "Ambiguous row field reference: %s", fieldName);
                     }
                     foundFieldName = true;
                     rowFieldType = rowField.getType();
+                    fieldIndex = i;
                 }
             }
 
@@ -1061,6 +1182,7 @@ public class ExpressionAnalyzer
                         .orElseGet(() -> QualifiedName.of(fieldName)));
             }
 
+            recordFieldShape(node, node.getBase(), fieldIndex, rowFieldType);
             return setExpressionType(node, rowFieldType);
         }
 
@@ -1344,8 +1466,10 @@ public class ExpressionAnalyzer
             Type minType = process(predicate.getMin(), context);
             Type maxType = process(predicate.getMax(), context);
 
-            Optional<Type> commonType = typeCoercion.getCommonSuperType(valueType, minType)
-                    .flatMap(type -> typeCoercion.getCommonSuperType(type, maxType));
+            // the operands agree on one type apart from collations, which each comparison determines
+            Function<TypeDescriptor, Type> lookupType = plannerContext.getTypeManager()::getType;
+            Optional<Type> commonType = typeCoercion.getCommonSuperType(withoutCollations(valueType, lookupType), withoutCollations(minType, lookupType))
+                    .flatMap(type -> typeCoercion.getCommonSuperType(type, withoutCollations(maxType, lookupType)));
 
             if (commonType.isEmpty()) {
                 throw semanticException(TYPE_MISMATCH, anchor, "Cannot check if %s is BETWEEN %s and %s", valueType, minType, maxType);
@@ -1355,16 +1479,40 @@ public class ExpressionAnalyzer
                 throw semanticException(TYPE_MISMATCH, anchor, "Cannot check if %s is BETWEEN %s and %s", valueType, minType, maxType);
             }
 
-            if (!valueType.equals(commonType.get())) {
-                addOrReplaceExpressionCoercion(value, commonType.get());
-            }
-            if (!minType.equals(commonType.get())) {
-                addOrReplaceExpressionCoercion(predicate.getMin(), commonType.get());
-            }
-            if (!maxType.equals(commonType.get())) {
-                addOrReplaceExpressionCoercion(predicate.getMax(), commonType.get());
-            }
+            Type operandType = CollationShapes.applyTo(commonType.get(), CollationShapes.implicit(valueType), plannerContext.getTypeManager());
+            setOrRemoveCoercion(value, operandType);
+            determineBetweenBounds(anchor, value, predicate, commonType.get(), operandType);
             return setExpressionType(anchor, BOOLEAN);
+        }
+
+        /// `value BETWEEN min AND max` is `value >= min AND value <= max` (ISO/IEC 9075-2 8.3 SR 6), so
+        /// each bound is compared with the value under the collation determined from the two of
+        /// them. Coerces each bound to the type it is compared at, and records that type when the
+        /// value, of type `operandType`, must be relabeled to it.
+        private void determineBetweenBounds(Expression anchor, Expression value, BetweenPredicate predicate, Type commonType, Type operandType)
+        {
+            for (Expression bound : ImmutableList.of(predicate.getMin(), predicate.getMax())) {
+                Type boundType = determinedShape(anchor, ImmutableList.of(value, bound))
+                        .map(shape -> CollationShapes.applyTo(commonType, shape, plannerContext.getTypeManager()))
+                        .orElse(operandType);
+                setOrRemoveCoercion(bound, boundType);
+                if (boundType.equals(operandType)) {
+                    betweenOperandComparisonTypes.remove(NodeRef.of(bound));
+                }
+                else {
+                    betweenOperandComparisonTypes.put(NodeRef.of(bound), boundType);
+                }
+            }
+        }
+
+        private void setOrRemoveCoercion(Expression expression, Type type)
+        {
+            if (getExpressionType(expression).equals(type)) {
+                expressionCoercions.remove(NodeRef.of(expression));
+            }
+            else {
+                addOrReplaceExpressionCoercion(expression, type);
+            }
         }
 
         private Type analyzeComparison(Expression value, ComparisonPredicate predicate, Expression anchor, Context context)
@@ -1396,14 +1544,20 @@ public class ExpressionAnalyzer
 
         private Type visitNullIfExpression(NullIfExpression node, Context context)
         {
-            Type firstType = process(node.getFirst(), context);
-            Type secondType = process(node.getSecond(), context);
+            Type resultType = process(node.getFirst(), context);
+            Type secondOperandType = process(node.getSecond(), context);
+            // The comparison uses the collations determined at each string position, while the result
+            // keeps the first operand's value and type, so the operands are compared without relabeling them
+            Optional<CollationShape> determined = determinedShape(node, ImmutableList.of(node.getFirst(), node.getSecond()));
+            Type firstType = determined.map(shape -> CollationShapes.applyTo(resultType, shape, plannerContext.getTypeManager())).orElse(resultType);
+            Type secondType = determined.map(shape -> CollationShapes.applyTo(secondOperandType, shape, plannerContext.getTypeManager())).orElse(secondOperandType);
+            inheritCollation(node, node.getFirst());
 
             Type comparisonType = typeCoercion.getCommonSuperType(firstType, secondType)
                     .orElseThrow(() -> semanticException(TYPE_MISMATCH, node, "Types are not comparable with NULLIF: %s vs %s", firstType, secondType));
             nullIfComparisonTypes.put(NodeRef.of(node), comparisonType);
 
-            return setExpressionType(node, firstType);
+            return setExpressionType(node, resultType);
         }
 
         private Type visitIfExpression(IfExpression node, Context context)
@@ -1416,6 +1570,7 @@ public class ExpressionAnalyzer
             }
             else {
                 type = process(node.getTrueValue(), context);
+                inheritCollation(node, node.getTrueValue());
             }
 
             return setExpressionType(node, type);
@@ -1432,6 +1587,7 @@ public class ExpressionAnalyzer
 
             Type type = coerceToSingleType(
                     context,
+                    node,
                     "All CASE results",
                     getCaseResultExpressions(node.getWhenClauses(), node.getDefaultValue()));
             setExpressionType(node, type);
@@ -1450,6 +1606,7 @@ public class ExpressionAnalyzer
 
             Type type = coerceToSingleType(
                     context,
+                    node,
                     "All CASE results",
                     getCaseResultExpressions(node.getWhenClauses(), node.getDefaultValue()));
             setExpressionType(node, type);
@@ -1475,6 +1632,9 @@ public class ExpressionAnalyzer
             // resolution, coerces LIKE patterns, and registers subqueries.
             for (WhenClause whenClause : whenClauses) {
                 if (whenClause.getMatch() instanceof WhenClause.Partial(Predicate predicate)) {
+                    // each fragment sees the operand as analyzed, not as an earlier fragment
+                    // relabeled it, so one clause's collation does not leak into the next
+                    expressionCoercions.remove(NodeRef.of(operand));
                     switch (predicate) {
                         case BetweenPredicate fragment -> analyzeBetween(operand, fragment, whenClause, context);
                         case BooleanTestPredicate _ -> analyzeBooleanTest(operand, whenClause, context);
@@ -1507,21 +1667,48 @@ public class ExpressionAnalyzer
                 return;
             }
 
-            List<Type> valueTypes = new ArrayList<>(comparedValues.size());
-            Type commonType = operandType;
             for (Expression value : comparedValues) {
-                Type valueType = process(value, context);
-                valueTypes.add(valueType);
-                commonType = typeCoercion.getCommonSuperType(commonType, valueType)
-                        .orElseThrow(() -> semanticException(TYPE_MISMATCH, value, "CASE operand type does not match WHEN clause operand type: %s vs %s", operandType, valueType));
+                process(value, context);
+            }
+            // The operand is evaluated once and shared by every clause, so the clauses agree on one
+            // operand type, apart from collations. Each clause is a comparison of its own (ISO/IEC
+            // 9075-2 6.12 SR 2i), which compares under the collation determined from the operand
+            // and the clause's values; the planner relabels the shared operand in that clause.
+            Function<TypeDescriptor, Type> lookupType = plannerContext.getTypeManager()::getType;
+            Type commonType = withoutCollations(operandType, lookupType);
+            for (Expression value : comparedValues) {
+                Type valueType = getEffectiveType(value);
+                Type current = commonType;
+                commonType = typeCoercion.getCommonSuperType(commonType, withoutCollations(valueType, lookupType))
+                        .orElseThrow(() -> semanticException(TYPE_MISMATCH, value, "CASE operand type does not match WHEN clause operand type: %s vs %s", current, valueType));
             }
 
-            if (commonType != operandType) {
-                addOrReplaceExpressionCoercion(operand, commonType);
-            }
-            for (int i = 0; i < valueTypes.size(); i++) {
-                if (!valueTypes.get(i).equals(commonType)) {
-                    addOrReplaceExpressionCoercion(comparedValues.get(i), commonType);
+            Type sharedOperandType = CollationShapes.applyTo(commonType, CollationShapes.implicit(operandType), plannerContext.getTypeManager());
+            // replaces the coercions of the clauses' own analysis
+            setOrRemoveCoercion(operand, sharedOperandType);
+            for (WhenClause whenClause : whenClauses) {
+                if (whenClause.getMatch() instanceof WhenClause.Partial(BetweenPredicate between)) {
+                    determineBetweenBounds(whenClause, operand, between, commonType, sharedOperandType);
+                    continue;
+                }
+                List<Expression> values = switch (whenClause.getMatch()) {
+                    case WhenClause.Operand match -> ImmutableList.of(match.expression());
+                    case WhenClause.Partial(Predicate predicate) -> operandComparedValues(predicate);
+                };
+                if (values.isEmpty()) {
+                    continue;
+                }
+                Optional<CollationShape> determined = whenClause.getMatch() instanceof WhenClause.Partial(InPredicate in) && in.getValueList() instanceof InListExpression
+                        ? determinedInListShape(whenClause, operand, values)
+                        : determinedShape(whenClause, ImmutableList.<Expression>builder().add(operand).addAll(values).build());
+                Type clauseType = determined.isPresent()
+                        ? CollationShapes.applyTo(commonType, determined.get(), plannerContext.getTypeManager())
+                        : sharedOperandType;
+                for (Expression value : values) {
+                    setOrRemoveCoercion(value, clauseType);
+                }
+                if (!clauseType.equals(sharedOperandType)) {
+                    caseOperandComparisonTypes.put(NodeRef.of(whenClause), clauseType);
                 }
             }
         }
@@ -1553,7 +1740,7 @@ public class ExpressionAnalyzer
 
         private Type visitCoalesceExpression(CoalesceExpression node, Context context)
         {
-            Type type = coerceToSingleType(context, "All COALESCE operands", node.getOperands());
+            Type type = coerceToSingleType(context, node, "All COALESCE operands", node.getOperands());
 
             return setExpressionType(node, type);
         }
@@ -1601,6 +1788,23 @@ public class ExpressionAnalyzer
                 }
             }
 
+            // Pattern matching compares code points; which collations LIKE supports is
+            // implementation-defined (ISO/IEC 9075-2 8.5), and only the default collation is
+            // the escape character is compared with the pattern's characters, so it takes part
+            // (ISO/IEC 9075-2 8.5 SR 3)
+            List<Expression> operands = ImmutableList.<Expression>builder()
+                    .add(value)
+                    .add(predicate.getPattern())
+                    .addAll(predicate.getEscape().stream().iterator())
+                    .build();
+            Optional<Collation> collation = determinedCollation(anchor, operands);
+            if (collation.isPresent() && !collation.get().isDefault()) {
+                throw semanticException(NOT_SUPPORTED, anchor, "LIKE does not support collation %s", collation.get().name());
+            }
+            // the operands are matched in the default collation determined for them, which an
+            // operand of another implicit collation is relabeled to
+            determineCollation(anchor, operands);
+
             return setExpressionType(anchor, BOOLEAN);
         }
 
@@ -1631,11 +1835,31 @@ public class ExpressionAnalyzer
                 if (indexValue > rowTypes.size()) {
                     throw semanticException(INVALID_FUNCTION_ARGUMENT, node.getIndex(), "Subscript index out of bounds: %s, max value is %s", indexValue, rowTypes.size());
                 }
+                recordFieldShape(node, node.getBase(), indexValue - 1, rowTypes.get(indexValue - 1));
                 return setExpressionType(node, rowTypes.get(indexValue - 1));
             }
 
             // Subscript on Array or Map uses an operator to resolve Type.
-            return getOperator(context, node, SUBSCRIPT, node.getBase(), node.getIndex());
+            if (baseType instanceof MapType) {
+                // a map subscript compares the index with the keys
+                Type indexType = process(node.getIndex(), context);
+                if (shape(node.getBase()) instanceof MapShape(CollationShape key, CollationShape _)) {
+                    if (indexType instanceof VarcharType) {
+                        determineKeyCollation(node, key, node.getIndex());
+                    }
+                    else {
+                        // the strings inside a composite key are each compared with the index's
+                        relabel(ImmutableList.of(node.getIndex()), determineCompositeKeyCollations(node, key, shape(node.getIndex())));
+                    }
+                }
+            }
+            Type type = getOperator(context, node, SUBSCRIPT, node.getBase(), node.getIndex());
+            switch (shape(node.getBase())) {
+                case ArrayShape(CollationShape element) -> recordShape(node, element, type);
+                case MapShape(CollationShape _, CollationShape value) -> recordShape(node, value, type);
+                default -> {}
+            }
+            return type;
         }
 
         private Type visitArrayWildcardSubscript(ArrayWildcardSubscript node, Context context)
@@ -1655,14 +1879,18 @@ public class ExpressionAnalyzer
 
         private Type visitArray(Array node, Context context)
         {
-            Type type = coerceToSingleType(context, "All ARRAY elements", node.getValues());
+            Type type = coerceToSingleType(context, node, "All ARRAY elements", node.getValues());
             Type arrayType = plannerContext.getTypeManager().getParameterizedType(ARRAY.getName(), ImmutableList.of(TypeParameter.typeParameter(type.getTypeDescriptor())));
+            // coerceToSingleType records the elements' combined shape on the array node
+            CollationShape element = Optional.ofNullable(collationDerivations.remove(NodeRef.of(node))).orElseGet(() -> CollationShapes.implicit(type));
+            recordShape(node, new ArrayShape(element), arrayType);
             return setExpressionType(node, arrayType);
         }
 
         private Type visitStringLiteral(StringLiteral node)
         {
             VarcharType type = VarcharType.createVarcharType(node.length());
+            collationDerivations.put(NodeRef.of(node), new Leaf(Collated.coercible()));
             return setExpressionType(node, type);
         }
 
@@ -1914,9 +2142,17 @@ public class ExpressionAnalyzer
             List<Integer> argumentBinding = hasNamedArguments
                     ? computeArgumentBinding(node)
                     : identityBinding(rawTypes.size());
-            List<TypeDescriptorProvider> argumentTypes = argumentBinding.stream()
+            // collations are aligned over the arguments in their declared order, so that naming the
+            // arguments in another order does not change which collation a function uses
+            // a consumed label.* argument has no type, and takes no part in collations
+            List<Expression> boundValues = rawTypes.size() == argumentValues.size()
+                    ? argumentBinding.stream().map(argumentValues::get).collect(toImmutableList())
+                    : argumentValues.stream().filter(argument -> !isQualifiedAllFieldsReference(argument)).collect(toImmutableList());
+            List<TypeDescriptorProvider> boundTypes = argumentBinding.stream()
                     .map(rawTypes::get)
                     .collect(toImmutableList());
+            List<TypeDescriptorProvider> argumentTypes = alignArgumentCollations(node, () -> findCandidates(node.getName()), boundValues, boundTypes);
+            prerecordLambdaArgumentShapes(() -> findCandidates(node.getName()), boundValues);
 
             if (QualifiedName.of("LISTAGG").equals(node.getName())) {
                 // Due to fact that the LISTAGG function is transformed out of pragmatic reasons
@@ -1930,8 +2166,36 @@ public class ExpressionAnalyzer
             }
 
             ResolvedFunction function;
+            boolean provisional = false;
             try {
-                function = functionResolver.resolveFunction(session, node.getName(), argumentTypes, accessControl);
+                try {
+                    function = functionResolver.resolveFunction(session, node.getName(), argumentTypes, accessControl);
+                }
+                catch (TrinoException e) {
+                    Optional<ResolvedFunction> yielded = e.getLocation().isPresent()
+                            ? Optional.empty()
+                            : resolveWithYieldingCoercibleArguments(node, boundValues, argumentTypes);
+                    if (yielded.isPresent()) {
+                        function = yielded.get();
+                    }
+                    else {
+                        // a compared type variable can bind strings of collations that combine into
+                        // none, such as an array of differently collated strings and a probe; the
+                        // declaration found without collations is provisional until the variable
+                        // is determined
+                        Optional<List<TypeDescriptorProvider>> uncollated = uncollatedArgumentTypes(argumentTypes);
+                        if (e.getLocation().isPresent() || uncollated.isEmpty()) {
+                            throw e;
+                        }
+                        try {
+                            function = functionResolver.resolveFunction(session, node.getName(), uncollated.get(), accessControl);
+                        }
+                        catch (TrinoException _) {
+                            throw e;
+                        }
+                        provisional = true;
+                    }
+                }
             }
             catch (TrinoException e) {
                 if (e.getLocation().isPresent()) {
@@ -1954,10 +2218,59 @@ public class ExpressionAnalyzer
             if (node.getArguments().size() > 127) {
                 throw semanticException(TOO_MANY_ARGUMENTS, node, "Too many arguments for function call %s()", function.signature().getName().functionName());
             }
+            function = bindWithArgumentCollations(node, function, boundValues, argumentTypes, provisional, types -> {
+                try {
+                    return functionResolver.resolveFunction(session, node.getName(), types, accessControl);
+                }
+                catch (TrinoException e) {
+                    throw new TrinoException(e::getErrorCode, extractLocation(node), e.getMessage(), e);
+                }
+            }).function();
+            Map<NodeRef<LambdaExpression>, CollationShape> boundLambdaResults = recordLambdaArgumentShapes(function, argumentBinding.stream()
+                    .map(index -> argumentValues.get(index))
+                    .collect(toImmutableList()));
 
+            if (isAggregation && node.isDistinct()) {
+                // DISTINCT compares the arguments (ISO/IEC 9075-2 10.9 SR 4), so a string argument
+                // needs a collation. An aggregation that compares them otherwise, such as max,
+                // declares them comparable or orderable, which determineArgumentCollations checks.
+                node.getArguments().stream()
+                        .map(CallArgument::getValue)
+                        .filter(argument -> !(argument instanceof LambdaExpression))
+                        .forEach(this::requireCollation);
+                boolean relabeledDistinct = false;
+                Signature declared = plannerContext.getMetadata().getDeclaredSignature(session, function);
+                Set<String> mapKeys = mapKeyVariables(declared.getReturnType());
+                List<TypeTemplate> formals = declared.getArgumentTypes();
+                for (int i = 0; i < boundValues.size(); i++) {
+                    Expression argument = boundValues.get(i);
+                    // a literal, such as listagg's separator, is the same in every row, so the
+                    // collation it is compared under changes no result; and the keys of the map an
+                    // aggregation builds, such as histogram's or map_agg's, are distinct only under
+                    // their own collation, which the session collation does not replace, so the
+                    // values are deduplicated under it as the map's keys are formed
+                    if (argument instanceof Literal || formals.isEmpty()
+                            || (formals.get(Math.min(i, formals.size() - 1)) instanceof TypeTemplate.TypeVariable(String variable) && mapKeys.contains(variable))) {
+                        continue;
+                    }
+                    relabeledDistinct |= compareUnderSessionCollation(argument);
+                }
+                if (relabeledDistinct) {
+                    // the arguments are bound in the SQL-session collation they are compared under,
+                    // which the strings bound with them, such as a literal separator, then take
+                    List<TypeDescriptorProvider> relabeledTypes = boundValues.stream()
+                            .map(argument -> argument instanceof LambdaExpression
+                                    ? new TypeDescriptorProvider(_ -> getExpressionType(argument).getTypeDescriptor())
+                                    : new TypeDescriptorProvider(getEffectiveType(argument).getTypeDescriptor()))
+                            .collect(toImmutableList());
+                    function = functionResolver.resolveFunction(session, node.getName(), alignArgumentCollations(node, () -> findCandidates(node.getName()), boundValues, relabeledTypes), accessControl);
+                }
+            }
             if (node.getOrderBy().isPresent()) {
                 for (SortItem sortItem : node.getOrderBy().get().getSortItems()) {
                     Type sortKeyType = process(sortItem.getSortKey(), context);
+                    requireCollation(sortItem.getSortKey());
+                    compareUnderSessionCollation(sortItem.getSortKey());
                     if (!sortKeyType.isOrderable()) {
                         throw semanticException(TYPE_MISMATCH, node, "ORDER BY can only be applied to orderable types (actual: %s)", sortKeyType.getDisplayName());
                     }
@@ -1976,6 +2289,14 @@ public class ExpressionAnalyzer
                 }
                 if (argumentTypes.get(i).hasDependency()) {
                     FunctionType expectedFunctionType = (FunctionType) expectedType;
+                    if (i > 0) {
+                        // the lambdas analyzed so far bind their results' variables, so a later
+                        // lambda's parameters take them, as reduce's output function takes the
+                        // state its combining function returns
+                        recordLambdaArgumentShapes(function, argumentBinding.stream()
+                                .map(index -> argumentValues.get(index))
+                                .collect(toImmutableList()));
+                    }
                     process(expression, context.expectingLambda(expectedFunctionType.getArgumentTypes()));
                 }
                 else {
@@ -1983,6 +2304,7 @@ public class ExpressionAnalyzer
                     coerceType(expression, actualType, expectedType, format("Function %s argument %d", function, i));
                 }
             }
+            checkLambdaResults(function, boundLambdaResults);
             resolvedFunctions.put(NodeRef.of(node), function);
             argumentBindings.put(NodeRef.<Expression>of(node), argumentBinding);
 
@@ -1991,8 +2313,214 @@ public class ExpressionAnalyzer
                 analyzePatternAggregation(node, function);
             }
 
-            Type type = signature.getReturnType();
-            return setExpressionType(node, type);
+            if (boundValues.stream().anyMatch(argument -> argument instanceof LambdaExpression lambda
+                    && (!CollationShapes.isTrivial(shape(lambda.getBody()), getExpressionType(lambda.getBody())) || hasCoercible(shape(lambda.getBody()))))
+                    || (boundValues.stream().anyMatch(LambdaExpression.class::isInstance) && argumentResultShapes.containsKey(NodeRef.of(node)))) {
+                // the lambdas are analyzed now, so their results bind the variables the other
+                // arguments do not; the others keep the shapes they had before binding coerced them,
+                // combined with the lambdas' results as the operands of a CASE are, so a lambda result
+                // that is explicit, or has no collation, decides the derivation over a coercible
+                // argument bound with it, such as reduce's literal initial state
+                Signature declared = plannerContext.getMetadata().getDeclaredSignature(session, function);
+                Map<String, CollationShape> before = argumentResultShapes.getOrDefault(NodeRef.of(node), ImmutableMap.of());
+                Map<String, CollationShape> lambdaResults = variableShapes(declared, boundValues, true);
+                Map<String, CollationShape> merged = new LinkedHashMap<>(variableShapes(declared, boundValues, false));
+                before.forEach((variable, shape) -> {
+                    if (shape != CollationShape.Opaque.OPAQUE) {
+                        merged.put(variable, Optional.ofNullable(lambdaResults.get(variable))
+                                .map(lambdaResult -> combineOrOpaque(ImmutableList.of(shape, lambdaResult)))
+                                .orElse(shape));
+                    }
+                });
+                argumentResultShapes.put(NodeRef.of(node), merged);
+            }
+            Type resultType = setExpressionType(node, signature.getReturnType());
+            return recordResultShape(node, function, resultType);
+        }
+
+        // A coercible string yields to the collation it is combined with (ISO/IEC 9075-2 9.5). When a
+        // call fails to bind and the other arguments' strings have a single collation, a coercible
+        // string argument that the function combines with them is bound in it, as reduce combines
+        // its initial state with the elements its lambda appends. The declarations tell which
+        // arguments the function combines: those whose formals share a type or collation variable,
+        // directly or through a lambda, which ties its parameters to its result, so a coercible
+        // argument the function does not combine with the collated ones, such as an unrelated tag,
+        // keeps its own derivation. The default collation is a collation like any other, so a
+        // string of it conflicts with one of another as two implicit collations do. A call that
+        // binds this way is relabeled to it; one that does not is left to fail as before.
+        private Optional<ResolvedFunction> resolveWithYieldingCoercibleArguments(FunctionCall node, List<Expression> arguments, List<TypeDescriptorProvider> argumentTypes)
+        {
+            if (argumentTypes.size() != arguments.size()) {
+                return Optional.empty();
+            }
+            Map<Integer, VarcharType> coercible = new LinkedHashMap<>();
+            Set<Integer> collated = new HashSet<>();
+            Set<Collation> collations = new HashSet<>();
+            for (int i = 0; i < arguments.size(); i++) {
+                Expression argument = arguments.get(i);
+                if (argument instanceof LambdaExpression) {
+                    continue;
+                }
+                CollationShape shape = shape(argument);
+                if (shape instanceof Leaf(Collated leaf) && leaf.derivation() == Derivation.COERCIBLE && getEffectiveType(argument) instanceof VarcharType varchar) {
+                    coercible.put(i, varchar);
+                    continue;
+                }
+                List<Collation> argumentCollations = leaves(shape).stream()
+                        .filter(leaf -> leaf.derivation() == Derivation.IMPLICIT || leaf.derivation() == Derivation.EXPLICIT)
+                        .map(Collated::collation)
+                        .collect(toImmutableList());
+                if (!argumentCollations.isEmpty()) {
+                    collated.add(i);
+                    collations.addAll(argumentCollations);
+                }
+            }
+            if (coercible.isEmpty() || collations.size() != 1) {
+                return Optional.empty();
+            }
+            Collation collation = getOnlyElement(collations);
+            if (collation.isDefault()) {
+                // a coercible string already has the default collation
+                return Optional.empty();
+            }
+            // the candidates that may accept the arguments: an overload that cannot, such as one
+            // declaring another type where a string is passed, does not keep a string from yielding
+            List<FunctionMetadata> candidates = findCandidates(node.getName()).stream()
+                    .filter(candidate -> candidate.getSignature().isVariableArity()
+                            || (candidate.getSignature().getArgumentTypes().size() == arguments.size() && acceptsLambdas(candidate.getSignature(), arguments)))
+                    .collect(toImmutableList());
+            Set<Integer> yielding = coercible.keySet().stream()
+                    .filter(index -> !candidates.isEmpty() && candidates.stream()
+                            .allMatch(candidate -> combinesWith(candidate.getSignature(), index, collated, arguments.size())))
+                    .collect(toImmutableSet());
+            if (yielding.isEmpty()) {
+                return Optional.empty();
+            }
+            return resolveYielding(node, arguments, argumentTypes, coercible, yielding, collation);
+        }
+
+        // whether a declaration combines the argument at a position with any of the others: their
+        // formals share a type or collation variable, directly or through lambdas, each of which
+        // ties the variables of its parameters and its result together
+        private static boolean combinesWith(Signature declared, int position, Set<Integer> others, int arity)
+        {
+            List<TypeTemplate> formals = declared.getArgumentTypes();
+            if (formals.isEmpty()) {
+                return false;
+            }
+            Map<String, String> parents = new HashMap<>();
+            List<Set<String>> variables = new ArrayList<>();
+            for (int i = 0; i < arity; i++) {
+                Set<String> formalVariables = new LinkedHashSet<>();
+                collectVariables(formals.get(Math.min(i, formals.size() - 1)), formalVariables);
+                variables.add(formalVariables);
+                // the variables of a formal, including those of a lambda's parameters and result, are joined
+                String first = null;
+                for (String variable : formalVariables) {
+                    if (first == null) {
+                        first = variable;
+                    }
+                    else {
+                        union(parents, first, variable);
+                    }
+                }
+            }
+            Set<String> roots = variables.get(position).stream()
+                    .map(variable -> find(parents, variable))
+                    .collect(toImmutableSet());
+            return others.stream()
+                    .flatMap(other -> variables.get(other).stream())
+                    .map(variable -> find(parents, variable))
+                    .anyMatch(roots::contains);
+        }
+
+        // the type and collation variables a formal names
+        private static void collectVariables(TypeTemplate formal, Set<String> variables)
+        {
+            switch (formal) {
+                case TypeTemplate.TypeVariable(String name) -> variables.add(name);
+                case TypeTemplate.TypeApplication(String _, List<TemplateParameter> parameters) -> {
+                    for (TemplateParameter parameter : parameters) {
+                        switch (parameter) {
+                            case TemplateParameter.TypeArgument(_, TypeTemplate nested) -> collectVariables(nested, variables);
+                            case TemplateParameter.TextVariable(String name) -> variables.add(COLLATION_VARIABLE_PREFIX + name);
+                            default -> {}
+                        }
+                    }
+                }
+            }
+        }
+
+        private static String find(Map<String, String> parents, String variable)
+        {
+            String parent = parents.getOrDefault(variable, variable);
+            if (parent.equals(variable)) {
+                return variable;
+            }
+            String root = find(parents, parent);
+            parents.put(variable, root);
+            return root;
+        }
+
+        private static void union(Map<String, String> parents, String first, String second)
+        {
+            String firstRoot = find(parents, first);
+            String secondRoot = find(parents, second);
+            if (!firstRoot.equals(secondRoot)) {
+                parents.put(firstRoot, secondRoot);
+            }
+        }
+
+        // binds the call with the given coercible arguments in the collation, and their lambdas'
+        // parameters bound with them, or restores them when it does not bind
+        private Optional<ResolvedFunction> resolveYielding(FunctionCall node, List<Expression> arguments, List<TypeDescriptorProvider> argumentTypes, Map<Integer, VarcharType> coercible, Set<Integer> yielding, Collation collation)
+        {
+            List<TypeDescriptorProvider> types = new ArrayList<>(argumentTypes);
+            yielding.forEach(index -> types.set(index, new TypeDescriptorProvider(coercible.get(index).withCollation(collation).getTypeDescriptor())));
+            // a coercible string combined with implicit ones has their derivation (9.5), which the
+            // lambdas' parameters bound with it take, as the state of reduce does
+            Map<Integer, Optional<CollationShape>> previous = new LinkedHashMap<>();
+            yielding.forEach(index -> previous.put(index, Optional.ofNullable(collationDerivations.put(NodeRef.of(arguments.get(index)), new Leaf(Collated.implicit(collation))))));
+            prerecordLambdaArgumentShapes(() -> findCandidates(node.getName()), arguments);
+            ResolvedFunction function;
+            try {
+                function = functionResolver.resolveFunction(session, node.getName(), types, accessControl);
+            }
+            catch (TrinoException _) {
+                previous.forEach((index, shape) -> shape.ifPresentOrElse(
+                        recorded -> collationDerivations.put(NodeRef.of(arguments.get(index)), recorded),
+                        () -> collationDerivations.remove(NodeRef.of(arguments.get(index)))));
+                prerecordLambdaArgumentShapes(() -> findCandidates(node.getName()), arguments);
+                return Optional.empty();
+            }
+            yielding.forEach(index -> addOrReplaceExpressionCoercion(arguments.get(index), coercible.get(index).withCollation(collation)));
+            return Optional.of(function);
+        }
+
+        // the argument types with their strings in the default collation, or empty when none is collated
+        private static Optional<List<TypeDescriptorProvider>> uncollatedArgumentTypes(List<TypeDescriptorProvider> argumentTypes)
+        {
+            boolean collated = false;
+            ImmutableList.Builder<TypeDescriptorProvider> uncollated = ImmutableList.builder();
+            for (TypeDescriptorProvider argumentType : argumentTypes) {
+                if (argumentType.hasDependency()) {
+                    uncollated.add(argumentType);
+                    continue;
+                }
+                TypeDescriptor descriptor = argumentType.getTypeDescriptor();
+                TypeDescriptor withoutCollation = Collations.withoutCollations(descriptor);
+                collated |= !withoutCollation.equals(descriptor);
+                uncollated.add(new TypeDescriptorProvider(withoutCollation));
+            }
+            return collated ? Optional.of(uncollated.build()) : Optional.empty();
+        }
+
+        private static Collated asParameterValue(Collated collated)
+        {
+            if (collated.derivation() == Derivation.IMPLICIT && collated.collation().isDefault()) {
+                return Collated.coercible();
+            }
+            return collated;
         }
 
         /// Computes the binding from signature-position to AST argument index. Returns the
@@ -2321,13 +2849,31 @@ public class ExpressionAnalyzer
                     .add(new TypeDescriptorProvider(receiverType.getTypeDescriptor()))
                     .addAll(getCallArgumentTypes(arguments, context))
                     .build();
-            ResolvedFunction function = functionResolver.resolveInstanceMethod(
-                    session,
-                    receiverType.getTypeDescriptor(),
-                    QualifiedName.of(methodName),
-                    argumentTypes,
-                    accessControl);
-            return new MethodResolution(function, argumentTypes);
+            try {
+                ResolvedFunction function = functionResolver.resolveInstanceMethod(
+                        session,
+                        receiverType.getTypeDescriptor(),
+                        QualifiedName.of(methodName),
+                        argumentTypes,
+                        accessControl);
+                return new MethodResolution(function, argumentTypes, false);
+            }
+            catch (TrinoException e) {
+                // as for a function call, a declaration that accepts the arguments only once their
+                // collations are determined is found without them, and is provisional until then
+                Optional<List<TypeDescriptorProvider>> uncollated = uncollatedArgumentTypes(argumentTypes);
+                if (uncollated.isEmpty()) {
+                    throw e;
+                }
+                ResolvedFunction function;
+                try {
+                    function = functionResolver.resolveInstanceMethod(session, receiverType.getTypeDescriptor(), QualifiedName.of(methodName), uncollated.get(), accessControl);
+                }
+                catch (TrinoException _) {
+                    throw e;
+                }
+                return new MethodResolution(function, argumentTypes, true);
+            }
         }
 
         private Type analyzeInstanceMethodInvocation(
@@ -2343,27 +2889,67 @@ public class ExpressionAnalyzer
                 throw semanticException(TOO_MANY_ARGUMENTS, node, "Too many arguments for method call .%s()", methodName);
             }
 
-            BoundSignature signature = resolution.function().signature();
+            // the receiver and arguments take the collations an ordinary call of the function would
+            // bind them with, so the method form compares as the function form does
+            List<Expression> values = ImmutableList.<Expression>builder()
+                    .add(receiver)
+                    .addAll(arguments)
+                    .build();
+            List<TypeDescriptorProvider> argumentTypes = alignArgumentCollations(node, () -> findInstanceMethodCandidates(methodName, receiverType), values, resolution.argumentTypes());
+            ResolvedFunction function = resolution.function();
+            boolean provisional = false;
+            if (resolution.provisional() || !argumentTypes.equals(resolution.argumentTypes())) {
+                try {
+                    function = resolveInstanceMethod(node, receiverType, methodName, argumentTypes);
+                }
+                catch (TrinoException e) {
+                    // as for a function call, the declaration found without collations is provisional
+                    Optional<List<TypeDescriptorProvider>> uncollated = uncollatedArgumentTypes(argumentTypes);
+                    if (uncollated.isEmpty()) {
+                        throw e;
+                    }
+                    function = resolveInstanceMethod(node, receiverType, methodName, uncollated.get());
+                    provisional = true;
+                }
+            }
+            function = bindWithArgumentCollations(node, function, values, argumentTypes, provisional, types -> resolveInstanceMethod(node, receiverType, methodName, types)).function();
+            Map<NodeRef<LambdaExpression>, CollationShape> boundLambdaResults = recordLambdaArgumentShapes(function, values);
+            BoundSignature signature = function.signature();
             Type expectedReceiverType = signature.getArgumentTypes().getFirst();
             coerceType(receiver, receiverType, expectedReceiverType, format("Method .%s receiver", methodName));
             // Slot 0 of the signature is the receiver (self), so user-visible argument i maps to signature slot i + 1.
             for (int i = 0; i < arguments.size(); i++) {
                 Expression expression = arguments.get(i);
                 Type expectedType = signature.getArgumentTypes().get(i + 1);
-                if (resolution.argumentTypes().get(i + 1).hasDependency()) {
+                if (argumentTypes.get(i + 1).hasDependency()) {
                     FunctionType expectedFunctionType = (FunctionType) expectedType;
                     process(expression, context.expectingLambda(expectedFunctionType.getArgumentTypes()));
                 }
                 else {
-                    Type actualType = plannerContext.getTypeManager().getType(resolution.argumentTypes().get(i + 1).getTypeDescriptor());
+                    Type actualType = plannerContext.getTypeManager().getType(argumentTypes.get(i + 1).getTypeDescriptor());
                     coerceType(expression, actualType, expectedType, format("Method .%s argument %d", methodName, i));
                 }
             }
-            resolvedFunctions.put(NodeRef.of(node), resolution.function());
-            return setExpressionType(node, signature.getReturnType());
+            checkLambdaResults(function, boundLambdaResults);
+            resolvedFunctions.put(NodeRef.of(node), function);
+            Type resultType = setExpressionType(node, signature.getReturnType());
+            return recordResultShape(node, function, resultType);
         }
 
-        private record MethodResolution(ResolvedFunction function, List<TypeDescriptorProvider> argumentTypes) {}
+        private ResolvedFunction resolveInstanceMethod(Expression node, Type receiverType, String methodName, List<TypeDescriptorProvider> argumentTypes)
+        {
+            try {
+                return functionResolver.resolveInstanceMethod(session, receiverType.getTypeDescriptor(), QualifiedName.of(methodName), argumentTypes, accessControl);
+            }
+            catch (TrinoException e) {
+                if (e.getLocation().isPresent()) {
+                    throw e;
+                }
+                throw new TrinoException(e::getErrorCode, extractLocation(node), e.getMessage(), e);
+            }
+        }
+
+        private record MethodResolution(ResolvedFunction function, List<TypeDescriptorProvider> argumentTypes, boolean provisional) {}
 
         private Type visitStaticMethodCall(StaticMethodCall node, Context context)
         {
@@ -2411,6 +2997,14 @@ public class ExpressionAnalyzer
                 throw semanticException(TOO_MANY_ARGUMENTS, node, "Too many arguments for static method call %s::%s()", receiver, methodName);
             }
 
+            function = bindWithArgumentCollations(node, function, argumentValues, argumentTypes, false, types -> {
+                try {
+                    return functionResolver.resolveStaticMethod(session, receiverDescriptor, QualifiedName.of(methodName), types, accessControl);
+                }
+                catch (TrinoException e) {
+                    throw new TrinoException(e::getErrorCode, extractLocation(node), e.getMessage(), e);
+                }
+            }).function();
             BoundSignature signature = function.signature();
             for (int i = 0; i < argumentTypes.size(); i++) {
                 Expression expression = argumentValues.get(i);
@@ -2426,7 +3020,9 @@ public class ExpressionAnalyzer
             }
             resolvedFunctions.put(NodeRef.of(node), function);
             argumentBindings.put(NodeRef.<Expression>of(node), binding);
-            return setExpressionType(node, signature.getReturnType());
+            Type resultType = setExpressionType(node, signature.getReturnType());
+            recordResultShape(node, function, resultType);
+            return resultType;
         }
 
         private void analyzeWindow(ResolvedWindow window, Context context, Node originalNode)
@@ -2450,6 +3046,8 @@ public class ExpressionAnalyzer
             if (!window.isPartitionByInherited()) {
                 for (Expression expression : window.getPartitionBy()) {
                     process(expression, context);
+                    requireCollation(expression);
+                    compareUnderSessionCollation(expression);
                     Type type = getExpressionType(expression);
                     if (!type.isComparable()) {
                         throw semanticException(TYPE_MISMATCH, expression, "%s is not comparable, and therefore cannot be used in window function PARTITION BY", type);
@@ -2465,6 +3063,8 @@ public class ExpressionAnalyzer
             if (!window.isOrderByInherited()) {
                 for (SortItem sortItem : getSortItemsFromOrderBy(window.getOrderBy())) {
                     process(sortItem.getSortKey(), context);
+                    requireCollation(sortItem.getSortKey());
+                    compareUnderSessionCollation(sortItem.getSortKey());
                     Type type = getExpressionType(sortItem.getSortKey());
                     if (!type.isOrderable()) {
                         throw semanticException(TYPE_MISMATCH, sortItem, "%s is not orderable, and therefore cannot be used in window function ORDER BY", type);
@@ -2725,6 +3325,13 @@ public class ExpressionAnalyzer
 
             Expression expression = matchingMeasure.getExpression();
             Type type = window.isFrameInherited() ? getPreanalyzedType.apply(expression) : getExpressionType(expression);
+            // the measure keeps its expression's derivations, which a named window's analysis records
+            if (window.isFrameInherited()) {
+                getPreanalyzedCollation.apply(expression).ifPresent(shape -> collationDerivations.put(NodeRef.of(node), shape));
+            }
+            else {
+                inheritCollation(node, expression);
+            }
 
             return setExpressionType(node, type);
         }
@@ -2733,7 +3340,7 @@ public class ExpressionAnalyzer
         {
             ImmutableList.Builder<TypeDescriptorProvider> argumentTypesBuilder = ImmutableList.builder();
             for (Expression argument : arguments) {
-                if (argument instanceof LambdaExpression) {
+                if (argument instanceof LambdaExpression lambda) {
                     argumentTypesBuilder.add(new TypeDescriptorProvider(
                             types -> {
                                 ExpressionAnalyzer innerExpressionAnalyzer = new ExpressionAnalyzer(
@@ -2745,11 +3352,21 @@ public class ExpressionAnalyzer
                                         warningCollector,
                                         isDescribe,
                                         getPreanalyzedType,
+                                        getPreanalyzedCollation,
                                         getResolvedWindow);
                                 if (context.isInLambda()) {
                                     for (LambdaArgumentDeclaration lambdaArgument : context.getFieldToLambdaArgumentDeclaration().values()) {
                                         innerExpressionAnalyzer.setExpressionType(lambdaArgument, getExpressionType(lambdaArgument));
+                                        CollationShape outerShape = lambdaParameterShapes.get(NodeRef.of(lambdaArgument));
+                                        if (outerShape != null) {
+                                            innerExpressionAnalyzer.lambdaParameterShapes.put(NodeRef.of(lambdaArgument), outerShape);
+                                        }
                                     }
+                                }
+                                // the lambda's parameters receive the derivations of the values bound to them
+                                List<CollationShape> parameterShapes = lambdaArgumentShapes.get(NodeRef.of(lambda));
+                                if (parameterShapes != null) {
+                                    innerExpressionAnalyzer.lambdaArgumentShapes.put(NodeRef.of(lambda), parameterShapes);
                                 }
                                 return innerExpressionAnalyzer.analyze(argument, baseScope, context.expectingLambda(types)).getTypeDescriptor();
                             }));
@@ -2842,6 +3459,8 @@ public class ExpressionAnalyzer
             }
 
             patternNavigationFunctions.add(NodeRef.of(node));
+            // the value at another row has the operand's collation derivation
+            inheritCollation(node, node.getArguments().getFirst().getValue());
 
             return type;
         }
@@ -2874,6 +3493,8 @@ public class ExpressionAnalyzer
             }
 
             patternNavigationFunctions.add(NodeRef.of(node));
+            // the value at another row has the operand's collation derivation
+            inheritCollation(node, node.getArguments().getFirst().getValue());
 
             return type;
         }
@@ -3148,6 +3769,1640 @@ public class ExpressionAnalyzer
             return setExpressionType(node, resultType);
         }
 
+        private Type visitCollateExpression(CollateExpression node, Context context)
+        {
+            Type valueType = process(node.getValue(), context);
+            VarcharType varcharType;
+            if (valueType instanceof VarcharType type) {
+                varcharType = type;
+            }
+            else if (valueType.equals(UNKNOWN)) {
+                varcharType = VARCHAR;
+                addOrReplaceExpressionCoercion(node.getValue(), varcharType);
+            }
+            else {
+                throw semanticException(TYPE_MISMATCH, node.getValue(), "COLLATE requires a varchar value (actual %s)", valueType);
+            }
+            String name = TypeDescriptorTranslator.canonicalize(node.getCollation());
+            Collation collation = collationRegistry().findCollation(name)
+                    .orElseThrow(() -> semanticException(COLLATION_NOT_FOUND, node.getCollation(), "Collation not found: %s", name));
+            collationDerivations.put(NodeRef.of(node), new Leaf(Collated.explicit(collation)));
+            return setExpressionType(node, varcharType.withCollation(collation));
+        }
+
+        private Type visitCollationFor(CollationFor node, Context context)
+        {
+            Type valueType = process(node.getValue(), context);
+            if (valueType.equals(UNKNOWN)) {
+                // an unbound parameter, as DESCRIBE analyzes it, or NULL, is a string as a literal is
+                coerceType(node.getValue(), valueType, VARCHAR, "COLLATION FOR value");
+                valueType = VARCHAR;
+            }
+            if (!(valueType instanceof VarcharType)) {
+                throw semanticException(TYPE_MISMATCH, node.getValue(), "COLLATION FOR requires a varchar value (actual %s)", valueType);
+            }
+            // the value's own collation, which a SQL-session collation does not replace; a value of
+            // derivation none has no collation
+            determinedShape(node, ImmutableList.of(node.getValue()), Optional.empty());
+            return setExpressionType(node, VARCHAR);
+        }
+
+        /// The derivations of the strings an expression's value contains, seen through its
+        /// effective type.
+        private CollationShape shape(Expression expression)
+        {
+            Type type = getEffectiveType(expression);
+            CollationShape recorded = collationDerivations.get(NodeRef.of(expression));
+            if (recorded == null) {
+                if (getExpressionType(expression).equals(UNKNOWN)) {
+                    // an untyped NULL, coerced to a string type, yields like a literal
+                    return CollationShapes.implicit(type).map(_ -> Collated.coercible());
+                }
+                return CollationShapes.implicit(type);
+            }
+            // a relabeled operand keeps its derivations and has the collations it was relabeled to
+            return CollationShapes.reconcile(recorded, type);
+        }
+
+        /// The collation and derivation of a character string expression, or empty for other types.
+        private Optional<Collated> collated(Expression expression)
+        {
+            if (shape(expression) instanceof Leaf(Collated collated)) {
+                return Optional.of(collated);
+            }
+            return Optional.empty();
+        }
+
+        private Type getEffectiveType(Expression expression)
+        {
+            Type coercion = expressionCoercions.get(NodeRef.of(expression));
+            if (coercion != null) {
+                return coercion;
+            }
+            return getExpressionType(expression);
+        }
+
+        /// Applies collation determination to the operands of a comparison, at each string
+        /// position of composite operands, failing when their collations conflict, and relabels
+        /// operands to the determined collations. Returns the operand types after relabeling.
+        private List<Type> determineCollation(Expression anchor, List<Expression> operands)
+        {
+            Optional<CollationShape> determined = determinedShape(anchor, operands);
+            if (determined.isEmpty()) {
+                return operands.stream().map(this::getEffectiveType).collect(toImmutableList());
+            }
+            return relabel(operands, determined.get());
+        }
+
+        /// The collations `value IN (items)` compares under, or empty when no operand is a collated
+        /// string. It is `value = ANY (VALUES items)` (ISO/IEC 9075-2 8.4 SR 2 and 5): the items
+        /// combine as the rows of a table value constructor do, and the value is compared with the
+        /// combined item.
+        private Optional<CollationShape> determinedInListShape(Expression anchor, Expression value, List<Expression> items)
+        {
+            List<Expression> operands = ImmutableList.<Expression>builder().add(value).addAll(items).build();
+            // the operands' own types: a coercion to their common type, as BETWEEN and a simple CASE
+            // apply before determining, turns a char into a varchar, or with the legacy coercion a
+            // collated string into a char, so that the coerced types no longer show either
+            rejectCollatedWithChar(anchor, operands.stream().map(ExpressionAnalyzer.this::getExpressionType).collect(toImmutableList()));
+            rejectCharUnderSessionCollation(anchor, operands, sessionCollation);
+            boolean trivial = true;
+            for (Expression operand : operands) {
+                trivial &= isTrivial(shape(operand), getEffectiveType(operand), sessionCollation);
+            }
+            if (trivial) {
+                return Optional.empty();
+            }
+            CollationShape determined;
+            try {
+                CollationShape item = CollationSemantics.combineShapes(items.stream()
+                        .map(this::shape)
+                        .collect(toImmutableList()));
+                determined = CollationSemantics.determineShapes(ImmutableList.of(shape(value), item), sessionCollation);
+            }
+            catch (CollationConflictException e) {
+                throw collationMismatch(anchor, e);
+            }
+            return Optional.of(determined);
+        }
+
+        /// The collation determined for comparing character string operands, or empty when no
+        /// operand is a collated string, so that no relabeling is needed.
+        private Optional<Collation> determinedCollation(Expression anchor, List<Expression> operands)
+        {
+            return determinedShape(anchor, operands)
+                    .filter(Leaf.class::isInstance)
+                    .map(shape -> ((Leaf) shape).collated().collation());
+        }
+
+        private Optional<CollationShape> determinedShape(Expression anchor, List<Expression> operands)
+        {
+            return determinedShape(anchor, operands, sessionCollation);
+        }
+
+        private Optional<CollationShape> determinedShape(Expression anchor, List<Expression> operands, Optional<Collation> sessionCollation)
+        {
+            // the operands' own types: a coercion to their common type, as BETWEEN and a simple CASE
+            // apply before determining, turns a char into a varchar, or with the legacy coercion a
+            // collated string into a char, so that the coerced types no longer show either
+            rejectCollatedWithChar(anchor, operands.stream().map(ExpressionAnalyzer.this::getExpressionType).collect(toImmutableList()));
+            List<CollationShape> shapes = operands.stream()
+                    .map(this::shape)
+                    .collect(toImmutableList());
+            rejectCharUnderSessionCollation(anchor, operands, sessionCollation);
+            boolean trivial = true;
+            for (int i = 0; i < operands.size(); i++) {
+                trivial &= isTrivial(shapes.get(i), getEffectiveType(operands.get(i)), sessionCollation);
+            }
+            if (trivial) {
+                return Optional.empty();
+            }
+            CollationShape determined;
+            try {
+                determined = CollationSemantics.determineShapes(shapes, sessionCollation);
+            }
+            catch (CollationConflictException e) {
+                throw collationMismatch(anchor, e);
+            }
+            return Optional.of(determined);
+        }
+
+        /// Whether comparing values of the shape needs no collation work: every contained string is
+        /// implicit or coercible in the default collation, and no SQL-session collation takes
+        /// precedence over it (ISO/IEC 9075-2 9.15 SR 4).
+        private static boolean isTrivial(CollationShape shape, Type type, Optional<Collation> sessionCollation)
+        {
+            return CollationShapes.isTrivial(shape, type)
+                    && (sessionCollation.isEmpty() || (CollationShapes.implicit(type) == CollationShape.Opaque.OPAQUE && !(isNonDefault(sessionCollation) && containsChar(type))));
+        }
+
+        /// Fails when a char would be compared under a SQL-session collation other than the
+        /// default: a char has no collation, and comparing it compares code points.
+        private void rejectCharUnderSessionCollation(Node anchor, List<CollationShape> shapes, List<Type> types, Optional<Collation> sessionCollation)
+        {
+            if (isNonDefault(sessionCollation) && CollationShapes.charUnderSessionCollation(shapes, types)) {
+                throw semanticException(NOT_SUPPORTED, anchor, "A char cannot be compared under the SQL-session collation %s; cast it to varchar", sessionCollation.orElseThrow().name());
+            }
+        }
+
+        private void rejectCharUnderSessionCollation(Node anchor, List<Expression> operands, Optional<Collation> sessionCollation)
+        {
+            if (isNonDefault(sessionCollation)) {
+                // the operands' own types, as for rejectCollatedWithChar
+                rejectCharUnderSessionCollation(
+                        anchor,
+                        operands.stream().map(this::shape).collect(toImmutableList()),
+                        operands.stream().map(ExpressionAnalyzer.this::getExpressionType).collect(toImmutableList()),
+                        sessionCollation);
+            }
+        }
+
+        private static boolean isNonDefault(Optional<Collation> sessionCollation)
+        {
+            return sessionCollation.isPresent() && !sessionCollation.get().isDefault();
+        }
+
+        private static boolean containsChar(Type type)
+        {
+            return type instanceof CharType || type.getTypeParameters().stream().anyMatch(Visitor::containsChar);
+        }
+
+        /// Fails when collated strings would be compared with a char. A char has no collation, and
+        /// comparing it with a collated string would compare code points: `'a' COLLATE unicode_ci`
+        /// would not equal `CAST('A' AS char(1))`.
+        private void rejectCollatedWithChar(Node anchor, List<Type> operandTypes)
+        {
+            if (collatedWithChar(operandTypes)) {
+                throw semanticException(COLLATION_MISMATCH, anchor, "A collated string cannot be compared with a char; cast the char to varchar");
+            }
+        }
+
+        // whether a collated string and a char are at the same position of the operand types:
+        // corresponding fields, elements, keys, and values are compared with each other
+        private static boolean collatedWithChar(List<Type> types)
+        {
+            boolean collated = types.stream().anyMatch(type -> type instanceof VarcharType varchar && !varchar.getCollation().isDefault());
+            if (collated && types.stream().anyMatch(CharType.class::isInstance)) {
+                return true;
+            }
+            List<Type> composites = types.stream()
+                    .filter(type -> !type.getTypeParameters().isEmpty())
+                    .collect(toImmutableList());
+            if (composites.isEmpty()) {
+                return false;
+            }
+            int arity = composites.getFirst().getTypeParameters().size();
+            if (!composites.stream().allMatch(type -> type.getTypeParameters().size() == arity)) {
+                return false;
+            }
+            for (int i = 0; i < arity; i++) {
+                int position = i;
+                if (collatedWithChar(composites.stream().map(type -> type.getTypeParameters().get(position)).collect(toImmutableList()))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static Type withCollation(Type type, Collation collation)
+        {
+            if (type instanceof VarcharType varcharType) {
+                return varcharType.withCollation(collation);
+            }
+            return type;
+        }
+
+        /// Applies the result of data type combinations to operands that combine into one value,
+        /// at each string position, relabels operands to the combined collations, and returns the
+        /// operand types after relabeling together with the shape of the result.
+        private CombinedCollation combineCollations(Expression anchor, List<Expression> operands)
+        {
+            List<CollationShape> shapes = operands.stream()
+                    .map(this::shape)
+                    .collect(toImmutableList());
+            CollationShape combined;
+            try {
+                combined = CollationSemantics.combineShapes(shapes);
+            }
+            catch (CollationConflictException e) {
+                throw collationMismatch(anchor, e);
+            }
+            if (combined == CollationShape.Opaque.OPAQUE) {
+                return new CombinedCollation(operands.stream().map(this::getEffectiveType).collect(toImmutableList()), Optional.empty());
+            }
+            // Operands whose implicit collations differ combine into the default-collation type with
+            // derivation none, which prevents comparing the result
+            return new CombinedCollation(relabel(operands, combined), Optional.of(combined));
+        }
+
+        private List<Type> relabel(List<Expression> operands, CollationShape shape)
+        {
+            ImmutableList.Builder<Type> types = ImmutableList.builder();
+            for (Expression operand : operands) {
+                Type type = getEffectiveType(operand);
+                Type relabeled = CollationShapes.applyTo(type, shape, plannerContext.getTypeManager());
+                if (relabeled != type) {
+                    addOrReplaceExpressionCoercion(operand, relabeled);
+                }
+                types.add(relabeled);
+            }
+            return types.build();
+        }
+
+        private TrinoException collationMismatch(Node anchor, CollationConflictException e)
+        {
+            if (e.derivation() == Derivation.EXPLICIT) {
+                return semanticException(COLLATION_MISMATCH, anchor, "Explicit collations %s conflict", e.collations());
+            }
+            return semanticException(COLLATION_MISMATCH, anchor, "Collations %s conflict; use COLLATE to choose a collation", e.collations());
+        }
+
+        private record CombinedCollation(List<Type> types, Optional<CollationShape> shape) {}
+
+        /// Sets a node's type to the given type with the shape's collations, and records the shape
+        /// when the type does not imply it, such as a derivation other than implicit. The type is
+        /// relabeled only where the shape changes a collation, and the shape is kept whether or not
+        /// it does, since the type alone does not carry a value's derivation.
+        private Type setExpressionShape(Expression node, Type type, CollationShape shape)
+        {
+            Type resultType = setExpressionType(node, CollationShapes.applyTo(type, shape, plannerContext.getTypeManager()));
+            recordShape(node, shape, resultType);
+            return resultType;
+        }
+
+        /// Records the shape of a node's value, when it differs from the implicit shape of its type.
+        private void recordShape(Expression node, CollationShape shape, Type type)
+        {
+            if (!shape.equals(CollationShapes.implicit(type))) {
+                collationDerivations.put(NodeRef.of(node), shape);
+            }
+        }
+
+        /// Aligns the collations of a call's arguments before the function is resolved, so that a
+        /// declaration over a type variable unifies arguments whose strings would combine into one
+        /// collation, such as a collated array and a literal element. The strings bound to each
+        /// type variable combine separately, so a map's keys and values keep their own collations.
+        /// Strings whose implicit collations differ are left as they are, and fail where they are
+        /// compared. Only positions that every candidate declaration binds to the same variable are
+        /// aligned, so an overload is never chosen by relabeling.
+        private List<TypeDescriptorProvider> alignArgumentCollations(Expression node, Supplier<List<FunctionMetadata>> candidateLookup, List<Expression> arguments, List<TypeDescriptorProvider> argumentTypes)
+        {
+            if (argumentTypes.size() != arguments.size()) {
+                // a label.* argument is consumed; such calls take no strings to align
+                return argumentTypes;
+            }
+            List<Expression> values = arguments.stream()
+                    .filter(argument -> !(argument instanceof LambdaExpression))
+                    .collect(toImmutableList());
+            // under a SQL-session collation, even the default one, the strings a function compares
+            // are determined even alone, as the session collation takes precedence over their own
+            // (ISO/IEC 9075-2 9.15 SR 4)
+            boolean sessionDecides = sessionCollation.isPresent();
+            if (values.isEmpty() || (!sessionDecides && (values.size() < 2 || values.stream().allMatch(value -> CollationShapes.isTrivial(shape(value), getEffectiveType(value)) && !hasCoercible(shape(value)))))) {
+                return argumentTypes;
+            }
+            // looked up only for calls with strings to align, so other calls resolve as before
+            List<FunctionMetadata> candidates = candidateLookup.get();
+            if (candidates.isEmpty()) {
+                return argumentTypes;
+            }
+            // the shape template of each argument, shared by every candidate: the variable bound at
+            // each string position, or empty when the candidates disagree
+            // only declarations whose formal types can accept the arguments' structures take part
+            List<Type> types = arguments.stream()
+                    .map(argument -> argument instanceof LambdaExpression ? null : getEffectiveType(argument))
+                    .collect(toList());
+            List<FunctionMetadata> applicable = candidates.stream()
+                    .filter(candidate -> fits(candidate.getSignature(), types) && bindsConsistently(candidate.getSignature(), types))
+                    .collect(toImmutableList());
+            List<Optional<VariableTemplate>> templates = new ArrayList<>();
+            for (int i = 0; i < arguments.size(); i++) {
+                templates.add(sharedTemplate(applicable, i, arguments.size()));
+            }
+            // the shapes of the values bound to each variable, combined position by position, so
+            // the fields of a row bound to one variable keep their own collations
+            Map<String, List<CollationShape>> bound = new LinkedHashMap<>();
+            for (int i = 0; i < arguments.size(); i++) {
+                if (arguments.get(i) instanceof LambdaExpression || templates.get(i).isEmpty()) {
+                    continue;
+                }
+                bindShapes(templates.get(i).get(), shape(arguments.get(i)), bound);
+            }
+            Map<String, CollationShape> targets = new LinkedHashMap<>();
+            for (Map.Entry<String, List<CollationShape>> entry : bound.entrySet()) {
+                if (entry.getValue().size() < 2 && !(sessionDecides && (entry.getKey().startsWith(DECLARED_COLLATION_PREFIX) || (entry.getKey().startsWith(COLLATION_VARIABLE_PREFIX) && comparedCollationVariable(applicable, entry.getKey()))))) {
+                    continue;
+                }
+                if (entry.getKey().startsWith(COLLATION_VARIABLE_PREFIX)) {
+                    // the strings of one collation variable take one collation: the one determined
+                    // for them when the function compares them (ISO/IEC 9075-2 9.15), or else their
+                    // combination (9.5), and the default collation when they combine into none,
+                    // which the result then has with derivation none
+                    Collation collation;
+                    try {
+                        if (comparedCollationVariable(applicable, entry.getKey())) {
+                            collation = determinedLeafCollation(entry.getValue());
+                        }
+                        else {
+                            Collated combined = CollationSemantics.combine(leafCollations(entry.getValue()));
+                            if (combined.derivation() == Derivation.NONE) {
+                                // the relabeled strings no longer show the collations that conflict
+                                noneCollationVariables.computeIfAbsent(NodeRef.of(node), _ -> new LinkedHashMap<>())
+                                        .put(entry.getKey(), new Leaf(combined));
+                            }
+                            collation = combined.collation();
+                        }
+                    }
+                    catch (CollationConflictException e) {
+                        throw collationMismatch(node, e);
+                    }
+                    targets.put(entry.getKey(), new Leaf(Collated.implicit(collation)));
+                    continue;
+                }
+                if (entry.getKey().startsWith(DECLARED_COLLATION_PREFIX)) {
+                    // strings declared in one collation, such as a plain varchar's default collation,
+                    // are compared in it when it is the collation determined for them, as an explicit
+                    // COLLATE ucs_basic on one of them makes it; otherwise they do not bind
+                    Collation declared = Collation.of(entry.getKey().substring(DECLARED_COLLATION_PREFIX.length()));
+                    Collation determined;
+                    try {
+                        determined = determinedLeafCollation(entry.getValue());
+                    }
+                    catch (CollationConflictException e) {
+                        throw collationMismatch(node, e);
+                    }
+                    if (!determined.equals(declared)) {
+                        // strings of the declared collation, such as default-collation strings under
+                        // a SQL-session collation, would be compared in another one (9.15 SR 4)
+                        throw semanticException(NOT_SUPPORTED, node, "Strings compared in collation %s cannot be compared under collation %s; use COLLATE %s", declared.name(), determined.name(), declared.name());
+                    }
+                    targets.put(entry.getKey(), new Leaf(Collated.implicit(declared)));
+                    continue;
+                }
+                CollationShape combined;
+                try {
+                    combined = CollationSemantics.combineShapes(entry.getValue());
+                }
+                catch (CollationConflictException e) {
+                    throw collationMismatch(node, e);
+                }
+                if (combined != CollationShape.Opaque.OPAQUE) {
+                    if (hasNone(combined) && !comparedTypeVariable(applicable, entry.getKey())) {
+                        // strings bound to a variable the function does not compare, as the elements
+                        // of arrays concat appends, combine into none like the branches of a CASE: they
+                        // are bound in the default collation, and the result has derivation none
+                        noneCollationVariables.computeIfAbsent(NodeRef.of(node), _ -> new LinkedHashMap<>())
+                                .put(entry.getKey(), combined);
+                        targets.put(entry.getKey(), defaultWhereNone(combined));
+                        continue;
+                    }
+                    targets.put(entry.getKey(), implicitWhereCollated(combined));
+                }
+            }
+            if (targets.isEmpty()) {
+                return alignCoercibleArguments(applicable, arguments, argumentTypes);
+            }
+            ImmutableList.Builder<TypeDescriptorProvider> aligned = ImmutableList.builder();
+            for (int i = 0; i < arguments.size(); i++) {
+                Expression argument = arguments.get(i);
+                if (argument instanceof LambdaExpression || templates.get(i).isEmpty()) {
+                    aligned.add(argumentTypes.get(i));
+                    continue;
+                }
+                Type type = getEffectiveType(argument);
+                Type relabeled = CollationShapes.applyTo(type, targetShape(templates.get(i).get(), shape(argument), targets), plannerContext.getTypeManager());
+                if (relabeled != type) {
+                    addOrReplaceExpressionCoercion(argument, relabeled);
+                }
+                aligned.add(new TypeDescriptorProvider(relabeled.getTypeDescriptor()));
+            }
+            return alignCoercibleArguments(applicable, arguments, aligned.build());
+        }
+
+        /// Gives a coercible string argument, such as a literal, the collation a candidate's
+        /// collation variable takes from the other arguments, where the candidates bind different
+        /// variables at the other positions, as `array_join` declares over `array(E)` and over
+        /// strings. A coercible string yields to any other collation (ISO/IEC 9075-2 9.5), so this
+        /// relabels no string that has a collation of its own. Candidates that give the argument
+        /// different collations leave it as it is.
+        private List<TypeDescriptorProvider> alignCoercibleArguments(List<FunctionMetadata> candidates, List<Expression> arguments, List<TypeDescriptorProvider> argumentTypes)
+        {
+            Map<Integer, Optional<Collation>> collations = new LinkedHashMap<>();
+            for (FunctionMetadata candidate : candidates) {
+                List<TypeTemplate> formals = candidate.getSignature().getArgumentTypes();
+                if (formals.isEmpty()) {
+                    continue;
+                }
+                Map<String, List<CollationShape>> bound = new LinkedHashMap<>();
+                for (int i = 0; i < arguments.size(); i++) {
+                    if (!(arguments.get(i) instanceof LambdaExpression)) {
+                        bindShapes(variableTemplate(candidate.getSignature(), formals.get(Math.min(i, formals.size() - 1))), shape(arguments.get(i)), bound);
+                    }
+                }
+                for (int i = 0; i < arguments.size(); i++) {
+                    if (arguments.get(i) instanceof LambdaExpression
+                            || !(shape(arguments.get(i)) instanceof Leaf(Collated collated))
+                            || collated.derivation() != Derivation.COERCIBLE
+                            || !(variableTemplate(candidate.getSignature(), formals.get(Math.min(i, formals.size() - 1))) instanceof VariableTemplate.Variable(String variable))
+                            || !variable.startsWith(COLLATION_VARIABLE_PREFIX)) {
+                        continue;
+                    }
+                    Collated combined;
+                    try {
+                        combined = CollationSemantics.combine(leafCollations(bound.get(variable)));
+                    }
+                    catch (CollationConflictException e) {
+                        // reported where the candidate is bound
+                        continue;
+                    }
+                    if (combined.derivation() == Derivation.IMPLICIT || combined.derivation() == Derivation.EXPLICIT) {
+                        // a candidate that binds only coercible strings to the variable has no say
+                        collations.merge(i, Optional.of(combined.collation()), (first, second) -> first.equals(second) ? first : Optional.empty());
+                    }
+                }
+            }
+            if (collations.values().stream().allMatch(Optional::isEmpty)) {
+                return argumentTypes;
+            }
+            ImmutableList.Builder<TypeDescriptorProvider> aligned = ImmutableList.builder();
+            for (int i = 0; i < arguments.size(); i++) {
+                Optional<Collation> collation = collations.getOrDefault(i, Optional.empty());
+                Expression argument = arguments.get(i);
+                if (collation.isEmpty() || argument instanceof LambdaExpression || !(getEffectiveType(argument) instanceof VarcharType varchar) || varchar.getCollation().equals(collation.get())) {
+                    aligned.add(argumentTypes.get(i));
+                    continue;
+                }
+                Type relabeled = varchar.withCollation(collation.get());
+                addOrReplaceExpressionCoercion(argument, relabeled);
+                aligned.add(new TypeDescriptorProvider(relabeled.getTypeDescriptor()));
+            }
+            return aligned.build();
+        }
+
+        // the structure of a formal argument type that binds strings: a type variable, a composite
+        // of such, or a position that binds none
+        private sealed interface VariableTemplate
+        {
+            record Variable(String name)
+                    implements VariableTemplate {}
+
+            record Composite(String base, List<VariableTemplate> parameters)
+                    implements VariableTemplate {}
+
+            record Unbound()
+                    implements VariableTemplate {}
+        }
+
+        // whether each formal can accept the argument's type structurally: a type variable accepts
+        // any type, and a type application accepts a type of the same base whose nested types fit
+        private static boolean fits(Signature signature, List<Type> types)
+        {
+            List<TypeTemplate> formals = signature.getArgumentTypes();
+            if (formals.isEmpty() || (!signature.isVariableArity() && formals.size() != types.size())) {
+                return false;
+            }
+            for (int i = 0; i < types.size(); i++) {
+                Type type = types.get(i);
+                if (type != null && !fits(formals.get(Math.min(i, formals.size() - 1)), type)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean fits(TypeTemplate formal, Type type)
+        {
+            return switch (formal) {
+                case TypeTemplate.TypeVariable _ -> true;
+                case TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters) -> {
+                    if (type.equals(UNKNOWN)) {
+                        yield true;
+                    }
+                    if (!base.equalsIgnoreCase(type.getTypeDescriptor().getBase())) {
+                        // a value without strings, such as an integer for a bigint, coerces to a
+                        // formal that holds none, and a string to one matched by code point; the
+                        // strings decide which declarations apply
+                        if (type instanceof VarcharType && isCodePointMatched(base)) {
+                            yield true;
+                        }
+                        yield !base.equalsIgnoreCase(StandardTypes.VARCHAR) && !containsVarchar(type);
+                    }
+                    List<TypeTemplate> nested = parameters.stream()
+                            .filter(TemplateParameter.TypeArgument.class::isInstance)
+                            .map(parameter -> ((TemplateParameter.TypeArgument) parameter).type())
+                            .collect(toImmutableList());
+                    List<Type> nestedTypes = type.getTypeParameters();
+                    if (nested.isEmpty() || nested.size() != nestedTypes.size()) {
+                        yield true;
+                    }
+                    for (int i = 0; i < nested.size(); i++) {
+                        if (!fits(nested.get(i), nestedTypes.get(i))) {
+                            yield false;
+                        }
+                    }
+                    yield true;
+                }
+            };
+        }
+
+        // whether the values bound to each type variable of a declaration have one structure, as
+        // they need to for the binder to bind it: concat(E, array(E)) cannot bind two arrays of
+        // strings, which bind E to an array and to a string
+        private static boolean bindsConsistently(Signature signature, List<Type> types)
+        {
+            List<TypeTemplate> formals = signature.getArgumentTypes();
+            Map<String, String> structures = new HashMap<>();
+            for (int i = 0; i < types.size() && !formals.isEmpty(); i++) {
+                Type type = types.get(i);
+                if (type != null && !bindStructures(formals.get(Math.min(i, formals.size() - 1)), type, structures)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean bindStructures(TypeTemplate formal, Type type, Map<String, String> structures)
+        {
+            return switch (formal) {
+                case TypeTemplate.TypeVariable(String name) -> {
+                    if (type.equals(UNKNOWN)) {
+                        yield true;
+                    }
+                    String prior = structures.putIfAbsent(name, structure(type));
+                    yield prior == null || prior.equals(structure(type));
+                }
+                case TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters) -> {
+                    List<TypeTemplate> nested = parameters.stream()
+                            .filter(TemplateParameter.TypeArgument.class::isInstance)
+                            .map(parameter -> ((TemplateParameter.TypeArgument) parameter).type())
+                            .collect(toImmutableList());
+                    List<Type> nestedTypes = type.getTypeParameters();
+                    if (!base.equalsIgnoreCase(type.getTypeDescriptor().getBase()) || nested.size() != nestedTypes.size()) {
+                        yield true;
+                    }
+                    for (int i = 0; i < nested.size(); i++) {
+                        if (!bindStructures(nested.get(i), nestedTypes.get(i), structures)) {
+                            yield false;
+                        }
+                    }
+                    yield true;
+                }
+            };
+        }
+
+        // the composite structure of a type, which binding cannot change: any other type may
+        // coerce to another, as an integer to a bigint
+        private static String structure(Type type)
+        {
+            return switch (type) {
+                case ArrayType array -> "array(" + structure(array.getElementType()) + ")";
+                case MapType map -> "map(" + structure(map.getKeyType()) + "," + structure(map.getValueType()) + ")";
+                case RowType row -> row.getFieldTypes().stream().map(Visitor::structure).collect(joining(",", "row(", ")"));
+                default -> "*";
+            };
+        }
+
+        private static boolean containsVarchar(Type type)
+        {
+            return type instanceof VarcharType || type.getTypeParameters().stream().anyMatch(Visitor::containsVarchar);
+        }
+
+        private static Optional<VariableTemplate> sharedTemplate(List<FunctionMetadata> candidates, int argument, int arity)
+        {
+            Optional<VariableTemplate> shared = Optional.empty();
+            for (FunctionMetadata candidate : candidates) {
+                List<TypeTemplate> formals = candidate.getSignature().getArgumentTypes();
+                if (formals.isEmpty() || (!candidate.getSignature().isVariableArity() && formals.size() != arity)) {
+                    continue;
+                }
+                VariableTemplate template = variableTemplate(candidate.getSignature(), formals.get(Math.min(argument, formals.size() - 1)));
+                if (shared.isPresent() && !shared.get().equals(template)) {
+                    return Optional.empty();
+                }
+                shared = Optional.of(template);
+            }
+            return shared;
+        }
+
+        // the variable a formal binds strings to: a type variable, a collation variable, or for strings
+        // compared in a fixed collation, such as code points, that collation; a string declared
+        // without a collation variable is passed to the function and binds none
+        private static VariableTemplate variableTemplate(Signature signature, TypeTemplate formal)
+        {
+            return switch (formal) {
+                case TypeTemplate.TypeVariable(String name) -> new VariableTemplate.Variable(name);
+                case TypeTemplate.TypeApplication(String _, List<TemplateParameter> parameters) when collationVariable(parameters).isPresent() -> new VariableTemplate.Variable(comparedIn(signature, collationVariable(parameters).get())
+                        .map(collation -> DECLARED_COLLATION_PREFIX + collation)
+                        .orElse(collationVariable(parameters).get()));
+                case TypeTemplate.TypeApplication(String base, List<TemplateParameter> _) when isCodePointMatched(base) -> new VariableTemplate.Variable(DECLARED_COLLATION_PREFIX + Collation.UCS_BASIC.name());
+                case TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters) -> {
+                    List<VariableTemplate> nested = parameters.stream()
+                            .filter(TemplateParameter.TypeArgument.class::isInstance)
+                            .map(parameter -> variableTemplate(signature, ((TemplateParameter.TypeArgument) parameter).type()))
+                            .collect(toImmutableList());
+                    yield nested.stream().allMatch(VariableTemplate.Unbound.class::isInstance)
+                            ? new VariableTemplate.Unbound()
+                            : new VariableTemplate.Composite(base, nested);
+                }
+            };
+        }
+
+        // the key of a character string's collation variable among the variables a template binds;
+        // collation variables are named apart from type variables
+        private static Optional<String> collationVariable(List<TemplateParameter> parameters)
+        {
+            return parameters.stream()
+                    .filter(TemplateParameter.TextVariable.class::isInstance)
+                    .map(parameter -> COLLATION_VARIABLE_PREFIX + ((TemplateParameter.TextVariable) parameter).name())
+                    .findFirst();
+        }
+
+        // whether a formal is a string matched by code point, as the default collation compares,
+        // to which a string argument coerces: a regular expression or the characters to trim
+        private static boolean isCodePointMatched(String base)
+        {
+            return base.equalsIgnoreCase(CodePointsType.NAME) || base.equalsIgnoreCase(JoniRegexpType.NAME) || base.equalsIgnoreCase(Re2JRegexpType.NAME);
+        }
+
+        // the collation a signature compares a collation variable's strings in, if it fixes one
+        private static Optional<String> comparedIn(Signature signature, String key)
+        {
+            String name = key.substring(COLLATION_VARIABLE_PREFIX.length());
+            return signature.getVariables().stream()
+                    .filter(variable -> variable instanceof VariableDeclaration.CollationVariable(String declared, boolean _, Optional<String> _) && declared.equalsIgnoreCase(name))
+                    .map(variable -> ((VariableDeclaration.CollationVariable) variable).comparedIn())
+                    .flatMap(Optional::stream)
+                    .findFirst();
+        }
+
+        // whether every candidate declares a collation variable as compared
+        private static boolean comparedCollationVariable(List<FunctionMetadata> candidates, String key)
+        {
+            String name = key.substring(COLLATION_VARIABLE_PREFIX.length());
+            return !candidates.isEmpty() && candidates.stream()
+                    .allMatch(candidate -> candidate.getSignature().getVariables().stream()
+                            .anyMatch(variable -> variable instanceof VariableDeclaration.CollationVariable(String declared, boolean compared, Optional<String> _) && declared.equalsIgnoreCase(name) && compared));
+        }
+
+        // the shape of an argument at each variable of its template
+        private static void bindShapes(VariableTemplate template, CollationShape shape, Map<String, List<CollationShape>> bound)
+        {
+            switch (template) {
+                case VariableTemplate.Variable(String name) -> bound.computeIfAbsent(name, _ -> new ArrayList<>()).add(shape);
+                case VariableTemplate.Composite(String _, List<VariableTemplate> parameters) -> {
+                    List<CollationShape> nested = nestedShapes(shape);
+                    if (nested.size() == parameters.size()) {
+                        for (int i = 0; i < parameters.size(); i++) {
+                            bindShapes(parameters.get(i), nested.get(i), bound);
+                        }
+                    }
+                }
+                case VariableTemplate.Unbound _ -> {}
+            }
+        }
+
+        // a combined shape as the relabeling target: each string position with a collation is
+        // relabeled to it, and a position with derivation none keeps its argument's collation
+        private static CollationShape implicitWhereCollated(CollationShape shape)
+        {
+            return shape.map(collated -> collated.derivation() == Derivation.NONE ? collated : Collated.implicit(collated.collation()));
+        }
+
+        // a combined shape as the relabeling target of a variable the function does not compare:
+        // each string position takes its collation, and a position with derivation none the
+        // default collation, which the call's result then has with derivation none
+        private static CollationShape defaultWhereNone(CollationShape shape)
+        {
+            return shape.map(collated -> Collated.implicit(collated.derivation() == Derivation.NONE ? Collation.UCS_BASIC : collated.collation()));
+        }
+
+        private static boolean hasNone(CollationShape shape)
+        {
+            return leaves(shape).stream().anyMatch(collated -> collated.derivation() == Derivation.NONE);
+        }
+
+        // whether every candidate compares the strings bound to a type variable: it is comparable or
+        // orderable, or a map key of the result, which building the map compares
+        private static boolean comparedTypeVariable(List<FunctionMetadata> candidates, String variable)
+        {
+            return candidates.isEmpty() || candidates.stream().anyMatch(candidate -> {
+                Signature signature = candidate.getSignature();
+                return mapKeyVariables(signature.getReturnType()).contains(variable)
+                        || signature.getTypeVariableConstraints().stream()
+                        .anyMatch(constraint -> constraint.getName().equals(variable) && (constraint.isComparableRequired() || constraint.isOrderableRequired()));
+            });
+        }
+
+        // the shape with the strings bound to each aligned variable set to its combined collations
+        private static CollationShape targetShape(VariableTemplate template, CollationShape shape, Map<String, CollationShape> targets)
+        {
+            return switch (template) {
+                case VariableTemplate.Variable(String name) -> {
+                    CollationShape target = targets.get(name);
+                    if (target == null) {
+                        yield shape;
+                    }
+                    // the strings of a collation variable all take its collation
+                    yield name.startsWith(COLLATION_VARIABLE_PREFIX) ? target : keepWhereNone(target, shape);
+                }
+                case VariableTemplate.Composite(String _, List<VariableTemplate> parameters) -> {
+                    List<CollationShape> nested = nestedShapes(shape);
+                    if (nested.size() != parameters.size()) {
+                        yield shape;
+                    }
+                    List<CollationShape> relabeled = new ArrayList<>();
+                    for (int i = 0; i < parameters.size(); i++) {
+                        relabeled.add(targetShape(parameters.get(i), nested.get(i), targets));
+                    }
+                    yield switch (shape) {
+                        case ArrayShape _ -> new ArrayShape(relabeled.getFirst());
+                        // a map's keys are distinct only under their own collation, so they are not
+                        // relabeled; a lookup under another collation is rejected after resolution
+                        case MapShape(CollationShape keys, CollationShape _) -> new MapShape(keys, relabeled.get(1));
+                        case RowShape _ -> new RowShape(relabeled);
+                        default -> shape;
+                    };
+                }
+                case VariableTemplate.Unbound _ -> shape;
+            };
+        }
+
+        private Collation determinedLeafCollation(List<CollationShape> shapes)
+        {
+            return CollationSemantics.determine(leafCollations(shapes), sessionCollation);
+        }
+
+        private static List<Collated> leafCollations(List<CollationShape> shapes)
+        {
+            return shapes.stream()
+                    .filter(Leaf.class::isInstance)
+                    .map(shape -> ((Leaf) shape).collated())
+                    .collect(toImmutableList());
+        }
+
+        // the target, except that a string position with derivation none in it keeps the argument's own
+        private static CollationShape keepWhereNone(CollationShape target, CollationShape shape)
+        {
+            return switch (target) {
+                case Leaf(Collated collated) when collated.derivation() == Derivation.NONE -> shape;
+                case Leaf _ -> target;
+                case ArrayShape(CollationShape element) when shape instanceof ArrayShape(CollationShape own) -> new ArrayShape(keepWhereNone(element, own));
+                case MapShape(CollationShape key, CollationShape value) when shape instanceof MapShape(CollationShape ownKey, CollationShape ownValue) -> new MapShape(keepWhereNone(key, ownKey), keepWhereNone(value, ownValue));
+                case RowShape(List<CollationShape> fields) when shape instanceof RowShape(List<CollationShape> own) && own.size() == fields.size() -> {
+                    ImmutableList.Builder<CollationShape> kept = ImmutableList.builder();
+                    for (int i = 0; i < fields.size(); i++) {
+                        kept.add(keepWhereNone(fields.get(i), own.get(i)));
+                    }
+                    yield new RowShape(kept.build());
+                }
+                default -> target;
+            };
+        }
+
+        private static List<CollationShape> nestedShapes(CollationShape shape)
+        {
+            return switch (shape) {
+                case ArrayShape(CollationShape element) -> ImmutableList.of(element);
+                case MapShape(CollationShape key, CollationShape value) -> ImmutableList.of(key, value);
+                case RowShape(List<CollationShape> fields) -> fields;
+                default -> ImmutableList.of();
+            };
+        }
+
+        // the type with every string it contains in the target leaf's collation
+        private Type relabelStrings(Type type, CollationShape target)
+        {
+            return CollationShapes.applyTo(type, uniform(CollationShapes.implicit(type), target), plannerContext.getTypeManager());
+        }
+
+        private static CollationShape uniform(CollationShape shape, CollationShape leaf)
+        {
+            return switch (shape) {
+                case Leaf _ -> leaf;
+                case ArrayShape(CollationShape element) -> new ArrayShape(uniform(element, leaf));
+                case MapShape(CollationShape key, CollationShape value) -> new MapShape(uniform(key, leaf), uniform(value, leaf));
+                case RowShape(List<CollationShape> fields) -> new RowShape(fields.stream().map(field -> uniform(field, leaf)).collect(toImmutableList()));
+                case CollationShape.Opaque opaque -> opaque;
+            };
+        }
+
+        private static boolean hasCoercible(CollationShape shape)
+        {
+            return leaves(shape).stream().anyMatch(collated -> collated.derivation() == Derivation.COERCIBLE);
+        }
+
+        private static List<Collated> leaves(CollationShape shape)
+        {
+            return switch (shape) {
+                case Leaf(Collated collated) -> ImmutableList.of(collated);
+                case ArrayShape(CollationShape element) -> leaves(element);
+                case MapShape(CollationShape key, CollationShape value) -> ImmutableList.<Collated>builder().addAll(leaves(key)).addAll(leaves(value)).build();
+                case RowShape(List<CollationShape> fields) -> fields.stream().flatMap(field -> leaves(field).stream()).collect(toImmutableList());
+                case CollationShape.Opaque _ -> ImmutableList.of();
+            };
+        }
+
+        private record CollatedBinding(ResolvedFunction function, List<TypeDescriptorProvider> argumentTypes) {}
+
+        /// Determines the collations of a resolved call's arguments, and binds the call again when
+        /// they give a compared variable a collation its arguments were not bound with, or when the
+        /// declaration was found without the arguments' collations. Returns the function the call
+        /// binds and the argument types it is bound with, so a caller cannot keep the first binding.
+        private CollatedBinding bindWithArgumentCollations(
+                Expression node,
+                ResolvedFunction function,
+                List<Expression> arguments,
+                List<TypeDescriptorProvider> argumentTypes,
+                boolean provisional,
+                Function<List<TypeDescriptorProvider>, ResolvedFunction> bind)
+        {
+            Optional<List<TypeDescriptorProvider>> relabeled = determineArgumentCollations(node, function, arguments);
+            if (relabeled.isEmpty() && !provisional) {
+                return new CollatedBinding(function, argumentTypes);
+            }
+            // a compared variable has a collation the arguments were not bound with, such as a
+            // literal probe against an array of strings with derivation none
+            List<TypeDescriptorProvider> types = relabeled.orElse(argumentTypes);
+            return new CollatedBinding(bind.apply(types), types);
+        }
+
+        // as bindWithArgumentCollations, for the built-in function behind a special form
+        private ResolvedFunction bindBuiltinWithArgumentCollations(Expression node, String functionName, List<Expression> operands, List<Type> operandTypes)
+        {
+            ResolvedFunction function = plannerContext.getMetadata().resolveBuiltinFunction(charVarcharCoercion, functionName, operandTypes);
+            List<TypeDescriptorProvider> argumentTypes = operandTypes.stream()
+                    .map(type -> new TypeDescriptorProvider(type.getTypeDescriptor()))
+                    .collect(toImmutableList());
+            return bindWithArgumentCollations(node, function, operands, argumentTypes, false, types -> plannerContext.getMetadata().resolveBuiltinFunction(
+                    charVarcharCoercion,
+                    functionName,
+                    types.stream()
+                            .map(type -> plannerContext.getTypeManager().getType(type.getTypeDescriptor()))
+                            .collect(toImmutableList()))).function();
+        }
+
+        /// Determines the collations of a resolved call's arguments. A function that compares
+        /// values of a type variable, such as `contains` or `greatest`, compares the strings they
+        /// contain, so those strings need a collation. Returns the argument types to bind the call
+        /// again with when a compared variable has a collation its bound arguments do not; only
+        /// [#bindWithArgumentCollations] calls it, so that every caller rebinds.
+        private Optional<List<TypeDescriptorProvider>> determineArgumentCollations(Expression node, ResolvedFunction function, List<Expression> arguments)
+        {
+            List<Expression> values = arguments.stream()
+                    .filter(argument -> !(argument instanceof LambdaExpression))
+                    .collect(toImmutableList());
+            Map<String, CollationShape> none = noneCollationVariables.getOrDefault(NodeRef.of(node), ImmutableMap.of());
+            if (values.stream().allMatch(value -> isTrivial(shape(value), getEffectiveType(value), sessionCollation) && !hasCoercible(shape(value)))) {
+                if (!none.isEmpty()) {
+                    argumentResultShapes.put(NodeRef.of(node), none);
+                }
+                return Optional.empty();
+            }
+            Signature declared = plannerContext.getMetadata().getDeclaredSignature(session, function);
+            Map<String, CollationShape> variables = new LinkedHashMap<>(variableShapes(declared, arguments));
+            variables.putAll(none);
+            argumentResultShapes.put(NodeRef.of(node), variables);
+            if (values.stream().allMatch(value -> isTrivial(shape(value), getEffectiveType(value), sessionCollation))) {
+                // only coercible strings, whose derivation the result keeps
+                return Optional.empty();
+            }
+            Set<String> compared = comparedVariables(function, declared);
+            if (compared.isEmpty()) {
+                return Optional.empty();
+            }
+            List<TypeTemplate> formals = declared.getArgumentTypes();
+            // each compared variable is determined separately, position by position
+            Map<String, CollationShape> determined = new LinkedHashMap<>();
+            for (String variable : compared) {
+                ImmutableList.Builder<CollationShape> shapes = ImmutableList.builder();
+                ImmutableList.Builder<Type> types = ImmutableList.builder();
+                for (int i = 0; i < arguments.size(); i++) {
+                    Expression argument = arguments.get(i);
+                    if (argument instanceof LambdaExpression) {
+                        continue;
+                    }
+                    TypeTemplate formal = formals.get(Math.min(i, formals.size() - 1));
+                    collectVariableShapes(formal, shape(argument), ImmutableSet.of(variable), shapes);
+                    collectVariableTypes(formal, getEffectiveType(argument), variable, types);
+                }
+                List<CollationShape> variableShapes = shapes.build();
+                if (variableShapes.isEmpty()) {
+                    continue;
+                }
+                try {
+                    // a map's keys are distinct only under their collation, which a SQL-session
+                    // collation does not replace
+                    Optional<Collation> session = mapKeyVariables(declared.getReturnType()).contains(variable) || mapKeyVariable(formals, arguments, variable) ? Optional.empty() : sessionCollation;
+                    determined.put(variable, CollationSemantics.determineShapes(variableShapes, session));
+                    rejectCharUnderSessionCollation(node, variableShapes, types.build(), session);
+                }
+                catch (CollationConflictException e) {
+                    throw collationMismatch(node, e);
+                }
+                rejectMapKeyOverride(node, formals, arguments, variable, determined.get(variable));
+                rejectCollatedWithChar(node, types.build());
+            }
+            // the arguments relabeled to the determined collations, if any position changes
+            boolean changed = false;
+            ImmutableList.Builder<TypeDescriptorProvider> relabeled = ImmutableList.builder();
+            for (int i = 0; i < arguments.size(); i++) {
+                Expression argument = arguments.get(i);
+                if (argument instanceof LambdaExpression) {
+                    relabeled.add(new TypeDescriptorProvider(_ -> getExpressionType(argument).getTypeDescriptor()));
+                    continue;
+                }
+                Type type = getEffectiveType(argument);
+                Type target = relabelVariables(formals.get(Math.min(i, formals.size() - 1)), type, determined);
+                if (!target.equals(type)) {
+                    addOrReplaceExpressionCoercion(argument, target);
+                    changed = true;
+                }
+                relabeled.add(new TypeDescriptorProvider(target.getTypeDescriptor()));
+            }
+            return changed ? Optional.of(relabeled.build()) : Optional.empty();
+        }
+
+        // the type variables a type uses as the keys of a map
+        private static Set<String> mapKeyVariables(TypeTemplate type)
+        {
+            if (!(type instanceof TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters))) {
+                return ImmutableSet.of();
+            }
+            ImmutableSet.Builder<String> variables = ImmutableSet.builder();
+            if (base.equals(StandardTypes.MAP) && parameters.getFirst() instanceof TemplateParameter.TypeArgument(_, TypeTemplate.TypeVariable(String keyVariable))) {
+                variables.add(keyVariable);
+            }
+            parameters.stream()
+                    .filter(TemplateParameter.TypeArgument.class::isInstance)
+                    .map(parameter -> ((TemplateParameter.TypeArgument) parameter).type())
+                    .forEach(nested -> variables.addAll(mapKeyVariables(nested)));
+            return variables.build();
+        }
+
+        // the type variables whose values a function compares
+        private Set<String> comparedVariables(ResolvedFunction function, Signature declared)
+        {
+            return ImmutableSet.<String>builder()
+                    .addAll(declared.getTypeVariableConstraints().stream()
+                            .filter(constraint -> constraint.isComparableRequired() || constraint.isOrderableRequired())
+                            .map(TypeVariableConstraint::getName)
+                            .iterator())
+                    .addAll(comparedByOperators(function))
+                    // a function returning a map, such as map_concat, finds equal keys to build it
+                    .addAll(mapKeyVariables(declared.getReturnType()))
+                    // a collation variable the function compares in the strings' own collation, such as
+                    // make_set_digest's, which the SQL-session collation then decides even for one string
+                    .addAll(declared.getVariables().stream()
+                            .filter(variable -> variable instanceof VariableDeclaration.CollationVariable(String _, boolean compared, Optional<String> comparedIn) && compared && comparedIn.isEmpty())
+                            .map(variable -> COLLATION_VARIABLE_PREFIX + ((VariableDeclaration.CollationVariable) variable).name())
+                            .iterator())
+                    .build();
+        }
+
+        // whether a variable is bound to the keys of a map argument
+        private static boolean mapKeyVariable(List<TypeTemplate> formals, List<Expression> arguments, String variable)
+        {
+            for (int i = 0; i < arguments.size(); i++) {
+                if (!(arguments.get(i) instanceof LambdaExpression) && mapKeyVariables(formals.get(Math.min(i, formals.size() - 1))).contains(variable)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // a compared variable bound to the keys of a map argument must keep the keys' collation:
+        // a map's keys are distinct only under it
+        private void rejectMapKeyOverride(Expression node, List<TypeTemplate> formals, List<Expression> arguments, String variable, CollationShape determined)
+        {
+            for (int i = 0; i < arguments.size(); i++) {
+                if (arguments.get(i) instanceof LambdaExpression) {
+                    continue;
+                }
+                TypeTemplate formal = formals.get(Math.min(i, formals.size() - 1));
+                if (formal instanceof TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters)
+                        && base.equals(StandardTypes.MAP)
+                        && parameters.getFirst() instanceof TemplateParameter.TypeArgument(_, TypeTemplate.TypeVariable(String keyVariable))
+                        && keyVariable.equals(variable)
+                        && shape(arguments.get(i)) instanceof MapShape(CollationShape keys, CollationShape _)) {
+                    rejectKeyCollationOverrides(node, keys, determined);
+                }
+            }
+        }
+
+        // the types bound to a variable in an argument's type, for the char check
+        private static void collectVariableTypes(TypeTemplate formal, Type type, String variable, ImmutableList.Builder<Type> types)
+        {
+            switch (formal) {
+                case TypeTemplate.TypeVariable(String name) -> {
+                    if (name.equals(variable)) {
+                        types.add(type);
+                    }
+                }
+                case TypeTemplate.TypeApplication(String _, List<TemplateParameter> parameters) -> {
+                    List<TypeTemplate> nested = parameters.stream()
+                            .filter(TemplateParameter.TypeArgument.class::isInstance)
+                            .map(parameter -> ((TemplateParameter.TypeArgument) parameter).type())
+                            .collect(toImmutableList());
+                    List<Type> nestedTypes = type.getTypeParameters();
+                    if (nested.size() == nestedTypes.size()) {
+                        for (int i = 0; i < nested.size(); i++) {
+                            collectVariableTypes(nested.get(i), nestedTypes.get(i), variable, types);
+                        }
+                    }
+                }
+            }
+        }
+
+        // the type with the strings bound to each determined variable relabeled to its collations
+        private Type relabelVariables(TypeTemplate formal, Type type, Map<String, CollationShape> determined)
+        {
+            return switch (formal) {
+                case TypeTemplate.TypeVariable(String name) when determined.containsKey(name) -> CollationShapes.applyTo(type, determined.get(name), plannerContext.getTypeManager());
+                case TypeTemplate.TypeVariable _ -> type;
+                case TypeTemplate.TypeApplication(String _, List<TemplateParameter> parameters) when collationVariable(parameters).filter(determined::containsKey).isPresent() -> CollationShapes.applyTo(type, determined.get(collationVariable(parameters).get()), plannerContext.getTypeManager());
+                case TypeTemplate.TypeApplication(String _, List<TemplateParameter> parameters) -> {
+                    List<TypeTemplate> nested = parameters.stream()
+                            .filter(TemplateParameter.TypeArgument.class::isInstance)
+                            .map(parameter -> ((TemplateParameter.TypeArgument) parameter).type())
+                            .collect(toImmutableList());
+                    List<Type> nestedTypes = type.getTypeParameters();
+                    if (nested.isEmpty() || nested.size() != nestedTypes.size()) {
+                        yield type;
+                    }
+                    boolean changed = false;
+                    List<Type> relabeledTypes = new ArrayList<>();
+                    for (int i = 0; i < nested.size(); i++) {
+                        Type relabeledType = relabelVariables(nested.get(i), nestedTypes.get(i), determined);
+                        changed |= !relabeledType.equals(nestedTypes.get(i));
+                        relabeledTypes.add(relabeledType);
+                    }
+                    yield changed ? rebuild(type, relabeledTypes) : type;
+                }
+            };
+        }
+
+        private Type rebuild(Type type, List<Type> parameters)
+        {
+            return switch (type) {
+                case ArrayType _ -> new ArrayType(parameters.getFirst());
+                case MapType _ -> new MapType(parameters.get(0), parameters.get(1), plannerContext.getTypeManager().getTypeOperators());
+                case RowType row -> {
+                    ImmutableList.Builder<RowType.Field> fields = ImmutableList.builder();
+                    for (int i = 0; i < parameters.size(); i++) {
+                        fields.add(new RowType.Field(row.getFields().get(i).getName(), parameters.get(i)));
+                    }
+                    yield RowType.from(fields.build());
+                }
+                default -> type;
+            };
+        }
+
+        /// Records, for each lambda argument of a call, the shapes of the values its parameters
+        /// receive, from the type variables the declared function type binds them to. A lambda
+        /// over the elements of an array whose strings have derivation none therefore receives
+        /// strings with derivation none, which fail where the lambda compares them. Returns the
+        /// shape the other arguments give each lambda's declared result, which
+        /// [#checkLambdaResults] checks the lambda's body against once it is analyzed.
+        private Map<NodeRef<LambdaExpression>, CollationShape> recordLambdaArgumentShapes(ResolvedFunction function, List<Expression> arguments)
+        {
+            if (arguments.stream().noneMatch(LambdaExpression.class::isInstance)) {
+                return ImmutableMap.of();
+            }
+            List<Expression> values = arguments.stream()
+                    .filter(argument -> !(argument instanceof LambdaExpression))
+                    .collect(toImmutableList());
+            if (values.stream().allMatch(value -> CollationShapes.isTrivial(shape(value), getEffectiveType(value)) && !hasCoercible(shape(value)))) {
+                return ImmutableMap.of();
+            }
+            ImmutableMap.Builder<NodeRef<LambdaExpression>, CollationShape> results = ImmutableMap.builder();
+            Signature declared = plannerContext.getMetadata().getDeclaredSignature(session, function);
+            Map<String, CollationShape> variables = variableShapes(declared, arguments);
+            List<TypeTemplate> formals = declared.getArgumentTypes();
+            for (int i = 0; i < arguments.size() && !formals.isEmpty(); i++) {
+                if (!(arguments.get(i) instanceof LambdaExpression lambda)) {
+                    continue;
+                }
+                TypeTemplate formal = formals.get(Math.min(i, formals.size() - 1));
+                if (!(formal instanceof TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters)) || !base.equals(FunctionType.NAME)) {
+                    continue;
+                }
+                List<TypeTemplate> functionParameters = parameters.stream()
+                        .filter(TemplateParameter.TypeArgument.class::isInstance)
+                        .map(parameter -> ((TemplateParameter.TypeArgument) parameter).type())
+                        .collect(toImmutableList());
+                // the last parameter of a function type is its result
+                List<CollationShape> inputShapes = functionParameters.subList(0, Math.max(0, functionParameters.size() - 1)).stream()
+                        .map(parameter -> substitute(parameter, variables))
+                        .collect(toImmutableList());
+                lambdaArgumentShapes.put(NodeRef.of(lambda), inputShapes);
+                if (!functionParameters.isEmpty()) {
+                    results.put(NodeRef.of(lambda), substitute(functionParameters.getLast(), variables));
+                }
+            }
+            return results.buildOrThrow();
+        }
+
+        /// Fails when a lambda's result has strings whose collations conflict where the other
+        /// arguments give its declared result a collation: the result cannot take it, whether or
+        /// not it is the default collation.
+        private void checkLambdaResults(ResolvedFunction function, Map<NodeRef<LambdaExpression>, CollationShape> boundResults)
+        {
+            boundResults.forEach((lambda, bound) -> {
+                Optional<Set<String>> conflict = resultConflict(shape(lambda.getNode().getBody()), bound);
+                if (conflict.isPresent()) {
+                    throw semanticException(COLLATION_MISMATCH, lambda.getNode(), "Collations %s of the arguments of function %s conflict; use COLLATE to choose a collation", conflict.get(), function.signature().getName().functionName());
+                }
+            });
+        }
+
+        // the collations that conflict where a string of a lambda result has derivation none and
+        // the arguments bound to its formal give it an implicit or explicit collation
+        private static Optional<Set<String>> resultConflict(CollationShape result, CollationShape bound)
+        {
+            if (result instanceof Leaf(Collated collated) && collated.derivation() == Derivation.NONE
+                    && bound instanceof Leaf(Collated boundCollated)
+                    && (boundCollated.derivation() == Derivation.IMPLICIT || boundCollated.derivation() == Derivation.EXPLICIT)) {
+                return Optional.of(ImmutableSortedSet.<String>naturalOrder()
+                        .addAll(collated.conflicting())
+                        .add(boundCollated.collation().name())
+                        .build());
+            }
+            if (result instanceof ArrayShape(CollationShape element) && bound instanceof ArrayShape(CollationShape boundElement)) {
+                return resultConflict(element, boundElement);
+            }
+            if (result instanceof MapShape(CollationShape key, CollationShape value) && bound instanceof MapShape(CollationShape boundKey, CollationShape boundValue)) {
+                return resultConflict(key, boundKey).or(() -> resultConflict(value, boundValue));
+            }
+            if (result instanceof RowShape(List<CollationShape> fields) && bound instanceof RowShape(List<CollationShape> boundFields) && fields.size() == boundFields.size()) {
+                return IntStream.range(0, fields.size())
+                        .mapToObj(field -> resultConflict(fields.get(field), boundFields.get(field)))
+                        .flatMap(Optional::stream)
+                        .findFirst();
+            }
+            return Optional.empty();
+        }
+
+        /// Records the shapes lambda parameters receive before the call is resolved, so that
+        /// analyzing a lambda during resolution sees its parameters' derivations. Uses the formal
+        /// types every candidate shares; recordLambdaArgumentShapes replaces them after resolution.
+        private void prerecordLambdaArgumentShapes(Supplier<List<FunctionMetadata>> candidateLookup, List<Expression> arguments)
+        {
+            if (arguments.stream().noneMatch(LambdaExpression.class::isInstance)) {
+                return;
+            }
+            List<Expression> values = arguments.stream()
+                    .filter(argument -> !(argument instanceof LambdaExpression))
+                    .collect(toImmutableList());
+            if (values.stream().allMatch(value -> CollationShapes.isTrivial(shape(value), getEffectiveType(value)) && !hasCoercible(shape(value)))) {
+                return;
+            }
+            // the shapes each candidate that can accept the lambdas gives their parameters; an
+            // overload that cannot, such as one without a function type at a lambda's position,
+            // does not take part
+            Set<Map<NodeRef<LambdaExpression>, List<CollationShape>>> candidateShapes = candidateLookup.get().stream()
+                    .map(FunctionMetadata::getSignature)
+                    .filter(declared -> acceptsLambdas(declared, arguments))
+                    .map(declared -> lambdaParameterShapes(declared, arguments))
+                    .collect(toImmutableSet());
+            if (candidateShapes.size() == 1) {
+                lambdaArgumentShapes.putAll(getOnlyElement(candidateShapes));
+            }
+        }
+
+        // whether a declared signature has a function type of the lambda's arity exactly at the
+        // positions of the lambda arguments, and the other arguments may bind to their formals
+        private boolean acceptsLambdas(Signature declared, List<Expression> arguments)
+        {
+            List<TypeTemplate> formals = declared.getArgumentTypes();
+            if (formals.size() != arguments.size()) {
+                return false;
+            }
+            for (int i = 0; i < arguments.size(); i++) {
+                boolean functionType = formals.get(i) instanceof TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters)
+                        && base.equals(FunctionType.NAME)
+                        && (!(arguments.get(i) instanceof LambdaExpression lambda) || parameters.size() == lambda.getArguments().size() + 1);
+                if (functionType != arguments.get(i) instanceof LambdaExpression) {
+                    return false;
+                }
+                if (!(arguments.get(i) instanceof LambdaExpression) && !mayBind(formals.get(i), getEffectiveType(arguments.get(i)))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // whether a value of a type may bind to a formal type: the same type constructor with
+        // parameters that may bind, or a concrete formal type the value coerces to
+        private boolean mayBind(TypeTemplate formal, Type actual)
+        {
+            if (!(formal instanceof TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters)) || actual.equals(UNKNOWN)) {
+                return true;
+            }
+            Optional<Type> concrete = concreteType(formal);
+            if (concrete.isPresent()) {
+                // a formal without variables, such as varchar(1), binds a value that coerces to it
+                return typeCoercion.canCoerce(withoutCollations(actual, plannerContext.getTypeManager()::getType), concrete.get());
+            }
+            if (!base.equalsIgnoreCase(actual.getTypeDescriptor().getBase())) {
+                // a formal with variables of another type constructor, such as a varchar(x) for a
+                // char value, is left to resolution
+                return true;
+            }
+            List<TypeTemplate> nested = parameters.stream()
+                    .filter(TemplateParameter.TypeArgument.class::isInstance)
+                    .map(parameter -> ((TemplateParameter.TypeArgument) parameter).type())
+                    .collect(toImmutableList());
+            List<Type> nestedTypes = actual.getTypeParameters();
+            if (nested.size() != nestedTypes.size()) {
+                return true;
+            }
+            for (int i = 0; i < nested.size(); i++) {
+                if (!mayBind(nested.get(i), nestedTypes.get(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private Optional<Type> concreteType(TypeTemplate formal)
+        {
+            try {
+                return Optional.of(plannerContext.getTypeManager().getType(TypeTemplates.bind(formal, ImmutableMap.of(), ImmutableMap.of())));
+            }
+            catch (RuntimeException e) {
+                // the formal has type or numeric variables
+                return Optional.empty();
+            }
+        }
+
+        private Map<NodeRef<LambdaExpression>, List<CollationShape>> lambdaParameterShapes(Signature declared, List<Expression> arguments)
+        {
+            Map<String, CollationShape> variables = variableShapes(declared, arguments);
+            List<TypeTemplate> formals = declared.getArgumentTypes();
+            ImmutableMap.Builder<NodeRef<LambdaExpression>, List<CollationShape>> shapes = ImmutableMap.builder();
+            for (int i = 0; i < arguments.size(); i++) {
+                if (arguments.get(i) instanceof LambdaExpression lambda
+                        && formals.get(i) instanceof TypeTemplate.TypeApplication(String _, List<TemplateParameter> parameters)) {
+                    List<TypeTemplate> functionParameters = parameters.stream()
+                            .filter(TemplateParameter.TypeArgument.class::isInstance)
+                            .map(parameter -> ((TemplateParameter.TypeArgument) parameter).type())
+                            .collect(toImmutableList());
+                    shapes.put(NodeRef.of(lambda), functionParameters.subList(0, Math.max(0, functionParameters.size() - 1)).stream()
+                            .map(parameter -> substitute(parameter, variables))
+                            .collect(toImmutableList()));
+                }
+            }
+            return shapes.buildOrThrow();
+        }
+
+        private static boolean isBuiltinFunction(ResolvedFunction function)
+        {
+            return function.catalogHandle().equals(GlobalSystemConnector.CATALOG_HANDLE);
+        }
+
+        // the type variables a function compares through declared comparison operator dependencies,
+        // such as the EQUAL on the keys that element_at uses to find a map entry
+        private Set<String> comparedByOperators(ResolvedFunction function)
+        {
+            if (isTrinoSqlLanguageFunction(function.functionId())) {
+                return ImmutableSet.of();
+            }
+            FunctionDependencyDeclaration dependencies = plannerContext.getMetadata().getFunctionDependencies(session, function.catalogHandle(), function.functionId(), function.signature());
+            return dependencies.getOperatorDependencies().stream()
+                    .filter(dependency -> COMPARISON_OPERATORS.contains(dependency.getOperatorType()))
+                    .flatMap(dependency -> dependency.getArgumentTypes().stream())
+                    .filter(TypeTemplate.TypeVariable.class::isInstance)
+                    .map(argument -> ((TypeTemplate.TypeVariable) argument).name())
+                    .collect(toImmutableSet());
+        }
+
+        // the combined shape of the arguments at each type variable of the declared signature
+        private Map<String, CollationShape> variableShapes(Signature declared, List<Expression> arguments)
+        {
+            return variableShapes(declared, arguments, false);
+        }
+
+        // as variableShapes, of the lambda results only when lambdasOnly is set
+        private Map<String, CollationShape> variableShapes(Signature declared, List<Expression> arguments, boolean lambdasOnly)
+        {
+            Set<String> variables = ImmutableSet.<String>builder()
+                    .addAll(declared.getTypeVariableConstraints().stream()
+                            .map(TypeVariableConstraint::getName)
+                            .iterator())
+                    .addAll(declared.getVariables().stream()
+                            .filter(VariableDeclaration.CollationVariable.class::isInstance)
+                            .map(variable -> COLLATION_VARIABLE_PREFIX + variable.name())
+                            .iterator())
+                    .build();
+            Map<String, ImmutableList.Builder<CollationShape>> shapes = new LinkedHashMap<>();
+            List<TypeTemplate> formals = declared.getArgumentTypes();
+            for (int i = 0; i < arguments.size() && !formals.isEmpty(); i++) {
+                Expression argument = arguments.get(i);
+                TypeTemplate formal = formals.get(Math.min(i, formals.size() - 1));
+                if (argument instanceof LambdaExpression lambda) {
+                    // a lambda binds the variables of its declared result to its body's derivations
+                    if (formal instanceof TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters)
+                            && base.equals(FunctionType.NAME)
+                            && !parameters.isEmpty()
+                            && parameters.getLast() instanceof TemplateParameter.TypeArgument(_, TypeTemplate result)
+                            && expressionTypes.containsKey(NodeRef.of(lambda.getBody()))) {
+                        for (String variable : variables) {
+                            ImmutableList.Builder<CollationShape> found = ImmutableList.builder();
+                            collectVariableShapes(result, shape(lambda.getBody()), ImmutableSet.of(variable), found);
+                            shapes.computeIfAbsent(variable, _ -> ImmutableList.builder()).addAll(found.build());
+                        }
+                    }
+                    continue;
+                }
+                if (lambdasOnly) {
+                    continue;
+                }
+                for (String variable : variables) {
+                    ImmutableList.Builder<CollationShape> found = ImmutableList.builder();
+                    collectVariableShapes(formal, shape(argument), ImmutableSet.of(variable), found);
+                    shapes.computeIfAbsent(variable, _ -> ImmutableList.builder()).addAll(found.build());
+                }
+            }
+            ImmutableMap.Builder<String, CollationShape> combined = ImmutableMap.builder();
+            shapes.forEach((variable, found) -> combined.put(variable, combineOrOpaque(found.build())));
+            return combined.buildOrThrow();
+        }
+
+        private static CollationShape combineOrOpaque(List<CollationShape> shapes)
+        {
+            try {
+                return CollationSemantics.combineShapes(shapes);
+            }
+            catch (CollationConflictException e) {
+                // the conflict is reported where the values are compared
+                return CollationShape.Opaque.OPAQUE;
+            }
+        }
+
+        // the shape of a declared result type, given the shapes of its type variables
+        private static CollationShape substitute(TypeTemplate template, Map<String, CollationShape> variables)
+        {
+            return switch (template) {
+                case TypeTemplate.TypeVariable(String name) -> variables.getOrDefault(name, CollationShape.Opaque.OPAQUE);
+                case TypeTemplate.TypeApplication(String _, List<TemplateParameter> parameters) when collationVariable(parameters).isPresent() -> variables.getOrDefault(collationVariable(parameters).get(), CollationShape.Opaque.OPAQUE);
+                case TypeTemplate.TypeApplication(String base, List<TemplateParameter> parameters) -> {
+                    List<CollationShape> nested = parameters.stream()
+                            .filter(TemplateParameter.TypeArgument.class::isInstance)
+                            .map(parameter -> substitute(((TemplateParameter.TypeArgument) parameter).type(), variables))
+                            .collect(toImmutableList());
+                    if (nested.stream().allMatch(shape -> shape == CollationShape.Opaque.OPAQUE)) {
+                        yield CollationShape.Opaque.OPAQUE;
+                    }
+                    yield switch (base) {
+                        case StandardTypes.ARRAY -> nested.size() == 1 ? new ArrayShape(nested.getFirst()) : CollationShape.Opaque.OPAQUE;
+                        case StandardTypes.MAP -> nested.size() == 2 ? new MapShape(nested.get(0), nested.get(1)) : CollationShape.Opaque.OPAQUE;
+                        case StandardTypes.ROW -> new RowShape(nested);
+                        default -> CollationShape.Opaque.OPAQUE;
+                    };
+                }
+            };
+        }
+
+        /// Records the shape of a call's result when its declared result type is built from type
+        /// variables bound by its arguments, so that the result carries the arguments' derivations,
+        /// and returns the call's type. A SQL-session collation the arguments are compared under
+        /// does not carry over to the result, which has the arguments' combined collations, as
+        /// `greatest` does: translation relabels the result to them.
+        private Type recordResultShape(Expression node, ResolvedFunction function, Type resultType)
+        {
+            Map<String, CollationShape> variables = argumentResultShapes.remove(NodeRef.of(node));
+            if (variables == null || variables.isEmpty() || collationDerivations.containsKey(NodeRef.of(node))) {
+                return resultType;
+            }
+            Signature declared = plannerContext.getMetadata().getDeclaredSignature(session, function);
+            CollationShape shape = substitute(declared.getReturnType(), variables);
+            if (shape instanceof MapShape(CollationShape keys, CollationShape _)) {
+                // a function that builds a map, such as map_concat or transform_keys, finds equal
+                // keys under their collation, so the keys need one
+                keys.firstNone().ifPresent(none -> {
+                    throw semanticException(COLLATION_MISMATCH, node, "Collations %s of map keys conflict; use COLLATE to choose a collation", none.conflicting());
+                });
+            }
+            if (shape == CollationShape.Opaque.OPAQUE) {
+                return resultType;
+            }
+            Type type = resultType;
+            if (sessionCollation.isPresent()) {
+                type = setExpressionType(node, CollationShapes.applyTo(resultType, shape, plannerContext.getTypeManager()));
+            }
+            recordShape(node, CollationShapes.reconcile(shape, type), type);
+            return type;
+        }
+
+        // the argument shapes found at the positions of the compared type variables in a formal type
+        private static void collectVariableShapes(TypeTemplate formal, CollationShape shape, Set<String> variables, ImmutableList.Builder<CollationShape> shapes)
+        {
+            switch (formal) {
+                case TypeTemplate.TypeVariable(String name) -> {
+                    if (variables.contains(name)) {
+                        shapes.add(shape);
+                    }
+                }
+                case TypeTemplate.TypeApplication(String _, List<TemplateParameter> parameters) when collationVariable(parameters).isPresent() -> {
+                    if (variables.contains(collationVariable(parameters).get())) {
+                        shapes.add(shape);
+                    }
+                }
+                case TypeTemplate.TypeApplication(String _, List<TemplateParameter> parameters) -> {
+                    List<TypeTemplate> nested = parameters.stream()
+                            .filter(TemplateParameter.TypeArgument.class::isInstance)
+                            .map(parameter -> ((TemplateParameter.TypeArgument) parameter).type())
+                            .collect(toImmutableList());
+                    switch (shape) {
+                        case ArrayShape(CollationShape element) when nested.size() == 1 -> collectVariableShapes(nested.getFirst(), element, variables, shapes);
+                        case MapShape(CollationShape key, CollationShape value) when nested.size() == 2 -> {
+                            collectVariableShapes(nested.get(0), key, variables, shapes);
+                            collectVariableShapes(nested.get(1), value, variables, shapes);
+                        }
+                        case RowShape(List<CollationShape> fields) when nested.size() == fields.size() -> {
+                            for (int i = 0; i < fields.size(); i++) {
+                                collectVariableShapes(nested.get(i), fields.get(i), variables, shapes);
+                            }
+                        }
+                        default -> {}
+                    }
+                }
+            }
+        }
+
+        /// Records the shape of a row field selected from a row value.
+        private void recordFieldShape(Expression node, Expression row, int fieldIndex, Type fieldType)
+        {
+            if (shape(row) instanceof RowShape(List<CollationShape> fields) && fieldIndex < fields.size()) {
+                recordShape(node, fields.get(fieldIndex), fieldType);
+            }
+        }
+
+        /// Applies collation determination between a map's keys and a string compared with them,
+        /// and relabels the string to the determined collation. A SQL-session collation does not
+        /// take part: a map's keys are distinct only under their own collation.
+        private void determineKeyCollation(Expression anchor, CollationShape keyShape, Expression key)
+        {
+            if (!(keyShape instanceof Leaf(Collated keys))) {
+                return;
+            }
+            Collated value = collated(key).orElseThrow();
+            Collation collation;
+            try {
+                collation = CollationSemantics.determine(ImmutableList.of(keys, value), Optional.empty());
+            }
+            catch (CollationConflictException e) {
+                throw collationMismatch(anchor, e);
+            }
+            rejectKeyCollationOverride(anchor, keys, collation);
+            relabel(ImmutableList.of(key), new Leaf(Collated.implicit(collation)));
+        }
+
+        /// Applies collation determination between each string of a map's composite keys and the
+        /// string at the same position of the index, failing as [#determineKeyCollation] does, and
+        /// returns the index's shape with the determined collations, which the index is relabeled to.
+        private CollationShape determineCompositeKeyCollations(Expression anchor, CollationShape keyShape, CollationShape indexShape)
+        {
+            return switch (keyShape) {
+                case Leaf(Collated keys) when indexShape instanceof Leaf(Collated value) -> {
+                    Collation collation;
+                    try {
+                        collation = CollationSemantics.determine(ImmutableList.of(keys, value), Optional.empty());
+                    }
+                    catch (CollationConflictException e) {
+                        throw collationMismatch(anchor, e);
+                    }
+                    rejectKeyCollationOverride(anchor, keys, collation);
+                    yield new Leaf(Collated.implicit(collation));
+                }
+                case ArrayShape(CollationShape element) when indexShape instanceof ArrayShape(CollationShape indexElement) -> new ArrayShape(determineCompositeKeyCollations(anchor, element, indexElement));
+                case MapShape(CollationShape key, CollationShape value) when indexShape instanceof MapShape(CollationShape indexKey, CollationShape indexValue) -> new MapShape(determineCompositeKeyCollations(anchor, key, indexKey), determineCompositeKeyCollations(anchor, value, indexValue));
+                case RowShape(List<CollationShape> fields) when indexShape instanceof RowShape(List<CollationShape> indexFields) && fields.size() == indexFields.size() -> {
+                    ImmutableList.Builder<CollationShape> determined = ImmutableList.builder();
+                    for (int i = 0; i < fields.size(); i++) {
+                        determined.add(determineCompositeKeyCollations(anchor, fields.get(i), indexFields.get(i)));
+                    }
+                    yield new RowShape(determined.build());
+                }
+                default -> indexShape;
+            };
+        }
+
+        /// Fails when a lookup would find map keys under another collation than any of the strings
+        /// at the same positions of the collations determined for them.
+        private void rejectKeyCollationOverrides(Node anchor, CollationShape keyShape, CollationShape determined)
+        {
+            switch (keyShape) {
+                case Leaf(Collated keys) when determined instanceof Leaf(Collated chosen) -> rejectKeyCollationOverride(anchor, keys, chosen.collation());
+                case ArrayShape(CollationShape element) when determined instanceof ArrayShape(CollationShape chosen) -> rejectKeyCollationOverrides(anchor, element, chosen);
+                case MapShape(CollationShape key, CollationShape value) when determined instanceof MapShape(CollationShape chosenKey, CollationShape chosenValue) -> {
+                    rejectKeyCollationOverrides(anchor, key, chosenKey);
+                    rejectKeyCollationOverrides(anchor, value, chosenValue);
+                }
+                case RowShape(List<CollationShape> fields) when determined instanceof RowShape(List<CollationShape> chosen) && fields.size() == chosen.size() -> {
+                    for (int i = 0; i < fields.size(); i++) {
+                        rejectKeyCollationOverrides(anchor, fields.get(i), chosen.get(i));
+                    }
+                }
+                default -> {}
+            }
+        }
+
+        /// Fails when a lookup would find map keys under another collation than the map's. A map's
+        /// keys are distinct under its key collation, and finding them under another would need to
+        /// choose among several matches, so an explicit index collation must agree with the keys.
+        private void rejectKeyCollationOverride(Node anchor, Collated keys, Collation determined)
+        {
+            if (keys.derivation() != Derivation.NONE && !keys.collation().equals(determined)) {
+                throw semanticException(COLLATION_MISMATCH, anchor, "Map keys of collation %s cannot be looked up under collation %s", keys.collation().name(), determined.name());
+            }
+        }
+
+        /// Records that a node passes its operand's value through unchanged, so it has the operand's
+        /// collation derivation.
+        private void inheritCollation(Expression node, Expression operand)
+        {
+            CollationShape recorded = collationDerivations.get(NodeRef.of(operand));
+            if (recorded != null) {
+                collationDerivations.put(NodeRef.of(node), recorded);
+            }
+        }
+
+        /// Requires a sort, grouping, or partitioning key to have a collation for each string it
+        /// contains.
+        private void requireCollation(Expression expression)
+        {
+            CollationShape shape = collationDerivations.get(NodeRef.of(expression));
+            if (shape != null) {
+                shape.firstNone().ifPresent(none -> {
+                    throw collationMismatch(expression, new CollationConflictException(Derivation.IMPLICIT, none.conflicting()));
+                });
+            }
+        }
+
+        /// Relabels a grouping, partitioning, or sort key, or a `DISTINCT` aggregation argument, to the
+        /// SQL-session collation it is compared under, which takes precedence over the key's
+        /// implicit and coercible collations (ISO/IEC 9075-2 9.15 SR 4). Returns whether the key's
+        /// type changed.
+        private boolean compareUnderSessionCollation(Expression key)
+        {
+            if (sessionCollation.isEmpty() || key instanceof LambdaExpression) {
+                return false;
+            }
+            Type type = getEffectiveType(key);
+            determinedShape(key, ImmutableList.of(key)).ifPresent(shape -> relabel(ImmutableList.of(key), shape));
+            return !getEffectiveType(key).equals(type);
+        }
+
+        /// Combines the operands' collations, records the result's shape on the combining node,
+        /// and returns the operand types after relabeling.
+        private List<Type> combineCollationsInto(Expression node, List<Expression> operands)
+        {
+            CombinedCollation combined = combineCollations(node, operands);
+            combined.shape().ifPresent(shape -> collationDerivations.put(NodeRef.of(node), shape));
+            return combined.types();
+        }
+
         private Type visitAtLocal(AtLocal node, Context context)
         {
             Type valueType = process(node.getValue(), context);
@@ -3241,9 +5496,25 @@ public class ExpressionAnalyzer
             argumentTypes.add(process(node.getTrimSource(), context));
             node.getTrimCharacter().ifPresent(trimChar -> argumentTypes.add(process(trimChar, context)));
             List<Type> actualTypes = argumentTypes.build();
+            CollationShape sourceShape = shape(node.getTrimSource());
+            if (node.getTrimCharacter().isPresent()) {
+                // the characters to remove are matched by code point, so the source and the
+                // characters are compared in the default collation when it is the one determined
+                // for them, as an explicit COLLATE ucs_basic on either makes it
+                List<Expression> operands = ImmutableList.of(node.getTrimSource(), node.getTrimCharacter().get());
+                Optional<Collation> collation = determinedCollation(node, operands);
+                if (collation.isPresent() && !collation.get().isDefault()) {
+                    throw semanticException(NOT_SUPPORTED, node, "TRIM with characters does not support collation %s; use COLLATE ucs_basic", collation.get().name());
+                }
+                actualTypes = determineCollation(node, operands);
+            }
 
             String functionName = node.getSpecification().getFunctionName();
-            ResolvedFunction function = plannerContext.getMetadata().resolveBuiltinFunction(charVarcharCoercion, functionName, actualTypes);
+            List<Expression> operands = ImmutableList.<Expression>builder()
+                    .add(node.getTrimSource())
+                    .addAll(node.getTrimCharacter().stream().iterator())
+                    .build();
+            ResolvedFunction function = bindBuiltinWithArgumentCollations(node, functionName, operands, actualTypes);
 
             List<Type> expectedTypes = function.signature().getArgumentTypes();
             checkState(expectedTypes.size() == actualTypes.size(), "wrong argument number in the resolved signature");
@@ -3259,7 +5530,15 @@ public class ExpressionAnalyzer
             }
             resolvedFunctions.put(NodeRef.of(node), function);
 
-            return setExpressionType(node, function.signature().getReturnType());
+            if (sourceShape instanceof Leaf && function.signature().getReturnType() instanceof VarcharType returnType) {
+                // the characters are compared in the collation determined for them, but the result is
+                // the trimmed source, with its collation and derivation (ISO/IEC 9075-2 6.33 SR 14d);
+                // translation relabels the function's result to it
+                return setExpressionShape(node, returnType, sourceShape);
+            }
+            Type resultType = setExpressionType(node, function.signature().getReturnType());
+            recordResultShape(node, function, resultType);
+            return resultType;
         }
 
         private Type visitOverlay(Overlay node, Context context)
@@ -3269,9 +5548,16 @@ public class ExpressionAnalyzer
             argumentTypes.add(process(node.getReplacement(), context));
             argumentTypes.add(process(node.getStart(), context));
             node.getLength().ifPresent(length -> argumentTypes.add(process(length, context)));
-            List<Type> actualTypes = argumentTypes.build();
+            List<Expression> operands = ImmutableList.<Expression>builder()
+                    .add(node.getValue())
+                    .add(node.getReplacement())
+                    .add(node.getStart())
+                    .addAll(node.getLength().stream().iterator())
+                    .build();
+            // the value and the replacement combine into the result's collation, as for a call
+            List<Type> actualTypes = alignBuiltinArgumentCollations(node, OVERLAY_FUNCTION_NAME, operands, argumentTypes.build());
 
-            ResolvedFunction function = plannerContext.getMetadata().resolveBuiltinFunction(charVarcharCoercion, OVERLAY_FUNCTION_NAME, actualTypes);
+            ResolvedFunction function = bindBuiltinWithArgumentCollations(node, OVERLAY_FUNCTION_NAME, operands, actualTypes);
 
             List<Type> expectedTypes = function.signature().getArgumentTypes();
             checkState(expectedTypes.size() == actualTypes.size(), "wrong argument number in the resolved signature");
@@ -3285,7 +5571,27 @@ public class ExpressionAnalyzer
 
             resolvedFunctions.put(NodeRef.of(node), function);
 
-            return setExpressionType(node, function.signature().getReturnType());
+            Type resultType = setExpressionType(node, function.signature().getReturnType());
+            recordResultShape(node, function, resultType);
+            return resultType;
+        }
+
+        /// Aligns the collations of a built-in function's arguments, as [#alignArgumentCollations]
+        /// does for a call of it.
+        private List<Type> alignBuiltinArgumentCollations(Expression node, String name, List<Expression> arguments, List<Type> types)
+        {
+            List<TypeDescriptorProvider> aligned = alignArgumentCollations(
+                    node,
+                    () -> plannerContext.getMetadata().getFunctions(session, builtinFunctionName(name)).stream()
+                            .map(CatalogFunctionMetadata::functionMetadata)
+                            .collect(toImmutableList()),
+                    arguments,
+                    types.stream()
+                            .map(type -> new TypeDescriptorProvider(type.getTypeDescriptor()))
+                            .collect(toImmutableList()));
+            return aligned.stream()
+                    .map(provider -> plannerContext.getTypeManager().getType(provider.getTypeDescriptor()))
+                    .collect(toImmutableList());
         }
 
         private Type visitFormat(Format node, Context context)
@@ -3331,6 +5637,10 @@ public class ExpressionAnalyzer
                 throw semanticException(INVALID_PARAMETER_USAGE, node, "No value provided for parameter");
             }
             Type resultType = process(providedValue, context);
+            // a parameter's value is supplied like a literal, so a string in the default collation
+            // yields to the collation it is compared with, even when the client spells a null
+            // string as CAST(NULL AS varchar), as JDBC does; one with COLLATE keeps its collation
+            collationDerivations.put(NodeRef.of(node), shape(providedValue).map(Visitor::asParameterValue));
             return setExpressionType(node, resultType);
         }
 
@@ -3430,6 +5740,7 @@ public class ExpressionAnalyzer
             }
 
             Type type = process(node.getInnerExpression(), context);
+            inheritCollation(node, node.getInnerExpression());
             return setExpressionType(node, type);
         }
 
@@ -3535,15 +5846,19 @@ public class ExpressionAnalyzer
             }
 
             if (valueList instanceof InListExpression inListExpression) {
-                Type type = coerceToSingleType(
-                        context,
-                        "IN value and list items",
-                        ImmutableList.<Expression>builder().add(value).addAll(inListExpression.getValues()).build());
+                List<Expression> operands = ImmutableList.<Expression>builder().add(value).addAll(inListExpression.getValues()).build();
+                for (Expression operand : operands) {
+                    process(operand, context);
+                }
+                determinedInListShape(anchor, value, inListExpression.getValues())
+                        .ifPresent(shape -> relabel(operands, shape));
+                // the operands are compared, not combined: unify their types under the determined collations
+                Type type = coerceDeterminedToSingleType("IN value and list items", operands);
                 setExpressionType(inListExpression, type);
             }
             else if (valueList instanceof SubqueryExpression subqueryExpression) {
                 subqueryInPredicates.add(new OperandAndPredicate(value, predicate));
-                analyzePredicateWithSubquery(predicate, process(value, context), subqueryExpression, context);
+                analyzePredicateWithSubquery(predicate, value, process(value, context), subqueryExpression, context);
             }
             else {
                 throw new IllegalArgumentException("Unexpected value list type for InPredicate: " + valueList.getClass().getName());
@@ -3557,8 +5872,16 @@ public class ExpressionAnalyzer
             Type type = analyzeSubquery(node, context);
 
             // the implied type of a scalar subquery is that of the unique field in the single-column row
+            List<CollationShape> fieldShapes = scalarSubqueryShapes.getOrDefault(NodeRef.of(node), ImmutableList.of());
             if (type instanceof RowType rowType && rowType.getFields().size() == 1) {
                 type = rowType.getFieldTypes().getFirst();
+                if (fieldShapes.size() == 1) {
+                    // a scalar subquery is a reference to its column: a literal column is implicit
+                    recordShape(node, fieldShapes.getFirst(), type);
+                }
+            }
+            else if (fieldShapes.size() == ((RowType) type).getFields().size()) {
+                recordShape(node, new RowShape(fieldShapes), type);
             }
 
             setExpressionType(node, type);
@@ -3576,7 +5899,7 @@ public class ExpressionAnalyzer
         /**
          * @return the common supertype between the value type and subquery type
          */
-        private Type analyzePredicateWithSubquery(Predicate predicate, Type declaredValueType, SubqueryExpression subquery, Context context)
+        private Type analyzePredicateWithSubquery(Predicate predicate, Expression value, Type declaredValueType, SubqueryExpression subquery, Context context)
         {
             Type valueRowType = declaredValueType;
             if (!(declaredValueType instanceof RowType) && !(declaredValueType instanceof UnknownType)) {
@@ -3586,7 +5909,31 @@ public class ExpressionAnalyzer
             Type subqueryType = analyzeSubquery(subquery, context);
             setExpressionType(subquery, subqueryType);
 
-            Optional<Type> commonType = typeCoercion.getCommonSuperType(valueRowType, subqueryType);
+            // The value is compared with each row of the subquery, so the strings at each position
+            // of the two are compared under the collation determined from them
+            Type comparedValueType = valueRowType;
+            Type comparedSubqueryType = subqueryType;
+            if (valueRowType instanceof RowType valueRow && subqueryType instanceof RowType subqueryRow && valueRow.getFields().size() == subqueryRow.getFields().size()) {
+                CollationShape valueShape = declaredValueType instanceof RowType ? shape(value) : new RowShape(ImmutableList.of(shape(value)));
+                List<CollationShape> subqueryColumns = scalarSubqueryShapes.getOrDefault(NodeRef.of(subquery), ImmutableList.of());
+                CollationShape subqueryShape = subqueryColumns.size() == subqueryRow.getFields().size()
+                        ? new RowShape(subqueryColumns)
+                        : CollationShapes.implicit(subqueryRow);
+                rejectCharUnderSessionCollation(predicate, ImmutableList.of(valueShape, subqueryShape), ImmutableList.of(valueRow, subqueryRow), sessionCollation);
+                if (!isTrivial(valueShape, valueRow, sessionCollation) || !isTrivial(subqueryShape, subqueryRow, sessionCollation)) {
+                    CollationShape determined;
+                    try {
+                        determined = CollationSemantics.determineShapes(ImmutableList.of(valueShape, subqueryShape), sessionCollation);
+                    }
+                    catch (CollationConflictException e) {
+                        throw collationMismatch(predicate, e);
+                    }
+                    comparedValueType = CollationShapes.applyTo(valueRow, determined, plannerContext.getTypeManager());
+                    comparedSubqueryType = CollationShapes.applyTo(subqueryRow, determined, plannerContext.getTypeManager());
+                }
+            }
+
+            Optional<Type> commonType = typeCoercion.getCommonSuperType(comparedValueType, comparedSubqueryType);
 
             if (commonType.isEmpty()) {
                 throw semanticException(TYPE_MISMATCH, predicate, "Value expression and result of subquery must be of the same type: %s vs %s", valueRowType, subqueryType);
@@ -3632,6 +5979,9 @@ public class ExpressionAnalyzer
             }
 
             sourceFields.addAll(queryScope.getRelationType().getVisibleFields());
+            scalarSubqueryShapes.put(NodeRef.of(node), queryScope.getRelationType().getVisibleFields().stream()
+                    .map(field -> field.getCollation().map(CollationShape::asSubqueryValue).orElseGet(() -> CollationShapes.implicit(field.getType())))
+                    .collect(toImmutableList()));
             return RowType.from(fields.build());
         }
 
@@ -3675,8 +6025,15 @@ public class ExpressionAnalyzer
                     .withParent(context.getScope())
                     .build();
 
-            List<RowType.Field> fields = analyzer.analyze(node.getSubquery(), subqueryScope)
-                    .getRelationType()
+            RelationType relationType = analyzer.analyze(node.getSubquery(), subqueryScope).getRelationType();
+            // UNIQUE groups the subquery's rows (ISO/IEC 9075-2 9.12), so every string column needs a collation
+            for (Field field : relationType.getAllFields()) {
+                Optional<Collated> none = field.getCollation().flatMap(CollationShape::firstNone);
+                if (none.isPresent()) {
+                    throw collationMismatch(node, new CollationConflictException(Derivation.IMPLICIT, none.get().conflicting()));
+                }
+            }
+            List<RowType.Field> fields = relationType
                     .getAllFields().stream()
                     .map(field -> field.getName()
                             .map(name -> RowType.field(name, field.getType()))
@@ -3690,6 +6047,29 @@ public class ExpressionAnalyzer
             }
 
             setExpressionType(node.getSubquery(), RowType.from(fields));
+            // the rows are grouped under the SQL-session collation, which takes precedence over the
+            // columns' implicit collations (ISO/IEC 9075-2 9.15 SR 4): the subquery's coercion is
+            // the row type the planner groups its fields in
+            if (sessionCollation.isPresent()) {
+                List<Field> subqueryFields = ImmutableList.copyOf(relationType.getAllFields());
+                ImmutableList.Builder<RowType.Field> compared = ImmutableList.builder();
+                boolean relabeled = false;
+                for (int i = 0; i < fields.size(); i++) {
+                    Type type = fields.get(i).getType();
+                    CollationShape shape = subqueryFields.get(i).getCollation()
+                            .map(recorded -> CollationShapes.reconcile(recorded, type))
+                            .orElseGet(() -> CollationShapes.implicit(type));
+                    rejectCharUnderSessionCollation(node, ImmutableList.of(shape), ImmutableList.of(type), sessionCollation);
+                    Type comparisonType = shape == CollationShape.Opaque.OPAQUE
+                            ? type
+                            : CollationShapes.applyTo(type, CollationSemantics.determineShapes(ImmutableList.of(shape), sessionCollation), plannerContext.getTypeManager());
+                    relabeled |= !comparisonType.equals(type);
+                    compared.add(new RowType.Field(fields.get(i).getName(), comparisonType));
+                }
+                if (relabeled) {
+                    addOrReplaceExpressionCoercion(node.getSubquery(), RowType.from(compared.build()));
+                }
+            }
 
             uniquePredicates.add(NodeRef.of(node));
 
@@ -3701,7 +6081,7 @@ public class ExpressionAnalyzer
             quantifiedComparisons.add(new OperandAndPredicate(value, predicate));
 
             Type declaredValueType = process(value, context);
-            Type comparisonType = analyzePredicateWithSubquery(predicate, declaredValueType, (SubqueryExpression) predicate.getSubquery(), context);
+            Type comparisonType = analyzePredicateWithSubquery(predicate, value, declaredValueType, (SubqueryExpression) predicate.getSubquery(), context);
 
             switch (predicate.getOperator()) {
                 case LESS_THAN, LESS_THAN_OR_EQUAL, GREATER_THAN, GREATER_THAN_OR_EQUAL -> {
@@ -3724,7 +6104,7 @@ public class ExpressionAnalyzer
             matchPredicates.add(new OperandAndPredicate(value, predicate));
 
             Type declaredValueType = process(value, context);
-            Type comparisonType = analyzePredicateWithSubquery(predicate, declaredValueType, (SubqueryExpression) predicate.getSubquery(), context);
+            Type comparisonType = analyzePredicateWithSubquery(predicate, value, declaredValueType, (SubqueryExpression) predicate.getSubquery(), context);
 
             if (!comparisonType.isComparable()) {
                 throw semanticException(TYPE_MISMATCH, anchor, "Type [%s] must be comparable in order to be used in MATCH predicate", comparisonType);
@@ -3768,6 +6148,13 @@ public class ExpressionAnalyzer
                 Type type = types.get(i);
                 fields.add(Field.newUnqualified(lambdaArgument.getName().getValue(), type));
                 setExpressionType(lambdaArgument, type);
+                List<CollationShape> argumentShapes = lambdaArgumentShapes.getOrDefault(NodeRef.of(node), ImmutableList.of());
+                if (i < argumentShapes.size()) {
+                    CollationShape argumentShape = CollationShapes.reconcile(argumentShapes.get(i), type);
+                    if (!argumentShape.equals(CollationShapes.implicit(type))) {
+                        lambdaParameterShapes.put(NodeRef.of(lambdaArgument), argumentShape);
+                    }
+                }
             }
 
             Scope lambdaScope = Scope.builder()
@@ -4195,6 +6582,12 @@ public class ExpressionAnalyzer
                             throw semanticException(NOT_SUPPORTED, parameter, "Unsupported type of JSON path parameter: %s", parameterType.getDisplayName());
                         }
                         passedType = parameterType;
+                        if (parameterType instanceof VarcharType varchar && !varchar.getCollation().isDefault()) {
+                            // a passed string becomes a JSON string, which SQL/JSON compares by code
+                            // point, so it carries no collation into the path
+                            passedType = varchar.withCollation(Collation.UCS_BASIC);
+                            addOrReplaceExpressionCoercion(parameter, passedType);
+                        }
                     }
                     else if (isNumericType(parameterType) || parameterType.equals(BOOLEAN)) {
                         passedType = parameterType;
@@ -4533,14 +6926,23 @@ public class ExpressionAnalyzer
 
         private Type getOperator(Context context, Expression node, OperatorType operatorType, Expression... arguments)
         {
-            ImmutableList.Builder<Type> argumentTypes = ImmutableList.builder();
+            ImmutableList.Builder<Type> argumentTypesBuilder = ImmutableList.builder();
             for (Expression expression : arguments) {
-                argumentTypes.add(process(expression, context));
+                argumentTypesBuilder.add(process(expression, context));
+            }
+            List<Type> argumentTypes = argumentTypesBuilder.build();
+            if (isComparison(operatorType)) {
+                argumentTypes = determineCollation(node, ImmutableList.copyOf(arguments));
+            }
+            else {
+                // operands relabeled before resolution, such as a map subscript's index, are
+                // resolved with their relabeled types
+                argumentTypes = Arrays.stream(arguments).map(this::getEffectiveType).collect(toImmutableList());
             }
 
             BoundSignature operatorSignature;
             try {
-                operatorSignature = plannerContext.getMetadata().resolveOperator(charVarcharCoercion, operatorType, argumentTypes.build()).signature();
+                operatorSignature = plannerContext.getMetadata().resolveOperator(charVarcharCoercion, operatorType, argumentTypes).signature();
             }
             catch (OperatorNotFoundException e) {
                 throw semanticException(TYPE_MISMATCH, node, e, "%s", e.getMessage());
@@ -4556,14 +6958,34 @@ public class ExpressionAnalyzer
             return setExpressionType(node, type);
         }
 
+        private static boolean isComparison(OperatorType operatorType)
+        {
+            return switch (operatorType) {
+                case EQUAL, LESS_THAN, LESS_THAN_OR_EQUAL, IDENTICAL, COMPARISON_UNORDERED_FIRST, COMPARISON_UNORDERED_LAST -> true;
+                default -> false;
+            };
+        }
+
         private void coerceType(Expression expression, Type actualType, Type expectedType, String message)
         {
-            if (!actualType.equals(expectedType)) {
-                if (!typeCoercion.canCoerce(actualType, expectedType)) {
-                    throw semanticException(TYPE_MISMATCH, expression, "%s must evaluate to a %s (actual: %s)", message, expectedType, actualType);
-                }
-                addOrReplaceExpressionCoercion(expression, expectedType);
+            // an operand relabeled to a collation is used with that collation
+            Type effectiveType = expressionCoercions.getOrDefault(NodeRef.of(expression), actualType);
+            if (effectiveType.equals(expectedType)) {
+                return;
             }
+            // A string function declared over the default collation receives a collated argument's
+            // bytes as default-collation strings, including the strings nested in arrays, maps, and
+            // rows. The caller derives the result's collation from the argument before this coercion
+            if (hasNonDefaultCollation(effectiveType)
+                    && !hasNonDefaultCollation(expectedType)
+                    && typeCoercion.canCoerce(withoutCollations(effectiveType, plannerContext.getTypeManager()::getType), expectedType)) {
+                addOrReplaceExpressionCoercion(expression, expectedType);
+                return;
+            }
+            if (!typeCoercion.canCoerce(effectiveType, expectedType)) {
+                throw semanticException(TYPE_MISMATCH, expression, "%s must evaluate to a %s (actual: %s)", message, expectedType, effectiveType);
+            }
+            addOrReplaceExpressionCoercion(expression, expectedType);
         }
 
         private void coerceType(Context context, Expression expression, Type expectedType, String message)
@@ -4572,7 +6994,7 @@ public class ExpressionAnalyzer
             coerceType(expression, actualType, expectedType, message);
         }
 
-        private Type coerceToSingleType(Context context, Node node, String message, Expression first, Expression second)
+        private Type coerceToSingleType(Context context, Expression node, String message, Expression first, Expression second)
         {
             Type firstType = UNKNOWN;
             if (first != null) {
@@ -4581,6 +7003,11 @@ public class ExpressionAnalyzer
             Type secondType = UNKNOWN;
             if (second != null) {
                 secondType = process(second, context);
+            }
+            if (first != null && second != null) {
+                List<Type> aligned = combineCollationsInto(node, ImmutableList.of(first, second));
+                firstType = aligned.get(0);
+                secondType = aligned.get(1);
             }
 
             // coerce types if possible
@@ -4601,17 +7028,31 @@ public class ExpressionAnalyzer
             throw semanticException(TYPE_MISMATCH, node, "%s: %s vs %s", message, firstType, secondType);
         }
 
-        private Type coerceToSingleType(Context context, String description, List<Expression> expressions)
+        private Type coerceToSingleType(Context context, Expression node, String description, List<Expression> expressions)
+        {
+            for (Expression expression : expressions) {
+                process(expression, context);
+            }
+            return unifyTypes(description, expressions, combineCollationsInto(node, expressions));
+        }
+
+        /// Coerces operands that collation determination has already relabeled to one type,
+        /// without combining their collations again.
+        private Type coerceDeterminedToSingleType(String description, List<Expression> expressions)
+        {
+            return unifyTypes(description, expressions, expressions.stream().map(this::getEffectiveType).collect(toImmutableList()));
+        }
+
+        private Type unifyTypes(String description, List<Expression> expressions, List<Type> aligned)
         {
             // determine super type
             Type superType = UNKNOWN;
 
             // Use LinkedHashMultimap to preserve order in which expressions are analyzed within IN list
             Multimap<Type, NodeRef<Expression>> typeExpressions = LinkedHashMultimap.create();
-            for (Expression expression : expressions) {
+            for (int i = 0; i < expressions.size(); i++) {
                 // We need to wrap as NodeRef since LinkedHashMultimap does not allow duplicated values
-                Type type = process(expression, context);
-                typeExpressions.put(type, NodeRef.of(expression));
+                typeExpressions.put(aligned.get(i), NodeRef.of(expressions.get(i)));
             }
 
             Set<Type> types = typeExpressions.keySet();
@@ -5028,6 +7469,7 @@ public class ExpressionAnalyzer
                 warningCollector,
                 analysis.isDescribe(),
                 analysis::getType,
+                analysis::getFieldCollation,
                 analysis::getWindow);
         analyzer.analyze(expression, scope, correlationSupport);
 
@@ -5071,6 +7513,10 @@ public class ExpressionAnalyzer
                 analyzer.getSortKeyCoercionsForFrameBoundCalculation(),
                 analyzer.getSortKeyCoercionsForFrameBoundComparison());
         analysis.addNullIfComparisonTypes(analyzer.getNullIfComparisonTypes());
+        analysis.addCaseOperandComparisonTypes(analyzer.getCaseOperandComparisonTypes());
+        analysis.addBetweenOperandComparisonTypes(analyzer.getBetweenOperandComparisonTypes());
+        analysis.addUncollatedExpressions(analyzer.getUncollatedExpressions());
+        analysis.addFieldCollations(analyzer.getFieldCollations());
         analysis.addFrameBoundCalculations(analyzer.getFrameBoundCalculations());
         analyzer.getResolvedFunctions().forEach((key, value) -> analysis.addResolvedFunction(key.getNode(), value, session.getUser()));
         analyzer.getMethodCallReceivers().forEach((key, value) -> analysis.addMethodCallReceiver(key.getNode(), value));
@@ -5171,6 +7617,9 @@ public class ExpressionAnalyzer
                 isDescribe,
                 _ -> {
                     throw new IllegalStateException("Cannot access preanalyzed types");
+                },
+                _ -> {
+                    throw new IllegalStateException("Cannot access preanalyzed collations");
                 },
                 _ -> {
                     throw new IllegalStateException("Cannot access resolved windows");

@@ -143,6 +143,10 @@ public class MapType
     @Override
     public TypeOperatorDeclaration getTypeOperatorDeclaration(TypeOperators typeOperators)
     {
+        if (CollatedStrings.containsCollatedString(this)) {
+            // the nested operators compare under the collations of typeOperators
+            return buildTypeOperators(typeOperators);
+        }
         if (typeOperatorDeclaration == null) {
             generateTypeOperators(typeOperators);
         }
@@ -157,7 +161,12 @@ public class MapType
         if (!valueType.isComparable()) {
             typeOperatorDeclaration = NO_TYPE_OPERATOR_DECLARATION;
         }
-        typeOperatorDeclaration = TypeOperatorDeclaration.builder(getJavaType())
+        typeOperatorDeclaration = buildTypeOperators(typeOperators);
+    }
+
+    private TypeOperatorDeclaration buildTypeOperators(TypeOperators typeOperators)
+    {
+        return TypeOperatorDeclaration.builder(getJavaType())
                 .addReadValueOperators(getReadValueOperatorMethodHandles(typeOperators, this))
                 .addEqualOperator(getEqualOperatorMethodHandle(typeOperators, keyType, valueType))
                 .addHashCodeOperator(getHashCodeOperatorMethodHandle(typeOperators, keyType, valueType))
