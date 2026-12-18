@@ -27,8 +27,24 @@ import static io.trino.spi.variant.Header.getPrimitiveType;
 import static io.trino.spi.variant.Header.objectFieldIdSize;
 import static io.trino.spi.variant.Header.objectFieldOffsetSize;
 import static io.trino.spi.variant.Header.objectIsLarge;
+import static io.trino.spi.variant.Header.shortStringLength;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_BYTE_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_DATE_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_DECIMAL16_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_DECIMAL4_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_DECIMAL8_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_DOUBLE_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_FLOAT_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_INT_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_LONG_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_SHORT_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_TIMESTAMP_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_TIME_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_UUID_SIZE;
+import static io.trino.spi.variant.VariantUtils.checkState;
 import static io.trino.spi.variant.VariantUtils.readOffset;
 import static java.lang.Double.doubleToLongBits;
+import static java.util.Objects.checkFromIndexSize;
 
 final class VariantHashing
 {
@@ -36,8 +52,14 @@ final class VariantHashing
 
     public static long hashCode(Metadata metadata, Slice slice, int offset)
     {
+        return hashCode(metadata, slice, offset, slice.length() - offset);
+    }
+
+    public static long hashCode(Metadata metadata, Slice slice, int offset, int length)
+    {
+        checkFromIndexSize(offset, length, slice.length());
         VariantHash variantHash = new VariantHash(0);
-        variantHash.hashVariant(metadata, slice, offset);
+        variantHash.hashVariant(metadata, slice, offset, offset + length);
         return variantHash.finish();
     }
 
@@ -57,28 +79,72 @@ final class VariantHashing
             this.hash = seed + PRIME64_5;
         }
 
-        public void hashVariant(Metadata metadata, Slice slice, int offset)
+        public void hashVariant(Metadata metadata, Slice slice, int offset, int endOffset)
         {
+            checkFromIndexSize(offset, 1, endOffset);
             byte header = slice.getByte(offset);
             ValueClass valueClass = ValueClass.classify(header);
             addInt(valueClass.hashTag());
             switch (valueClass) {
                 case NULL -> addLong(0);
                 case BOOLEAN -> addLong(getPrimitiveType(header) == PrimitiveType.BOOLEAN_TRUE ? 1 : 2);
-                case NUMERIC -> hashNumeric(getPrimitiveType(header), slice, offset);
-                case DATE -> addInt(slice.getInt(offset + 1));
-                case TIME_NTZ -> addLong(slice.getLong(offset + 1));
-                case TIMESTAMP_UTC, TIMESTAMP_NTZ -> hashTimestamp(header, slice, offset);
-                case BINARY -> addBytesHash(slice, offset + 5, slice.getInt(offset + 1));
-                case STRING -> addBytesHash(slice, VariantDecoder.getStringOffset(slice, offset), VariantDecoder.getStringLength(slice, offset));
-                case UUID -> addBytesHash(slice, offset + 1, 16);
-                case OBJECT -> hashObject(metadata, slice, offset);
-                case ARRAY -> hashArray(metadata, slice, offset);
+                case NUMERIC -> hashNumeric(getPrimitiveType(header), slice, offset, endOffset);
+                case DATE -> {
+                    checkFromIndexSize(offset, ENCODED_DATE_SIZE, endOffset);
+                    addInt(slice.getInt(offset + 1));
+                }
+                case TIME_NTZ -> {
+                    checkFromIndexSize(offset, ENCODED_TIME_SIZE, endOffset);
+                    addLong(slice.getLong(offset + 1));
+                }
+                case TIMESTAMP_UTC, TIMESTAMP_NTZ -> {
+                    checkFromIndexSize(offset, ENCODED_TIMESTAMP_SIZE, endOffset);
+                    hashTimestamp(header, slice, offset);
+                }
+                case BINARY -> {
+                    checkFromIndexSize(offset, 5, endOffset);
+                    int binaryLength = slice.getInt(offset + 1);
+                    checkFromIndexSize(offset + 5, binaryLength, endOffset);
+                    addBytesHash(slice, offset + 5, binaryLength);
+                }
+                case STRING -> {
+                    if (getBasicType(header) == Header.BasicType.SHORT_STRING) {
+                        int stringLength = shortStringLength(header);
+                        checkFromIndexSize(offset + 1, stringLength, endOffset);
+                        addBytesHash(slice, offset + 1, stringLength);
+                    }
+                    else {
+                        checkFromIndexSize(offset, 5, endOffset);
+                        int stringLength = slice.getInt(offset + 1);
+                        checkFromIndexSize(offset + 5, stringLength, endOffset);
+                        addBytesHash(slice, offset + 5, stringLength);
+                    }
+                }
+                case UUID -> {
+                    checkFromIndexSize(offset, ENCODED_UUID_SIZE, endOffset);
+                    addBytesHash(slice, offset + 1, 16);
+                }
+                case OBJECT -> hashObject(metadata, slice, offset, endOffset);
+                case ARRAY -> hashArray(metadata, slice, offset, endOffset);
             }
         }
 
-        private void hashNumeric(PrimitiveType primitiveType, Slice slice, int offset)
+        private void hashNumeric(PrimitiveType primitiveType, Slice slice, int offset, int endOffset)
         {
+            int encodedSize = switch (primitiveType) {
+                case INT8 -> ENCODED_BYTE_SIZE;
+                case INT16 -> ENCODED_SHORT_SIZE;
+                case INT32 -> ENCODED_INT_SIZE;
+                case INT64 -> ENCODED_LONG_SIZE;
+                case FLOAT -> ENCODED_FLOAT_SIZE;
+                case DOUBLE -> ENCODED_DOUBLE_SIZE;
+                case DECIMAL4 -> ENCODED_DECIMAL4_SIZE;
+                case DECIMAL8 -> ENCODED_DECIMAL8_SIZE;
+                case DECIMAL16 -> ENCODED_DECIMAL16_SIZE;
+                default -> throw new IllegalStateException("Unexpected numeric type: " + primitiveType);
+            };
+            checkFromIndexSize(offset, encodedSize, endOffset);
+
             if (VariantUtils.isExactNumeric(primitiveType)) {
                 hashCanonicalDecimal(VariantUtils.decodeExactNumericCanonical(primitiveType, slice, offset));
                 return;
@@ -179,44 +245,73 @@ final class VariantHashing
             addLong(value);
         }
 
-        private void hashObject(Metadata metadata, Slice slice, int offset)
+        private void hashObject(Metadata metadata, Slice slice, int offset, int endOffset)
         {
             byte header = slice.getByte(offset);
             boolean large = objectIsLarge(header);
+            int headerPrefix = 1 + (large ? 4 : 1);
+            checkFromIndexSize(offset, headerPrefix, endOffset);
             int count = large ? slice.getInt(offset + 1) : (slice.getByte(offset + 1) & 0xFF);
+            checkState(count >= 0, () -> "Corrupt object field count: " + count);
 
             int idSize = objectFieldIdSize(header);
             int fieldOffsetSize = objectFieldOffsetSize(header);
 
-            int idsStart = offset + 1 + (large ? 4 : 1);
-            int offsetsStart = idsStart + count * idSize;
-            int valuesStart = offsetsStart + (count + 1) * fieldOffsetSize;
+            long idsStartLong = (long) offset + headerPrefix;
+            long offsetsStartLong = idsStartLong + (long) count * idSize;
+            long valuesStartLong = offsetsStartLong + (long) (count + 1) * fieldOffsetSize;
+            if (valuesStartLong > endOffset) {
+                throw new IndexOutOfBoundsException("Object header exceeds value length");
+            }
+            int idsStart = (int) idsStartLong;
+            int offsetsStart = (int) offsetsStartLong;
+            int valuesStart = (int) valuesStartLong;
+            int totalValuesSize = readOffset(slice, offsetsStart + count * fieldOffsetSize, fieldOffsetSize);
+            checkFromIndexSize(valuesStart, totalValuesSize, endOffset);
 
             addInt(count);
             for (int index = 0; index < count; index++) {
                 int fieldId = readOffset(slice, idsStart + index * idSize, idSize);
                 Slice key = metadata.get(fieldId);
 
-                int valueStart = valuesStart + readOffset(slice, offsetsStart + index * fieldOffsetSize, fieldOffsetSize);
+                int relativeOffset = readOffset(slice, offsetsStart + index * fieldOffsetSize, fieldOffsetSize);
+                int valueStart = valuesStart + relativeOffset;
+                if (relativeOffset < 0 || valueStart > endOffset) {
+                    throw new IndexOutOfBoundsException("Object field offset exceeds value length");
+                }
                 addBytesHash(key, 0, key.length());
-                hashVariant(metadata, slice, valueStart);
+                hashVariant(metadata, slice, valueStart, endOffset);
             }
         }
 
-        private void hashArray(Metadata metadata, Slice slice, int offset)
+        private void hashArray(Metadata metadata, Slice slice, int offset, int endOffset)
         {
             byte header = slice.getByte(offset);
             boolean large = arrayIsLarge(header);
+            int headerPrefix = 1 + (large ? 4 : 1);
+            checkFromIndexSize(offset, headerPrefix, endOffset);
             int count = large ? slice.getInt(offset + 1) : (slice.getByte(offset + 1) & 0xFF);
+            checkState(count >= 0, () -> "Corrupt array count: " + count);
 
             int offsetSize = arrayFieldOffsetSize(header);
-            int offsetsStart = offset + 1 + (large ? 4 : 1);
-            int valuesStart = offsetsStart + (count + 1) * offsetSize;
+            long offsetsStartLong = (long) offset + headerPrefix;
+            long valuesStartLong = offsetsStartLong + (long) (count + 1) * offsetSize;
+            if (valuesStartLong > endOffset) {
+                throw new IndexOutOfBoundsException("Array header exceeds value length");
+            }
+            int offsetsStart = (int) offsetsStartLong;
+            int valuesStart = (int) valuesStartLong;
+            int totalValuesSize = readOffset(slice, offsetsStart + count * offsetSize, offsetSize);
+            checkFromIndexSize(valuesStart, totalValuesSize, endOffset);
 
             addInt(count);
             for (int index = 0; index < count; index++) {
-                int elementStart = valuesStart + readOffset(slice, offsetsStart + index * offsetSize, offsetSize);
-                hashVariant(metadata, slice, elementStart);
+                int relativeOffset = readOffset(slice, offsetsStart + index * offsetSize, offsetSize);
+                int elementStart = valuesStart + relativeOffset;
+                if (relativeOffset < 0 || elementStart > endOffset) {
+                    throw new IndexOutOfBoundsException("Array element offset exceeds value length");
+                }
+                hashVariant(metadata, slice, elementStart, endOffset);
             }
         }
 

@@ -48,6 +48,9 @@ class TestMetadata
         assertThat(EMPTY_METADATA_SLICE).isEqualTo(SERIALIZED_EMPTY_METADATA);
 
         assertThat(Metadata.of(List.of())).isSameAs(EMPTY_METADATA);
+        assertThat(Metadata.from(EMPTY_METADATA_SLICE.copy())).isSameAs(EMPTY_METADATA);
+        assertThat(Metadata.isEmptyMetadata(EMPTY_METADATA_SLICE, 0, EMPTY_METADATA_SLICE.length())).isTrue();
+        assertThat(Metadata.isEmptyMetadata(EMPTY_METADATA_SLICE, 0, 2)).isFalse();
         assertThat(EMPTY_METADATA.dictionarySize()).isEqualTo(0);
         assertThat(EMPTY_METADATA.toSlice()).isSameAs(EMPTY_METADATA_SLICE);
         assertThat(EMPTY_METADATA.id(Slices.utf8Slice("non_existent_field"))).isEqualTo(-1);

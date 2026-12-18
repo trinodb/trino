@@ -1,0 +1,198 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.spi.block;
+
+import com.google.errorprone.annotations.ThreadSafe;
+import io.airlift.slice.Slice;
+import io.trino.spi.variant.Metadata;
+import jakarta.annotation.Nullable;
+
+import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOf;
+import static io.trino.spi.variant.Metadata.EMPTY_METADATA;
+import static io.trino.spi.variant.Metadata.isEmptyMetadata;
+import static java.util.Objects.requireNonNull;
+
+/**
+ * Lazy per-block cache of parsed {@link Metadata} instances for a fixed {@link VariantBlock}
+ * metadata column.
+ *
+ * <p>Thread safety: {@link Metadata} and {@link CachedMetadata} contain only {@code final} fields
+ * and are deeply immutable, so plain reads and writes of {@link #singleMetadata} and
+ * {@link #lastMetadata} are safe under JLS 17.5 (a concurrent miss at worst performs a benign
+ * duplicate parse). {@link #dictionaryMetadata} is published via {@code volatile} and populated
+ * under {@code synchronized (this)} on misses so hits remain lock-free and retained-size accounting
+ * never double-counts a raced slot.
+ */
+@ThreadSafe
+public final class VariantMetadataCache
+{
+    private static final int INSTANCE_SIZE = instanceSize(VariantMetadataCache.class);
+    private static final int METADATA_ENTRY_SIZE = instanceSize(Metadata.class) + instanceSize(Slice.class);
+    private static final int CACHED_METADATA_SIZE = instanceSize(CachedMetadata.class);
+
+    private static final int MAX_DICTIONARY_CACHE_SIZE = 65_536;
+
+    private final Block metadataBlock;
+    private final boolean cacheDictionaryById;
+
+    @Nullable
+    private Metadata singleMetadata;
+
+    @SuppressWarnings("VolatileArrayField")
+    @Nullable
+    private volatile Metadata[] dictionaryMetadata;
+    private volatile long dictionaryEntriesRetainedSize;
+
+    @Nullable
+    private CachedMetadata lastMetadata;
+
+    VariantMetadataCache(Block metadataBlock)
+    {
+        this.metadataBlock = requireNonNull(metadataBlock, "metadataBlock is null");
+        this.cacheDictionaryById = metadataBlock instanceof DictionaryBlock dictionaryBlock &&
+                dictionaryBlock.getDictionary().getPositionCount() <= MAX_DICTIONARY_CACHE_SIZE &&
+                (long) dictionaryBlock.getDictionary().getPositionCount() * 2 <= metadataBlock.getPositionCount();
+    }
+
+    public long getRetainedSizeInBytes()
+    {
+        long retainedSize = INSTANCE_SIZE + sizeOf(dictionaryMetadata) + dictionaryEntriesRetainedSize;
+        Metadata single = singleMetadata;
+        if (single != null && single != EMPTY_METADATA) {
+            retainedSize += METADATA_ENTRY_SIZE;
+        }
+        if (lastMetadata != null) {
+            retainedSize += CACHED_METADATA_SIZE;
+            if (!cacheDictionaryById) {
+                retainedSize += METADATA_ENTRY_SIZE;
+            }
+        }
+        return retainedSize;
+    }
+
+    Metadata getMetadata(int rawPosition)
+    {
+        return switch (metadataBlock) {
+            case RunLengthEncodedBlock rleBlock -> getFromRleBlock(rleBlock);
+            case DictionaryBlock dictionaryBlock -> {
+                int dictionaryId = dictionaryBlock.getId(rawPosition);
+                VariableWidthBlock dictionary = (VariableWidthBlock) dictionaryBlock.getDictionary();
+                yield cacheDictionaryById
+                        ? getFromDictionaryById(dictionary, dictionaryId)
+                        : getFromVariableWidthBlock(dictionary, dictionaryId);
+            }
+            case ValueBlock valueBlock -> getFromVariableWidthBlock((VariableWidthBlock) valueBlock, rawPosition);
+        };
+    }
+
+    private Metadata getFromRleBlock(RunLengthEncodedBlock rleBlock)
+    {
+        Metadata cached = singleMetadata;
+        if (cached == null) {
+            VariableWidthBlock valueBlock = (VariableWidthBlock) rleBlock.getValue();
+            cached = parseMetadata(valueBlock.getRawSlice(), valueBlock.getRawSliceOffset(0), valueBlock.getSliceLength(0));
+            singleMetadata = cached;
+        }
+        return cached;
+    }
+
+    private Metadata getFromDictionaryById(VariableWidthBlock dictionary, int dictionaryId)
+    {
+        Metadata[] cache = dictionaryMetadata;
+        if (cache != null) {
+            Metadata cached = cache[dictionaryId];
+            if (cached != null) {
+                return cached;
+            }
+        }
+        return loadDictionaryEntry(dictionary, dictionaryId);
+    }
+
+    private synchronized Metadata loadDictionaryEntry(VariableWidthBlock dictionary, int dictionaryId)
+    {
+        Metadata[] cache = dictionaryMetadata;
+        if (cache == null) {
+            cache = new Metadata[dictionary.getPositionCount()];
+            dictionaryMetadata = cache;
+        }
+        Metadata cached = cache[dictionaryId];
+        if (cached != null) {
+            return cached;
+        }
+
+        Slice rawSlice = dictionary.getRawSlice();
+        int offset = dictionary.getRawSliceOffset(dictionaryId);
+        int length = dictionary.getSliceLength(dictionaryId);
+        if (isEmptyMetadata(rawSlice, offset, length)) {
+            cache[dictionaryId] = EMPTY_METADATA;
+            return EMPTY_METADATA;
+        }
+
+        CachedMetadata previous = lastMetadata;
+        if (previous != null) {
+            Slice previousSlice = previous.metadata().toSlice();
+            if (previousSlice.length() == length && rawSlice.equals(offset, length, previousSlice, 0, length)) {
+                cache[dictionaryId] = previous.metadata();
+                return previous.metadata();
+            }
+        }
+
+        Metadata parsed = parseMetadata(rawSlice, offset, length);
+        cache[dictionaryId] = parsed;
+        if (parsed != EMPTY_METADATA) {
+            lastMetadata = new CachedMetadata(dictionaryId, parsed);
+            dictionaryEntriesRetainedSize += METADATA_ENTRY_SIZE;
+        }
+        return parsed;
+    }
+
+    private Metadata getFromVariableWidthBlock(VariableWidthBlock valueBlock, int position)
+    {
+        CachedMetadata cached = lastMetadata;
+        if (cached != null && cached.position() == position) {
+            return cached.metadata();
+        }
+
+        Slice rawSlice = valueBlock.getRawSlice();
+        int offset = valueBlock.getRawSliceOffset(position);
+        int length = valueBlock.getSliceLength(position);
+        if (isEmptyMetadata(rawSlice, offset, length)) {
+            return EMPTY_METADATA;
+        }
+
+        if (cached != null) {
+            Slice cachedSlice = cached.metadata().toSlice();
+            if (cachedSlice.length() == length && rawSlice.equals(offset, length, cachedSlice, 0, length)) {
+                return cached.metadata();
+            }
+        }
+
+        Metadata parsed = parseMetadata(rawSlice, offset, length);
+        if (parsed != EMPTY_METADATA) {
+            lastMetadata = new CachedMetadata(position, parsed);
+        }
+        return parsed;
+    }
+
+    private static Metadata parseMetadata(Slice rawSlice, int offset, int length)
+    {
+        if (isEmptyMetadata(rawSlice, offset, length)) {
+            return EMPTY_METADATA;
+        }
+        return Metadata.from(rawSlice.slice(offset, length));
+    }
+
+    private record CachedMetadata(int position, Metadata metadata) {}
+}
