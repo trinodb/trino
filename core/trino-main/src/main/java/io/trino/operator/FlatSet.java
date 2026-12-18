@@ -147,14 +147,6 @@ final class FlatSet
         return getIndex(block, position, valueHashCode(block, position)) >= 0;
     }
 
-    public boolean contains(Block block, int position, long hash)
-    {
-        if (block.isNull(position)) {
-            return hasNull;
-        }
-        return getIndex(block, position, hash) >= 0;
-    }
-
     /**
      * Calls {@code updateMemoryReservation} before each larger table or chunk is allocated, with
      * {@link #getEstimatedSize()} counting it, and again once a rehash frees the old tables.
