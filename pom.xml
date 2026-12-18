@@ -2617,7 +2617,7 @@
             <plugin>
                 <groupId>io.github.gitflow-incremental-builder</groupId>
                 <artifactId>gitflow-incremental-builder</artifactId>
-                <version>5.0.0</version>
+                <version>5.0.1</version>
                 <extensions>${gib-extension.enabled}</extensions>
                 <configuration>
                     <compareToMergeBase>true</compareToMergeBase>
