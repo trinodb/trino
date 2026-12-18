@@ -20,9 +20,13 @@ import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.spi.function.PreimageResult;
 import io.trino.spi.function.PreimageResult.Exactness;
+import io.trino.spi.predicate.AllOrNoneValueSet;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.EquatableValueSet;
 import io.trino.spi.predicate.FloatingPointValueSet;
 import io.trino.spi.predicate.NullableValue;
+import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.SortedRangeSet;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
@@ -135,6 +139,9 @@ public final class ComparisonPreimages
         if (expression instanceof In in) {
             return Optional.of(in.value());
         }
+        if (expression instanceof IsNull isNull) {
+            return Optional.of(isNull.value());
+        }
         if (isNot(expression)) {
             return findOperand(((Call) expression).arguments().getFirst());
         }
@@ -193,6 +200,39 @@ public final class ComparisonPreimages
         return Optional.empty();
     }
 
+    /// Returns whether `values` covers every non-null value of its type. Discrete types can leave
+    /// empty open intervals between adjacent points or at the type's bounds; clipping the complement
+    /// to the type's range and running a zero-value expansion proves those gaps contain no actual inputs.
+    private static boolean isAllValues(ValueSet values)
+    {
+        if (values.isAll()) {
+            return true;
+        }
+        if (values.isNone()) {
+            return false;
+        }
+        if (values instanceof FloatingPointValueSet floatingPoint) {
+            return floatingPoint.isNaNAllowed() && isAllValues(floatingPoint.getOrderedValues());
+        }
+        if (!(values instanceof SortedRangeSet)) {
+            return false;
+        }
+        Range span = values.getRanges().getSpan();
+        Optional<Type.Range> bounds = values.getType().getRange();
+        boolean coversLow = span.isLowUnbounded()
+                || (bounds.isPresent() && span.isLowInclusive() && span.getLowBoundedValue().equals(bounds.get().getMin()));
+        boolean coversHigh = span.isHighUnbounded()
+                || (bounds.isPresent() && span.isHighInclusive() && span.getHighBoundedValue().equals(bounds.get().getMax()));
+        if (!coversLow || !coversHigh) {
+            return false;
+        }
+        ValueSet complement = values.complement();
+        if (bounds.isPresent()) {
+            complement = complement.intersect(ValueSet.ofRanges(Range.range(values.getType(), bounds.get().getMin(), true, bounds.get().getMax(), true)));
+        }
+        return complement.isNone() || complement.tryExpandRanges(0).filter(Collection::isEmpty).isPresent();
+    }
+
     private static boolean isNot(Expression expression)
     {
         return expression instanceof Call call && call.function().name().equals(builtinFunctionName(NOT_FUNCTION_NAME)) && call.arguments().size() == 1;
@@ -210,10 +250,13 @@ public final class ComparisonPreimages
 
     private static int rangeCount(Domain domain)
     {
-        if (domain.getValues() instanceof FloatingPointValueSet floatingPoint) {
-            return floatingPoint.getOrderedValues().getRangeCount() + (floatingPoint.isNaNAllowed() ? 1 : 0);
-        }
-        return domain.getValues().getRanges().getRangeCount();
+        return switch (domain.getValues()) {
+            case FloatingPointValueSet floatingPoint -> floatingPoint.getOrderedValues().getRangeCount() + (floatingPoint.isNaNAllowed() ? 1 : 0);
+            case SortedRangeSet ranges -> ranges.getRangeCount();
+            case EquatableValueSet equatable -> equatable.getValues().size();
+            case AllOrNoneValueSet allOrNone -> allOrNone.isAll() ? 1 : 0;
+            default -> throw new IllegalStateException("Unsupported ValueSet: " + domain.getValues().getClass().getName());
+        };
     }
 
     private final class Request
@@ -242,11 +285,11 @@ public final class ComparisonPreimages
                 if (!left.equals(comparison.left()) || !right.equals(comparison.right())) {
                     return Optional.of(comparison(metadata, getCharVarcharCoercion(session), comparison.operator(), left, right));
                 }
-                if (right instanceof Constant constant) {
-                    predicate = leftProjection.map(bound -> new Predicate(TruthDomains.comparison(comparison.operator(), new NullableValue(constant.type(), constant.value())), bound));
+                if (right instanceof Constant constant && leftProjection.isPresent() && hasSupportedComparisons(left.type())) {
+                    predicate = Optional.of(new Predicate(TruthDomains.comparison(comparison.operator(), new NullableValue(constant.type(), constant.value())), leftProjection.get()));
                 }
-                else if (left instanceof Constant constant) {
-                    predicate = rightProjection.map(bound -> new Predicate(TruthDomains.comparison(comparison.operator().flip(), new NullableValue(constant.type(), constant.value())), bound));
+                else if (left instanceof Constant constant && rightProjection.isPresent() && hasSupportedComparisons(right.type())) {
+                    predicate = Optional.of(new Predicate(TruthDomains.comparison(comparison.operator().flip(), new NullableValue(constant.type(), constant.value())), rightProjection.get()));
                 }
                 else {
                     predicate = Optional.empty();
@@ -332,7 +375,7 @@ public final class ComparisonPreimages
         private Optional<Expression> rewriteLargeIn(In in)
         {
             Optional<BoundProjection> bound = bind(in.value(), EXACT);
-            if (bound.isEmpty() || bound.get().preimage().mayFail()) {
+            if (bound.isEmpty() || bound.get().preimage().mayFail() || !hasSupportedComparisons(in.value().type())) {
                 return Optional.empty();
             }
             List<Object> resultValues = new ArrayList<>();
@@ -368,9 +411,7 @@ public final class ComparisonPreimages
                 return Optional.empty();
             }
             Domain known = input.union(falsity.get().inputDomain());
-            // Discrete types can leave empty open intervals between adjacent points.
-            // A zero-value expansion proves that these gaps contain no actual inputs.
-            if (known.isNullAllowed() || (!known.getValues().isAll() && known.getValues().complement().tryExpandRanges(0).filter(Collection::isEmpty).isEmpty())) {
+            if (known.isNullAllowed() || !isAllValues(known.getValues())) {
                 return Optional.empty();
             }
             List<Expression> values = new ArrayList<>();
@@ -473,7 +514,7 @@ public final class ComparisonPreimages
             }
             Expression input = arguments.get(projectedArgument);
             return functionPreimages.bind(session, function, projectedArgument, constants, exactness)
-                    .filter(_ -> !requireTruthDomains || (hasSupportedComparisons(function.signature().getReturnType()) && hasSupportedComparisons(input.type())))
+                    .filter(_ -> !requireTruthDomains || hasSupportedComparisons(input.type()))
                     .map(bound -> new BoundProjection(input, bound));
         }
 
@@ -506,6 +547,9 @@ public final class ComparisonPreimages
             }
             var comparison = matchComparison(expression);
             if (comparison != null) {
+                if (!hasSupportedComparisons(operand.type())) {
+                    return Optional.empty();
+                }
                 if (comparison.left().equals(operand) && comparison.right() instanceof Constant constant) {
                     return Optional.of(TruthDomains.comparison(comparison.operator(), new NullableValue(constant.type(), constant.value())));
                 }
@@ -515,7 +559,7 @@ public final class ComparisonPreimages
                 return Optional.empty();
             }
             if (expression instanceof In in && in.value().equals(operand)) {
-                if (in.valueList().isEmpty() || in.valueList().size() > MAX_IN_LIST_SIZE) {
+                if (!hasSupportedComparisons(operand.type()) || in.valueList().isEmpty() || in.valueList().size() > MAX_IN_LIST_SIZE) {
                     return Optional.empty();
                 }
                 TruthDomains domains = new TruthDomains(Domain.none(operand.type()), Domain.all(operand.type()));
@@ -565,7 +609,10 @@ public final class ComparisonPreimages
             Domain trueDomain = domains.trueDomain();
             Domain falseDomain = domains.falseDomain();
             Domain known = trueDomain.union(falseDomain);
-            if (known.equals(Domain.notNull(operand.type()))) {
+            if (isAllValues(known.getValues())) {
+                if (known.isNullAllowed()) {
+                    return membership(trueDomain, operand);
+                }
                 Expression predicate = nonNullMembership(trueDomain, operand);
                 if (predicate instanceof Constant) {
                     return predicate.equals(TRUE) ? or(not(metadata, getCharVarcharCoercion(session), new IsNull(operand)), UNKNOWN) : and(new IsNull(operand), UNKNOWN);
@@ -574,9 +621,6 @@ public final class ComparisonPreimages
                     return ifExpression(new IsNull(operand), UNKNOWN, predicate);
                 }
                 return predicate;
-            }
-            if (known.isAll()) {
-                return membership(trueDomain, operand);
             }
             if (trueDomain.isNone() && falseDomain.isNone()) {
                 return UNKNOWN;

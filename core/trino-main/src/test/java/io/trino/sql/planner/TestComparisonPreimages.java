@@ -13,9 +13,12 @@
  */
 package io.trino.sql.planner;
 
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.Session;
 import io.trino.metadata.FunctionPreimages;
 import io.trino.metadata.InternalFunctionBundle;
+import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
@@ -40,6 +43,7 @@ import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
@@ -48,19 +52,25 @@ import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeId;
 import io.trino.spi.type.VarcharType;
+import io.trino.sql.ir.Bind;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
+import io.trino.sql.ir.IsNull;
+import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.optimizer.IrExpressionEvaluator;
 import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.type.CoercionFailures;
 import io.trino.type.DateTimes;
+import io.trino.type.JsonType;
+import io.trino.type.SqlJsonPathType;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -77,6 +87,8 @@ import java.util.stream.Stream;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.operator.scalar.TryFunction.TRY_FUNCTION_NAME;
+import static io.trino.operator.scalar.json.JsonValueFunction.JSON_VALUE_FUNCTION_NAME;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.block.MapHashTables.HashBuildMode.STRICT_NOT_DISTINCT_FROM;
 import static io.trino.spi.function.PreimageResult.Exactness.CONSERVATIVE;
@@ -99,6 +111,8 @@ import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
 import static io.trino.sql.ir.IrExpressions.between;
 import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrExpressions.not;
+import static io.trino.sql.ir.Logical.and;
+import static io.trino.sql.ir.Logical.or;
 import static io.trino.sql.planner.DomainTranslator.getExtractionResult;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 import static io.trino.sql.planner.iterative.rule.UnwrapFunctionInComparison.unwrap;
@@ -163,6 +177,100 @@ public class TestComparisonPreimages
         assertThat(result.tupleDomain()).isEqualTo(TupleDomain.withColumnDomains(Map.of(
                 Symbol.from(DATE_INPUT), Domain.create(ValueSet.ofRanges(Range.range(DATE, date("2025-01-01"), true, date("2026-01-01"), false)), false))));
         assertThat(result.remainingExpression()).isEqualTo(TRUE);
+    }
+
+    @Test
+    void testIsNullOverPreimageFunctions()
+    {
+        assertEquivalent(new IsNull(year(DATE_INPUT)), DATES);
+        assertEquivalent(negate(new IsNull(year(DATE_INPUT))), DATES);
+        assertEquivalent(new IsNull(new Cast(SMALLINT_INPUT, BIGINT)), List.of(-1L, 0L, 1L));
+        assertEquivalent(negate(new IsNull(new Cast(SMALLINT_INPUT, BIGINT))), List.of(-1L, 0L, 1L));
+
+        var isNull = getExtractionResult(FUNCTIONS.getPlannerContext(), SESSION, new IsNull(year(DATE_INPUT)));
+        assertThat(isNull.tupleDomain()).isEqualTo(TupleDomain.withColumnDomains(Map.of(Symbol.from(DATE_INPUT), Domain.onlyNull(DATE))));
+        assertThat(isNull.remainingExpression()).isEqualTo(TRUE);
+
+        var isNotNull = getExtractionResult(FUNCTIONS.getPlannerContext(), SESSION, negate(new IsNull(year(DATE_INPUT))));
+        assertThat(isNotNull.tupleDomain()).isEqualTo(TupleDomain.withColumnDomains(Map.of(Symbol.from(DATE_INPUT), Domain.notNull(DATE))));
+        assertThat(isNotNull.remainingExpression()).isEqualTo(TRUE);
+
+        // Non-orderable return type (HyperLogLog -> AllOrNoneValueSet) works in IS NULL and AND/OR without throwing
+        Call hllCall = call("preimage_hll", BIGINT_INPUT);
+        assertEquivalent(new IsNull(hllCall), List.of(-1L, 0L, 1L));
+        assertEquivalent(negate(new IsNull(hllCall)), List.of(-1L, 0L, 1L));
+        assertEquivalent(or(new IsNull(hllCall), new IsNull(hllCall)), List.of(-1L, 0L, 1L));
+        assertEquivalent(and(new IsNull(hllCall), negate(new IsNull(hllCall))), List.of(-1L, 0L, 1L));
+        Expression hllOrFlag = or(new IsNull(hllCall), new Reference(BOOLEAN, "flag"));
+        assertThat(preimages.rewrite(SESSION, functionPreimages, hllOrFlag, emptySymbolAllocator())).isEmpty();
+        assertThat(rewrite(hllOrFlag)).isEqualTo(or(new IsNull(BIGINT_INPUT), new Reference(BOOLEAN, "flag")));
+    }
+
+    @Test
+    void testSkipsErrorCatchingLambdaBodies()
+    {
+        Expression bareIsNull = new IsNull(year(DATE_INPUT));
+        assertThat(rewrite(bareIsNull)).isEqualTo(new IsNull(DATE_INPUT));
+
+        Expression bareComparison = compare(EQUAL, year(DATE_INPUT), new Constant(BIGINT, 2025L));
+        assertThat(rewrite(bareComparison)).isNotEqualTo(bareComparison);
+
+        Symbol captured = new Symbol(DATE, "captured");
+        Bind isNullBind = new Bind(
+                List.of(DATE_INPUT),
+                new Lambda(List.of(captured), new IsNull(year(captured.toSymbolReference()))));
+        Call tryIsNull = new Call(
+                FUNCTIONS.resolveFunction(TRY_FUNCTION_NAME, fromTypes(new FunctionType(List.of(), BOOLEAN))),
+                List.of(isNullBind));
+        assertThat(unwrap(FUNCTIONS.getPlannerContext(), preimages, functionPreimages, SESSION, emptySymbolAllocator(), tryIsNull)).isEqualTo(tryIsNull);
+
+        Bind comparisonBind = new Bind(
+                List.of(DATE_INPUT),
+                new Lambda(List.of(captured), compare(EQUAL, year(captured.toSymbolReference()), new Constant(BIGINT, 2025L))));
+        Call tryComparison = new Call(
+                FUNCTIONS.resolveFunction(TRY_FUNCTION_NAME, fromTypes(new FunctionType(List.of(), BOOLEAN))),
+                List.of(comparisonBind));
+        assertThat(unwrap(FUNCTIONS.getPlannerContext(), preimages, functionPreimages, SESSION, emptySymbolAllocator(), tryComparison)).isEqualTo(tryComparison);
+
+        // Bind values are evaluated outside $try and can still be rewritten
+        Symbol capturedBoolean = new Symbol(BOOLEAN, "captured_flag");
+        Bind outerBind = new Bind(
+                List.of(new IsNull(year(DATE_INPUT))),
+                new Lambda(List.of(capturedBoolean), capturedBoolean.toSymbolReference()));
+        Call tryOuter = new Call(
+                FUNCTIONS.resolveFunction(TRY_FUNCTION_NAME, fromTypes(new FunctionType(List.of(), BOOLEAN))),
+                List.of(outerBind));
+        assertThat(rewrite(tryOuter)).isEqualTo(new Call(
+                tryOuter.function(),
+                List.of(new Bind(List.of(new IsNull(DATE_INPUT)), outerBind.function()))));
+
+        // JSON_VALUE evaluates DEFAULT ... ON EMPTY inside a lambda whose failures cascade to ON ERROR
+        Type parametersRowType = RowType.anonymous(List.of(BOOLEAN));
+        Type jsonPathType = FUNCTIONS.getPlannerContext().getTypeManager().getType(TypeId.of(SqlJsonPathType.NAME));
+        FunctionType booleanLambda = new FunctionType(List.of(), BOOLEAN);
+        ResolvedFunction jsonValueFunction = FUNCTIONS.resolveFunction(
+                JSON_VALUE_FUNCTION_NAME,
+                fromTypes(JsonType.JSON, jsonPathType, parametersRowType, BOOLEAN, TINYINT, booleanLambda, TINYINT, booleanLambda));
+        Expression emptyDefault = new Bind(
+                List.of(DATE_INPUT, new IsNull(year(DATE_INPUT))),
+                new Lambda(List.of(captured, capturedBoolean), compare(EQUAL, year(captured.toSymbolReference()), new Constant(BIGINT, 2025L))));
+        Expression errorDefault = new Lambda(List.of(), new IsNull(year(DATE_INPUT)));
+        Call jsonValueCall = new Call(
+                jsonValueFunction,
+                List.of(
+                        new Constant(JsonType.JSON, null),
+                        new Constant(jsonPathType, null),
+                        new Constant(parametersRowType, null),
+                        new Constant(BOOLEAN, null),
+                        new Constant(TINYINT, 2L),
+                        emptyDefault,
+                        new Constant(TINYINT, 0L),
+                        errorDefault));
+        Call rewrittenJsonValue = (Call) unwrap(FUNCTIONS.getPlannerContext(), preimages, functionPreimages, SESSION, emptySymbolAllocator(), jsonValueCall);
+        assertThat(rewrittenJsonValue.arguments().get(5)).isEqualTo(new Bind(
+                List.of(DATE_INPUT, new IsNull(DATE_INPUT)),
+                ((Bind) emptyDefault).function()));
+        assertThat(rewrittenJsonValue.arguments().get(7)).isEqualTo(new Lambda(List.of(), new IsNull(DATE_INPUT)));
     }
 
     @Test
@@ -1148,6 +1256,25 @@ public class TestComparisonPreimages
         public static long failingDate(@SqlType("date") long value)
         {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "expected failure");
+        }
+
+        @ScalarFunction(value = "preimage_hll", neverFails = true)
+        @FunctionPreimage(NonOrderableReturnPreimage.class)
+        @SqlType("hyperloglog")
+        public static Slice hll(@SqlType("bigint") long value)
+        {
+            return Slices.EMPTY_SLICE;
+        }
+    }
+
+    public static final class NonOrderableReturnPreimage
+            implements DomainPreimage
+    {
+        @Override
+        public Optional<PreimageResult> preimage(Context context, Domain resultDomain)
+        {
+            ValueSet values = resultDomain.getValues().isAll() ? ValueSet.all(BIGINT) : ValueSet.none(BIGINT);
+            return Optional.of(new PreimageResult(Domain.create(values, resultDomain.isNullAllowed()), EXACT));
         }
     }
 
