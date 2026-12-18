@@ -29,6 +29,7 @@ import jakarta.annotation.PreDestroy;
 import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.WebIdentityTokenFileCredentialsProvider;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
 import software.amazon.awssdk.http.SdkHttpClient;
@@ -275,6 +276,7 @@ final class S3FileSystemLoader
                         .build().createExecutionInterceptor())
                 .retryStrategy(getRetryStrategy(config.getRetryMode()).toBuilder()
                         .maxAttempts(config.getMaxErrorRetries())
+                        .doNotRetryWhen(request -> request.failure() instanceof AwsServiceException exception && exception.isAuthenticationError())
                         .build())
                 .appId(config.getApplicationId())
                 .addMetricPublisher(metricPublisher)
