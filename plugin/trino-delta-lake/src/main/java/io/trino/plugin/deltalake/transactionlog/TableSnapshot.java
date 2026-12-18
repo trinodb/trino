@@ -112,11 +112,12 @@ public class TableSnapshot
             boolean checkpointRowStatisticsWritingEnabled,
             int domainCompactionThreshold,
             DataSize transactionLogMaxCachedFileSize,
-            Optional<Long> endVersion)
+            Optional<Long> endVersion,
+            Optional<TransactionLogCommits> commits)
             throws IOException
     {
         Optional<Long> lastCheckpointVersion = lastCheckpoint.map(LastCheckpoint::version);
-        TransactionLogTail transactionLogTail = transactionLogReader.loadNewTail(session, lastCheckpointVersion, endVersion, transactionLogMaxCachedFileSize);
+        TransactionLogTail transactionLogTail = transactionLogReader.loadNewTail(session, lastCheckpointVersion, endVersion, transactionLogMaxCachedFileSize, commits);
 
         return new TableSnapshot(
                 table,
@@ -129,7 +130,7 @@ public class TableSnapshot
                 transactionLogMaxCachedFileSize);
     }
 
-    public Optional<TableSnapshot> getUpdatedSnapshot(ConnectorSession session, TransactionLogReader transactionLogReader, TrinoFileSystem fileSystem, Optional<Long> toVersion, Optional<LastCheckpoint> currentLastCheckpoint)
+    public Optional<TableSnapshot> getUpdatedSnapshot(ConnectorSession session, TransactionLogReader transactionLogReader, TrinoFileSystem fileSystem, Optional<Long> toVersion, Optional<LastCheckpoint> currentLastCheckpoint, Optional<TransactionLogCommits> commits)
             throws IOException
     {
         if (toVersion.isEmpty()) {
@@ -149,12 +150,13 @@ public class TableSnapshot
                             checkpointRowStatisticsWritingEnabled,
                             domainCompactionThreshold,
                             transactionLogMaxCachedFileSize,
-                            Optional.empty()));
+                            Optional.empty(),
+                            commits));
                 }
             }
         }
 
-        Optional<TransactionLogTail> updatedLogTail = transactionLogReader.getUpdatedTail(session, logTail, toVersion, transactionLogMaxCachedFileSize);
+        Optional<TransactionLogTail> updatedLogTail = transactionLogReader.getUpdatedTail(session, logTail, toVersion, transactionLogMaxCachedFileSize, commits);
         return updatedLogTail.map(transactionLogTail -> new TableSnapshot(
                 table,
                 lastCheckpoint,

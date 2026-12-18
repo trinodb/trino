@@ -191,7 +191,7 @@ public class TransactionLogAccess
     public TableSnapshot loadSnapshot(ConnectorSession session, DeltaMetastoreTable table, Optional<DeltaLakeTableCredentials> tableCredentials, Optional<Long> endVersion)
             throws IOException
     {
-        return loadSnapshot(session, table, tableCredentials, endVersion, readLastCheckpoint(fileSystemFactory.create(session, tableCredentials), table.location()));
+        return loadSnapshot(session, table, tableCredentials, endVersion, readLastCheckpoint(fileSystemFactory.create(session, tableCredentials), table.location()), Optional.empty());
     }
 
     public TableSnapshot loadSnapshot(
@@ -199,10 +199,11 @@ public class TransactionLogAccess
             DeltaMetastoreTable table,
             Optional<DeltaLakeTableCredentials> tableCredentials,
             Optional<Long> endVersion,
-            Optional<LastCheckpoint> lastCheckpoint)
+            Optional<LastCheckpoint> lastCheckpoint,
+            Optional<TransactionLogCommits> commits)
             throws IOException
     {
-        return loadSnapshot(session, transactionLogReaderFactory.createReader(table, tableCredentials), table.schemaTableName(), table.location(), endVersion, tableCredentials, lastCheckpoint);
+        return loadSnapshot(session, transactionLogReaderFactory.createReader(table, tableCredentials), table.schemaTableName(), table.location(), endVersion, tableCredentials, lastCheckpoint, commits);
     }
 
     public TableSnapshot loadSnapshot(
@@ -212,7 +213,7 @@ public class TransactionLogAccess
             Optional<Long> endVersion)
             throws IOException
     {
-        return loadSnapshot(session, tableHandle, tableCredentials, endVersion, readLastCheckpoint(fileSystemFactory.create(session, tableCredentials), tableHandle.getLocation()));
+        return loadSnapshot(session, tableHandle, tableCredentials, endVersion, readLastCheckpoint(fileSystemFactory.create(session, tableCredentials), tableHandle.getLocation()), Optional.empty());
     }
 
     public TableSnapshot loadSnapshot(
@@ -220,10 +221,11 @@ public class TransactionLogAccess
             DeltaLakeTableHandle tableHandle,
             Optional<DeltaLakeTableCredentials> tableCredentials,
             Optional<Long> endVersion,
-            Optional<LastCheckpoint> lastCheckpoint)
+            Optional<LastCheckpoint> lastCheckpoint,
+            Optional<TransactionLogCommits> commits)
             throws IOException
     {
-        return loadSnapshot(session, transactionLogReaderFactory.createReader(tableHandle, tableCredentials), tableHandle.getSchemaTableName(), tableHandle.getLocation(), endVersion, tableCredentials, lastCheckpoint);
+        return loadSnapshot(session, transactionLogReaderFactory.createReader(tableHandle, tableCredentials), tableHandle.getSchemaTableName(), tableHandle.getLocation(), endVersion, tableCredentials, lastCheckpoint, commits);
     }
 
     /**
@@ -244,7 +246,7 @@ public class TransactionLogAccess
             Optional<DeltaLakeTableCredentials> tableCredentials)
             throws IOException
     {
-        return loadSnapshot(session, transactionLogReader, table, tableLocation, endVersion, tableCredentials, readLastCheckpoint(fileSystemFactory.create(session, tableCredentials), tableLocation));
+        return loadSnapshot(session, transactionLogReader, table, tableLocation, endVersion, tableCredentials, readLastCheckpoint(fileSystemFactory.create(session, tableCredentials), tableLocation), Optional.empty());
     }
 
     public TableSnapshot loadSnapshot(
@@ -254,12 +256,13 @@ public class TransactionLogAccess
             String tableLocation,
             Optional<Long> endVersion,
             Optional<DeltaLakeTableCredentials> tableCredentials,
-            Optional<LastCheckpoint> lastCheckpoint)
+            Optional<LastCheckpoint> lastCheckpoint,
+            Optional<TransactionLogCommits> commits)
             throws IOException
     {
         TrinoFileSystem fileSystem = fileSystemFactory.create(session, tableCredentials);
         if (endVersion.isPresent()) {
-            return loadSnapshotForTimeTravel(session, transactionLogReader, fileSystem, table, tableLocation, endVersion.get(), lastCheckpoint);
+            return loadSnapshotForTimeTravel(session, transactionLogReader, fileSystem, table, tableLocation, endVersion.get(), lastCheckpoint, commits);
         }
 
         TableLocation cacheKey = new TableLocation(table, tableLocation);
@@ -278,7 +281,8 @@ public class TransactionLogAccess
                                 checkpointRowStatisticsWritingEnabled,
                                 domainCompactionThreshold,
                                 transactionLogMaxCachedFileSize,
-                                endVersion));
+                                endVersion,
+                                commits));
             }
             catch (UncheckedExecutionException | ExecutionException e) {
                 throwIfUnchecked(e.getCause());
@@ -286,7 +290,7 @@ public class TransactionLogAccess
             }
         }
         else {
-            Optional<TableSnapshot> updatedSnapshot = cachedSnapshot.getUpdatedSnapshot(session, transactionLogReader, fileSystem, Optional.empty(), lastCheckpoint);
+            Optional<TableSnapshot> updatedSnapshot = cachedSnapshot.getUpdatedSnapshot(session, transactionLogReader, fileSystem, Optional.empty(), lastCheckpoint, commits);
             if (updatedSnapshot.isPresent()) {
                 snapshot = updatedSnapshot.get();
                 tableSnapshots.asMap().replace(cacheKey, cachedSnapshot, snapshot);
@@ -298,7 +302,7 @@ public class TransactionLogAccess
         return snapshot;
     }
 
-    private TableSnapshot loadSnapshotForTimeTravel(ConnectorSession session, TransactionLogReader transactionLogReader, TrinoFileSystem fileSystem, SchemaTableName table, String tableLocation, long endVersion, Optional<LastCheckpoint> lastCheckpoint)
+    private TableSnapshot loadSnapshotForTimeTravel(ConnectorSession session, TransactionLogReader transactionLogReader, TrinoFileSystem fileSystem, SchemaTableName table, String tableLocation, long endVersion, Optional<LastCheckpoint> lastCheckpoint, Optional<TransactionLogCommits> commits)
             throws IOException
     {
         return TableSnapshot.load(
@@ -311,7 +315,8 @@ public class TransactionLogAccess
                 checkpointRowStatisticsWritingEnabled,
                 domainCompactionThreshold,
                 transactionLogMaxCachedFileSize,
-                Optional.of(endVersion));
+                Optional.of(endVersion),
+                commits);
     }
 
     private static Optional<LastCheckpoint> findCheckpoint(TrinoFileSystem fileSystem, String tableLocation, long endVersion, Optional<LastCheckpoint> lastCheckpoint)
