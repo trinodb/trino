@@ -98,6 +98,10 @@ public class OrderedWindowAccumulator
     @Override
     public void addInput(WindowIndex index, int startPosition, int endPosition)
     {
+        // an unchanged frame arrives as an empty range, which must not invalidate the sorted result
+        if (startPosition > endPosition) {
+            return;
+        }
         if (pagesIndexSorted) {
             pagesIndexSorted = false;
             // operate on delegate as of start
