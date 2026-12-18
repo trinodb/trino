@@ -267,7 +267,7 @@ public class TestStreamingAggregationOperator
                 memoryPool,
                 new TestingGcMonitor(),
                 executor,
-                scheduledExecutor,
+                DriverYieldScanner.NOOP,
                 scheduledExecutor,
                 DataSize.of(512, MEGABYTE),
                 new SpillSpaceTracker(DataSize.of(512, MEGABYTE)));

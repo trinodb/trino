@@ -41,7 +41,7 @@ public final class TestingOperatorContext
                 1,
                 taskContext,
                 executor,
-                scheduledExecutor,
+                DriverYieldScanner.NOOP,
                 scheduledExecutor,
                 pipelineMemoryContext,
                 false,
@@ -51,7 +51,7 @@ public final class TestingOperatorContext
         DriverContext driverContext = new DriverContext(
                 pipelineContext,
                 executor,
-                scheduledExecutor,
+                DriverYieldScanner.NOOP,
                 scheduledExecutor,
                 pipelineMemoryContext,
                 0L);
@@ -79,7 +79,7 @@ public final class TestingOperatorContext
                 1,
                 taskContext,
                 executor,
-                scheduledExecutor,
+                DriverYieldScanner.NOOP,
                 scheduledExecutor,
                 pipelineMemoryContext,
                 false,
@@ -89,7 +89,7 @@ public final class TestingOperatorContext
         DriverContext driverContext = new DriverContext(
                 pipelineContext,
                 executor,
-                scheduledExecutor,
+                DriverYieldScanner.NOOP,
                 scheduledExecutor,
                 pipelineMemoryContext,
                 0L);

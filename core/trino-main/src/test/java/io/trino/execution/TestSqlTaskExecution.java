@@ -39,6 +39,7 @@ import io.trino.memory.context.SimpleLocalMemoryContext;
 import io.trino.metadata.Split;
 import io.trino.operator.DriverContext;
 import io.trino.operator.DriverFactory;
+import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.SourceOperator;
 import io.trino.operator.SourceOperatorFactory;
@@ -95,7 +96,6 @@ public class TestSqlTaskExecution
             throws Exception
     {
         ScheduledExecutorService taskNotificationExecutor = newScheduledThreadPool(10, threadsNamed("task-notification-%s"));
-        ScheduledExecutorService driverYieldExecutor = newScheduledThreadPool(2, threadsNamed("driver-yield-%s"));
         ScheduledExecutorService driverTimeoutExecutor = newScheduledThreadPool(2, threadsNamed("driver-timeout-%s"));
         TaskExecutor taskExecutor = new TimeSharingTaskExecutor(5, 10, 3, 4, Ticker.systemTicker());
 
@@ -130,7 +130,7 @@ public class TestSqlTaskExecution
                             ImmutableList.of(testingScanOperatorFactory, taskOutputOperatorFactory),
                             OptionalInt.empty())),
                     ImmutableList.of(TABLE_SCAN_NODE_ID));
-            TaskContext taskContext = newTestingTaskContext(taskNotificationExecutor, driverYieldExecutor, driverTimeoutExecutor, taskStateMachine);
+            TaskContext taskContext = newTestingTaskContext(taskNotificationExecutor, driverTimeoutExecutor, taskStateMachine);
             SqlTaskExecution sqlTaskExecution = new SqlTaskExecution(
                     taskStateMachine,
                     taskContext,
@@ -194,12 +194,11 @@ public class TestSqlTaskExecution
         finally {
             taskExecutor.stop();
             taskNotificationExecutor.shutdownNow();
-            driverYieldExecutor.shutdown();
             driverTimeoutExecutor.shutdown();
         }
     }
 
-    private TaskContext newTestingTaskContext(ScheduledExecutorService taskNotificationExecutor, ScheduledExecutorService driverYieldExecutor, ScheduledExecutorService driverTimeoutExecutor, TaskStateMachine taskStateMachine)
+    private TaskContext newTestingTaskContext(ScheduledExecutorService taskNotificationExecutor, ScheduledExecutorService driverTimeoutExecutor, TaskStateMachine taskStateMachine)
     {
         QueryContext queryContext = new QueryContext(
                 new QueryId("queryid"),
@@ -207,7 +206,7 @@ public class TestSqlTaskExecution
                 new MemoryPool(DataSize.of(1, GIGABYTE)),
                 new TestingGcMonitor(),
                 taskNotificationExecutor,
-                driverYieldExecutor,
+                DriverYieldScanner.NOOP,
                 driverTimeoutExecutor,
                 DataSize.of(1, MEGABYTE),
                 new SpillSpaceTracker(DataSize.of(1, GIGABYTE)));

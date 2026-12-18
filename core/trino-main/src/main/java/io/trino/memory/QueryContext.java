@@ -25,6 +25,7 @@ import io.trino.execution.TaskStateMachine;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.MemoryReservationHandler;
 import io.trino.memory.context.MemoryTrackingContext;
+import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.TaskContext;
 import io.trino.spi.QueryId;
 import io.trino.spi.connector.ConnectorTableCredentials;
@@ -65,7 +66,7 @@ public class QueryContext
     private final QueryId queryId;
     private final GcMonitor gcMonitor;
     private final Executor notificationExecutor;
-    private final ScheduledExecutorService yieldExecutor;
+    private final DriverYieldScanner yieldScanner;
     private final ScheduledExecutorService timeoutExecutor;
     private final long maxSpill;
     private final SpillSpaceTracker spillSpaceTracker;
@@ -89,7 +90,7 @@ public class QueryContext
             MemoryPool memoryPool,
             GcMonitor gcMonitor,
             Executor notificationExecutor,
-            ScheduledExecutorService yieldExecutor,
+            DriverYieldScanner yieldScanner,
             ScheduledExecutorService timeoutExecutor,
             DataSize maxSpill,
             SpillSpaceTracker spillSpaceTracker)
@@ -100,7 +101,7 @@ public class QueryContext
                 GUARANTEED_MEMORY,
                 gcMonitor,
                 notificationExecutor,
-                yieldExecutor,
+                yieldScanner,
                 timeoutExecutor,
                 maxSpill,
                 spillSpaceTracker);
@@ -113,7 +114,7 @@ public class QueryContext
             long guaranteedMemory,
             GcMonitor gcMonitor,
             Executor notificationExecutor,
-            ScheduledExecutorService yieldExecutor,
+            DriverYieldScanner yieldScanner,
             ScheduledExecutorService timeoutExecutor,
             DataSize maxSpill,
             SpillSpaceTracker spillSpaceTracker)
@@ -123,7 +124,7 @@ public class QueryContext
         this.memoryPool = requireNonNull(memoryPool, "memoryPool is null");
         this.gcMonitor = requireNonNull(gcMonitor, "gcMonitor is null");
         this.notificationExecutor = requireNonNull(notificationExecutor, "notificationExecutor is null");
-        this.yieldExecutor = requireNonNull(yieldExecutor, "yieldExecutor is null");
+        this.yieldScanner = requireNonNull(yieldScanner, "yieldScanner is null");
         this.timeoutExecutor = requireNonNull(timeoutExecutor, "timeoutExecutor is null");
         this.maxSpill = maxSpill.toBytes();
         this.spillSpaceTracker = requireNonNull(spillSpaceTracker, "spillSpaceTracker is null");
@@ -267,7 +268,7 @@ public class QueryContext
                 tableCredentials,
                 gcMonitor,
                 notificationExecutor,
-                yieldExecutor,
+                yieldScanner,
                 timeoutExecutor,
                 session,
                 taskMemoryContext,

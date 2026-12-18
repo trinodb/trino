@@ -23,6 +23,7 @@ import io.trino.execution.TaskId;
 import io.trino.execution.TaskStateMachine;
 import io.trino.memory.MemoryPool;
 import io.trino.memory.QueryContext;
+import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.TaskContext;
 import io.trino.spi.QueryId;
 import io.trino.spi.connector.ConnectorTableCredentials;
@@ -160,7 +161,7 @@ public final class TestingTaskContext
                     0L,
                     GC_MONITOR,
                     notificationExecutor,
-                    scheduledExecutor,
+                    DriverYieldScanner.NOOP,
                     scheduledExecutor,
                     queryMaxSpillSize,
                     spillSpaceTracker);

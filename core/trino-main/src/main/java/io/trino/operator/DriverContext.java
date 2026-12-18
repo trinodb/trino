@@ -54,7 +54,6 @@ public class DriverContext
 {
     private final PipelineContext pipelineContext;
     private final Executor notificationExecutor;
-    private final ScheduledExecutorService yieldExecutor;
     private final ScheduledExecutorService timeoutExecutor;
 
     private final AtomicBoolean finished = new AtomicBoolean();
@@ -84,17 +83,16 @@ public class DriverContext
     public DriverContext(
             PipelineContext pipelineContext,
             Executor notificationExecutor,
-            ScheduledExecutorService yieldExecutor,
+            DriverYieldScanner yieldScanner,
             ScheduledExecutorService timeoutExecutor,
             MemoryTrackingContext driverMemoryContext,
             long splitWeight)
     {
         this.pipelineContext = requireNonNull(pipelineContext, "pipelineContext is null");
         this.notificationExecutor = requireNonNull(notificationExecutor, "notificationExecutor is null");
-        this.yieldExecutor = requireNonNull(yieldExecutor, "yieldExecutor is null");
         this.timeoutExecutor = requireNonNull(timeoutExecutor, "timeoutExecutor is null");
         this.driverMemoryContext = requireNonNull(driverMemoryContext, "driverMemoryContext is null");
-        this.yieldSignal = new DriverYieldSignal();
+        this.yieldSignal = new DriverYieldSignal(yieldScanner);
         this.splitWeight = splitWeight;
         checkArgument(splitWeight >= 0, "splitWeight must be >= 0, found: %s", splitWeight);
     }
@@ -444,11 +442,6 @@ public class DriverContext
         return operatorContexts.stream()
                 .map(operatorContext -> operatorContext.accept(visitor, context))
                 .collect(toList());
-    }
-
-    public ScheduledExecutorService getYieldExecutor()
-    {
-        return yieldExecutor;
     }
 
     public ScheduledExecutorService getTimeoutExecutor()
