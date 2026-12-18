@@ -14,7 +14,7 @@
 package io.trino.plugin.hive.metastore;
 
 import com.linkedin.coral.common.HiveMetastoreClient;
-import io.trino.hive.thrift.metastore.Database;
+import com.linkedin.coral.hive.metastore.api.Database;
 import io.trino.hive.thrift.metastore.FieldSchema;
 import io.trino.hive.thrift.metastore.SerDeInfo;
 import io.trino.hive.thrift.metastore.StorageDescriptor;
@@ -26,7 +26,6 @@ import java.util.List;
 import java.util.Optional;
 
 import static io.trino.metastore.PrincipalPrivileges.NO_PRIVILEGES;
-import static io.trino.plugin.hive.metastore.thrift.ThriftMetastoreUtil.toMetastoreApiDatabase;
 import static io.trino.plugin.hive.metastore.thrift.ThriftMetastoreUtil.toMetastoreApiTable;
 import static java.util.Objects.requireNonNull;
 
@@ -55,13 +54,13 @@ public class CoralSemiTransactionalHiveMSCAdapter
         return delegate.getAllDatabases();
     }
 
-    // returning null for missing entry is as per Coral's requirements
+    // Coral only needs the name of the database. Reading the database from the metastore requires access to the schema location.
     @Override
-    public com.linkedin.coral.hive.metastore.api.Database getDatabase(String dbName)
+    public Database getDatabase(String dbName)
     {
-        return delegate.getDatabase(dbName)
-                .map(database -> toHiveDatabase(toMetastoreApiDatabase(database)))
-                .orElse(null);
+        var result = new Database();
+        result.setName(dbName);
+        return result;
     }
 
     @Override
@@ -85,16 +84,6 @@ public class CoralSemiTransactionalHiveMSCAdapter
         return delegate.getTable(dbName, tableName)
                 .map(value -> toHiveTable(toMetastoreApiTable(value, NO_PRIVILEGES)))
                 .orElse(null);
-    }
-
-    private static com.linkedin.coral.hive.metastore.api.Database toHiveDatabase(Database database)
-    {
-        var result = new com.linkedin.coral.hive.metastore.api.Database();
-        result.setName(database.getName());
-        result.setDescription(database.getDescription());
-        result.setLocationUri(database.getLocationUri());
-        result.setParameters(database.getParameters());
-        return result;
     }
 
     private static com.linkedin.coral.hive.metastore.api.Table toHiveTable(Table table)
