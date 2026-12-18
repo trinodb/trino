@@ -38,6 +38,33 @@ public final class ReferenceCountMap
 {
     private static final int INSTANCE_SIZE = instanceSize(ReferenceCountMap.class);
 
+    int referenceCount(Object key)
+    {
+        return get(getHashCode(key));
+    }
+
+    int addAndGet(Object key, int delta)
+    {
+        long hashCode = getHashCode(key);
+        int updatedCount = addTo(hashCode, delta) + delta;
+        if (updatedCount == 0) {
+            remove(hashCode);
+        }
+        return updatedCount;
+    }
+
+    /**
+     * Returns true if removing up to {@code replacedKeys} keys before inserting at most
+     * as many replacement keys cannot trigger a shrink or grow rehash in
+     * {@link Long2IntOpenHashMap}. Callers must remove the old keys before inserting the
+     * replacements (which prevents growth), and the remaining size check mirrors fastutil's
+     * {@code size < maxFill / 4} shrink condition.
+     */
+    boolean canReplaceWithoutResizing(int replacedKeys)
+    {
+        return n <= minN || size - replacedKeys >= maxFill / 4;
+    }
+
     /**
      * Increments the reference count of an object by 1 and returns the updated reference count
      */
@@ -96,7 +123,9 @@ public final class ReferenceCountMap
             extraIdentity = (int) block.getRetainedSizeInBytes();
         }
         else if (key instanceof Slice slice) {
-            extraIdentity = (int) slice.getRetainedSize();
+            // All views into equally sized pages have the same retained size.
+            // A collision makes both views look shared and can prevent releasing both pages.
+            extraIdentity = (int) slice.getRetainedSize() ^ slice.byteArrayOffset();
         }
         else if (key.getClass().isArray()) {
             extraIdentity = getLength(key);
