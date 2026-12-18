@@ -461,7 +461,7 @@ public class TestDate
                 .binding("a", "'\n\t 2001-1-22 \t\n'"))
                 .matches("DATE '2001-01-22'");
 
-        // Note: update DomainTranslator.Visitor.createVarcharCastToDateComparisonExtractionResult whenever CAST behavior changes.
+        // Note: update VarcharToDatePreimage whenever CAST behavior changes.
         assertThat(assertions.expression("cast(a as date)")
                 .binding("a", "'2013-02-02'"))
                 .matches("DATE '2013-02-02'");
@@ -590,7 +590,7 @@ public class TestDate
                 .binding("a", "CHAR '\n\t 2001-1-22 \t\n'"))
                 .matches("DATE '2001-01-22'");
 
-        // Note: update DomainTranslator.Visitor.createVarcharCastToDateComparisonExtractionResult whenever CAST behavior changes.
+        // Note: update VarcharToDatePreimage whenever CAST behavior changes.
         assertThat(assertions.expression("cast(a as date)")
                 .binding("a", "CHAR '2013-02-02'"))
                 .matches("DATE '2013-02-02'");

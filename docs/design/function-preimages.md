@@ -326,7 +326,11 @@ The boolean configuration option `optimizer.function-preimages-enabled`, default
 select between function preimages and the legacy implementations: the per-function
 unwrap rules, the legacy domain extraction for casts, and the saturated-floor
 dynamic-filter coercion. The legacy implementations are retained as an operational
-fallback and for same-revision performance comparison.
+fallback and for same-revision performance comparison. They follow the same rule for
+failures: they do not remove, extract through, or project dynamic filters through an
+implicit coercion that can fail, and there is no legacy rule for `date_trunc`, which
+fails when truncation falls below the minimum of its type. Unlike function preimages,
+they do not relax this under `allow_unsafe_pushdown`.
 
 Only the selected implementation runs for a session; old and new comparison rules
 never both act on one session, including predicate pushdown through projections. The
@@ -335,11 +339,6 @@ Unsupported preimage cases keep their original expression or conservative residu
 and do not fall through to legacy rewriting. Session properties that change function
 or coercion semantics, such as the char/varchar coercion policy, remain inputs to
 eligibility in either implementation.
-
-With function preimages disabled, domain extraction bounds `CAST(varchar AS date)`
-ordering comparisons by year prefix, which is unsound for years of other lengths
-([#31809](https://github.com/trinodb/trino/issues/31809)); the providers do not
-reproduce that behavior.
 
 A provider decline is normal and produces no warning. Connectors remain responsible
 for matching remote comparison semantics or retaining the engine predicate, as

@@ -47,6 +47,7 @@ import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.optimizer.IrExpressionOptimizer;
 import io.trino.sql.planner.SymbolAllocator;
+import io.trino.type.CoercionFailures;
 import io.trino.type.TypeCoercion;
 
 import java.lang.invoke.MethodHandle;
@@ -90,6 +91,7 @@ import static io.trino.sql.ir.IrExpressions.bindIfNecessary;
 import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrExpressions.matchBetween;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
+import static io.trino.sql.ir.IrExpressions.mayFail;
 import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.IrUtils.and;
 import static io.trino.sql.ir.IrUtils.or;
@@ -203,12 +205,31 @@ public class UnwrapCastInComparison
             }
             // The unwrap logic expects the cast on the left. Try the flipped form when the cast is on the right,
             // but preserve the original comparison when it cannot be unwrapped.
-            if (comparison.right() instanceof Cast) {
+            if (comparison.right() instanceof Cast cast) {
                 return tryUnwrapCast(comparison.operator().flip(), comparison.right(), comparison.left())
+                        .filter(unwrapped -> keepsSourceFailures(unwrapped, cast.expression()))
                         .orElse(expression);
             }
-            return tryUnwrapCast(comparison.operator(), comparison.left(), comparison.right())
-                    .orElse(expression);
+            if (comparison.left() instanceof Cast cast) {
+                return tryUnwrapCast(comparison.operator(), comparison.left(), comparison.right())
+                        .filter(unwrapped -> keepsSourceFailures(unwrapped, cast.expression()))
+                        .orElse(expression);
+            }
+            return expression;
+        }
+
+        /// Whether `unwrapped` still evaluates `source` wherever `source` may fail. A rewrite can reduce the
+        /// comparison to a constant, or to a test of whether `source` is null, when no value of `source` can satisfy
+        /// it. That is valid only if `source` cannot fail: a failure of `source` decides the comparison, so it must
+        /// be raised.
+        private boolean keepsSourceFailures(Expression unwrapped, Expression source)
+        {
+            if (!mayFail(plannerContext, getCharVarcharCoercion(session), source)) {
+                return true;
+            }
+            return !(unwrapped instanceof Constant)
+                    && !unwrapped.equals(falseIfNotNull(source))
+                    && !unwrapped.equals(trueIfNotNull(source));
         }
 
         @Override
@@ -273,7 +294,7 @@ public class UnwrapCastInComparison
             }
             verify(!rebuildsIn || disjuncts.size() == equalityValues.size(), "Every kept item should have an equality value");
             if (disjuncts.isEmpty()) {
-                return Optional.of(falseIfNotNull(source));
+                return Optional.of(falseIfNotNull(source)).filter(unwrapped -> keepsSourceFailures(unwrapped, source));
             }
             if (rebuildsIn && equalityValues.size() > 1) {
                 // Every item unwrapped to an equality, so keep the IN.
@@ -312,12 +333,12 @@ public class UnwrapCastInComparison
             // Unwrapping can collapse a bound to a constant truth value when the literal falls outside the source
             // type range: a never-satisfied bound empties the range, an always-satisfied bound drops out.
             if (isNeverSatisfied(low, source) || isNeverSatisfied(high, source)) {
-                return Optional.of(falseIfNotNull(source));
+                return Optional.of(falseIfNotNull(source)).filter(unwrapped -> keepsSourceFailures(unwrapped, source));
             }
             boolean lowAlwaysHolds = trueIfNotNull(source).equals(low);
             boolean highAlwaysHolds = trueIfNotNull(source).equals(high);
             if (lowAlwaysHolds && highAlwaysHolds) {
-                return Optional.of(trueIfNotNull(source));
+                return Optional.of(trueIfNotNull(source)).filter(unwrapped -> keepsSourceFailures(unwrapped, source));
             }
             if (lowAlwaysHolds) {
                 return Optional.of(high);
@@ -431,8 +452,14 @@ public class UnwrapCastInComparison
             Type sourceType = cast.expression().type();
             Type targetType = originalRight.type();
 
+            // A cast from a timestamp to a date succeeds on every timestamp, so it is not a coercion that may fail
             if (sourceType instanceof TimestampType timestampType && targetType == DATE) {
                 return unwrapTimestampToDateCast(timestampType, operator, cast.expression(), (long) rightValue);
+            }
+
+            // A coercion that fails on some input decides the comparison there, so it cannot be removed
+            if (CoercionFailures.mayFail(sourceType, targetType)) {
+                return Optional.empty();
             }
 
             if (targetType instanceof TimestampWithTimeZoneType timestampWithTimeZoneType) {
@@ -696,8 +723,16 @@ public class UnwrapCastInComparison
                 throw new TrinoException(GENERIC_INTERNAL_ERROR, e);
             }
 
-            Expression dateTimestamp = new Constant(sourceType, coerce(date, targetToSource));
-            Expression nextDateTimestamp = new Constant(sourceType, coerce(date + 1, targetToSource));
+            // A date beyond the range of the timestamp has no bound in it, so the comparison is left unchanged
+            Expression dateTimestamp;
+            Expression nextDateTimestamp;
+            try {
+                dateTimestamp = new Constant(sourceType, coerce(date, targetToSource));
+                nextDateTimestamp = new Constant(sourceType, coerce(date + 1, targetToSource));
+            }
+            catch (TrinoException e) {
+                return Optional.empty();
+            }
 
             return switch (operator) {
                 case EQUAL -> Optional.of(bindSourceIfNecessary(timestampExpression, operand ->

@@ -14,7 +14,6 @@
 package io.trino.sql.planner.iterative.rule;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.type.Type;
@@ -23,7 +22,6 @@ import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
-import io.trino.sql.planner.assertions.BasePlanTest;
 import io.trino.type.DateTimes;
 import io.trino.util.DateTimeUtils;
 import org.junit.jupiter.api.Test;
@@ -32,7 +30,6 @@ import java.util.List;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SessionTestUtils.TEST_SESSION;
-import static io.trino.SystemSessionProperties.FUNCTION_PREIMAGES_ENABLED;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.TimestampType.createTimestampType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
@@ -49,15 +46,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 /// `date_trunc` fails when the start of the unit falls below the minimum of its type, so a
 /// comparison over it keeps the function unless the unit cannot fail. Domain extraction still
 /// prunes through the function; see `TestComparisonPreimages`.
-public class TestUnwrapDateTruncInComparison
-        extends BasePlanTest
+public class TestUnwrapFunctionInComparisonWithDateTrunc
 {
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
-
-    public TestUnwrapDateTruncInComparison()
-    {
-        super(ImmutableMap.of(FUNCTION_PREIMAGES_ENABLED, "true"));
-    }
 
     @Test
     public void testDateDayIsRemoved()

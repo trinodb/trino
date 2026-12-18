@@ -34,7 +34,6 @@ public class TestFunctionPreimageSelection
         List<ExpressionRewriteRuleSet> legacy = List.of(
                 new UnwrapCastInComparison(plannerContext),
                 new UnwrapYearInComparison(plannerContext),
-                new UnwrapDateTruncInComparison(plannerContext),
                 new UnwrapAtTimeZoneInComparison(plannerContext));
         Session defaultSession = testSessionBuilder().build();
         assertThat(isFunctionPreimagesEnabled(defaultSession)).isTrue();

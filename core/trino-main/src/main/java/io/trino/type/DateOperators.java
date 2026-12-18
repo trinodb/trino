@@ -61,7 +61,7 @@ public final class DateOperators
     @SqlType(StandardTypes.DATE)
     public static long castFromVarchar(@SqlType("varchar(x)") Slice value)
     {
-        // Note: update VarcharToDatePreimage and DomainTranslator.Visitor.createVarcharCastToDateComparisonExtractionResult whenever CAST behavior changes.
+        // Note: update VarcharToDatePreimage whenever CAST behavior changes.
 
         try {
             return parseDate(trim(value));

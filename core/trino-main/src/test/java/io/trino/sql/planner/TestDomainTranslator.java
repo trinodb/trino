@@ -102,6 +102,7 @@ import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
+import static io.trino.sql.ir.IrExpressions.ifExpression;
 import static io.trino.sql.ir.IrUtils.and;
 import static io.trino.sql.ir.IrUtils.or;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
@@ -278,6 +279,18 @@ public class TestDomainTranslator
 
         Expression notLet = not(let);
         assertPredicateTranslates(notLet, TupleDomain.all(), notLet);
+
+        // The Let evaluates its value on every row, but inlining places the cast in a branch that is not taken when
+        // c_boolean is false, so the remainder must be the original Let, which raises the failure of the cast
+        Expression fallibleLet = new Let(
+                new Symbol(DATE, "x"),
+                cast(C_VARCHAR, DATE),
+                and(
+                        equal(C_BIGINT, bigintLiteral(1L)),
+                        ifExpression(C_BOOLEAN.toSymbolReference(), equal(new Reference(DATE, "x"), new Constant(DATE, DATE_VALUE)), TRUE)));
+        for (Session session : ImmutableList.of(TEST_SESSION, LEGACY_PREIMAGES_SESSION)) {
+            assertPredicateTranslates(session, fallibleLet, tupleDomain(C_BIGINT, Domain.singleValue(BIGINT, 1L)), fallibleLet);
+        }
     }
 
     @Test
@@ -1191,137 +1204,13 @@ public class TestDomainTranslator
     @Test
     public void testLegacyPredicateWithVarcharCastToDate()
     {
-        // =
-        assertPredicateDerives(
-                LEGACY_PREIMAGES_SESSION,
-                equal(cast(C_VARCHAR, DATE), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2005-9-10")))),
-                tupleDomain(C_VARCHAR, Domain.create(ValueSet.ofRanges(
-                                Range.lessThan(VARCHAR, utf8Slice("1")),
-                                Range.range(VARCHAR, utf8Slice("2005-09-10"), true, utf8Slice("2005-09-11"), false),
-                                Range.range(VARCHAR, utf8Slice("2005-9-10"), true, utf8Slice("2005-9-11"), false),
-                                Range.greaterThan(VARCHAR, utf8Slice("9"))),
-                        false)));
-        // = with day ending with 9
-        assertPredicateDerives(
-                LEGACY_PREIMAGES_SESSION,
-                equal(cast(C_VARCHAR, DATE), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2005-09-09")))),
-                tupleDomain(C_VARCHAR, Domain.create(ValueSet.ofRanges(
-                                Range.lessThan(VARCHAR, utf8Slice("1")),
-                                Range.range(VARCHAR, utf8Slice("2005-09-09"), true, utf8Slice("2005-09-0:"), false),
-                                Range.range(VARCHAR, utf8Slice("2005-09-9"), true, utf8Slice("2005-09-:"), false),
-                                Range.range(VARCHAR, utf8Slice("2005-9-09"), true, utf8Slice("2005-9-0:"), false),
-                                Range.range(VARCHAR, utf8Slice("2005-9-9"), true, utf8Slice("2005-9-:"), false),
-                                Range.greaterThan(VARCHAR, utf8Slice("9"))),
-                        false)));
-        assertPredicateDerives(
-                LEGACY_PREIMAGES_SESSION,
-                equal(cast(C_VARCHAR, DATE), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2005-09-19")))),
-                tupleDomain(C_VARCHAR, Domain.create(ValueSet.ofRanges(
-                                Range.lessThan(VARCHAR, utf8Slice("1")),
-                                Range.range(VARCHAR, utf8Slice("2005-09-19"), true, utf8Slice("2005-09-1:"), false),
-                                Range.range(VARCHAR, utf8Slice("2005-9-19"), true, utf8Slice("2005-9-1:"), false),
-                                Range.greaterThan(VARCHAR, utf8Slice("9"))),
-                        false)));
-
-        // IDENTICAL, same as = because the value is not null
-        assertPredicateDerives(
-                LEGACY_PREIMAGES_SESSION,
-                comparison(IDENTICAL, cast(C_VARCHAR, DATE), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2005-9-10")))),
-                tupleDomain(C_VARCHAR, Domain.create(ValueSet.ofRanges(
-                                Range.lessThan(VARCHAR, utf8Slice("1")),
-                                Range.range(VARCHAR, utf8Slice("2005-09-10"), true, utf8Slice("2005-09-11"), false),
-                                Range.range(VARCHAR, utf8Slice("2005-9-10"), true, utf8Slice("2005-9-11"), false),
-                                Range.greaterThan(VARCHAR, utf8Slice("9"))),
-                        false)));
-
-        // !=
-        assertPredicateDerives(
-                LEGACY_PREIMAGES_SESSION,
-                notEqual(cast(C_VARCHAR, DATE), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2005-9-10")))),
-                tupleDomain(C_VARCHAR, Domain.create(ValueSet.ofRanges(
-                                Range.lessThan(VARCHAR, utf8Slice("2005-09-10")),
-                                Range.range(VARCHAR, utf8Slice("2005-09-11"), true, utf8Slice("2005-9-10"), false),
-                                Range.greaterThanOrEqual(VARCHAR, utf8Slice("2005-9-11"))),
-                        false)));
-
-        // != with single-digit day
-        assertUnsupportedPredicate(
-                LEGACY_PREIMAGES_SESSION,
-                notEqual(cast(C_VARCHAR, DATE), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2005-9-2")))));
-        // != with day ending with 9
-        assertUnsupportedPredicate(
-                LEGACY_PREIMAGES_SESSION,
-                notEqual(cast(C_VARCHAR, DATE), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2005-09-09")))));
-        assertPredicateDerives(
-                LEGACY_PREIMAGES_SESSION,
-                notEqual(cast(C_VARCHAR, DATE), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2005-09-19")))),
-                tupleDomain(C_VARCHAR, Domain.create(ValueSet.ofRanges(
-                                Range.lessThan(VARCHAR, utf8Slice("2005-09-19")),
-                                Range.range(VARCHAR, utf8Slice("2005-09-1:"), true, utf8Slice("2005-9-19"), false),
-                                Range.greaterThanOrEqual(VARCHAR, utf8Slice("2005-9-1:"))),
-                        false)));
-
-        // <
-        assertPredicateDerives(
-                LEGACY_PREIMAGES_SESSION,
-                lessThan(cast(C_VARCHAR, DATE), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2005-9-10")))),
-                tupleDomain(C_VARCHAR, Domain.create(ValueSet.ofRanges(
-                                Range.lessThan(VARCHAR, utf8Slice("2006")),
-                                Range.greaterThan(VARCHAR, utf8Slice("9"))),
-                        false)));
-
-        // >
-        assertPredicateDerives(
-                LEGACY_PREIMAGES_SESSION,
-                greaterThan(cast(C_VARCHAR, DATE), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2005-9-10")))),
-                tupleDomain(C_VARCHAR, Domain.create(ValueSet.ofRanges(
-                                Range.lessThan(VARCHAR, utf8Slice("1")),
-                                Range.greaterThan(VARCHAR, utf8Slice("2004"))),
-                        false)));
-
-        // Regression test for https://github.com/trinodb/trino/issues/14954
-        assertPredicateTranslates(
-                LEGACY_PREIMAGES_SESSION,
-                greaterThan(new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2001-01-31"))), cast(C_VARCHAR, DATE)),
-                tupleDomain(
-                        C_VARCHAR,
-                        Domain.create(ValueSet.ofRanges(
-                                        Range.lessThan(VARCHAR, utf8Slice("2002")),
-                                        Range.greaterThan(VARCHAR, utf8Slice("9"))),
-                                false)),
-                greaterThan(new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2001-01-31"))), cast(C_VARCHAR, DATE)));
-
-        // BETWEEN
-        assertPredicateTranslates(
-                LEGACY_PREIMAGES_SESSION,
-                between(cast(C_VARCHAR, DATE), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2001-01-31"))), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2005-09-10")))),
-                tupleDomain(C_VARCHAR, Domain.create(ValueSet.ofRanges(
-                                Range.lessThan(VARCHAR, utf8Slice("1")),
-                                Range.range(VARCHAR, utf8Slice("2000"), false, utf8Slice("2006"), false),
-                                Range.greaterThan(VARCHAR, utf8Slice("9"))),
-                        false)),
-                and(
-                        greaterThanOrEqual(cast(C_VARCHAR, DATE), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2001-01-31")))),
-                        lessThanOrEqual(cast(C_VARCHAR, DATE), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2005-09-10"))))));
-
-        // Regression test for https://github.com/trinodb/trino/issues/14954
-        assertPredicateTranslates(
-                LEGACY_PREIMAGES_SESSION,
-                between(new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2001-01-31"))), cast(C_VARCHAR, DATE), cast(C_VARCHAR_1, DATE)),
-                tupleDomain(
-                        C_VARCHAR,
-                        Domain.create(ValueSet.ofRanges(
-                                        Range.lessThan(VARCHAR, utf8Slice("2002")),
-                                        Range.greaterThan(VARCHAR, utf8Slice("9"))),
-                                false),
-                        C_VARCHAR_1,
-                        Domain.create(ValueSet.ofRanges(
-                                        Range.lessThan(VARCHAR, utf8Slice("1")),
-                                        Range.greaterThan(VARCHAR, utf8Slice("2000"))),
-                                false)),
-                and(
-                        greaterThanOrEqual(new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2001-01-31"))), cast(C_VARCHAR, DATE)),
-                        lessThanOrEqual(new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2001-01-31"))), cast(C_VARCHAR_1, DATE))));
+        // Strings that are not dates make the cast fail, so the legacy extraction does not translate these either
+        long date = (long) DateTimeUtils.parseDate(utf8Slice("2005-9-10"));
+        assertUnsupportedPredicate(LEGACY_PREIMAGES_SESSION, equal(cast(C_VARCHAR, DATE), new Constant(DATE, date)));
+        assertUnsupportedPredicate(LEGACY_PREIMAGES_SESSION, comparison(IDENTICAL, cast(C_VARCHAR, DATE), new Constant(DATE, date)));
+        assertUnsupportedPredicate(LEGACY_PREIMAGES_SESSION, notEqual(cast(C_VARCHAR, DATE), new Constant(DATE, date)));
+        assertUnsupportedPredicate(LEGACY_PREIMAGES_SESSION, lessThan(cast(C_VARCHAR, DATE), new Constant(DATE, date)));
+        assertUnsupportedPredicate(LEGACY_PREIMAGES_SESSION, greaterThan(cast(C_VARCHAR, DATE), new Constant(DATE, date)));
     }
 
     @Test
@@ -2391,6 +2280,18 @@ public class TestDomainTranslator
     }
 
     @Test
+    public void testFailingNestedCast()
+    {
+        // No integer is 2147483648, so the comparison alone would extract an empty domain. The inner cast fails on
+        // some strings, which decides the comparison, so no domain may prune them.
+        Expression nested = cast(cast(C_VARCHAR.toSymbolReference(), INTEGER), BIGINT);
+        for (Session session : ImmutableList.of(TEST_SESSION, LEGACY_PREIMAGES_SESSION)) {
+            assertUnsupportedPredicate(session, comparison(IDENTICAL, nested, bigintLiteral(2147483648L)));
+            assertUnsupportedPredicate(session, equal(nested, bigintLiteral(2147483648L)));
+        }
+    }
+
+    @Test
     public void testAtTimeZoneComparison()
     {
         long low = packDateTimeWithZone(TIMESTAMP_VALUE, UTC_KEY);
@@ -2398,33 +2299,38 @@ public class TestDomainTranslator
         Constant lowLiteral = new Constant(TIMESTAMP_TZ_MILLIS, low);
         Constant highLiteral = new Constant(TIMESTAMP_TZ_MILLIS, high);
 
-        Expression atTimeZone = atTimeZone(C_TIMESTAMP_TZ.toSymbolReference(), C_VARCHAR.toSymbolReference());
+        Expression atTimeZone = atTimeZone(C_TIMESTAMP_TZ.toSymbolReference(), stringLiteral("America/Los_Angeles"));
 
-        // the instant-based range is pushable; the original predicate is kept as remainder to
-        // preserve the zone argument's null and invalid-zone behavior
+        // With a valid constant zone, the legacy extraction pushes the instant-based range and keeps the original
+        // predicate as remainder. Function preimages remove the call instead, since it cannot fail.
         assertPredicateTranslates(
+                LEGACY_PREIMAGES_SESSION,
                 greaterThan(atTimeZone, lowLiteral),
                 tupleDomain(C_TIMESTAMP_TZ, Domain.create(ValueSet.ofRanges(Range.greaterThan(TIMESTAMP_TZ_MILLIS, low)), false)),
                 greaterThan(atTimeZone, lowLiteral));
 
         assertPredicateTranslates(
+                LEGACY_PREIMAGES_SESSION,
                 equal(atTimeZone, lowLiteral),
                 tupleDomain(C_TIMESTAMP_TZ, Domain.create(ValueSet.ofRanges(Range.equal(TIMESTAMP_TZ_MILLIS, low)), false)),
                 equal(atTimeZone, lowLiteral));
 
         assertPredicateTranslates(
+                LEGACY_PREIMAGES_SESSION,
                 notEqual(atTimeZone, lowLiteral),
                 tupleDomain(C_TIMESTAMP_TZ, Domain.create(ValueSet.ofRanges(Range.lessThan(TIMESTAMP_TZ_MILLIS, low), Range.greaterThan(TIMESTAMP_TZ_MILLIS, low)), false)),
                 notEqual(atTimeZone, lowLiteral));
 
         // constant on the left is normalized
         assertPredicateTranslates(
+                LEGACY_PREIMAGES_SESSION,
                 lessThan(lowLiteral, atTimeZone),
                 tupleDomain(C_TIMESTAMP_TZ, Domain.create(ValueSet.ofRanges(Range.greaterThan(TIMESTAMP_TZ_MILLIS, low)), false)),
                 lessThan(lowLiteral, atTimeZone));
 
         // conjuncts intersect into a range over the underlying column
         assertPredicateTranslates(
+                LEGACY_PREIMAGES_SESSION,
                 and(greaterThanOrEqual(atTimeZone, lowLiteral), lessThanOrEqual(atTimeZone, highLiteral)),
                 tupleDomain(C_TIMESTAMP_TZ, Domain.create(ValueSet.ofRanges(Range.range(TIMESTAMP_TZ_MILLIS, low, true, high, true)), false)),
                 and(greaterThanOrEqual(atTimeZone, lowLiteral), lessThanOrEqual(atTimeZone, highLiteral)));
@@ -2432,31 +2338,53 @@ public class TestDomainTranslator
         // nested at_timezone calls unwrap down to the underlying column
         Expression nested = atTimeZone(atTimeZone, stringLiteral("UTC"));
         assertPredicateTranslates(
+                LEGACY_PREIMAGES_SESSION,
                 greaterThan(nested, lowLiteral),
                 tupleDomain(C_TIMESTAMP_TZ, Domain.create(ValueSet.ofRanges(Range.greaterThan(TIMESTAMP_TZ_MILLIS, low)), false)),
                 greaterThan(nested, lowLiteral));
 
         // complement and null-constant comparisons are not translated
-        assertUnsupportedPredicate(not(greaterThan(atTimeZone, lowLiteral)));
-        assertUnsupportedPredicate(equal(atTimeZone, new Constant(TIMESTAMP_TZ_MILLIS, null)));
+        assertUnsupportedPredicate(LEGACY_PREIMAGES_SESSION, not(greaterThan(atTimeZone, lowLiteral)));
+        assertUnsupportedPredicate(LEGACY_PREIMAGES_SESSION, equal(atTimeZone, new Constant(TIMESTAMP_TZ_MILLIS, null)));
 
         // the null-safe comparisons that motivate those guards: for a row with the matching instant
         // and a null zone, at_timezone(ts, zone) is null, so both predicates select the row, while
         // a domain on the column alone would prune it
-        assertUnsupportedPredicate(comparison(IDENTICAL, atTimeZone, nullLiteral(TIMESTAMP_TZ_MILLIS)));
-        assertUnsupportedPredicate(not(comparison(IDENTICAL, atTimeZone, lowLiteral)));
+        Expression columnZone = atTimeZone(C_TIMESTAMP_TZ.toSymbolReference(), C_VARCHAR.toSymbolReference());
+        assertUnsupportedPredicate(LEGACY_PREIMAGES_SESSION, comparison(IDENTICAL, columnZone, nullLiteral(TIMESTAMP_TZ_MILLIS)));
+        assertUnsupportedPredicate(LEGACY_PREIMAGES_SESSION, not(comparison(IDENTICAL, columnZone, lowLiteral)));
 
-        // the interval-offset overload derives the same range, with a constant or non-constant offset
-        Expression constantOffset = atTimeZone(C_TIMESTAMP_TZ.toSymbolReference(), new Constant(INTERVAL_DAY_TIME, 3_600_000L));
+        // the interval-offset overload derives the same range for a valid constant offset, here one hour in microseconds
+        Expression constantOffset = atTimeZone(C_TIMESTAMP_TZ.toSymbolReference(), new Constant(INTERVAL_DAY_TIME, 3_600_000_000L));
         assertPredicateTranslates(
+                LEGACY_PREIMAGES_SESSION,
                 greaterThan(constantOffset, lowLiteral),
                 tupleDomain(C_TIMESTAMP_TZ, Domain.create(ValueSet.ofRanges(Range.greaterThan(TIMESTAMP_TZ_MILLIS, low)), false)),
                 greaterThan(constantOffset, lowLiteral));
-        Expression columnOffset = atTimeZone(C_TIMESTAMP_TZ.toSymbolReference(), C_INTERVAL_DAY_TIME.toSymbolReference());
-        assertPredicateTranslates(
-                greaterThan(columnOffset, lowLiteral),
-                tupleDomain(C_TIMESTAMP_TZ, Domain.create(ValueSet.ofRanges(Range.greaterThan(TIMESTAMP_TZ_MILLIS, low)), false)),
-                greaterThan(columnOffset, lowLiteral));
+    }
+
+    @Test
+    public void testAtTimeZoneWithFailingZone()
+    {
+        // at_timezone fails on an invalid zone, which decides the comparison, so a domain on the timestamp alone must
+        // not prune the row. A zone that is not a constant may be invalid on some rows.
+        Constant literal = new Constant(TIMESTAMP_TZ_MILLIS, packDateTimeWithZone(TIMESTAMP_VALUE, UTC_KEY));
+        List<Expression> failingZones = ImmutableList.of(
+                atTimeZone(C_TIMESTAMP_TZ.toSymbolReference(), C_VARCHAR.toSymbolReference()),
+                atTimeZone(C_TIMESTAMP_TZ.toSymbolReference(), stringLiteral("bad-zone")),
+                atTimeZone(C_TIMESTAMP_TZ.toSymbolReference(), C_INTERVAL_DAY_TIME.toSymbolReference()),
+                // an offset, in microseconds, beyond the range of zone offsets or with seconds
+                atTimeZone(C_TIMESTAMP_TZ.toSymbolReference(), new Constant(INTERVAL_DAY_TIME, 25 * 3_600_000_000L)),
+                atTimeZone(C_TIMESTAMP_TZ.toSymbolReference(), new Constant(INTERVAL_DAY_TIME, 1_000_000L)),
+                // every zone of nested calls must be valid
+                atTimeZone(atTimeZone(C_TIMESTAMP_TZ.toSymbolReference(), stringLiteral("bad-zone")), stringLiteral("UTC")),
+                atTimeZone(atTimeZone(C_TIMESTAMP_TZ.toSymbolReference(), stringLiteral("UTC")), C_VARCHAR.toSymbolReference()));
+        for (Session session : ImmutableList.of(TEST_SESSION, LEGACY_PREIMAGES_SESSION)) {
+            for (Expression atTimeZone : failingZones) {
+                assertUnsupportedPredicate(session, equal(atTimeZone, literal));
+                assertUnsupportedPredicate(session, greaterThan(atTimeZone, literal));
+            }
+        }
     }
 
     private Expression atTimeZone(Expression timestamp, Expression zone)

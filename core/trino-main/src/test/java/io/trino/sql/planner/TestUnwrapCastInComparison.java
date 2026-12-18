@@ -40,6 +40,7 @@ import io.trino.type.DateTimes;
 import io.trino.util.DateTimeUtils;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDate;
 import java.util.List;
 import java.util.stream.IntStream;
 
@@ -846,6 +847,15 @@ public class TestUnwrapCastInComparison
 
         // cast on the right
         testUnwrap("timestamp(3)", "DATE '1981-06-22' = CAST(a AS DATE)", new Logical(AND, ImmutableList.of(comparison(GREATER_THAN_OR_EQUAL, new Reference(createTimestampType(3), "a"), new Constant(createTimestampType(3), DateTimes.parseTimestamp(3, "1981-06-22 00:00:00.000"))), comparison(LESS_THAN, new Reference(createTimestampType(3), "a"), new Constant(createTimestampType(3), DateTimes.parseTimestamp(3, "1981-06-23 00:00:00.000"))))));
+
+        // The cast succeeds on every timestamp, so the legacy rules unwrap it too
+        Session legacyUnwrap = Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty(FUNCTION_PREIMAGES_ENABLED, "false")
+                .build();
+        testUnwrap(legacyUnwrap, "timestamp(3)", "CAST(a AS DATE) = DATE '1981-06-22'", new Logical(AND, ImmutableList.of(comparison(GREATER_THAN_OR_EQUAL, new Reference(createTimestampType(3), "a"), new Constant(createTimestampType(3), DateTimes.parseTimestamp(3, "1981-06-22 00:00:00.000"))), comparison(LESS_THAN, new Reference(createTimestampType(3), "a"), new Constant(createTimestampType(3), DateTimes.parseTimestamp(3, "1981-06-23 00:00:00.000"))))));
+        testUnwrap(legacyUnwrap, "timestamp(6)", "CAST(a AS DATE) < DATE '1981-06-22'", comparison(LESS_THAN, new Reference(createTimestampType(6), "a"), new Constant(createTimestampType(6), DateTimes.parseTimestamp(6, "1981-06-22 00:00:00.000000"))));
+        // a date beyond the range of the timestamp has no bound in it, so the comparison is kept
+        testUnwrap(legacyUnwrap, "timestamp(6)", "CAST(a AS DATE) = DATE '1000000-01-01'", comparison(EQUAL, new Cast(new Reference(createTimestampType(6), "a"), DATE), new Constant(DATE, (long) LocalDate.of(1000000, 1, 1).toEpochDay())));
     }
 
     @Test
