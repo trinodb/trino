@@ -15,6 +15,7 @@ package io.trino.plugin.cassandra.tls;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.io.Resources;
+import org.testcontainers.containers.ContainerLaunchException;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.wait.strategy.Wait;
@@ -37,9 +38,11 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static com.google.common.base.Throwables.getCausalChain;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
@@ -61,6 +64,10 @@ final class TestingCassandraTlsCluster
     private static final String KEYSTORE_PASSWORD = "cassandra";
     private static final String SEED_ALIAS = "cassandra-tls-1";
     private static final Pattern PRIVATE_KEY = Pattern.compile("-----BEGIN PRIVATE KEY-----(.*?)-----END PRIVATE KEY-----", Pattern.DOTALL);
+    // The ephemeral port range starts at 32768 on Linux and at 49152 on macOS
+    private static final int MIN_PORT = 20000;
+    private static final int MAX_PORT = 32767;
+    private static final int START_ATTEMPTS = 3;
 
     private final Network network = Network.newNetwork();
     private final List<Path> directories = new ArrayList<>();
@@ -68,22 +75,37 @@ final class TestingCassandraTlsCluster
     private final List<Integer> ports;
 
     /// @param nodeCertificates the certificate of every node, as names of the PEM files in the `cassandra-tls` test resources
-    TestingCassandraTlsCluster(List<String> nodeCertificates)
+    static TestingCassandraTlsCluster create(List<String> nodeCertificates)
             throws Exception
     {
-        this(nodeCertificates, Optional.empty());
+        return create(nodeCertificates, Optional.empty());
     }
 
     /// @param nodeCertificates the certificate of every node, as names of the PEM files in the `cassandra-tls` test resources
     /// @param trustedClientCertificate the only certificate the nodes accept from a client. When present, the nodes require a client certificate.
-    TestingCassandraTlsCluster(List<String> nodeCertificates, Optional<String> trustedClientCertificate)
+    static TestingCassandraTlsCluster create(List<String> nodeCertificates, Optional<String> trustedClientCertificate)
+            throws Exception
+    {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return new TestingCassandraTlsCluster(nodeCertificates, trustedClientCertificate);
+            }
+            catch (ContainerLaunchException e) {
+                if (attempt == START_ATTEMPTS || !isPortTaken(e)) {
+                    throw e;
+                }
+            }
+        }
+    }
+
+    private TestingCassandraTlsCluster(List<String> nodeCertificates, Optional<String> trustedClientCertificate)
             throws Exception
     {
         List<GenericContainer<?>> nodes = new ArrayList<>();
         ImmutableList.Builder<Integer> ports = ImmutableList.builder();
         try {
             for (int index = 0; index < nodeCertificates.size(); index++) {
-                int port = findFreePort();
+                int port = findMaybeFreePort();
                 GenericContainer<?> node = createNode(index, port, nodeCertificates.get(index), trustedClientCertificate);
                 nodes.add(node);
                 ports.add(port);
@@ -218,12 +240,29 @@ final class TestingCassandraTlsCluster
         throw new IllegalStateException("Cassandra nodes did not join the cluster: " + status);
     }
 
-    private static int findFreePort()
-            throws IOException
+    /// Finds a port below the ephemeral port range which is free at the moment.
+    ///
+    /// This is inherently unreliable: nothing reserves the port, so it can be taken by the time it is used.
+    /// The port is not from the ephemeral port range, as Docker publishes the ports of other containers on ports from that range.
+    private static int findMaybeFreePort()
     {
-        try (ServerSocket socket = new ServerSocket(0)) {
-            return socket.getLocalPort();
+        for (int attempt = 0; attempt < 100; attempt++) {
+            int port = ThreadLocalRandom.current().nextInt(MIN_PORT, MAX_PORT + 1);
+            try (ServerSocket _ = new ServerSocket(port)) {
+                return port;
+            }
+            catch (IOException _) {
+                // The port is in use
+            }
         }
+        throw new IllegalStateException("No free port between %s and %s".formatted(MIN_PORT, MAX_PORT));
+    }
+
+    private static boolean isPortTaken(Throwable failure)
+    {
+        return getCausalChain(failure).stream()
+                .map(Throwable::getMessage)
+                .anyMatch(message -> message != null && (message.contains("port is already allocated") || message.contains("address already in use")));
     }
 
     /// The native protocol port of the node, which is the same in the cluster and on the host.
