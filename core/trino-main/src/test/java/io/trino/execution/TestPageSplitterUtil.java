@@ -15,7 +15,15 @@ package io.trino.execution;
 
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slice;
+import io.airlift.units.DataSize;
+import io.trino.execution.buffer.ArbitraryOutputBuffer;
+import io.trino.execution.buffer.OutputBufferStateMachine;
+import io.trino.execution.buffer.PageSerializer;
+import io.trino.memory.context.LocalMemoryContext;
+import io.trino.memory.context.SimpleLocalMemoryContext;
+import io.trino.plugin.base.util.Lazy;
 import io.trino.spi.Page;
+import io.trino.spi.QueryId;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
@@ -24,16 +32,28 @@ import io.trino.spi.type.Type;
 import io.trino.testing.MaterializedResult;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SequencePageBuilder.createSequencePage;
+import static io.trino.execution.buffer.PageSplitterUtil.splitAndSerializePage;
 import static io.trino.execution.buffer.PageSplitterUtil.splitPage;
+import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
+import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestPageSplitterUtil
 {
@@ -53,6 +73,73 @@ public class TestPageSplitterUtil
         MaterializedResult actual = toMaterializedResult(types, pages);
         MaterializedResult expected = toMaterializedResult(types, ImmutableList.of(largePage));
         assertThat(actual).containsExactlyElementsOf(expected);
+    }
+
+    @Test
+    public void testSerializedPagesAreConsumedAsProduced()
+    {
+        Page page = createSequencePage(ImmutableList.of(BIGINT), 1_000_000, 0);
+        List<String> events = new ArrayList<>();
+
+        splitAndSerializePage(page, new RecordingPageSerializer(events), _ -> events.add("consume"));
+
+        assertThat(events).hasSizeGreaterThan(2);
+        assertThat(events).containsExactlyElementsOf(IntStream.range(0, events.size() / 2).boxed()
+                .flatMap(_ -> Stream.of("serialize", "consume"))
+                .collect(toImmutableList()));
+    }
+
+    @Test
+    public void testConsumerFailureStopsSerialization()
+    {
+        Page page = createSequencePage(ImmutableList.of(BIGINT), 1_000_000, 0);
+        List<String> events = new ArrayList<>();
+
+        assertThatThrownBy(() -> splitAndSerializePage(page, new RecordingPageSerializer(events), _ -> {
+            throw new IllegalStateException("consumer failed");
+        }))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("consumer failed");
+
+        assertThat(events).containsExactly("serialize");
+    }
+
+    @Test
+    public void testOutputBufferReservesMemoryBeforeNextPageIsSerialized()
+    {
+        Page page = createSequencePage(ImmutableList.of(BIGINT), 1_000_000, 0);
+        LocalMemoryContext memoryContext = new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test");
+        ArbitraryOutputBuffer outputBuffer = new ArbitraryOutputBuffer(
+                0,
+                new OutputBufferStateMachine(new TaskId(new StageId(new QueryId("query"), 0), 0, 0), directExecutor()),
+                DataSize.of(32, MEGABYTE),
+                Lazy.from(() -> memoryContext),
+                directExecutor());
+        PageSerializer delegate = createTestingPagesSerdeFactory().createSerializer(Optional.empty());
+        List<Long> reservedBytesBeforeSerialize = new ArrayList<>();
+        PageSerializer serializer = new PageSerializer()
+        {
+            @Override
+            public Slice serialize(Page page)
+            {
+                reservedBytesBeforeSerialize.add(memoryContext.getBytes());
+                return delegate.serialize(page);
+            }
+
+            @Override
+            public long getRetainedSizeInBytes()
+            {
+                return delegate.getRetainedSizeInBytes();
+            }
+        };
+
+        splitAndSerializePage(page, serializer, serializedPage -> outputBuffer.enqueue(ImmutableList.of(serializedPage)));
+
+        assertThat(reservedBytesBeforeSerialize)
+                .hasSizeGreaterThan(1)
+                .startsWith(0L)
+                .doesNotHaveDuplicates()
+                .isSorted();
     }
 
     private static void assertPageSize(List<Page> pages, long maxPageSizeInBytes)
@@ -247,5 +334,29 @@ public class TestPageSplitterUtil
         VariableWidthBlockBuilder blockBuilder = VARCHAR.createBlockBuilder(null, 1, valueSize);
         blockBuilder.writeEntry(wrappedBuffer("x".repeat(valueSize).getBytes(UTF_8)));
         return RunLengthEncodedBlock.create(blockBuilder.build(), positionCount);
+    }
+
+    private static class RecordingPageSerializer
+            implements PageSerializer
+    {
+        private final List<String> events;
+
+        private RecordingPageSerializer(List<String> events)
+        {
+            this.events = events;
+        }
+
+        @Override
+        public Slice serialize(Page page)
+        {
+            events.add("serialize");
+            return EMPTY_SLICE;
+        }
+
+        @Override
+        public long getRetainedSizeInBytes()
+        {
+            return 0;
+        }
     }
 }

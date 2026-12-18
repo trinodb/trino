@@ -22,6 +22,7 @@ import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
 
 import java.util.List;
+import java.util.function.Consumer;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static java.lang.Math.min;
@@ -32,14 +33,14 @@ public final class PageSplitterUtil
 
     private PageSplitterUtil() {}
 
-    public static List<Slice> splitAndSerializePage(Page page, PageSerializer serializer)
+    /**
+     * Splits the page and passes each serialized page to the consumer before the next one is serialized.
+     */
+    public static void splitAndSerializePage(Page page, PageSerializer serializer, Consumer<Slice> consumer)
     {
-        List<Page> inputPages = splitPage(page, PAGE_SPLIT_THRESHOLD_IN_BYTES);
-        ImmutableList.Builder<Slice> serializedPages = ImmutableList.builderWithExpectedSize(inputPages.size());
-        for (Page inputPage : inputPages) {
-            serializedPages.add(serializer.serialize(inputPage));
+        for (Page inputPage : splitPage(page, PAGE_SPLIT_THRESHOLD_IN_BYTES)) {
+            consumer.accept(serializer.serialize(inputPage));
         }
-        return serializedPages.build();
     }
 
     /**

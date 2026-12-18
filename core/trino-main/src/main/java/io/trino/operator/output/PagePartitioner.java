@@ -578,7 +578,7 @@ public class PagePartitioner
 
     private void enqueuePage(Page pagePartition, int partition)
     {
-        outputBuffer.enqueue(partition, splitAndSerializePage(pagePartition, serializer));
+        splitAndSerializePage(pagePartition, serializer, serializedPage -> outputBuffer.enqueue(partition, ImmutableList.of(serializedPage)));
     }
 
     private void updateMemoryUsage()

@@ -945,6 +945,21 @@ public class TestPagePartitioner
     }
 
     @Test
+    public void testSplitPagesAreEnqueuedSeparately()
+    {
+        TestOutputBuffer outputBuffer = new TestOutputBuffer();
+        Page page = new Page(createLongSequenceBlock(0, 1_000_000));
+        try (PagePartitioner partitioner = pagePartitioner(outputBuffer, BIGINT)
+                .withPartitionFunction(new SinglePartitionFailIfCalled())
+                .build()) {
+            partitioner.partitionPage(page, operatorContext());
+        }
+
+        assertThat(outputBuffer.getEnqueuedPageCounts()).hasSizeGreaterThan(1).containsOnly(1);
+        assertThat(outputBuffer.getEnqueuedDeserialized(0).mapToInt(Page::getPositionCount).sum()).isEqualTo(page.getPositionCount());
+    }
+
+    @Test
     public void testMultiPartitionDirectPassthroughRespectsReplicationAndNullChannel()
     {
         AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
@@ -1426,6 +1441,7 @@ public class TestPagePartitioner
             implements OutputBuffer
     {
         private final Multimap<Integer, Slice> enqueued = LinkedListMultimap.create();
+        private final List<Integer> enqueuedPageCounts = new ArrayList<>();
         private RuntimeException throwOnEnqueue;
 
         @Override
@@ -1444,9 +1460,15 @@ public class TestPagePartitioner
             return ImmutableList.copyOf(enqueued.values());
         }
 
+        public List<Integer> getEnqueuedPageCounts()
+        {
+            return ImmutableList.copyOf(enqueuedPageCounts);
+        }
+
         public void clear()
         {
             enqueued.clear();
+            enqueuedPageCounts.clear();
         }
 
         public Stream<Page> getEnqueuedDeserialized(int partition)
@@ -1472,6 +1494,7 @@ public class TestPagePartitioner
                 throw throwOnEnqueue;
             }
             enqueued.putAll(partition, pages);
+            enqueuedPageCounts.add(pages.size());
         }
 
         @Override
@@ -1523,7 +1546,11 @@ public class TestPagePartitioner
         }
 
         @Override
-        public void enqueue(List<Slice> pages) {}
+        public void enqueue(List<Slice> pages)
+        {
+            enqueued.putAll(0, pages);
+            enqueuedPageCounts.add(pages.size());
+        }
 
         @Override
         public void setNoMorePages() {}
