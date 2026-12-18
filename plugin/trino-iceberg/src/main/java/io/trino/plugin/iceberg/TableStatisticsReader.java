@@ -39,12 +39,15 @@ import org.apache.iceberg.BlobMetadata;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
+import org.apache.iceberg.ManifestReader;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.PartitionStatisticsFile;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.StatisticsFile;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.ManifestEvaluator;
+import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.puffin.StandardBlobTypes;
 import org.apache.iceberg.types.Types;
@@ -62,6 +65,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.function.BiConsumer;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.base.Verify.verifyNotNull;
@@ -76,6 +80,10 @@ import static io.trino.plugin.base.util.ExecutorUtil.processWithAdditionalThread
 import static io.trino.plugin.iceberg.ExpressionConverter.toIcebergExpression;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_INVALID_METADATA;
 import static io.trino.plugin.iceberg.IcebergUtil.getPathDomain;
+import static io.trino.plugin.iceberg.PartitionStatisticsReader.countDataFiles;
+import static io.trino.plugin.iceberg.PartitionStatisticsReader.findPartitionStatisticsFile;
+import static io.trino.plugin.iceberg.PartitionStatisticsReader.sampleManifests;
+import static io.trino.plugin.iceberg.PartitionStatisticsReader.unfilteredRowCount;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -84,6 +92,7 @@ import static java.util.Objects.requireNonNull;
 import static java.util.function.Function.identity;
 import static java.util.stream.Collectors.toUnmodifiableMap;
 import static org.apache.iceberg.IcebergManifestUtils.liveEntries;
+import static org.apache.iceberg.TableUtil.formatVersion;
 
 public final class TableStatisticsReader
 {
@@ -96,20 +105,25 @@ public final class TableStatisticsReader
 
     private final TypeManager typeManager;
     private final ExecutorService icebergPlanningExecutor;
+    private final PartitionStatisticsReader partitionStatisticsReader;
 
     @Inject
     public TableStatisticsReader(
             TypeManager typeManager,
-            @ForIcebergPlanning ExecutorService icebergPlanningExecutor)
+            @ForIcebergPlanning ExecutorService icebergPlanningExecutor,
+            PartitionStatisticsReader partitionStatisticsReader)
     {
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
         this.icebergPlanningExecutor = requireNonNull(icebergPlanningExecutor, "icebergPlanningExecutor is null");
+        this.partitionStatisticsReader = requireNonNull(partitionStatisticsReader, "partitionStatisticsReader is null");
     }
 
     public TableStatistics getTableStatistics(
             IcebergTableHandle tableHandle,
             Set<IcebergColumnHandle> projectedColumns,
-            Table icebergTable)
+            Table icebergTable,
+            boolean partitionStatisticsEnabled,
+            int partitionStatisticsMinDataFiles)
     {
         return makeTableStatistics(
                 typeManager,
@@ -118,7 +132,10 @@ public final class TableStatisticsReader
                 tableHandle.getEnforcedPredicate(),
                 tableHandle.getUnenforcedPredicate(),
                 projectedColumns,
-                icebergPlanningExecutor);
+                icebergPlanningExecutor,
+                partitionStatisticsReader,
+                partitionStatisticsEnabled,
+                partitionStatisticsMinDataFiles);
     }
 
     @VisibleForTesting
@@ -129,7 +146,10 @@ public final class TableStatisticsReader
             TupleDomain<IcebergColumnHandle> enforcedConstraint,
             TupleDomain<IcebergColumnHandle> unenforcedConstraint,
             Set<IcebergColumnHandle> projectedColumns,
-            ExecutorService icebergPlanningExecutor)
+            ExecutorService icebergPlanningExecutor,
+            PartitionStatisticsReader partitionStatisticsReader,
+            boolean partitionStatisticsEnabled,
+            int partitionStatisticsMinDataFiles)
     {
         if (snapshot.isEmpty()) {
             // No snapshot, so no data.
@@ -188,22 +208,93 @@ public final class TableStatisticsReader
         }
         List<Types.NestedField> columns = columnsBuilder.build();
         List<Type> columnTypes = columnTypesBuilder.build();
+
+        if (pathDomain.isAll() && partitionStatisticsEnabled) {
+            // a file in a format that is not read is ignored, so the snapshot summary is not used either
+            Optional<PartitionStatisticsFile> partitionStatisticsFile = findPartitionStatisticsFile(icebergTable, snapshotId);
+            if (partitionStatisticsFile.isPresent()) {
+                // counting data files is skipped when there is no file to decide about
+                OptionalLong dataFiles = countDataFiles(filteredManifests);
+                if (dataFiles.isPresent() && dataFiles.orElseThrow() < partitionStatisticsMinDataFiles) {
+                    log.debug(
+                            "Partition statistics file %s not used for %s: %s data files, below the threshold of %s",
+                            partitionStatisticsFile.get().path(),
+                            icebergTable.name(),
+                            dataFiles.orElseThrow(),
+                            partitionStatisticsMinDataFiles);
+                    partitionStatisticsFile = Optional.empty();
+                }
+            }
+            if (partitionStatisticsFile.isPresent()) {
+                int formatVersion = formatVersion(icebergTable);
+                OptionalLong rowCount = OptionalLong.empty();
+                if (effectivePredicate.isAll()) {
+                    rowCount = unfilteredRowCount(icebergTable.snapshot(snapshotId).summary(), formatVersion);
+                    rowCount.ifPresent(count -> log.debug("Using snapshot summary for row count of %s at snapshot %s: %s rows", icebergTable.name(), snapshotId, count));
+                }
+                if (rowCount.isEmpty()) {
+                    rowCount = partitionStatisticsReader.filteredRowCount(icebergTable, partitionStatisticsFile.get(), filter, partitionFieldPredicate, formatVersion, typeManager);
+                }
+                if (rowCount.isPresent()) {
+                    Optional<IcebergStatistics> sample = Optional.empty();
+                    if (!projectedColumns.isEmpty()) {
+                        sample = sampleManifests(icebergTable, filteredManifests, filter, columnIds, partitionFieldPredicate, pathDomain, columns, columnTypes, typeManager, icebergPlanningExecutor);
+                    }
+                    Map<Integer, Long> ndvs = readNdvs(icebergTable, snapshotId, columnIds);
+                    return toTableStatistics(typeManager, columns, projectedColumns, rowCount.orElseThrow(), sample, ndvs, false);
+                }
+            }
+        }
+
+        IcebergStatistics summary = collectStatistics(
+                filteredManifests,
+                columns,
+                columnTypes,
+                typeManager,
+                icebergPlanningExecutor,
+                (statisticsBuilder, manifestFile) -> collectManifestStatistics(statisticsBuilder, icebergTable, manifestFile, filter, columnIds, partitionFieldPredicate, pathDomain, Integer.MAX_VALUE, true));
+
+        if (summary.fileCount() == 0) {
+            return TableStatistics.builder()
+                    .setRowCount(Estimate.of(0))
+                    .build();
+        }
+
+        Map<Integer, Long> ndvs = readNdvs(
+                icebergTable,
+                snapshotId,
+                columnIds);
+
+        return toTableStatistics(typeManager, columns, projectedColumns, summary.recordCount(), Optional.of(summary), ndvs, true);
+    }
+
+    /**
+     * Collects the statistics of the manifests. {@code manifestCollector} adds the statistics of one manifest.
+     */
+    static IcebergStatistics collectStatistics(
+            List<ManifestFile> manifests,
+            List<Types.NestedField> columns,
+            List<Type> columnTypes,
+            TypeManager typeManager,
+            ExecutorService icebergPlanningExecutor,
+            BiConsumer<IcebergStatistics.Builder, ManifestFile> manifestCollector)
+    {
         IcebergStatistics.Builder icebergStatisticsBuilder = new IcebergStatistics.Builder(columns, columnTypes, typeManager);
 
         // Decode small manifest sets inline to avoid bottlenecking small scans on resource contention in the shared planning pool
-        if (filteredManifests.size() < INLINE_MANIFEST_DECODE_THRESHOLD) {
-            for (ManifestFile manifestFile : filteredManifests) {
-                collectManifestStatistics(icebergStatisticsBuilder, icebergTable, manifestFile, filter, columnIds, partitionFieldPredicate, pathDomain);
+        if (manifests.size() < INLINE_MANIFEST_DECODE_THRESHOLD) {
+            for (ManifestFile manifestFile : manifests) {
+                manifestCollector.accept(icebergStatisticsBuilder, manifestFile);
             }
         }
         else {
             // Aggregate each manifest into its own accumulator on the planning pool and merge it into the result
             // as soon as it is done. Data files are consumed on the thread that decodes them and partial results
             // are not retained after merging, so memory usage stays independent of the number of data files.
-            List<Callable<Void>> tasks = filteredManifests.stream()
+            List<Callable<Void>> tasks = manifests.stream()
                     .map(manifestFile -> (Callable<Void>) () -> {
                         IcebergStatistics.Builder statisticsBuilder = new IcebergStatistics.Builder(columns, columnTypes, typeManager);
-                        collectManifestStatistics(statisticsBuilder, icebergTable, manifestFile, filter, columnIds, partitionFieldPredicate, pathDomain);
+                        manifestCollector.accept(statisticsBuilder, manifestFile);
                         synchronized (icebergStatisticsBuilder) {
                             icebergStatisticsBuilder.merge(statisticsBuilder);
                         }
@@ -219,25 +310,23 @@ public final class TableStatisticsReader
             }
         }
 
-        IcebergStatistics summary = icebergStatisticsBuilder.build();
+        return icebergStatisticsBuilder.build();
+    }
 
-        if (summary.fileCount() == 0) {
-            return TableStatistics.builder()
-                    .setRowCount(Estimate.of(0))
-                    .build();
-        }
-
-        Map<Integer, Long> ndvs = readNdvs(
-                icebergTable,
-                snapshotId,
-                columnIds);
-
+    static TableStatistics toTableStatistics(
+            TypeManager typeManager,
+            List<Types.NestedField> columns,
+            Set<IcebergColumnHandle> projectedColumns,
+            long rowCount,
+            Optional<IcebergStatistics> sample,
+            Map<Integer, Long> ndvs,
+            boolean includeRanges)
+    {
         Map<Integer, org.apache.iceberg.types.Type> idToType = columns.stream()
                 .map(column -> Map.entry(column.fieldId(), column.type()))
                 .collect(toUnmodifiableMap(Map.Entry::getKey, Map.Entry::getValue));
 
         ImmutableMap.Builder<ColumnHandle, ColumnStatistics> columnHandleBuilder = ImmutableMap.builder();
-        double recordCount = summary.recordCount();
         for (IcebergColumnHandle columnHandle : projectedColumns) {
             if (columnHandle.isMetadataColumn()) {
                 columnHandleBuilder.put(columnHandle, ColumnStatistics.empty());
@@ -245,17 +334,21 @@ public final class TableStatisticsReader
             }
             int fieldId = columnHandle.getId();
             ColumnStatistics.Builder columnBuilder = new ColumnStatistics.Builder();
-            Long nullCount = summary.nullCounts().get(fieldId);
+            Long nullCount = sample.map(statistics -> statistics.nullCounts().get(fieldId)).orElse(null);
             if (nullCount != null) {
-                columnBuilder.setNullsFraction(Estimate.of(nullCount / recordCount));
+                columnBuilder.setNullsFraction(Estimate.of(nullCount / (double) sample.orElseThrow().recordCount()));
             }
             if (idToType.get(columnHandle.getId()) instanceof Types.FixedType fixedType) {
                 long columnSize = fixedType.length();
                 columnBuilder.setDataSize(Estimate.of(columnSize));
             }
-            else if (summary.columnSizes() != null) {
-                Long columnSize = summary.columnSizes().get(fieldId);
+            else if (sample.isPresent() && sample.get().columnSizes() != null) {
+                Long columnSize = sample.get().columnSizes().get(fieldId);
                 if (columnSize != null) {
+                    if (rowCount != sample.get().recordCount()) {
+                        // the sample covers only part of the table, extrapolate
+                        columnSize = (long) (columnSize * (double) rowCount / sample.get().recordCount());
+                    }
                     // columnSize is the size on disk and Trino column stats is size in memory.
                     // The relation between the two is type and data dependent.
                     // However, Trino currently does not use data size statistics for fixed-width types
@@ -278,11 +371,13 @@ public final class TableStatisticsReader
                     }
                 }
             }
-            Object min = summary.minValues().get(fieldId);
-            Object max = summary.maxValues().get(fieldId);
-            if (min != null && max != null) {
-                // The values are typed by the current schema, unlike a time travel column handle
-                columnBuilder.setRange(DoubleRange.from(toTrinoType(idToType.get(fieldId), typeManager), min, max));
+            if (includeRanges && sample.isPresent()) {
+                Object min = sample.get().minValues().get(fieldId);
+                Object max = sample.get().maxValues().get(fieldId);
+                if (min != null && max != null) {
+                    // The values are typed by the current schema, unlike a time travel column handle
+                    columnBuilder.setRange(DoubleRange.from(toTrinoType(idToType.get(fieldId), typeManager), min, max));
+                }
             }
             columnBuilder.setDistinctValuesCount(
                     Optional.ofNullable(ndvs.get(fieldId))
@@ -290,7 +385,7 @@ public final class TableStatisticsReader
                             .orElseGet(Estimate::unknown));
             columnHandleBuilder.put(columnHandle, columnBuilder.build());
         }
-        return new TableStatistics(Estimate.of(recordCount), columnHandleBuilder.buildOrThrow());
+        return new TableStatistics(Estimate.of(rowCount), columnHandleBuilder.buildOrThrow());
     }
 
     public static Map<Integer, Long> readNdvs(Table icebergTable, long snapshotId, Set<Integer> columnIds)
@@ -373,16 +468,19 @@ public final class TableStatisticsReader
         };
     }
 
-    private static void collectManifestStatistics(
+    static void collectManifestStatistics(
             IcebergStatistics.Builder statisticsBuilder,
             Table icebergTable,
             ManifestFile manifestFile,
             Expression filter,
             Set<Integer> columnIds,
             PartitionFieldPredicate partitionFieldPredicate,
-            Domain pathDomain)
+            Domain pathDomain,
+            int dataFileLimit,
+            boolean pruneByColumnBounds)
     {
-        try (CloseableIterable<DataFile> dataFiles = readManifest(icebergTable, manifestFile, filter, columnIds)) {
+        int acceptedDataFiles = 0;
+        try (CloseableIterable<DataFile> dataFiles = readManifest(icebergTable, manifestFile, filter, columnIds, pruneByColumnBounds)) {
             for (DataFile dataFile : dataFiles) {
                 PartitionSpec spec = icebergTable.specs().get(dataFile.specId());
                 if (!partitionFieldPredicate.isAll() && !partitionFieldPredicate.matches(spec, dataFile.partition())) {
@@ -394,6 +492,10 @@ public final class TableStatisticsReader
 
                 // Filtering by $file_modified_time is skipped to avoid making filesystem calls on each matched data file
                 statisticsBuilder.acceptDataFile(dataFile, spec);
+                acceptedDataFiles++;
+                if (acceptedDataFiles >= dataFileLimit) {
+                    break;
+                }
             }
         }
         catch (IOException e) {
@@ -401,22 +503,26 @@ public final class TableStatisticsReader
         }
     }
 
-    private static CloseableIterable<DataFile> readManifest(Table icebergTable, ManifestFile manifestFile, Expression filter, Set<Integer> columnIds)
+    private static CloseableIterable<DataFile> readManifest(Table icebergTable, ManifestFile manifestFile, Expression filter, Set<Integer> columnIds, boolean pruneByColumnBounds)
     {
-        return CloseableIterable.transform(
-                liveEntries(
-                        ManifestFiles.read(manifestFile, icebergTable.io(), icebergTable.specs())
-                                .select(ImmutableSet.of(
-                                        "partition",
-                                        "file_path",
-                                        "column_sizes",
-                                        "value_counts",
-                                        "null_value_counts",
-                                        "nan_value_counts",
-                                        "lower_bounds",
-                                        "upper_bounds",
-                                        "record_count"))
-                                .filterRows(filter)),
-                dataFile -> dataFile.copyWithStats(columnIds));
+        ManifestReader<DataFile> reader = ManifestFiles.read(manifestFile, icebergTable.io(), icebergTable.specs())
+                .select(ImmutableSet.of(
+                        "partition",
+                        "file_path",
+                        "column_sizes",
+                        "value_counts",
+                        "null_value_counts",
+                        "nan_value_counts",
+                        "lower_bounds",
+                        "upper_bounds",
+                        "record_count"));
+        if (pruneByColumnBounds) {
+            reader = reader.filterRows(filter);
+        }
+        else {
+            // only the partition values of a data file are compared with the filter
+            reader = reader.filterPartitions(Projections.inclusive(icebergTable.specs().get(manifestFile.partitionSpecId()), true).project(filter));
+        }
+        return CloseableIterable.transform(liveEntries(reader), dataFile -> dataFile.copyWithStats(columnIds));
     }
 }
