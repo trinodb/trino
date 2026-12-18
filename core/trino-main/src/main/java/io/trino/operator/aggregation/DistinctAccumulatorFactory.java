@@ -15,6 +15,7 @@ package io.trino.operator.aggregation;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.Session;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.MarkDistinctHash;
 import io.trino.operator.UpdateMemory;
@@ -217,6 +218,12 @@ public class DistinctAccumulatorFactory
                 estimatedSize += hash.getEstimatedSize();
             }
             return estimatedSize;
+        }
+
+        @Override
+        public void compactIfNecessary(LocalMemoryContext memoryContext)
+        {
+            accumulator.compactIfNecessary(memoryContext);
         }
 
         @Override
