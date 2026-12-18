@@ -67,6 +67,7 @@ import static io.trino.operator.scalar.CharToVarcharCast.charToVarcharCast;
 import static io.trino.operator.scalar.CharacterStringCasts.varcharToCharCast;
 import static io.trino.spi.function.PreimageResult.Exactness.EXACT;
 import static io.trino.spi.predicate.Domain.multipleValues;
+import static io.trino.spi.predicate.Range.equal;
 import static io.trino.spi.predicate.Range.greaterThan;
 import static io.trino.spi.predicate.Range.greaterThanOrEqual;
 import static io.trino.spi.predicate.Range.lessThan;
@@ -656,7 +657,20 @@ public class TestDomainPreimages
     @Test
     public void testUnsupportedCast()
     {
-        assertThat(castPreimage(Domain.singleValue(INTEGER, 10L), BIGINT)).isEqualTo(Domain.all(BIGINT));
+        assertThat(castPreimage(Domain.singleValue(createDecimalType(5, 0), 10L), createDecimalType(10, 2)))
+                .isEqualTo(Domain.all(createDecimalType(10, 2)));
+    }
+
+    @Test
+    public void testNarrowingCast()
+    {
+        assertThat(castPreimage(Domain.singleValue(INTEGER, 10L), BIGINT))
+                .isEqualTo(Domain.create(
+                        ValueSet.ofRanges(
+                                lessThan(BIGINT, (long) Integer.MIN_VALUE),
+                                equal(BIGINT, 10L),
+                                greaterThan(BIGINT, (long) Integer.MAX_VALUE)),
+                        false));
     }
 
     @Test

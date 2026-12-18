@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.SystemSessionProperties.ALLOW_UNSAFE_PUSHDOWN;
 import static io.trino.SystemSessionProperties.FUNCTION_PREIMAGES_ENABLED;
 import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static java.lang.Math.max;
@@ -788,6 +789,80 @@ public class TestUnwrapCastInComparison
             validateIn("timestamp(3)", fromLiteral, "date", IntStream.rangeClosed(1, 11)
                     .mapToObj(day -> format("DATE '1981-06-%02d'", 2 * day - 1))
                     .collect(toImmutableList()));
+        }
+    }
+
+    @Test
+    public void testTryAndJsonValuePreserveCastFailures()
+    {
+        Session unsafePushdown = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(ALLOW_UNSAFE_PUSHDOWN, "true")
+                .build();
+        for (Session session : List.of(assertions.getDefaultSession(), unsafePushdown)) {
+            // Failures inside TRY(...) become NULL; unwrapping must not suppress them
+            assertThat(assertions.query(
+                    session,
+                    "SELECT v FROM (VALUES (BIGINT '1'), (BIGINT '3000000000'), (CAST(NULL AS BIGINT))) t(v) WHERE TRY(CAST(v AS INTEGER) > 0)"))
+                    .matches("VALUES (BIGINT '1')");
+
+            assertThat(assertions.query(
+                    session,
+                    "SELECT v, TRY(CAST(v AS TINYINT) = TINYINT '5'), TRY(CAST(v AS TINYINT) IS NULL) FROM (VALUES (BIGINT '5'), (BIGINT '200'), (CAST(NULL AS BIGINT))) t(v)"))
+                    .matches(
+                            """
+                            VALUES
+                                (BIGINT '5', TRUE, FALSE),
+                                (BIGINT '200', CAST(NULL AS BOOLEAN), CAST(NULL AS BOOLEAN)),
+                                (CAST(NULL AS BIGINT), CAST(NULL AS BOOLEAN), TRUE)
+                            """);
+
+            // Failures inside JSON_VALUE DEFAULT ... ON EMPTY cascade to ON ERROR
+            assertThat(assertions.query(
+                    session,
+                    """
+                    SELECT
+                        v,
+                        JSON_VALUE('[1]', 'lax $[100]' RETURNING BOOLEAN DEFAULT (CAST(v AS TINYINT) = TINYINT '5') ON EMPTY NULL ON ERROR),
+                        JSON_VALUE('[1]', 'lax $[100]' RETURNING BOOLEAN DEFAULT (CAST(v AS TINYINT) IS NULL) ON EMPTY NULL ON ERROR)
+                    FROM (VALUES (BIGINT '5'), (BIGINT '200'), (CAST(NULL AS BIGINT))) t(v)
+                    """))
+                    .matches(
+                            """
+                            VALUES
+                                (BIGINT '5', TRUE, FALSE),
+                                (BIGINT '200', CAST(NULL AS BOOLEAN), CAST(NULL AS BOOLEAN)),
+                                (CAST(NULL AS BIGINT), CAST(NULL AS BOOLEAN), TRUE)
+                            """);
+
+            assertThat(assertions.query(
+                    session,
+                    """
+                    SELECT v
+                    FROM (VALUES (BIGINT '5'), (BIGINT '200'), (CAST(NULL AS BIGINT))) t(v)
+                    WHERE JSON_VALUE('[1]', 'lax $[100]' RETURNING BOOLEAN DEFAULT (CAST(v AS TINYINT) = TINYINT '5') ON EMPTY DEFAULT true ON ERROR)
+                    """))
+                    .matches("VALUES (BIGINT '5'), (BIGINT '200')");
+
+            // JSON_TABLE value column DEFAULT ... ON EMPTY also cascades to ON ERROR
+            assertThat(assertions.query(
+                    session,
+                    """
+                    SELECT t.v, jt.r
+                    FROM (VALUES (BIGINT '5'), (BIGINT '200'), (CAST(NULL AS BIGINT))) t(v), JSON_TABLE(
+                        '[1]',
+                        'lax $'
+                        COLUMNS (
+                            r BOOLEAN PATH 'lax $[100]' DEFAULT (CAST(t.v AS TINYINT) = TINYINT '5') ON EMPTY NULL ON ERROR
+                        )
+                    ) jt
+                    """))
+                    .matches(
+                            """
+                            VALUES
+                                (BIGINT '5', TRUE),
+                                (BIGINT '200', CAST(NULL AS BOOLEAN)),
+                                (CAST(NULL AS BIGINT), CAST(NULL AS BOOLEAN))
+                            """);
         }
     }
 

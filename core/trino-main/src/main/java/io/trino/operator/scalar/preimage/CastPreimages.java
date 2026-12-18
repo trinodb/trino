@@ -58,7 +58,7 @@ import static java.math.BigInteger.TEN;
 /// Shared range accumulation, cast admission, and round-trip boundary conversion.
 final class CastPreimages
 {
-    private static final List<Type> INTEGRAL_TYPES = List.of(TINYINT, SMALLINT, INTEGER, BIGINT);
+    static final List<Type> INTEGRAL_TYPES = List.of(TINYINT, SMALLINT, INTEGER, BIGINT);
 
     private CastPreimages() {}
 
@@ -191,6 +191,15 @@ final class CastPreimages
     /// Returns the inputs on which an [eligible][#eligible] order-preserving cast is defined.
     static Optional<ValueSet> definedInputs(Type source, Type target)
     {
+        int sourceRank = INTEGRAL_TYPES.indexOf(source);
+        int targetRank = INTEGRAL_TYPES.indexOf(target);
+        if (sourceRank >= 0 && targetRank >= 0) {
+            if (sourceRank <= targetRank) {
+                return Optional.of(ValueSet.all(source));
+            }
+            Type.Range bounds = target.getRange().orElseThrow();
+            return Optional.of(interval(source, (long) bounds.getMin(), (long) bounds.getMax()));
+        }
         if (target instanceof DecimalType decimal) {
             if (source instanceof DecimalType sourceDecimal) {
                 return Optional.of(decimalDefinedInputs(source, sourceDecimal.getScale(), decimal));
@@ -329,6 +338,9 @@ final class CastPreimages
 
     static boolean eligible(Context context, Type source, Type target)
     {
+        if (INTEGRAL_TYPES.contains(source) && (INTEGRAL_TYPES.contains(target) || target instanceof DecimalType)) {
+            return true;
+        }
         if (source instanceof DecimalType sourceDecimal && target instanceof DecimalType targetDecimal) {
             // Increasing scale preserves every successful source value even if reduced
             // integer precision makes the cast fail for other values.
@@ -396,5 +408,26 @@ final class CastPreimages
         return RangeProjection.of(lower
                 ? (include ? Range.greaterThanOrEqual(source, input) : Range.greaterThan(source, input))
                 : (include ? Range.lessThanOrEqual(source, input) : Range.lessThan(source, input)));
+    }
+
+    /// Returns the inclusive `[min, max]` bounds of non-null `source` values on which
+    /// an [eligible][#eligible] order-preserving cast is defined, or the full range of `source`.
+    static Optional<Type.Range> definedBounds(Type source, Type target)
+    {
+        return definedInputs(source, target)
+                .flatMap(values -> {
+                    if (values.isAll()) {
+                        return source.getRange();
+                    }
+                    List<Range> ranges = values.getRanges().getOrderedRanges();
+                    if (ranges.size() == 1) {
+                        Range range = ranges.getFirst();
+                        if (!range.isLowUnbounded() && !range.isHighUnbounded() && range.isLowInclusive() && range.isHighInclusive()) {
+                            return Optional.of(new Type.Range(range.getLowBoundedValue(), range.getHighBoundedValue()));
+                        }
+                    }
+                    return source.getRange();
+                })
+                .or(source::getRange);
     }
 }
