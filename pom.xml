@@ -526,7 +526,7 @@
             <dependency>
                 <groupId>com.nimbusds</groupId>
                 <artifactId>nimbus-jose-jwt</artifactId>
-                <version>10.11</version>
+                <version>10.11.1</version>
             </dependency>
 
             <dependency>
