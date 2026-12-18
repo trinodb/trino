@@ -37,8 +37,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestValidityMasks
 {
-    // This test checks copies of the expressions the encodings use to build masks without fromLong. CI tests on x86
-    // with JDK 25, where the encodings use fromLong, so this is CI's only check of these expressions.
+    // This test checks copies of the expressions the encodings use to build masks without fromLong, at the host's
+    // vector width. CI's x86 test jobs run JDK 25, where the encodings use fromLong, so on x86 this is the only check
+    // of these expressions.
     @Test
     void testMasksSetLanesOfValidBits()
     {
