@@ -113,6 +113,16 @@ are not supported.
 
 Some `integer` type properties enforce their own minimum and maximum values.
 
+(prop-type-ratio)=
+### `ratio`
+
+The properties of type `ratio` support non-negative decimal values (such as
+`0.9` or `1.5`) or percentages with a `%` suffix (such as `90%` or `150%`).
+Decimal values require a leading digit before the decimal point (for example,
+`0.5` rather than `.5`).
+
+Some `ratio` type properties enforce their own minimum and maximum values.
+
 (prop-type-string)=
 ### `string`
 

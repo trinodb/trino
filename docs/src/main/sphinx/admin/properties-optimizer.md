@@ -168,7 +168,7 @@ low compared to number of workers.
 
 ## `optimizer.table-scan-node-partitioning-min-bucket-to-task-ratio`
 
-- **Type:** {ref}`prop-type-double`
+- **Type:** {ref}`prop-type-ratio`
 - **Default value:** `0.5`
 - **Session property:** `table_scan_node_partitioning_min_bucket_to_task_ratio`
 
@@ -190,7 +190,7 @@ avoid exchanging data between workers using a co-located join to improve query p
 
 ## `optimizer.filter-conjunction-independence-factor`
 
-- **Type:** {ref}`prop-type-double`
+- **Type:** {ref}`prop-type-ratio`
 - **Default value:** `0.75`
 - **Min allowed value:** `0`
 - **Max allowed value:** `1`
@@ -205,7 +205,7 @@ the most selective predicate drives the selectivity of a conjunction of predicat
 
 ## `optimizer.join-multi-clause-independence-factor`
 
-- **Type:** {ref}`prop-type-double`
+- **Type:** {ref}`prop-type-ratio`
 - **Default value:** `0.25`
 - **Min allowed value:** `0`
 - **Max allowed value:** `1`
