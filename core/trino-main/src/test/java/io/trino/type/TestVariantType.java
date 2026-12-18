@@ -15,20 +15,29 @@ package io.trino.type;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.operator.FlatHashStrategy;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
+import io.trino.spi.block.VariableWidthBlockBuilder;
+import io.trino.spi.block.VariantBlock;
 import io.trino.spi.type.TypeOperators;
+import io.trino.spi.variant.Header;
 import io.trino.spi.variant.Variant;
 import org.junit.jupiter.api.Test;
 
 import java.lang.invoke.MethodHandle;
+import java.util.Optional;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.operator.FlatHashStrategyCompiler.compileFlatHashStrategy;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FLAT_RETURN;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.type.VariantType.VARIANT;
@@ -160,5 +169,135 @@ class TestVariantType
             assertThat(stackFixed).isEqualTo(blockFixed);
             assertThat(stackVariable).isEqualTo(blockVariable);
         }
+    }
+
+    @Test
+    public void testBlockPositionEqualAndHashWithSharedMetadata()
+            throws Throwable
+    {
+        Variant firstObject = Variant.ofObject(ImmutableMap.of(utf8Slice("a"), Variant.ofInt(1), utf8Slice("b"), Variant.ofString("hello")));
+        Variant secondObject = Variant.ofObject(ImmutableMap.of(utf8Slice("a"), Variant.ofInt(2), utf8Slice("b"), Variant.ofString("world")));
+        Variant primitive = Variant.ofLong(42);
+
+        VariableWidthBlockBuilder singleMetadata = new VariableWidthBlockBuilder(null, 1, 32);
+        singleMetadata.writeEntry(firstObject.metadata().toSlice());
+        Block rleMetadata = RunLengthEncodedBlock.create(singleMetadata.buildValueBlock(), 3);
+
+        VariableWidthBlockBuilder valuesBuilder = new VariableWidthBlockBuilder(null, 3, 64);
+        valuesBuilder.writeEntry(firstObject.data());
+        valuesBuilder.writeEntry(secondObject.data());
+        valuesBuilder.writeEntry(primitive.data());
+        Block values = valuesBuilder.buildValueBlock();
+
+        VariantBlock rleBlock = VariantBlock.create(3, rleMetadata, values, Optional.empty());
+        VariantBlock dictionaryBlock = VariantBlock.create(
+                3,
+                DictionaryBlock.create(3, singleMetadata.buildValueBlock(), new int[] {0, 0, 0}),
+                DictionaryBlock.create(3, values, new int[] {2, 0, 1}),
+                Optional.empty());
+        VariantBlock region = rleBlock.getRegion(1, 2);
+
+        MethodHandle equalBlockBlock = TYPE_OPERATORS.getEqualOperator(VARIANT, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, VALUE_BLOCK_POSITION_NOT_NULL));
+        MethodHandle equalBlockStack = TYPE_OPERATORS.getEqualOperator(VARIANT, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, NEVER_NULL));
+        MethodHandle equalStackBlock = TYPE_OPERATORS.getEqualOperator(VARIANT, simpleConvention(FAIL_ON_NULL, NEVER_NULL, VALUE_BLOCK_POSITION_NOT_NULL));
+        MethodHandle hashBlock = TYPE_OPERATORS.getXxHash64Operator(VARIANT, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL));
+
+        assertThat((boolean) equalBlockBlock.invokeExact((ValueBlock) rleBlock, 0, (ValueBlock) dictionaryBlock, 1)).isTrue();
+        assertThat((boolean) equalBlockBlock.invokeExact((ValueBlock) rleBlock, 0, (ValueBlock) dictionaryBlock, 2)).isFalse();
+        assertThat((boolean) equalBlockBlock.invokeExact((ValueBlock) region, 0, (ValueBlock) dictionaryBlock, 2)).isTrue();
+        assertThat((boolean) equalBlockBlock.invokeExact((ValueBlock) region, 1, (ValueBlock) dictionaryBlock, 0)).isTrue();
+
+        assertThat((boolean) equalBlockStack.invokeExact((ValueBlock) region, 0, secondObject)).isTrue();
+        assertThat((boolean) equalStackBlock.invokeExact(secondObject, (ValueBlock) region, 0)).isTrue();
+        assertThat((boolean) equalBlockStack.invokeExact((ValueBlock) dictionaryBlock, 0, primitive)).isTrue();
+        assertThat((boolean) equalBlockStack.invokeExact((ValueBlock) region, 0, firstObject)).isFalse();
+
+        assertThat((long) hashBlock.invokeExact((ValueBlock) rleBlock, 0)).isEqualTo(firstObject.longHashCode());
+        assertThat((long) hashBlock.invokeExact((ValueBlock) dictionaryBlock, 1)).isEqualTo(firstObject.longHashCode());
+        assertThat((long) hashBlock.invokeExact((ValueBlock) region, 0)).isEqualTo(secondObject.longHashCode());
+        assertThat((long) hashBlock.invokeExact((ValueBlock) dictionaryBlock, 0)).isEqualTo(primitive.longHashCode());
+    }
+
+    @Test
+    public void testBlockPositionEqualHandlesNaNAndUnsortedDuplicateMetadata()
+            throws Throwable
+    {
+        MethodHandle equalBlockBlock = TYPE_OPERATORS.getEqualOperator(VARIANT, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, VALUE_BLOCK_POSITION_NOT_NULL));
+
+        BlockBuilder nanBuilder = VARIANT.createBlockBuilder(null, 4);
+        VARIANT.writeObject(nanBuilder, Variant.ofDouble(Double.NaN));
+        VARIANT.writeObject(nanBuilder, Variant.ofFloat(Float.NaN));
+        VARIANT.writeObject(nanBuilder, Variant.ofArray(ImmutableList.of(Variant.ofDouble(Double.NaN))));
+        VARIANT.writeObject(nanBuilder, Variant.ofObject(ImmutableMap.of(utf8Slice("n"), Variant.ofDouble(Double.NaN))));
+        ValueBlock nanBlock = nanBuilder.buildValueBlock();
+        for (int position = 0; position < nanBlock.getPositionCount(); position++) {
+            assertThat((boolean) equalBlockBlock.invokeExact(nanBlock, position, nanBlock, position)).isFalse();
+        }
+
+        // Unsorted metadata dictionary with duplicate field name "a" at IDs 0 and 1
+        Slice duplicateNameMetadata = Slices.wrappedBuffer(
+                Header.metadataHeader(false, 1),
+                (byte) 2, // dictionarySize = 2
+                (byte) 0,
+                (byte) 1,
+                (byte) 2, // offsets: [0, 1, 2]
+                (byte) 'a',
+                (byte) 'a');
+        Slice objectWithFieldId0 = Slices.wrappedBuffer(
+                Header.objectHeader(1, 1, false),
+                (byte) 1, // count = 1
+                (byte) 0, // fieldId = 0 ("a")
+                (byte) 0,
+                (byte) 2, // value offsets: [0, 2]
+                Header.primitiveHeader(Header.PrimitiveType.INT8),
+                (byte) 7);
+        Slice objectWithFieldId1 = Slices.wrappedBuffer(
+                Header.objectHeader(1, 1, false),
+                (byte) 1, // count = 1
+                (byte) 1, // fieldId = 1 ("a")
+                (byte) 0,
+                (byte) 2, // value offsets: [0, 2]
+                Header.primitiveHeader(Header.PrimitiveType.INT8),
+                (byte) 7);
+
+        VariableWidthBlockBuilder singleMetadata = new VariableWidthBlockBuilder(null, 1, 16);
+        singleMetadata.writeEntry(duplicateNameMetadata);
+        Block rleMetadata = RunLengthEncodedBlock.create(singleMetadata.buildValueBlock(), 2);
+
+        VariableWidthBlockBuilder valuesBuilder = new VariableWidthBlockBuilder(null, 2, 16);
+        valuesBuilder.writeEntry(objectWithFieldId0);
+        valuesBuilder.writeEntry(objectWithFieldId1);
+        VariantBlock block = VariantBlock.create(2, rleMetadata, valuesBuilder.buildValueBlock(), Optional.empty());
+
+        assertThat((boolean) equalBlockBlock.invokeExact((ValueBlock) block, 0, (ValueBlock) block, 1)).isTrue();
+    }
+
+    @Test
+    public void testBlockPositionEqualAndHashEnforcePerRowBounds()
+            throws Throwable
+    {
+        // Row 0 is a malformed short string claiming length 6 with only 3 payload bytes ("abc"),
+        // followed by row 1 ("xy") on the same backing page slice.
+        Slice truncatedShortString = Slices.wrappedBuffer(Header.shortStringHeader(6), (byte) 'a', (byte) 'b', (byte) 'c');
+        Slice nextRow = Variant.ofString("xy").data();
+
+        VariableWidthBlockBuilder metadataBuilder = new VariableWidthBlockBuilder(null, 2, 16);
+        metadataBuilder.writeEntry(EMPTY_METADATA.toSlice());
+        metadataBuilder.writeEntry(EMPTY_METADATA.toSlice());
+
+        VariableWidthBlockBuilder valuesBuilder = new VariableWidthBlockBuilder(null, 2, 16);
+        valuesBuilder.writeEntry(truncatedShortString);
+        valuesBuilder.writeEntry(nextRow);
+        VariantBlock block = VariantBlock.create(2, metadataBuilder.buildValueBlock(), valuesBuilder.buildValueBlock(), Optional.empty());
+
+        MethodHandle equalBlockStack = TYPE_OPERATORS.getEqualOperator(VARIANT, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, NEVER_NULL));
+        MethodHandle hashBlock = TYPE_OPERATORS.getXxHash64Operator(VARIANT, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL));
+
+        assertThatThrownBy(() -> {
+            boolean _ = (boolean) equalBlockStack.invokeExact((ValueBlock) block, 0, Variant.ofString("abc"));
+        }).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> {
+            long _ = (long) hashBlock.invokeExact((ValueBlock) block, 0);
+        }).isInstanceOf(IndexOutOfBoundsException.class);
     }
 }

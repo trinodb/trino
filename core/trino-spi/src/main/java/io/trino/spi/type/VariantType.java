@@ -30,6 +30,7 @@ import io.trino.spi.function.ScalarOperator;
 import io.trino.spi.variant.Header;
 import io.trino.spi.variant.Metadata;
 import io.trino.spi.variant.Variant;
+import io.trino.spi.variant.VariantUtils;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
@@ -313,9 +314,57 @@ public final class VariantType
         return left.equals(right);
     }
 
+    @ScalarOperator(EQUAL)
+    private static boolean equalOperator(
+            @BlockPosition VariantBlock leftBlock,
+            @BlockIndex int leftPosition,
+            @BlockPosition VariantBlock rightBlock,
+            @BlockIndex int rightPosition)
+    {
+        return VariantUtils.equals(
+                leftBlock.getMetadata(leftPosition),
+                leftBlock.getValueSlice(),
+                leftBlock.getValueOffset(leftPosition),
+                leftBlock.getValueLength(leftPosition),
+                rightBlock.getMetadata(rightPosition),
+                rightBlock.getValueSlice(),
+                rightBlock.getValueOffset(rightPosition),
+                rightBlock.getValueLength(rightPosition));
+    }
+
+    @ScalarOperator(EQUAL)
+    private static boolean equalOperator(@BlockPosition VariantBlock leftBlock, @BlockIndex int leftPosition, Variant right)
+    {
+        return VariantUtils.equals(
+                leftBlock.getMetadata(leftPosition),
+                leftBlock.getValueSlice(),
+                leftBlock.getValueOffset(leftPosition),
+                leftBlock.getValueLength(leftPosition),
+                right.metadata(),
+                right.data(),
+                0,
+                right.data().length());
+    }
+
+    @ScalarOperator(EQUAL)
+    private static boolean equalOperator(Variant left, @BlockPosition VariantBlock rightBlock, @BlockIndex int rightPosition)
+    {
+        return equalOperator(rightBlock, rightPosition, left);
+    }
+
     @ScalarOperator(XX_HASH_64)
     private static long xxHash64Operator(Variant value)
     {
         return value.longHashCode();
+    }
+
+    @ScalarOperator(XX_HASH_64)
+    private static long xxHash64Operator(@BlockPosition VariantBlock block, @BlockIndex int position)
+    {
+        return VariantUtils.hashCode(
+                block.getMetadata(position),
+                block.getValueSlice(),
+                block.getValueOffset(position),
+                block.getValueLength(position));
     }
 }
