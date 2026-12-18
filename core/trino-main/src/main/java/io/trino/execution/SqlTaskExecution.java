@@ -41,6 +41,7 @@ import io.trino.operator.DriverFactory;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.PipelineContext;
 import io.trino.operator.TaskContext;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.SplitWeight;
 import io.trino.spi.TrinoException;
 import io.trino.sql.planner.LocalExecutionPlanner.LocalExecutionPlan;
@@ -176,7 +177,9 @@ public class SqlTaskExecution
             // don't register the task if it is already completed (most likely failed during planning above)
             if (taskStateMachine.getState().isTerminatingOrDone()) {
                 taskHandle = null;
-                driverFactories.forEach(DriverFactory::noMoreDrivers);
+                try (var closer = UncheckedCloser.create()) {
+                    registerDriverFactoryCleanup(closer, driverFactories);
+                }
             }
             else {
                 List<PipelineContext> leafPipelineContexts = this.driverRunnerFactoriesWithSplitLifeCycle.values().stream()
@@ -232,20 +235,30 @@ public class SqlTaskExecution
                 getMaxDriversPerTask(taskContext.getSession()),
                 taskMemory);
         taskStateMachine.addStateChangeListener(state -> {
-            if (state.isTerminatingOrDone()) {
-                if (!taskHandle.isDestroyed()) {
-                    taskExecutor.removeTask(taskHandle);
-                    for (DriverFactory factory : driverFactories) {
-                        factory.noMoreDrivers();
-                    }
-                }
-                // Need to re-check the live driver count since termination may have occurred without any running
+            if (!state.isTerminatingOrDone()) {
+                return;
+            }
+            // Every cleanup step runs even if an earlier one fails. The closer runs steps in reverse, so the task leaves the
+            // executor first, and termination is checked last, since there may be no live driver left to complete it
+            try (var closer = UncheckedCloser.create()) {
                 if (state.isTerminating()) {
-                    driverAndTaskTerminationTracker.checkTaskTermination();
+                    closer.register(driverAndTaskTerminationTracker::checkTaskTermination);
+                }
+                if (!taskHandle.isDestroyed()) {
+                    registerDriverFactoryCleanup(closer, driverFactories);
+                    closer.register(() -> taskExecutor.removeTask(taskHandle));
                 }
             }
         });
         return taskHandle;
+    }
+
+    private static void registerDriverFactoryCleanup(UncheckedCloser closer, List<DriverFactory> driverFactories)
+    {
+        // The closer runs in reverse registration order, so register in reverse to close the factories in plan order
+        for (DriverFactory driverFactory : driverFactories.reversed()) {
+            closer.register(driverFactory::noMoreDrivers);
+        }
     }
 
     private static final QueryContextVisitor<Void, Long> LEAF_DRIVER_BYTES = new TraversingQueryContextVisitor<>()
