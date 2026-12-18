@@ -32,7 +32,10 @@ import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZonedDateTime;
+import java.util.List;
 import java.util.Map;
 
 import static io.airlift.slice.Slices.utf8Slice;
@@ -379,56 +382,56 @@ public class TestUtcConstraintExtractor
         long startOfDateUtc = timestampTzMillisFromEpochMillis(startOfDateUtcEpochMillis);
         long startOfNextDateUtc = timestampTzMillisFromEpochMillis(startOfDateUtcEpochMillis + MILLISECONDS_PER_DAY);
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncateToDay, someMidnightExpression)),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.range(columnType, startOfDateUtc, true, startOfNextDateUtc, false)))));
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.range(columnType, startOfDateUtc, true, startOfNextDateUtc, false))))));
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncateToDay, someMiddayExpression)),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.none());
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.none()));
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, NOT_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncateToDay, someMidnightExpression)),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(
                         Range.lessThan(columnType, startOfDateUtc),
-                        Range.greaterThanOrEqual(columnType, startOfNextDateUtc)))));
+                        Range.greaterThanOrEqual(columnType, startOfNextDateUtc))))));
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, LESS_THAN_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncateToDay, someMidnightExpression)),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, startOfDateUtc)))));
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, startOfDateUtc))))));
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, LESS_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncateToDay, someMidnightExpression)),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, startOfNextDateUtc)))));
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, startOfNextDateUtc))))));
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, GREATER_THAN_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncateToDay, someMidnightExpression)),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.greaterThanOrEqual(columnType, startOfNextDateUtc)))));
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.greaterThanOrEqual(columnType, startOfNextDateUtc))))));
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, GREATER_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncateToDay, someMidnightExpression)),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.greaterThanOrEqual(columnType, startOfDateUtc)))));
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.greaterThanOrEqual(columnType, startOfDateUtc))))));
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, IDENTICAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncateToDay, someMidnightExpression)),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(
-                        columnHandle, Domain.create(ValueSet.ofRanges(Range.range(columnType, startOfDateUtc, true, startOfNextDateUtc, false)), false))));
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(
+                        columnHandle, Domain.create(ValueSet.ofRanges(Range.range(columnType, startOfDateUtc, true, startOfNextDateUtc, false)), false)))));
     }
 
     @Test
@@ -491,34 +494,34 @@ public class TestUtcConstraintExtractor
         long periodStart = timestampTzMillisFromEpochMillis(periodStartMillis);
         long nextPeriodStart = timestampTzMillisFromEpochMillis(nextPeriodStartMillis);
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(
                                 truncate,
                                 new Constant(periodStart, columnType))),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.range(columnType, periodStart, true, nextPeriodStart, false)))));
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.range(columnType, periodStart, true, nextPeriodStart, false))))));
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(
                                 truncate,
                                 new Constant(timestampTzMillisFromEpochMillis(periodStartMillis + MILLISECONDS_PER_DAY), columnType))),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.none());
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.none()));
 
-        assertThat(extract(constraint(new Call(BOOLEAN, NOT_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, periodStart), Range.greaterThanOrEqual(columnType, nextPeriodStart)))));
-        assertThat(extract(constraint(new Call(BOOLEAN, LESS_THAN_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, periodStart)))));
-        assertThat(extract(constraint(new Call(BOOLEAN, LESS_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, nextPeriodStart)))));
-        assertThat(extract(constraint(new Call(BOOLEAN, GREATER_THAN_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.greaterThanOrEqual(columnType, nextPeriodStart)))));
-        assertThat(extract(constraint(new Call(BOOLEAN, GREATER_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.greaterThanOrEqual(columnType, periodStart)))));
-        assertThat(extract(constraint(new Call(BOOLEAN, IDENTICAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, Domain.create(ValueSet.ofRanges(Range.range(columnType, periodStart, true, nextPeriodStart, false)), false))));
+        assertThat(extractDateTrunc(constraint(new Call(BOOLEAN, NOT_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, periodStart), Range.greaterThanOrEqual(columnType, nextPeriodStart))))));
+        assertThat(extractDateTrunc(constraint(new Call(BOOLEAN, LESS_THAN_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, periodStart))))));
+        assertThat(extractDateTrunc(constraint(new Call(BOOLEAN, LESS_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, nextPeriodStart))))));
+        assertThat(extractDateTrunc(constraint(new Call(BOOLEAN, GREATER_THAN_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.greaterThanOrEqual(columnType, nextPeriodStart))))));
+        assertThat(extractDateTrunc(constraint(new Call(BOOLEAN, GREATER_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.greaterThanOrEqual(columnType, periodStart))))));
+        assertThat(extractDateTrunc(constraint(new Call(BOOLEAN, IDENTICAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, Domain.create(ValueSet.ofRanges(Range.range(columnType, periodStart, true, nextPeriodStart, false)), false)))));
     }
 
     /// Test equivalent of `io.trino.sql.planner.ComparisonPreimages` for [TimestampWithTimeZoneType].
@@ -552,56 +555,56 @@ public class TestUtcConstraintExtractor
         LongTimestampWithTimeZone startOfDateUtc = timestampTzMicrosFromEpochMillis(startOfDateUtcEpochMillis);
         LongTimestampWithTimeZone startOfNextDateUtc = timestampTzMicrosFromEpochMillis(startOfDateUtcEpochMillis + MILLISECONDS_PER_DAY);
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncateToDay, someMidnightExpression)),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.range(columnType, startOfDateUtc, true, startOfNextDateUtc, false)))));
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.range(columnType, startOfDateUtc, true, startOfNextDateUtc, false))))));
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncateToDay, someMiddayExpression)),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.none());
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.none()));
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, NOT_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncateToDay, someMidnightExpression)),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(
                         Range.lessThan(columnType, startOfDateUtc),
-                        Range.greaterThanOrEqual(columnType, startOfNextDateUtc)))));
+                        Range.greaterThanOrEqual(columnType, startOfNextDateUtc))))));
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, LESS_THAN_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncateToDay, someMidnightExpression)),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, startOfDateUtc)))));
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, startOfDateUtc))))));
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, LESS_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncateToDay, someMidnightExpression)),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, startOfNextDateUtc)))));
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, startOfNextDateUtc))))));
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, GREATER_THAN_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncateToDay, someMidnightExpression)),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.greaterThanOrEqual(columnType, startOfNextDateUtc)))));
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.greaterThanOrEqual(columnType, startOfNextDateUtc))))));
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, GREATER_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncateToDay, someMidnightExpression)),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.greaterThanOrEqual(columnType, startOfDateUtc)))));
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.greaterThanOrEqual(columnType, startOfDateUtc))))));
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, IDENTICAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncateToDay, someMidnightExpression)),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(
-                        columnHandle, Domain.create(ValueSet.ofRanges(Range.range(columnType, startOfDateUtc, true, startOfNextDateUtc, false)), false))));
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(
+                        columnHandle, Domain.create(ValueSet.ofRanges(Range.range(columnType, startOfDateUtc, true, startOfNextDateUtc, false)), false)))));
     }
 
     @Test
@@ -664,34 +667,34 @@ public class TestUtcConstraintExtractor
         LongTimestampWithTimeZone periodStart = timestampTzMicrosFromEpochMillis(periodStartMillis);
         LongTimestampWithTimeZone nextPeriodStart = timestampTzMicrosFromEpochMillis(nextPeriodStartMillis);
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(
                                 truncate,
                                 new Constant(periodStart, columnType))),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.range(columnType, periodStart, true, nextPeriodStart, false)))));
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.range(columnType, periodStart, true, nextPeriodStart, false))))));
 
-        assertThat(extract(
+        assertThat(extractDateTrunc(
                 constraint(
                         new Call(BOOLEAN, EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(
                                 truncate,
                                 new Constant(LongTimestampWithTimeZone.fromEpochMillisAndFraction(periodStartMillis, PICOSECONDS_PER_MICROSECOND, UTC_KEY), columnType))),
                         Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.none());
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.none()));
 
-        assertThat(extract(constraint(new Call(BOOLEAN, NOT_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, periodStart), Range.greaterThanOrEqual(columnType, nextPeriodStart)))));
-        assertThat(extract(constraint(new Call(BOOLEAN, LESS_THAN_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, periodStart)))));
-        assertThat(extract(constraint(new Call(BOOLEAN, LESS_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, nextPeriodStart)))));
-        assertThat(extract(constraint(new Call(BOOLEAN, GREATER_THAN_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.greaterThanOrEqual(columnType, nextPeriodStart)))));
-        assertThat(extract(constraint(new Call(BOOLEAN, GREATER_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.greaterThanOrEqual(columnType, periodStart)))));
-        assertThat(extract(constraint(new Call(BOOLEAN, IDENTICAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
-                .isEqualTo(TupleDomain.withColumnDomains(Map.of(columnHandle, Domain.create(ValueSet.ofRanges(Range.range(columnType, periodStart, true, nextPeriodStart, false)), false))));
+        assertThat(extractDateTrunc(constraint(new Call(BOOLEAN, NOT_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, periodStart), Range.greaterThanOrEqual(columnType, nextPeriodStart))))));
+        assertThat(extractDateTrunc(constraint(new Call(BOOLEAN, LESS_THAN_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, periodStart))))));
+        assertThat(extractDateTrunc(constraint(new Call(BOOLEAN, LESS_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.lessThan(columnType, nextPeriodStart))))));
+        assertThat(extractDateTrunc(constraint(new Call(BOOLEAN, GREATER_THAN_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.greaterThanOrEqual(columnType, nextPeriodStart))))));
+        assertThat(extractDateTrunc(constraint(new Call(BOOLEAN, GREATER_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, domain(Range.greaterThanOrEqual(columnType, periodStart))))));
+        assertThat(extractDateTrunc(constraint(new Call(BOOLEAN, IDENTICAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(truncate, new Constant(periodStart, columnType))), Map.of(timestampTzColumnSymbol, columnHandle))))
+                .isEqualTo(withFailingTruncations(columnHandle, columnType, TupleDomain.withColumnDomains(Map.of(columnHandle, Domain.create(ValueSet.ofRanges(Range.range(columnType, periodStart, true, nextPeriodStart, false)), false)))));
     }
 
     /// Test equivalent of `io.trino.sql.planner.ComparisonPreimages` for [TimestampWithTimeZoneType].
@@ -835,6 +838,28 @@ public class TestUtcConstraintExtractor
     }
 
     @Test
+    public void testUnrepresentableBoundsAreNotExtracted()
+    {
+        // A bound beyond the range of the type cannot be built, so the comparison is left to the engine, which
+        // finds that no value matches
+        String column = "timestamp_tz_symbol";
+        for (TimestampWithTimeZoneType type : List.of(TIMESTAMP_TZ_MILLIS, TIMESTAMP_TZ_MICROS)) {
+            Variable variable = new Variable(column, type);
+            Map<String, ColumnHandle> assignments = Map.of(column, new TestingColumnHandle(column));
+            ConnectorExpression year = new Call(BIGINT, new FunctionName("year"), ImmutableList.of(variable));
+            ConnectorExpression date = new Call(DATE, CAST_FUNCTION_NAME, ImmutableList.of(variable));
+            for (ConnectorExpression comparison : List.of(
+                    new Call(BOOLEAN, EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(year, new Constant(2147483648L, BIGINT))),
+                    new Call(BOOLEAN, EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(year, new Constant(1_000_000L, BIGINT))),
+                    new Call(BOOLEAN, EQUAL_OPERATOR_FUNCTION_NAME, ImmutableList.of(date, new Constant(LocalDate.of(1_000_000, 1, 1).toEpochDay(), DATE))))) {
+                UtcConstraintExtractor.ExtractionResult result = extractTupleDomain(constraint(comparison, assignments));
+                assertThat(result.tupleDomain()).describedAs("%s", comparison).isEqualTo(TupleDomain.all());
+                assertThat(result.remainingExpression()).isEqualTo(comparison);
+            }
+        }
+    }
+
+    @Test
     public void testIntersectSummaryAndExpressionExtraction()
     {
         String timestampTzColumnSymbol = "timestamp_tz_symbol";
@@ -884,6 +909,30 @@ public class TestUtcConstraintExtractor
         assertThat(result.remainingExpression())
                 .isEqualTo(Constant.TRUE);
         return result.tupleDomain();
+    }
+
+    /// Extracts the domain of a comparison through date_trunc, which always contains the values near the minimum of
+    /// the type, on which truncation fails. The domain only prunes, so the comparison remains to raise the failure.
+    /// The assertion compares the result against the expected domain with those values added.
+    private static TupleDomain<ColumnHandle> extractDateTrunc(Constraint constraint)
+    {
+        UtcConstraintExtractor.ExtractionResult result = extractTupleDomain(constraint);
+        assertThat(result.remainingExpression())
+                .isEqualTo(constraint.getExpression());
+        return result.tupleDomain();
+    }
+
+    private static TupleDomain<ColumnHandle> withFailingTruncations(ColumnHandle column, TimestampWithTimeZoneType type, TupleDomain<ColumnHandle> expected)
+    {
+        Domain failing = Domain.create(ValueSet.ofRanges(Range.lessThan(type, truncationSafeMinimum(type))), false);
+        Domain domain = expected.isNone() ? Domain.none(type) : expected.getDomains().orElseThrow().getOrDefault(column, Domain.all(type));
+        return TupleDomain.withColumnDomains(Map.of(column, domain.union(failing)));
+    }
+
+    private static Object truncationSafeMinimum(TimestampWithTimeZoneType type)
+    {
+        long epochMillis = ZonedDateTime.of(Instant.ofEpochMilli(Long.MIN_VALUE >> 12).atZone(UTC).getYear() + 1, 1, 1, 0, 0, 0, 0, UTC).toEpochSecond() * MILLISECONDS_PER_SECOND;
+        return type.isShort() ? timestampTzMillisFromEpochMillis(epochMillis) : LongTimestampWithTimeZone.fromEpochMillisAndFraction(epochMillis, 0, UTC_KEY);
     }
 
     private static Constraint constraint(ConnectorExpression expression, Map<String, ColumnHandle> assignments)

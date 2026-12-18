@@ -19,15 +19,18 @@ import io.trino.spi.function.DomainPreimage;
 import io.trino.spi.function.DomainPreimage.Context;
 import io.trino.spi.function.PreimageResult;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
+import io.trino.type.CoercionFailures;
 
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.zone.ZoneOffsetTransition;
 import java.time.zone.ZoneRules;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
 
@@ -60,6 +63,23 @@ public final class TimestampWithTimeZoneCastPreimage
             }
             return Optional.empty();
         }
+    }
+
+    @Override
+    public Optional<ValueSet> definedInputs(Context context)
+    {
+        Type source = context.signature().getArgumentTypes().getFirst();
+        Type target = context.signature().getReturnType();
+        if (!CastPreimages.eligible(context, source, target)) {
+            return Optional.empty();
+        }
+        if (!CoercionFailures.mayFail(source, target)) {
+            return Optional.of(ValueSet.all(source));
+        }
+        // A timestamp with time zone holds fewer milliseconds than the source, and the session zone shifts
+        // the boundary, so the cast itself locates the inputs it can represent
+        Function<Object, Object> cast = value -> context.functions().invoke(List.of(value));
+        return CastPreimages.definedInterval(CastPreimages.representableValues(source), target, cast);
     }
 
     private static Optional<RangeProjection> bound(Context context, Type source, Type target, Comparator<Object> comparison, Object value, boolean lower, boolean inclusive)

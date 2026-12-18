@@ -49,6 +49,7 @@ import io.trino.plugin.jdbc.LongWriteFunction;
 import io.trino.plugin.jdbc.ObjectReadFunction;
 import io.trino.plugin.jdbc.ObjectWriteFunction;
 import io.trino.plugin.jdbc.PredicatePushdownController;
+import io.trino.plugin.jdbc.PredicatePushdownController.DomainPushdownResult;
 import io.trino.plugin.jdbc.PreparedQuery;
 import io.trino.plugin.jdbc.QueryBuilder;
 import io.trino.plugin.jdbc.ReadFunction;
@@ -100,6 +101,8 @@ import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.statistics.ColumnStatistics;
 import io.trino.spi.statistics.Estimate;
 import io.trino.spi.statistics.TableStatistics;
@@ -139,6 +142,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -236,6 +240,7 @@ import static io.trino.spi.type.TimeType.createTimeType;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.TimestampType.createTimestampType;
 import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType;
+import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_DAY;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
@@ -280,6 +285,22 @@ public class PostgreSqlClient
     private static final int UNCONSTRAINED_NUMERIC_COLUMN_SIZE = 0;
 
     private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ofPattern("HH:mm:ss.SSSSSS");
+
+    // A timestamp before year 1 is written with a negative ISO year, which PostgreSQL does not accept, so a domain is
+    // widened to have no such bound before it is pushed down: every value before year 1 is selected by one range.
+    private static final long YEAR_ONE_MICROS = LocalDateTime.of(1, 1, 1, 0, 0).toEpochSecond(ZoneOffset.UTC) * MICROSECONDS_PER_SECOND;
+
+    private static final PredicatePushdownController POSTGRESQL_TIMESTAMP_PUSHDOWN = (session, domain) -> {
+        if (domain.isOnlyNull() || domain.getValues().isNone() || domain.getValues().isAll()) {
+            return FULL_PUSHDOWN.apply(session, domain);
+        }
+        ValueSet widened = withoutBoundsBeforeYearOne(domain.getValues());
+        if (widened.equals(domain.getValues())) {
+            return FULL_PUSHDOWN.apply(session, domain);
+        }
+        // The widened domain selects more rows than the original one, which Trino still applies
+        return new DomainPushdownResult(FULL_PUSHDOWN.apply(session, Domain.create(widened, domain.isNullAllowed())).getPushedDown(), domain);
+    };
 
     private static final PredicatePushdownController POSTGRESQL_STRING_COLLATION_AWARE_PUSHDOWN = (session, domain) -> {
         if (domain.isOnlyNull()) {
@@ -702,7 +723,8 @@ public class PostgreSqlClient
                 yield Optional.of(ColumnMapping.longMapping(
                         timestampType,
                         timestampReadFunction(timestampType),
-                        PostgreSqlClient::shortTimestampWriteFunction));
+                        PostgreSqlClient::shortTimestampWriteFunction,
+                        POSTGRESQL_TIMESTAMP_PUSHDOWN));
             }
 
             case Types.ARRAY -> {
@@ -2134,5 +2156,17 @@ public class PostgreSqlClient
             requireNonNull(distinctValuesIndicator, "distinctValuesIndicator is null");
             requireNonNull(averageColumnLength, "averageColumnLength is null");
         }
+    }
+
+    /// Replaces the part of `values` before year 1 with every value before year 1
+    private static ValueSet withoutBoundsBeforeYearOne(ValueSet values)
+    {
+        Type type = values.getType();
+        ValueSet beforeYearOne = ValueSet.ofRanges(Range.lessThan(type, YEAR_ONE_MICROS));
+        ValueSet fromYearOne = values.subtract(beforeYearOne);
+        if (!values.overlaps(beforeYearOne)) {
+            return fromYearOne;
+        }
+        return fromYearOne.union(beforeYearOne);
     }
 }

@@ -812,16 +812,19 @@ public class TestDeltaLakeConnectorTest
 
         // date_trunc optimization
         assertThat(query("SELECT * FROM " + tableName + " WHERE date_trunc('day', part) >= TIMESTAMP '2005-09-10 07:00:00.000 +07:00'"))
-                .isFullyPushedDown()
+                .isNotFullyPushedDown(FilterNode.class)
                 .matches("VALUES " +
                         "(3, TIMESTAMP '2023-11-21 07:19:00.000000 UTC')," +
                         "(4, TIMESTAMP '2005-09-10 13:00:00.000000 UTC')");
 
+        // date_trunc fails for values near the minimum of the type, which the pushed-down domain keeps, so the scan
+        // remains even though no value matches
         assertThat(query("SELECT * FROM " + tableName + " WHERE date_trunc('day', part) = TIMESTAMP '2005-09-10 00:00:00.000 +07:00'"))
-                .isReplacedWithEmptyValues();
+                .isNotFullyPushedDown(FilterNode.class)
+                .returnsEmptyResult();
 
         assertThat(query("SELECT * FROM " + tableName + " WHERE date_trunc('hour', part) >= TIMESTAMP '2005-09-10 13:00:00.001 +00:00'"))
-                .isFullyPushedDown()
+                .isNotFullyPushedDown(FilterNode.class)
                 .matches("VALUES " +
                         "(3, TIMESTAMP '2023-11-21 07:19:00.000000 UTC')");
 
@@ -832,15 +835,16 @@ public class TestDeltaLakeConnectorTest
                         .setTimeZoneKey(getTimeZoneKey("Asia/Kathmandu"))
                         .build(),
                 "SELECT * FROM " + tableName + " WHERE date_trunc('day', part) = DATE '2005-09-10'"))
-                .isReplacedWithEmptyValues();
+                .isNotFullyPushedDown(FilterNode.class)
+                .returnsEmptyResult();
 
         assertThat(query("SELECT * FROM " + tableName + " WHERE date_trunc('week', part) >= TIMESTAMP '2005-09-10 00:00:00.000 +00:00'"))
-                .isFullyPushedDown()
+                .isNotFullyPushedDown(FilterNode.class)
                 .matches("VALUES " +
                         "(3, TIMESTAMP '2023-11-21 07:19:00.000000 UTC')");
 
         assertThat(query("SELECT * FROM " + tableName + " WHERE date_trunc('quarter', part) = TIMESTAMP '2005-07-01 00:00:00.000 +00:00'"))
-                .isFullyPushedDown()
+                .isNotFullyPushedDown(FilterNode.class)
                 .matches("VALUES " +
                         "(4, TIMESTAMP '2005-09-10 13:00:00.000000 UTC')");
 

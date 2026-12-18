@@ -185,4 +185,14 @@ public final class VarcharToCharPreimage
         }
         return Range.all(source);
     }
+
+    @Override
+    public Optional<ValueSet> definedInputs(Context context)
+    {
+        if (context.signature().getArgumentTypes().getFirst() instanceof VarcharType && context.signature().getReturnType() instanceof CharType) {
+            // A cast to a shorter char truncates instead of failing
+            return CastPreimages.allInputs(context);
+        }
+        return Optional.empty();
+    }
 }
