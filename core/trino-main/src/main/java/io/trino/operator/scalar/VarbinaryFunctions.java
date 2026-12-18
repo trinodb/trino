@@ -23,6 +23,9 @@ import io.airlift.slice.Slices;
 import io.airlift.slice.SpookyHashV2;
 import io.airlift.slice.XxHash64;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.VariableWidthBlock;
+import io.trino.spi.function.BlockIndex;
+import io.trino.spi.function.BlockPosition;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
@@ -53,6 +56,13 @@ public final class VarbinaryFunctions
     public static long length(@SqlType(StandardTypes.VARBINARY) Slice slice)
     {
         return slice.length();
+    }
+
+    @ScalarFunction("length")
+    @SqlType(StandardTypes.BIGINT)
+    public static long length(@BlockPosition @SqlType(value = StandardTypes.VARBINARY, nativeContainerType = Slice.class) VariableWidthBlock block, @BlockIndex int position)
+    {
+        return block.getSliceLength(position);
     }
 
     @Description("Encode binary data as base64")
