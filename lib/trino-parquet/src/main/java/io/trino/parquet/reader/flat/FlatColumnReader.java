@@ -562,6 +562,8 @@ public class FlatColumnReader<BufferType>
             readFlatPageV2(dataPageV2);
         }
         updateMemoryUsage();
+        // The page must be charged before its column chunk input can be released
+        pageReader.releaseInputIfExhausted();
 
         remainingPageValueCount = page.getValueCount();
         return page;

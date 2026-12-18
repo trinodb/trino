@@ -18,9 +18,11 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
 import com.google.common.io.Resources;
+import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.memory.context.AggregatedMemoryContext;
+import io.trino.memory.context.MemoryReservationHandler;
 import io.trino.parquet.Column;
 import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetCorruptionException;
@@ -28,6 +30,7 @@ import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.metadata.BlockMetadata;
+import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
 import io.trino.parquet.writer.ParquetWriterOptions;
@@ -78,16 +81,21 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetTestUtils.createArrayBlock;
 import static io.trino.parquet.ParquetTestUtils.createParquetReader;
@@ -267,6 +275,61 @@ public class TestParquetReader
 
         reader.close();
         assertThat(memoryContext.getBytes()).isEqualTo(0);
+    }
+
+    @Test
+    public void testColumnChunksReleasedOnceRead()
+            throws IOException
+    {
+        // One row group with one compressed page per column, whose two column chunks are read as one range
+        int rowCount = 100;
+        List<String> columnNames = ImmutableList.of("columnA", "columnB");
+        List<Type> types = ImmutableList.of(BIGINT, BIGINT);
+        ParquetDataSource dataSource = new TestingParquetDataSource(
+                writeParquetFile(ParquetWriterOptions.builder().build(), types, columnNames, generateInputPages(types, rowCount, 1)),
+                ParquetReaderOptions.defaultOptions());
+        ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, Optional.empty());
+        List<ColumnChunkMetadata> columnChunks = getOnlyElement(parquetMetadata.getBlocks()).columns();
+        long rangeBytes = columnChunks.getLast().getStartingPos() + columnChunks.getLast().getTotalSize() - columnChunks.getFirst().getStartingPos();
+
+        // The memory charged to each kind of context, and the page charge when the range is released
+        Map<String, Long> charges = new HashMap<>();
+        AtomicLong pageChargeAtRelease = new AtomicLong(-1);
+        AggregatedMemoryContext memoryContext = newRootAggregatedMemoryContext(new MemoryReservationHandler()
+        {
+            @Override
+            public ListenableFuture<Void> reserveMemory(String allocationTag, long delta)
+            {
+                if (allocationTag.equals("ReferenceCountedReader") && delta < 0) {
+                    pageChargeAtRelease.set(charges.getOrDefault(ColumnReader.class.getSimpleName(), 0L));
+                }
+                charges.merge(allocationTag, delta, Long::sum);
+                return immediateVoidFuture();
+            }
+
+            @Override
+            public boolean tryReserveMemory(String allocationTag, long delta)
+            {
+                reserveMemory(allocationTag, delta);
+                return true;
+            }
+        }, 0);
+
+        try (ParquetReader reader = createParquetReader(dataSource, parquetMetadata, memoryContext, types, columnNames)) {
+            SourcePage page = reader.nextPage();
+            // The first batch ends before the row group does
+            assertThat(page.getPositionCount()).isLessThan(rowCount);
+
+            // The range stays while the second column is still to be read from it
+            page.getBlock(0);
+            assertThat(charges).containsEntry("ReferenceCountedReader", rangeBytes);
+
+            // Once both columns have read and charged their only page, the range is released before the row group ends
+            page.getBlock(1);
+            assertThat(charges).containsEntry("ReferenceCountedReader", 0L);
+            // Both pages are charged before the range is released
+            assertThat(pageChargeAtRelease.get()).isPositive().isEqualTo(charges.get(ColumnReader.class.getSimpleName()));
+        }
     }
 
     @Test
