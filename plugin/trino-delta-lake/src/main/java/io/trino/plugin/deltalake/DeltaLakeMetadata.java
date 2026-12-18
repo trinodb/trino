@@ -3151,7 +3151,6 @@ public class DeltaLakeMetadata
                         tableHandle.getMetadataEntry().getOriginalPartitionColumns(),
                         maxScannedFileSize,
                         Optional.empty(),
-                        tableHandle.getEnforcedPartitionConstraint(),
                         tableHandle.toCredentialsHandle()),
                 tableHandle.getLocation()));
     }
@@ -3207,9 +3206,7 @@ public class DeltaLakeMetadata
 
         return new BeginTableExecuteResult<>(
                 executeHandle.withProcedureHandle(
-                        optimizeHandle
-                                .withCurrentVersion(table.getReadVersion())
-                                .withEnforcedPartitionConstraint(table.getEnforcedPartitionConstraint())),
+                        optimizeHandle.withCurrentVersion(table.getReadVersion())),
                 table.forOptimize(true, optimizeHandle.getMaxScannedFileSize()));
     }
 

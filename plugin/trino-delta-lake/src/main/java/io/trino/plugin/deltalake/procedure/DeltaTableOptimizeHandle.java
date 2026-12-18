@@ -21,7 +21,6 @@ import io.trino.plugin.deltalake.DeltaLakeColumnHandle;
 import io.trino.plugin.deltalake.metastore.VendedCredentialsHandle;
 import io.trino.plugin.deltalake.transactionlog.MetadataEntry;
 import io.trino.plugin.deltalake.transactionlog.ProtocolEntry;
-import io.trino.spi.predicate.TupleDomain;
 
 import java.util.List;
 import java.util.Optional;
@@ -38,7 +37,6 @@ public class DeltaTableOptimizeHandle
     private final List<String> originalPartitionColumns;
     private final DataSize maxScannedFileSize;
     private final Optional<Long> currentVersion;
-    private final TupleDomain<DeltaLakeColumnHandle> enforcedPartitionConstraint;
     private final VendedCredentialsHandle credentialsHandle;
 
     @JsonCreator
@@ -49,7 +47,6 @@ public class DeltaTableOptimizeHandle
             List<String> originalPartitionColumns,
             DataSize maxScannedFileSize,
             Optional<Long> currentVersion,
-            TupleDomain<DeltaLakeColumnHandle> enforcedPartitionConstraint,
             VendedCredentialsHandle credentialsHandle)
     {
         this.metadataEntry = requireNonNull(metadataEntry, "metadataEntry is null");
@@ -58,7 +55,6 @@ public class DeltaTableOptimizeHandle
         this.originalPartitionColumns = ImmutableList.copyOf(requireNonNull(originalPartitionColumns, "originalPartitionColumns is null"));
         this.maxScannedFileSize = requireNonNull(maxScannedFileSize, "maxScannedFileSize is null");
         this.currentVersion = requireNonNull(currentVersion, "currentVersion is null");
-        this.enforcedPartitionConstraint = requireNonNull(enforcedPartitionConstraint, "enforcedPartitionConstraint is null");
         this.credentialsHandle = requireNonNull(credentialsHandle, "credentialsHandle is null");
     }
 
@@ -72,20 +68,6 @@ public class DeltaTableOptimizeHandle
                 originalPartitionColumns,
                 maxScannedFileSize,
                 Optional.of(currentVersion),
-                enforcedPartitionConstraint,
-                credentialsHandle);
-    }
-
-    public DeltaTableOptimizeHandle withEnforcedPartitionConstraint(TupleDomain<DeltaLakeColumnHandle> enforcedPartitionConstraint)
-    {
-        return new DeltaTableOptimizeHandle(
-                metadataEntry,
-                protocolEntry,
-                tableColumns,
-                originalPartitionColumns,
-                maxScannedFileSize,
-                currentVersion,
-                requireNonNull(enforcedPartitionConstraint, "enforcedPartitionConstraint is null"),
                 credentialsHandle);
     }
 
@@ -126,12 +108,6 @@ public class DeltaTableOptimizeHandle
     public DataSize getMaxScannedFileSize()
     {
         return maxScannedFileSize;
-    }
-
-    @JsonProperty
-    public TupleDomain<DeltaLakeColumnHandle> getEnforcedPartitionConstraint()
-    {
-        return enforcedPartitionConstraint;
     }
 
     @JsonProperty
