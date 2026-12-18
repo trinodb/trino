@@ -716,9 +716,7 @@ public class TestHashDistributionSplitAssigner
                     partitioningScheme,
                     partitionedSources,
                     sourceDataSizeEstimates,
-                    targetPartitionSizeInBytes,
-                    taskTargetMinCount,
-                    taskTargetMaxCount,
+                    new TaskSizing.Hash(targetPartitionSizeInBytes, taskTargetMinCount, taskTargetMaxCount),
                     splittableSources::contains,
                     mergeAllowed);
             HashDistributionSplitAssigner assigner = new HashDistributionSplitAssigner(
@@ -873,9 +871,7 @@ public class TestHashDistributionSplitAssigner
                     partitioningScheme,
                     partitionedSources,
                     sourceDataSizeEstimates,
-                    targetPartitionSizeInBytes,
-                    targetMinTaskCount,
-                    Integer.MAX_VALUE,
+                    new TaskSizing.Hash(targetPartitionSizeInBytes, targetMinTaskCount, Integer.MAX_VALUE),
                     splittableSources::contains,
                     mergeAllowed);
             Set<PartitionMapping> actualGroups = extractMappings(actual);
