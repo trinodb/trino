@@ -33,6 +33,7 @@ import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.DynamicFiltersCollector.VersionedDynamicFilterDomains;
 import io.trino.execution.StateMachine.StateChangeListener;
 import io.trino.execution.buffer.BufferResult;
+import io.trino.execution.buffer.BufferState;
 import io.trino.execution.buffer.LazyOutputBuffer;
 import io.trino.execution.buffer.OutputBuffer;
 import io.trino.execution.buffer.OutputBuffers;
@@ -652,6 +653,12 @@ public class SqlTask
 
     public TaskInfo cancel()
     {
+        // The output buffer can finish before its listener checks whether the task is complete.
+        // Check now, so a task that has finished all of its work is not canceled.
+        SqlTaskExecution taskExecution = taskHolderReference.get().getTaskExecution();
+        if (taskExecution != null && outputBuffer.getState() == BufferState.FINISHED) {
+            taskExecution.checkTaskCompletion();
+        }
         taskStateMachine.cancel();
         return getTaskInfo();
     }
