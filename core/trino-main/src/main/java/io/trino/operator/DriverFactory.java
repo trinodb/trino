@@ -15,6 +15,7 @@ package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.sql.planner.plan.PlanNodeId;
 import jakarta.annotation.Nullable;
 
@@ -142,11 +143,16 @@ public class DriverFactory
         if (noMoreDrivers) {
             return;
         }
-        for (OperatorFactory operatorFactory : operatorFactories) {
-            operatorFactory.noMoreOperators();
+        try (var closer = UncheckedCloser.create()) {
+            // The closer runs in reverse registration order, so register in reverse to close the operators in plan order
+            for (OperatorFactory operatorFactory : operatorFactories.reversed()) {
+                closer.register(operatorFactory::noMoreOperators);
+            }
         }
-        operatorFactories = null;
-        noMoreDrivers = true;
+        finally {
+            operatorFactories = null;
+            noMoreDrivers = true;
+        }
     }
 
     // no need to synchronize when just checking the boolean flag

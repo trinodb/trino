@@ -56,13 +56,17 @@ import org.junit.jupiter.api.Test;
 
 import java.util.OptionalInt;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.Threads.threadsNamed;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.tracing.Tracing.noopTracer;
@@ -70,6 +74,7 @@ import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createStringSequenceBlock;
+import static io.trino.execution.TaskState.CANCELED;
 import static io.trino.execution.TaskState.FINISHED;
 import static io.trino.execution.TaskState.FLUSHING;
 import static io.trino.execution.TaskState.RUNNING;
@@ -116,19 +121,8 @@ public class TestSqlTaskExecution
             //    Scan
             //
             TestingScanOperatorFactory testingScanOperatorFactory = new TestingScanOperatorFactory(0, TABLE_SCAN_NODE_ID);
-            TaskOutputOperatorFactory taskOutputOperatorFactory = new TaskOutputOperatorFactory(
-                    1,
-                    TABLE_SCAN_NODE_ID,
-                    outputBuffer,
-                    Function.identity(),
-                    createTestingPagesSerdeFactory());
             LocalExecutionPlan localExecutionPlan = new LocalExecutionPlan(
-                    ImmutableList.of(new DriverFactory(
-                            0,
-                            true,
-                            true,
-                            ImmutableList.of(testingScanOperatorFactory, taskOutputOperatorFactory),
-                            OptionalInt.empty())),
+                    ImmutableList.of(newScanToTaskOutputPipeline(0, testingScanOperatorFactory, outputBuffer)),
                     ImmutableList.of(TABLE_SCAN_NODE_ID));
             TaskContext taskContext = newTestingTaskContext(taskNotificationExecutor, driverTimeoutExecutor, taskStateMachine);
             SqlTaskExecution sqlTaskExecution = new SqlTaskExecution(
@@ -198,7 +192,100 @@ public class TestSqlTaskExecution
         }
     }
 
-    private TaskContext newTestingTaskContext(ScheduledExecutorService taskNotificationExecutor, ScheduledExecutorService driverTimeoutExecutor, TaskStateMachine taskStateMachine)
+    @Test
+    public void testTerminationCompletesWhenClosingPipelineFails()
+    {
+        ScheduledExecutorService driverExecutor = newScheduledThreadPool(1, threadsNamed("driver-%s"));
+        TaskExecutor taskExecutor = new TimeSharingTaskExecutor(5, 10, 3, 4, Ticker.systemTicker());
+        try {
+            // run every notification inline, so the test controls the order of events
+            TaskStateMachine taskStateMachine = new TaskStateMachine(TASK_ID, directExecutor());
+            PartitionedOutputBuffer outputBuffer = newTestingOutputBuffer(directExecutor());
+
+            //
+            // two partitioned pipelines, and closing the scan of the first one fails
+            //
+            PlanNodeId failingScanNodeId = new PlanNodeId("failingScan");
+            AtomicInteger failingCloseCalls = new AtomicInteger();
+            TestingScanOperatorFactory failingScanOperatorFactory = new TestingScanOperatorFactory(0, failingScanNodeId)
+            {
+                @Override
+                public void noMoreOperators()
+                {
+                    failingCloseCalls.incrementAndGet();
+                    throw new RuntimeException("failed to close pipeline");
+                }
+            };
+            AtomicBoolean failingPipelineOutputClosed = new AtomicBoolean();
+            TaskOutputOperatorFactory failingPipelineOutputOperatorFactory = new TaskOutputOperatorFactory(1, failingScanNodeId, outputBuffer, Function.identity(), createTestingPagesSerdeFactory())
+            {
+                @Override
+                public void noMoreOperators()
+                {
+                    failingPipelineOutputClosed.set(true);
+                }
+            };
+            TestingScanOperatorFactory testingScanOperatorFactory = new TestingScanOperatorFactory(0, TABLE_SCAN_NODE_ID);
+            LocalExecutionPlan localExecutionPlan = new LocalExecutionPlan(
+                    ImmutableList.of(
+                            new DriverFactory(0, true, true, ImmutableList.of(failingScanOperatorFactory, failingPipelineOutputOperatorFactory), OptionalInt.empty()),
+                            newScanToTaskOutputPipeline(1, testingScanOperatorFactory, outputBuffer)),
+                    ImmutableList.of(failingScanNodeId, TABLE_SCAN_NODE_ID));
+            TaskContext taskContext = newTestingTaskContext(directExecutor(), driverExecutor, taskStateMachine);
+            startTaskExecution(taskStateMachine, taskContext, outputBuffer, localExecutionPlan, taskExecutor);
+
+            // the consumer closes the output, like a downstream limit, but both pipelines are still open, so the task keeps running
+            outputBuffer.destroy(OUTPUT_BUFFER_ID);
+            assertThat(taskStateMachine.getState()).isEqualTo(RUNNING);
+
+            // the finished output buffer already checked for completion, and no splits were added, so no driver is live;
+            // only pipeline cleanup can complete termination
+            taskStateMachine.cancel();
+
+            assertThat(taskStateMachine.getState()).isEqualTo(CANCELED);
+            assertThat(testingScanOperatorFactory.isOverallNoMoreOperators()).isTrue();
+            // the operators after the failing one in its pipeline are still closed
+            assertThat(failingPipelineOutputClosed.get()).isTrue();
+            // a pipeline is closed only once, even when closing it fails
+            assertThat(failingCloseCalls.get()).isEqualTo(1);
+        }
+        finally {
+            taskExecutor.stop();
+            driverExecutor.shutdownNow();
+        }
+    }
+
+    private static DriverFactory newScanToTaskOutputPipeline(int pipelineId, TestingScanOperatorFactory scanOperatorFactory, OutputBuffer outputBuffer)
+    {
+        TaskOutputOperatorFactory taskOutputOperatorFactory = new TaskOutputOperatorFactory(
+                1,
+                scanOperatorFactory.getSourceId(),
+                outputBuffer,
+                Function.identity(),
+                createTestingPagesSerdeFactory());
+        return new DriverFactory(
+                pipelineId,
+                true,
+                true,
+                ImmutableList.of(scanOperatorFactory, taskOutputOperatorFactory),
+                OptionalInt.empty());
+    }
+
+    private static void startTaskExecution(TaskStateMachine taskStateMachine, TaskContext taskContext, OutputBuffer outputBuffer, LocalExecutionPlan localExecutionPlan, TaskExecutor taskExecutor)
+    {
+        SqlTaskExecution sqlTaskExecution = new SqlTaskExecution(
+                taskStateMachine,
+                taskContext,
+                Span.getInvalid(),
+                outputBuffer,
+                localExecutionPlan,
+                taskExecutor,
+                noopTracer(),
+                directExecutor());
+        sqlTaskExecution.start();
+    }
+
+    private TaskContext newTestingTaskContext(Executor taskNotificationExecutor, ScheduledExecutorService driverTimeoutExecutor, TaskStateMachine taskStateMachine)
     {
         QueryContext queryContext = new QueryContext(
                 new QueryId("queryid"),
@@ -213,7 +300,7 @@ public class TestSqlTaskExecution
         return queryContext.addTaskContext(taskStateMachine, ImmutableMap.of(), TEST_SESSION, () -> {}, false, false);
     }
 
-    private PartitionedOutputBuffer newTestingOutputBuffer(ScheduledExecutorService taskNotificationExecutor)
+    private PartitionedOutputBuffer newTestingOutputBuffer(Executor taskNotificationExecutor)
     {
         return new PartitionedOutputBuffer(
                 TASK_ID.attemptId(),
