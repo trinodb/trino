@@ -24,6 +24,7 @@ import io.airlift.bytecode.Variable;
 import io.airlift.bytecode.control.ForLoop;
 import io.airlift.bytecode.control.IfStatement;
 import io.airlift.bytecode.expression.BytecodeExpression;
+import io.airlift.slice.SizeOf;
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.spi.Page;
 import io.trino.spi.block.BitArrayBlock;
@@ -36,6 +37,7 @@ import jakarta.annotation.Nullable;
 
 import java.lang.reflect.Constructor;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 
@@ -239,6 +241,9 @@ public final class AggregationMaskCompiler
                 selectedPositionsIndex)
                 .ret());
 
+        MethodDefinition retainedSize = definition.declareMethod(a(PUBLIC), "getRetainedSizeInBytes", type(long.class));
+        retainedSize.getBody().append(invokeStatic(SizeOf.class, "sizeOf", long.class, retainedSize.getThis().getField(selectedPositionsField)).ret());
+
         Class<? extends AggregationMaskBuilder> builderClass = defineHiddenClass(
                 definition,
                 AggregationMaskBuilder.class,
@@ -279,8 +284,18 @@ public final class AggregationMaskCompiler
     @UsedByGeneratedCode
     public static int selectPositionsByWord(int[] selectedPositions, int positionCount, @Nullable BitArrayBlock maskBlock, Page arguments, int[] nonNullArgumentChannels, Bitmap[] validities)
     {
+        try {
+            return selectPositionsByValidity(selectedPositions, positionCount, maskBlock, arguments, nonNullArgumentChannels, validities);
+        }
+        finally {
+            // clear references to previous inputs' validity bitmaps so the reusable array does not retain them
+            Arrays.fill(validities, null);
+        }
+    }
+
+    private static int selectPositionsByValidity(int[] selectedPositions, int positionCount, @Nullable BitArrayBlock maskBlock, Page arguments, int[] nonNullArgumentChannels, Bitmap[] validities)
+    {
         for (int index = 0; index < nonNullArgumentChannels.length; index++) {
-            validities[index] = null;
             Block block = arguments.getBlock(nonNullArgumentChannels[index]);
             if (!block.mayHaveNull()) {
                 continue;

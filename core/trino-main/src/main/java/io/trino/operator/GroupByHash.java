@@ -101,6 +101,12 @@ public interface GroupByHash
 
     long getEstimatedSize();
 
+    /**
+     * Returns the part of {@link #getEstimatedSize()} held for the current input dictionary,
+     * which a partial aggregation flush does not free.
+     */
+    long getDictionaryLookBackSizeInBytes();
+
     int getGroupCount();
 
     void appendValuesTo(int groupId, PageBuilder pageBuilder);
@@ -121,6 +127,8 @@ public interface GroupByHash
      * Example:
      * rows:      A B C B D A E
      * group ids: 1 2 3 2 4 1 5
+     * <p>
+     * Only one work may be in progress, so take its result before starting another page.
      */
     Work<int[]> getGroupIds(Page page);
 

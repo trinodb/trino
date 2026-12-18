@@ -64,7 +64,7 @@ public class GroupedAggregator
 
     public long getEstimatedSize()
     {
-        return accumulator.getEstimatedSize();
+        return accumulator.getEstimatedSize() + maskBuilder.getRetainedSizeInBytes();
     }
 
     public Type getType()

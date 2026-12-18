@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 
 public class InterpretedAggregationMaskBuilder
@@ -89,6 +90,12 @@ public class InterpretedAggregationMaskBuilder
             }
         }
         return AggregationMask.createSelectedPositions(positionCount, selectedPositions, selectedPositionsIndex);
+    }
+
+    @Override
+    public long getRetainedSizeInBytes()
+    {
+        return sizeOf(selectedPositions);
     }
 
     private static boolean testMaskBlock(Block block, boolean mayHaveNulls, int position)

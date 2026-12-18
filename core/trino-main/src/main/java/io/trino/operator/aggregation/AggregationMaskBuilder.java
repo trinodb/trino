@@ -28,4 +28,10 @@ public interface AggregationMaskBuilder
      * arrays across multiple calls.
      */
     AggregationMask buildAggregationMask(Page arguments, Optional<Block> optionalMaskBlock);
+
+    /**
+     * Returns the retained size of the selected-positions array this builder reuses
+     * across calls, whether or not the last mask used it.
+     */
+    long getRetainedSizeInBytes();
 }

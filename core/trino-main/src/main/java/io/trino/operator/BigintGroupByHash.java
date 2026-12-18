@@ -30,6 +30,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static it.unimi.dsi.fastutil.HashCommon.arraySize;
@@ -110,7 +111,14 @@ public class BigintGroupByHash
                 sizeOf(groupIds) +
                 sizeOf(values) +
                 sizeOf(valuesByGroupId) +
+                getDictionaryLookBackSizeInBytes() +
                 preallocatedMemoryInBytes;
+    }
+
+    @Override
+    public long getDictionaryLookBackSizeInBytes()
+    {
+        return dictionaryLookBack == null ? 0 : dictionaryLookBack.getRetainedSizeInBytes();
     }
 
     @Override
@@ -124,6 +132,8 @@ public class BigintGroupByHash
     {
         dictionaryLookBack = null;
         currentPageSizeInBytes = 0;
+        // a rehash refused after the final insert leaves a reservation, and output never grows the hash
+        preallocatedMemoryInBytes = 0;
     }
 
     @Override
@@ -157,7 +167,8 @@ public class BigintGroupByHash
     @Override
     public Work<int[]> getGroupIds(Page page)
     {
-        currentPageSizeInBytes = page.getRetainedSizeInBytes();
+        // the page and the group ids it returns are reserved as part of a growth request
+        currentPageSizeInBytes = page.getRetainedSizeInBytes() + sizeOfIntArray(page.getPositionCount());
         Block block = page.getBlock(0);
         if (block instanceof RunLengthEncodedBlock rleBlock) {
             return new GetRunLengthEncodedGroupIdsWork(rleBlock);
@@ -245,7 +256,7 @@ public class BigintGroupByHash
         int newCapacity = toIntExact(newCapacityLong);
 
         // An estimate of how much extra memory is needed before we can go ahead and expand the hash table.
-        // This includes the new capacity for values, groupIds, and valuesByGroupId as well as the size of the current page
+        // This includes the new capacity for values, groupIds, and valuesByGroupId as well as the page in progress plus the group ids it returns
         preallocatedMemoryInBytes = newCapacity * (long) (Long.BYTES + Integer.BYTES) + ((long) calculateMaxFill(newCapacity)) * Long.BYTES + currentPageSizeInBytes;
         if (!updateMemory.update()) {
             // reserved memory but has exceeded the limit
@@ -315,6 +326,8 @@ public class BigintGroupByHash
         if (dictionaryLookBack == null || dictionaryLookBack.getDictionary() != dictionary) {
             dictionaryLookBack = new DictionaryLookBack(dictionary);
         }
+        // the look-back already accounts for the dictionary
+        currentPageSizeInBytes -= dictionary.getRetainedSizeInBytes();
     }
 
     private int registerGroupId(Block dictionary, int positionInDictionary)

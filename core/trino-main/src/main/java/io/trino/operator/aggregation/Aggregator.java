@@ -110,6 +110,6 @@ public class Aggregator
 
     public long getEstimatedSize()
     {
-        return accumulator.getEstimatedSize();
+        return accumulator.getEstimatedSize() + maskBuilder.getRetainedSizeInBytes();
     }
 }
