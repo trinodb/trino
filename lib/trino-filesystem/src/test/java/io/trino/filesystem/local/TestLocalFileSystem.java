@@ -26,12 +26,14 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.stream.Stream;
 
+import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.util.function.Predicate.not;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -48,12 +50,6 @@ public class TestLocalFileSystem
     {
         tempDirectory = Files.createTempDirectory("test");
         fileSystem = new LocalFileSystem(tempDirectory);
-    }
-
-    @Override
-    protected boolean supportsCreateExclusive()
-    {
-        return false;
     }
 
     @AfterEach
@@ -139,6 +135,23 @@ public class TestLocalFileSystem
                 builder.add(iterator.next().location());
             }
             assertThat(builder.build()).containsExactlyInAnyOrder(file1, file2);
+        }
+    }
+
+    @Test
+    void testCreateExclusiveRemovesTemporaryFiles()
+            throws IOException
+    {
+        try (TempBlob tempBlob = randomBlobLocation("outputFile")) {
+            tempBlob.outputFile().createExclusive("first".getBytes(US_ASCII));
+            assertThatThrownBy(() -> tempBlob.outputFile().createExclusive("second".getBytes(US_ASCII)))
+                    .isInstanceOf(FileAlreadyExistsException.class);
+            assertThat(tempBlob.read()).isEqualTo("first");
+
+            // The temporary files are removed
+            FileIterator iterator = getFileSystem().listFiles(getRootLocation());
+            assertThat(iterator.next().location()).isEqualTo(tempBlob.location());
+            assertThat(iterator.hasNext()).isFalse();
         }
     }
 
