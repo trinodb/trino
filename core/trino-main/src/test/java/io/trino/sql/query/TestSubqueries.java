@@ -2058,6 +2058,35 @@ public class TestSubqueries
     }
 
     @Test
+    public void testInSubqueryWithNan()
+    {
+        assertThat(assertions.query(
+                "SELECT x, x IN (SELECT y FROM (VALUES nan(), 1e0) s(y)), x = ANY (SELECT y FROM (VALUES nan(), 1e0) s(y)) FROM (VALUES nan(), 1e0, 2e0) t(x)"))
+                .matches("VALUES (nan(), false, false), (1e0, true, true), (2e0, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT x FROM (VALUES nan(), 1e0, 2e0) t(x) WHERE x NOT IN (SELECT y FROM (VALUES nan(), 1e0) s(y))"))
+                .matches("VALUES nan(), 2e0");
+
+        assertThat(assertions.query(
+                "SELECT nan() IN (VALUES nan(), NULL), CAST(NULL AS double) IN (VALUES nan())"))
+                .matches("VALUES (CAST(NULL AS boolean), CAST(NULL AS boolean))");
+
+        assertThat(assertions.query(
+                "SELECT CAST(nan() AS real) IN (VALUES CAST(nan() AS real)), NUMBER 'NaN' IN (VALUES NUMBER 'NaN'), ARRAY[nan()] IN (VALUES ARRAY[nan()])"))
+                .matches("VALUES (false, false, false)");
+
+        assertThat(assertions.query(
+                "SELECT ROW(nan(), 1e0) IN (SELECT nan(), 1e0), ROW(CAST(NULL AS double), nan()) IN (SELECT CAST(NULL AS double), nan()), MAP(ARRAY[1], ARRAY[nan()]) IN (SELECT MAP(ARRAY[1], ARRAY[nan()]))"))
+                .matches("VALUES (false, false, false)");
+
+        // TODO https://github.com/trinodb/trino/issues/17208 should be NULL
+        assertThat(assertions.query(
+                "SELECT ROW(CAST(NULL AS double), 1e0) IN (SELECT CAST(NULL AS double), 1e0)"))
+                .matches("VALUES true");
+    }
+
+    @Test
     public void testRowSubquery()
     {
         // ISO 9075-2 2016 7.19 <subquery>
