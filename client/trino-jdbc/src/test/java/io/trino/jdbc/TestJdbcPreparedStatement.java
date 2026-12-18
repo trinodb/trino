@@ -219,6 +219,35 @@ public class TestJdbcPreparedStatement
         testGetParameterMetaData(false);
     }
 
+    @Test
+    public void testGetParameterMetaDataWithSessionProperties()
+            throws Exception
+    {
+        testGetParameterMetaDataWithSessionProperties(true);
+        testGetParameterMetaDataWithSessionProperties(false);
+    }
+
+    private void testGetParameterMetaDataWithSessionProperties(boolean explicitPrepare)
+            throws Exception
+    {
+        // a parameter in a WITH SESSION clause is described before the query runs, with the type of
+        // the property it sets
+        try (Connection connection = createConnection(explicitPrepare);
+                PreparedStatement statement = connection.prepareStatement("WITH SESSION query_max_run_time = ? SELECT ? + 1")) {
+            ParameterMetaData parameterMetaData = statement.getParameterMetaData();
+            assertThat(parameterMetaData.getParameterCount()).isEqualTo(2);
+            assertThat(parameterMetaData.getParameterTypeName(1)).isEqualTo("varchar");
+            assertThat(parameterMetaData.getParameterTypeName(2)).isEqualTo("integer");
+
+            statement.setString(1, "1h");
+            statement.setInt(2, 41);
+            try (ResultSet rs = statement.executeQuery()) {
+                assertThat(rs.next()).isTrue();
+                assertThat(rs.getInt(1)).isEqualTo(42);
+            }
+        }
+    }
+
     private void testGetParameterMetaData(boolean explicitPrepare)
             throws Exception
     {
