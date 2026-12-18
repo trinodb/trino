@@ -13,9 +13,11 @@
  */
 package io.trino.plugin.snowflake;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.Session;
 import io.trino.plugin.jdbc.UnsupportedTypeHandling;
 import io.trino.spi.type.TimeZoneKey;
+import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.TestingSession;
@@ -32,6 +34,8 @@ import org.junit.jupiter.api.parallel.Execution;
 
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.util.List;
+import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
@@ -47,7 +51,10 @@ import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.spi.type.TimestampType.createTimestampType;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static java.time.ZoneOffset.UTC;
+import static java.util.stream.Collectors.joining;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
@@ -56,6 +63,24 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 public class TestSnowflakeTypeMapping
         extends AbstractTestQueryFramework
 {
+    // Snowflake cannot use PARSE_JSON in INSERT ... VALUES, so these values are created with CREATE TABLE AS SELECT
+    private static final List<VariantTestCase> VARIANT_TEST_CASES = ImmutableList.of(
+            new VariantTestCase("PARSE_JSON('{\"a\": 1, \"b\": null, \"c\": undefined}')", "CAST(JSON '{\"a\":1,\"b\":null,\"c\":null}' AS VARIANT)"),
+            new VariantTestCase("PARSE_JSON('[ 1, 2, null, 4, undefined, 6, , 8 ]')", "CAST(JSON '[1,2,null,4,null,6,null,8]' AS VARIANT)"),
+            // Snowflake reads an empty array element, including one after a trailing comma, as undefined
+            new VariantTestCase("PARSE_JSON('[,]')", "CAST(JSON '[null,null]' AS VARIANT)"),
+            new VariantTestCase("PARSE_JSON('[1,]')", "CAST(JSON '[1,null]' AS VARIANT)"),
+            new VariantTestCase("PARSE_JSON('[1,2,,,,3,,,]')", "CAST(JSON '[1,2,null,null,null,3,null,null,null]' AS VARIANT)"),
+            new VariantTestCase("PARSE_JSON('{\"x\": [true, \"text\", {\"y\": 12.5}], \"z\": {}, \"w\": []}')", "CAST(JSON '{\"w\":[],\"x\":[true,\"text\",{\"y\":12.5}],\"z\":{}}' AS VARIANT)"),
+            new VariantTestCase("PARSE_JSON('\"text\"')", "CAST('text' AS VARIANT)"),
+            new VariantTestCase("PARSE_JSON('\"zażółć gęślą jaźń\"')", "CAST('zażółć gęślą jaźń' AS VARIANT)"),
+            new VariantTestCase("PARSE_JSON('true')", "CAST(true AS VARIANT)"),
+            new VariantTestCase("PARSE_JSON('-1.25')", "CAST(DECIMAL '-1.25' AS VARIANT)"),
+            new VariantTestCase("PARSE_JSON('12345678901234567890')", "CAST(DECIMAL '12345678901234567890' AS VARIANT)"),
+            new VariantTestCase("TO_VARIANT(1.5::DOUBLE)", "CAST(DOUBLE '1.5' AS VARIANT)"),
+            new VariantTestCase("PARSE_JSON('null')", "CAST(JSON 'null' AS VARIANT)"),
+            new VariantTestCase("PARSE_JSON(NULL)", "CAST(NULL AS VARIANT)"));
+
     private final ZoneId jvmZone = ZoneId.systemDefault();
     // no DST in 1970, but has DST in later years (e.g. 2018)
     private final ZoneId vilnius = ZoneId.of("Europe/Vilnius");
@@ -419,6 +444,64 @@ public class TestSnowflakeTypeMapping
     }
 
     @Test
+    public void testVariant()
+    {
+        SqlDataTypeTest test = SqlDataTypeTest.create();
+        for (VariantTestCase testCase : VARIANT_TEST_CASES) {
+            test.addRoundTrip("variant", testCase.snowflakeLiteral(), VARIANT, testCase.trinoLiteral());
+        }
+        test.execute(getQueryRunner(), snowflakeCreateAsSelect("tpch.test_variant"));
+    }
+
+    @Test
+    public void testVariantQueryPassthrough()
+    {
+        String remoteQuery = IntStream.range(0, VARIANT_TEST_CASES.size())
+                .mapToObj(i -> "%s col_%s".formatted(VARIANT_TEST_CASES.get(i).snowflakeLiteral(), i))
+                .collect(joining(", ", "SELECT ", ""));
+        assertThat(query("SELECT * FROM TABLE(system.query(query => '%s'))".formatted(remoteQuery.replace("'", "''"))))
+                .matches(VARIANT_TEST_CASES.stream()
+                        .map(VariantTestCase::trinoLiteral)
+                        .collect(joining(", ", "VALUES ROW(", ")")));
+    }
+
+    @Test
+    public void testVariantFromOtherSnowflakeTypes()
+    {
+        // Snowflake returns these values as strings
+        SqlDataTypeTest.create()
+                .addRoundTrip("variant", "TO_VARIANT(TO_DATE('2024-01-02'))", VARIANT, "CAST('2024-01-02' AS VARIANT)")
+                .addRoundTrip("variant", "TO_VARIANT(TO_TIMESTAMP_NTZ('2024-01-02 03:04:05.678'))", VARIANT, "CAST('2024-01-02 03:04:05.678' AS VARIANT)")
+                .addRoundTrip("variant", "TO_VARIANT(TO_BINARY('414243', 'HEX'))", VARIANT, "CAST('414243' AS VARIANT)")
+                .execute(getQueryRunner(), snowflakeCreateAsSelect("tpch.test_variant_other_types"));
+    }
+
+    @Test
+    public void testVariantNonFiniteDouble()
+    {
+        assertThat(query(
+                """
+                SELECT is_nan(CAST(nan AS double)), CAST(positive AS double), CAST(negative AS double)
+                FROM TABLE(system.query(query => 'SELECT TO_VARIANT(''NaN''::DOUBLE) nan, TO_VARIANT(''inf''::DOUBLE) positive, TO_VARIANT(''-inf''::DOUBLE) negative'))
+                """))
+                .matches("VALUES (true, infinity(), -infinity())");
+    }
+
+    @Test
+    public void testVariantAggregationPushdown()
+    {
+        try (TestTable table = new TestTable(
+                TestingSnowflakeServer::execute,
+                "tpch.test_variant_aggregation",
+                "AS SELECT PARSE_JSON(value) v FROM (VALUES ('1'), ('{\"a\": 1}')) t(value)")) {
+            assertThat(query("SELECT count(*) FROM %s GROUP BY v".formatted(table.getName())))
+                    .isNotFullyPushedDown(AggregationNode.class);
+            assertThat(query("SELECT count(DISTINCT v) FROM " + table.getName()))
+                    .isNotFullyPushedDown(AggregationNode.class);
+        }
+    }
+
+    @Test
     public void testUnsupportedDataType()
     {
         try (TestTable table = new TestTable(
@@ -466,6 +549,11 @@ public class TestSnowflakeTypeMapping
         return new CreateAndInsertDataSetup(new TrinoSqlExecutor(getQueryRunner(), session), tableNamePrefix);
     }
 
+    private DataSetup snowflakeCreateAsSelect(String tableNamePrefix)
+    {
+        return new CreateAsSelectDataSetup(TestingSnowflakeServer::execute, tableNamePrefix);
+    }
+
     private DataSetup snowflakeCreateAndInsert(String tableNamePrefix)
     {
         return new CreateAndInsertDataSetup(TestingSnowflakeServer::execute, tableNamePrefix);
@@ -480,4 +568,6 @@ public class TestSnowflakeTypeMapping
     {
         return zone.getRules().getValidOffsets(date.atStartOfDay()).isEmpty();
     }
+
+    private record VariantTestCase(String snowflakeLiteral, String trinoLiteral) {}
 }
