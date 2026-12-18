@@ -29,11 +29,13 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 import java.util.function.ObjLongConsumer;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.Sets.newIdentityHashSet;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.plugin.base.util.Closables.closeAllSuppress;
@@ -325,9 +327,11 @@ public final class TransformConnectorPageSource
         @Override
         public long getRetainedSizeInBytes()
         {
-            return INSTANCE_SIZE +
-                    sizeOf(blocks) +
-                    sourcePage.getRetainedSizeInBytes();
+            // A block reports its nested blocks as whole parts, but the same nested block can also be
+            // walked part by part as a channel, so expand every block and count each part once
+            RetainedBytesByPartVisitor visitor = new RetainedBytesByPartVisitor();
+            retainedBytesForEachPart(visitor);
+            return visitor.getRetainedSizeInBytes();
         }
 
         @Override
@@ -396,6 +400,33 @@ public final class TransformConnectorPageSource
                         retainedPositions = Arrays.copyOfRange(positions, offset, offset + size);
                     }
                     blocks[i] = block.getPositions(retainedPositions, 0, size);
+                }
+            }
+        }
+
+        private static final class RetainedBytesByPartVisitor
+                implements ObjLongConsumer<Object>
+        {
+            private final Set<Object> countedParts = newIdentityHashSet();
+            private final Set<Block> expandedBlocks = newIdentityHashSet();
+            private long retainedSizeInBytes;
+
+            public long getRetainedSizeInBytes()
+            {
+                return retainedSizeInBytes;
+            }
+
+            @Override
+            public void accept(Object part, long retainedBytes)
+            {
+                // walk each block the first time it is reported, whether whole or as itself;
+                // the walk reports the block again with its instance size, which is counted
+                if (part instanceof Block block && expandedBlocks.add(block)) {
+                    block.retainedBytesForEachPart(this);
+                    return;
+                }
+                if (countedParts.add(part)) {
+                    retainedSizeInBytes += retainedBytes;
                 }
             }
         }
