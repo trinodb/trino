@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static io.trino.util.CompilerUtils.accessibleType;
 import static java.lang.invoke.MethodType.methodType;
 
 /**
@@ -33,7 +34,6 @@ import static java.lang.invoke.MethodType.methodType;
  */
 public final class CallSiteBinder
 {
-    private final ClassLoader classLoader = CallSiteBinder.class.getClassLoader();
     private final List<Object> bindings = new ArrayList<>();
     // Bindings deduplicate by identity: repeated types and cached operator handles are
     // bound once per generated class, and identical dynamic constant loads then share a
@@ -101,23 +101,7 @@ public final class CallSiteBinder
 
     public Class<?> getAccessibleType(Class<?> type)
     {
-        if (isAccessible(type)) {
-            return type;
-        }
-        return Object.class;
-    }
-
-    private boolean isAccessible(Class<?> type)
-    {
-        if (type.isPrimitive()) {
-            return true;
-        }
-        try {
-            return Class.forName(type.getName(), false, classLoader) == type;
-        }
-        catch (ClassNotFoundException | LinkageError _) {
-            return false;
-        }
+        return accessibleType(type);
     }
 
     @Override
