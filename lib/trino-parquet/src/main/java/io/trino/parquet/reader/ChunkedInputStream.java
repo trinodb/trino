@@ -103,6 +103,8 @@ public final class ChunkedInputStream
         // The chunks are ordered by their position, so a chunk is entirely before the given position when the next one does not start after it
         if (currentChunkReader == null || isNextChunkStartingAtOrBefore(diskOffset)) {
             checkArgument(isNextChunkStartingAtOrBefore(diskOffset), "Position %s is outside of the chunks", diskOffset);
+            // Drop the current chunk's input before it is freed, as readNextChunk does
+            current = EMPTY_SLICE.getInput();
             // The chunks entirely before the position are freed without being read
             while (isNextChunkStartingAtOrBefore(diskOffset)) {
                 if (currentChunkReader != null) {
@@ -188,6 +190,8 @@ public final class ChunkedInputStream
     private void readNextChunk()
     {
         if (currentChunkReader != null) {
+            // Drop the chunk's input before it is freed, so its buffer is not kept while the next chunk is read
+            current = EMPTY_SLICE.getInput();
             currentChunkReader.free();
         }
         currentChunkReader = chunks.next();

@@ -36,6 +36,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
@@ -54,15 +55,21 @@ public class MemoryParquetDataSource
     public MemoryParquetDataSource(TrinoInputFile inputFile, AggregatedMemoryContext memoryContext, FileFormatDataSourceStats stats)
             throws IOException
     {
+        int length = toIntExact(inputFile.length());
+        this.memoryUsage = memoryContext.newLocalMemoryContext(MemoryParquetDataSource.class.getSimpleName());
+        // Charge the file before reading it, so a refused charge reads nothing
+        memoryUsage.setBytes(length);
         try (TrinoInput input = inputFile.newInput()) {
             long readStart = System.nanoTime();
-            this.data = input.readTail(toIntExact(inputFile.length()));
+            this.data = input.readTail(length);
             this.readTimeNanos = System.nanoTime() - readStart;
             stats.readDataBytesPerSecond(data.length(), readTimeNanos);
             metrics = input.getMetrics();
         }
-        this.memoryUsage = memoryContext.newLocalMemoryContext(MemoryParquetDataSource.class.getSimpleName());
-        this.memoryUsage.setBytes(data.length());
+        catch (Throwable failure) {
+            closeAllSuppress(failure, memoryUsage::close);
+            throw failure;
+        }
         this.readBytes = data.length();
         this.id = new ParquetDataSourceId(inputFile.location().toString());
     }

@@ -19,6 +19,7 @@ import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -187,6 +188,37 @@ public class TestChunkedInputStream
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Position 13 is outside of the chunk at 10 with 2 bytes");
         pastChunk.close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testChunkDroppedBeforeNextChunkIsRead(boolean skip)
+            throws IOException
+    {
+        // chunks at positions 100 and 103 of the file, the second failing to read once the first is freed
+        TestingChunkReader firstChunk = new TestingChunkReader(Slices.wrappedBuffer(new byte[] {0, 1, 2}), 100);
+        RuntimeException readFailure = new RuntimeException("read failed");
+        TestingChunkReader secondChunk = new TestingChunkReader(Slices.wrappedBuffer(new byte[] {3, 4}), 103)
+        {
+            @Override
+            public Slice read()
+            {
+                assertThat(firstChunk.isFreed()).isTrue();
+                throw readFailure;
+            }
+        };
+        ChunkedInputStream input = new ChunkedInputStream(ImmutableList.of(firstChunk, secondChunk));
+        assertThat(input.read()).isEqualTo(0);
+        if (skip) {
+            assertThatThrownBy(() -> input.skipTo(103)).isSameAs(readFailure);
+        }
+        else {
+            assertThatThrownBy(() -> input.readNBytes(3)).isSameAs(readFailure);
+        }
+        // the stream holds no input of the first chunk, which was freed before the second was read
+        assertThat(input.getFilePosition()).isEqualTo(103);
+        assertThat(input.available()).isEqualTo(0);
+        input.close();
     }
 
     public static Stream<List<byte[]>> chunks()
