@@ -54,8 +54,9 @@ public final class ParquetCompressionUtils
             case SNAPPY -> decompressSnappy(input, uncompressedSize);
             case LZO -> decompressLZO(input, uncompressedSize);
             case LZ4 -> decompressLz4(input, uncompressedSize);
+            case LZ4_RAW -> decompressLz4Raw(input, uncompressedSize);
             case ZSTD -> decompressZstd(input, uncompressedSize);
-            case BROTLI, LZ4_RAW -> throw new ParquetCorruptionException(dataSourceId, "Codec not supported in Parquet: %s", codec);
+            case BROTLI -> throw new IOException(format("Codec not supported in Parquet: %s [%s]", codec, dataSourceId));
         };
     }
 
@@ -100,6 +101,17 @@ public final class ParquetCompressionUtils
     private static Slice decompressLz4(Slice input, int uncompressedSize)
     {
         return decompressFramed(Lz4Decompressor.create(), input, uncompressedSize);
+    }
+
+    private static Slice decompressLz4Raw(Slice input, int uncompressedSize)
+    {
+        // LZ4_RAW is a single LZ4 block without the framing used by the deprecated LZ4 codec
+        byte[] buffer = new byte[uncompressedSize + SIZE_OF_LONG];
+        int actualUncompressedSize = decompress(Lz4Decompressor.create(), input, 0, input.length(), buffer, 0);
+        if (actualUncompressedSize != uncompressedSize) {
+            throw new IllegalArgumentException(format("Invalid uncompressedSize for LZ4_RAW input. Expected %s, actual: %s", uncompressedSize, actualUncompressedSize));
+        }
+        return wrappedBuffer(buffer, 0, uncompressedSize);
     }
 
     private static Slice decompressLZO(Slice input, int uncompressedSize)
