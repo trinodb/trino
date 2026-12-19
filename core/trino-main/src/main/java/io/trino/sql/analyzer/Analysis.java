@@ -32,6 +32,7 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TableExecuteHandle;
 import io.trino.metadata.TableHandle;
 import io.trino.metadata.TableLayout;
+import io.trino.metadata.ViewDefinition;
 import io.trino.security.AccessControl;
 import io.trino.security.SecurityContext;
 import io.trino.spi.QueryId;
@@ -40,6 +41,7 @@ import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnSchema;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.ConnectorTransactionHandle;
+import io.trino.spi.connector.MaterializedViewFreshness.SourceView;
 import io.trino.spi.eventlistener.BaseViewReferenceInfo;
 import io.trino.spi.eventlistener.ColumnDetail;
 import io.trino.spi.eventlistener.ColumnInfo;
@@ -696,7 +698,7 @@ public class Analysis
             Optional<String> branch,
             String authorization,
             Scope accessControlScope,
-            Optional<String> viewText)
+            Optional<ViewDefinition> view)
     {
         tables.put(
                 NodeRef.of(table),
@@ -709,7 +711,7 @@ public class Analysis
                         tablesForView.isEmpty() &&
                                 rowFilterScopes.isEmpty() &&
                                 columnMaskScopes.isEmpty(),
-                        viewText,
+                        view,
                         referenceChain));
     }
 
@@ -1376,9 +1378,18 @@ public class Analysis
                                     .collect(toImmutableList()),
                             columns,
                             info.isDirectlyReferenced(),
-                            info.getViewText(),
+                            info.getView().map(ViewDefinition::getOriginalSql),
                             info.getReferenceChain());
                 })
+                .collect(toImmutableList());
+    }
+
+    public List<SourceView> sourceViews()
+    {
+        return tables.entrySet().stream()
+                .flatMap(entry -> entry.getValue().getView().stream()
+                        .map(view -> view.sourceView(entry.getValue().getName(), Optional.ofNullable(namedQueries.get(entry.getKey())))))
+                .distinct()
                 .collect(toImmutableList());
     }
 
@@ -1724,14 +1735,21 @@ public class Analysis
         private final TableHandle target;
         private final Query query;
         private final List<ColumnHandle> columns;
+        private final List<SourceView> sourceViews;
 
-        public RefreshMaterializedViewAnalysis(Table table, TableHandle target, Query query, List<ColumnHandle> columns)
+        public RefreshMaterializedViewAnalysis(Table table, TableHandle target, Query query, List<ColumnHandle> columns, List<SourceView> sourceViews)
         {
             this.table = requireNonNull(table, "table is null");
             this.target = requireNonNull(target, "target is null");
             this.query = query;
             this.columns = requireNonNull(columns, "columns is null");
+            this.sourceViews = ImmutableList.copyOf(sourceViews);
             checkArgument(columns.size() > 0, "No columns given to refresh materialized view");
+        }
+
+        public List<SourceView> getSourceViews()
+        {
+            return sourceViews;
         }
 
         public Query getQuery()
@@ -2349,7 +2367,7 @@ public class Analysis
         private final String authorization;
         private final Scope accessControlScope; // synthetic scope for analysis of row filters and masks
         private final boolean directlyReferenced;
-        private final Optional<String> viewText;
+        private final Optional<ViewDefinition> view;
         private final List<TableReferenceInfo> referenceChain;
 
         public TableEntry(
@@ -2359,7 +2377,7 @@ public class Analysis
                 String authorization,
                 Scope accessControlScope,
                 boolean directlyReferenced,
-                Optional<String> viewText,
+                Optional<ViewDefinition> view,
                 Iterable<TableReferenceInfo> referenceChain)
         {
             this.handle = requireNonNull(handle, "handle is null");
@@ -2368,7 +2386,7 @@ public class Analysis
             this.authorization = requireNonNull(authorization, "authorization is null");
             this.accessControlScope = requireNonNull(accessControlScope, "accessControlScope is null");
             this.directlyReferenced = directlyReferenced;
-            this.viewText = requireNonNull(viewText, "viewText is null");
+            this.view = requireNonNull(view, "view is null");
             this.referenceChain = ImmutableList.copyOf(requireNonNull(referenceChain, "referenceChain is null"));
         }
 
@@ -2402,9 +2420,9 @@ public class Analysis
             return directlyReferenced;
         }
 
-        public Optional<String> getViewText()
+        public Optional<ViewDefinition> getView()
         {
-            return viewText;
+            return view;
         }
 
         public List<TableReferenceInfo> getReferenceChain()

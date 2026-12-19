@@ -72,6 +72,7 @@ import io.trino.spi.connector.ConnectorMaterializedViewDefinition.WhenStaleBehav
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.MaterializedViewFreshness;
+import io.trino.spi.connector.MaterializedViewFreshness.SourceView;
 import io.trino.spi.connector.PointerType;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableProcedureMetadata;
@@ -815,7 +816,8 @@ class StatementAnalyzer
             TableHandle targetTableHandle = metadata.getTableHandle(session, targetTable)
                     .orElseThrow(() -> semanticException(TABLE_NOT_FOUND, refreshMaterializedView, "Table '%s' does not exist", targetTable));
 
-            analysis.setSkipMaterializedViewRefresh(metadata.getMaterializedViewFreshness(session, name, false).getFreshness() == FRESH);
+            List<SourceView> sourceViews = analysis.sourceViews();
+            analysis.setSkipMaterializedViewRefresh(metadata.canSkipMaterializedViewRefresh(session, name, sourceViews));
 
             TableMetadata tableMetadata = metadata.getTableMetadata(session, targetTableHandle);
             List<String> insertColumns = tableMetadata.columns().stream()
@@ -829,7 +831,8 @@ class StatementAnalyzer
                     refreshMaterializedView.getTable(),
                     targetTableHandle,
                     query,
-                    insertColumns.stream().map(columnHandles::get).collect(toImmutableList())));
+                    insertColumns.stream().map(columnHandles::get).collect(toImmutableList()),
+                    sourceViews));
 
             List<Type> tableTypes = insertColumns.stream()
                     .map(insertColumn -> tableMetadata.column(insertColumn).getType())
@@ -2243,13 +2246,13 @@ class StatementAnalyzer
                     }
                     TableHandle tableHandle = metadata.getTableHandle(session, storageTableName, startVersion, endVersion)
                             .orElseThrow(() -> semanticException(INVALID_VIEW, table, "Storage table '%s' does not exist", storageTableName));
-                    return createScopeForMaterializedView(table, name, scope, materializedViewDefinition, Optional.of(tableHandle));
+                    return createScopeForView(table, name, scope, materializedViewDefinition, Optional.of(tableHandle));
                 }
                 else if (shouldFailWhenStale(materializedViewDefinition)) {
                     throw semanticException(VIEW_IS_STALE, table, "Materialized view '%s' is stale", name);
                 }
                 // This is a stale materialized view and should be expanded like a logical view
-                return createScopeForMaterializedView(table, name, scope, materializedViewDefinition, Optional.empty());
+                return createScopeForView(table, name, scope, materializedViewDefinition, Optional.empty());
             }
 
             RedirectionAwareView viewRedirection = metadata.getRedirectionAwareView(session, name);
@@ -2261,7 +2264,7 @@ class StatementAnalyzer
 
                 QualifiedObjectName targetViewName = viewRedirection.redirectedTableName().orElse(name);
                 analysis.addEmptyColumnReferencesForTable(accessControl, session.getIdentity(), targetViewName, getBranchName(table));
-                return createScopeForView(table, targetViewName, scope, optionalView.get());
+                return createScopeForView(table, targetViewName, scope, optionalView.get(), Optional.empty());
             }
 
             // This can only be a table
@@ -2513,22 +2516,6 @@ class StatementAnalyzer
             return createAndAssignScope(table, scope, fields);
         }
 
-        private Scope createScopeForMaterializedView(Table table, QualifiedObjectName name, Optional<Scope> scope, MaterializedViewDefinition view, Optional<TableHandle> freshStorageTable)
-        {
-            return createScopeForView(
-                    table,
-                    name,
-                    scope,
-                    view.getOriginalSql(),
-                    view.getCatalog(),
-                    view.getSchema(),
-                    view.getRunAsIdentity(),
-                    view.getPath(),
-                    view.getColumns(),
-                    freshStorageTable,
-                    true);
-        }
-
         private Scope createScopeForMaterializedViewStorageTableExecute(Table table, QualifiedObjectName viewName, Optional<Scope> scope, TableHandle storageTable)
         {
             TableSchema tableSchema = metadata.getTableSchema(session, storageTable);
@@ -2544,34 +2531,12 @@ class StatementAnalyzer
             return createAndAssignScope(table, scope, outputFields);
         }
 
-        private Scope createScopeForView(Table table, QualifiedObjectName name, Optional<Scope> scope, ViewDefinition view)
-        {
-            return createScopeForView(
-                    table,
-                    name,
-                    scope,
-                    view.getOriginalSql(),
-                    view.getCatalog(),
-                    view.getSchema(),
-                    view.getRunAsIdentity(),
-                    view.getPath(),
-                    view.getColumns(),
-                    Optional.empty(),
-                    false);
-        }
-
         private Scope createScopeForView(
                 Table table,
                 QualifiedObjectName name,
                 Optional<Scope> scope,
-                String originalSql,
-                Optional<String> catalog,
-                Optional<String> schema,
-                Optional<Identity> owner,
-                List<CatalogSchemaName> path,
-                List<ViewColumn> columns,
-                Optional<TableHandle> freshStorageTable,
-                boolean isMaterializedView)
+                ViewDefinition view,
+                Optional<TableHandle> freshStorageTable)
         {
             Statement statement = analysis.getStatement();
             if (statement instanceof CreateView viewStatement) {
@@ -2593,7 +2558,7 @@ class StatementAnalyzer
             // Derive the type of the view from the stored definition, not from the analysis of the underlying query.
             // This is needed in case the underlying table(s) changed and the query in the view now produces types that
             // are implicitly coercible to the declared view types.
-            List<Field> viewFields = columns.stream()
+            List<Field> viewFields = view.getColumns().stream()
                     .map(column -> Field.newQualified(
                             table.getName(),
                             Optional.of(column.name()),
@@ -2610,17 +2575,17 @@ class StatementAnalyzer
                 analysis.setMaterializedViewStorageTableFields(table, storageTableFields);
             }
             else {
-                Query query = parseView(originalSql, name, table);
+                Query query = parseView(view.getOriginalSql(), name, table);
 
                 if (!query.getFunctions().isEmpty()) {
                     throw semanticException(NOT_SUPPORTED, table, "View contains inline function: %s", name);
                 }
 
-                analysis.registerTableForView(table, name, isMaterializedView);
-                RelationType descriptor = analyzeView(query, name, catalog, schema, owner, path, table);
+                analysis.registerTableForView(table, name, view instanceof MaterializedViewDefinition);
+                RelationType descriptor = analyzeView(query, name, view.getCatalog(), view.getSchema(), view.getRunAsIdentity(), view.getPath(), table);
                 analysis.unregisterTableForView();
 
-                checkViewStaleness(columns, descriptor.getVisibleFields(), name, table)
+                checkViewStaleness(view.getColumns(), descriptor.getVisibleFields(), name, table)
                         .ifPresent(explanation -> { throw semanticException(VIEW_IS_STALE, table, "View '%s' is stale or in invalid state: %s", name, explanation); });
 
                 analysis.registerNamedQuery(table, query);
@@ -2630,7 +2595,7 @@ class StatementAnalyzer
                     .withRelationType(RelationId.anonymous(), new RelationType(viewFields))
                     .build();
             analyzeFiltersAndMasks(table, name, new RelationType(viewFields), accessControlScope);
-            analysis.registerTable(table, freshStorageTable, name, getBranchName(table), session.getIdentity().getUser(), accessControlScope, Optional.of(originalSql));
+            analysis.registerTable(table, freshStorageTable, name, getBranchName(table), session.getIdentity().getUser(), accessControlScope, Optional.of(view));
             viewFields.forEach(field -> analysis.addSourceColumns(field, ImmutableSet.of(new SourceColumn(name, field.getName().orElseThrow()))));
             return createAndAssignScope(table, scope, viewFields);
         }
