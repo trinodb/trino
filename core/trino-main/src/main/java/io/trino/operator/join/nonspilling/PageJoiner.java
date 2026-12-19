@@ -172,24 +172,19 @@ public class PageJoiner
             return false;
         }
 
-        if (pageBuilder.getPositionCount() == 0) {
-            // skip matching of other probe rows since first
-            // row from RLE probe did not produce any matches
-            probe.finish();
-            statisticsCounter.recordRleProbe();
-            return true;
-        }
-
-        if (pageBuilder.getPositionCount() == 1) {
-            // repeat probe join key match
+        if (currentProbePositionProducedRow) {
+            // The first probe row may have already filled an output page. Only repeat
+            // a single result that is still buffered, including an unmatched outer row.
+            if (joinSourcePositions > 1 || pageBuilder.getPositionCount() != 1) {
+                return false;
+            }
             pageBuilder.repeatBuildRow();
-            probe.finish();
-            statisticsCounter.recordRleProbe();
-            return true;
         }
 
-        // process probe row by row since there are multiple matches per probe join key
-        return false;
+        // If the first probe row produced no output, skip the rest since they have the same join keys.
+        probe.finish();
+        statisticsCounter.recordRleProbe();
+        return true;
     }
 
     /**
