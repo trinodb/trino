@@ -13,20 +13,55 @@
  */
 package io.trino.type;
 
+import io.airlift.regulator.RegexpCompileException;
+import io.airlift.regulator.RegexpParseException;
 import io.airlift.regulator.TrinoRegexp;
 import io.airlift.slice.Slice;
+import io.trino.spi.TrinoException;
+import jakarta.annotation.Nullable;
 
-import static java.util.Objects.requireNonNull;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 
 public final class RegulatorRegexp
 {
     private final Slice pattern;
-    private final TrinoRegexp regex;
+    @Nullable
+    private volatile TrinoRegexp regex;
+    @Nullable
+    private RuntimeException compilationFailure;
 
-    public RegulatorRegexp(Slice pattern, TrinoRegexp regex)
+    public static RegulatorRegexp parse(Slice pattern)
     {
-        this.pattern = requireNonNull(pattern, "pattern is null");
-        this.regex = requireNonNull(regex, "regex is null");
+        try {
+            TrinoRegexp.parse(pattern);
+            return fromValidatedPattern(pattern);
+        }
+        catch (RegexpParseException e) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
+        }
+    }
+
+    static RegulatorRegexp fromValidatedPattern(Slice pattern)
+    {
+        return new RegulatorRegexp(pattern, null);
+    }
+
+    public static RegulatorRegexp compile(Slice pattern)
+    {
+        try {
+            TrinoRegexp regex = TrinoRegexp.compile(pattern);
+            // A cached pattern must not retain the input page.
+            return new RegulatorRegexp(regex.pattern(), regex);
+        }
+        catch (RegexpParseException | RegexpCompileException e) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
+        }
+    }
+
+    private RegulatorRegexp(Slice pattern, @Nullable TrinoRegexp regex)
+    {
+        this.pattern = pattern;
+        this.regex = regex;
     }
 
     public Slice pattern()
@@ -36,6 +71,27 @@ public final class RegulatorRegexp
 
     public TrinoRegexp regex()
     {
+        TrinoRegexp compiled = regex;
+        if (compiled == null) {
+            return compileIfNeeded(false);
+        }
+        return compiled;
+    }
+
+    public synchronized TrinoRegexp compileIfNeeded(boolean generateBytecode)
+    {
+        if (regex == null && compilationFailure == null) {
+            try {
+                regex = TrinoRegexp.compile(pattern, TrinoRegexp.Options.defaults().setGenerateBytecode(generateBytecode));
+            }
+            catch (RegexpParseException | RegexpCompileException e) {
+                // TRY can evaluate a failing constant pattern on every row.
+                compilationFailure = e;
+            }
+        }
+        if (compilationFailure != null) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, compilationFailure);
+        }
         return regex;
     }
 

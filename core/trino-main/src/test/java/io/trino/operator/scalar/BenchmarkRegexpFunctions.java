@@ -37,7 +37,6 @@ import java.util.stream.IntStream;
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.jmh.Benchmarks.benchmark;
 import static io.trino.operator.scalar.JoniRegexpCasts.joniRegexp;
-import static io.trino.operator.scalar.RegulatorRegexpCasts.regulatorRegexp;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.openjdk.jmh.annotations.Mode.AverageTime;
 import static org.openjdk.jmh.annotations.Scope.Thread;
@@ -137,7 +136,7 @@ public class BenchmarkRegexpFunctions
             replacement = Slices.utf8Slice("$1");
             Slice pattern = Slices.utf8Slice("^https?://(?:www\\.)?([^/]+)/.*$");
             joniPattern = joniRegexp(pattern);
-            regulatorPattern = regulatorRegexp(pattern);
+            regulatorPattern = RegulatorRegexp.compile(pattern);
         }
     }
 
@@ -189,7 +188,7 @@ public class BenchmarkRegexpFunctions
 
             joniPattern = joniRegexp(pattern);
             re2JPattern = re2JRegexp(pattern);
-            regulatorPattern = regulatorRegexp(pattern);
+            regulatorPattern = RegulatorRegexp.compile(pattern);
             source = sliceOutput.slice();
             checkState(source.length() == sourceLength, "source.length=%s, sourceLength=%s", source.length(), sourceLength);
         }

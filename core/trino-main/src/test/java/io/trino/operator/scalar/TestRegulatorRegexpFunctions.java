@@ -82,6 +82,15 @@ public class TestRegulatorRegexpFunctions
     }
 
     @Test
+    public void testTryCompileFailure()
+    {
+        assertThat(assertions.query("SELECT TRY(regexp_like(s, '(\\p{L}\\p{N}){1000}')) FROM (VALUES 'a1', 'b2') t(s)"))
+                .matches("VALUES CAST(NULL AS boolean), CAST(NULL AS boolean)");
+        assertThat(assertions.query("SELECT TRY(regexp_like('ab', p)) FROM (VALUES 'a', 'a', '[', 'c') t(p)"))
+                .matches("VALUES true, true, NULL, false");
+    }
+
+    @Test
     public void testTryUnsupportedPattern()
     {
         assertThat(assertions.expression("TRY(regexp_like('aa', '(a)\\1'))"))

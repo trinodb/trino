@@ -15,11 +15,14 @@ package io.trino.sql.gen;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.bytecode.BytecodeBlock;
 import io.airlift.bytecode.BytecodeNode;
 import io.airlift.bytecode.ClassDefinition;
 import io.airlift.bytecode.Parameter;
 import io.airlift.bytecode.Scope;
 import io.airlift.bytecode.Variable;
+import io.airlift.bytecode.instruction.LabelNode;
+import io.airlift.slice.Slice;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
@@ -37,6 +40,8 @@ import java.util.function.Function;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.sql.gen.BytecodeUtils.generateFullInvocation;
 import static io.trino.sql.gen.BytecodeUtils.generateInvocation;
+import static io.trino.sql.gen.BytecodeUtils.ifWasNullPopAndGoto;
+import static io.trino.sql.gen.BytecodeUtils.loadBindingHandle;
 import static java.util.Objects.requireNonNull;
 
 public class BytecodeGeneratorContext
@@ -131,6 +136,19 @@ public class BytecodeGeneratorContext
 
     public BytecodeNode generateFullCall(ResolvedFunction resolvedFunction, List<Expression> arguments)
     {
+        Optional<Binding> pattern = RegulatorExpressionCompiler.bindPattern(callSiteBinder, resolvedFunction, arguments);
+        if (pattern.isPresent()) {
+            Binding binding = pattern.orElseThrow();
+            Class<?> returnType = binding.getType().returnType();
+            LabelNode end = new LabelNode("end");
+            return new BytecodeBlock()
+                    .append(loadBindingHandle(binding))
+                    .append(generate(arguments.getFirst()))
+                    .append(ifWasNullPopAndGoto(scope, end, returnType, Slice.class, MethodHandle.class))
+                    .invokeVirtual(MethodHandle.class, "invokeExact", returnType, Slice.class)
+                    .visitLabel(end);
+        }
+
         List<Function<Optional<Class<?>>, BytecodeNode>> argumentCompilers = arguments.stream()
                 .map(this::argumentCompiler)
                 .collect(toImmutableList());
