@@ -23,6 +23,7 @@ import io.trino.execution.TaskId;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.Driver;
 import io.trino.operator.DriverContext;
+import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.Operator;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.OutputFactory;
@@ -88,7 +89,7 @@ class TestMemoryPools
                 userPool,
                 new TestingGcMonitor(),
                 executor,
-                scheduler,
+                DriverYieldScanner.NOOP,
                 scheduler,
                 TEN_MEGABYTES,
                 new SpillSpaceTracker(DataSize.of(1, GIGABYTE)));
