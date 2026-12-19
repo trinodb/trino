@@ -8,10 +8,8 @@
     - core/trino-web-ui
 - modules:
     - plugin/trino-base-jdbc
-    - plugin/trino-faker
     - plugin/trino-geospatial
     - plugin/trino-memory
-    - plugin/trino-openlineage
     - plugin/trino-thrift
 - modules:
     - lib/trino-orc
@@ -27,12 +25,14 @@
     - plugin/trino-blob-cache-alluxio
     - plugin/trino-blob-cache-memory
 - modules:
+    - plugin/trino-faker
     - plugin/trino-google-sheets
+    - plugin/trino-openlineage
     - plugin/trino-redis
     - plugin/trino-redshift
     - plugin/trino-snowflake
 - { modules: core/trino-main, profile: test-core }
-- { modules: core/trino-main, profile: test-operators-and-types }
+- { modules: core/trino-main, profile: test-operators }
 - { modules: lib/trino-filesystem-azure, profile: cloud-tests }
 - { modules: lib/trino-filesystem-gcs, profile: cloud-tests }
 - { modules: lib/trino-filesystem-s3, profile: cloud-tests }
@@ -60,7 +60,8 @@
 - { modules: plugin/trino-iceberg, profile: test-core }
 - { modules: plugin/trino-iceberg, profile: test-parquet }
 - { modules: plugin/trino-iceberg, profile: test-catalog }
-- { modules: plugin/trino-iceberg, profile: test-avro-and-v3-orc }
+- { modules: plugin/trino-iceberg, profile: test-avro }
+- { modules: plugin/trino-iceberg, profile: test-orc }
 - { modules: plugin/trino-iceberg, profile: cloud-tests }
 - { modules: plugin/trino-iceberg, profile: floci }
 - { modules: plugin/trino-iceberg, profile: fte-tests }
@@ -90,4 +91,5 @@
 - { modules: testing/trino-tests, profile: test-core }
 - { modules: testing/trino-tests, profile: test-execution-and-joins }
 - { modules: testing/trino-tests, profile: test-protocol }
+- { modules: testing/trino-tests, profile: test-protocol-retrieval }
 - { modules: testing/trino-tests, profile: test-tpc }

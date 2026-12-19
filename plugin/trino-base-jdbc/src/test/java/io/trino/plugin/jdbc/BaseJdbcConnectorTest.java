@@ -78,6 +78,7 @@ import static io.trino.plugin.jdbc.JdbcMetadataSessionProperties.JOIN_PUSHDOWN_E
 import static io.trino.plugin.jdbc.JoinOperator.FULL_JOIN;
 import static io.trino.plugin.jdbc.JoinOperator.JOIN;
 import static io.trino.plugin.jdbc.JoinOperator.LEFT_JOIN;
+import static io.trino.plugin.jdbc.JoinOperator.RIGHT_JOIN;
 import static io.trino.plugin.jdbc.RemoteDatabaseEvent.Status.CANCELLED;
 import static io.trino.plugin.jdbc.RemoteDatabaseEvent.Status.RUNNING;
 import static io.trino.spi.connector.ConnectorMetadata.MODIFYING_ROWS_MESSAGE;
@@ -1212,12 +1213,51 @@ public abstract class BaseJdbcConnectorTest
     }
 
     @Test
-    public void testJoinPushdown()
+    public void testInnerJoinPushdown()
+    {
+        testJoinPushdown(JOIN);
+    }
+
+    @Test
+    public void testLeftJoinPushdown()
+    {
+        testJoinPushdown(LEFT_JOIN);
+    }
+
+    @Test
+    public void testRightJoinPushdown()
+    {
+        testJoinPushdown(RIGHT_JOIN);
+    }
+
+    @Test
+    public void testFullJoinPushdown()
+    {
+        testJoinPushdown(FULL_JOIN);
+    }
+
+    @Test
+    public void testJoinOverJoinPushdown()
+    {
+        Session session = joinPushdownEnabled(getSession());
+        assertJoinConditionallyPushedDown(
+                session,
+                "SELECT * FROM nation n, region r, customer c WHERE n.regionkey = r.regionkey AND r.regionkey = c.custkey",
+                hasBehavior(SUPPORTS_JOIN_PUSHDOWN));
+    }
+
+    private void testJoinPushdown(JoinOperator joinOperator)
     {
         Session session = joinPushdownEnabled(getSession());
 
         if (!hasBehavior(SUPPORTS_JOIN_PUSHDOWN)) {
-            assertThat(query(session, "SELECT r.name, n.name FROM nation n JOIN region r ON n.regionkey = r.regionkey"))
+            assertThat(query(session, format("SELECT r.name, n.name FROM nation n %s region r ON n.regionkey = r.regionkey", joinOperator)))
+                    .joinIsNotFullyPushedDown();
+            return;
+        }
+
+        if (joinOperator == FULL_JOIN && !hasBehavior(SUPPORTS_JOIN_PUSHDOWN_WITH_FULL_JOIN)) {
+            assertThat(query(session, "SELECT r.name, n.name FROM nation n FULL JOIN region r ON n.regionkey = r.regionkey"))
                     .joinIsNotFullyPushedDown();
             return;
         }
@@ -1226,138 +1266,126 @@ public abstract class BaseJdbcConnectorTest
                 // If a connector supports Join pushdown, but does not allow CTAS, we need to make the table creation here overridable.
                 "nation_lowercase",
                 "AS SELECT nationkey, lower(name) name, regionkey FROM nation")) {
-            for (JoinOperator joinOperator : JoinOperator.values()) {
-                log.info("Testing joinOperator=%s", joinOperator);
+            log.info("Testing joinOperator=%s", joinOperator);
 
-                if (joinOperator == FULL_JOIN && !hasBehavior(SUPPORTS_JOIN_PUSHDOWN_WITH_FULL_JOIN)) {
-                    assertThat(query(session, "SELECT r.name, n.name FROM nation n FULL JOIN region r ON n.regionkey = r.regionkey"))
-                            .joinIsNotFullyPushedDown();
-                    continue;
-                }
+            // Disable DF here for the sake of negative test cases' expected plan. With DF enabled, some operators return in DF's FilterNode and some do not.
+            Session withoutDynamicFiltering = Session.builder(session)
+                    .setSystemProperty("enable_dynamic_filtering", "false")
+                    .build();
 
-                // Disable DF here for the sake of negative test cases' expected plan. With DF enabled, some operators return in DF's FilterNode and some do not.
-                Session withoutDynamicFiltering = Session.builder(session)
-                        .setSystemProperty("enable_dynamic_filtering", "false")
-                        .build();
+            List<String> nonEqualities = Stream.concat(
+                            Stream.of(JoinCondition.Operator.values())
+                                    .filter(operator -> operator != JoinCondition.Operator.EQUAL)
+                                    .map(JoinCondition.Operator::getValue),
+                            Stream.of("IS DISTINCT FROM"))
+                    .collect(toImmutableList());
 
-                List<String> nonEqualities = Stream.concat(
-                                Stream.of(JoinCondition.Operator.values())
-                                        .filter(operator -> operator != JoinCondition.Operator.EQUAL)
-                                        .map(JoinCondition.Operator::getValue),
-                                Stream.of("IS DISTINCT FROM"))
-                        .collect(toImmutableList());
+            // basic case
+            assertThat(query(session, format("SELECT r.name, n.name FROM nation n %s region r ON n.regionkey = r.regionkey", joinOperator))).isFullyPushedDown();
 
-                // basic case
-                assertThat(query(session, format("SELECT r.name, n.name FROM nation n %s region r ON n.regionkey = r.regionkey", joinOperator))).isFullyPushedDown();
+            // join over different columns
+            assertThat(query(session, format("SELECT r.name, n.name FROM nation n %s region r ON n.nationkey = r.regionkey", joinOperator))).isFullyPushedDown();
 
-                // join over different columns
-                assertThat(query(session, format("SELECT r.name, n.name FROM nation n %s region r ON n.nationkey = r.regionkey", joinOperator))).isFullyPushedDown();
+            // filter join condition (effectively empty)
+            assertThat(query(session, format("SELECT n.name FROM nation n %s orders o ON DATE '2025-03-19' = o.orderdate", joinOperator))).joinIsNotFullyPushedDown();
 
-                // filter join condition (effectively empty)
-                assertThat(query(session, format("SELECT n.name FROM nation n %s orders o ON DATE '2025-03-19' = o.orderdate", joinOperator))).joinIsNotFullyPushedDown();
+            // no projection on the probe side, only filter
+            assertJoinConditionallyPushedDown(
+                    session,
+                    format("SELECT n.name FROM nation n %s orders o ON n.regionkey = 1", joinOperator),
+                    expectJoinPushdownOnEmptyProjection(joinOperator));
 
-                // no projection on the probe side, only filter
+            // pushdown when using USING
+            assertThat(query(session, format("SELECT r.name, n.name FROM nation n %s region r USING(regionkey)", joinOperator))).isFullyPushedDown();
+
+            // varchar equality predicate
+            assertJoinConditionallyPushedDown(
+                    session,
+                    format("SELECT n.name, n2.regionkey FROM nation n %s nation n2 ON n.name = n2.name", joinOperator),
+                    hasBehavior(SUPPORTS_JOIN_PUSHDOWN_WITH_VARCHAR_EQUALITY));
+            assertJoinConditionallyPushedDown(
+                    session,
+                    format("SELECT n.name, nl.regionkey FROM nation n %s %s nl ON n.name = nl.name", joinOperator, nationLowercaseTable.getName()),
+                    hasBehavior(SUPPORTS_JOIN_PUSHDOWN_WITH_VARCHAR_EQUALITY));
+
+            // multiple bigint predicates
+            assertThat(query(session, format("SELECT n.name, c.name FROM nation n %s customer c ON n.nationkey = c.nationkey and n.regionkey = c.custkey", joinOperator)))
+                    .isFullyPushedDown();
+
+            // inequality
+            for (String operator : nonEqualities) {
+                // bigint inequality predicate
                 assertJoinConditionallyPushedDown(
-                        session,
-                        format("SELECT n.name FROM nation n %s orders o ON n.regionkey = 1", joinOperator),
-                        expectJoinPushdownOnEmptyProjection(joinOperator));
+                        withoutDynamicFiltering,
+                        format("SELECT r.name, n.name FROM nation n %s region r ON n.regionkey %s r.regionkey", joinOperator, operator),
+                        expectJoinPushdown(operator) && expectJoinPushdownOnInequalityOperator(joinOperator));
 
-                // pushdown when using USING
-                assertThat(query(session, format("SELECT r.name, n.name FROM nation n %s region r USING(regionkey)", joinOperator))).isFullyPushedDown();
-
-                // varchar equality predicate
+                // varchar inequality predicate
                 assertJoinConditionallyPushedDown(
-                        session,
-                        format("SELECT n.name, n2.regionkey FROM nation n %s nation n2 ON n.name = n2.name", joinOperator),
-                        hasBehavior(SUPPORTS_JOIN_PUSHDOWN_WITH_VARCHAR_EQUALITY));
-                assertJoinConditionallyPushedDown(
-                        session,
-                        format("SELECT n.name, nl.regionkey FROM nation n %s %s nl ON n.name = nl.name", joinOperator, nationLowercaseTable.getName()),
-                        hasBehavior(SUPPORTS_JOIN_PUSHDOWN_WITH_VARCHAR_EQUALITY));
-
-                // multiple bigint predicates
-                assertThat(query(session, format("SELECT n.name, c.name FROM nation n %s customer c ON n.nationkey = c.nationkey and n.regionkey = c.custkey", joinOperator)))
-                        .isFullyPushedDown();
-
-                // inequality
-                for (String operator : nonEqualities) {
-                    // bigint inequality predicate
-                    assertJoinConditionallyPushedDown(
-                            withoutDynamicFiltering,
-                            format("SELECT r.name, n.name FROM nation n %s region r ON n.regionkey %s r.regionkey", joinOperator, operator),
-                            expectJoinPushdown(operator) && expectJoinPushdownOnInequalityOperator(joinOperator));
-
-                    // varchar inequality predicate
-                    assertJoinConditionallyPushedDown(
-                            withoutDynamicFiltering,
-                            format("SELECT n.name, nl.name FROM nation n %s %s nl ON n.name %s nl.name", joinOperator, nationLowercaseTable.getName(), operator),
-                            expectVarcharJoinPushdown(operator) && expectJoinPushdownOnInequalityOperator(joinOperator));
-                }
-
-                // inequality along with an equality, which constitutes an equi-condition and allows filter to remain as part of the Join
-                for (String operator : nonEqualities) {
-                    log.info("Testing [joinOperator=%s] operator=%s on number", joinOperator, operator);
-                    assertJoinConditionallyPushedDown(
-                            session,
-                            format("SELECT n.name, c.name FROM nation n %s customer c ON n.nationkey = c.nationkey AND n.regionkey %s c.custkey", joinOperator, operator),
-                            expectJoinPushdown(operator));
-                }
-
-                // varchar inequality along with an equality, which constitutes an equi-condition and allows filter to remain as part of the Join
-                for (String operator : nonEqualities) {
-                    log.info("Testing [joinOperator=%s] operator=%s on varchar", joinOperator, operator);
-                    assertJoinConditionallyPushedDown(
-                            session,
-                            format("SELECT n.name, nl.name FROM nation n %s %s nl ON n.regionkey = nl.regionkey AND n.name %s nl.name", joinOperator, nationLowercaseTable.getName(), operator),
-                            expectVarcharJoinPushdown(operator));
-                }
-
-                // Join over a (double) predicate
-                assertThat(query(session, format("" +
-                        "SELECT c.name, n.name " +
-                        "FROM (SELECT * FROM customer WHERE acctbal > 8000) c " +
-                        "%s nation n ON c.custkey = n.nationkey", joinOperator)))
-                        .isFullyPushedDown();
-
-                // Join over a varchar equality predicate
-                assertJoinConditionallyPushedDown(
-                        session,
-                        format("SELECT c.name, n.name FROM (SELECT * FROM customer WHERE address = 'TcGe5gaZNgVePxU5kRrvXBfkasDTea') c " +
-                                "%s nation n ON c.custkey = n.nationkey", joinOperator),
-                        hasBehavior(SUPPORTS_PREDICATE_PUSHDOWN_WITH_VARCHAR_EQUALITY));
-
-                // Join over a varchar inequality predicate
-                assertJoinConditionallyPushedDown(
-                        session,
-                        format("SELECT c.name, n.name FROM (SELECT * FROM customer WHERE address < 'TcGe5gaZNgVePxU5kRrvXBfkasDTea') c " +
-                                "%s nation n ON c.custkey = n.nationkey", joinOperator),
-                        hasBehavior(SUPPORTS_PREDICATE_PUSHDOWN_WITH_VARCHAR_INEQUALITY));
-
-                // join over aggregation
-                assertJoinConditionallyPushedDown(
-                        session,
-                        format("SELECT * FROM (SELECT regionkey rk, count(nationkey) c FROM nation GROUP BY regionkey) n " +
-                                "%s region r ON n.rk = r.regionkey", joinOperator),
-                        hasBehavior(SUPPORTS_AGGREGATION_PUSHDOWN));
-
-                // join over LIMIT
-                assertJoinConditionallyPushedDown(
-                        session,
-                        format("SELECT * FROM (SELECT nationkey FROM nation LIMIT 30) n " +
-                                "%s region r ON n.nationkey = r.regionkey", joinOperator),
-                        hasBehavior(SUPPORTS_LIMIT_PUSHDOWN));
-
-                // join over TopN
-                assertJoinConditionallyPushedDown(
-                        session,
-                        format("SELECT * FROM (SELECT nationkey FROM nation ORDER BY regionkey LIMIT 5) n " +
-                                "%s region r ON n.nationkey = r.regionkey", joinOperator),
-                        hasBehavior(SUPPORTS_TOPN_PUSHDOWN));
-
-                // join over join
-                assertThat(query(session, "SELECT * FROM nation n, region r, customer c WHERE n.regionkey = r.regionkey AND r.regionkey = c.custkey"))
-                        .isFullyPushedDown();
+                        withoutDynamicFiltering,
+                        format("SELECT n.name, nl.name FROM nation n %s %s nl ON n.name %s nl.name", joinOperator, nationLowercaseTable.getName(), operator),
+                        expectVarcharJoinPushdown(operator) && expectJoinPushdownOnInequalityOperator(joinOperator));
             }
+
+            // inequality along with an equality, which constitutes an equi-condition and allows filter to remain as part of the Join
+            for (String operator : nonEqualities) {
+                log.info("Testing [joinOperator=%s] operator=%s on number", joinOperator, operator);
+                assertJoinConditionallyPushedDown(
+                        session,
+                        format("SELECT n.name, c.name FROM nation n %s customer c ON n.nationkey = c.nationkey AND n.regionkey %s c.custkey", joinOperator, operator),
+                        expectJoinPushdown(operator));
+            }
+
+            // varchar inequality along with an equality, which constitutes an equi-condition and allows filter to remain as part of the Join
+            for (String operator : nonEqualities) {
+                log.info("Testing [joinOperator=%s] operator=%s on varchar", joinOperator, operator);
+                assertJoinConditionallyPushedDown(
+                        session,
+                        format("SELECT n.name, nl.name FROM nation n %s %s nl ON n.regionkey = nl.regionkey AND n.name %s nl.name", joinOperator, nationLowercaseTable.getName(), operator),
+                        expectVarcharJoinPushdown(operator));
+            }
+
+            // Join over a (double) predicate
+            assertThat(query(session, format("" +
+                    "SELECT c.name, n.name " +
+                    "FROM (SELECT * FROM customer WHERE acctbal > 8000) c " +
+                    "%s nation n ON c.custkey = n.nationkey", joinOperator)))
+                    .isFullyPushedDown();
+
+            // Join over a varchar equality predicate
+            assertJoinConditionallyPushedDown(
+                    session,
+                    format("SELECT c.name, n.name FROM (SELECT * FROM customer WHERE address = 'TcGe5gaZNgVePxU5kRrvXBfkasDTea') c " +
+                            "%s nation n ON c.custkey = n.nationkey", joinOperator),
+                    hasBehavior(SUPPORTS_PREDICATE_PUSHDOWN_WITH_VARCHAR_EQUALITY));
+
+            // Join over a varchar inequality predicate
+            assertJoinConditionallyPushedDown(
+                    session,
+                    format("SELECT c.name, n.name FROM (SELECT * FROM customer WHERE address < 'TcGe5gaZNgVePxU5kRrvXBfkasDTea') c " +
+                            "%s nation n ON c.custkey = n.nationkey", joinOperator),
+                    hasBehavior(SUPPORTS_PREDICATE_PUSHDOWN_WITH_VARCHAR_INEQUALITY));
+
+            // join over aggregation
+            assertJoinConditionallyPushedDown(
+                    session,
+                    format("SELECT * FROM (SELECT regionkey rk, count(nationkey) c FROM nation GROUP BY regionkey) n " +
+                            "%s region r ON n.rk = r.regionkey", joinOperator),
+                    hasBehavior(SUPPORTS_AGGREGATION_PUSHDOWN));
+
+            // join over LIMIT
+            assertJoinConditionallyPushedDown(
+                    session,
+                    format("SELECT * FROM (SELECT nationkey FROM nation LIMIT 30) n " +
+                            "%s region r ON n.nationkey = r.regionkey", joinOperator),
+                    hasBehavior(SUPPORTS_LIMIT_PUSHDOWN));
+
+            // join over TopN
+            assertJoinConditionallyPushedDown(
+                    session,
+                    format("SELECT * FROM (SELECT nationkey FROM nation ORDER BY regionkey LIMIT 5) n " +
+                            "%s region r ON n.nationkey = r.regionkey", joinOperator),
+                    hasBehavior(SUPPORTS_TOPN_PUSHDOWN));
         }
     }
 

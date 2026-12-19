@@ -33,6 +33,12 @@ public abstract class BaseRedshiftFailureRecoveryTest
     }
 
     @Override
+    protected int getTimeoutCheckParallelism()
+    {
+        return 4;
+    }
+
+    @Override
     protected QueryRunner createQueryRunner(
             List<TpchTable<?>> requiredTpchTables,
             Map<String, String> configProperties,

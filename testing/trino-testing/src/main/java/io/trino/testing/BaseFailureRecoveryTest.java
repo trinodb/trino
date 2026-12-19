@@ -44,6 +44,10 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -52,9 +56,11 @@ import java.util.function.Supplier;
 
 import static com.google.common.base.Functions.identity;
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Streams.stream;
 import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
+import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.configuration.ConfigBinder.configBinder;
 import static io.trino.execution.FailureInjector.FAILURE_INJECTION_MESSAGE;
 import static io.trino.execution.FailureInjector.InjectedFailureType.TASK_FAILURE;
@@ -88,6 +94,7 @@ public abstract class BaseFailureRecoveryTest
     private static final Duration REQUEST_TIMEOUT = new Duration(5, SECONDS);
 
     private final RetryPolicy retryPolicy;
+    private ExecutorService timeoutCheckExecutor;
 
     protected BaseFailureRecoveryTest(RetryPolicy retryPolicy)
     {
@@ -99,10 +106,20 @@ public abstract class BaseFailureRecoveryTest
         return retryPolicy;
     }
 
+    protected int getTimeoutCheckParallelism()
+    {
+        return 12;
+    }
+
     @Override
     protected final QueryRunner createQueryRunner()
             throws Exception
     {
+        int timeoutCheckParallelism = getTimeoutCheckParallelism();
+        if (timeoutCheckParallelism > 1) {
+            timeoutCheckExecutor = Executors.newFixedThreadPool(timeoutCheckParallelism, daemonThreadsNamed("failure-recovery-timeout-%s"));
+            closeAfterClass(() -> timeoutCheckExecutor.shutdownNow());
+        }
         return createQueryRunner(
                 ImmutableList.of(NATION, ORDERS, CUSTOMER, SUPPLIER),
                 ImmutableMap.<String, String>builder()
@@ -166,13 +183,6 @@ public abstract class BaseFailureRecoveryTest
                 .finishesSuccessfully(queryAssertion);
 
         assertThatQuery(query)
-                .withExpectedResult(expectedForDefaultSession)
-                .experiencing(TASK_MANAGEMENT_REQUEST_TIMEOUT)
-                .at(distributedStage())
-                .failsWithoutRetries(failure -> failure.hasMessageContaining("Encountered too many errors talking to a worker node"))
-                .finishesSuccessfully();
-
-        assertThatQuery(query)
                 .withSession(session)
                 .withExpectedResult(expectedForSession)
                 .experiencing(TASK_FAILURE, Optional.of(ErrorType.INTERNAL_ERROR))
@@ -196,15 +206,37 @@ public abstract class BaseFailureRecoveryTest
                     .at(boundaryDistributedStage())
                     .failsWithoutRetries(failure -> failure.hasMessageFindingMatch("Error 500 Internal Server Error|Error closing remote buffer, expected 204 got 500"))
                     .finishesSuccessfully(queryAssertion);
+        }
 
-            assertThatQuery(query)
-                    .withExpectedResult(expectedForDefaultSession)
+        // Prime expected result before running timeout checks concurrently
+        ExecutionResult expectedDefaultResult = expectedForDefaultSession.get();
+        ImmutableList.Builder<Runnable> timeoutChecks = ImmutableList.builder();
+        timeoutChecks.add(() -> assertThatQuery(query)
+                .withExpectedResult(() -> expectedDefaultResult)
+                .experiencing(TASK_MANAGEMENT_REQUEST_TIMEOUT)
+                .at(distributedStage())
+                .failsWithoutRetries(failure -> failure.hasMessageContaining("Encountered too many errors talking to a worker node")));
+        timeoutChecks.add(() -> assertThatQuery(query)
+                .withExpectedResult(() -> expectedDefaultResult)
+                .experiencing(TASK_MANAGEMENT_REQUEST_TIMEOUT)
+                .at(distributedStage())
+                .finishesSuccessfully());
+
+        if (getRetryPolicy() == RetryPolicy.QUERY) {
+            timeoutChecks.add(() -> assertThatQuery(query)
+                    .withExpectedResult(() -> expectedDefaultResult)
                     .experiencing(TASK_GET_RESULTS_REQUEST_TIMEOUT)
                     // using boundary stage so we observe task failures
                     .at(boundaryDistributedStage())
-                    .failsWithoutRetries(failure -> failure.hasMessageFindingMatch("Encountered too many errors talking to a worker node|Error closing remote buffer"))
-                    .finishesSuccessfully();
+                    .failsWithoutRetries(failure -> failure.hasMessageFindingMatch("Encountered too many errors talking to a worker node|Error closing remote buffer")));
+            timeoutChecks.add(() -> assertThatQuery(query)
+                    .withExpectedResult(() -> expectedDefaultResult)
+                    .experiencing(TASK_GET_RESULTS_REQUEST_TIMEOUT)
+                    // using boundary stage so we observe task failures
+                    .at(boundaryDistributedStage())
+                    .finishesSuccessfully());
         }
+        runConcurrently(timeoutChecks.build());
     }
 
     @Test
@@ -355,14 +387,26 @@ public abstract class BaseFailureRecoveryTest
     protected void testRequestTimeouts()
     {
         if (areWriteRetriesSupported()) {
-            assertThatQuery("INSERT INTO <table> SELECT * FROM orders")
-                    .withSetupQuery(Optional.of("CREATE TABLE <table> AS SELECT * FROM orders WITH NO DATA"))
-                    .withCleanupQuery(Optional.of("DROP TABLE <table>"))
-                    .experiencing(TASK_GET_RESULTS_REQUEST_TIMEOUT)
-                    .at(leafStage())
-                    .failsWithoutRetries(failure -> failure.hasMessageFindingMatch("Encountered too many errors talking to a worker node|Error closing remote buffer"))
-                    // get results timeout for leaf stage will not result in accounted task failure if failure recovery is enabled
-                    .finishesSuccessfullyWithoutTaskFailures();
+            String query = "INSERT INTO <table> SELECT * FROM orders";
+            Optional<String> setupQuery = Optional.of("CREATE TABLE <table> AS SELECT * FROM orders WITH NO DATA");
+            Optional<String> cleanupQuery = Optional.of("DROP TABLE <table>");
+            ExecutionResult expectedResult = memoizeExpected(query, Optional.empty(), setupQuery, cleanupQuery, Optional.empty()).get();
+            runConcurrently(ImmutableList.of(
+                    () -> assertThatQuery(query)
+                            .withSetupQuery(setupQuery)
+                            .withCleanupQuery(cleanupQuery)
+                            .withExpectedResult(() -> expectedResult)
+                            .experiencing(TASK_GET_RESULTS_REQUEST_TIMEOUT)
+                            .at(leafStage())
+                            .failsWithoutRetries(failure -> failure.hasMessageFindingMatch("Encountered too many errors talking to a worker node|Error closing remote buffer")),
+                    () -> assertThatQuery(query)
+                            .withSetupQuery(setupQuery)
+                            .withCleanupQuery(cleanupQuery)
+                            .withExpectedResult(() -> expectedResult)
+                            .experiencing(TASK_GET_RESULTS_REQUEST_TIMEOUT)
+                            .at(leafStage())
+                            // get results timeout for leaf stage will not result in accounted task failure if failure recovery is enabled
+                            .finishesSuccessfullyWithoutTaskFailures()));
         }
     }
 
@@ -462,17 +506,6 @@ public abstract class BaseFailureRecoveryTest
                 .finishesSuccessfully()
                 .cleansUpTemporaryTables();
 
-        assertThatQuery(query)
-                .withSetupQuery(setupQuery)
-                .withCleanupQuery(cleanupQuery)
-                .withPrimaryKey(primaryKey)
-                .withExpectedResult(expectedForDefaultSession)
-                .experiencing(TASK_MANAGEMENT_REQUEST_TIMEOUT)
-                .at(boundaryDistributedStage())
-                .failsWithoutRetries(failure -> failure.hasMessageContaining("Encountered too many errors talking to a worker node"))
-                .finishesSuccessfully()
-                .cleansUpTemporaryTables();
-
         if (getRetryPolicy() == RetryPolicy.QUERY) {
             assertThatQuery(query)
                     .withSession(session)
@@ -485,17 +518,80 @@ public abstract class BaseFailureRecoveryTest
                     .failsWithoutRetries(failure -> failure.hasMessageFindingMatch("Error 500 Internal Server Error|Error closing remote buffer, expected 204 got 500"))
                     .finishesSuccessfully()
                     .cleansUpTemporaryTables();
+        }
 
-            assertThatQuery(query)
+        // Prime expected result before running timeout checks concurrently
+        ExecutionResult expectedDefaultResult = expectedForDefaultSession.get();
+        ImmutableList.Builder<Runnable> timeoutChecks = ImmutableList.builder();
+        timeoutChecks.add(() -> assertThatQuery(query)
+                .withSetupQuery(setupQuery)
+                .withCleanupQuery(cleanupQuery)
+                .withPrimaryKey(primaryKey)
+                .withExpectedResult(() -> expectedDefaultResult)
+                .experiencing(TASK_MANAGEMENT_REQUEST_TIMEOUT)
+                .at(boundaryDistributedStage())
+                .failsWithoutRetries(failure -> failure.hasMessageContaining("Encountered too many errors talking to a worker node"))
+                .cleansUpTemporaryTables());
+        timeoutChecks.add(() -> assertThatQuery(query)
+                .withSetupQuery(setupQuery)
+                .withCleanupQuery(cleanupQuery)
+                .withPrimaryKey(primaryKey)
+                .withExpectedResult(() -> expectedDefaultResult)
+                .experiencing(TASK_MANAGEMENT_REQUEST_TIMEOUT)
+                .at(boundaryDistributedStage())
+                .finishesSuccessfully()
+                .cleansUpTemporaryTables());
+
+        if (getRetryPolicy() == RetryPolicy.QUERY) {
+            timeoutChecks.add(() -> assertThatQuery(query)
                     .withSetupQuery(setupQuery)
                     .withCleanupQuery(cleanupQuery)
                     .withPrimaryKey(primaryKey)
-                    .withExpectedResult(expectedForDefaultSession)
+                    .withExpectedResult(() -> expectedDefaultResult)
                     .experiencing(TASK_GET_RESULTS_REQUEST_TIMEOUT)
                     .at(boundaryDistributedStage())
                     .failsWithoutRetries(failure -> failure.hasMessageFindingMatch("Encountered too many errors talking to a worker node|Error closing remote buffer"))
+                    .cleansUpTemporaryTables());
+            timeoutChecks.add(() -> assertThatQuery(query)
+                    .withSetupQuery(setupQuery)
+                    .withCleanupQuery(cleanupQuery)
+                    .withPrimaryKey(primaryKey)
+                    .withExpectedResult(() -> expectedDefaultResult)
+                    .experiencing(TASK_GET_RESULTS_REQUEST_TIMEOUT)
+                    .at(boundaryDistributedStage())
                     .finishesSuccessfully()
-                    .cleansUpTemporaryTables();
+                    .cleansUpTemporaryTables());
+        }
+        runConcurrently(timeoutChecks.build());
+    }
+
+    private void runConcurrently(List<Runnable> tasks)
+    {
+        if (timeoutCheckExecutor == null || tasks.size() <= 1) {
+            tasks.forEach(Runnable::run);
+            return;
+        }
+        List<CompletableFuture<Void>> futures = tasks.stream()
+                .map(task -> CompletableFuture.runAsync(task, timeoutCheckExecutor))
+                .collect(toImmutableList());
+        Throwable firstFailure = null;
+        for (CompletableFuture<Void> future : futures) {
+            try {
+                future.join();
+            }
+            catch (CompletionException e) {
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                if (firstFailure == null) {
+                    firstFailure = cause;
+                }
+                else if (firstFailure != cause) {
+                    firstFailure.addSuppressed(cause);
+                }
+            }
+        }
+        if (firstFailure != null) {
+            throwIfUnchecked(firstFailure);
+            throw new RuntimeException(firstFailure);
         }
     }
 

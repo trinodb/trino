@@ -570,10 +570,9 @@
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
-                            <!-- Keep in sync with the test-operators-and-types profile -->
+                            <!-- Keep in sync with the test-operators profile -->
                             <excludes combine.children="append">
                                 <exclude>io/trino/operator/**/*.java</exclude>
-                                <exclude>io/trino/type/**/*.java</exclude>
                             </excludes>
                         </configuration>
                     </plugin>
@@ -582,7 +581,7 @@
         </profile>
 
         <profile>
-            <id>test-operators-and-types</id>
+            <id>test-operators</id>
             <build>
                 <plugins>
                     <plugin>
@@ -592,7 +591,6 @@
                             <!-- Keep in sync with the test-core profile -->
                             <includes>
                                 <include>io/trino/operator/**/*.java</include>
-                                <include>io/trino/type/**/*.java</include>
                             </includes>
                         </configuration>
                     </plugin>

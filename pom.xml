@@ -2688,7 +2688,12 @@
                         <junit.jupiter.execution.parallel.enabled>true</junit.jupiter.execution.parallel.enabled>
                         <junit.jupiter.execution.parallel.mode.default>concurrent</junit.jupiter.execution.parallel.mode.default>
                         <junit.jupiter.execution.parallel.mode.classes.default>concurrent</junit.jupiter.execution.parallel.mode.classes.default>
+                        <junit.jupiter.testclass.order.default>org.junit.jupiter.api.ClassOrderer$Random</junit.jupiter.testclass.order.default>
                     </systemPropertyVariables>
+                    <!-- Override airbase's <runOrder>random</runOrder> because Surefire 3.6+ maps it to
+                         junit.jupiter.testmethod.order.default=MethodOrderer$Random, whose default execution mode
+                         is SAME_THREAD, silently disabling method-level parallelism for all classes without @Execution(CONCURRENT). -->
+                    <runOrder>filesystem</runOrder>
                     <includes>
                         <!-- Tests classes should start with "Test", but we do also want to include tests incorrectly named, with "Test" at the end -->
                         <include>**/Test*.java</include>

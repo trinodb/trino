@@ -1017,6 +1017,7 @@
                                 <include>**/TestIcebergV2ParquetConnectorTest.java</include>
                                 <include>**/TestIcebergV3ParquetConnectorTest.java</include>
                             </includes>
+                            <excludes combine.self="override" />
                         </configuration>
                     </plugin>
                 </plugins>
@@ -1065,7 +1066,7 @@
         </profile>
 
         <profile>
-            <id>test-avro-and-v3-orc</id>
+            <id>test-avro</id>
             <build>
                 <plugins>
                     <plugin>
@@ -1075,13 +1076,32 @@
                             <!-- Keep in sync with the floci profile -->
                             <includes>
                                 <include>**/Test*Avro*.java</include>
-                                <include>**/TestIcebergV3FlociOrcConnectorTest.java</include>
                             </includes>
                             <excludes combine.self="override">
                                 <!-- Keep Floci+Avro tests in the floci profile only -->
                                 <exclude>**/Test*Floci*Avro*.java</exclude>
                                 <exclude>**/Test*Avro*Floci*.java</exclude>
                             </excludes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>test-orc</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <!-- Keep in sync with the floci profile -->
+                            <includes>
+                                <include>**/TestIcebergV2FlociOrcConnectorTest.java</include>
+                                <include>**/TestIcebergV3FlociOrcConnectorTest.java</include>
+                            </includes>
+                            <excludes combine.self="override" />
                         </configuration>
                     </plugin>
                 </plugins>
@@ -1096,12 +1116,13 @@
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
-                            <!-- Keep in sync with the test-avro-and-v3-orc profile -->
+                            <!-- Keep in sync with the test-orc profile -->
                             <includes>
                                 <include>**/Test*Floci*.java</include>
                             </includes>
                             <excludes combine.self="override">
-                                <!-- Run in test-avro-and-v3-orc to balance CI wall time -->
+                                <!-- Run in test-orc to balance CI wall time -->
+                                <exclude>**/TestIcebergV2FlociOrcConnectorTest.java</exclude>
                                 <exclude>**/TestIcebergV3FlociOrcConnectorTest.java</exclude>
                             </excludes>
                         </configuration>

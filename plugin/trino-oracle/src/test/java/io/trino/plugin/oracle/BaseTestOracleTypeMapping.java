@@ -32,11 +32,14 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.List;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -742,18 +745,9 @@ public abstract class BaseTestOracleTypeMapping
                 .execute(getQueryRunner(), oracleCreateAndInsert("test_blob"));
     }
 
-    @Test
-    public void testDate()
-    {
-        testDate(UTC);
-        testDate(jvmZone);
-        // using two non-JVM zones so that we don't need to worry what Oracle system zone is
-        testDate(vilnius);
-        testDate(kathmandu);
-        testDate(TestingSession.DEFAULT_TIME_ZONE_KEY.getZoneId());
-    }
-
-    private void testDate(ZoneId sessionZone)
+    @ParameterizedTest
+    @MethodSource("testTimeZones")
+    public void testDate(ZoneId sessionZone)
     {
         // Note: these test cases are duplicates of those for PostgreSQL and MySQL.
 
@@ -828,18 +822,9 @@ public abstract class BaseTestOracleTypeMapping
         }
     }
 
-    @Test
-    public void testTimestamp()
-    {
-        testTimestamp(UTC);
-        testTimestamp(jvmZone);
-        // using two non-JVM zones so that we don't need to worry what Oracle system zone is
-        testTimestamp(vilnius);
-        testTimestamp(kathmandu);
-        testTimestamp(TestingSession.DEFAULT_TIME_ZONE_KEY.getZoneId());
-    }
-
-    private void testTimestamp(ZoneId sessionZone)
+    @ParameterizedTest
+    @MethodSource("testTimeZones")
+    public void testTimestamp(ZoneId sessionZone)
     {
         Session session = Session.builder(getSession())
                 .setTimeZoneKey(getTimeZoneKey(sessionZone.getId()))
@@ -872,18 +857,9 @@ public abstract class BaseTestOracleTypeMapping
                 .execute(getQueryRunner(), session, trinoCreateAndInsert(session, "test_timestamp"));
     }
 
-    @Test
-    public void testTimestampNanos()
-    {
-        testTimestampNanos(UTC);
-        testTimestampNanos(jvmZone);
-        // using two non-JVM zones so that we don't need to worry what Oracle system zone is
-        testTimestampNanos(vilnius);
-        testTimestampNanos(kathmandu);
-        testTimestampNanos(TestingSession.DEFAULT_TIME_ZONE_KEY.getZoneId());
-    }
-
-    private void testTimestampNanos(ZoneId sessionZone)
+    @ParameterizedTest
+    @MethodSource("testTimeZones")
+    public void testTimestampNanos(ZoneId sessionZone)
     {
         Session session = Session.builder(getSession())
                 .setTimeZoneKey(getTimeZoneKey(sessionZone.getId()))
@@ -917,18 +893,9 @@ public abstract class BaseTestOracleTypeMapping
                 .execute(getQueryRunner(), session, trinoCreateAndInsert(session, "test_timestamp_nano"));
     }
 
-    @Test
-    public void testTimestampAllPrecisions()
-    {
-        testTimestampAllPrecisions(UTC);
-        testTimestampAllPrecisions(jvmZone);
-        // using two non-JVM zones so that we don't need to worry what Oracle system zone is
-        testTimestampAllPrecisions(vilnius);
-        testTimestampAllPrecisions(kathmandu);
-        testTimestampAllPrecisions(TestingSession.DEFAULT_TIME_ZONE_KEY.getZoneId());
-    }
-
-    private void testTimestampAllPrecisions(ZoneId sessionZone)
+    @ParameterizedTest
+    @MethodSource("testTimeZones")
+    public void testTimestampAllPrecisions(ZoneId sessionZone)
     {
         SqlDataTypeTest tests = SqlDataTypeTest.create()
                 // before epoch
@@ -1360,6 +1327,17 @@ public abstract class BaseTestOracleTypeMapping
         try (TestTable table = new TestTable(onRemoteDatabase(), "unsupported_type", format("(unsupported_type %s)", dataTypeName))) {
             assertQueryFails("SELECT * FROM " + table.getName(), NO_SUPPORTED_COLUMNS);
         }
+    }
+
+    private List<ZoneId> testTimeZones()
+    {
+        return ImmutableList.of(
+                UTC,
+                jvmZone,
+                // using two non-JVM zones so that we don't need to worry what Oracle system zone is
+                vilnius,
+                kathmandu,
+                TestingSession.DEFAULT_TIME_ZONE_KEY.getZoneId());
     }
 
     private DataSetup trinoCreateAsSelect(String tableNamePrefix)

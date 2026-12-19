@@ -108,8 +108,6 @@ public final class QueryPreprocessor
 
         Future<String> task = executeInNewThread("Query preprocessor", () -> {
             String result;
-            int exitCode;
-            Future<String> readStderr;
             try {
                 ProcessBuilder processBuilder = new ProcessBuilder(preprocessorCommand);
                 processBuilder.environment().put(ENV_TRINO_CATALOG, catalog.orElse(""));
@@ -129,7 +127,7 @@ public final class QueryPreprocessor
                     });
 
                     // read stderr
-                    readStderr = executeInNewThread("Query preprocessor read stderr", () -> {
+                    Future<String> readStderr = executeInNewThread("Query preprocessor read stderr", () -> {
                         StringBuilder builder = new StringBuilder();
                         try (InputStream inputStream = process.getErrorStream()) {
                             CharStreams.copy(new InputStreamReader(inputStream, UTF_8), builder);
@@ -153,7 +151,19 @@ public final class QueryPreprocessor
                     }
 
                     // wait for process to finish
-                    exitCode = process.waitFor();
+                    int exitCode = process.waitFor();
+
+                    // check we got a valid exit code before destroyForcibly closes the process streams
+                    if (exitCode != 0) {
+                        String message = "";
+                        try {
+                            message = Futures.getChecked(readStderr, Exception.class, 1, SECONDS);
+                            message = "\n===\n" + message + "\n===";
+                        }
+                        catch (Exception ignored) {
+                        }
+                        throw new QueryPreprocessorException("Query preprocessor exited " + exitCode + message);
+                    }
                 }
                 finally {
                     process.destroyForcibly();
@@ -171,18 +181,6 @@ public final class QueryPreprocessor
             }
             catch (Throwable e) {
                 throw new QueryPreprocessorException("Error preprocessing query: " + e.getMessage(), e);
-            }
-
-            // check we got a valid exit code
-            if (exitCode != 0) {
-                String message = "";
-                try {
-                    message = Futures.getChecked(readStderr, Exception.class, 100, MILLISECONDS);
-                    message = "\n===\n" + message + "\n===";
-                }
-                catch (Exception ignored) {
-                }
-                throw new QueryPreprocessorException("Query preprocessor exited " + exitCode + message);
             }
             return result;
         });

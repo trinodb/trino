@@ -17,16 +17,20 @@ import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
 import io.trino.plugin.hive.containers.Hive3FlociDataLake;
 import io.trino.plugin.hive.containers.HiveHadoop;
+import io.trino.plugin.hive.s3.S3HiveQueryRunner;
 import io.trino.spi.security.Identity;
 import io.trino.spi.security.SelectedRole;
 import io.trino.testing.QueryRunner;
+import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
+import static com.google.common.base.Verify.verify;
 import static io.trino.spi.security.SelectedRole.Type.ALL;
 import static io.trino.spi.security.SelectedRole.Type.NONE;
 import static io.trino.spi.security.SelectedRole.Type.ROLE;
@@ -34,6 +38,8 @@ import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.containers.Floci.FLOCI_ACCESS_KEY;
 import static io.trino.testing.containers.Floci.FLOCI_REGION;
 import static io.trino.testing.containers.Floci.FLOCI_SECRET_KEY;
+import static java.lang.String.format;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -166,20 +172,106 @@ class TestHive3OnDataLake
         Session session = Session.builder(getQueryRunner().getDefaultSession())
                 .setCatalogSessionProperty("hive", "insert_existing_partitions_behavior", "APPEND")
                 .build();
-        for (String columnName : List.of("operation", "originalTransaction", "bucket", "rowId", "row", "currentTransaction")) {
-            String tableName = "test_acid_col_conflict_" + randomNameSuffix();
-            String hiveTableName = getHiveTestTableName(tableName);
-            String testTable = getFullyQualifiedTestTableName(tableName);
-            hiveFlociDataLake.runOnHive(
-                    "CREATE TABLE " + hiveTableName + " (`" + columnName + "` INTEGER, fcol INTEGER, partcol INTEGER) " +
-                            "STORED AS ORC TBLPROPERTIES ('transactional'='true')");
-            try {
-                assertUpdate(session, "INSERT INTO " + testTable + " VALUES (1, 2, 3)", 1);
-                assertQuery("SELECT * FROM " + testTable, "VALUES (1, 2, 3)");
-            }
-            finally {
-                hiveFlociDataLake.runOnHive("DROP TABLE " + hiveTableName);
-            }
+        String tableName = "test_acid_col_conflict_" + randomNameSuffix();
+        String hiveTableName = getHiveTestTableName(tableName);
+        String testTable = getFullyQualifiedTestTableName(tableName);
+        hiveFlociDataLake.runOnHive(
+                "CREATE TABLE " + hiveTableName + " (`operation` INTEGER, `originalTransaction` INTEGER, `bucket` INTEGER, `rowId` INTEGER, `row` INTEGER, `currentTransaction` INTEGER, fcol INTEGER, partcol INTEGER) " +
+                        "STORED AS ORC TBLPROPERTIES ('transactional'='true')");
+        try {
+            assertUpdate(session, "INSERT INTO " + testTable + " VALUES (1, 2, 3, 4, 5, 6, 7, 8)", 1);
+            assertQuery("SELECT * FROM " + testTable, "VALUES (1, 2, 3, 4, 5, 6, 7, 8)");
+        }
+        finally {
+            assertUpdate("DROP TABLE " + testTable);
+        }
+    }
+
+    @Test
+    public void testTableLocationTopOfTheBucket()
+    {
+        String topBucketName = "test-bucket-" + randomNameSuffix();
+        hiveFlociDataLake.floci().createBucket(topBucketName);
+        hiveFlociDataLake.floci().putObject(topBucketName, "We are\nawesome at\nmultiple slashes.".getBytes(UTF_8), "a_file");
+
+        // without trailing slash
+        assertQueryFails(
+                """
+                CREATE TABLE %s (a varchar) WITH (
+                    format='TEXTFILE',
+                    external_location='%s'
+                )
+                """.formatted(getFullyQualifiedTestTableName("test_table_top_of_bucket_" + randomNameSuffix()), "s3://" + topBucketName),
+                "External location is not a valid file system URI: s3://" + topBucketName);
+
+        // with trailing slash
+        String location = "s3://%s/".formatted(topBucketName);
+        String tableName = getFullyQualifiedTestTableName("test_table_top_of_bucket_%s".formatted(randomNameSuffix()));
+        String create = "CREATE TABLE %s (a varchar) WITH (format='TEXTFILE', external_location='%s')".formatted(tableName, location);
+
+        assertUpdate(create);
+        try {
+            // Verify location was not normalized along the way. Glue would not do that.
+            assertThat(getDeclaredTableLocation(tableName))
+                    .isEqualTo(location);
+
+            assertThat(query("TABLE " + tableName))
+                    .matches("VALUES VARCHAR 'We are', 'awesome at', 'multiple slashes.'");
+
+            Session appendSession = Session.builder(getQueryRunner().getDefaultSession())
+                    .setCatalogSessionProperty("hive", "insert_existing_partitions_behavior", "APPEND")
+                    .build();
+            assertUpdate(appendSession, "INSERT INTO " + tableName + " VALUES 'Aren''t we?'", 1);
+
+            assertThat(query("TABLE " + tableName))
+                    .matches("VALUES VARCHAR 'We are', 'awesome at', 'multiple slashes.', 'Aren''t we?'");
+        }
+        finally {
+            assertUpdate("DROP TABLE " + tableName);
+        }
+    }
+
+    private String getDeclaredTableLocation(String tableName)
+    {
+        Pattern locationPattern = Pattern.compile(".*external_location = '(.*?)'.*", Pattern.DOTALL);
+        Object result = computeScalar("SHOW CREATE TABLE " + tableName);
+        Matcher matcher = locationPattern.matcher((String) result);
+        if (matcher.find()) {
+            String location = matcher.group(1);
+            verify(!matcher.find(), "Unexpected second match");
+            return location;
+        }
+        throw new IllegalStateException("Location not found in: " + result);
+    }
+
+    @Test
+    public void testPathContainsSpecialCharacter()
+    {
+        String tableShortName = "test_path_special_character" + randomNameSuffix();
+        String tableName = getFullyQualifiedTestTableName(tableShortName);
+        String location = "s3://%s/%s/".formatted(bucketName, tableShortName);
+        assertUpdate(format(
+                "CREATE TABLE %s (id bigint, part varchar) WITH (partitioned_by = ARRAY['part'], external_location='%s')",
+                tableName,
+                location));
+        try {
+            String values = "(1, 'with-hyphen')," +
+                    "(2, 'with.dot')," +
+                    "(3, 'with:colon')," +
+                    "(4, 'with/slash')," +
+                    "(5, 'with\\\\backslashes')," +
+                    "(6, 'with\\backslash')," +
+                    "(7, 'with=equal')," +
+                    "(8, 'with?question')," +
+                    "(9, 'with!exclamation')," +
+                    "(10, 'with%percent')," +
+                    "(11, 'with%%percents')," +
+                    "(12, 'with space')";
+            assertUpdate("INSERT INTO " + tableName + " VALUES " + values, 12);
+            assertQuery("SELECT * FROM " + tableName, "VALUES " + values);
+        }
+        finally {
+            assertUpdate("DROP TABLE " + tableName);
         }
     }
 
@@ -405,6 +497,173 @@ class TestHive3OnDataLake
             assertUpdate(adminRoleAdmin, "DROP SCHEMA IF EXISTS " + SQL_STANDARD_CATALOG + "." + aliceSchema);
             assertUpdate(adminRoleAdmin, "DROP SCHEMA IF EXISTS " + SQL_STANDARD_CATALOG + "." + adminSchema);
         }
+    }
+
+    @Test
+    void testFlushMetadataCacheWithImpersonation()
+            throws Exception
+    {
+        try (QueryRunner impersonationQueryRunner = S3HiveQueryRunner.builder(hiveFlociDataLake)
+                .setMetastoreImpersonationEnabled(true)
+                .setHiveProperties(ImmutableMap.<String, String>builder()
+                        .put("hive.security", "allow-all")
+                        .put("hive.metastore-cache-ttl", "1d")
+                        .put("hive.user-metastore-cache-ttl", "1d")
+                        .buildOrThrow())
+                .build()) {
+            Session defaultSession = impersonationQueryRunner.getDefaultSession();
+            Session alice = Session.builder(defaultSession).setIdentity(Identity.ofUser("alice")).build();
+            String tableName = "test_partition_" + randomNameSuffix();
+            impersonationQueryRunner.execute(defaultSession, "CREATE TABLE " + tableName + " (id int, part int) WITH (partitioned_by = ARRAY['part'])");
+            try {
+                impersonationQueryRunner.execute(defaultSession, "INSERT INTO " + tableName + " VALUES (1, 10)");
+                assertThat(impersonationQueryRunner.execute(alice, "SELECT count(1) FROM \"" + tableName + "$partitions\"").getOnlyValue())
+                        .isEqualTo(1L);
+
+                impersonationQueryRunner.execute(defaultSession, "INSERT INTO " + tableName + " VALUES (2, 20)");
+                assertThat(impersonationQueryRunner.execute(alice, "SELECT count(1) FROM \"" + tableName + "$partitions\"").getOnlyValue())
+                        .isEqualTo(1L);
+
+                impersonationQueryRunner.execute(alice, "CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '" + tableName + "')");
+                assertThat(impersonationQueryRunner.execute(alice, "SELECT count(1) FROM \"" + tableName + "$partitions\"").getOnlyValue())
+                        .isEqualTo(2L);
+            }
+            finally {
+                impersonationQueryRunner.execute(defaultSession, "DROP TABLE IF EXISTS " + tableName);
+            }
+        }
+    }
+
+    @Test
+    void testAnalyzeCorruptColumnStatisticsOnEmptyTable()
+    {
+        String tableName = "test_analyze_corrupt_column_statistics_" + randomNameSuffix();
+        String fullTableName = getFullyQualifiedTestTableName(tableName);
+
+        // Concurrent ANALYZE statements generate duplicated rows in Thrift metastore's TAB_COL_STATS table when column statistics is empty
+        prepareBrokenColumnStatisticsTable(tableName, fullTableName);
+
+        try {
+            // SHOW STATS should succeed even when the column statistics is broken
+            assertQuerySucceeds("SHOW STATS FOR " + fullTableName);
+
+            // ANALYZE and drop_stats are unsupported for tables having broken column statistics
+            assertThat(query("ANALYZE " + fullTableName))
+                    .failure()
+                    .hasMessage("Unexpected 2 statistics for 1 columns")
+                    .hasStackTraceContaining("ThriftHiveMetastore.setTableColumnStatistics");
+
+            assertThat(query("CALL hive.system.drop_stats('" + HIVE_TEST_SCHEMA + "', '" + tableName + "')"))
+                    .failure().hasMessageContaining("The query returned more than one instance BUT either unique is set to true or only aggregates are to be returned, so should have returned one result maximum");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + fullTableName);
+        }
+    }
+
+    private void prepareBrokenColumnStatisticsTable(String tableName, String fullTableName)
+    {
+        assertUpdate("CREATE TABLE " + fullTableName + " AS SELECT 1 col", 1);
+
+        // Insert duplicated row to simulate broken column statistics status https://github.com/trinodb/trino/issues/13787
+        assertThat(onMetastore("SELECT COUNT(1) FROM TAB_COL_STATS WHERE db_name = '" + HIVE_TEST_SCHEMA + "' AND table_name = '" + tableName + "'")).isEqualTo("1");
+        onMetastore(
+                """
+                INSERT INTO TAB_COL_STATS
+                SELECT
+                  cs_id + 1,
+                  cat_name,
+                  db_name,
+                  table_name,
+                  column_name,
+                  column_type,
+                  tbl_id,
+                  long_low_value,
+                  long_high_value,
+                  double_high_value,
+                  double_low_value,
+                  big_decimal_low_value,
+                  big_decimal_high_value,
+                  num_nulls,
+                  num_distincts,
+                  bit_vector,
+                  avg_col_len,
+                  max_col_len,
+                  num_trues,
+                  num_falses,
+                  last_analyzed
+                FROM TAB_COL_STATS
+                WHERE db_name = '%s' AND table_name = '%s'
+                """.formatted(HIVE_TEST_SCHEMA, tableName));
+        assertThat(onMetastore("SELECT COUNT(1) FROM TAB_COL_STATS WHERE db_name = '" + HIVE_TEST_SCHEMA + "' AND table_name = '" + tableName + "'")).isEqualTo("2");
+        assertUpdate("CALL hive.system.flush_metadata_cache(schema_name => '" + HIVE_TEST_SCHEMA + "', table_name => '" + tableName + "')");
+    }
+
+    @Test
+    void testAnalyzeCorruptPartitionStatisticsOnEmptyTable()
+    {
+        String tableName = "test_analyze_corrupt_partition_statistics_" + randomNameSuffix();
+        String fullTableName = getFullyQualifiedTestTableName(tableName);
+
+        // Concurrent ANALYZE statements generate duplicated rows in Thrift metastore's PART_COL_STATS table when partition statistics is empty
+        prepareBrokenPartitionStatisticsTable(tableName, fullTableName);
+
+        try {
+            // SHOW STATS should succeed even when the partition statistics is broken
+            assertQuerySucceeds("SHOW STATS FOR " + fullTableName);
+
+            // ANALYZE succeeds for a partitioned table with corrupt stats unlike a non-partitioned table with corrupt stats
+            assertUpdate("ANALYZE " + fullTableName, 1);
+            assertThat(query("CALL hive.system.drop_stats('" + HIVE_TEST_SCHEMA + "', '" + tableName + "')"))
+                    .failure().hasMessageContaining("The query returned more than one instance BUT either unique is set to true or only aggregates are to be returned, so should have returned one result maximum");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + fullTableName);
+        }
+    }
+
+    private void prepareBrokenPartitionStatisticsTable(String tableName, String fullTableName)
+    {
+        assertUpdate("CREATE TABLE " + fullTableName + " WITH(partitioned_by = ARRAY['part']) AS SELECT 1 col, 'test_partition' part", 1);
+
+        // Insert duplicated row to simulate broken partition statistics status https://github.com/trinodb/trino/issues/13787
+        assertThat(onMetastore("SELECT COUNT(1) FROM PART_COL_STATS WHERE db_name = '" + HIVE_TEST_SCHEMA + "' AND table_name = '" + tableName + "'")).isEqualTo("1");
+        onMetastore(
+                """
+                INSERT INTO PART_COL_STATS
+                SELECT
+                  cs_id + 1,
+                  cat_name,
+                  db_name,
+                  table_name,
+                  partition_name,
+                  column_name,
+                  column_type,
+                  part_id,
+                  long_low_value,
+                  long_high_value,
+                  double_high_value,
+                  double_low_value,
+                  big_decimal_low_value,
+                  big_decimal_high_value,
+                  num_nulls,
+                  num_distincts,
+                  bit_vector,
+                  avg_col_len,
+                  max_col_len,
+                  num_trues,
+                  num_falses,
+                  last_analyzed
+                FROM PART_COL_STATS
+                WHERE db_name = '%s' AND table_name = '%s'
+                """.formatted(HIVE_TEST_SCHEMA, tableName));
+        assertThat(onMetastore("SELECT COUNT(1) FROM PART_COL_STATS WHERE db_name = '" + HIVE_TEST_SCHEMA + "' AND table_name = '" + tableName + "'")).isEqualTo("2");
+        assertUpdate("CALL hive.system.flush_metadata_cache(schema_name => '" + HIVE_TEST_SCHEMA + "', table_name => '" + tableName + "')");
+    }
+
+    private String onMetastore(@Language("SQL") String sql)
+    {
+        return hiveFlociDataLake.getHiveHadoop().runOnMetastore(sql);
     }
 
     private Session sqlStandardSession(String user, SelectedRole role)
