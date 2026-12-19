@@ -485,10 +485,8 @@ public final class HttpPageBufferClient
 
                 if (t instanceof ChecksumVerificationException) {
                     switch (dataIntegrityVerification) {
-                        case NONE -> {
+                        case NONE, ABORT -> {
                             // In case of NONE, failure is possible in case of inconsistent cluster configuration, so we should not retry.
-                        }
-                        case ABORT -> {
                             // TrinoException will not be retried
                             t = new TrinoException(GENERIC_INTERNAL_ERROR, format("Checksum verification failure on %s when reading from %s: %s", selfAddress, uri, t.getMessage()), t);
                         }
