@@ -247,6 +247,26 @@ public class TestJdbcStatement
     }
 
     @Test
+    public void testRawRowsWithoutPrefetch()
+            throws Exception
+    {
+        try (Connection connection = createConnection();
+                TrinoStatement statement = connection.createStatement().unwrap(TrinoStatement.class)) {
+            statement.setPrefetchRows(false);
+            try (TrinoRawResultSet result = statement.executeQuery("VALUES (1, NULL), (2, 'two') ORDER BY 1").unwrap(TrinoRawResultSet.class)) {
+                assertThatThrownBy(result::getRawRow).isInstanceOf(SQLException.class);
+                assertThat(result.next()).isTrue();
+                List<Object> first = result.getRawRow();
+                assertThat(result.next()).isTrue();
+                assertThat(result.getRawRow()).containsExactly(2, "two");
+                assertThat(result.next()).isFalse();
+                assertThat(first).containsExactly(1, null);
+                assertThatThrownBy(result::getRawRow).isInstanceOf(SQLException.class);
+            }
+        }
+    }
+
+    @Test
     public void testRawObject()
             throws Exception
     {
@@ -287,6 +307,10 @@ public class TestJdbcStatement
                     .addUnnamedField(null)
                     .build()));
             assertThat(trinoResultSet.wasNull()).isFalse();
+            List<Object> row = trinoResultSet.getRawRow();
+            assertThat(row.get(5)).isInstanceOf(Row.class);
+            assertThat(row.get(6)).isEqualTo(trinoResultSet.getRawObject(7));
+            assertThat(row.get(8)).isEqualTo(trinoResultSet.getRawObject(9));
         }
     }
 

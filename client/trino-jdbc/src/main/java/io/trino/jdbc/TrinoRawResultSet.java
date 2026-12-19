@@ -21,6 +21,13 @@ public interface TrinoRawResultSet
         extends ResultSet
 {
     /**
+     * Returns the current row in the same representation as {@link #getRawObject(int)}.
+     * The row remains valid after advancing the result set.
+     */
+    List<Object> getRawRow()
+            throws SQLException;
+
+    /**
      * Returns the column value as decoded from the Trino client protocol, without converting it to JDBC types.
      * Temporal, decimal, number, and interval values are strings formatted by the server,
      * arrays are {@link List}s, maps are {@link java.util.Map}s,

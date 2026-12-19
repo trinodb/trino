@@ -47,6 +47,7 @@ public class TrinoStatement
 {
     private final AtomicLong maxRows = new AtomicLong();
     private final AtomicInteger queryTimeoutSeconds = new AtomicInteger();
+    private volatile boolean prefetchRows = true;
     private final AtomicInteger fetchSize = new AtomicInteger();
     private final AtomicBoolean closeOnCompletion = new AtomicBoolean();
     private final AtomicReference<TrinoConnection> connection;
@@ -65,6 +66,16 @@ public class TrinoStatement
     {
         this.connection = new AtomicReference<>(requireNonNull(connection, "connection is null"));
         this.onClose = requireNonNull(onClose, "onClose is null");
+    }
+
+    public void setPrefetchRows(boolean prefetchRows)
+    {
+        this.prefetchRows = prefetchRows;
+    }
+
+    boolean isPrefetchRows()
+    {
+        return prefetchRows;
     }
 
     public void setProgressMonitor(Consumer<QueryStats> progressMonitor)

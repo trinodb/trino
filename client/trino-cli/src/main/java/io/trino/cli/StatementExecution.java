@@ -66,7 +66,6 @@ class StatementExecution
     private final Statement statement;
     private final String sql;
     private final Optional<TrinoStatement> trinoStatement;
-    // TODO Benchmark the cost of copying each row into a second queue after the driver's prefetch queue.
     private final BlockingQueue<List<?>> rows;
     private final AtomicReference<QueryStats> stats = new AtomicReference<>();
     private final AtomicBoolean started = new AtomicBoolean();
@@ -89,7 +88,10 @@ class StatementExecution
         this.sql = requireNonNull(sql, "sql is null");
         this.rows = new ArrayBlockingQueue<>(maxQueuedRows);
         this.trinoStatement = unwrap(statement, TrinoStatement.class);
-        trinoStatement.ifPresent(trino -> trino.setProgressMonitor(stats::set));
+        trinoStatement.ifPresent(trino -> {
+            trino.setPrefetchRows(false);
+            trino.setProgressMonitor(stats::set);
+        });
     }
 
     public void start(Executor executor)
@@ -334,14 +336,7 @@ class StatementExecution
         Optional<TrinoRawResultSet> trinoResultSet = unwrap(resultSet, TrinoRawResultSet.class);
         if (trinoResultSet.isPresent()) {
             // use the values formatted by the server, which are more precise than JDBC types
-            TrinoRawResultSet trino = trinoResultSet.get();
-            return () -> {
-                Object[] values = new Object[columnCount];
-                for (int i = 0; i < columnCount; i++) {
-                    values[i] = trino.getRawObject(i + 1);
-                }
-                return Arrays.asList(values);
-            };
+            return trinoResultSet.get()::getRawRow;
         }
 
         int[] types = columns.stream()

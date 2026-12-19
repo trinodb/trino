@@ -59,6 +59,8 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Calendar;
 import java.util.GregorianCalendar;
 import java.util.List;
@@ -203,7 +205,7 @@ abstract class AbstractTrinoResultSet
     protected final CloseableIterator<List<Object>> results;
     private final Map<String, Integer> fieldMap;
     private final List<ColumnInfo> columnInfoList;
-    private final boolean[] rawConversionRequired;
+    private final BitSet rawConversionRequired = new BitSet();
     private final ResultSetMetaData resultSetMetaData;
     private final AtomicReference<List<Object>> row = new AtomicReference<>();
     private final AtomicLong currentRowNumber = new AtomicLong(); // Index into 'rows' of our current row (1-based)
@@ -218,9 +220,8 @@ abstract class AbstractTrinoResultSet
         requireNonNull(columns, "columns is null");
         this.fieldMap = getFieldMap(columns);
         this.columnInfoList = getColumnInfo(columns);
-        this.rawConversionRequired = new boolean[columns.size()];
         for (int i = 0; i < columns.size(); i++) {
-            rawConversionRequired[i] = isRawConversionRequired(columns.get(i).getTypeSignature());
+            rawConversionRequired.set(i, isRawConversionRequired(columns.get(i).getTypeSignature()));
         }
         this.resultSetMetaData = new TrinoResultSetMetaData(columnInfoList);
 
@@ -688,12 +689,27 @@ abstract class AbstractTrinoResultSet
     }
 
     @Override
+    public List<Object> getRawRow()
+            throws SQLException
+    {
+        List<Object> values = currentRow();
+        if (rawConversionRequired.isEmpty()) {
+            return unmodifiableList(values);
+        }
+        List<Object> converted = new ArrayList<>(values);
+        for (int index = rawConversionRequired.nextSetBit(0); index >= 0; index = rawConversionRequired.nextSetBit(index + 1)) {
+            converted.set(index, convertValue(columnInfoList.get(index).getColumnTypeSignature(), values.get(index), Representation.RAW));
+        }
+        return unmodifiableList(converted);
+    }
+
+    @Override
     public Object getRawObject(int columnIndex)
             throws SQLException
     {
         Object value = column(columnIndex);
         // column() already validated the index
-        if (value == null || !rawConversionRequired[columnIndex - 1]) {
+        if (value == null || !rawConversionRequired.get(columnIndex - 1)) {
             return value;
         }
         return convertValue(columnInfoList.get(columnIndex - 1).getColumnTypeSignature(), value, Representation.RAW);

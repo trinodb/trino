@@ -44,7 +44,7 @@ public class TrinoResultSet
     @GuardedBy("this")
     private boolean closeStatementOnClose;
 
-    static TrinoResultSet create(Statement statement, StatementClient client, long maxRows, Consumer<QueryStats> progressCallback, WarningsManager warningsManager)
+    static TrinoResultSet create(TrinoStatement statement, StatementClient client, long maxRows, Consumer<QueryStats> progressCallback, WarningsManager warningsManager)
             throws SQLException
     {
         requireNonNull(client, "client is null");
@@ -54,12 +54,14 @@ public class TrinoResultSet
         return new TrinoResultSet(statement, client, columns, rowsLimit, progressCallback, warningsManager);
     }
 
-    private TrinoResultSet(Statement statement, StatementClient client, List<Column> columns, long maxRows, Consumer<QueryStats> progressCallback, WarningsManager warningsManager)
+    private TrinoResultSet(TrinoStatement statement, StatementClient client, List<Column> columns, long maxRows, Consumer<QueryStats> progressCallback, WarningsManager warningsManager)
             throws SQLException
     {
         super(Optional.of(requireNonNull(statement, "statement is null")),
                 columns,
-                limit(new AsyncResultIterator(requireNonNull(client, "client is null"), progressCallback, warningsManager, Optional.empty()), maxRows));
+                limit(statement.isPrefetchRows()
+                        ? new AsyncResultIterator(client, progressCallback, warningsManager, Optional.empty())
+                        : new ResultRowsIterator(client, progressCallback, warningsManager), maxRows));
 
         this.statement = statement;
         this.client = requireNonNull(client, "client is null");
