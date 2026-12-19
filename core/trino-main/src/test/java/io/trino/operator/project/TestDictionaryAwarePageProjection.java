@@ -26,6 +26,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
 import java.util.concurrent.ScheduledExecutorService;
@@ -206,6 +208,75 @@ public class TestDictionaryAwarePageProjection
         Block secondDictionary = ((DictionaryBlock) secondOutputBlock).getDictionary();
         assertThat(firstDictionary).isSameAs(secondDictionary);
         assertThat(firstDictionary).isSameAs(dictionary);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {4, 5, 8})
+    public void testShareDictionaryIds(int arrayLength)
+    {
+        var projectedId = randomDictionaryId();
+        DictionaryAwarePageProjection projection = new DictionaryAwarePageProjection(
+                new TestPageProjection()
+                {
+                    @Override
+                    public Block project(ConnectorSession session, SourcePage page, SelectedPositions selectedPositions)
+                    {
+                        return createLongsBlock(100, 200, 300);
+                    }
+                },
+                _ -> projectedId);
+        int[] ids = Arrays.copyOf(new int[] {2, 0, 1, 0}, arrayLength);
+        Block input = DictionaryBlock.create(4, createLongsBlock(10, 20, 30), ids);
+        DictionaryBlock result = (DictionaryBlock) projection.project(null, SourcePage.create(input), SelectedPositions.positionsRange(0, 4));
+        assertBlockEquals(BIGINT, result, createLongsBlock(300, 100, 200, 100));
+        assertThat(result.getDictionarySourceId()).isEqualTo(projectedId);
+        assertThat(result.getRawIds()).isSameAs(ids);
+    }
+
+    @Test
+    public void testCopyDictionaryIdsWhenLessThanHalfUsed()
+    {
+        int[] ids = Arrays.copyOf(new int[] {2, 0, 1, 0}, 9);
+        Block input = DictionaryBlock.create(4, createLongsBlock(10, 20, 30), ids);
+        DictionaryBlock result = (DictionaryBlock) createProjection().project(null, SourcePage.create(input), SelectedPositions.positionsRange(0, 4));
+        assertBlockEquals(BIGINT, result, input);
+        assertThat(result.getRawIds()).hasSize(4);
+    }
+
+    @Test
+    public void testProjectDictionaryRegionAndList()
+    {
+        DictionaryAwarePageProjection projection = createProjection();
+        int[] ids = {2, 0, 1, 0};
+        Block input = DictionaryBlock.create(ids.length, createLongsBlock(10, 20, 30), ids);
+
+        DictionaryBlock prefix = (DictionaryBlock) projection.project(null, SourcePage.create(input), SelectedPositions.positionsRange(0, 3));
+        assertBlockEquals(BIGINT, prefix, input.getRegion(0, 3));
+        assertThat(prefix.getRawIds()).hasSize(3);
+
+        Block region = input.getRegion(1, 3);
+        DictionaryBlock result = (DictionaryBlock) projection.project(null, SourcePage.create(region), SelectedPositions.positionsRange(0, 3));
+        assertBlockEquals(BIGINT, result, region);
+        assertThat(result.getRawIds()).hasSize(3);
+
+        Block selected = projection.project(null, SourcePage.create(input), SelectedPositions.positionsList(new int[] {3, 1, 0, 2}, 0, 4));
+        assertBlockEquals(BIGINT, selected, createLongsBlock(10, 10, 30, 20));
+        assertThat(ids).containsExactly(2, 0, 1, 0);
+    }
+
+    @Test
+    public void testNestedProjectionPreservesInputIds()
+    {
+        DictionaryAwarePageProjection projection = nestedDictionaryProjection(createLongsBlock(100, 101, 102, 103, 104));
+        int[] ids = {2, 0, 1, 0};
+        Block input = DictionaryBlock.create(ids.length, createLongsBlock(0, 1, 2), ids);
+        Block result = projection.project(null, SourcePage.create(input), SelectedPositions.positionsRange(0, ids.length));
+        assertBlockEquals(BIGINT, result, createLongsBlock(102, 104, 103, 104));
+        assertThat(ids).containsExactly(2, 0, 1, 0);
+
+        DictionaryBlock repeated = (DictionaryBlock) projection.project(null, SourcePage.create(input), SelectedPositions.positionsRange(0, ids.length));
+        assertBlockEquals(BIGINT, repeated.getDictionary(), createLongsBlock(104, 103, 102));
+        assertThat(ids).containsExactly(2, 0, 1, 0);
     }
 
     @Test
