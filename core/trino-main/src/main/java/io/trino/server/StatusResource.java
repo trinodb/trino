@@ -15,6 +15,7 @@ package io.trino.server;
 
 import com.google.inject.Inject;
 import com.sun.management.OperatingSystemMXBean;
+import io.airlift.jaxrs.netty.NonBlocking;
 import io.airlift.node.NodeInfo;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.server.security.ResourceSecurity;
@@ -67,6 +68,7 @@ public class StatusResource
 
     @HEAD
     @Produces(APPLICATION_JSON) // to match the GET route
+    @NonBlocking
     public Response statusPing()
     {
         return Response.ok().build();
@@ -74,6 +76,7 @@ public class StatusResource
 
     @GET
     @Produces(APPLICATION_JSON)
+    @NonBlocking
     public NodeStatus getStatus()
     {
         return new NodeStatus(
