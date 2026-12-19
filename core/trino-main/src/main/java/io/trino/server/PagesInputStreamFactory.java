@@ -37,9 +37,10 @@ public class PagesInputStreamFactory
     private final boolean dataIntegrityVerificationEnabled;
 
     @Inject
-    public PagesInputStreamFactory(FeaturesConfig featuresConfig)
+    public PagesInputStreamFactory(FeaturesConfig featuresConfig, InternalCommunicationConfig internalCommunicationConfig)
     {
-        this.dataIntegrityVerificationEnabled = featuresConfig.getExchangeDataIntegrityVerification() != DataIntegrityVerification.NONE;
+        this.dataIntegrityVerificationEnabled = !internalCommunicationConfig.isHttpsRequired()
+                && featuresConfig.getExchangeDataIntegrityVerification() != DataIntegrityVerification.NONE;
     }
 
     public void write(OutputStream stream, List<Slice> serializedPages)

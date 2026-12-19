@@ -27,6 +27,7 @@ import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.exchange.ExchangeMetricsCollector;
 import io.trino.execution.TaskFailureListener;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.server.InternalCommunicationConfig;
 import io.trino.spi.QueryId;
 import io.trino.spi.exchange.ExchangeId;
 import jakarta.annotation.PreDestroy;
@@ -66,6 +67,7 @@ public class DirectExchangeClientFactory
     public DirectExchangeClientFactory(
             NodeInfo nodeInfo,
             FeaturesConfig featuresConfig,
+            InternalCommunicationConfig internalCommunicationConfig,
             DirectExchangeClientConfig config,
             @ForExchange HttpClient httpClient,
             @ForExchange HttpClientConfig httpClientConfig,
@@ -74,7 +76,9 @@ public class DirectExchangeClientFactory
             Optional<ExchangeMetricsCollector> exchangeMetricsCollector)
     {
         this(nodeInfo,
-                featuresConfig.getExchangeDataIntegrityVerification(),
+                internalCommunicationConfig.isHttpsRequired()
+                        ? DataIntegrityVerification.NONE
+                        : featuresConfig.getExchangeDataIntegrityVerification(),
                 config.getMaxBufferSize(),
                 config.getDeduplicationBufferSize(),
                 config.getMaxResponseSize(),

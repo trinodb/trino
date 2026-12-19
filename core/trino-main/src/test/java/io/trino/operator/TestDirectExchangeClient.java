@@ -14,16 +14,20 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.configuration.secrets.SecretsResolver;
+import io.airlift.http.client.HeaderName;
+import io.airlift.http.client.HttpClientConfig;
 import io.airlift.http.client.HttpStatus;
 import io.airlift.http.client.Request;
 import io.airlift.http.client.Response;
 import io.airlift.http.client.testing.TestingHttpClient;
 import io.airlift.http.client.testing.TestingResponse;
+import io.airlift.node.NodeInfo;
 import io.airlift.slice.Slice;
 import io.airlift.tracing.Tracing;
 import io.airlift.units.DataSize;
@@ -31,6 +35,7 @@ import io.airlift.units.DataSize.Unit;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Span;
+import io.trino.FeaturesConfig;
 import io.trino.FeaturesConfig.DataIntegrityVerification;
 import io.trino.block.BlockAssertions;
 import io.trino.exchange.ExchangeManagerConfig;
@@ -41,6 +46,8 @@ import io.trino.execution.TaskId;
 import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.memory.context.SimpleLocalMemoryContext;
+import io.trino.server.InternalCommunicationConfig;
+import io.trino.server.PagesInputStreamFactory;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
@@ -52,6 +59,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
@@ -75,11 +83,19 @@ import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static io.airlift.concurrent.MoreFutures.tryGetFutureValue;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
+import static io.trino.TrinoMediaTypes.TRINO_PAGES;
 import static io.trino.execution.TestSqlTaskExecution.TASK_ID;
 import static io.trino.execution.buffer.CompressionCodec.LZ4;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.operator.RetryPolicy.NONE;
+import static io.trino.server.InternalHeaders.TRINO_BUFFER_COMPLETE_HEADER;
+import static io.trino.server.InternalHeaders.TRINO_PAGE_NEXT_TOKEN_HEADER;
+import static io.trino.server.InternalHeaders.TRINO_PAGE_TOKEN_HEADER;
+import static io.trino.server.InternalHeaders.TRINO_TASK_FAILED_HEADER;
+import static io.trino.server.InternalHeaders.TRINO_TASK_INSTANCE_ID_HEADER;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.exchange.ExchangeId.createRandomExchangeId;
 import static io.trino.testing.assertions.Assert.assertEventually;
@@ -875,6 +891,71 @@ public class TestDirectExchangeClient
         assertThat(status.getBufferedBytes()).isEqualTo(0);
 
         assertStatus(getOnlyElement(status.getPageBufferClientStatuses()), location, "closed", 2, 4, 4, "not scheduled");
+    }
+
+    @Test
+    public void testSkipChecksumWhenInternalHttpsRequired()
+            throws Exception
+    {
+        FeaturesConfig featuresConfig = new FeaturesConfig()
+                .setExchangeDataIntegrityVerification(DataIntegrityVerification.ABORT);
+        InternalCommunicationConfig internalCommunicationConfig = new InternalCommunicationConfig()
+                .setHttpsRequired(true);
+
+        Page expectedPage = createPage(1);
+        Slice serializedPage = createTestingPagesSerdeFactory(LZ4).createSerializer(Optional.empty()).serialize(expectedPage);
+        ByteArrayOutputStream encodedBody = new ByteArrayOutputStream();
+        new PagesInputStreamFactory(featuresConfig, internalCommunicationConfig).write(encodedBody, ImmutableList.of(serializedPage));
+        byte[] payload = encodedBody.toByteArray();
+
+        URI location = URI.create("https://localhost:8443/v1/task/query.1.0.0/results/0");
+        TestingHttpClient.Processor processor = request -> {
+            if (request.getMethod().equals("DELETE")) {
+                return new TestingResponse(HttpStatus.NO_CONTENT, ImmutableListMultimap.of(), new byte[0]);
+            }
+            if (request.getUri().getPath().endsWith("/0")) {
+                return new TestingResponse(
+                        HttpStatus.OK,
+                        ImmutableListMultimap.<HeaderName, String>builder()
+                                .put(CONTENT_TYPE, TRINO_PAGES)
+                                .put(TRINO_TASK_INSTANCE_ID_HEADER, "task-instance")
+                                .put(TRINO_PAGE_TOKEN_HEADER, "0")
+                                .put(TRINO_PAGE_NEXT_TOKEN_HEADER, "1")
+                                .put(TRINO_BUFFER_COMPLETE_HEADER, "true")
+                                .put(TRINO_TASK_FAILED_HEADER, "false")
+                                .build(),
+                        payload);
+            }
+            return new TestingResponse(HttpStatus.NO_CONTENT, ImmutableListMultimap.of(), new byte[0]);
+        };
+
+        DirectExchangeClientFactory factory = new DirectExchangeClientFactory(
+                new NodeInfo("test"),
+                featuresConfig,
+                internalCommunicationConfig,
+                new DirectExchangeClientConfig(),
+                new TestingHttpClient(processor, scheduler),
+                new HttpClientConfig(),
+                scheduler,
+                new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
+                Optional.empty());
+        try (DirectExchangeClient exchangeClient = factory.get(
+                new QueryId("query"),
+                createRandomExchangeId(),
+                Span.getInvalid(),
+                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
+                (_, _) -> {},
+                NONE)) {
+            exchangeClient.addLocation(new TaskId(new StageId("query", 1), 0, 0), location, "node-instance");
+            exchangeClient.noMoreLocations();
+
+            assertPageEquals(getNextPage(exchangeClient), expectedPage);
+            assertThat(getNextPage(exchangeClient)).isNull();
+            assertThat(exchangeClient.isFinished()).isTrue();
+        }
+        finally {
+            factory.stop();
+        }
     }
 
     private DirectExchangeClient setUpDataCorruption(DataIntegrityVerification dataIntegrityVerification, URI location)
