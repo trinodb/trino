@@ -991,6 +991,20 @@ public abstract class BaseSqlServerConnectorTest
     }
 
     @Test
+    public void testWritesWithLikePatternColumn()
+    {
+        // a LIKE pattern from a column is not pushed down, so the write falls back to an unsupported row-level merge and fails
+        try (TestTable table = new TestTable(
+                onRemoteDatabase(),
+                "test_like_pattern_column",
+                "(id int, v varchar(20) COLLATE Latin1_General_CS_AS, pat varchar(max) COLLATE Latin1_General_CS_AS)",
+                ImmutableList.of("1, 'axb', 'a_b'", "2, 'other', 'a_b'"))) {
+            assertQueryFails("UPDATE " + table.getName() + " SET id = 10 WHERE v LIKE pat", MODIFYING_ROWS_MESSAGE);
+            assertQueryFails("DELETE FROM " + table.getName() + " WHERE v LIKE pat", MODIFYING_ROWS_MESSAGE);
+        }
+    }
+
+    @Test
     void testInvalidTable()
     {
         String tableName = "sqlserver.dbo.bogus";

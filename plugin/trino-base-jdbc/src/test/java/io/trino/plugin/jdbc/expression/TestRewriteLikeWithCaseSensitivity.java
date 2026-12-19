@@ -16,6 +16,7 @@ package io.trino.plugin.jdbc.expression;
 import io.trino.plugin.base.expression.ConnectorExpressionRule;
 import io.trino.plugin.jdbc.QueryParameter;
 import io.trino.spi.expression.Call;
+import io.trino.spi.expression.Constant;
 import io.trino.spi.expression.FunctionName;
 import io.trino.spi.expression.Variable;
 import org.junit.jupiter.api.Test;
@@ -23,9 +24,12 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.Optional;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VarcharType.createVarcharType;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestRewriteLikeWithCaseSensitivity
@@ -69,7 +73,7 @@ public class TestRewriteLikeWithCaseSensitivity
                 new FunctionName("$like"),
                 List.of(
                         new Variable("case_sensitive_value", BIGINT),
-                        new Variable("pattern", VARCHAR)));
+                        new Constant(utf8Slice("a_b%"), VARCHAR)));
 
         assertNoRewrite(expression);
     }
@@ -82,7 +86,7 @@ public class TestRewriteLikeWithCaseSensitivity
                 new FunctionName("$like"),
                 List.of(
                         new Variable("case_sensitive_value", VARCHAR),
-                        new Variable("pattern", BIGINT)));
+                        new Constant(utf8Slice("a_b%"), VARBINARY)));
 
         assertNoRewrite(expression);
     }
@@ -95,7 +99,7 @@ public class TestRewriteLikeWithCaseSensitivity
                 new FunctionName("$like"),
                 List.of(
                         new Variable("case_insensitive_value", VARCHAR),
-                        new Variable("pattern", VARCHAR)));
+                        new Constant(utf8Slice("a_b%"), VARCHAR)));
 
         assertNoRewrite(expression);
     }
@@ -108,12 +112,50 @@ public class TestRewriteLikeWithCaseSensitivity
                 new FunctionName("$like"),
                 List.of(
                         new Variable("case_sensitive_value", VARCHAR),
-                        new Variable("pattern", VARCHAR)));
+                        new Constant(utf8Slice("a_b%"), createVarcharType(4))));
 
         ParameterizedExpression rewritten = apply(expression).orElseThrow();
-        assertThat(rewritten.expression()).isEqualTo("\"case_sensitive_value\" LIKE \"pattern\"");
+        assertThat(rewritten.expression()).isEqualTo("\"case_sensitive_value\" LIKE ?");
         assertThat(rewritten.parameters()).isEqualTo(List.of(
                 new QueryParameter(VARCHAR, Optional.of("case_sensitive_value")),
-                new QueryParameter(VARCHAR, Optional.of("pattern"))));
+                new QueryParameter(createVarcharType(4), Optional.of(utf8Slice("a_b%")))));
+    }
+
+    @Test
+    public void testRewriteLikeCallWithBackslashInPattern()
+    {
+        // backslash in the pattern is a literal character in Trino, so it is escaped for the remote database
+        Call expression = new Call(
+                BOOLEAN,
+                new FunctionName("$like"),
+                List.of(
+                        new Variable("case_sensitive_value", VARCHAR),
+                        new Constant(utf8Slice("%a\\_b\\"), VARCHAR)));
+
+        ParameterizedExpression rewritten = apply(expression).orElseThrow();
+        assertThat(rewritten.expression()).isEqualTo("\"case_sensitive_value\" LIKE ? ESCAPE ?");
+        assertThat(rewritten.parameters()).isEqualTo(List.of(
+                new QueryParameter(VARCHAR, Optional.of("case_sensitive_value")),
+                new QueryParameter(VARCHAR, Optional.of(utf8Slice("%a\\\\_b\\\\"))),
+                new QueryParameter(VARCHAR, Optional.of(utf8Slice("\\")))));
+    }
+
+    @Test
+    public void testRewriteLikeCallWithNonConstantPattern()
+    {
+        // non-constant pattern cannot be escaped during planning
+        assertNoRewrite(new Call(
+                BOOLEAN,
+                new FunctionName("$like"),
+                List.of(
+                        new Variable("case_sensitive_value", VARCHAR),
+                        new Variable("pattern", VARCHAR))));
+
+        assertNoRewrite(new Call(
+                BOOLEAN,
+                new FunctionName("$like"),
+                List.of(
+                        new Variable("case_sensitive_value", VARCHAR),
+                        new Constant(null, VARCHAR))));
     }
 }
