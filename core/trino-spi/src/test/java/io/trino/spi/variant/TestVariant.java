@@ -385,6 +385,15 @@ class TestVariant
         assertNotEqualAndDifferentHash(Variant.ofDecimal(new BigDecimal("123.45")), new BigDecimal("678.900"));
 
         assertThat(Variant.ofDecimal(new BigDecimal("1e-19"))).isNotEqualTo(Variant.ofDecimal(new BigDecimal("0")));
+
+        // negative scale
+        assertThat(Variant.ofDecimal(new BigDecimal("1E+3")).getDecimal()).isEqualTo(new BigDecimal("1000"));
+        assertThat(Variant.ofDecimal(new BigDecimal("-12E+20")).getDecimal()).isEqualTo(new BigDecimal("-1200000000000000000000"));
+        assertThat(Variant.fromObject(new BigDecimal("1E+3")).getDecimal()).isEqualTo(new BigDecimal("1000"));
+        assertEqualAndSameHash(Variant.ofDecimal(new BigDecimal("1E+3")), new BigDecimal("1000"));
+        assertThat(Variant.ofDecimal(new BigDecimal("1E+37")).getDecimal()).isEqualTo(new BigDecimal("1E+37").setScale(0));
+        assertThatThrownBy(() -> Variant.ofDecimal(new BigDecimal("1E+38")))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
