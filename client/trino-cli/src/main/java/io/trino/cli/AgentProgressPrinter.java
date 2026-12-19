@@ -27,6 +27,7 @@ import java.util.logging.Logger;
 
 import static java.lang.Math.min;
 import static java.lang.String.format;
+import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -82,9 +83,10 @@ final class AgentProgressPrinter
         OptionalDouble percentage = stats.getProgressPercentage();
         if (percentage.isPresent()) {
             // cap at 99%, because a query that is still running should not say it is done
-            line.append(format(" progress=%d%%", (int) min(99, percentage.orElseThrow())));
+            line.append(format(ENGLISH, " progress=%d%%", (int) min(99, percentage.orElseThrow())));
         }
         line.append(format(
+                ENGLISH,
                 " elapsed=%ds rows=%d bytes=%d",
                 stats.getElapsedTimeMillis() / 1000,
                 stats.getProcessedRows(),

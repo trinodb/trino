@@ -32,7 +32,9 @@ import okhttp3.OkHttpClient;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 
+import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.file.Path;
 import java.time.ZoneId;
@@ -51,11 +53,14 @@ import static io.trino.client.ClientStandardTypes.BIGINT;
 import static io.trino.client.TrinoJsonCodec.jsonCodec;
 import static io.trino.client.auth.external.ExternalRedirectStrategy.PRINT;
 import static java.io.OutputStream.nullOutputStream;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.jline.utils.AttributedString.stripAnsi;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
 
 @TestInstance(PER_METHOD)
+@Isolated("Changes the default locale")
 public class TestQueryRunner
 {
     private static final TrinoJsonCodec<QueryResults> QUERY_RESULTS_CODEC = jsonCodec(QueryResults.class);
@@ -133,6 +138,56 @@ public class TestQueryRunner
         return TrinoUri.create(server.url("/").uri(), properties);
     }
 
+    @Test
+    public void testStatusOutputIsLocaleIndependent()
+    {
+        StatementStats stats = StatementStats.builder()
+                .setState("FINISHED")
+                .setNodes(1234)
+                .setTotalSplits(5678)
+                .setCompletedSplits(5678)
+                .setProgressPercentage(OptionalDouble.of(100))
+                .setRunningPercentage(OptionalDouble.of(0))
+                .setCpuTimeMillis(12_345)
+                // over a minute, so the final time is formatted as minutes and seconds
+                .setWallTimeMillis(123_450)
+                .setElapsedTimeMillis(123_450)
+                .setProcessedRows(12_345)
+                .setProcessedBytes(1_234_567)
+                .build();
+
+        Locale original = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            for (String languageTag : ImmutableList.of("en-US", "ar-EG", "fa-IR")) {
+                Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag(languageTag));
+                server.enqueue(new MockResponse.Builder()
+                        .addHeader(CONTENT_TYPE, "application/json")
+                        .body(createResults(server, 123, stats))
+                        .build());
+
+                ByteArrayOutputStream status = new ByteArrayOutputStream();
+                boolean debug = true; // also print the CPU Time, Per Node and Parallelism lines
+                try (QueryRunner queryRunner = new QueryRunner(Theme.DARK, createTrinoUri(server, false), createClientSession(server), debug, 1000, 500, AgentLimits.DEFAULT, false);
+                        Query query = queryRunner.startQuery("SELECT 1")) {
+                    query.renderOutput(getTerminal(), nullPrintStream(), new PrintStream(status, true, UTF_8), CSV, Optional.of(""), true, false);
+                }
+
+                assertThat(stripAnsi(status.toString(UTF_8)))
+                        .as("status output with default locale %s", languageTag)
+                        .contains("Query 20160128_214710_00012_rk68b, FINISHED, 1,234 nodes")
+                        .contains("Splits: 5,678 total, 5,678 done (100.00%)")
+                        .contains("CPU Time: 12.3s total")
+                        .contains("10% active")
+                        .contains("Per Node: 0.0 parallelism")
+                        .contains("Parallelism: 0.1")
+                        .contains("2:03 [12.3K rows");
+            }
+        }
+        finally {
+            Locale.setDefault(Locale.Category.FORMAT, original);
+        }
+    }
+
     static ClientSession createClientSession(MockWebServer server)
     {
         return ClientSession.builder()
@@ -157,6 +212,15 @@ public class TestQueryRunner
 
     static String createResults(MockWebServer server, long value)
     {
+        return createResults(server, value, StatementStats.builder()
+                .setState("FINISHED")
+                .setProgressPercentage(OptionalDouble.empty())
+                .setRunningPercentage(OptionalDouble.empty())
+                .build());
+    }
+
+    static String createResults(MockWebServer server, long value, StatementStats stats)
+    {
         QueryResults queryResults = new QueryResults(
                 "20160128_214710_00012_rk68b",
                 server.url("/query.html?20160128_214710_00012_rk68b").uri(),
@@ -164,11 +228,7 @@ public class TestQueryRunner
                 null,
                 ImmutableList.of(new Column("_col0", BIGINT, new ClientTypeSignature(BIGINT))),
                 TypedQueryData.of(ImmutableList.of(ImmutableList.of(value))),
-                StatementStats.builder()
-                        .setState("FINISHED")
-                        .setProgressPercentage(OptionalDouble.empty())
-                        .setRunningPercentage(OptionalDouble.empty())
-                        .build(),
+                stats,
                 null,
                 ImmutableList.of(),
                 null,

@@ -20,10 +20,12 @@ import io.trino.client.QueryResults;
 import io.trino.client.StatementStats;
 import io.trino.client.TypedQueryData;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.net.URI;
+import java.util.Locale;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -32,6 +34,7 @@ import static io.trino.client.ClientStandardTypes.BIGINT;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 
+@Isolated("Changes the default locale")
 public class TestAgentProgressPrinter
 {
     @Test
@@ -39,6 +42,23 @@ public class TestAgentProgressPrinter
     {
         assertThat(AgentProgressPrinter.describe(status("RUNNING", OptionalDouble.of(42.7), 12_999, 1_234_567, 34_567_890)))
                 .isEqualTo("progress: query_id=q1 state=RUNNING progress=42% elapsed=12s rows=1234567 bytes=34567890");
+    }
+
+    @Test
+    public void testFormatIsLocaleIndependent()
+    {
+        Locale original = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            for (String languageTag : ImmutableList.of("en-US", "ar-EG", "fa-IR")) {
+                Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag(languageTag));
+                assertThat(AgentProgressPrinter.describe(status("RUNNING", OptionalDouble.of(42.7), 12_999, 1_234_567, 34_567_890)))
+                        .as("progress line with default locale %s", languageTag)
+                        .isEqualTo("progress: query_id=q1 state=RUNNING progress=42% elapsed=12s rows=1234567 bytes=34567890");
+            }
+        }
+        finally {
+            Locale.setDefault(Locale.Category.FORMAT, original);
+        }
     }
 
     @Test
