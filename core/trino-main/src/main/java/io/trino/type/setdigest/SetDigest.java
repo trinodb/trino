@@ -55,6 +55,8 @@ public class SetDigest
     private static final int SIZE_OF_ENTRY = SIZE_OF_LONG + SIZE_OF_SHORT;
     private static final int SIZE_OF_SETDIGEST = instanceSize(SetDigest.class);
     private static final int SIZE_OF_RBTREEMAP = instanceSize(Long2ShortRBTreeMap.class);
+    // Long2ShortRBTreeMap.Entry: 12-byte header, long key, short value, left and right references, and int info
+    private static final int SIZE_OF_RBTREEMAP_ENTRY = 40;
 
     private final HyperLogLog hll;
     private final Long2ShortSortedMap minhash;
@@ -131,7 +133,7 @@ public class SetDigest
 
     public int estimatedInMemorySize()
     {
-        return hll.estimatedInMemorySize() + minhash.size() * SIZE_OF_ENTRY + SIZE_OF_SETDIGEST + SIZE_OF_RBTREEMAP;
+        return hll.estimatedInMemorySize() + minhash.size() * SIZE_OF_RBTREEMAP_ENTRY + SIZE_OF_SETDIGEST + SIZE_OF_RBTREEMAP;
     }
 
     public int estimatedSerializedSize()

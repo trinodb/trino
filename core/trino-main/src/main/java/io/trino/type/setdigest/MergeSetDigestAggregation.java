@@ -34,24 +34,13 @@ public final class MergeSetDigestAggregation
     @InputFunction
     public static void input(SetDigestState state, @SqlType(StandardTypes.SET_DIGEST) Slice value)
     {
-        SetDigest instance = SetDigest.newInstance(value);
-        merge(state, instance);
+        state.merge(SetDigest.newInstance(value));
     }
 
     @CombineFunction
     public static void combine(SetDigestState state, SetDigestState otherState)
     {
-        merge(state, otherState.getDigest());
-    }
-
-    private static void merge(SetDigestState state, SetDigest instance)
-    {
-        if (state.getDigest() == null) {
-            state.setDigest(instance);
-        }
-        else {
-            state.getDigest().mergeWith(instance);
-        }
+        state.merge(otherState.getDigest());
     }
 
     @SqlNullable
