@@ -47,6 +47,7 @@ import io.trino.sql.gen.LambdaBytecodeGenerator.CompiledLambda;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.planner.SymbolsExtractor;
 import io.trino.sql.routine.ir.DefaultIrNodeVisitor;
 import io.trino.sql.routine.ir.IrBlock;
 import io.trino.sql.routine.ir.IrBreak;
@@ -72,6 +73,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiFunction;
@@ -499,7 +501,7 @@ public final class SqlRoutineCompiler
                     typeManager,
                     charVarcharCoercion,
                     compiledLambdaMap,
-                    ImmutableList.of());
+                    contextArguments(expression, scope));
 
             BytecodeBlock block = new BytecodeBlock()
                     .comment("boolean wasNull = false;")
@@ -510,6 +512,19 @@ public final class SqlRoutineCompiler
             return block
                     .append(expressionCompiler.compile(expression, scope))
                     .append(boxPrimitiveIfNecessary(scope, wrap(expression.type().getJavaType())));
+        }
+
+        private List<Parameter> contextArguments(Expression expression, Scope scope)
+        {
+            ImmutableList.Builder<Parameter> arguments = ImmutableList.builder();
+            arguments.add(arg("session", ConnectorSession.class));
+            SymbolsExtractor.extractUnique(expression).stream()
+                    .map(symbol -> referenceNameToScopeName.get(symbol.name()))
+                    .filter(Objects::nonNull)
+                    .distinct()
+                    .map(name -> arg(name, scope.getVariable(name).getType()))
+                    .forEach(arguments::add);
+            return arguments.build();
         }
 
         private BytecodeNode compileBoolean(Expression expression, Scope scope)

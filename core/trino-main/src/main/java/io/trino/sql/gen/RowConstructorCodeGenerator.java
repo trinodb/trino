@@ -128,8 +128,9 @@ public class RowConstructorCodeGenerator
         while (field < arguments.size()) {
             PartialRowConstructor partialRowConstructor = generatePartialRowConstructor(field, context);
             block.getVariable(scope.getThis());
+            // resolved by name, as the calling method can hold the value in a local variable instead of a parameter
             for (Parameter argument : context.getContextArguments()) {
-                block.getVariable(argument);
+                block.getVariable(scope.getVariable(argument.getName()));
             }
             block.getVariable(fieldBuilders);
             block.invokeVirtual(partialRowConstructor.method());

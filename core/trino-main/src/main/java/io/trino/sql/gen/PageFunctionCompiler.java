@@ -813,7 +813,7 @@ public class PageFunctionCompiler
                 typeManager,
                 charVarcharCoercion,
                 compiledLambdaMap,
-                ImmutableList.of(page, position));
+                ImmutableList.of(session, page, position));
 
         Variable result = scope.declareVariable(boolean.class, "result");
         body.append(compiler.compile(filter, scope))

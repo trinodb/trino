@@ -241,7 +241,7 @@ public class JoinFilterFunctionCompiler
                 typeManager,
                 charVarcharCoercion,
                 compiledLambdaMap,
-                ImmutableList.of(leftPage, leftPosition, rightPage, rightPosition));
+                ImmutableList.of(arg("session", ConnectorSession.class), leftPage, leftPosition, rightPage, rightPosition));
 
         BytecodeNode visitorBody = compiler.compile(filter, scope);
 
