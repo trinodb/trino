@@ -58,7 +58,7 @@ class TestIntervalValueExpression
     void testAliasExpressionGrouping()
     {
         for (String field : new String[] {"day", "hour", "minute", "second", "year", "month"}) {
-            for (String value : new String[] {"a - b + c", "a - b - c", "a - (b + c)", "a + b - c", "a - b || c", "a = b"}) {
+            for (String value : new String[] {"a - b + c", "a - b - c", "a - (b + c)", "a + b - c", "a - b || c", "a = b", "a, b"}) {
                 for (String template : new String[] {
                         "SELECT (%s) %s FROM t",
                         "SELECT ROW((%s) %s) FROM t",
@@ -92,7 +92,7 @@ class TestIntervalValueExpression
                     .ignoringLocation()
                     .isEqualTo(parser.createExpression("(" + example[1] + ") DAY(3)"));
         }
-        for (String value : new String[] {"a - b + c", "a - b || c", "a + b", "a"}) {
+        for (String value : new String[] {"a - b + c", "a - b || c", "a + b", "a", "a - b, c", "a - b AND c"}) {
             assertThatThrownBy(() -> parser.createExpression("(" + value + ") DAY(3)"))
                     .isInstanceOf(ParsingException.class)
                     .hasMessageContaining("Qualified datetime difference must be a subtraction");
