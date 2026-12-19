@@ -19,7 +19,6 @@ import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Sets;
 import com.google.common.net.HostAndPort;
 import io.airlift.units.Duration;
 import org.jline.reader.LineReader;
@@ -34,12 +33,10 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.time.ZoneId;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Properties;
 import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -55,7 +52,6 @@ import static io.trino.cli.TrinoConnectionProperties.DISABLE_COMPRESSION;
 import static io.trino.cli.TrinoConnectionProperties.ENCODING;
 import static io.trino.cli.TrinoConnectionProperties.EXTERNAL_AUTHENTICATION;
 import static io.trino.cli.TrinoConnectionProperties.EXTERNAL_AUTHENTICATION_REDIRECT_HANDLERS;
-import static io.trino.cli.TrinoConnectionProperties.EXTERNAL_AUTHENTICATION_TOKEN_CACHE;
 import static io.trino.cli.TrinoConnectionProperties.EXTRA_CREDENTIALS;
 import static io.trino.cli.TrinoConnectionProperties.EXTRA_HEADERS;
 import static io.trino.cli.TrinoConnectionProperties.HTTP_LOGGING_LEVEL;
@@ -79,7 +75,6 @@ import static io.trino.cli.TrinoConnectionProperties.SESSION_USER;
 import static io.trino.cli.TrinoConnectionProperties.SOCKS_PROXY;
 import static io.trino.cli.TrinoConnectionProperties.SOURCE;
 import static io.trino.cli.TrinoConnectionProperties.SQL_PATH;
-import static io.trino.cli.TrinoConnectionProperties.SSL;
 import static io.trino.cli.TrinoConnectionProperties.SSL_KEY_STORE_PASSWORD;
 import static io.trino.cli.TrinoConnectionProperties.SSL_KEY_STORE_PATH;
 import static io.trino.cli.TrinoConnectionProperties.SSL_KEY_STORE_TYPE;
@@ -93,23 +88,19 @@ import static io.trino.cli.TrinoConnectionProperties.TIMEOUT;
 import static io.trino.cli.TrinoConnectionProperties.TIMEZONE;
 import static io.trino.cli.TrinoConnectionProperties.TRACE_TOKEN;
 import static io.trino.cli.TrinoConnectionProperties.USER;
-import static java.lang.String.format;
 import static java.lang.annotation.RetentionPolicy.RUNTIME;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
-import static java.util.stream.Collectors.joining;
 
 public class ClientOptions
 {
-    private static final Splitter NAME_VALUE_SPLITTER = Splitter.on('=').limit(2);
+    static final Splitter NAME_VALUE_SPLITTER = Splitter.on('=').limit(2);
     private static final CharMatcher PRINTABLE_ASCII = CharMatcher.inRange((char) 0x21, (char) 0x7E); // spaces are not allowed
     private static final String DEFAULT_VALUE = "(default: ${DEFAULT-VALUE})";
     private static final String SERVER_DEFAULT = "localhost:8080";
-    private static final String SOURCE_DEFAULT = "trino-cli";
+    static final String SOURCE_DEFAULT = "trino-cli";
     private static final String JDBC_URL_PREFIX = "jdbc:";
-    private static final String TRINO_JDBC_URL_PREFIX = "jdbc:trino:";
-    private static final Set<String> GENERIC_DRIVER_PROPERTIES = ImmutableSet.of(USER, PASSWORD, CATALOG, SCHEMA);
-    private static final Splitter URL_PARAMETERS_SPLITTER = Splitter.on('&').omitEmptyStrings();
+    static final String TRINO_JDBC_URL_PREFIX = "jdbc:trino:";
     static final String DEBUG_OPTION_NAME = "--debug";
 
     @Parameters(paramLabel = "URL", description = "Trino server URL, or a JDBC URL for a driver available on the class path", arity = "0..1")
@@ -420,150 +411,10 @@ public class ClientOptions
             if (url.isPresent() && server.isPresent()) {
                 throw new IllegalArgumentException("Using both the URL parameter and the --server option is not allowed");
             }
-            return createDriverManagerConnectionFactory(jdbcUrl.get(), restrictedProperties);
+            return DriverManagerConnectionFactory.create(this, jdbcUrl.get(), restrictedProperties);
         }
 
-        return new TrinoConnectionFactory(toTrinoJdbcUrl(restrictedProperties), toTrinoConnectionProperties(), clientRequestTimeout);
-    }
-
-    /**
-     * Returns the Trino JDBC driver URL, after verifying it does not set connection properties that are also set by options.
-     */
-    public String toTrinoJdbcUrl(Map<String, String> restrictedProperties)
-    {
-        URI uri = getServerUri();
-        Map<String, String> urlProperties = getUrlProperties(uri);
-        for (String property : urlProperties.keySet()) {
-            if (property.equals(PASSWORD)) {
-                throw new IllegalArgumentException(
-                        "Setting the password in the URL parameter is not allowed, " +
-                                "use the `--password` option or the `TRINO_PASSWORD` environment variable");
-            }
-            if (property.equals(OAUTH2_CLIENT_SECRET)) {
-                throw new IllegalArgumentException(
-                        "Setting the OAuth2 client secret in the URL parameter is not allowed, " +
-                                "use the `--oauth2-client-secret` option or the `TRINO_OAUTH2_CLIENT_SECRET` environment variable");
-            }
-            if (restrictedProperties.containsKey(property)) {
-                throw new IllegalArgumentException(format(
-                        "Connection property '%s' cannot be set in the URL when option '%s' is set",
-                        property,
-                        restrictedProperties.get(property)));
-            }
-        }
-        return TRINO_JDBC_URL_PREFIX + uri.getRawSchemeSpecificPart();
-    }
-
-    /**
-     * Returns the Trino JDBC driver connection properties set by options, in the format of the driver.
-     */
-    public Properties toTrinoConnectionProperties()
-    {
-        Map<String, String> urlProperties = getUrlProperties(getServerUri());
-        Properties properties = new Properties();
-        catalog.ifPresent(value -> properties.setProperty(CATALOG, value));
-        schema.ifPresent(value -> properties.setProperty(SCHEMA, value));
-        user.ifPresent(value -> properties.setProperty(USER, value));
-        sessionUser.ifPresent(value -> properties.setProperty(SESSION_USER, value));
-        if (!path.isEmpty()) {
-            properties.setProperty(SQL_PATH, String.join(",", path));
-        }
-        if (password) {
-            properties.setProperty(PASSWORD, getPassword());
-        }
-        krb5RemoteServiceName.ifPresent(value -> properties.setProperty(KERBEROS_REMOTE_SERVICE_NAME, value));
-        krb5ServicePrincipalPattern.ifPresent(value -> properties.setProperty(KERBEROS_SERVICE_PRINCIPAL_PATTERN, value));
-        if (krb5RemoteServiceName.isPresent()) {
-            krb5ConfigPath.ifPresent(value -> properties.setProperty(KERBEROS_CONFIG_PATH, value));
-            krb5KeytabPath.ifPresent(value -> properties.setProperty(KERBEROS_KEYTAB_PATH, value));
-            krb5CredentialCachePath.ifPresent(value -> properties.setProperty(KERBEROS_CREDENTIAL_CACHE_PATH, value));
-        }
-        krb5Principal.ifPresent(value -> properties.setProperty(KERBEROS_PRINCIPAL, value));
-        if (krb5DisableRemoteServiceHostnameCanonicalization) {
-            properties.setProperty(KERBEROS_USE_CANONICAL_HOSTNAME, "false");
-        }
-        if (insecure) {
-            properties.setProperty(SSL_VERIFICATION, "NONE");
-        }
-        keystorePath.ifPresent(value -> properties.setProperty(SSL_KEY_STORE_PATH, value));
-        keystorePassword.ifPresent(value -> properties.setProperty(SSL_KEY_STORE_PASSWORD, value));
-        keystoreType.ifPresent(value -> properties.setProperty(SSL_KEY_STORE_TYPE, value));
-        if (useSystemKeystore) {
-            properties.setProperty(SSL_USE_SYSTEM_KEY_STORE, "true");
-        }
-        truststorePath.ifPresent(value -> properties.setProperty(SSL_TRUST_STORE_PATH, value));
-        truststorePassword.ifPresent(value -> properties.setProperty(SSL_TRUST_STORE_PASSWORD, value));
-        truststoreType.ifPresent(value -> properties.setProperty(SSL_TRUST_STORE_TYPE, value));
-        if (useSystemTruststore) {
-            properties.setProperty(SSL_USE_SYSTEM_TRUST_STORE, "true");
-        }
-        accessToken.ifPresent(value -> properties.setProperty(ACCESS_TOKEN, value));
-        if (!extraCredentials.isEmpty()) {
-            properties.setProperty(EXTRA_CREDENTIALS, toMapProperty(toExtraCredentials(extraCredentials)));
-        }
-        if (!sessionProperties.isEmpty()) {
-            properties.setProperty(SESSION_PROPERTIES, toMapProperty(toProperties(sessionProperties)));
-        }
-        if (!extraHeaders.isEmpty()) {
-            properties.setProperty(EXTRA_HEADERS, toMapProperty(toExtraHeaders(extraHeaders)));
-        }
-        if (!resourceEstimates.isEmpty()) {
-            properties.setProperty(RESOURCE_ESTIMATES, toMapProperty(toResourceEstimates(resourceEstimates)));
-        }
-        properties.setProperty(EXTERNAL_AUTHENTICATION, String.valueOf(externalAuthentication));
-        if (!externalAuthenticationRedirectHandler.isEmpty()) {
-            properties.setProperty(EXTERNAL_AUTHENTICATION_REDIRECT_HANDLERS, externalAuthenticationRedirectHandler.stream()
-                    .map(Enum::name)
-                    .collect(joining(",")));
-        }
-        if (externalAuthentication && !urlProperties.containsKey(EXTERNAL_AUTHENTICATION_TOKEN_CACHE)) {
-            // share the token between the query and the auto-completion connections, to authenticate only once
-            properties.setProperty(EXTERNAL_AUTHENTICATION_TOKEN_CACHE, "MEMORY");
-        }
-        oauth2ClientId.ifPresent(value -> properties.setProperty(OAUTH2_CLIENT_ID, value));
-        if (oauth2ClientSecret) {
-            properties.setProperty(OAUTH2_CLIENT_SECRET, getClientSecret());
-        }
-        oauth2TokenEndpoint.ifPresent(value -> properties.setProperty(OAUTH2_TOKEN_ENDPOINT, value));
-        oauth2Scope.ifPresent(value -> properties.setProperty(OAUTH2_SCOPE, value));
-        if (source.isPresent()) {
-            properties.setProperty(SOURCE, source.get());
-        }
-        else if (!urlProperties.containsKey(SOURCE)) {
-            properties.setProperty(SOURCE, SOURCE_DEFAULT);
-        }
-        clientInfo.ifPresent(value -> properties.setProperty(CLIENT_INFO, value));
-        clientTags.ifPresent(value -> properties.setProperty(CLIENT_TAGS, String.join(",", value)));
-        traceToken.ifPresent(value -> properties.setProperty(TRACE_TOKEN, value));
-        socksProxy.ifPresent(value -> properties.setProperty(SOCKS_PROXY, value.toString()));
-        httpProxy.ifPresent(value -> properties.setProperty(HTTP_PROXY, value.toString()));
-        properties.setProperty(TIMEZONE, timeZone.getId());
-        properties.setProperty(DISABLE_COMPRESSION, String.valueOf(disableCompression));
-        properties.setProperty(TIMEOUT, clientRequestTimeout.toString());
-        networkLogging.ifPresent(value -> properties.setProperty(HTTP_LOGGING_LEVEL, value.name()));
-        encoding.ifPresent(value -> properties.setProperty(ENCODING, value));
-        if (!urlProperties.containsKey(SSL)) {
-            isSecureScheme(getServerUri()).ifPresent(secure -> properties.setProperty(SSL, String.valueOf(secure)));
-        }
-        return properties;
-    }
-
-    private ConnectionFactory createDriverManagerConnectionFactory(String jdbcUrl, Map<String, String> restrictedProperties)
-    {
-        Set<String> unsupportedProperties = Sets.difference(restrictedProperties.keySet(), GENERIC_DRIVER_PROPERTIES);
-        if (!unsupportedProperties.isEmpty()) {
-            throw new IllegalArgumentException(format(
-                    "Option '%s' is only supported when connecting to Trino",
-                    restrictedProperties.get(unsupportedProperties.iterator().next())));
-        }
-        Properties properties = new Properties();
-        if (password || restrictedProperties.containsKey(USER)) {
-            user.ifPresent(value -> properties.setProperty("user", value));
-        }
-        if (password) {
-            properties.setProperty("password", getPassword());
-        }
-        return new DriverManagerConnectionFactory(jdbcUrl, properties, catalog, schema);
+        return TrinoConnectionFactory.create(this, restrictedProperties);
     }
 
     private static boolean isNonTrinoJdbcUrl(String url)
@@ -572,7 +423,7 @@ public class ClientOptions
         return lowerUrl.startsWith(JDBC_URL_PREFIX) && !lowerUrl.startsWith(TRINO_JDBC_URL_PREFIX);
     }
 
-    private URI getServerUri()
+    URI getServerUri()
     {
         if (url.isPresent()) {
             if (server.isPresent()) {
@@ -581,45 +432,6 @@ public class ClientOptions
             return parseServer(url.get());
         }
         return parseServer(server.orElse(SERVER_DEFAULT));
-    }
-
-    /**
-     * Returns connection properties set in the URL path and parameters, the same way the driver parses them.
-     */
-    private static Map<String, String> getUrlProperties(URI uri)
-    {
-        Map<String, String> properties = new HashMap<>();
-        List<String> pathSegments = Splitter.on('/').omitEmptyStrings().splitToList(nullToEmpty(uri.getPath()));
-        if (!pathSegments.isEmpty()) {
-            properties.put(CATALOG, pathSegments.get(0));
-        }
-        if (pathSegments.size() > 1) {
-            properties.put(SCHEMA, pathSegments.get(1));
-        }
-        for (String parameter : URL_PARAMETERS_SPLITTER.split(nullToEmpty(uri.getQuery()))) {
-            List<String> nameValue = NAME_VALUE_SPLITTER.splitToList(parameter);
-            properties.put(nameValue.get(0), nameValue.size() > 1 ? nameValue.get(1) : "");
-        }
-        return properties;
-    }
-
-    // The driver URL has no scheme, so TLS must be configured explicitly for HTTP URLs
-    private static Optional<Boolean> isSecureScheme(URI uri)
-    {
-        switch (uri.getScheme().toLowerCase(ENGLISH)) {
-            case "https":
-                return Optional.of(true);
-            case "http":
-                return Optional.of(false);
-        }
-        return Optional.empty();
-    }
-
-    private static String toMapProperty(Map<String, String> values)
-    {
-        return values.entrySet().stream()
-                .map(entry -> entry.getKey() + ":" + entry.getValue())
-                .collect(joining(";"));
     }
 
     private static Optional<String> defaultKerberosCredentialCachePath()
@@ -631,7 +443,7 @@ public class ClientOptions
         return Optional.ofNullable(emptyToNull(value));
     }
 
-    private String getClientSecret()
+    String getClientSecret()
     {
         checkState(oauth2ClientId.isPresent() && !oauth2ClientId.get().isEmpty(), "Both client ID and client secret must be specified");
         String defaultSecret = System.getenv("TRINO_OAUTH2_CLIENT_SECRET");
@@ -652,7 +464,7 @@ public class ClientOptions
         return reader.readLine("OAuth2 client secret: ", (char) 0);
     }
 
-    private String getPassword()
+    String getPassword()
     {
         checkState(user.isPresent() && !user.get().isEmpty(), "Both username and password must be specified");
         String defaultPassword = System.getenv("TRINO_PASSWORD");
@@ -703,7 +515,7 @@ public class ClientOptions
         return builder.buildOrThrow();
     }
 
-    private static Map<String, String> toProperties(List<ClientSessionProperty> sessionProperties)
+    static Map<String, String> toProperties(List<ClientSessionProperty> sessionProperties)
     {
         ImmutableMap.Builder<String, String> builder = ImmutableMap.builder();
         for (ClientSessionProperty sessionProperty : sessionProperties) {

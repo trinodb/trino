@@ -13,18 +13,30 @@
  */
 package io.trino.cli;
 
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
+
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.Set;
 
 import static io.trino.cli.JdbcUtils.configureConnection;
+import static io.trino.cli.TrinoConnectionProperties.CATALOG;
+import static io.trino.cli.TrinoConnectionProperties.PASSWORD;
+import static io.trino.cli.TrinoConnectionProperties.SCHEMA;
+import static io.trino.cli.TrinoConnectionProperties.USER;
+import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 class DriverManagerConnectionFactory
         implements ConnectionFactory
 {
+    private static final Set<String> GENERIC_DRIVER_PROPERTIES = ImmutableSet.of(USER, PASSWORD, CATALOG, SCHEMA);
+
     private final String url;
     private final Properties properties;
     private final Optional<String> catalog;
@@ -37,6 +49,24 @@ class DriverManagerConnectionFactory
         this.properties.putAll(requireNonNull(properties, "properties is null"));
         this.catalog = requireNonNull(catalog, "catalog is null");
         this.schema = requireNonNull(schema, "schema is null");
+    }
+
+    static DriverManagerConnectionFactory create(ClientOptions options, String jdbcUrl, Map<String, String> restrictedProperties)
+    {
+        Set<String> unsupportedProperties = Sets.difference(restrictedProperties.keySet(), GENERIC_DRIVER_PROPERTIES);
+        if (!unsupportedProperties.isEmpty()) {
+            throw new IllegalArgumentException(format(
+                    "Option '%s' is only supported when connecting to Trino",
+                    restrictedProperties.get(unsupportedProperties.iterator().next())));
+        }
+        Properties properties = new Properties();
+        if (options.password || restrictedProperties.containsKey(USER)) {
+            options.user.ifPresent(value -> properties.setProperty("user", value));
+        }
+        if (options.password) {
+            properties.setProperty("password", options.getPassword());
+        }
+        return new DriverManagerConnectionFactory(jdbcUrl, properties, options.catalog, options.schema);
     }
 
     @Override

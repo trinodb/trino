@@ -296,7 +296,7 @@ public class TestClientOptions
     public void testConnectionProperties()
     {
         ClientOptions options = createConsole("--server=http://test:443", "--external-authentication").clientOptions;
-        Properties properties = options.toTrinoConnectionProperties();
+        Properties properties = TrinoConnectionFactory.toConnectionProperties(options);
         assertThat(properties.getProperty("SSL")).isEqualTo("false");
         assertThat(properties.getProperty("source")).isEqualTo("trino-cli");
         assertThat(properties.getProperty("externalAuthenticationTokenCache")).isEqualTo("MEMORY");
@@ -306,12 +306,12 @@ public class TestClientOptions
     public void testURLPropertiesSetByOptions()
     {
         ClientOptions options = createConsole("--catalog=other", "trino://server.example:8080/my-catalog").clientOptions;
-        assertThatThrownBy(() -> options.toTrinoJdbcUrl(ImmutableMap.of("catalog", "--catalog")))
+        assertThatThrownBy(() -> TrinoConnectionFactory.toJdbcUrl(options, ImmutableMap.of("catalog", "--catalog")))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Connection property 'catalog' cannot be set in the URL when option '--catalog' is set");
 
         ClientOptions sourceOptions = createConsole("--source=other", "trino://server.example:8080?source=my-client").clientOptions;
-        assertThatThrownBy(() -> sourceOptions.toTrinoJdbcUrl(ImmutableMap.of("source", "--source")))
+        assertThatThrownBy(() -> TrinoConnectionFactory.toJdbcUrl(sourceOptions, ImmutableMap.of("source", "--source")))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Connection property 'source' cannot be set in the URL when option '--source' is set");
     }
@@ -667,8 +667,8 @@ public class TestClientOptions
     // interprets the driver URL and properties the same way the Trino JDBC driver does
     private static TrinoUri toTrinoUri(ClientOptions options)
     {
-        String url = options.toTrinoJdbcUrl(ImmutableMap.of());
-        return TrinoUri.create(url.substring("jdbc:".length()), options.toTrinoConnectionProperties());
+        String url = TrinoConnectionFactory.toJdbcUrl(options, ImmutableMap.of());
+        return TrinoUri.create(url.substring("jdbc:".length()), TrinoConnectionFactory.toConnectionProperties(options));
     }
 
     private static Console createConsole(String... args)
