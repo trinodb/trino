@@ -190,4 +190,6 @@ issues with HTTP/2 usage within the cluster in your deployment.
 - **Type:** [](prop-type-boolean)
 - **Default value:** `false`
 
-Enable the use of [SSL/TLS for all internal communication](internal-tls).
+Enable the use of [SSL/TLS for all internal communication](internal-tls). When
+enabled, `exchange.data-integrity-verification` defaults to `NONE` unless
+explicitly configured.
