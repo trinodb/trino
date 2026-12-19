@@ -367,4 +367,55 @@ public class TestExpressions
                 """))
                 .matches("VALUES (true, true, true, true, true, true)");
     }
+
+    @Test
+    public void testSpecializeCaseToMatchPreservesSemantics()
+    {
+        // Fallible RHS operand must not be evaluated eagerly when LHS is NULL
+        assertThat(assertions.query(
+                """
+                SELECT CASE
+                    WHEN a = (1 / x) THEN 'a'
+                    WHEN b = (1 / x) THEN 'b'
+                    ELSE 'c'
+                END
+                FROM (VALUES (CAST(NULL AS integer), CAST(NULL AS integer), 0)) t(a, b, x)
+                """))
+                .matches("VALUES 'c'");
+
+        // With NULL operand, the comparison is unknown regardless of the clause value
+        assertThat(assertions.query(
+                """
+                SELECT CASE
+                    WHEN (1 / y) = x THEN 'a'
+                    WHEN 2 = x THEN 'b'
+                    ELSE 'c'
+                END
+                FROM (VALUES (0, CAST(NULL AS integer))) t(y, x)
+                """))
+                .matches("VALUES 'c'");
+
+        // Common operand with NULL, NaN, and regular values
+        assertThat(assertions.query(
+                """
+                SELECT CASE
+                    WHEN lower(x) = 'a' THEN 1
+                    WHEN 'b' = lower(x) THEN 2
+                    ELSE 3
+                END
+                FROM (VALUES 'A', 'B', 'C', CAST(NULL AS varchar)) t(x)
+                """))
+                .matches("VALUES 1, 2, 3, 3");
+
+        assertThat(assertions.query(
+                """
+                SELECT CASE
+                    WHEN x = nan() THEN 1
+                    WHEN x = 1e0 THEN 2
+                    ELSE 3
+                END
+                FROM (VALUES nan(), 1e0, CAST(NULL AS double)) t(x)
+                """))
+                .matches("VALUES 3, 2, 3");
+    }
 }
