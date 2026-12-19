@@ -55,21 +55,21 @@ import org.joda.time.DateTimeZone;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.function.Supplier;
 
-import static com.google.common.base.Suppliers.memoize;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.parquet.BloomFilterStore.getBloomFilterStore;
 import static io.trino.parquet.ParquetCompressionUtils.decompress;
 import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
 import static io.trino.parquet.ParquetTypeUtils.getParquetEncoding;
 import static io.trino.parquet.metadata.PrunedBlockMetadata.createPrunedColumnsMetadata;
-import static io.trino.parquet.reader.TrinoColumnIndexStore.getColumnIndexStore;
+import static io.trino.parquet.reader.TrinoColumnIndexStore.getColumnIndexStores;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.IntegerType.INTEGER;
@@ -197,7 +197,8 @@ public final class PredicateUtils
                 .map(column -> ColumnPath.get(column.getPath()))
                 .collect(toImmutableSet());
 
-        ImmutableList.Builder<RowGroupInfo> rowGroupInfoBuilder = ImmutableList.builder();
+        List<EvaluatedBlock> evaluatedBlocks = new ArrayList<>();
+        List<BlockMetadata> blocksNeedingIndex = new ArrayList<>();
         for (BlockMetadata block : parquetMetadata.getBlocks(splitStart, splitLength)) {
             PrunedBlockMetadata columnsMetadata = createPrunedColumnsMetadata(block, dataSource.getId(), descriptorsByPath);
             if (columnsMetadata.getRowCount() == 0) {
@@ -205,9 +206,10 @@ public final class PredicateUtils
             }
             Map<ColumnDescriptor, Statistics<?>> columnStatistics = getStatistics(columnsMetadata, descriptorsByPath);
             Map<ColumnDescriptor, Long> columnValueCounts = getColumnValueCounts(columnsMetadata, descriptorsByPath);
-            Supplier<Optional<ColumnIndexStore>> indexStore = memoize(() -> getColumnIndexStore(dataSource, block, columnsRead, columnsFiltered, parquetMetadata.getDecryptionContext()));
+
+            boolean fullyMatched = false;
+            List<CandidateDisjunct> candidateDisjuncts = new ArrayList<>();
             for (int i = 0; i < parquetTupleDomains.size(); i++) {
-                TupleDomain<ColumnDescriptor> parquetTupleDomain = parquetTupleDomains.get(i);
                 Optional<List<ColumnDescriptor>> candidateColumns = parquetPredicates.get(i).getIndexLookupCandidates(columnValueCounts, columnStatistics, dataSource.getId());
                 if (candidateColumns.isEmpty()) {
                     continue;
@@ -215,27 +217,65 @@ public final class PredicateUtils
                 if (candidateColumns.get().isEmpty()) {
                     // The page index cannot exclude any page when the row group statistics already prove that every row matches,
                     // so the reader is not given the index and does not fetch it
-                    rowGroupInfoBuilder.add(new RowGroupInfo(columnsMetadata, block.fileRowCountOffset(), Optional.empty()));
+                    fullyMatched = true;
                     break;
                 }
+                candidateDisjuncts.add(new CandidateDisjunct(parquetTupleDomains.get(i), candidateColumns.get()));
+            }
+            if (fullyMatched) {
+                evaluatedBlocks.add(new EvaluatedBlock(block, columnsMetadata, columnValueCounts, ImmutableList.of(), -1));
+            }
+            else if (!candidateDisjuncts.isEmpty()) {
+                int indexSlot = blocksNeedingIndex.size();
+                blocksNeedingIndex.add(block);
+                evaluatedBlocks.add(new EvaluatedBlock(block, columnsMetadata, columnValueCounts, candidateDisjuncts, indexSlot));
+            }
+        }
+
+        // Batch any uncached page-index reads across all candidate row groups in the split into a single planRead.
+        List<Optional<ColumnIndexStore>> columnIndexStores = options.isUseColumnIndex()
+                ? getColumnIndexStores(
+                dataSource,
+                blocksNeedingIndex,
+                columnsRead,
+                columnsFiltered,
+                parquetMetadata.getDecryptionContext(),
+                parquetMetadata.getPrefetchedPageIndexes())
+                : Collections.nCopies(blocksNeedingIndex.size(), Optional.empty());
+
+        ImmutableList.Builder<RowGroupInfo> rowGroupInfoBuilder = ImmutableList.builder();
+        for (EvaluatedBlock evaluated : evaluatedBlocks) {
+            if (evaluated.indexSlot() < 0) {
+                rowGroupInfoBuilder.add(new RowGroupInfo(
+                        evaluated.columnsMetadata(),
+                        evaluated.block().fileRowCountOffset(),
+                        Optional.empty(),
+                        parquetMetadata.getPrefetchedPageIndexes()));
+                continue;
+            }
+            Optional<ColumnIndexStore> columnIndex = columnIndexStores.get(evaluated.indexSlot());
+            for (CandidateDisjunct disjunct : evaluated.candidateDisjuncts()) {
                 // Perform column index, bloom filter checks and dictionary lookups only for the subset of columns where it can be useful.
                 // This prevents unnecessary filesystem reads and decoding work when the predicate on a column comes from
                 // file-level min/max stats or more generally when the predicate selects a range equal to or wider than row-group min/max.
-                TupleDomainParquetPredicate indexPredicate = new TupleDomainParquetPredicate(parquetTupleDomain, candidateColumns.get(), timeZone);
-                Optional<ColumnIndexStore> columnIndex = options.isUseColumnIndex() ? indexStore.get() : Optional.empty();
-                Optional<BloomFilterStore> bloomFilterStore = getBloomFilterStore(dataSource, block, parquetTupleDomain, options, parquetMetadata.getDecryptionContext());
+                TupleDomainParquetPredicate indexPredicate = new TupleDomainParquetPredicate(disjunct.tupleDomain(), disjunct.candidateColumns(), timeZone);
+                Optional<BloomFilterStore> bloomFilterStore = getBloomFilterStore(dataSource, evaluated.block(), disjunct.tupleDomain(), options, parquetMetadata.getDecryptionContext());
                 if (predicateMatches(
                         indexPredicate,
-                        candidateColumns.get(),
-                        columnValueCounts,
-                        columnsMetadata,
+                        disjunct.candidateColumns(),
+                        evaluated.columnValueCounts(),
+                        evaluated.columnsMetadata(),
                         dataSource,
                         descriptorsByPath,
                         columnIndex,
                         bloomFilterStore,
                         domainCompactionThreshold,
                         parquetMetadata.getDecryptionContext())) {
-                    rowGroupInfoBuilder.add(new RowGroupInfo(columnsMetadata, block.fileRowCountOffset(), columnIndex));
+                    rowGroupInfoBuilder.add(new RowGroupInfo(
+                            evaluated.columnsMetadata(),
+                            evaluated.block().fileRowCountOffset(),
+                            columnIndex,
+                            parquetMetadata.getPrefetchedPageIndexes()));
                     break;
                 }
             }
@@ -402,6 +442,15 @@ public final class PredicateUtils
             throw new ParquetDecodingException("Could not decode the dictionary for " + chunkMetaData.getPath(), e);
         }
     }
+
+    private record CandidateDisjunct(TupleDomain<ColumnDescriptor> tupleDomain, List<ColumnDescriptor> candidateColumns) {}
+
+    private record EvaluatedBlock(
+            BlockMetadata block,
+            PrunedBlockMetadata columnsMetadata,
+            Map<ColumnDescriptor, Long> columnValueCounts,
+            List<CandidateDisjunct> candidateDisjuncts,
+            int indexSlot) {}
 
     private record PageHeaderWithData(PageHeader pageHeader, Slice compressedData)
     {

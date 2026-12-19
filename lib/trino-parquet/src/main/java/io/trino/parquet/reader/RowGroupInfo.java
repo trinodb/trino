@@ -13,9 +13,34 @@
  */
 package io.trino.parquet.reader;
 
+import io.trino.parquet.PrefetchedSlice;
 import io.trino.parquet.metadata.PrunedBlockMetadata;
 import org.apache.parquet.internal.filter2.columnindex.ColumnIndexStore;
 
 import java.util.Optional;
 
-public record RowGroupInfo(PrunedBlockMetadata prunedBlockMetadata, long fileRowOffset, Optional<ColumnIndexStore> columnIndexStore) {}
+import static java.util.Objects.requireNonNull;
+
+public record RowGroupInfo(
+        PrunedBlockMetadata prunedBlockMetadata,
+        long fileRowOffset,
+        Optional<ColumnIndexStore> columnIndexStore,
+        Optional<PrefetchedSlice> prefetchedPageIndexes)
+{
+    public RowGroupInfo
+    {
+        requireNonNull(prunedBlockMetadata, "prunedBlockMetadata is null");
+        requireNonNull(columnIndexStore, "columnIndexStore is null");
+        requireNonNull(prefetchedPageIndexes, "prefetchedPageIndexes is null");
+    }
+
+    public RowGroupInfo(PrunedBlockMetadata prunedBlockMetadata, long fileRowOffset, Optional<ColumnIndexStore> columnIndexStore)
+    {
+        this(prunedBlockMetadata, fileRowOffset, columnIndexStore, Optional.empty());
+    }
+
+    RowGroupInfo withoutPrefetchedPageIndexes()
+    {
+        return prefetchedPageIndexes.isEmpty() ? this : new RowGroupInfo(prunedBlockMetadata, fileRowOffset, columnIndexStore);
+    }
+}

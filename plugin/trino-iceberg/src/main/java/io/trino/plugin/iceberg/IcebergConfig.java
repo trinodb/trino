@@ -755,7 +755,7 @@ public class IcebergConfig
     }
 
     @Config("iceberg.parquet-footer-cache.memory.max-size")
-    @ConfigDescription("Maximum size of the in-memory Parquet footer cache")
+    @ConfigDescription("Maximum size of the in-memory Parquet footer cache. Cached entries are compressed and also include page indexes when they fit within the footer tail read.")
     public IcebergConfig setParquetFooterCacheMemoryMaxSize(DataSize parquetFooterCacheMemoryMaxSize)
     {
         this.parquetFooterCacheMemoryMaxSize = parquetFooterCacheMemoryMaxSize;

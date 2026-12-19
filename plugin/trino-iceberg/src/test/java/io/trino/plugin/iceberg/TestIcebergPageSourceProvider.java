@@ -312,6 +312,10 @@ class TestIcebergPageSourceProvider
         assertThat(cache.puts).isEqualTo(1);
         assertThat(hitDataSource.tailReadLengths).isEmpty();
         assertThat(hitMetadata.getBlocks()).hasSameSizeAs(missMetadata.getBlocks());
+        assertThat(missMetadata.getPrefetchedPageIndexes()).isPresent();
+        assertThat(hitMetadata.getPrefetchedPageIndexes()).isPresent();
+        assertThat(hitMetadata.getPrefetchedPageIndexes().orElseThrow().offset())
+                .isEqualTo(missMetadata.getPrefetchedPageIndexes().orElseThrow().offset());
     }
 
     @Test
