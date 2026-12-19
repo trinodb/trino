@@ -205,7 +205,7 @@
         <dep.okhttp.version>5.5.1</dep.okhttp.version>
         <dep.okio.version>3.18.2</dep.okio.version>
         <dep.parquet.version>1.18.2</dep.parquet.version>
-        <dep.protobuf.version>4.36.2</dep.protobuf.version>
+        <dep.protobuf.version>4.37.0</dep.protobuf.version>
         <dep.sis.version>1.7</dep.sis.version>
         <dep.snowflake.version>4.4.2</dep.snowflake.version>
         <dep.swagger.version>3.0.0</dep.swagger.version>
@@ -215,7 +215,7 @@
         <!-- TODO: remove once updated in airbase -->
         <dep.units.version>1.16</dep.units.version>
         <dep.zookeeper.version>3.10.0</dep.zookeeper.version>
-        <dep.zstd-jni.version>1.6.0-1</dep.zstd-jni.version>
+        <dep.zstd-jni.version>1.6.0-2</dep.zstd-jni.version>
         <extraJavaVectorArgs>--add-modules=jdk.incubator.vector</extraJavaVectorArgs>
         <!--
         Instructs Provisio to write runtime dependencies in the format groupId_artifactId-version.jar.
@@ -252,7 +252,7 @@
             <dependency>
                 <groupId>com.google.cloud</groupId>
                 <artifactId>libraries-bom</artifactId>
-                <version>26.95.0</version>
+                <version>26.97.0</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
@@ -292,7 +292,7 @@
             <dependency>
                 <groupId>io.projectreactor</groupId>
                 <artifactId>reactor-bom</artifactId>
-                <version>2026.0.0</version>
+                <version>2026.0.1</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
@@ -340,7 +340,7 @@
             <dependency>
                 <groupId>software.amazon.awssdk</groupId>
                 <artifactId>bom</artifactId>
-                <version>2.60.4</version>
+                <version>2.61.3</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
@@ -350,7 +350,7 @@
                 <!-- https://github.com/ClickHouse/clickhouse-docs/pull/2408/files -->
                 <groupId>at.yawk.lz4</groupId>
                 <artifactId>lz4-java</artifactId>
-                <version>1.15.0</version>
+                <version>1.16.0</version>
             </dependency>
 
             <dependency>
@@ -418,18 +418,6 @@
                 <artifactId>zstd-jni</artifactId>
                 <version>${dep.zstd-jni.version}</version>
                 <classifier>cloud</classifier>
-            </dependency>
-
-            <dependency>
-                <groupId>com.google.api</groupId>
-                <artifactId>api-common</artifactId>
-                <version>2.75.0</version>
-                <exclusions>
-                    <exclusion>
-                        <groupId>javax.annotation</groupId>
-                        <artifactId>javax.annotation-api</artifactId>
-                    </exclusion>
-                </exclusions>
             </dependency>
 
             <dependency>
@@ -1828,7 +1816,7 @@
             <dependency>
                 <groupId>org.apache.httpcomponents.client5</groupId>
                 <artifactId>httpclient5</artifactId>
-                <version>5.6.6</version>
+                <version>5.7</version>
             </dependency>
 
             <dependency>
@@ -2073,7 +2061,7 @@
             <dependency>
                 <groupId>org.checkerframework</groupId>
                 <artifactId>checker-qual</artifactId>
-                <version>4.4.0</version>
+                <version>4.5.0</version>
             </dependency>
 
             <dependency>
@@ -2273,7 +2261,7 @@
                 <plugin>
                     <groupId>org.codehaus.mojo</groupId>
                     <artifactId>exec-maven-plugin</artifactId>
-                    <version>3.7.0</version>
+                    <version>3.8.0</version>
                 </plugin>
 
                 <plugin>
@@ -2449,6 +2437,18 @@
                             <exception>
                                 <conflictingDependencies>
                                     <dependency>
+                                        <groupId>com.google.cloud.opentelemetry</groupId>
+                                        <artifactId>shared-resourcemapping</artifactId>
+                                    </dependency>
+                                    <dependency>
+                                        <groupId>io.opentelemetry</groupId>
+                                        <artifactId>opentelemetry-common</artifactId>
+                                    </dependency>
+                                </conflictingDependencies>
+                            </exception>
+                            <exception>
+                                <conflictingDependencies>
+                                    <dependency>
                                         <groupId>org.alluxio</groupId>
                                         <artifactId>alluxio-core-client-fs</artifactId>
                                     </dependency>
@@ -2588,6 +2588,10 @@
                                     <dependency>
                                         <groupId>org.apache.arrow</groupId>
                                         <artifactId>arrow-memory-netty</artifactId>
+                                    </dependency>
+                                    <dependency>
+                                        <groupId>org.apache.arrow</groupId>
+                                        <artifactId>arrow-memory-unsafe</artifactId>
                                     </dependency>
                                     <dependency>
                                         <groupId>org.apache.arrow</groupId>
