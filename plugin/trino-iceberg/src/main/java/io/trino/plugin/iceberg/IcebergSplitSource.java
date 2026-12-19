@@ -390,7 +390,7 @@ public class IcebergSplitSource
                     continue;
                 }
 
-                fileTasksIterator = prepareFileTasksIterator(fileScanTasks);
+                fileTasksIterator = prepareFileTasksIterator(fileScanTasks, dynamicFilterContext);
                 // In theory, .split() could produce empty iterator, so let's evaluate the outer loop condition again.
                 continue;
             }
@@ -426,7 +426,7 @@ public class IcebergSplitSource
         });
     }
 
-    private synchronized Iterator<FileScanTaskWithContext> prepareFileTasksIterator(List<FileScanTaskWithContext> fileScanTasks)
+    private synchronized Iterator<FileScanTaskWithContext> prepareFileTasksIterator(List<FileScanTaskWithContext> fileScanTasks, DynamicFilterContext dynamicFilterContext)
     {
         ImmutableList.Builder<FileScanTaskWithContext> scanTaskBuilder = ImmutableList.builder();
         for (FileScanTaskWithContext fileScanTaskWithDomain : fileScanTasks) {
@@ -454,12 +454,13 @@ public class IcebergSplitSource
             }
 
             boolean fileHasNoDeletions = wholeFileTask.deletes().isEmpty();
+            long remainingLimit = limit.isPresent() ? max(0, limit.orElseThrow() - outputRowsLowerBound) : -1;
             if (fileHasNoDeletions) {
                 // There were no deletions, so we will produce splits covering the whole file
                 outputRowsLowerBound = saturatedAdd(outputRowsLowerBound, wholeFileTask.file().recordCount());
             }
 
-            if (fileHasNoDeletions && noDataColumnsProjected(wholeFileTask)) {
+            if (fileHasNoDeletions && (noDataColumnsProjected(wholeFileTask) || shouldAvoidSplittingForLimit(wholeFileTask, remainingLimit, dynamicFilterContext))) {
                 scanTaskBuilder.add(fileScanTaskWithDomain);
             }
             else {
@@ -467,6 +468,20 @@ public class IcebergSplitSource
             }
         }
         return scanTaskBuilder.build().iterator();
+    }
+
+    @GuardedBy("this")
+    private boolean shouldAvoidSplittingForLimit(FileScanTask wholeFileTask, long remainingLimit, DynamicFilterContext dynamicFilterContext)
+    {
+        if (limit.isEmpty() || !dynamicFilterContext.predicate().isAll() || wholeFileTask.file().format() != FileFormat.PARQUET) {
+            return false;
+        }
+        long recordCount = wholeFileTask.file().recordCount();
+        if (remainingLimit <= 0 || remainingLimit >= recordCount) {
+            return false;
+        }
+        long fileSize = wholeFileTask.file().fileSizeInBytes();
+        return ((double) fileSize * remainingLimit) / recordCount <= targetSplitSize;
     }
 
     private boolean isUnconstrainedPathAndTimeDomain()

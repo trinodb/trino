@@ -170,6 +170,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Maps.uniqueIndex;
+import static com.google.common.math.LongMath.saturatedAdd;
 import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
@@ -361,6 +362,7 @@ public class IcebergPageSourceProvider
                 dynamicFilter,
                 tableHandle.getUnenforcedPredicate(),
                 split.fileStatisticsDomain(),
+                tableHandle.getLimit(),
                 split.path(),
                 split.start(),
                 split.length(),
@@ -398,6 +400,61 @@ public class IcebergPageSourceProvider
             AggregatedMemoryContext memoryContext,
             Optional<ParquetFileDecryptionData> parquetFileDecryptionData)
     {
+        return createPageSource(
+                session,
+                icebergColumns,
+                tableSchema,
+                partitionSpec,
+                partitionData,
+                deletes,
+                dynamicFilter,
+                unenforcedPredicate,
+                fileStatisticsDomain,
+                OptionalLong.empty(),
+                path,
+                start,
+                length,
+                fileSize,
+                fileRecordCount,
+                fileFormat,
+                tableCredentials,
+                dataSequenceNumber,
+                fileFirstRowId,
+                nameMapping,
+                memoryContext,
+                parquetFileDecryptionData);
+    }
+
+    public ConnectorPageSource createPageSource(
+            ConnectorSession session,
+            List<IcebergColumnHandle> icebergColumns,
+            Schema tableSchema,
+            PartitionSpec partitionSpec,
+            PartitionData partitionData,
+            List<DeleteFile> deletes,
+            DynamicFilter dynamicFilter,
+            TupleDomain<IcebergColumnHandle> unenforcedPredicate,
+            TupleDomain<IcebergColumnHandle> fileStatisticsDomain,
+            OptionalLong limit,
+            String path,
+            long start,
+            long length,
+            long fileSize,
+            long fileRecordCount,
+            IcebergFileFormat fileFormat,
+            IcebergTableCredentials tableCredentials,
+            OptionalLong dataSequenceNumber,
+            OptionalLong fileFirstRowId,
+            Optional<NameMapping> nameMapping,
+            AggregatedMemoryContext memoryContext,
+            Optional<ParquetFileDecryptionData> parquetFileDecryptionData)
+    {
+        requireNonNull(limit, "limit is null");
+        checkArgument(limit.isEmpty() || limit.orElseThrow() >= 0, "limit must be non-negative: %s", limit);
+        if (limit.isPresent() && limit.orElseThrow() == 0) {
+            return new EmptyPageSource();
+        }
+
         Map<Integer, Optional<String>> partitionKeys = getPartitionKeys(partitionData, partitionSpec);
         // Only the $partition column and the partition fields projected out of it read the partition field values
         Map<Integer, Object> partitionFieldValues = ImmutableMap.of();
@@ -414,6 +471,11 @@ public class IcebergPageSourceProvider
             return new EmptyPageSource();
         }
 
+        OptionalLong effectiveLimit = limit;
+        if (effectiveLimit.isPresent() && (!deletes.isEmpty() || !unenforcedPredicate.isAll() || !dynamicFilter.getCurrentPredicate().isAll() || !effectivePredicate.isAll())) {
+            effectiveLimit = OptionalLong.empty();
+        }
+
         // exit early when only reading partition keys from a simple split
         TrinoFileSystem fileSystem = fileSystemFactory.create(session.getIdentity(), tableCredentials);
         TrinoInputFile inputFile = isUseFileSizeFromMetadata(session)
@@ -424,8 +486,9 @@ public class IcebergPageSourceProvider
                     start == 0 && length == inputFile.length() &&
                     deletes.isEmpty() &&
                     icebergColumns.stream().allMatch(column -> column.isPartitionColumn() || column.isPartitionField() || partitionKeys.containsKey(column.getId()))) {
+                long rowCount = effectiveLimit.isPresent() ? min(fileRecordCount, effectiveLimit.orElseThrow()) : fileRecordCount;
                 return generatePages(
-                        fileRecordCount,
+                        rowCount,
                         icebergColumns,
                         partitionFieldValues,
                         partitionKeys,
@@ -463,6 +526,7 @@ public class IcebergPageSourceProvider
                 tableSchema,
                 requiredColumns,
                 effectivePredicate,
+                effectiveLimit,
                 nameMapping,
                 partitionFieldValues,
                 partitionKeys,
@@ -694,6 +758,7 @@ public class IcebergPageSourceProvider
                 schemaFromHandles(columns),
                 columns,
                 tupleDomain,
+                OptionalLong.empty(),
                 Optional.empty(),
                 ImmutableMap.of(),
                 ImmutableMap.of(),
@@ -717,6 +782,7 @@ public class IcebergPageSourceProvider
             Schema fileSchema,
             List<IcebergColumnHandle> dataColumns,
             TupleDomain<IcebergColumnHandle> predicate,
+            OptionalLong limit,
             Optional<NameMapping> nameMapping,
             Map<Integer, Object> partitionFieldValues,
             Map<Integer, Optional<String>> partitionKeys,
@@ -759,6 +825,7 @@ public class IcebergPageSourceProvider
                     dataColumns,
                     withSessionParquetReaderOptions(parquetReaderOptions, session),
                     predicate,
+                    limit,
                     domainCompactionThreshold,
                     fileFormatDataSourceStats,
                     parquetFooterCache,
@@ -1197,6 +1264,7 @@ public class IcebergPageSourceProvider
             List<IcebergColumnHandle> columns,
             ParquetReaderOptions options,
             TupleDomain<IcebergColumnHandle> effectivePredicate,
+            OptionalLong limit,
             int domainCompactionThreshold,
             FileFormatDataSourceStats fileFormatDataSourceStats,
             ParquetFooterCache parquetFooterCache,
@@ -1367,6 +1435,10 @@ public class IcebergPageSourceProvider
                     domainCompactionThreshold,
                     options);
 
+            if (limit.isPresent()) {
+                rowGroups = pruneRowGroupsByLimit(rowGroups, limit.orElseThrow());
+            }
+
             ParquetDataSourceId dataSourceId = dataSource.getId();
             ParquetReader parquetReader = new ParquetReader(
                     Optional.ofNullable(fileMetaData.getCreatedBy()),
@@ -1380,7 +1452,8 @@ public class IcebergPageSourceProvider
                     exception -> handleException(dataSourceId, exception),
                     ImmutableList.of(parquetPredicate),
                     Optional.empty(),
-                    parquetMetadata.getDecryptionContext());
+                    parquetMetadata.getDecryptionContext(),
+                    limit);
 
             ConnectorPageSource pageSource = new ParquetPageSource(parquetReader);
             pageSource = transforms.build(pageSource);
@@ -1419,6 +1492,27 @@ public class IcebergPageSourceProvider
             String message = "Error opening Iceberg split %s (offset=%s, length=%s): %s".formatted(inputFile.location(), start, length, e.getMessage());
             throw new TrinoException(ICEBERG_CANNOT_OPEN_SPLIT, message, e);
         }
+    }
+
+    private static List<RowGroupInfo> pruneRowGroupsByLimit(List<RowGroupInfo> rowGroups, long limit)
+    {
+        if (limit <= 0 || rowGroups.isEmpty()) {
+            return ImmutableList.of();
+        }
+
+        long cumulativeRows = 0;
+        int keptRowGroups = 0;
+        for (RowGroupInfo rowGroup : rowGroups) {
+            keptRowGroups++;
+            cumulativeRows = saturatedAdd(cumulativeRows, rowGroup.prunedBlockMetadata().getRowCount());
+            if (cumulativeRows >= limit) {
+                break;
+            }
+        }
+        if (keptRowGroups == rowGroups.size()) {
+            return rowGroups;
+        }
+        return ImmutableList.copyOf(rowGroups.subList(0, keptRowGroups));
     }
 
     @VisibleForTesting

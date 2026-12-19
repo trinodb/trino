@@ -15,6 +15,7 @@ package io.trino.parquet.reader;
 
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntList;
+import jakarta.annotation.Nullable;
 import org.apache.parquet.filter2.columnindex.RowRanges;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 
@@ -39,6 +40,34 @@ class FilteredOffsetIndex
             }
         }
         return new FilteredOffsetIndex(offsetIndex, indexMap.toIntArray());
+    }
+
+    /**
+     * Returns a filtered offset index containing only the leading pages needed to read the first {@code rowLimit} rows,
+     * or {@code null} if all pages are required.
+     * For repeated columns ({@code includeBoundaryRow = true}), pages whose first row index equals {@code rowLimit}
+     * are kept because they may continue row {@code rowLimit - 1}.
+     */
+    @Nullable
+    public static FilteredOffsetIndex filterPrefix(OffsetIndex offsetIndex, long rowLimit, boolean includeBoundaryRow)
+    {
+        int pageCount = offsetIndex.getPageCount();
+        int keptPages = 0;
+        while (keptPages < pageCount) {
+            long firstRowIndex = offsetIndex.getFirstRowIndex(keptPages);
+            if (includeBoundaryRow ? firstRowIndex > rowLimit : firstRowIndex >= rowLimit) {
+                break;
+            }
+            keptPages++;
+        }
+        if (keptPages == 0 || keptPages == pageCount) {
+            return null;
+        }
+        int[] indexMap = new int[keptPages];
+        for (int i = 0; i < keptPages; i++) {
+            indexMap[i] = i;
+        }
+        return new FilteredOffsetIndex(offsetIndex, indexMap);
     }
 
     private final OffsetIndex offsetIndex;
