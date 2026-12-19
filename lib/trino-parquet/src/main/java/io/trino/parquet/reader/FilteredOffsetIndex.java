@@ -56,6 +56,16 @@ class FilteredOffsetIndex
         return indexMap.length;
     }
 
+    /**
+     * Returns the index of the page in the column chunk, which differs from the index in this
+     * filtered index when earlier pages were filtered out. Page encryption AAD is computed from
+     * the index in the column chunk.
+     */
+    public int getOriginalPageIndex(int pageIndex)
+    {
+        return indexMap[pageIndex];
+    }
+
     @Override
     public long getOffset(int pageIndex)
     {
