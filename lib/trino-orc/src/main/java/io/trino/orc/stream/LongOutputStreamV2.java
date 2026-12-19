@@ -59,6 +59,8 @@ public class LongOutputStreamV2
     private static final int MAX_SCOPE = 512;
     private static final int MIN_REPEAT = 3;
     private static final int MAX_SHORT_REPEAT_LENGTH = 10;
+    // PATCHED_BASE header stores the base width in 3 bits (1 to 8 bytes), and the base needs an extra sign bit
+    private static final long BASE_VALUE_LIMIT = 1L << 56;
 
     private final StreamKind streamKind;
     private final OrcOutputBuffer buffer;
@@ -305,6 +307,11 @@ public class LongOutputStreamV2
         // of zigzag encoded values is 0 or 1, then the patch length will be 0,
         // so just use direct
         if (zzBits100p - zzBits90p <= 1) {
+            return EncodingType.DIRECT;
+        }
+
+        // base value would not fit in the PATCHED_BASE header
+        if (min <= -BASE_VALUE_LIMIT || min >= BASE_VALUE_LIMIT) {
             return EncodingType.DIRECT;
         }
 
