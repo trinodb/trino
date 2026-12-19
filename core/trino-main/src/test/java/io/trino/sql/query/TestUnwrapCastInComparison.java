@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.SystemSessionProperties.ALLOW_UNSAFE_PUSHDOWN;
 import static io.trino.SystemSessionProperties.FUNCTION_PREIMAGES_ENABLED;
 import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static java.lang.Math.max;
@@ -45,6 +46,8 @@ public class TestUnwrapCastInComparison
 {
     private static final List<String> COMPARISON_OPERATORS = asList("=", "<>", ">=", ">", "<=", "<", "IS DISTINCT FROM");
     private static final DateTimeFormatter DATE_TIME_FORMAT = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss[.SSS]");
+    private static final String BIGINT_TRY_CAST_VALUES =
+            "(VALUES (BIGINT '-200'), (BIGINT '-128'), (BIGINT '5'), (BIGINT '127'), (BIGINT '200'), (CAST(NULL AS BIGINT))) t(v)";
 
     private final QueryAssertions assertions = new QueryAssertions();
 
@@ -789,6 +792,161 @@ public class TestUnwrapCastInComparison
                     .mapToObj(day -> format("DATE '1981-06-%02d'", 2 * day - 1))
                     .collect(toImmutableList()));
         }
+    }
+
+    @Test
+    public void testTryAndJsonValuePreserveCastFailures()
+    {
+        Session unsafePushdown = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(ALLOW_UNSAFE_PUSHDOWN, "true")
+                .build();
+        for (Session session : List.of(assertions.getDefaultSession(), unsafePushdown)) {
+            // Failures inside TRY(...) become NULL; unwrapping must not suppress them
+            assertThat(assertions.query(
+                    session,
+                    "SELECT v FROM (VALUES (BIGINT '1'), (BIGINT '3000000000'), (CAST(NULL AS BIGINT))) t(v) WHERE TRY(CAST(v AS INTEGER) > 0)"))
+                    .matches("VALUES (BIGINT '1')");
+
+            assertThat(assertions.query(
+                    session,
+                    "SELECT v, TRY(CAST(v AS TINYINT) = TINYINT '5'), TRY(CAST(v AS TINYINT) IS NULL) FROM (VALUES (BIGINT '5'), (BIGINT '200'), (CAST(NULL AS BIGINT))) t(v)"))
+                    .matches(
+                            """
+                            VALUES
+                                (BIGINT '5', TRUE, FALSE),
+                                (BIGINT '200', CAST(NULL AS BOOLEAN), CAST(NULL AS BOOLEAN)),
+                                (CAST(NULL AS BIGINT), CAST(NULL AS BOOLEAN), TRUE)
+                            """);
+
+            // Failures inside JSON_VALUE DEFAULT ... ON EMPTY cascade to ON ERROR
+            assertThat(assertions.query(
+                    session,
+                    """
+                    SELECT
+                        v,
+                        JSON_VALUE('[1]', 'lax $[100]' RETURNING BOOLEAN DEFAULT (CAST(v AS TINYINT) = TINYINT '5') ON EMPTY NULL ON ERROR),
+                        JSON_VALUE('[1]', 'lax $[100]' RETURNING BOOLEAN DEFAULT (CAST(v AS TINYINT) IS NULL) ON EMPTY NULL ON ERROR)
+                    FROM (VALUES (BIGINT '5'), (BIGINT '200'), (CAST(NULL AS BIGINT))) t(v)
+                    """))
+                    .matches(
+                            """
+                            VALUES
+                                (BIGINT '5', TRUE, FALSE),
+                                (BIGINT '200', CAST(NULL AS BOOLEAN), CAST(NULL AS BOOLEAN)),
+                                (CAST(NULL AS BIGINT), CAST(NULL AS BOOLEAN), TRUE)
+                            """);
+
+            assertThat(assertions.query(
+                    session,
+                    """
+                    SELECT v
+                    FROM (VALUES (BIGINT '5'), (BIGINT '200'), (CAST(NULL AS BIGINT))) t(v)
+                    WHERE JSON_VALUE('[1]', 'lax $[100]' RETURNING BOOLEAN DEFAULT (CAST(v AS TINYINT) = TINYINT '5') ON EMPTY DEFAULT true ON ERROR)
+                    """))
+                    .matches("VALUES (BIGINT '5'), (BIGINT '200')");
+
+            // JSON_TABLE value column DEFAULT ... ON EMPTY also cascades to ON ERROR
+            assertThat(assertions.query(
+                    session,
+                    """
+                    SELECT t.v, jt.r
+                    FROM (VALUES (BIGINT '5'), (BIGINT '200'), (CAST(NULL AS BIGINT))) t(v), JSON_TABLE(
+                        '[1]',
+                        'lax $'
+                        COLUMNS (
+                            r BOOLEAN PATH 'lax $[100]' DEFAULT (CAST(t.v AS TINYINT) = TINYINT '5') ON EMPTY NULL ON ERROR
+                        )
+                    ) jt
+                    """))
+                    .matches(
+                            """
+                            VALUES
+                                (BIGINT '5', TRUE),
+                                (BIGINT '200', CAST(NULL AS BOOLEAN)),
+                                (CAST(NULL AS BIGINT), CAST(NULL AS BOOLEAN))
+                            """);
+        }
+    }
+
+    @Test
+    public void testTryCastIntegral()
+    {
+        // Projection preserves NULL for out-of-range inputs as well as NULL inputs
+        assertThat(assertions.query(
+                """
+                SELECT
+                    v,
+                    TRY_CAST(v AS TINYINT) = TINYINT '5',
+                    NOT (TRY_CAST(v AS TINYINT) = TINYINT '5'),
+                    TRY_CAST(v AS TINYINT) IS NULL,
+                    TRY_CAST(v AS TINYINT) IS NOT NULL,
+                    TRY_CAST(v AS TINYINT) IS NOT DISTINCT FROM TINYINT '5'
+                FROM %s
+                """.formatted(BIGINT_TRY_CAST_VALUES)))
+                .matches(
+                        """
+                        VALUES
+                            (BIGINT '-200', CAST(NULL AS BOOLEAN), CAST(NULL AS BOOLEAN), TRUE, FALSE, FALSE),
+                            (BIGINT '-128', FALSE, TRUE, FALSE, TRUE, FALSE),
+                            (BIGINT '5', TRUE, FALSE, FALSE, TRUE, TRUE),
+                            (BIGINT '127', FALSE, TRUE, FALSE, TRUE, FALSE),
+                            (BIGINT '200', CAST(NULL AS BOOLEAN), CAST(NULL AS BOOLEAN), TRUE, FALSE, FALSE),
+                            (CAST(NULL AS BIGINT), CAST(NULL AS BOOLEAN), CAST(NULL AS BOOLEAN), TRUE, FALSE, FALSE)
+                        """);
+
+        // Filter predicates over narrowing integral TRY_CAST (including arithmetic input, IN, and BETWEEN)
+        assertThat(assertions.query("SELECT v FROM %s WHERE TRY_CAST(v AS TINYINT) = TINYINT '5'".formatted(BIGINT_TRY_CAST_VALUES)))
+                .matches("VALUES (BIGINT '5')");
+
+        assertThat(assertions.query("SELECT v FROM %s WHERE NOT (TRY_CAST(v AS TINYINT) = TINYINT '5')".formatted(BIGINT_TRY_CAST_VALUES)))
+                .matches("VALUES (BIGINT '-128'), (BIGINT '127')");
+
+        assertThat(assertions.query("SELECT v FROM %s WHERE TRY_CAST(v AS TINYINT) IS NULL".formatted(BIGINT_TRY_CAST_VALUES)))
+                .matches("VALUES (BIGINT '-200'), (BIGINT '200'), (CAST(NULL AS BIGINT))");
+
+        assertThat(assertions.query("SELECT v FROM %s WHERE TRY_CAST(v AS TINYINT) IS NOT NULL".formatted(BIGINT_TRY_CAST_VALUES)))
+                .matches("VALUES (BIGINT '-128'), (BIGINT '5'), (BIGINT '127')");
+
+        assertThat(assertions.query("SELECT v FROM %s WHERE TRY_CAST(v + 1 AS TINYINT) = TINYINT '6'".formatted(BIGINT_TRY_CAST_VALUES)))
+                .matches("VALUES (BIGINT '5')");
+
+        assertThat(assertions.query("SELECT v FROM %s WHERE TRY_CAST(v AS TINYINT) IN (TINYINT '-128', TINYINT '5')".formatted(BIGINT_TRY_CAST_VALUES)))
+                .matches("VALUES (BIGINT '-128'), (BIGINT '5')");
+
+        assertThat(assertions.query("SELECT v FROM %s WHERE TRY_CAST(v AS TINYINT) BETWEEN TINYINT '-128' AND TINYINT '10'".formatted(BIGINT_TRY_CAST_VALUES)))
+                .matches("VALUES (BIGINT '-128'), (BIGINT '5')");
+    }
+
+    @Test
+    public void testTryCastDecimalAndVarchar()
+    {
+        // Decimal narrowing TRY_CAST
+        assertThat(assertions.query(
+                """
+                SELECT
+                    v,
+                    TRY_CAST(v AS DECIMAL(5, 2)) = DECIMAL '12.30',
+                    TRY_CAST(v AS DECIMAL(5, 2)) IS NULL
+                FROM (VALUES (DECIMAL '-1000.0'), (DECIMAL '-999.9'), (DECIMAL '12.3'), (DECIMAL '999.9'), (DECIMAL '1000.0'), (CAST(NULL AS DECIMAL(6, 1)))) t(v)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (DECIMAL '-1000.0', CAST(NULL AS BOOLEAN), TRUE),
+                            (DECIMAL '-999.9', FALSE, FALSE),
+                            (DECIMAL '12.3', TRUE, FALSE),
+                            (DECIMAL '999.9', FALSE, FALSE),
+                            (DECIMAL '1000.0', CAST(NULL AS BOOLEAN), TRUE),
+                            (CAST(NULL AS DECIMAL(6, 1)), CAST(NULL AS BOOLEAN), TRUE)
+                        """);
+
+        // VARCHAR -> DATE TRY_CAST with valid, alternate-format, invalid, and NULL strings
+        assertThat(assertions.query(
+                "SELECT v FROM (VALUES ('2025-03-15'), ('2025-3-15'), ('2024-03-15'), ('not-a-date'), (NULL)) t(v) WHERE TRY_CAST(v AS DATE) = DATE '2025-03-15'"))
+                .matches("VALUES ('2025-03-15'), ('2025-3-15')");
+        assertThat(assertions.query(
+                "SELECT v FROM (VALUES ('2025-03-15'), ('not-a-date'), (NULL)) t(v) WHERE TRY_CAST(v AS DATE) IS NULL"))
+                .matches("VALUES ('not-a-date'), (NULL)");
     }
 
     private void validateWithDateFunction(String operator, String fromType, Object fromValue, Object toValue)

@@ -26,6 +26,7 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IrExpressions;
 import io.trino.sql.ir.Lambda;
+import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Match;
 import io.trino.sql.ir.MatchClause;
@@ -196,6 +197,40 @@ public class TestSimplifyFilterPredicate
                         ifExpression(new Reference(BOOLEAN, "a"), TRUE, new Reference(BOOLEAN, "b")),
                         p.values(p.symbol("a"), p.symbol("b"))))
                 .doesNotFire();
+    }
+
+    @Test
+    public void testSimplifyLetExpression()
+    {
+        // Let wrapping a three-valued CASE simplifies the body while keeping the binding
+        Symbol bound = new Symbol(INTEGER, "operand");
+        Expression boundValue = new Call(ADD_INTEGER, ImmutableList.of(new Reference(INTEGER, "a"), new Constant(INTEGER, 1L)));
+        Expression letCase = new Let(
+                bound,
+                boundValue,
+                new Case(
+                        ImmutableList.of(
+                                new WhenClause(comparison(IDENTICAL, bound.toSymbolReference(), new Constant(INTEGER, 5L)), TRUE),
+                                new WhenClause(comparison(LESS_THAN, bound.toSymbolReference(), new Constant(INTEGER, 100L)), FALSE)),
+                        NULL_BOOLEAN));
+        Expression simplifiedLetCase = new Let(bound, boundValue, comparison(IDENTICAL, bound.toSymbolReference(), new Constant(INTEGER, 5L)));
+        assertThat(SimplifyFilterPredicate.simplifyFilterConjunct(FUNCTIONS.getMetadata(), TEST_SESSION, letCase))
+                .contains(simplifiedLetCase);
+
+        // Nested Let simplifies through both bindings
+        Symbol outer = new Symbol(INTEGER, "outer_operand");
+        Expression outerValue = new Call(ADD_INTEGER, ImmutableList.of(new Reference(INTEGER, "a"), new Constant(INTEGER, 2L)));
+        Expression nestedLet = new Let(outer, outerValue, letCase);
+        assertThat(SimplifyFilterPredicate.simplifyFilterConjunct(FUNCTIONS.getMetadata(), TEST_SESSION, nestedLet))
+                .contains(new Let(outer, outerValue, simplifiedLetCase));
+
+        // Let with non-simplifiable body returns empty
+        Expression unsimplifiableLet = new Let(
+                bound,
+                boundValue,
+                comparison(EQUAL, bound.toSymbolReference(), new Constant(INTEGER, 5L)));
+        assertThat(SimplifyFilterPredicate.simplifyFilterConjunct(FUNCTIONS.getMetadata(), TEST_SESSION, unsimplifiableLet))
+                .isEmpty();
     }
 
     @Test

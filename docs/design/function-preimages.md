@@ -18,15 +18,16 @@ The provider contract is defined in the developer documentation under
 [Domain preimages](../src/main/sphinx/develop/functions.md#domain-preimages), and the
 value-set, NaN, and connector rules in
 [Value domains](../src/main/sphinx/develop/value-domains.md). This document describes
-how the engine consumes that contract.
+how the engine consumes that contract. Which failures a rewrite may drop is described
+in [Evaluation semantics for optimizations](evaluation-semantics.md).
 
 ## Scope
 
-The design covers scalar comparisons in expression-bearing plan nodes. It supports
-ordinary equality and ordering comparisons, `IDENTICAL`, `BETWEEN`, bounded
-`IN` lists, and their negations when a function supplies the required metadata.
-It covers explicit casts and implicit coercions because both resolve to registered
-cast functions.
+The design covers scalar comparisons and null checks (`IS NULL`, `IS NOT NULL`) in
+expression-bearing plan nodes. It supports ordinary equality and ordering comparisons,
+`IDENTICAL`, `BETWEEN`, bounded `IN` lists, and their negations when a function supplies
+the required metadata. It covers explicit casts, `TRY_CAST`, and implicit coercions
+because they resolve to registered functions.
 
 The design does not attempt algebraic inversion of arbitrary expressions. It does
 not infer monotonicity from Java code, sample function results, or function names.
@@ -104,15 +105,58 @@ filtering accept `CONSERVATIVE`; extraction keeps the original predicate as a
 residual, and dynamic filtering relies on the join to verify matches.
 
 Each invocation projects one set; the consumer owns its meaning as a true or false
-domain. Projected true and false domains may overlap on inputs where the original
-function fails; the comparison rewrite declines such a pair.
+domain.
+
+### Defined inputs
+
+A comparison over a function decides a row by the function's result alone. When the
+function fails on a row, nothing else settles the result, so the failure must be raised:
+a rewrite that turns it into true or false produces a result that no evaluation of the
+original query produces. For example, with `d` of type `decimal(5, 0)`, `CAST(d AS
+decimal(5, 2)) = 1.00` fails for `d = 99999`. Rewriting it to `d = 1` would make that
+row false and the query succeed.
+
+A provider is free to include or exclude inputs on which the function fails, so its
+answers alone cannot tell the engine where the function fails. A provider whose
+function can fail therefore also reports the function's **defined inputs**: the exact
+set of non-null inputs on which it succeeds, given the parameters. A function declared
+`neverFails` is defined on every input without asking the provider. `FunctionPreimages`
+binds a call only when its defined inputs are known, and then:
+
+- limits exact answers to defined inputs, so that a failing input is neither a match
+  nor a non-match;
+- adds every input outside the defined inputs to conservative answers, so that domain
+  extraction and dynamic filtering never prune a row on which the function fails;
+- uses comparison identities and comparison constant mapping only when the function is
+  defined on every input, because both remove the function.
+
+The comparison rewrite declines a call whose function may fail. Domain extraction still
+prunes through it with a conservative domain, keeping the original comparison as a
+residual that raises the failure. For example, `CAST(date_column AS timestamp(0)) =
+TIMESTAMP '2020-01-01 00:00:00'` extracts a domain containing `DATE '2020-01-01'` and
+the dates beyond the range of `timestamp(0)`, and keeps the comparison.
+
+The `allow_unsafe_pushdown` session property opts out of this protection. With it,
+`FunctionPreimages` treats every function as defined on every input, so failures of a
+projected function may be replaced with results in exchange for full pushdown. It also
+enables providers that cannot report defined inputs. The property is hidden and
+temporary. It can be removed once tables propagate the domain of the values they can
+hold and the preimage framework can prove that a function does not fail on any of
+them.
+
+The defined inputs come from the arithmetic of the cast where it is known, for example
+for decimal casts that increase the scale. Where the boundary depends on the session
+time zone or on truncation at the minimum of a type, as for casts to a
+`TIMESTAMP WITH TIME ZONE` with a precision of at most 3 and for `date_trunc`, the
+provider finds it by evaluating the function on constants. `CoercionFailures` records
+which implicit coercions can fail.
 
 ### Candidate inference and provider admission
 
 Registration does not specify an argument position. After constant folding, the
 consumer nominates the call's sole nonconstant SQL argument, which may be any
 expression; the others must be non-null constants. Calls with multiple nonconstant
-arguments decline.
+arguments or null parameters decline.
 
 Every provider entry point admits or declines the nominated candidate before reading
 parameters. For example, the date-truncation provider supports argument 1 of
@@ -139,11 +183,15 @@ For the bound call and accepted parameters, the provider must establish:
 1. Rewriting a comparison through its truth domains requires argument and result
    types whose comparison truth sets can be represented as a `Domain`. Exact constant
    mapping covers native comparisons that return unknown for non-null values.
-2. With all parameters fixed, the function returns null if and only if the projected
-   argument is null.
+2. All arguments are non-nullable, so a null input always produces a null result.
+   For a function with a nullable return, non-null inputs that evaluate to null
+   belong to an exact preimage if and only if `resultDomain.isNullAllowed()` is
+   true, and must be included in a conservative preimage when
+   `resultDomain.isNullAllowed()` is true.
 3. For every input on which the original expression succeeds, the replacement
-   succeeds with the same result. A rewrite may eliminate a failure of the original
-   expression; it must never introduce a failure into a successful query.
+   succeeds with the same result. A rewrite must never introduce a failure into a
+   successful query, and must never replace a failure of the projected function with a
+   result. Providers report defined inputs so that the engine can enforce the latter.
 4. Every exact result is exact under Trino's comparison operators, including
    type-specific ordering and representation rules. Every conservative result is a
    proven superset under those same rules.
@@ -153,6 +201,34 @@ Known value-conversion failures while calculating boundaries make the provider
 decline, leaving the original expression for runtime evaluation. Providers do not
 reinterpret arbitrary exceptions as unsupported input; cancellation, resource
 exhaustion, and internal errors propagate.
+
+### `TRY_CAST` preimages
+
+Inputs on which `CAST` fails evaluate to `NULL` under `TRY_CAST` rather than
+throwing. `TryCastPreimage` handles `TRY_CAST` generically through
+`CoercionPreimage`. For every `TRY_CAST`, `Domain.none` and `Domain.all` map
+directly to `Domain.none` and `Domain.all` as exact. For other result domains:
+
+- **Infallible casts:** When `CoercionPreimage.definedInputs()` is all values
+  (for example, equal types, coercions declared `neverFails`, or structural
+  `ARRAY`/`ROW` coercions whose nested coercions cannot fail), `TRY_CAST` has
+  identical semantics to `CAST` and delegates `preimage` and `comparisonConstant`
+  directly.
+- **Fallible casts with known defined inputs:** When `CoercionPreimage.definedInputs()`
+  is known (for example, narrowing integral casts, fallible integral-to-decimal
+  casts, non-rounding decimal-to-decimal casts, `DATE -> TIMESTAMP`, short
+  `TIMESTAMP WITH TIME ZONE` casts, and `varchar(0) -> date` whose defined set is
+  empty), the engine limits the cast's preimage to those defined inputs.
+  `TryCastPreimage` therefore takes the cast's preimage and, whenever
+  `resultDomain.isNullAllowed()` is true, unions it with the complement of
+  `definedInputs` (so exact casts yield exact preimages for comparisons as well
+  as `IS NULL` and `IS NOT NULL`).
+- **Other fallible casts (conservative non-null path):** When `definedInputs` is
+  not representable (such as `varchar -> date`), `TryCastPreimage` declines exact
+  rewrites and null-allowing constraints. For non-null result domains, failing
+  inputs produce `NULL` and cannot match, so delegating conservatively to the
+  underlying cast preimage remains a valid superset (and an empty conservative
+  result proves `Domain.none` exact).
 
 ## SQL null and evaluation semantics
 
@@ -177,6 +253,8 @@ values.
 
 Truth domains compose according to SQL's truth tables: `NOT` swaps them, `AND`
 intersects true domains and unions false domains, and `OR` does the reverse.
+`IS NULL` has true domain `Domain.onlyNull` and false domain `Domain.notNull`;
+`IS NOT NULL` swaps them through `NOT`.
 `BETWEEN` composes as `AND` and `IN` as `OR`, so `y BETWEEN NULL AND 6` is false for
 values above 6 and unknown otherwise, and `y IN (1, 2, NULL)` is never false.
 
@@ -187,8 +265,9 @@ so the preimage is empty and the rewrite yields a null-preserving false.
 
 Input expressions can be nondeterministic or fail. The rewrite evaluates the
 projected argument at most once, binding it when the replacement refers to it more
-than once. It may suppress an evaluation that would fail, but never moves evaluation
-into a branch that originally succeeded without it.
+than once, and never moves evaluation into a branch that originally succeeded without
+it. It removes the projected function only when the function is defined on every
+input.
 
 ## Rule ownership and optimizer integration
 
@@ -198,6 +277,19 @@ constants. Its output is ordinary IR, so Boolean simplification, domain extracti
 predicate inference, and connector pushdown need no knowledge of projection
 metadata. Nested eligible calls are projected one layer at a time, and each layer
 must independently produce an exact preimage.
+
+Compound Boolean predicates (`AND`, `OR`, and `NOT`) are attempted top-down before
+descending into their children. Rewriting the enclosing compound expression lets
+truth domains compose over a single function call (for example,
+`NOT (TRY_CAST(x AS tinyint) = 5)` or
+`TRY_CAST(x AS tinyint) > 1 AND TRY_CAST(x AS tinyint) < 5`) instead of leaving an
+unrewritten outer negation or duplicating `CASE` guards around each child comparison.
+If the compound attempt declines, the rule descends into children and avoids
+re-running the failed compound attempt when children are unchanged. In filtering
+contexts (`FilterNode` via `SimplifyFilterPredicate` and pushed-down predicates in
+`PredicatePushDown`), `UNKNOWN` is equivalent to `FALSE`, so a top-level `CASE` or
+`Let`-bound `CASE` conjunct produced for three-valued nullable-return semantics
+simplifies to a direct range predicate over the input.
 
 Metadata lookup uses resolved function identity, never a display or canonical name.
 An unrelated function named `year`, including one provided by a connector, does not
@@ -214,13 +306,13 @@ resolved once per shape and reused.
 `FunctionMetadata` rejects a malformed declaration at registration:
 
 - a projection may be attached only to a deterministic scalar function or cast;
-- the signature must have a nonempty, fixed-arity argument list;
-- the function must have a non-nullable return and null-propagating arguments;
+- the signature must have a nonempty, fixed-arity argument list with non-nullable
+  arguments (the return value may be nullable);
 - a function can declare at most one projection.
 
 Type agreement is validated on each call: the result constraint must use the bound
 result type, and a provider result must use the projected argument's type and honor
-the null contract.
+null propagation for null inputs.
 
 Providers are trusted semantic implementations, like cast and comparison operators:
 an incorrect provider can produce wrong query results. A catalog cannot replace the
@@ -247,11 +339,15 @@ is then extracted as an ordinary range over the input.
 | SQL null result | Preserved | Only true admits a row |
 
 Domain extraction uses providers as the authority for cast extraction. The
-`CAST(varchar AS date)` and `CAST(varchar AS char)` cases, and `CAST(char AS varchar)`
-ordering under the standard unpadded policy, are conservative. The only exact
-`CAST(varchar AS char)` case is equality to a value at least as long as a bounded
-varchar type. The varchar-to-date provider declines ranges unbounded on either side,
-because string order does not follow year order across year lengths.
+`CAST(varchar AS char)` cases and `CAST(char AS varchar)` ordering under the standard
+unpadded policy are conservative. The only exact `CAST(varchar AS char)` case is
+equality to a value at least as long as a bounded varchar type.
+
+`CAST(varchar AS date)` is conservative, and its provider cannot report defined inputs:
+strings that are not dates make the cast fail, and any range of strings that excludes
+the spellings of other dates also excludes such strings. It is therefore used only when
+the session allows unsafe pushdown. The provider declines ranges unbounded on either
+side, because string order does not follow year order across year lengths.
 
 ## Runtime domains and cast preimages
 
@@ -259,10 +355,11 @@ A dynamic filter collected in a join comparison type is translated to the probe
 column's type through the preimage of the probe-side cast. Comparison semantics are
 applied to the collected domain first, then a conservative cast preimage is
 requested. Because the join verifies matches, a superset is sufficient, and a
-declined projection performs no pruning. With function preimages enabled,
-dynamic-filter planning admits a cast only when it has a registered preimage.
-Runtime projection does not render expressions and remains subject to dynamic
-filtering's existing size limits.
+declined projection performs no pruning. The superset includes the probe values on
+which the cast fails, so that their failure is raised when the cast is evaluated.
+With function preimages enabled, dynamic-filter planning admits a cast only when it
+has a registered preimage. Runtime projection does not render expressions and remains
+subject to dynamic filtering's existing size limits.
 
 ## Compatibility and observability
 
@@ -271,7 +368,11 @@ The boolean configuration option `optimizer.function-preimages-enabled`, default
 select between function preimages and the legacy implementations: the per-function
 unwrap rules, the legacy domain extraction for casts, and the saturated-floor
 dynamic-filter coercion. The legacy implementations are retained as an operational
-fallback and for same-revision performance comparison.
+fallback and for same-revision performance comparison. They follow the same rule for
+failures: they do not remove, extract through, or project dynamic filters through an
+implicit coercion that can fail, and there is no legacy rule for `date_trunc`, which
+fails when truncation falls below the minimum of its type. Unlike function preimages,
+they do not relax this under `allow_unsafe_pushdown`.
 
 Only the selected implementation runs for a session; old and new comparison rules
 never both act on one session, including predicate pushdown through projections. The
@@ -281,16 +382,18 @@ and do not fall through to legacy rewriting. Session properties that change func
 or coercion semantics, such as the char/varchar coercion policy, remain inputs to
 eligibility in either implementation.
 
-With function preimages disabled, domain extraction bounds `CAST(varchar AS date)`
-ordering comparisons by year prefix, which is unsound for years of other lengths
-([#31809](https://github.com/trinodb/trino/issues/31809)); the providers do not
-reproduce that behavior.
-
 A provider decline is normal and produces no warning. Connectors remain responsible
 for matching remote comparison semantics or retaining the engine predicate, as
 described in [Value domains](../src/main/sphinx/develop/value-domains.md).
 
 ## Limitations
+
+The comparison rewrite declines a function that may fail, even when the inputs on
+which it fails are few and far from ordinary values, such as dates beyond the range of
+`TIMESTAMP` or the first unit above the minimum of a type for `date_trunc`. Such
+comparisons keep the original comparison as a residual on every row. A future rewrite
+could replace the function on its defined inputs and keep the original comparison only
+for the inputs outside them.
 
 The contract supports one projected argument with constant parameters. A function
 such as addition with two varying operands needs a relational constraint, not a

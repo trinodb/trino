@@ -63,7 +63,7 @@ public final class VarcharToDatePreimage
         ValueSet dates = resultDomain.getValues();
         // Every string that casts successfully produces some date, and the empty string, the
         // only value of varchar(0), never casts successfully
-        if (dates.isNone() || (!source.isUnbounded() && source.getBoundedLength() == 0)) {
+        if (dates.isNone() || isEmptyVarchar(source)) {
             return Optional.of(new PreimageResult(Domain.create(ValueSet.none(source), resultDomain.isNullAllowed()), EXACT));
         }
         if (context.requiredExactness() == EXACT || dates.isAll()) {
@@ -88,6 +88,25 @@ public final class VarcharToDatePreimage
             strings = ValueSet.copyOfRanges(source, ranges);
         }
         return Optional.of(new PreimageResult(Domain.create(strings, resultDomain.isNullAllowed()), CONSERVATIVE));
+    }
+
+    @Override
+    public Optional<ValueSet> definedInputs(Context context)
+    {
+        if (context.signature().getArgumentTypes().size() != 1) {
+            return Optional.empty();
+        }
+        if (context.signature().getArgumentTypes().getFirst() instanceof VarcharType source &&
+                context.signature().getReturnType().equals(DATE) &&
+                isEmptyVarchar(source)) {
+            return Optional.of(ValueSet.none(source));
+        }
+        return Optional.empty();
+    }
+
+    private static boolean isEmptyVarchar(VarcharType type)
+    {
+        return !type.isUnbounded() && type.getBoundedLength() == 0;
     }
 
     /// Strings whose first character is not a digit from `1` to `9`

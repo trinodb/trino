@@ -18,6 +18,7 @@ import io.trino.spi.function.DomainPreimage;
 import io.trino.spi.function.DomainPreimage.Context;
 import io.trino.spi.function.PreimageResult;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.TimeZoneNotSupportedException;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 
@@ -51,5 +52,12 @@ public final class AtTimeZonePreimage
         catch (TimeZoneNotSupportedException | IllegalArgumentException _) {
             return false;
         }
+    }
+
+    @Override
+    public Optional<ValueSet> definedInputs(Context context)
+    {
+        // Changing the zone of a valid instant cannot fail
+        return isComparisonIdentity(context) ? CastPreimages.allInputs(context) : Optional.empty();
     }
 }

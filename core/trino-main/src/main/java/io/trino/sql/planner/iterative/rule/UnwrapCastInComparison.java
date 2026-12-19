@@ -47,6 +47,7 @@ import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.optimizer.IrExpressionOptimizer;
 import io.trino.sql.planner.SymbolAllocator;
+import io.trino.type.CoercionFailures;
 import io.trino.type.TypeCoercion;
 
 import java.lang.invoke.MethodHandle;
@@ -430,6 +431,11 @@ public class UnwrapCastInComparison
 
             Type sourceType = cast.expression().type();
             Type targetType = originalRight.type();
+
+            // A coercion that fails on some input decides the comparison there, so it cannot be removed
+            if (CoercionFailures.mayFail(sourceType, targetType)) {
+                return Optional.empty();
+            }
 
             if (sourceType instanceof TimestampType timestampType && targetType == DATE) {
                 return unwrapTimestampToDateCast(timestampType, operator, cast.expression(), (long) rightValue);
