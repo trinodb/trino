@@ -37,20 +37,30 @@ public final class BuildSetDigestAggregation
     @TypeParameter("T")
     public static void input(@AggregationState SetDigestState state, @SqlType("T") long value)
     {
-        if (state.getDigest() == null) {
-            state.setDigest(new SetDigest());
-        }
-        state.getDigest().add(value);
+        SetDigest digest = getOrCreateDigest(state);
+        state.addMemoryUsage(-digest.estimatedInMemorySize());
+        digest.add(value);
+        state.addMemoryUsage(digest.estimatedInMemorySize());
     }
 
     @InputFunction
     @TypeParameter("T")
     public static void input(@AggregationState SetDigestState state, @SqlType("T") Slice value)
     {
-        if (state.getDigest() == null) {
-            state.setDigest(new SetDigest());
+        SetDigest digest = getOrCreateDigest(state);
+        state.addMemoryUsage(-digest.estimatedInMemorySize());
+        digest.add(value);
+        state.addMemoryUsage(digest.estimatedInMemorySize());
+    }
+
+    private static SetDigest getOrCreateDigest(SetDigestState state)
+    {
+        SetDigest digest = state.getDigest();
+        if (digest == null) {
+            digest = new SetDigest();
+            state.setDigest(digest);
         }
-        state.getDigest().add(value);
+        return digest;
     }
 
     @CombineFunction
@@ -62,7 +72,7 @@ public final class BuildSetDigestAggregation
             state.setDigest(copy);
         }
         else {
-            state.getDigest().mergeWith(otherState.getDigest());
+            state.merge(otherState.getDigest());
         }
     }
 
