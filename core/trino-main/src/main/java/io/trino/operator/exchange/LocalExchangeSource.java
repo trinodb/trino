@@ -24,9 +24,9 @@ import jakarta.annotation.Nullable;
 
 import java.util.ArrayDeque;
 import java.util.Queue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Consumer;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
@@ -38,7 +38,7 @@ public class LocalExchangeSource
     private static final ListenableFuture<Void> NOT_BLOCKED = immediateVoidFuture();
 
     private final LocalExchangeMemoryManager memoryManager;
-    private final Consumer<LocalExchangeSource> onFinish;
+    private final Runnable onFinish;
 
     @GuardedBy("this")
     private final Queue<Page> buffer = new ArrayDeque<>();
@@ -51,8 +51,9 @@ public class LocalExchangeSource
     private SettableFuture<Void> notEmptyFuture; // null indicates no callback has been registered
 
     private volatile boolean finishing;
+    private final AtomicBoolean finishNotified = new AtomicBoolean();
 
-    public LocalExchangeSource(LocalExchangeMemoryManager memoryManager, Consumer<LocalExchangeSource> onFinish)
+    public LocalExchangeSource(LocalExchangeMemoryManager memoryManager, Runnable onFinish)
     {
         this.memoryManager = requireNonNull(memoryManager, "memoryManager is null");
         this.onFinish = requireNonNull(onFinish, "onFinish is null");
@@ -234,7 +235,7 @@ public class LocalExchangeSource
             notEmptyFuture.set(null);
         }
 
-        // this will always fire the finished event
+        // fires the finished event unless it already fired
         checkState(isFinished(), "Expected buffer to be finished");
         checkFinished();
     }
@@ -243,12 +244,9 @@ public class LocalExchangeSource
     {
         assertNotHoldsLock();
 
-        if (isFinished()) {
+        if (isFinished() && finishNotified.compareAndSet(false, true)) {
             // notify finish listener outside of lock, since it may make a callback
-            // NOTE: due the race in this method, the onFinish may be called multiple times
-            // it is expected that the implementer handles this (which is why this source
-            // is passed to the function)
-            onFinish.accept(this);
+            onFinish.run();
         }
     }
 
