@@ -82,6 +82,11 @@ support:
 * - `s3.streaming.part-size`
   - Part size for S3 streaming upload. Values between `5MB` and `256MB` are
     valid. Defaults to `32MB`.
+* - `s3.streaming.max-concurrent-uploads`
+  - Maximum number of parts each S3 output stream uploads at the same time.
+    Each part in flight holds its buffer in memory. Uploads across all streams
+    are limited to about three quarters of `s3.max-connections`. Defaults to
+    `2`.
 * - `s3.requester-pays`
   - Switch to activate billing transfer cost to the requester. Defaults to
     `false`.
