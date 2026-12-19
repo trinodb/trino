@@ -21,8 +21,10 @@ import io.airlift.slice.Slices;
 import io.trino.array.BooleanBigArray;
 import io.trino.array.DoubleBigArray;
 import io.trino.array.LongBigArray;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
 import io.trino.spi.function.AccumulatorState;
@@ -35,10 +37,12 @@ import io.trino.spi.type.Type;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
+import java.util.Optional;
 
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -237,6 +241,58 @@ public class TestStateCompiler
         assertThat(VARCHAR.getSlice(sqlRow.getRawFieldBlock(0), sqlRow.getRawIndex())).isEqualTo(VARCHAR.getSlice(expectedSqlRow.getRawFieldBlock(0), expectedSqlRow.getRawIndex()));
         assertThat(BIGINT.getLong(sqlRow.getRawFieldBlock(1), sqlRow.getRawIndex())).isEqualTo(BIGINT.getLong(expectedSqlRow.getRawFieldBlock(1), expectedSqlRow.getRawIndex()));
         assertThat(VARCHAR.getSlice(sqlRow.getRawFieldBlock(2), sqlRow.getRawIndex())).isEqualTo(VARCHAR.getSlice(expectedSqlRow.getRawFieldBlock(2), expectedSqlRow.getRawIndex()));
+    }
+
+    @Test
+    public void testCompactableGroupedStateSelection()
+    {
+        assertThat(StateCompiler.generateInOutStateFactory(BIGINT).createGroupedState())
+                .isNotInstanceOf(CompactableGroupedState.class);
+        assertThat(StateCompiler.generateInOutStateFactory(VARCHAR).createGroupedState())
+                .isInstanceOf(CompactableGroupedState.class);
+        assertThat(StateCompiler.generateInOutStateFactory(new ArrayType(BIGINT)).createGroupedState())
+                .isInstanceOf(CompactableGroupedState.class);
+        assertThat(StateCompiler.generateStateFactory(TestSimpleState.class).createGroupedState())
+                .isNotInstanceOf(CompactableGroupedState.class);
+    }
+
+    @Test
+    public void testCompactGroupedStateWithMultipleFields()
+    {
+        Map<String, Type> fieldTypes = ImmutableMap.of(
+                "Block", new ArrayType(BIGINT),
+                "SqlMap", mapType(BIGINT, VARCHAR),
+                "SqlRow", RowType.anonymousRow(VARCHAR, BIGINT, VARCHAR));
+        TestComplexState state = StateCompiler.generateStateFactory(TestComplexState.class, fieldTypes).createGroupedState();
+        CompactableGroupedState grouped = (CompactableGroupedState) state;
+        grouped.ensureCapacity(2);
+        for (int group = 0; group < 2; group++) {
+            grouped.setGroupId(group);
+            state.setSlice(Slices.allocate(3 * 1024 * 1024).slice(0, 10));
+            state.setAnotherSlice(Slices.allocate(3 * 1024 * 1024).slice(0, 20));
+            state.setLong(group);
+        }
+
+        grouped.setGroupId(0);
+        long[] values = new long[1 << 20];
+        values[1] = 7;
+        state.setBlock(new LongArrayBlock(2, Optional.empty(), values).getRegion(1, 1));
+        grouped.setGroupId(1);
+        state.setBlock(null);
+
+        LocalMemoryContext memory = newSimpleAggregatedMemoryContext().newLocalMemoryContext("test");
+        grouped.compactIfNecessary(memory);
+        assertThat(memory.getBytes()).isZero();
+        memory.close();
+
+        grouped.setGroupId(0);
+        assertThat(state.getSlice().byteArray()).hasSize(10);
+        assertThat(state.getAnotherSlice().byteArray()).hasSize(20);
+        assertThat(state.getYetAnotherSlice()).isNull();
+        assertThat(state.getBlock().getRetainedSizeInBytes()).isLessThan(1024);
+        assertThat(BIGINT.getLong(state.getBlock(), 0)).isEqualTo(7);
+        grouped.setGroupId(1);
+        assertThat(state.getLong()).isEqualTo(1);
     }
 
     @Test
