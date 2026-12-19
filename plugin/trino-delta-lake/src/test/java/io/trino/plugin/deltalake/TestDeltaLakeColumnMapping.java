@@ -93,6 +93,31 @@ public class TestDeltaLakeColumnMapping
                         " AS SELECT 1 AS a_int, CAST(row(11) AS row(x integer)) AS a_row", 1));
     }
 
+    @Test
+    public void testPartitionFilterPushdown()
+    {
+        testPartitionFilterPushdown("id");
+        testPartitionFilterPushdown("name");
+        testPartitionFilterPushdown("none");
+    }
+
+    private void testPartitionFilterPushdown(String columnMappingMode)
+    {
+        String tableName = "test_partition_filter_pushdown_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + "(id integer, part date) WITH (column_mapping_mode = '" + columnMappingMode + "', partitioned_by = ARRAY['part'])");
+        assertUpdate("INSERT INTO " + tableName + " VALUES (1, DATE '2026-01-01'), (2, DATE '2026-01-02')", 2);
+
+        assertThat(query("SELECT id FROM " + tableName + " WHERE part = DATE '2026-01-01'"))
+                .describedAs(columnMappingMode)
+                .isFullyPushedDown()
+                .matches("VALUES 1");
+
+        assertUpdate("DELETE FROM " + tableName + " WHERE part = DATE '2026-01-01'", 1);
+        assertQuery("SELECT * FROM " + tableName, "VALUES (2, DATE '2026-01-02')");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
     private void testCreateTableColumnMappingMode(Consumer<String> createTable)
             throws IOException
     {

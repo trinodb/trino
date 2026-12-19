@@ -322,7 +322,7 @@ public final class DeltaLakeSchemaSupport
         }
         return schema.stream()
                 .filter(entry -> originalPartitionColumns.contains(entry.name()))
-                .map(entry -> new DeltaLakeColumnHandle(entry.name(), entry.type(), OptionalInt.empty(), entry.physicalName(), entry.physicalColumnType(), PARTITION_KEY, Optional.empty()))
+                .map(entry -> new DeltaLakeColumnHandle(entry.name(), entry.type(), entry.fieldId(), entry.physicalName(), entry.physicalColumnType(), PARTITION_KEY, Optional.empty()))
                 .collect(toImmutableList());
     }
 
