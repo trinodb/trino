@@ -16,14 +16,21 @@ package io.trino.operator.scalar.timetz;
 import io.airlift.slice.Slice;
 import io.trino.operator.scalar.TimeField;
 import io.trino.operator.scalar.time.TimeOperators;
+import io.trino.spi.function.ConstantArgument;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
+import io.trino.spi.function.PartialEvaluation;
+import io.trino.spi.function.PartialEvaluationResult;
+import io.trino.spi.function.PartialEvaluator;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimeWithTimeZone;
 import io.trino.spi.type.StandardTypes;
 
+import java.util.Optional;
+
+import static io.trino.operator.scalar.DateTimeFunctions.partiallyEvaluateZeroDateAdd;
 import static io.trino.spi.type.DateTimeEncoding.packTimeWithTimeZone;
 import static io.trino.spi.type.DateTimeEncoding.unpackOffsetMinutes;
 import static io.trino.spi.type.DateTimeEncoding.unpackTimeNanos;
@@ -46,15 +53,20 @@ public final class DateAdd
 {
     private DateAdd() {}
 
-    @LiteralParameters({"x", "p"})
+    @LiteralParameters("p")
     @SqlType("time(p) with time zone")
     public static long add(
             @LiteralParameter("p") long precision,
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType(StandardTypes.VARCHAR) Slice unit,
             @SqlType(StandardTypes.BIGINT) long value,
             @SqlType("time(p) with time zone") long packedTime)
     {
-        long picos = add(unpackTimeNanos(packedTime) * PICOSECONDS_PER_NANOSECOND, unit, value);
+        return add(precision, TimeField.match(unit), value, packedTime);
+    }
+
+    private static long add(long precision, TimeField field, long value, long packedTime)
+    {
+        long picos = add(unpackTimeNanos(packedTime) * PICOSECONDS_PER_NANOSECOND, field, value);
 
         // smallest unit for "value" is millisecond, so we only need to round in the case below
         if (precision <= 3) {
@@ -64,26 +76,67 @@ public final class DateAdd
         return packTimeWithTimeZone(picos / PICOSECONDS_PER_NANOSECOND, unpackOffsetMinutes(packedTime));
     }
 
-    @LiteralParameters({"x", "p"})
+    @LiteralParameters("p")
     @SqlType("time(p) with time zone")
     public static LongTimeWithTimeZone add(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType(StandardTypes.VARCHAR) Slice unit,
             @SqlType(StandardTypes.BIGINT) long value,
             @SqlType("time(p) with time zone") LongTimeWithTimeZone time)
     {
-        long picos = add(time.getPicoseconds(), unit, value);
+        return add(TimeField.match(unit), value, time);
+    }
+
+    private static LongTimeWithTimeZone add(TimeField field, long value, LongTimeWithTimeZone time)
+    {
+        long picos = add(time.getPicoseconds(), field, value);
 
         return new LongTimeWithTimeZone(picos, time.getOffsetMinutes());
     }
 
-    private static long add(long picos, Slice unit, long value)
+    private static long add(long picos, TimeField field, long value)
     {
-        long delta = switch (TimeField.match(unit)) {
+        long delta = switch (field) {
             case MILLISECOND -> (value % MILLISECONDS_PER_DAY) * PICOSECONDS_PER_MILLISECOND;
             case SECOND -> (value % SECONDS_PER_DAY) * PICOSECONDS_PER_SECOND;
             case MINUTE -> (value % MINUTES_PER_DAY) * PICOSECONDS_PER_MINUTE;
             case HOUR -> (value % HOURS_PER_DAY) * PICOSECONDS_PER_HOUR;
         };
         return TimeOperators.add(picos, delta);
+    }
+
+    @PartialEvaluation(neverFails = true)
+    public record ConstantUnit(TimeField field)
+    {
+        public ConstantUnit(@ConstantArgument(0) Slice unit)
+        {
+            this(TimeField.match(unit));
+        }
+
+        @PartialEvaluator
+        public static Optional<PartialEvaluationResult.Identity> partiallyEvaluate(
+                @ConstantArgument(0) Slice unit,
+                @ConstantArgument(1) long value)
+        {
+            return partiallyEvaluateZeroDateAdd(unit, value, TimeField::isValidUnit);
+        }
+
+        @LiteralParameters("p")
+        @SqlType("time(p) with time zone")
+        public long add(
+                @LiteralParameter("p") long precision,
+                @SqlType(StandardTypes.BIGINT) long value,
+                @SqlType("time(p) with time zone") long packedTime)
+        {
+            return DateAdd.add(precision, field, value, packedTime);
+        }
+
+        @LiteralParameters("p")
+        @SqlType("time(p) with time zone")
+        public LongTimeWithTimeZone add(
+                @SqlType(StandardTypes.BIGINT) long value,
+                @SqlType("time(p) with time zone") LongTimeWithTimeZone time)
+        {
+            return DateAdd.add(field, value, time);
+        }
     }
 }

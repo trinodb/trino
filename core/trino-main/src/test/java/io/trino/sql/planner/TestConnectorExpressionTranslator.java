@@ -92,6 +92,7 @@ import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.CharType.createCharType;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
@@ -145,6 +146,7 @@ public class TestConnectorExpressionTranslator
             .put(new Symbol(ROW_TYPE, "row_symbol_1"), ROW_TYPE)
             .put(new Symbol(VARCHAR_TYPE, "varchar_symbol_1"), VARCHAR_TYPE)
             .put(new Symbol(createCharType(5), "char_symbol_1"), createCharType(5))
+            .put(new Symbol(DATE, "date_symbol_1"), DATE)
             .put(new Symbol(BOOLEAN, "boolean_symbol_1"), BOOLEAN)
             .buildOrThrow();
 
@@ -673,6 +675,39 @@ public class TestConnectorExpressionTranslator
 
                     assertTranslationToConnectorExpression(transactionSession, input, translated);
                     assertTranslationFromConnectorExpression(transactionSession, translated, translatedBack);
+                });
+    }
+
+    @Test
+    public void testTranslateBoundedVarcharToUnboundedVarchar()
+    {
+        TransactionManager transactionManager = new TestingTransactionManager();
+        Metadata metadata = TestingMetadataManager.builder().withTransactionManager(transactionManager).build();
+        transaction(transactionManager, metadata, new AllowAllAccessControl())
+                .readOnly()
+                .execute(TEST_SESSION, transactionSession -> {
+                    io.trino.spi.expression.Call boundedDateTrunc = new io.trino.spi.expression.Call(
+                            DATE,
+                            new FunctionName("date_trunc"),
+                            List.of(
+                                    new io.trino.spi.expression.Constant(utf8Slice("month"), createVarcharType(5)),
+                                    new Variable("date_symbol_1", DATE)));
+                    Call expectedDateTrunc = BuiltinFunctionCallBuilder.resolve(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(transactionSession))
+                            .setName("date_trunc")
+                            .addArgument(VARCHAR_TYPE, new Cast(new Constant(createVarcharType(5), utf8Slice("month")), VARCHAR_TYPE, Cast.Kind.REINTERPRET))
+                            .addArgument(DATE, new Reference(DATE, "date_symbol_1"))
+                            .build();
+                    assertTranslationFromConnectorExpression(transactionSession, boundedDateTrunc, expectedDateTrunc);
+
+                    io.trino.spi.expression.Call boundedSoundex = new io.trino.spi.expression.Call(
+                            createVarcharType(4),
+                            new FunctionName("soundex"),
+                            List.of(new io.trino.spi.expression.Constant(utf8Slice("Robert"), createVarcharType(6))));
+                    Call expectedSoundex = BuiltinFunctionCallBuilder.resolve(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(transactionSession))
+                            .setName("soundex")
+                            .addArgument(VARCHAR_TYPE, new Cast(new Constant(createVarcharType(6), utf8Slice("Robert")), VARCHAR_TYPE, Cast.Kind.REINTERPRET))
+                            .build();
+                    assertTranslationFromConnectorExpression(transactionSession, boundedSoundex, expectedSoundex);
                 });
     }
 

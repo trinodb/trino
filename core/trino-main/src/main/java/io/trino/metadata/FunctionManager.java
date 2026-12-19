@@ -142,6 +142,23 @@ public class FunctionManager
         }
     }
 
+    ScalarFunctionImplementation getOriginalScalarFunctionImplementation(ResolvedFunction resolvedFunction, InvocationConvention invocationConvention)
+    {
+        if (resolvedFunction.partialApplication().isEmpty()) {
+            return getScalarFunctionImplementation(resolvedFunction, invocationConvention);
+        }
+        try {
+            return uncheckedCacheGet(
+                    specializedScalarCache,
+                    FunctionKey.forOriginal(resolvedFunction, invocationConvention),
+                    () -> getOriginalScalarFunctionImplementationInternal(resolvedFunction, invocationConvention));
+        }
+        catch (UncheckedExecutionException e) {
+            throwIfInstanceOf(e.getCause(), TrinoException.class);
+            throw new RuntimeException(e.getCause());
+        }
+    }
+
     public boolean supportsPartialEvaluation(ResolvedFunction resolvedFunction)
     {
         return !isTrinoSqlLanguageFunction(resolvedFunction.functionId())
@@ -298,6 +315,18 @@ public class FunctionManager
         if (ASSERTIONS_ENABLED && resolvedFunction.neverFails()) {
             scalarFunctionImplementation = reportIfNeverFailsViolated(resolvedFunction, scalarFunctionImplementation);
         }
+        return scalarFunctionImplementation;
+    }
+
+    private ScalarFunctionImplementation getOriginalScalarFunctionImplementationInternal(ResolvedFunction resolvedFunction, InvocationConvention invocationConvention)
+    {
+        BoundSignature originalSignature = resolvedFunction.originalSignature();
+        ScalarFunctionImplementation scalarFunctionImplementation = getFunctionProvider(resolvedFunction).getScalarFunctionImplementation(
+                resolvedFunction.functionId(),
+                originalSignature,
+                getFunctionDependencies(resolvedFunction),
+                invocationConvention);
+        verifyMethodHandleSignature(originalSignature, scalarFunctionImplementation, invocationConvention, false);
         return scalarFunctionImplementation;
     }
 
@@ -654,6 +683,19 @@ public class FunctionManager
                     resolvedFunction.originalSignature(),
                     boundPositions,
                     resolvedFunction.neverFails(),
+                    resolvedFunction.typeDependencies(),
+                    resolvedFunction.functionDependencies(),
+                    requireNonNull(invocationConvention, "invocationConvention is null"));
+        }
+
+        private static FunctionKey forOriginal(ResolvedFunction resolvedFunction, InvocationConvention invocationConvention)
+        {
+            return new FunctionKey(
+                    resolvedFunction.catalogHandle(),
+                    resolvedFunction.functionId(),
+                    resolvedFunction.originalSignature(),
+                    Set.of(),
+                    false,
                     resolvedFunction.typeDependencies(),
                     resolvedFunction.functionDependencies(),
                     requireNonNull(invocationConvention, "invocationConvention is null"));

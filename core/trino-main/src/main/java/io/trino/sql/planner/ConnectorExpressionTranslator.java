@@ -432,13 +432,14 @@ public final class ConnectorExpressionTranslator
                     return Optional.empty();
                 }
                 Expression expression = translated.get();
-                if ((formalType == JONI_REGEXP || formalType instanceof Re2JRegexpType || formalType instanceof JsonPathType)
-                        && argumentType instanceof VarcharType) {
-                    // These types are not used in connector expressions, so require special handling when translating back to expressions.
+                if ((formalType == JONI_REGEXP || formalType instanceof Re2JRegexpType || formalType instanceof JsonPathType || formalType.equals(VARCHAR))
+                        && argumentType instanceof VarcharType
+                        && !argumentType.equals(formalType)) {
+                    // Engine-only types are not exposed in connector expressions, and bounded varchar arguments widen cleanly to unbounded varchar.
                     expression = cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), expression, formalType);
                 }
                 else if (!argumentType.equals(formalType)) {
-                    // There are no implicit coercions in connector expressions except for engine types that are not exposed in connector expressions.
+                    // Connector expressions have no implicit coercions beyond the conversions handled above.
                     throw new IllegalArgumentException("Unexpected type %s for argument %s of type %s of %s".formatted(argumentType, formalType, i, functionName));
                 }
                 builder.addArgument(expression);
