@@ -367,4 +367,70 @@ public class TestExpressions
                 """))
                 .matches("VALUES (true, true, true, true, true, true)");
     }
+
+    @Test
+    public void testIsNullDecompositionPreservesFailureSemantics()
+    {
+        // COALESCE short-circuits on non-null first operand and must not fail on the second
+        assertThat(assertions.query("SELECT a FROM (VALUES (1, 0)) t(a, x) WHERE coalesce(a, 1 / x) IS NULL"))
+                .returnsEmptyResult();
+
+        // COALESCE with failing first operand and non-null fallback must still fail
+        assertThat(assertions.query("SELECT coalesce(1 / x, 1) IS NULL FROM (VALUES 0) t(x)"))
+                .failure().hasMessage("Division by zero");
+
+        // BIGINT MIN_VALUE / -1 overflows and must not be stripped or hoisted out of COALESCE or strict calls
+        assertThat(assertions.query("SELECT (IF(rand() >= 0, BIGINT '-9223372036854775808', NULL) / -1) IS NULL"))
+                .failure().hasMessageContaining("bigint division overflow");
+
+        assertThat(assertions.query(
+                """
+                SELECT *
+                FROM (SELECT k, IF(rand() >= 0, BIGINT '1', NULL) a FROM (VALUES 1) t(k)) l
+                JOIN (SELECT k, IF(rand() >= 0, BIGINT '-9223372036854775808', NULL) b FROM (VALUES 1) t(k)) r ON l.k = r.k
+                WHERE coalesce(l.a, r.b / -1) IS NULL
+                """))
+                .returnsEmptyResult();
+
+        assertThat(assertions.query(
+                """
+                SELECT *
+                FROM (SELECT k, IF(rand() >= 0, BIGINT '1', NULL) a FROM (VALUES 1) t(k)) l
+                JOIN (SELECT k, IF(rand() >= 0, JSON '{"a":1}', NULL) j FROM (VALUES 1) t(k)) r ON l.k = r.k
+                WHERE coalesce(CAST(l.a AS varchar), CAST(r.j AS varchar)) IS NULL
+                """))
+                .returnsEmptyResult();
+
+        assertThat(assertions.query(
+                """
+                SELECT bitwise_and(a, b / -1) IS NULL
+                FROM (VALUES
+                    (CAST(NULL AS bigint), BIGINT '-9223372036854775808'),
+                    (BIGINT '1', BIGINT '2')) t(a, b)
+                """))
+                .matches("VALUES true, false");
+    }
+
+    @Test
+    public void testDistributeIsNullOverCaseAndMatch()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT
+                    (CASE WHEN x = 1 THEN 'a' WHEN x = 2 THEN NULL ELSE 'b' END) IS NULL,
+                    (CASE x WHEN 1 THEN 'a' WHEN 2 THEN NULL ELSE 'b' END) IS NULL
+                FROM (VALUES 1, 2, 3, CAST(NULL AS integer)) t(x)
+                """))
+                .matches("VALUES (false, false), (true, true), (false, false), (false, false)");
+
+        // Unselected failing branch must not be evaluated
+        assertThat(assertions.query(
+                """
+                SELECT
+                    (CASE WHEN x = 0 THEN NULL ELSE 1 / x END) IS NULL,
+                    (CASE x WHEN 0 THEN NULL ELSE 1 / x END) IS NULL
+                FROM (VALUES 0, 1) t(x)
+                """))
+                .matches("VALUES (true, true), (false, false)");
+    }
 }

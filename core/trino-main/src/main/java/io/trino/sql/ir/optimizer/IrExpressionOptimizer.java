@@ -37,6 +37,8 @@ import io.trino.sql.ir.Row;
 import io.trino.sql.ir.WhenClause;
 import io.trino.sql.ir.optimizer.rule.DistributeComparisonOverCase;
 import io.trino.sql.ir.optimizer.rule.DistributeComparisonOverMatch;
+import io.trino.sql.ir.optimizer.rule.DistributeIsNullOverCase;
+import io.trino.sql.ir.optimizer.rule.DistributeIsNullOverMatch;
 import io.trino.sql.ir.optimizer.rule.EvaluateArray;
 import io.trino.sql.ir.optimizer.rule.EvaluateBind;
 import io.trino.sql.ir.optimizer.rule.EvaluateCall;
@@ -139,6 +141,8 @@ public class IrExpressionOptimizer
                 new RemoveRedundantLogicalTerms(),
                 new DistributeComparisonOverMatch(context),
                 new DistributeComparisonOverCase(context),
+                new DistributeIsNullOverMatch(),
+                new DistributeIsNullOverCase(),
                 new SimplifyRedundantCase(context),
                 new ExtractCommonConjunctFromCase(context),
                 new SpecializeCastWithJsonParse(context),
