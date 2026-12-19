@@ -13,7 +13,6 @@
  */
 package io.trino.filesystem.s3;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import io.airlift.units.DataSize;
 import io.trino.filesystem.DataStreamProvider;
@@ -45,13 +44,20 @@ import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
-import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.base.Verify.verify;
+import static com.google.common.util.concurrent.Uninterruptibles.getUninterruptibly;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.filesystem.s3.S3FileSystemConfig.ObjectCannedAcl.getCannedAcl;
 import static io.trino.filesystem.s3.S3FileSystemConfig.S3ChecksumAlgorithm.toChecksumAlgorithm;
@@ -60,12 +66,12 @@ import static io.trino.filesystem.s3.S3FileSystemConfig.StorageClassType.toStora
 import static io.trino.filesystem.s3.S3SseCUtils.encoded;
 import static io.trino.filesystem.s3.S3SseCUtils.md5Checksum;
 import static io.trino.filesystem.s3.S3SseRequestConfigurator.setEncryptionSettings;
+import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static java.lang.Math.toIntExact;
 import static java.net.HttpURLConnection.HTTP_PRECON_FAILED;
 import static java.util.Objects.checkFromIndexSize;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
-import static java.util.concurrent.CompletableFuture.supplyAsync;
 import static software.amazon.awssdk.core.internal.util.Mimetype.MIMETYPE_OCTET_STREAM;
 
 final class S3OutputStream
@@ -74,33 +80,37 @@ final class S3OutputStream
     private static final int INITIAL_BUFFER_SIZE = toIntExact(DataSize.of(1, MEGABYTE).toBytes());
     private static final int MAXIMUM_BUFFER_SIZE = toIntExact(DataSize.of(8, MEGABYTE).toBytes());
 
-    private final List<CompletedPart> parts = new ArrayList<>();
+    private final List<CompletedPart> completedParts = new ArrayList<>();
+    private final List<InFlightUpload> inFlightUploads = new ArrayList<>();
     private final LocalMemoryContext memoryContext;
     private final Executor uploadExecutor;
     private final S3Client client;
     private final S3Location location;
     private final S3Context context;
     private final int partSize;
+    private final int maxConcurrentUploads;
     private final RequestPayer requestPayer;
     private final StorageClass storageClass;
     private final ObjectCannedACL cannedAcl;
     private final ChecksumAlgorithm checksumAlgorithm;
     private final Optional<EncryptionKey> key;
-    @Nullable // is null on last upload request
+    private final AtomicBoolean abortRequested = new AtomicBoolean();
+    private final Object uploadIdLock = new Object();
+
+    @Nullable // is null on last upload request or after close/abort
     private LinkedBuffer buffer;
-    private int inFlightBytes;
+    private long inFlightBytes;
 
     private int currentPartNumber;
 
     private boolean closed;
     private boolean failed;
-    private boolean multipartUploadStarted;
-    private Future<CompletedPart> inProgressUploadFuture;
-
-    // Mutated by background thread which does the multipart upload.
-    // Read by both main thread and background thread.
-    // Visibility is ensured by calling get() on inProgressUploadFuture.
-    private Optional<String> uploadId = Optional.empty();
+    private boolean multipartUploadAbortCompleted;
+    // Written under uploadIdLock by the first part task to run
+    @Nullable
+    private volatile String uploadId;
+    @Nullable
+    private Throwable createMultipartFailure;
 
     public S3OutputStream(AggregatedMemoryContext memoryContext, Executor uploadExecutor, S3Client client, S3Context context, S3Location location, Optional<EncryptionKey> key)
     {
@@ -110,6 +120,7 @@ final class S3OutputStream
         this.location = requireNonNull(location, "location is null");
         this.context = requireNonNull(context, "context is null");
         this.partSize = context.partSize();
+        this.maxConcurrentUploads = context.maxConcurrentUploads();
         this.requestPayer = context.requestPayer();
         this.storageClass = toStorageClass(context.storageClass());
         this.cannedAcl = getCannedAcl(context.cannedAcl());
@@ -125,9 +136,11 @@ final class S3OutputStream
             throws IOException
     {
         ensureOpen();
+        if (buffer.size() >= partSize) {
+            flushBuffer(false);
+        }
         buffer.write(b);
         updateMemory();
-        flushBuffer(false);
     }
 
     @Override
@@ -146,8 +159,10 @@ final class S3OutputStream
                 updateMemory();
                 break;
             }
-            buffer.write(bytes, offset, capacity);
-            updateMemory();
+            if (capacity > 0) {
+                buffer.write(bytes, offset, capacity);
+                updateMemory();
+            }
             flushBuffer(false);
             offset += capacity;
             length -= capacity;
@@ -159,7 +174,18 @@ final class S3OutputStream
             throws IOException
     {
         ensureOpen();
-        flushBuffer(false);
+        if (buffer.size() >= partSize) {
+            flushBuffer(false);
+            return;
+        }
+        try {
+            drainUploads(false);
+        }
+        catch (Throwable e) {
+            failed = true;
+            abortInFlightAndUploadSuppressed(e);
+            throw e;
+        }
     }
 
     @Override
@@ -172,45 +198,53 @@ final class S3OutputStream
         closed = true;
 
         if (failed) {
+            buffer = null;
             try {
+                cancelInFlightUploads();
                 abortUpload();
                 return;
             }
             catch (SdkException e) {
                 throw new IOException(e);
             }
+            finally {
+                memoryContext.close();
+            }
         }
 
         try {
             flushBuffer(true);
-            waitForPreviousUploadFinish();
+            drainUploads(true);
         }
-        catch (IOException | RuntimeException e) {
-            abortUploadSuppressed(e);
+        catch (Throwable e) {
+            failed = true;
+            abortInFlightAndUploadSuppressed(e);
             throw e;
         }
         finally {
+            buffer = null;
             memoryContext.close();
         }
 
         try {
-            uploadId.ifPresent(this::finishUpload);
+            String id = uploadId;
+            if (id != null) {
+                finishUpload(id);
+            }
         }
         catch (SdkException e) {
-            abortUploadSuppressed(e);
+            failed = true;
+            closeAllSuppress(e, this::abortUpload);
             // when `location` already exists, the operation will fail with `412 Precondition Failed`
             if (e instanceof S3Exception s3Exception && s3Exception.statusCode() == HTTP_PRECON_FAILED) {
                 throw new FileAlreadyExistsException(location.toString());
             }
             throw new IOException(e);
         }
-        catch (RuntimeException e) {
-            abortUploadSuppressed(e);
+        catch (Throwable e) {
+            failed = true;
+            closeAllSuppress(e, this::abortUpload);
             throw e;
-        }
-        finally {
-            buffer = null;
-            memoryContext.close();
         }
     }
 
@@ -218,7 +252,7 @@ final class S3OutputStream
     public void abort()
             throws IOException
     {
-        if (closed) {
+        if (closed && (!failed || multipartUploadAbortCompleted)) {
             return;
         }
         closed = true;
@@ -226,11 +260,7 @@ final class S3OutputStream
 
         // parts are not visible until the upload completes, so aborting the upload discards them
         try {
-            waitForPreviousUploadFinish();
-        }
-        catch (IOException e) {
-            abortUploadSuppressed(e);
-            throw e;
+            cancelInFlightUploads();
         }
         finally {
             memoryContext.close();
@@ -240,6 +270,7 @@ final class S3OutputStream
             abortUpload();
         }
         catch (SdkException e) {
+            failed = true;
             throw new IOException(e);
         }
     }
@@ -250,14 +281,16 @@ final class S3OutputStream
         if (closed) {
             throw new IOException("Output stream closed: " + location);
         }
+        if (failed) {
+            throw new IOException("Output stream failed: " + location);
+        }
     }
 
     private void flushBuffer(boolean finished)
             throws IOException
     {
-        DataStreamProvider dataStreamProvider = buffer;
         // skip multipart upload if there would only be one part
-        if (finished && !multipartUploadStarted) {
+        if (finished && currentPartNumber == 0) {
             try {
                 putObject(
                         client,
@@ -265,7 +298,7 @@ final class S3OutputStream
                         location,
                         key,
                         false,
-                        dataStreamProvider);
+                        buffer);
                 buffer = null;
                 updateMemory();
                 return;
@@ -279,76 +312,230 @@ final class S3OutputStream
         // the multipart upload API only allows the last part to be smaller than 5MB
         if ((buffer.size() >= partSize) || (finished && (buffer.size() > 0))) {
             try {
-                waitForPreviousUploadFinish();
-            }
-            catch (IOException e) {
-                failed = true;
-                abortUploadSuppressed(e);
-                throw e;
-            }
+                waitForAvailableSlot();
 
-            multipartUploadStarted = true;
-            inProgressUploadFuture = supplyAsync(() -> uploadPage(dataStreamProvider), uploadExecutor);
-            inFlightBytes = buffer.allocated();
-            buffer = finished ? null : buffer.startNextPart();
-            updateMemory();
+                int partNumber = ++currentPartNumber;
+                LinkedBuffer partBuffer = buffer;
+                int partAllocated = partBuffer.allocated();
+                LinkedBuffer nextBuffer = finished ? null : partBuffer.startNextPart();
+                InFlightUpload upload = new InFlightUpload(partBuffer);
+
+                // InFlightUpload owns partBuffer so abort() can drop it before a queued task runs.
+                uploadExecutor.execute(() -> {
+                    if (abortRequested.get()) {
+                        upload.claimForCancel();
+                        return;
+                    }
+                    LinkedBuffer claimedBuffer = upload.claimForUpload();
+                    if (claimedBuffer == null) {
+                        return;
+                    }
+                    try {
+                        String id = getOrCreateUploadId();
+                        if (abortRequested.get()) {
+                            throw new CancellationException("Upload aborted");
+                        }
+                        upload.future().complete(uploadPart(id, partNumber, claimedBuffer));
+                    }
+                    catch (Throwable t) {
+                        upload.future().completeExceptionally(t);
+                    }
+                });
+
+                buffer = nextBuffer;
+                inFlightBytes += partAllocated;
+                inFlightUploads.add(upload);
+                updateMemory();
+            }
+            catch (Throwable t) {
+                failed = true;
+                abortInFlightAndUploadSuppressed(t);
+                throw t;
+            }
         }
     }
 
-    @VisibleForTesting
-    void waitForPreviousUploadFinish()
+    private void waitForAvailableSlot()
             throws IOException
     {
-        if (inProgressUploadFuture == null) {
-            return;
-        }
-
-        try {
-            inProgressUploadFuture.get();
-        }
-        catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new InterruptedIOException();
-        }
-        catch (ExecutionException e) {
-            throw new IOException("Streaming upload failed", e);
-        }
-        finally {
-            inFlightBytes = 0;
+        drainUploads(false);
+        while (inFlightUploads.size() >= maxConcurrentUploads) {
+            CompletableFuture<?>[] futures = inFlightUploads.stream()
+                    .map(InFlightUpload::future)
+                    .toArray(CompletableFuture[]::new);
+            try {
+                CompletableFuture.anyOf(futures).get();
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException();
+            }
+            catch (ExecutionException | CancellationException _) {
+                // Handled uniformly when draining completed uploads below
+            }
+            drainUploads(false);
         }
     }
 
-    private CompletedPart uploadPage(DataStreamProvider dataStreamProvider)
+    private void drainUploads(boolean waitForAll)
+            throws IOException
     {
-        if (uploadId.isEmpty()) {
-            CreateMultipartUploadRequest request = CreateMultipartUploadRequest.builder()
-                    .overrideConfiguration(context::applyCredentialProviderOverride)
-                    .acl(cannedAcl)
-                    .requestPayer(requestPayer)
-                    .bucket(location.bucket())
-                    .key(location.key())
-                    .storageClass(storageClass)
-                    .checksumAlgorithm(checksumAlgorithm)
-                    .applyMutation(builder ->
-                            key.ifPresentOrElse(
-                                    encryption -> builder.sseCustomerKey(encoded(encryption))
-                                            .sseCustomerAlgorithm(encryption.algorithm())
-                                            .sseCustomerKeyMD5(md5Checksum(encryption)),
-                                    () -> setEncryptionSettings(builder, context.s3SseContext())))
-                    .build();
-
-            uploadId = Optional.of(client.createMultipartUpload(request).uploadId());
+        IOException failure = null;
+        boolean failureIsCancellation = false;
+        boolean interrupted = false;
+        Iterator<InFlightUpload> iterator = inFlightUploads.iterator();
+        while (iterator.hasNext()) {
+            InFlightUpload upload = iterator.next();
+            if (!waitForAll && !upload.future().isDone()) {
+                continue;
+            }
+            iterator.remove();
+            try {
+                if (interrupted) {
+                    cancelOrAwait(upload);
+                    continue;
+                }
+                if (failure != null && upload.claimForCancel()) {
+                    continue;
+                }
+                try {
+                    completedParts.add(upload.future().get());
+                }
+                catch (InterruptedException e) {
+                    interrupted = true;
+                    abortRequested.set(true);
+                    failure = combineFailure(failure, new InterruptedIOException());
+                    failureIsCancellation = false;
+                    cancelOrAwait(upload);
+                }
+                catch (ExecutionException e) {
+                    abortRequested.set(true);
+                    if (e.getCause() instanceof CancellationException) {
+                        if (failure == null) {
+                            failure = new IOException("Streaming upload cancelled: " + location, e);
+                            failureIsCancellation = true;
+                        }
+                    }
+                    else {
+                        IOException uploadFailure = new IOException("Streaming upload failed: " + location, e);
+                        if (failureIsCancellation) {
+                            failure = uploadFailure;
+                            failureIsCancellation = false;
+                        }
+                        else {
+                            failure = combineFailure(failure, uploadFailure);
+                        }
+                    }
+                }
+                catch (CancellationException e) {
+                    abortRequested.set(true);
+                    if (failure == null) {
+                        failure = new IOException("Streaming upload cancelled: " + location, e);
+                        failureIsCancellation = true;
+                    }
+                }
+            }
+            finally {
+                inFlightBytes -= upload.allocatedBytes();
+                updateMemory();
+            }
         }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        if (failure != null) {
+            throw failure;
+        }
+    }
 
-        currentPartNumber++;
+    private void cancelInFlightUploads()
+    {
+        abortRequested.set(true);
+        for (InFlightUpload upload : inFlightUploads) {
+            cancelOrAwait(upload);
+        }
+        inFlightUploads.clear();
+        inFlightBytes = 0;
+    }
+
+    private static void cancelOrAwait(InFlightUpload upload)
+    {
+        if (!upload.claimForCancel()) {
+            awaitIgnoringFailure(upload.future());
+        }
+    }
+
+    private static void awaitIgnoringFailure(CompletableFuture<?> future)
+    {
+        try {
+            getUninterruptibly(future);
+        }
+        catch (ExecutionException | CancellationException _) {
+            // Failure is discarded during abort or after an interrupt
+        }
+    }
+
+    private String getOrCreateUploadId()
+    {
+        String id = uploadId;
+        if (id != null) {
+            return id;
+        }
+        synchronized (uploadIdLock) {
+            id = uploadId;
+            if (id != null) {
+                return id;
+            }
+            if (createMultipartFailure != null) {
+                throwIfUnchecked(createMultipartFailure);
+                throw new RuntimeException(createMultipartFailure);
+            }
+            if (abortRequested.get()) {
+                throw new CancellationException("Upload aborted");
+            }
+            try {
+                id = createMultipartUpload();
+                uploadId = id;
+                return id;
+            }
+            catch (Throwable t) {
+                createMultipartFailure = t;
+                throw t;
+            }
+        }
+    }
+
+    private String createMultipartUpload()
+    {
+        CreateMultipartUploadRequest request = CreateMultipartUploadRequest.builder()
+                .overrideConfiguration(context::applyCredentialProviderOverride)
+                .acl(cannedAcl)
+                .requestPayer(requestPayer)
+                .bucket(location.bucket())
+                .key(location.key())
+                .storageClass(storageClass)
+                .checksumAlgorithm(checksumAlgorithm)
+                .applyMutation(builder ->
+                        key.ifPresentOrElse(
+                                encryption -> builder.sseCustomerKey(encoded(encryption))
+                                        .sseCustomerAlgorithm(encryption.algorithm())
+                                        .sseCustomerKeyMD5(md5Checksum(encryption)),
+                                () -> setEncryptionSettings(builder, context.s3SseContext())))
+                .build();
+
+        return client.createMultipartUpload(request).uploadId();
+    }
+
+    private CompletedPart uploadPart(String uploadId, int partNumber, DataStreamProvider dataStreamProvider)
+    {
         UploadPartRequest request = UploadPartRequest.builder()
                 .overrideConfiguration(context::applyCredentialProviderOverride)
                 .requestPayer(requestPayer)
                 .bucket(location.bucket())
                 .key(location.key())
                 .contentLength((long) dataStreamProvider.size())
-                .uploadId(uploadId.get())
-                .partNumber(currentPartNumber)
+                .uploadId(uploadId)
+                .partNumber(partNumber)
                 .checksumAlgorithm(checksumAlgorithm)
                 .applyMutation(builder ->
                         key.ifPresentOrElse(
@@ -361,7 +548,7 @@ final class S3OutputStream
         UploadPartResponse response = client.uploadPart(request, RequestBody.fromContentProvider(dataStreamProvider::takeInputStream, dataStreamProvider.size(), MIMETYPE_OCTET_STREAM));
 
         CompletedPart.Builder partBuilder = CompletedPart.builder()
-                .partNumber(currentPartNumber)
+                .partNumber(partNumber)
                 .eTag(response.eTag());
         // completing an upload created with a checksum algorithm requires the checksum of each part
         switch (context.checksumAlgorithm()) {
@@ -371,21 +558,21 @@ final class S3OutputStream
             case SHA1 -> partBuilder.checksumSHA1(response.checksumSHA1());
             case SHA256 -> partBuilder.checksumSHA256(response.checksumSHA256());
         }
-        CompletedPart part = partBuilder.build();
-
-        parts.add(part);
-        return part;
+        return partBuilder.build();
     }
 
     private void finishUpload(String uploadId)
     {
+        completedParts.sort(Comparator.comparingInt(CompletedPart::partNumber));
+        verify(completedParts.size() == currentPartNumber, "Expected %s completed parts, got %s", currentPartNumber, completedParts.size());
+
         CompleteMultipartUploadRequest request = CompleteMultipartUploadRequest.builder()
                 .overrideConfiguration(context::applyCredentialProviderOverride)
                 .requestPayer(requestPayer)
                 .bucket(location.bucket())
                 .key(location.key())
                 .uploadId(uploadId)
-                .multipartUpload(x -> x.parts(parts))
+                .multipartUpload(x -> x.parts(completedParts))
                 .applyMutation(builder -> key.ifPresentOrElse(
                         encryption -> builder.sseCustomerKey(encoded(encryption))
                                 .sseCustomerAlgorithm(encryption.algorithm())
@@ -398,32 +585,48 @@ final class S3OutputStream
 
     private void abortUpload()
     {
-        uploadId.map(id -> AbortMultipartUploadRequest.builder()
-                        .overrideConfiguration(context::applyCredentialProviderOverride)
-                        .requestPayer(requestPayer)
-                        .bucket(location.bucket())
-                        .key(location.key())
-                        .uploadId(id)
-                        .build())
-                .ifPresent(client::abortMultipartUpload);
-    }
-
-    @SuppressWarnings("ObjectEquality")
-    private void abortUploadSuppressed(Throwable throwable)
-    {
-        try {
-            abortUpload();
+        if (multipartUploadAbortCompleted) {
+            return;
         }
-        catch (Throwable t) {
-            if (throwable != t) {
-                throwable.addSuppressed(t);
+        String id = uploadId;
+        if (id == null) {
+            return;
+        }
+        try {
+            client.abortMultipartUpload(AbortMultipartUploadRequest.builder()
+                    .overrideConfiguration(context::applyCredentialProviderOverride)
+                    .requestPayer(requestPayer)
+                    .bucket(location.bucket())
+                    .key(location.key())
+                    .uploadId(id)
+                    .build());
+        }
+        catch (S3Exception e) {
+            if (e.awsErrorDetails() == null || !"NoSuchUpload".equals(e.awsErrorDetails().errorCode())) {
+                throw e;
             }
         }
+        multipartUploadAbortCompleted = true;
+    }
+
+    private void abortInFlightAndUploadSuppressed(Throwable throwable)
+    {
+        cancelInFlightUploads();
+        closeAllSuppress(throwable, this::abortUpload);
     }
 
     private void updateMemory()
     {
         memoryContext.setBytes((buffer == null ? 0 : buffer.allocated()) + inFlightBytes);
+    }
+
+    private static IOException combineFailure(@Nullable IOException existing, IOException next)
+    {
+        if (existing == null) {
+            return next;
+        }
+        existing.addSuppressed(next);
+        return existing;
     }
 
     static void putObject(
@@ -476,6 +679,44 @@ final class S3OutputStream
                 throw new FileAlreadyExistsException(location.toString());
             }
             throw new IOException("Put failed for bucket [%s] key [%s]: %s".formatted(location.bucket(), location.key(), putObjectException), putObjectException);
+        }
+    }
+
+    private static final class InFlightUpload
+    {
+        private final CompletableFuture<CompletedPart> future = new CompletableFuture<>();
+        private final AtomicReference<LinkedBuffer> pendingBuffer;
+        private final int allocatedBytes;
+
+        private InFlightUpload(LinkedBuffer buffer)
+        {
+            this.pendingBuffer = new AtomicReference<>(requireNonNull(buffer, "buffer is null"));
+            this.allocatedBytes = buffer.allocated();
+        }
+
+        @Nullable
+        LinkedBuffer claimForUpload()
+        {
+            return pendingBuffer.getAndSet(null);
+        }
+
+        boolean claimForCancel()
+        {
+            if (pendingBuffer.getAndSet(null) == null) {
+                return false;
+            }
+            future.cancel(false);
+            return true;
+        }
+
+        CompletableFuture<CompletedPart> future()
+        {
+            return future;
+        }
+
+        int allocatedBytes()
+        {
+            return allocatedBytes;
         }
     }
 

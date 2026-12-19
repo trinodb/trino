@@ -106,10 +106,6 @@ public class TestS3FileSystemS3Mock
 
     @Test
     @Override
-    public void testOutputStreamAbort()
-    {
-        // this is S3Mock bug, aborting a multipart upload removes the existing object with the same key
-        assertThatThrownBy(super::testOutputStreamAbort)
-                .hasMessageContaining("FileNotFoundException: s3://test-bucket/outputStreamAbort/");
-    }
+    @Disabled("S3Mock bug deletes existing objects on AbortMultipartUpload; cancelling a queued first part before createMultipartUpload makes triggering it timing-dependent")
+    public void testOutputStreamAbort() {}
 }
