@@ -85,6 +85,7 @@ import org.apache.iceberg.metrics.InMemoryMetricsReporter;
 import org.apache.iceberg.metrics.ScanMetricsResult;
 import org.apache.iceberg.metrics.ScanReport;
 import org.apache.iceberg.types.Type;
+import org.apache.iceberg.types.Type.TypeID;
 import org.apache.iceberg.types.Types.NestedField;
 
 import java.io.IOException;
@@ -531,7 +532,8 @@ public class IcebergSplitSource
         }
 
         PartitionSpec partitionSpec = getFileScanPartitionSpec(fileScanTask, specsById);
-        if (!partitionFieldPredicate.isAll() && !partitionFieldPredicate.matches(partitionSpec, fileScanTask.partition())) {
+        StructLike partition = promotePartitionValues(fileScanTask.partition(), partitionSpec);
+        if (!partitionFieldPredicate.isAll() && !partitionFieldPredicate.matches(partitionSpec, partition)) {
             return true;
         }
         Domain fullPathDomain = dynamicFilterContext.fullPathDomain();
@@ -547,7 +549,7 @@ public class IcebergSplitSource
         }
 
         Schema fileSchema = fileScanTask.schema();
-        Map<Integer, Optional<String>> partitionKeys = getPartitionKeys(fileScanTask.partition(), partitionSpec);
+        Map<Integer, Optional<String>> partitionKeys = getPartitionKeys(partition, partitionSpec);
 
         Set<IcebergColumnHandle> identityPartitionColumns = partitionKeys.keySet().stream()
                 .map(fieldId -> getColumnHandle(fileSchema.findField(fieldId), typeManager))
@@ -1012,7 +1014,7 @@ public class IcebergSplitSource
 
     private static List<Block> getPartitionBlockValues(FileScanTask task, PartitionSpec spec, TypeManager typeManager)
     {
-        StructLike partition = task.file().partition();
+        StructLike partition = promotePartitionValues(task.file().partition(), spec);
         List<PartitionField> fields = spec.fields();
 
         ImmutableList.Builder<Block> partitionValues = ImmutableList.builder();
@@ -1022,6 +1024,35 @@ public class IcebergSplitSource
             partitionValues.add(writeNativeValue(toTrinoType(icebergType, typeManager), partitionValue));
         }
         return partitionValues.build();
+    }
+
+    /**
+     * A query for an older snapshot reads the manifests with the partition specs bound to the schema of
+     * that snapshot, while this class uses the specs bound to the current schema. Promote the values of
+     * the partition fields whose source column was widened after the snapshot.
+     */
+    private static StructLike promotePartitionValues(StructLike partition, PartitionSpec spec)
+    {
+        List<NestedField> fields = spec.partitionType().fields();
+        Object[] values = new Object[fields.size()];
+        boolean promoted = false;
+        for (int index = 0; index < fields.size(); index++) {
+            Object value = partition.get(index, Object.class);
+            TypeID typeId = fields.get(index).type().typeId();
+            if (typeId == TypeID.LONG && value instanceof Integer intValue) {
+                value = intValue.longValue();
+                promoted = true;
+            }
+            else if (typeId == TypeID.DOUBLE && value instanceof Float floatValue) {
+                value = floatValue.doubleValue();
+                promoted = true;
+            }
+            values[index] = value;
+        }
+        if (!promoted) {
+            return partition;
+        }
+        return new PartitionData(values);
     }
 
     private static void verifyDeletionVectorReferencesDataFile(FileScanTask task, org.apache.iceberg.DeleteFile deleteFile)

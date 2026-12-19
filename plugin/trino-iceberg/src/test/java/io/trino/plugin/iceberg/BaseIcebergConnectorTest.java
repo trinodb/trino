@@ -9947,6 +9947,51 @@ public abstract class BaseIcebergConnectorTest
         }
     }
 
+    @Test
+    public void testSetPartitionedColumnTypeTimeTravelWithNewerSnapshot()
+    {
+        testSetPartitionedColumnTypeTimeTravelWithNewerSnapshot("part", "integer", "123", "bigint", "2147483648", "part", "bigint");
+        testSetPartitionedColumnTypeTimeTravelWithNewerSnapshot("truncate(part, 10)", "integer", "123", "bigint", "2147483648", "part_trunc", "bigint");
+        testSetPartitionedColumnTypeTimeTravelWithNewerSnapshot("part", "real", "REAL '1.5'", "double", "2.5", "part", "double");
+        testSetPartitionedColumnTypeTimeTravelWithNewerSnapshot("bucket(part, 10)", "integer", "123", "bigint", "2147483648", "part_bucket", "integer");
+        testSetPartitionedColumnTypeTimeTravelWithNewerSnapshot("part", "decimal(5, 2)", "DECIMAL '1.25'", "decimal(10, 2)", "DECIMAL '12345678.25'", "part", "decimal(10, 2)");
+    }
+
+    private void testSetPartitionedColumnTypeTimeTravelWithNewerSnapshot(
+            String partitioning,
+            String initialType,
+            String initialValue,
+            String newType,
+            String newValue,
+            String partitionField,
+            String partitionFieldType)
+    {
+        try (TestTable table = newTrinoTable(
+                "test_set_partitioned_column_type_time_travel_",
+                "WITH (partitioning = ARRAY['%s']) AS SELECT 1 AS id, CAST(%s AS %s) AS part".formatted(partitioning, initialValue, initialType))) {
+            long snapshotId = getCurrentSnapshotId(table.getName());
+            assertUpdate("ALTER TABLE " + table.getName() + " ALTER COLUMN part SET DATA TYPE " + newType);
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (2, " + newValue + ")", 1);
+
+            assertThat(query("SELECT id, part FROM " + table.getName() + " FOR VERSION AS OF " + snapshotId))
+                    .describedAs(partitioning + " " + initialType)
+                    .matches("VALUES (1, CAST(%s AS %s))".formatted(initialValue, initialType));
+            assertThat(query("SELECT id FROM %s FOR VERSION AS OF %s WHERE part = CAST(%s AS %s)".formatted(table.getName(), snapshotId, initialValue, initialType)))
+                    .describedAs(partitioning + " " + initialType)
+                    .matches("VALUES 1");
+
+            // $partition has the types of the current schema, also when reading an older snapshot
+            Object partitionValue = computeScalar("SELECT CAST(\"$partition\".%s AS varchar) FROM %s WHERE id = 1".formatted(partitionField, table.getName()));
+            String expectedPartitionValue = "CAST('%s' AS %s)".formatted(partitionValue, partitionFieldType);
+            assertThat(query("SELECT \"$partition\".%s FROM %s FOR VERSION AS OF %s".formatted(partitionField, table.getName(), snapshotId)))
+                    .describedAs(partitioning + " " + initialType)
+                    .matches("VALUES " + expectedPartitionValue);
+            assertThat(query("SELECT id FROM %s FOR VERSION AS OF %s WHERE \"$partition\".%s = %s".formatted(table.getName(), snapshotId, partitionField, expectedPartitionValue)))
+                    .describedAs(partitioning + " " + initialType)
+                    .matches("VALUES 1");
+        }
+    }
+
     @Test // regression test for https://github.com/trinodb/trino/issues/29802
     public void testColumnTypeEvolutionWithStatistics()
     {
