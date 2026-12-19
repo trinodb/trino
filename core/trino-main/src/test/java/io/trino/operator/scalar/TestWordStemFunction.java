@@ -13,6 +13,9 @@
  */
 package io.trino.operator.scalar;
 
+import io.trino.Session;
+import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.scalar.PartialEvaluationAssertions.Typed;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -20,6 +23,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.List;
+import java.util.Set;
+
+import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
+import static io.trino.operator.scalar.PartialEvaluationAssertions.varchar;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -126,5 +134,66 @@ public class TestWordStemFunction
 
         assertTrinoExceptionThrownBy(assertions.function("word_stem", "'test'", "'xx'")::evaluate)
                 .hasMessage("Unknown stemmer language: xx");
+    }
+
+    @Test
+    public void testPartialEvaluationParity()
+    {
+        PartialEvaluationAssertions parity = new PartialEvaluationAssertions(new TestingFunctionResolution(assertions.getQueryRunner()));
+        parity.assertParity("word_stem", Set.of(1), varchar("authorized"), varchar("en"));
+        parity.assertMultiRowParity(
+                "word_stem",
+                Set.of(1),
+                List.of(
+                        new Typed[] {varchar("authorized"), varchar("en")},
+                        new Typed[] {varchar("running"), varchar("en")},
+                        new Typed[] {varchar("happiness"), varchar("en")},
+                        new Typed[] {varchar("connected"), varchar("en")}));
+    }
+
+    @Test
+    public void testConcurrentPerInstanceStemmerInReduceAgg()
+    {
+        Session session = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(TASK_CONCURRENCY, "8")
+                .build();
+        assertThat(assertions.query(
+                session,
+                """
+                WITH FUNCTION stem(x varchar)
+                RETURNS varchar
+                RETURN word_stem(x, 'en')
+                SELECT
+                    g,
+                    reduce_agg(
+                        w,
+                        0,
+                        (acc, v) -> acc + length(stem(v)),
+                        (a, b) -> a + b)
+                FROM (
+                    SELECT
+                        n % 8 AS g,
+                        CASE (n / 8) % 4
+                            WHEN 0 THEN 'authorized'
+                            WHEN 1 THEN 'running'
+                            WHEN 2 THEN 'connections'
+                            ELSE 'happiness'
+                        END AS w
+                    FROM UNNEST(sequence(0, 3999)) AS t(n)
+                )
+                GROUP BY g
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (BIGINT '0', BIGINT '2625'),
+                            (BIGINT '1', BIGINT '2625'),
+                            (BIGINT '2', BIGINT '2625'),
+                            (BIGINT '3', BIGINT '2625'),
+                            (BIGINT '4', BIGINT '2625'),
+                            (BIGINT '5', BIGINT '2625'),
+                            (BIGINT '6', BIGINT '2625'),
+                            (BIGINT '7', BIGINT '2625')
+                        """);
     }
 }

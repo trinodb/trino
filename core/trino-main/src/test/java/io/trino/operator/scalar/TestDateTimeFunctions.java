@@ -14,8 +14,29 @@
 package io.trino.operator.scalar;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
+import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.project.PageProjection;
+import io.trino.operator.project.SelectedPositions;
+import io.trino.operator.scalar.PartialEvaluationAssertions.Typed;
+import io.trino.spi.Page;
+import io.trino.spi.block.Block;
+import io.trino.spi.connector.SourcePage;
+import io.trino.spi.function.OperatorType;
+import io.trino.spi.type.DateType;
+import io.trino.spi.type.LongTimeWithTimeZone;
+import io.trino.spi.type.LongTimestamp;
+import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.TimeZoneKey;
+import io.trino.sql.gen.PageFunctionCompiler;
+import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.optimizer.IrExpressionOptimizer;
+import io.trino.sql.planner.Symbol;
 import io.trino.sql.query.QueryAssertions;
 import io.trino.testing.TestingConnectorSession;
 import io.trino.testing.TestingSession;
@@ -29,19 +50,47 @@ import org.junit.jupiter.api.parallel.Execution;
 
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.operator.scalar.DateTimeFunctions.currentDate;
+import static io.trino.operator.scalar.PartialEvaluationAssertions.varchar;
 import static io.trino.server.testing.TestingTrinoServer.SESSION_START_TIME_PROPERTY;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
+import static io.trino.spi.type.DateTimeEncoding.packTimeWithTimeZone;
+import static io.trino.spi.type.TimeType.TIME_MILLIS;
+import static io.trino.spi.type.TimeWithTimeZoneType.TIME_TZ_MILLIS;
+import static io.trino.spi.type.TimeWithTimeZoneType.TIME_TZ_PICOS;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_SECONDS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_SECONDS;
+import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
+import static io.trino.testing.TestingSession.testSession;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
+import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 import static io.trino.type.IntervalDayTimeType.INTERVAL_DAY_TIME;
 import static java.time.temporal.IsoFields.QUARTER_OF_YEAR;
 import static java.time.temporal.TemporalAdjusters.lastDayOfMonth;
@@ -58,6 +107,9 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 public class TestDateTimeFunctions
 {
     private QueryAssertions assertions;
+    private static final TimeZoneKey PARITY_ZONE = TimeZoneKey.getTimeZoneKey("America/Los_Angeles");
+    private static final long PARITY_MILLIS = LocalDateTime.of(2022, 5, 10, 12, 34, 56, 789_000_000).toInstant(ZoneOffset.UTC).toEpochMilli();
+    private static final long PARITY_DATE = LocalDate.of(2022, 5, 10).toEpochDay();
 
     @BeforeAll
     public void init()
@@ -1260,5 +1312,149 @@ public class TestDateTimeFunctions
 
         assertTrinoExceptionThrownBy(assertions.function("with_timezone", "TIMESTAMP '2001-08-22 03:04:05.321'", "'invalidzoneid'")::evaluate)
                 .hasMessage("'invalidzoneid' is not a valid time zone");
+    }
+
+    @Test
+    public void testPartialEvaluationParity()
+    {
+        record ValuePair(Typed value, Typed laterValue) {}
+
+        PartialEvaluationAssertions parity = new PartialEvaluationAssertions(new TestingFunctionResolution(assertions.getQueryRunner()));
+        long laterMillis = PARITY_MILLIS + 37L * 24 * 3600 * 1000 + 5L * 3600 * 1000 + 13L * 60 * 1000 + 27_000L;
+        long secondsMillis = (PARITY_MILLIS / 1000) * 1000;
+        long laterSecondsMillis = (laterMillis / 1000) * 1000;
+        List<ValuePair> timestampPairs = List.of(
+                new ValuePair(
+                        new Typed(TIMESTAMP_SECONDS, secondsMillis * 1000),
+                        new Typed(TIMESTAMP_SECONDS, laterSecondsMillis * 1000)),
+                new ValuePair(
+                        new Typed(TIMESTAMP_MILLIS, PARITY_MILLIS * 1000),
+                        new Typed(TIMESTAMP_MILLIS, laterMillis * 1000)),
+                new ValuePair(
+                        new Typed(TIMESTAMP_MICROS, PARITY_MILLIS * 1000 + 123),
+                        new Typed(TIMESTAMP_MICROS, laterMillis * 1000 + 456)),
+                new ValuePair(
+                        new Typed(TIMESTAMP_NANOS, new LongTimestamp(PARITY_MILLIS * 1000, 123_000)),
+                        new Typed(TIMESTAMP_NANOS, new LongTimestamp(laterMillis * 1000, 654_000))),
+                new ValuePair(
+                        new Typed(TIMESTAMP_TZ_SECONDS, packDateTimeWithZone(secondsMillis, PARITY_ZONE)),
+                        new Typed(TIMESTAMP_TZ_SECONDS, packDateTimeWithZone(laterSecondsMillis, PARITY_ZONE))),
+                new ValuePair(
+                        new Typed(TIMESTAMP_TZ_MILLIS, packDateTimeWithZone(PARITY_MILLIS, PARITY_ZONE)),
+                        new Typed(TIMESTAMP_TZ_MILLIS, packDateTimeWithZone(laterMillis, PARITY_ZONE))),
+                new ValuePair(
+                        new Typed(TIMESTAMP_TZ_MICROS, LongTimestampWithTimeZone.fromEpochMillisAndFraction(PARITY_MILLIS, 123_000_000, PARITY_ZONE)),
+                        new Typed(TIMESTAMP_TZ_MICROS, LongTimestampWithTimeZone.fromEpochMillisAndFraction(laterMillis, 456_000_000, PARITY_ZONE))),
+                new ValuePair(
+                        new Typed(TIMESTAMP_TZ_NANOS, LongTimestampWithTimeZone.fromEpochMillisAndFraction(PARITY_MILLIS, 123_000_000, PARITY_ZONE)),
+                        new Typed(TIMESTAMP_TZ_NANOS, LongTimestampWithTimeZone.fromEpochMillisAndFraction(laterMillis, 654_000_000, PARITY_ZONE))));
+        List<ValuePair> temporalPairs = ImmutableList.<ValuePair>builder()
+                .add(new ValuePair(new Typed(DateType.DATE, PARITY_DATE), new Typed(DateType.DATE, PARITY_DATE + 37)))
+                .addAll(timestampPairs)
+                .build();
+
+        for (String unit : List.of("day", "week", "month", "quarter", "year")) {
+            for (ValuePair pair : temporalPairs) {
+                parity.assertParity("date_trunc", Set.of(0), varchar(unit), pair.value());
+                parity.assertParity("date_add", Set.of(0), varchar(unit), new Typed(BIGINT, 3L), pair.value());
+                parity.assertParity("date_add", Set.of(0, 1), Set.of(0), varchar(unit), new Typed(BIGINT, -2L), pair.value());
+                parity.assertParity("date_diff", Set.of(0), varchar(unit), pair.value(), pair.laterValue());
+                parity.assertParity("date_diff", Set.of(0), varchar(unit), pair.laterValue(), pair.value());
+            }
+        }
+
+        for (String unit : List.of("hour", "minute", "second", "millisecond")) {
+            for (ValuePair pair : timestampPairs) {
+                parity.assertParity("date_trunc", Set.of(0), varchar(unit), pair.value());
+                parity.assertParity("date_add", Set.of(0), varchar(unit), new Typed(BIGINT, 3L), pair.value());
+                parity.assertParity("date_diff", Set.of(0), varchar(unit), pair.value(), pair.laterValue());
+            }
+        }
+
+        for (ValuePair pair : timestampPairs) {
+            parity.assertParity("date_format", Set.of(1), pair.value(), varchar("%Y-%m-%d %H:%i:%s"));
+            parity.assertParity("format_datetime", Set.of(1), pair.value(), varchar("yyyy-MM-dd HH:mm:ss"));
+        }
+
+        parity.assertParity("date_parse", Set.of(1), varchar("2020-05-10"), varchar("%Y-%m-%d"));
+        parity.assertParity("date_parse", Set.of(1), varchar("12:34:56"), varchar("%H:%i:%s"));
+        parity.assertParity("parse_datetime", Set.of(1), varchar("2020-05-10 12:34 +0000"), varchar("yyyy-MM-dd HH:mm Z"));
+
+        List<ValuePair> timePairs = List.of(
+                new ValuePair(
+                        new Typed(TIME_MILLIS, 12L * 3600 * 1_000_000_000_000L + 34L * 60 * 1_000_000_000_000L),
+                        new Typed(TIME_MILLIS, 15L * 3600 * 1_000_000_000_000L + 49L * 60 * 1_000_000_000_000L)),
+                new ValuePair(
+                        new Typed(TIME_TZ_MILLIS, packTimeWithTimeZone(12L * 3600 * 1_000_000_000L + 34L * 60 * 1_000_000_000L, 60)),
+                        new Typed(TIME_TZ_MILLIS, packTimeWithTimeZone(15L * 3600 * 1_000_000_000L + 49L * 60 * 1_000_000_000L, 60))),
+                new ValuePair(
+                        new Typed(TIME_TZ_PICOS, new LongTimeWithTimeZone(12L * 3600 * 1_000_000_000_000L + 34L * 60 * 1_000_000_000_000L + 123L, 60)),
+                        new Typed(TIME_TZ_PICOS, new LongTimeWithTimeZone(15L * 3600 * 1_000_000_000_000L + 49L * 60 * 1_000_000_000_000L + 456L, 60))));
+        for (String unit : List.of("hour", "minute", "second", "millisecond")) {
+            for (ValuePair pair : timePairs) {
+                parity.assertParity("date_trunc", Set.of(0), varchar(unit), pair.value());
+                parity.assertParity("date_add", Set.of(0), varchar(unit), new Typed(BIGINT, 3L), pair.value());
+                parity.assertParity("date_diff", Set.of(0), varchar(unit), pair.value(), pair.laterValue());
+            }
+        }
+    }
+
+    @Test
+    public void testDateTruncMinimumDateNotHoistedPastGuard()
+    {
+        // DATE '-5877641-06-23' overflows int days when truncated to month;
+        // date_trunc on DATE must not be marked neverFails so conditional guards protect it.
+        assertThat(assertions.query(
+                """
+                SELECT
+                    max(CASE WHEN d > DATE '-5877641-06-23' THEN date_trunc('month', d) END),
+                    max(IF(d > DATE '-5877641-06-23', date_trunc('month', d)))
+                FROM (VALUES (DATE '-5877641-06-23'), (DATE '2025-05-15')) AS t(d)
+                """))
+                .matches("VALUES (DATE '2025-05-01', DATE '2025-05-01')");
+    }
+
+    @Test
+    public void testDateTruncSharesTemplateAcrossDifferentUnitsAndDateLiterals()
+    {
+        TestingFunctionResolution functions = new TestingFunctionResolution(assertions.getQueryRunner());
+        IrExpressionOptimizer optimizer = IrExpressionOptimizer.newOptimizer(functions.getPlannerContext());
+        PageFunctionCompiler compiler = new PageFunctionCompiler(
+                functions.getPlannerContext().getFunctionManager(),
+                functions.getPlannerContext().getMetadata(),
+                functions.getPlannerContext().getTypeManager(),
+                100);
+
+        ResolvedFunction dateTrunc = functions.resolveFunction("date_trunc", fromTypes(VARCHAR, DateType.DATE));
+        ResolvedFunction equalDate = functions.resolveOperator(OperatorType.EQUAL, List.of(DateType.DATE, DateType.DATE));
+        Reference dateColumn = new Reference(DateType.DATE, "d");
+        Map<Symbol, Integer> layout = Map.of(new Symbol(DateType.DATE, "d"), 0);
+        Block input = writeNativeValue(DateType.DATE, LocalDate.of(2025, 5, 15).toEpochDay());
+
+        record Case(String unit, LocalDate targetDate, boolean expected) {}
+
+        List<Case> cases = List.of(
+                new Case("day", LocalDate.of(2025, 5, 15), true),
+                new Case("month", LocalDate.of(2025, 5, 1), true),
+                new Case("year", LocalDate.of(2025, 1, 1), true),
+                new Case("month", LocalDate.of(2025, 6, 1), false));
+
+        for (Case testCase : cases) {
+            Expression expr = new Call(
+                    equalDate,
+                    List.of(
+                            new Call(dateTrunc, List.of(new Constant(VARCHAR, utf8Slice(testCase.unit())), dateColumn)),
+                            new Constant(DateType.DATE, testCase.targetDate().toEpochDay())));
+            Expression optimized = optimizer.process(expr, testSession(), emptySymbolAllocator(), ImmutableMap.of()).orElse(expr);
+            PageProjection projection = compiler.compileProjection(optimized, layout, SQL_STANDARD, Optional.empty()).get();
+            SourcePage page = projection.getInputChannels().getInputChannels(SourcePage.create(new Page(input)));
+            Block result = projection.project(TestingConnectorSession.SESSION, page, SelectedPositions.positionsRange(0, 1));
+            assertThat(BOOLEAN.getBoolean(result, 0)).isEqualTo(testCase.expected());
+        }
+
+        // Different units (day/month/year) and target date literals all share 1 compiled template
+        assertThat(compiler.getProjectionTemplateCache().size()).isEqualTo(1);
+        assertThat(compiler.getProjectionTemplateCache().getRequestCount()).isEqualTo(cases.size());
+        assertThat(compiler.getProjectionTemplateCache().getHitRate()).isGreaterThan(0.7);
     }
 }

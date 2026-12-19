@@ -14,8 +14,10 @@
 package io.trino.metadata;
 
 import io.trino.Session;
+import io.trino.metadata.ResolvedFunction.PartialApplication;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.DomainPreimage.Context;
 import io.trino.spi.function.DomainProjection;
 import io.trino.spi.function.InvocationConvention;
@@ -32,6 +34,7 @@ import io.trino.type.CharVarcharCoercion;
 import io.trino.type.TypeCoercion;
 
 import java.lang.invoke.MethodHandle;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -84,18 +87,31 @@ public final class FunctionPreimages
     /// An empty result means that the function is nondeterministic or has no registered provider.
     public Optional<BoundPreimage> bind(Session session, ResolvedFunction function, int argument, List<Optional<NullableValue>> constants, Exactness exactness)
     {
+        BoundSignature originalSignature = function.partialApplication()
+                .map(PartialApplication::originalSignature)
+                .orElse(function.signature());
         // Function-typed arguments cannot be constants, so such a call has no projectable shape.
-        if (!function.deterministic() || function.signature().getArgumentTypes().stream().anyMatch(FunctionType.class::isInstance)) {
+        if (!function.deterministic() || originalSignature.getArgumentTypes().stream().anyMatch(FunctionType.class::isInstance)) {
             return Optional.empty();
         }
         return projection(session, function).map(projection -> {
             ConnectorSession connectorSession = session.toConnectorSession(function.catalogHandle());
             CharVarcharCoercion charVarcharCoercion = getCharVarcharCoercion(session);
-            return new BoundPreimage(projection, new Context(connectorSession, function.signature(), argument, constants, exactness, new PreimageFunctionDependencies()
+            return new BoundPreimage(projection, new Context(connectorSession, originalSignature, argument, constants, exactness, new PreimageFunctionDependencies()
             {
                 @Override
                 public Object invoke(List<Object> values)
                 {
+                    if (function.partialApplication().isPresent()) {
+                        PartialApplication partial = function.partialApplication().orElseThrow();
+                        List<Object> remainingValues = new ArrayList<>(function.signature().getArity());
+                        for (int position = 0; position < values.size(); position++) {
+                            if (!partial.boundArguments().containsKey(position)) {
+                                remainingValues.add(values.get(position));
+                            }
+                        }
+                        return invoker(function).invoke(connectorSession, remainingValues);
+                    }
                     return invoker(function).invoke(connectorSession, values);
                 }
 
@@ -175,7 +191,23 @@ public final class FunctionPreimages
                 function,
                 new InvocationConvention(nCopies(arity, NEVER_NULL), FAIL_ON_NULL, true, true));
         MethodHandle method = implementation.getMethodHandle();
-        if (implementation.getInstanceFactory().isPresent()) {
+        if (function.partialApplication().isPresent()) {
+            Object state = functionManager.computePartialEvaluationState(function)
+                    .orElseThrow(() -> new TrinoException(GENERIC_INTERNAL_ERROR, "Missing partial evaluation state for " + function));
+            if (implementation.getInstanceFactory().isPresent()) {
+                try {
+                    method = method.bindTo(implementation.getInstanceFactory().get().invoke(state));
+                }
+                catch (Throwable throwable) {
+                    throwIfUnchecked(throwable);
+                    throw new TrinoException(GENERIC_INTERNAL_ERROR, throwable);
+                }
+            }
+            else {
+                method = method.bindTo(state);
+            }
+        }
+        else if (implementation.getInstanceFactory().isPresent()) {
             try {
                 method = method.bindTo(implementation.getInstanceFactory().get().invoke());
             }

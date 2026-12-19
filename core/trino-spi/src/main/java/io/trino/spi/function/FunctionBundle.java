@@ -17,6 +17,7 @@ import io.trino.spi.Unstable;
 
 import java.util.Collection;
 import java.util.Optional;
+import java.util.Set;
 
 @Unstable
 public interface FunctionBundle
@@ -32,6 +33,39 @@ public interface FunctionBundle
             BoundSignature boundSignature,
             FunctionDependencies functionDependencies,
             InvocationConvention invocationConvention);
+
+    /**
+     * @see FunctionProvider#supportsPartialEvaluation(FunctionId)
+     */
+    default boolean supportsPartialEvaluation(FunctionId functionId)
+    {
+        return false;
+    }
+
+    /**
+     * @see FunctionProvider#partiallyEvaluate(FunctionId, BoundSignature, FunctionDependencies, PartialEvaluationContext)
+     */
+    default Optional<PartialEvaluationResult> partiallyEvaluate(
+            FunctionId functionId,
+            BoundSignature boundSignature,
+            FunctionDependencies functionDependencies,
+            PartialEvaluationContext context)
+    {
+        return Optional.empty();
+    }
+
+    /**
+     * @see FunctionProvider#getPartiallyEvaluatedScalarFunctionImplementation(FunctionId, BoundSignature, FunctionDependencies, Set, InvocationConvention)
+     */
+    default ScalarFunctionImplementation getPartiallyEvaluatedScalarFunctionImplementation(
+            FunctionId functionId,
+            BoundSignature boundSignature,
+            FunctionDependencies functionDependencies,
+            Set<Integer> constantPositions,
+            InvocationConvention invocationConvention)
+    {
+        throw new UnsupportedOperationException("%s does not support partially evaluated scalar functions".formatted(getClass().getName()));
+    }
 
     default Optional<ColumnarScalarFunction> getColumnarScalarFunction(
             FunctionId functionId,

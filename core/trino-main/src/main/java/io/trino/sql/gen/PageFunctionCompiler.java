@@ -331,7 +331,10 @@ public class PageFunctionCompiler
             List<Expression> expressionArguments,
             Map<Symbol, Integer> layout)
     {
-        Optional<ProjectionArguments> projectionArguments = createProjectionArguments(expressionArguments, layout);
+        List<Expression> columnarArguments = function.interleaveArguments(
+                expressionArguments,
+                bound -> new Constant(bound.getType(), bound.getValue()));
+        Optional<ProjectionArguments> projectionArguments = createProjectionArguments(columnarArguments, layout);
         if (projectionArguments.isEmpty()) {
             return Optional.empty();
         }

@@ -17,23 +17,26 @@ import io.airlift.bytecode.BytecodeBlock;
 import io.airlift.bytecode.ClassDefinition;
 import io.airlift.bytecode.FieldDefinition;
 import io.airlift.bytecode.Variable;
+import io.airlift.bytecode.expression.BytecodeExpression;
 
 import java.lang.invoke.MethodHandle;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Optional;
 
 import static io.airlift.bytecode.Access.FINAL;
 import static io.airlift.bytecode.Access.PRIVATE;
 import static io.airlift.bytecode.Access.a;
 import static io.trino.sql.gen.BytecodeUtils.invoke;
+import static io.trino.sql.gen.BytecodeUtils.loadConstant;
 import static java.util.Objects.requireNonNull;
 
 public final class CachedInstanceBinder
 {
     private final ClassDefinition classDefinition;
     private final CallSiteBinder callSiteBinder;
-    private final Map<FieldDefinition, MethodHandle> initializers = new HashMap<>();
+    private final Map<FieldDefinition, Initializer> initializers = new HashMap<>();
     private int nextId;
 
     public CachedInstanceBinder(ClassDefinition classDefinition, CallSiteBinder callSiteBinder)
@@ -47,21 +50,42 @@ public final class CachedInstanceBinder
         return callSiteBinder;
     }
 
+    public boolean hasCachedInstances()
+    {
+        return !initializers.isEmpty();
+    }
+
     public FieldDefinition getCachedInstance(MethodHandle methodHandle)
     {
+        return getCachedInstance(methodHandle, Optional.empty());
+    }
+
+    public FieldDefinition getCachedInstance(MethodHandle methodHandle, Binding stateBinding)
+    {
+        return getCachedInstance(methodHandle, Optional.of(requireNonNull(stateBinding, "stateBinding is null")));
+    }
+
+    public FieldDefinition getCachedInstance(MethodHandle methodHandle, Optional<Binding> stateBinding)
+    {
         FieldDefinition field = classDefinition.declareField(a(PRIVATE, FINAL), "__cachedInstance" + nextId, callSiteBinder.getAccessibleType(methodHandle.type().returnType()));
-        initializers.put(field, methodHandle);
+        initializers.put(field, new Initializer(methodHandle, requireNonNull(stateBinding, "stateBinding is null")));
         nextId++;
         return field;
     }
 
     public void generateInitializations(Variable thisVariable, BytecodeBlock block)
     {
-        for (Entry<FieldDefinition, MethodHandle> entry : initializers.entrySet()) {
-            Binding binding = callSiteBinder.bind(entry.getValue());
+        for (Entry<FieldDefinition, Initializer> entry : initializers.entrySet()) {
+            Initializer initializer = entry.getValue();
+            Binding binding = callSiteBinder.bind(initializer.factory());
+            BytecodeExpression value = initializer.stateBinding()
+                    .map(stateBinding -> invoke(binding, "instanceFieldConstructor", loadConstant(stateBinding)))
+                    .orElseGet(() -> invoke(binding, "instanceFieldConstructor"));
             block.append(thisVariable)
-                    .append(invoke(binding, "instanceFieldConstructor"))
+                    .append(value)
                     .putField(entry.getKey());
         }
     }
+
+    private record Initializer(MethodHandle factory, Optional<Binding> stateBinding) {}
 }

@@ -28,8 +28,11 @@ import io.airlift.bytecode.instruction.LabelNode;
 import io.airlift.slice.Slice;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.ResolvedFunction.PartialApplication;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.expression.Constant;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.FunctionNullability;
 import io.trino.spi.function.InOut;
@@ -47,6 +50,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -63,6 +67,7 @@ import static io.airlift.bytecode.ParameterizedType.type;
 import static io.airlift.bytecode.expression.BytecodeExpressions.constantClassDataAt;
 import static io.airlift.bytecode.expression.BytecodeExpressions.constantFalse;
 import static io.airlift.bytecode.expression.BytecodeExpressions.constantTrue;
+import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BOXED_NULLABLE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FUNCTION;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
@@ -241,21 +246,78 @@ public final class BytecodeUtils
             Scope scope,
             ResolvedFunction resolvedFunction,
             FunctionManager functionManager,
-            Function<MethodHandle, BytecodeNode> instanceFactory,
+            BiFunction<MethodHandle, Optional<Binding>, BytecodeNode> instanceFactory,
             List<Function<Optional<Class<?>>, BytecodeNode>> argumentCompilers,
             CallSiteBinder binder)
     {
+        FunctionNullability functionNullability = resolvedFunction.functionNullability();
+        List<Boolean> argumentIsFunctionType = resolvedFunction.signature().getArgumentTypes().stream()
+                .map(FunctionType.class::isInstance)
+                .collect(toImmutableList());
+
+        InvocationArguments invocationArguments = createInvocationArguments(functionNullability, argumentIsFunctionType, argumentCompilers);
+        InvocationConvention invocationConvention = new InvocationConvention(
+                invocationArguments.argumentConventions(),
+                functionNullability.isReturnNullable() ? NULLABLE_RETURN : FAIL_ON_NULL,
+                true,
+                true);
+        ScalarFunctionImplementation implementation = functionManager.getScalarFunctionImplementation(resolvedFunction, invocationConvention);
+        Optional<Binding> stateBinding = bindPartialEvaluationState(functionManager, resolvedFunction, implementation, binder);
+        Optional<BytecodeNode> receiver = resolveReceiver(implementation, stateBinding, instanceFactory);
         return generateFullInvocation(
                 scope,
                 resolvedFunction.signature().getName().functionName(),
-                resolvedFunction.functionNullability(),
-                resolvedFunction.signature().getArgumentTypes().stream()
-                        .map(FunctionType.class::isInstance)
-                        .collect(toImmutableList()),
-                invocationConvention -> functionManager.getScalarFunctionImplementation(resolvedFunction, invocationConvention),
-                instanceFactory,
+                functionNullability,
+                invocationConvention,
+                implementation,
+                receiver,
                 argumentCompilers,
+                invocationArguments.arguments(),
                 binder);
+    }
+
+    public static Optional<Binding> bindPartialEvaluationState(
+            FunctionManager functionManager,
+            ResolvedFunction resolvedFunction,
+            ScalarFunctionImplementation implementation,
+            CallSiteBinder binder)
+    {
+        if (resolvedFunction.partialApplication().isEmpty()) {
+            return Optional.empty();
+        }
+        PartialApplication application = resolvedFunction.partialApplication().orElseThrow();
+        Object state = functionManager.computePartialEvaluationState(resolvedFunction)
+                .orElseThrow(() -> new TrinoException(
+                        FUNCTION_IMPLEMENTATION_ERROR,
+                        "Partial evaluation of %s did not return state for bound arguments %s".formatted(
+                                application.originalSignature(),
+                                application.boundArguments().keySet())));
+        Class<?> stateType;
+        if (implementation.getInstanceFactory().isPresent()) {
+            stateType = implementation.getInstanceFactory().orElseThrow().type().parameterType(0);
+        }
+        else {
+            stateType = implementation.getMethodHandle().type().parameterType(0);
+        }
+        // Strip bound values before capturing so the template lambda does not retain the initial compilation's constants
+        ResolvedFunction templateFunction = resolvedFunction.withoutBoundValues();
+        List<Constant> sourceConstants = ImmutableList.copyOf(application.boundArguments().values());
+        return Optional.of(binder.bindDerived(
+                sourceConstants,
+                stateType,
+                constants -> functionManager.computePartialEvaluationState(templateFunction, constants),
+                state));
+    }
+
+    public static Optional<BytecodeNode> resolveReceiver(
+            ScalarFunctionImplementation implementation,
+            Optional<Binding> stateBinding,
+            BiFunction<MethodHandle, Optional<Binding>, BytecodeNode> instanceFactory)
+    {
+        if (implementation.getInstanceFactory().isPresent()) {
+            return Optional.of(instanceFactory.apply(implementation.getInstanceFactory().orElseThrow(), stateBinding));
+        }
+        return stateBinding.map(BytecodeUtils::loadConstant);
     }
 
     private static BytecodeNode generateFullInvocation(
@@ -267,6 +329,33 @@ public final class BytecodeUtils
             Function<MethodHandle, BytecodeNode> instanceFactory,
             List<Function<Optional<Class<?>>, BytecodeNode>> argumentCompilers,
             CallSiteBinder binder)
+    {
+        verify(argumentIsFunctionType.size() == argumentCompilers.size());
+        InvocationArguments invocationArguments = createInvocationArguments(functionNullability, argumentIsFunctionType, argumentCompilers);
+
+        InvocationConvention invocationConvention = new InvocationConvention(
+                invocationArguments.argumentConventions(),
+                functionNullability.isReturnNullable() ? NULLABLE_RETURN : FAIL_ON_NULL,
+                true,
+                true);
+        ScalarFunctionImplementation implementation = functionImplementationProvider.apply(invocationConvention);
+
+        return generateFullInvocation(
+                scope,
+                functionName,
+                functionNullability,
+                invocationConvention,
+                implementation,
+                implementation.getInstanceFactory().map(instanceFactory),
+                argumentCompilers,
+                invocationArguments.arguments(),
+                binder);
+    }
+
+    private static InvocationArguments createInvocationArguments(
+            FunctionNullability functionNullability,
+            List<Boolean> argumentIsFunctionType,
+            List<Function<Optional<Class<?>>, BytecodeNode>> argumentCompilers)
     {
         verify(argumentIsFunctionType.size() == argumentCompilers.size());
         List<InvocationArgumentConvention> argumentConventions = new ArrayList<>();
@@ -282,22 +371,25 @@ public final class BytecodeUtils
                 arguments.add(argument);
             }
         }
+        return new InvocationArguments(List.copyOf(argumentConventions), Collections.unmodifiableList(arguments));
+    }
 
-        InvocationConvention invocationConvention = new InvocationConvention(
-                argumentConventions,
-                functionNullability.isReturnNullable() ? NULLABLE_RETURN : FAIL_ON_NULL,
-                true,
-                true);
-        ScalarFunctionImplementation implementation = functionImplementationProvider.apply(invocationConvention);
-
+    private static BytecodeNode generateFullInvocation(
+            Scope scope,
+            String functionName,
+            FunctionNullability functionNullability,
+            InvocationConvention invocationConvention,
+            ScalarFunctionImplementation implementation,
+            Optional<BytecodeNode> receiver,
+            List<Function<Optional<Class<?>>, BytecodeNode>> argumentCompilers,
+            List<BytecodeNode> arguments,
+            CallSiteBinder binder)
+    {
         Binding binding = binder.bind(implementation.getMethodHandle());
 
         LabelNode end = new LabelNode("end");
         BytecodeBlock block = new BytecodeBlock()
                 .setDescription("invoke " + functionName);
-
-        Optional<BytecodeNode> instance = implementation.getInstanceFactory()
-                .map(instanceFactory);
 
         // Index of current parameter in the MethodHandle
         int currentParameterIndex = 0;
@@ -320,14 +412,16 @@ public final class BytecodeUtils
             block.append(loadBindingHandle(binding));
             stackTypes.add(MethodHandle.class);
         }
-        boolean instanceIsBound = false;
+        boolean receiverIsBound = false;
         while (currentParameterIndex < methodType.parameterArray().length) {
             Class<?> type = methodType.parameterArray()[currentParameterIndex];
             stackTypes.add(type);
-            if (instance.isPresent() && !instanceIsBound) {
-                checkState(type.equals(binder.getAccessibleType(implementation.getInstanceFactory().get().type().returnType())), "Mismatched type for instance parameter");
-                block.append(instance.get());
-                instanceIsBound = true;
+            if (receiver.isPresent() && !receiverIsBound) {
+                if (implementation.getInstanceFactory().isPresent()) {
+                    checkState(type.equals(binder.getAccessibleType(implementation.getInstanceFactory().get().type().returnType())), "Mismatched type for instance parameter");
+                }
+                block.append(receiver.orElseThrow());
+                receiverIsBound = true;
             }
             else if (type == ConnectorSession.class) {
                 block.append(scope.getVariable("session"));
@@ -400,6 +494,8 @@ public final class BytecodeUtils
 
         return block;
     }
+
+    private record InvocationArguments(List<InvocationArgumentConvention> argumentConventions, List<BytecodeNode> arguments) {}
 
     private static InvocationArgumentConvention getPreferredArgumentConvention(BytecodeNode argument, int argumentCount, boolean nullable)
     {

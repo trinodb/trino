@@ -13,12 +13,20 @@
  */
 package io.trino.sql.ir;
 
+import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.TestingFunctionResolution;
 import io.trino.sql.planner.Symbol;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DateType.DATE;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.testing.InterfaceTestUtils.assertAllMethodsOverridden;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -56,6 +64,26 @@ public class TestExpressionFormatter
                         new Constant(BIGINT, 1L),
                         new Reference(BIGINT, "x")),
                 "LET(x::[bigint] = bigint '1', x)");
+    }
+
+    @Test
+    public void testPartiallyEvaluatedCall()
+    {
+        TestingFunctionResolution functions = new TestingFunctionResolution();
+        ResolvedFunction dateTrunc = functions.resolveFunction("date_trunc", fromTypes(VARCHAR, DATE));
+        Constant unit = new Constant(VARCHAR, utf8Slice("day"));
+        io.trino.spi.expression.Constant boundUnit = new io.trino.spi.expression.Constant(utf8Slice("day"), VARCHAR);
+        Reference date = new Reference(DATE, "d");
+
+        assertFormattedExpression(
+                new Call(dateTrunc, List.of(unit, date)),
+                "date_trunc(varchar 'day', d)");
+        assertFormattedExpression(
+                new Call(dateTrunc.withPartialEvaluation(Map.of(0, boundUnit), false), List.of(date)),
+                "date_trunc([varchar 'day'], d)");
+        assertFormattedExpression(
+                new Call(dateTrunc.withPartialEvaluation(Map.of(0, boundUnit), true), List.of(date)),
+                "date_trunc([varchar 'day'], d) [neverFails]");
     }
 
     private void assertFormattedExpression(Expression expression, String expected)

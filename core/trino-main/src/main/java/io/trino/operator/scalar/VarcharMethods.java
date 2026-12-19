@@ -15,16 +15,23 @@ package io.trino.operator.scalar;
 
 import io.airlift.slice.Slice;
 import io.trino.spi.block.Block;
+import io.trino.spi.function.BoundSignature;
+import io.trino.spi.function.ConstantArgument;
 import io.trino.spi.function.Constraint;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.InstanceMethod;
 import io.trino.spi.function.LiteralParameters;
+import io.trino.spi.function.PartialEvaluation;
+import io.trino.spi.function.PartialEvaluationResult;
+import io.trino.spi.function.PartialEvaluator;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.function.StaticMethod;
 import io.trino.spi.type.StandardTypes;
 import io.trino.type.CodePoints;
 import io.trino.type.CodePointsType;
+
+import java.util.Optional;
 
 public final class VarcharMethods
 {
@@ -269,6 +276,33 @@ public final class VarcharMethods
         return StringFunctions.translate(source, from, to);
     }
 
+    @ScalarFunction("translate")
+    @InstanceMethod
+    @PartialEvaluation
+    public record ConstantTranslate(StringFunctions.ConstantTranslate delegate)
+    {
+        @PartialEvaluator
+        public static Optional<PartialEvaluationResult> partiallyEvaluate(
+                BoundSignature boundSignature,
+                @ConstantArgument(1) Slice from,
+                @ConstantArgument(2) Slice to)
+        {
+            return StringFunctions.ConstantTranslate.partiallyEvaluate(boundSignature, from, to);
+        }
+
+        public ConstantTranslate(@ConstantArgument(1) Slice from, @ConstantArgument(2) Slice to)
+        {
+            this(new StringFunctions.ConstantTranslate(from, to));
+        }
+
+        @LiteralParameters("x")
+        @SqlType(StandardTypes.VARCHAR)
+        public Slice translate(@SqlType("varchar(x)") Slice source)
+        {
+            return delegate.translate(source);
+        }
+    }
+
     @Description("Convert Unicode code point to a string")
     @ScalarFunction
     @StaticMethod(StandardTypes.VARCHAR)
@@ -297,6 +331,23 @@ public final class VarcharMethods
         return StringFunctions.fromUtf8(slice, replacementCharacter);
     }
 
+    @ScalarFunction("from_utf8")
+    @StaticMethod(StandardTypes.VARCHAR)
+    @PartialEvaluation(neverFails = true)
+    public record ConstantFromUtf8WithReplacement(StringFunctions.ConstantFromUtf8WithReplacement delegate)
+    {
+        public ConstantFromUtf8WithReplacement(@ConstantArgument(1) Slice replacementCharacter)
+        {
+            this(new StringFunctions.ConstantFromUtf8WithReplacement(replacementCharacter));
+        }
+
+        @SqlType(StandardTypes.VARCHAR)
+        public Slice fromUtf8(@SqlType(StandardTypes.VARBINARY) Slice slice)
+        {
+            return delegate.fromUtf8(slice);
+        }
+    }
+
     @Description("Decodes the UTF-8 encoded string")
     @ScalarFunction
     @StaticMethod(StandardTypes.VARCHAR)
@@ -304,5 +355,22 @@ public final class VarcharMethods
     public static Slice fromUtf8(@SqlType(StandardTypes.VARBINARY) Slice slice, @SqlType(StandardTypes.BIGINT) long replacementCodePoint)
     {
         return StringFunctions.fromUtf8(slice, replacementCodePoint);
+    }
+
+    @ScalarFunction("from_utf8")
+    @StaticMethod(StandardTypes.VARCHAR)
+    @PartialEvaluation(neverFails = true)
+    public record ConstantFromUtf8WithCodePoint(StringFunctions.ConstantFromUtf8WithCodePoint delegate)
+    {
+        public ConstantFromUtf8WithCodePoint(@ConstantArgument(1) long replacementCodePoint)
+        {
+            this(new StringFunctions.ConstantFromUtf8WithCodePoint(replacementCodePoint));
+        }
+
+        @SqlType(StandardTypes.VARCHAR)
+        public Slice fromUtf8(@SqlType(StandardTypes.VARBINARY) Slice slice)
+        {
+            return delegate.fromUtf8(slice);
+        }
     }
 }

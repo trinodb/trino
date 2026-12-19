@@ -62,9 +62,10 @@ The `deterministic` argument indicates that a function has no side effects and,
 for subsequent calls with the same argument(s), the function returns the exact
 same value(s).
 
-In Trino, deterministic functions don't rely on any changing state
-and don't modify any state. The `deterministic` flag is optional and defaults
-to `true`.
+In Trino, deterministic functions don't rely on any changing external state
+and don't modify any shared or observable state (mutable per-instance scratch
+state is allowed as long as results depend only on the arguments). The
+`deterministic` flag is optional and defaults to `true`.
 
 For example, the function {func}`shuffle` is non-deterministic, since it uses random
 values. On the other hand, {func}`now` is deterministic, because subsequent calls in a
@@ -292,6 +293,112 @@ In a function-set class, annotate a columnar method or specializer with the
 same `@ScalarFunction` or `@ScalarOperator` annotation as the scalar overloads
 to associate them. A function cannot mix direct columnar methods and a
 columnar specializer for the same SQL signature.
+
+## Partially evaluated scalar functions
+
+A deterministic scalar function can optionally participate in partial evaluation
+when one or more call arguments are constants. During expression optimization, a
+function can reduce to an input argument (identity) or bind constant arguments
+into a partially evaluated function with precomputed state and refined failure
+semantics (allowing redundant `TRY(...)` wrappers to be removed). Both
+interpreted and compiled execution use the precomputed state, and compiled
+bytecode templates are shared across different constant values. When a function
+also provides a `@ColumnarScalar` implementation, top-level columnar projections
+still use the columnar implementation (with bound constants interleaved as
+constant columns), while nested expressions, filters, lambdas, and interpreted
+evaluation use the partially evaluated scalar implementation.
+
+The canonical methods remain required and handle dynamic arguments. Add one or
+more nested `public static` classes or records annotated with
+`@PartialEvaluation` whose constructors receive constant SQL arguments via
+`@ConstantArgument(...)` (zero-based index in the canonical signature) and whose
+methods implement the remaining signature:
+
+```java
+@ScalarFunction("matches_pattern")
+public final class MatchesPatternFunction
+{
+    @SqlType(StandardTypes.BOOLEAN)
+    public static boolean matches(
+            @SqlType(StandardTypes.VARCHAR) Slice value,
+            @SqlType(StandardTypes.VARCHAR) Slice pattern)
+    {
+        return compilePattern(pattern).matches(value);
+    }
+
+    @PartialEvaluation(neverFails = true)
+    public record ConstantPattern(CompiledPattern pattern)
+    {
+        public ConstantPattern(@ConstantArgument(1) Slice pattern)
+        {
+            this(compilePattern(pattern));
+        }
+
+        @SqlType(StandardTypes.BOOLEAN)
+        public boolean matches(@SqlType(StandardTypes.VARCHAR) Slice value)
+        {
+            return pattern.matches(value);
+        }
+    }
+}
+```
+
+In a function-set class, annotate the nested `@PartialEvaluation` class or
+record with the same `@ScalarFunction` or `@ScalarOperator` annotation as the
+canonical overload.
+
+By default, a `@PartialEvaluation` instance is stored in compiled class data and
+reused across queries on a worker, so it must be immutable, thread-safe, and
+free of adaptive or query-specific state. Set
+`@PartialEvaluation(perInstance = true)` if the implementation holds mutable
+per-instance state: Trino constructs a fresh instance per page in projections,
+per accumulator in aggregate lambdas, and per evaluation in the interpreter
+(while planning builds and discards an instance to validate the constants). Set
+`neverFails = true` when the partially evaluated call cannot fail for any
+remaining input values once its constant arguments have been validated.
+
+To express algebraic reductions such as `date_add('day', 0, x) -> x`, add a
+`public static` method annotated with `@PartialEvaluator` taking one or more
+`@ConstantArgument` parameters (and optionally `BoundSignature`) and returning
+`Optional<PartialEvaluationResult>` (`Optional.of(new PartialEvaluationResult.Identity(index))`
+or `Optional.empty()`), either on the function definition class or inside a
+nested `@PartialEvaluation` class. An `Identity` reduction must hold for all
+values of the remaining arguments, including `NULL`.
+
+```java
+@PartialEvaluator
+public static Optional<PartialEvaluationResult> partiallyEvaluate(
+        @ConstantArgument(0) Slice unit,
+        @ConstantArgument(1) long value)
+{
+    if (value == 0) {
+        validateUnit(unit);
+        return Optional.of(new PartialEvaluationResult.Identity(2));
+    }
+    return Optional.empty();
+}
+```
+
+`PartialEvaluationResult` has two variants: `Identity(argumentIndex)` to replace
+the call with an input argument, and
+`PartiallyEvaluated(constantPositions, state, neverFails)` to bind constant
+arguments with precomputed state and refined failure semantics (used by direct
+`FunctionProvider` implementations; annotated functions express stateful partial
+evaluation via nested `@PartialEvaluation` classes).
+
+During expression optimization, Trino tries every matching `@PartialEvaluator`
+method first, then matching `@PartialEvaluation` classes ordered by the largest
+number of bound constants, falling back to the canonical implementation if none
+applies or if a constructor or evaluator throws (so invalid constants fail only
+when a row is evaluated). Constructor dependencies must precede
+`@ConstantArgument` parameters; nullable constant arguments require
+`@SqlNullable` on `@PartialEvaluator` parameters and boxed container types on
+both `@PartialEvaluator` and `@PartialEvaluation` constructor parameters.
+
+Direct implementations must override `FunctionProvider.supportsPartialEvaluation`
+(which defaults to `false`), `FunctionProvider.partiallyEvaluate`, and
+`FunctionProvider.getPartiallyEvaluatedScalarFunctionImplementation` using
+`PartialEvaluationContext` and `PartialEvaluationResult`.
 
 ## Another scalar function example
 

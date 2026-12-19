@@ -16,6 +16,7 @@ package io.trino.sql;
 import com.google.common.collect.ImmutableList;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.ResolvedFunction;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.FunctionNullability;
@@ -29,8 +30,10 @@ import java.lang.invoke.MethodHandle;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
+import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BOXED_NULLABLE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FUNCTION;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
@@ -48,6 +51,24 @@ public class InterpretedFunctionInvoker
         this.functionManager = requireNonNull(functionManager, "functionManager is null");
     }
 
+    public record PreparedInvocation(ScalarFunctionImplementation implementation, Optional<Object> receiver)
+    {
+        public PreparedInvocation
+        {
+            requireNonNull(implementation, "implementation is null");
+            requireNonNull(receiver, "receiver is null");
+        }
+    }
+
+    public PreparedInvocation prepare(ResolvedFunction function)
+    {
+        ScalarFunctionImplementation implementation = functionManager.getScalarFunctionImplementation(
+                function,
+                getInvocationConvention(function.signature(), function.functionNullability()));
+        Optional<Object> receiver = resolveReceiver(function, implementation);
+        return new PreparedInvocation(implementation, receiver);
+    }
+
     public Object invoke(ResolvedFunction function, ConnectorSession session, Object... arguments)
     {
         return invoke(function, session, Arrays.asList(arguments));
@@ -60,20 +81,16 @@ public class InterpretedFunctionInvoker
      */
     public Object invoke(ResolvedFunction function, ConnectorSession session, List<Object> arguments)
     {
-        ScalarFunctionImplementation implementation = functionManager.getScalarFunctionImplementation(function, getInvocationConvention(function.signature(), function.functionNullability()));
+        return invoke(function, session, arguments, prepare(function));
+    }
+
+    public Object invoke(ResolvedFunction function, ConnectorSession session, List<Object> arguments, PreparedInvocation prepared)
+    {
+        ScalarFunctionImplementation implementation = prepared.implementation();
         MethodHandle method = implementation.getMethodHandle();
 
         List<Object> actualArguments = new ArrayList<>();
-
-        // handle function on instance method, to allow use of fields
-        if (implementation.getInstanceFactory().isPresent()) {
-            try {
-                actualArguments.add(implementation.getInstanceFactory().get().invoke());
-            }
-            catch (Throwable throwable) {
-                throw propagate(throwable);
-            }
-        }
+        prepared.receiver().ifPresent(actualArguments::add);
 
         // add session
         if (method.type().parameterCount() > actualArguments.size() && method.type().parameterType(actualArguments.size()) == ConnectorSession.class) {
@@ -103,6 +120,36 @@ public class InterpretedFunctionInvoker
         catch (Throwable throwable) {
             throw propagate(throwable);
         }
+    }
+
+    private Optional<Object> resolveReceiver(ResolvedFunction function, ScalarFunctionImplementation implementation)
+    {
+        if (function.partialApplication().isPresent()) {
+            Object state = functionManager.computePartialEvaluationState(function)
+                    .orElseThrow(() -> new TrinoException(
+                            FUNCTION_IMPLEMENTATION_ERROR,
+                            "Partial evaluation of %s did not return state for bound arguments %s".formatted(
+                                    function.partialApplication().orElseThrow().originalSignature(),
+                                    function.partialApplication().orElseThrow().boundArguments().keySet())));
+            if (implementation.getInstanceFactory().isPresent()) {
+                try {
+                    return Optional.of(implementation.getInstanceFactory().orElseThrow().invoke(state));
+                }
+                catch (Throwable throwable) {
+                    throw propagate(throwable);
+                }
+            }
+            return Optional.of(state);
+        }
+        if (implementation.getInstanceFactory().isPresent()) {
+            try {
+                return Optional.of(implementation.getInstanceFactory().orElseThrow().invoke());
+            }
+            catch (Throwable throwable) {
+                throw propagate(throwable);
+            }
+        }
+        return Optional.empty();
     }
 
     private static InvocationConvention getInvocationConvention(BoundSignature signature, FunctionNullability functionNullability)

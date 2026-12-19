@@ -14,19 +14,25 @@
 package io.trino.metadata;
 
 import com.google.common.cache.CacheBuilder;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.errorprone.annotations.FormatMethod;
 import com.google.inject.Inject;
+import io.airlift.log.Logger;
 import io.trino.FeaturesConfig;
 import io.trino.cache.NonEvictableCache;
 import io.trino.connector.CatalogHandle;
 import io.trino.connector.CatalogServiceProvider;
 import io.trino.connector.system.GlobalSystemConnector;
+import io.trino.metadata.ResolvedFunction.PartialApplication;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.expression.Constant;
 import io.trino.spi.function.AggregationImplementation;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.ColumnarScalarFunction;
@@ -35,18 +41,25 @@ import io.trino.spi.function.FunctionProvider;
 import io.trino.spi.function.InOut;
 import io.trino.spi.function.InvocationConvention;
 import io.trino.spi.function.InvocationConvention.InvocationArgumentConvention;
+import io.trino.spi.function.PartialEvaluationContext;
+import io.trino.spi.function.PartialEvaluationResult;
 import io.trino.spi.function.ScalarFunctionImplementation;
 import io.trino.spi.function.WindowFunctionSupplier;
 import io.trino.spi.function.table.TableFunctionProcessorProvider;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeOperators;
 import io.trino.type.BlockTypeOperators;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.throwIfInstanceOf;
@@ -62,6 +75,7 @@ import static java.util.Objects.requireNonNull;
 
 public class FunctionManager
 {
+    private static final Logger log = Logger.get(FunctionManager.class);
     private static final boolean ASSERTIONS_ENABLED = FunctionManager.class.desiredAssertionStatus();
     private static final MethodHandle NEVER_FAILS_VIOLATED;
 
@@ -81,6 +95,8 @@ public class FunctionManager
     private final NonEvictableCache<ResolvedFunction, Optional<ColumnarScalarFunction>> specializedColumnarScalarCache;
     private final NonEvictableCache<ResolvedFunction, AggregationImplementation> specializedAggregationCache;
     private final NonEvictableCache<ResolvedFunction, WindowFunctionSupplier> specializedWindowCache;
+    private final NonEvictableCache<DependenciesKey, FunctionDependencies> functionDependenciesCache;
+    private final FunctionDependencies emptyFunctionDependencies;
 
     private final CatalogServiceProvider<FunctionProvider> functionProviders;
     private final GlobalFunctionCatalog globalFunctionCatalog;
@@ -105,6 +121,12 @@ public class FunctionManager
                 .maximumSize(1000)
                 .expireAfterWrite(ofHours(1)));
 
+        functionDependenciesCache = buildNonEvictableCache(CacheBuilder.newBuilder()
+                .maximumSize(1000)
+                .expireAfterWrite(ofHours(1)));
+
+        emptyFunctionDependencies = new InternalFunctionDependencies(this::getScalarFunctionImplementation, ImmutableMap.of(), ImmutableSet.of());
+
         this.functionProviders = requireNonNull(functionProviders, "functionProviders is null");
         this.globalFunctionCatalog = requireNonNull(globalFunctionCatalog, "globalFunctionCatalog is null");
         this.languageFunctionProvider = requireNonNull(languageFunctionProvider, "functionProvider is null");
@@ -112,8 +134,12 @@ public class FunctionManager
 
     public ScalarFunctionImplementation getScalarFunctionImplementation(ResolvedFunction resolvedFunction, InvocationConvention invocationConvention)
     {
+        ResolvedFunction cacheFunction = resolvedFunction.withoutBoundValues();
         try {
-            return uncheckedCacheGet(specializedScalarCache, new FunctionKey(resolvedFunction, invocationConvention), () -> getScalarFunctionImplementationInternal(resolvedFunction, invocationConvention));
+            return uncheckedCacheGet(
+                    specializedScalarCache,
+                    new FunctionKey(cacheFunction, invocationConvention),
+                    () -> getScalarFunctionImplementationInternal(cacheFunction, invocationConvention));
         }
         catch (UncheckedExecutionException e) {
             throwIfInstanceOf(e.getCause(), TrinoException.class);
@@ -121,10 +147,122 @@ public class FunctionManager
         }
     }
 
+    public boolean supportsPartialEvaluation(ResolvedFunction resolvedFunction)
+    {
+        return !isTrinoSqlLanguageFunction(resolvedFunction.functionId())
+                && getFunctionProvider(resolvedFunction).supportsPartialEvaluation(resolvedFunction.functionId());
+    }
+
+    public Optional<PartialEvaluationResult> partiallyEvaluate(
+            ResolvedFunction resolvedFunction,
+            List<Optional<Constant>> constantArguments)
+    {
+        if (isTrinoSqlLanguageFunction(resolvedFunction.functionId())) {
+            return Optional.empty();
+        }
+        BoundSignature originalSignature = resolvedFunction.partialApplication()
+                .map(PartialApplication::originalSignature)
+                .orElse(resolvedFunction.signature());
+        checkArgument(
+                originalSignature.getArgumentTypes().size() == constantArguments.size(),
+                "Expected %s argument slots for %s, but got %s",
+                originalSignature.getArgumentTypes().size(),
+                originalSignature,
+                constantArguments.size());
+        FunctionProvider functionProvider = getFunctionProvider(resolvedFunction);
+        if (!functionProvider.supportsPartialEvaluation(resolvedFunction.functionId())) {
+            return Optional.empty();
+        }
+
+        for (int index = 0; index < constantArguments.size(); index++) {
+            Optional<Constant> constant = constantArguments.get(index);
+            if (constant.isPresent()) {
+                Constant value = constant.orElseThrow();
+                checkArgument(
+                        value.getType().equals(originalSignature.getArgumentType(index)),
+                        "Expected constant argument %s of %s to have type %s, but got %s",
+                        index,
+                        originalSignature,
+                        originalSignature.getArgumentType(index),
+                        value.getType());
+            }
+        }
+
+        Optional<PartialEvaluationResult> result;
+        try {
+            result = functionProvider.partiallyEvaluate(
+                    resolvedFunction.functionId(),
+                    originalSignature,
+                    getFunctionDependencies(resolvedFunction),
+                    new PartialEvaluationContext(constantArguments));
+        }
+        catch (TrinoException e) {
+            if (e.getErrorCode().equals(FUNCTION_IMPLEMENTATION_ERROR.toErrorCode())) {
+                throw e;
+            }
+            log.debug(e, "Partial evaluation failed for %s; falling back to canonical implementation", originalSignature);
+            return Optional.empty();
+        }
+        catch (RuntimeException e) {
+            log.debug(e, "Partial evaluation failed for %s; falling back to canonical implementation", originalSignature);
+            return Optional.empty();
+        }
+
+        result.ifPresent(value -> verifyPartialEvaluationResult(originalSignature, constantArguments, value));
+        return result;
+    }
+
+    public Optional<Object> computePartialEvaluationState(ResolvedFunction resolvedFunction)
+    {
+        if (resolvedFunction.partialApplication().isEmpty()) {
+            return Optional.empty();
+        }
+        PartialApplication application = resolvedFunction.partialApplication().orElseThrow();
+        return computePartialEvaluationState(resolvedFunction, ImmutableList.copyOf(application.boundArguments().values()));
+    }
+
+    public Optional<Object> computePartialEvaluationState(ResolvedFunction resolvedFunction, List<Constant> constantValues)
+    {
+        if (resolvedFunction.partialApplication().isEmpty()) {
+            return Optional.empty();
+        }
+        PartialApplication application = resolvedFunction.partialApplication().orElseThrow();
+        Set<Integer> constantPositions = application.boundArguments().keySet();
+        checkArgument(
+                constantPositions.size() == constantValues.size(),
+                "Expected %s constant values for %s, but got %s",
+                constantPositions.size(),
+                application.originalSignature(),
+                constantValues.size());
+        int arity = application.originalSignature().getArgumentTypes().size();
+        List<Optional<Constant>> maskedConstants = new ArrayList<>(Collections.nCopies(arity, Optional.empty()));
+        int index = 0;
+        for (int position : constantPositions) {
+            maskedConstants.set(position, Optional.of(constantValues.get(index++)));
+        }
+        Optional<PartialEvaluationResult> result = partiallyEvaluate(resolvedFunction, maskedConstants);
+        if (result.isPresent()
+                && result.orElseThrow() instanceof PartialEvaluationResult.PartiallyEvaluated specialized
+                && specialized.constantPositions().equals(constantPositions)) {
+            return Optional.of(specialized.state());
+        }
+        return Optional.empty();
+    }
+
     private ScalarFunctionImplementation getScalarFunctionImplementationInternal(ResolvedFunction resolvedFunction, InvocationConvention invocationConvention)
     {
         ScalarFunctionImplementation scalarFunctionImplementation;
-        if (isTrinoSqlLanguageFunction(resolvedFunction.functionId())) {
+        boolean hasPartialEvaluationState = resolvedFunction.partialApplication().isPresent();
+        if (hasPartialEvaluationState) {
+            PartialApplication application = resolvedFunction.partialApplication().orElseThrow();
+            scalarFunctionImplementation = getFunctionProvider(resolvedFunction).getPartiallyEvaluatedScalarFunctionImplementation(
+                    resolvedFunction.functionId(),
+                    application.originalSignature(),
+                    getFunctionDependencies(resolvedFunction),
+                    application.boundArguments().keySet(),
+                    invocationConvention);
+        }
+        else if (isTrinoSqlLanguageFunction(resolvedFunction.functionId())) {
             scalarFunctionImplementation = languageFunctionProvider.specialize(resolvedFunction.functionId(), invocationConvention, this);
         }
         else {
@@ -136,7 +274,7 @@ public class FunctionManager
                     invocationConvention);
         }
 
-        verifyMethodHandleSignature(resolvedFunction.signature(), scalarFunctionImplementation, invocationConvention);
+        verifyMethodHandleSignature(resolvedFunction.signature(), scalarFunctionImplementation, invocationConvention, hasPartialEvaluationState);
         if (ASSERTIONS_ENABLED && resolvedFunction.neverFails()) {
             scalarFunctionImplementation = reportIfNeverFailsViolated(resolvedFunction, scalarFunctionImplementation);
         }
@@ -149,8 +287,9 @@ public class FunctionManager
             return Optional.empty();
         }
 
+        ResolvedFunction cacheFunction = resolvedFunction.withoutBoundValues();
         try {
-            return uncheckedCacheGet(specializedColumnarScalarCache, resolvedFunction, () -> getColumnarScalarFunctionInternal(resolvedFunction));
+            return uncheckedCacheGet(specializedColumnarScalarCache, cacheFunction, () -> getColumnarScalarFunctionInternal(cacheFunction));
         }
         catch (UncheckedExecutionException e) {
             throwIfInstanceOf(e.getCause(), TrinoException.class);
@@ -160,9 +299,12 @@ public class FunctionManager
 
     private Optional<ColumnarScalarFunction> getColumnarScalarFunctionInternal(ResolvedFunction resolvedFunction)
     {
+        BoundSignature signature = resolvedFunction.partialApplication()
+                .map(PartialApplication::originalSignature)
+                .orElse(resolvedFunction.signature());
         Optional<ColumnarScalarFunction> implementation = getFunctionProvider(resolvedFunction).getColumnarScalarFunction(
                 resolvedFunction.functionId(),
-                resolvedFunction.signature(),
+                signature,
                 getFunctionDependencies(resolvedFunction));
         if (ASSERTIONS_ENABLED && resolvedFunction.neverFails()) {
             implementation = implementation.map(delegate -> (session, arguments, selectedPositions) -> {
@@ -179,17 +321,23 @@ public class FunctionManager
 
     private static ScalarFunctionImplementation reportIfNeverFailsViolated(ResolvedFunction resolvedFunction, ScalarFunctionImplementation scalarFunctionImplementation)
     {
-        MethodHandle target = scalarFunctionImplementation.getMethodHandle();
-        MethodHandle thrower = MethodHandles.throwException(target.type().returnType(), RuntimeException.class);
-        MethodHandle constructViolation = MethodHandles.insertArguments(NEVER_FAILS_VIOLATED, 0, resolvedFunction.signature().toString());
-        MethodHandle throwViolation = MethodHandles.filterArguments(thrower, 0, constructViolation);
-        MethodHandle wrapped = MethodHandles.catchException(target, Throwable.class, throwViolation);
+        MethodHandle wrapped = wrapNeverFails(resolvedFunction, scalarFunctionImplementation.getMethodHandle());
+        Optional<MethodHandle> wrappedInstanceFactory = scalarFunctionImplementation.getInstanceFactory()
+                .map(factory -> wrapNeverFails(resolvedFunction, factory));
 
         return ScalarFunctionImplementation.builder()
                 .methodHandle(wrapped)
-                .instanceFactory(scalarFunctionImplementation.getInstanceFactory())
+                .instanceFactory(wrappedInstanceFactory)
                 .lambdaInterfaces(scalarFunctionImplementation.getLambdaInterfaces())
                 .build();
+    }
+
+    private static MethodHandle wrapNeverFails(ResolvedFunction resolvedFunction, MethodHandle target)
+    {
+        MethodHandle thrower = MethodHandles.throwException(target.type().returnType(), RuntimeException.class);
+        MethodHandle constructViolation = MethodHandles.insertArguments(NEVER_FAILS_VIOLATED, 0, resolvedFunction.signature().toString());
+        MethodHandle throwViolation = MethodHandles.filterArguments(thrower, 0, constructViolation);
+        return MethodHandles.catchException(target, Throwable.class, throwViolation);
     }
 
     private static RuntimeException neverFailsViolated(String signature, Throwable callException)
@@ -258,7 +406,13 @@ public class FunctionManager
 
     private FunctionDependencies getFunctionDependencies(ResolvedFunction resolvedFunction)
     {
-        return new InternalFunctionDependencies(this::getScalarFunctionImplementation, resolvedFunction.typeDependencies(), resolvedFunction.functionDependencies());
+        if (resolvedFunction.typeDependencies().isEmpty() && resolvedFunction.functionDependencies().isEmpty()) {
+            return emptyFunctionDependencies;
+        }
+        return uncheckedCacheGet(
+                functionDependenciesCache,
+                new DependenciesKey(resolvedFunction.typeDependencies(), resolvedFunction.functionDependencies()),
+                () -> new InternalFunctionDependencies(this::getScalarFunctionImplementation, resolvedFunction.typeDependencies(), resolvedFunction.functionDependencies()));
     }
 
     private FunctionProvider getFunctionProvider(ResolvedFunction resolvedFunction)
@@ -270,7 +424,11 @@ public class FunctionManager
         return functionProviders.getService(resolvedFunction.catalogHandle());
     }
 
-    private static void verifyMethodHandleSignature(BoundSignature boundSignature, ScalarFunctionImplementation scalarFunctionImplementation, InvocationConvention convention)
+    private static void verifyMethodHandleSignature(
+            BoundSignature boundSignature,
+            ScalarFunctionImplementation scalarFunctionImplementation,
+            InvocationConvention convention,
+            boolean hasPartialEvaluationState)
     {
         MethodHandle methodHandle = scalarFunctionImplementation.getMethodHandle();
         MethodType methodType = methodHandle.type();
@@ -285,7 +443,7 @@ public class FunctionManager
                 .sum();
         expectedParameterCount += methodType.parameterList().stream().filter(ConnectorSession.class::equals).count();
         expectedParameterCount += convention.getReturnConvention().getParameterCount();
-        if (scalarFunctionImplementation.getInstanceFactory().isPresent()) {
+        if (hasPartialEvaluationState || scalarFunctionImplementation.getInstanceFactory().isPresent()) {
             expectedParameterCount++;
         }
         checkArgument(expectedParameterCount == methodType.parameterCount(),
@@ -297,7 +455,16 @@ public class FunctionManager
         if (scalarFunctionImplementation.getInstanceFactory().isPresent()) {
             verifyFunctionSignature(convention.supportsInstanceFactory(), "Method requires instance factory, but calling convention does not support an instance factory");
             MethodHandle factoryMethod = scalarFunctionImplementation.getInstanceFactory().orElseThrow();
+            int expectedFactoryParams = hasPartialEvaluationState ? 1 : 0;
+            verifyFunctionSignature(
+                    factoryMethod.type().parameterCount() == expectedFactoryParams,
+                    "Expected instance factory to have %s parameters, but got %s",
+                    expectedFactoryParams,
+                    factoryMethod.type().parameterCount());
             verifyFunctionSignature(methodType.parameterType(parameterIndex).equals(factoryMethod.type().returnType()), "Invalid return type");
+            parameterIndex++;
+        }
+        else if (hasPartialEvaluationState) {
             parameterIndex++;
         }
 
@@ -404,6 +571,43 @@ public class FunctionManager
         }
     }
 
+    private static void verifyPartialEvaluationResult(
+            BoundSignature boundSignature,
+            List<Optional<Constant>> constantArguments,
+            PartialEvaluationResult result)
+    {
+        switch (result) {
+            case PartialEvaluationResult.Identity(int argumentIndex) -> {
+                verifyFunctionSignature(
+                        argumentIndex < boundSignature.getArgumentTypes().size(),
+                        "Invalid identity argument index %s for %s",
+                        argumentIndex,
+                        boundSignature);
+                verifyFunctionSignature(
+                        boundSignature.getArgumentType(argumentIndex).equals(boundSignature.getReturnType()),
+                        "Identity argument %s of %s has type %s, which does not match return type %s",
+                        argumentIndex,
+                        boundSignature,
+                        boundSignature.getArgumentType(argumentIndex),
+                        boundSignature.getReturnType());
+            }
+            case PartialEvaluationResult.PartiallyEvaluated(Set<Integer> constantPositions, Object _, boolean _) -> {
+                for (int argumentIndex : constantPositions) {
+                    verifyFunctionSignature(
+                            argumentIndex >= 0 && argumentIndex < boundSignature.getArgumentTypes().size(),
+                            "Invalid consumed argument index %s for %s",
+                            argumentIndex,
+                            boundSignature);
+                    verifyFunctionSignature(
+                            constantArguments.get(argumentIndex).isPresent(),
+                            "Consumed argument %s of %s is not constant",
+                            argumentIndex,
+                            boundSignature);
+                }
+            }
+        }
+    }
+
     @FormatMethod
     private static void verifyFunctionSignature(boolean check, String message, Object... args)
     {
@@ -420,6 +624,8 @@ public class FunctionManager
             requireNonNull(invocationConvention, "invocationConvention is null");
         }
     }
+
+    private record DependenciesKey(Map<TypeDescriptor, Type> typeDependencies, Set<ResolvedFunction> functionDependencies) {}
 
     private static class DefaultTestingFunctionManagerHolder
     {

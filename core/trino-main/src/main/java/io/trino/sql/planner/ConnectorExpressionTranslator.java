@@ -58,11 +58,8 @@ import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.tree.QualifiedName;
-import io.trino.type.JoniRegexp;
 import io.trino.type.JsonPathType;
 import io.trino.type.LikePattern;
-import io.trino.type.Re2JRegexp;
-import io.trino.type.Re2JRegexpType;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -128,7 +125,6 @@ import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.planner.EngineExpressions.ENGINE_EXPRESSION_FUNCTION_NAME;
 import static io.trino.type.CharVarcharCoercion.LEGACY;
-import static io.trino.type.JoniRegexpType.JONI_REGEXP;
 import static io.trino.type.LikeFunctions.LIKE_FUNCTION_NAME;
 import static io.trino.type.LikeFunctions.LIKE_PATTERN_FUNCTION_NAME;
 import static io.trino.type.LikePatternType.LIKE_PATTERN;
@@ -432,13 +428,12 @@ public final class ConnectorExpressionTranslator
                     return Optional.empty();
                 }
                 Expression expression = translated.get();
-                if ((formalType == JONI_REGEXP || formalType instanceof Re2JRegexpType || formalType instanceof JsonPathType)
-                        && argumentType instanceof VarcharType) {
-                    // These types are not used in connector expressions, so require special handling when translating back to expressions.
+                if ((formalType instanceof JsonPathType || formalType.equals(VARCHAR)) && argumentType instanceof VarcharType && !argumentType.equals(formalType)) {
+                    // JsonPathType is not exposed in connector expressions, and bounded varchar arguments widen cleanly to unbounded varchar.
                     expression = cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), expression, formalType);
                 }
                 else if (!argumentType.equals(formalType)) {
-                    // There are no implicit coercions in connector expressions except for engine types that are not exposed in connector expressions.
+                    // Connector expressions have no implicit coercions beyond the conversions handled above.
                     throw new IllegalArgumentException("Unexpected type %s for argument %s of type %s of %s".formatted(argumentType, formalType, i, functionName));
                 }
                 builder.addArgument(expression);
@@ -805,44 +800,51 @@ public final class ConnectorExpressionTranslator
                 return translateComparison(node.type(), comparison, context);
             }
 
-            CatalogSchemaFunctionName functionName = node.function().name();
+            CatalogSchemaFunctionName functionName = node.function().partialApplication()
+                    .map(partialApplication -> partialApplication.originalSignature().getName())
+                    .orElse(node.function().name());
             checkArgument(!isDynamicFilterFunction(functionName), "Dynamic filter has no meaning for a connector, it should not be translated into ConnectorExpression");
 
-            if (functionName.equals(builtinFunctionName(LIKE_FUNCTION_NAME))) {
-                return translateLike(node, context);
-            }
-            else if (functionName.equals(builtinFunctionName(NEGATION))) {
-                return translateNegation(node, context);
-            }
-            else if (functionName.equals(builtinFunctionName(ADD))) {
-                return process(node.arguments().get(0), context).flatMap(left -> process(node.arguments().get(1), context).map(right ->
-                        new io.trino.spi.expression.Call(node.type(), ADD_FUNCTION_NAME, ImmutableList.of(left, right))));
-            }
-            else if (functionName.equals(builtinFunctionName(SUBTRACT))) {
-                return process(node.arguments().get(0), context).flatMap(left -> process(node.arguments().get(1), context).map(right ->
-                        new io.trino.spi.expression.Call(node.type(), SUBTRACT_FUNCTION_NAME, ImmutableList.of(left, right))));
-            }
-            else if (functionName.equals(builtinFunctionName(MULTIPLY))) {
-                return process(node.arguments().get(0), context).flatMap(left -> process(node.arguments().get(1), context).map(right ->
-                        new io.trino.spi.expression.Call(node.type(), MULTIPLY_FUNCTION_NAME, ImmutableList.of(left, right))));
-            }
-            else if (functionName.equals(builtinFunctionName(DIVIDE))) {
-                return process(node.arguments().get(0), context).flatMap(left -> process(node.arguments().get(1), context).map(right ->
-                        new io.trino.spi.expression.Call(node.type(), DIVIDE_FUNCTION_NAME, ImmutableList.of(left, right))));
-            }
-            else if (functionName.equals(builtinFunctionName(MODULO))) {
-                return process(node.arguments().get(0), context).flatMap(left -> process(node.arguments().get(1), context).map(right ->
-                        new io.trino.spi.expression.Call(node.type(), MODULO_FUNCTION_NAME, ImmutableList.of(left, right))));
+            if (node.function().partialApplication().isEmpty()) {
+                if (functionName.equals(builtinFunctionName(LIKE_FUNCTION_NAME))) {
+                    return translateLike(node, context);
+                }
+                else if (functionName.equals(builtinFunctionName(NEGATION))) {
+                    return translateNegation(node, context);
+                }
+                else if (functionName.equals(builtinFunctionName(ADD))) {
+                    return process(node.arguments().get(0), context).flatMap(left -> process(node.arguments().get(1), context).map(right ->
+                            new io.trino.spi.expression.Call(node.type(), ADD_FUNCTION_NAME, ImmutableList.of(left, right))));
+                }
+                else if (functionName.equals(builtinFunctionName(SUBTRACT))) {
+                    return process(node.arguments().get(0), context).flatMap(left -> process(node.arguments().get(1), context).map(right ->
+                            new io.trino.spi.expression.Call(node.type(), SUBTRACT_FUNCTION_NAME, ImmutableList.of(left, right))));
+                }
+                else if (functionName.equals(builtinFunctionName(MULTIPLY))) {
+                    return process(node.arguments().get(0), context).flatMap(left -> process(node.arguments().get(1), context).map(right ->
+                            new io.trino.spi.expression.Call(node.type(), MULTIPLY_FUNCTION_NAME, ImmutableList.of(left, right))));
+                }
+                else if (functionName.equals(builtinFunctionName(DIVIDE))) {
+                    return process(node.arguments().get(0), context).flatMap(left -> process(node.arguments().get(1), context).map(right ->
+                            new io.trino.spi.expression.Call(node.type(), DIVIDE_FUNCTION_NAME, ImmutableList.of(left, right))));
+                }
+                else if (functionName.equals(builtinFunctionName(MODULO))) {
+                    return process(node.arguments().get(0), context).flatMap(left -> process(node.arguments().get(1), context).map(right ->
+                            new io.trino.spi.expression.Call(node.type(), MODULO_FUNCTION_NAME, ImmutableList.of(left, right))));
+                }
             }
 
-            ImmutableList.Builder<ConnectorExpression> arguments = ImmutableList.builder();
+            ImmutableList.Builder<ConnectorExpression> remainingArguments = ImmutableList.builderWithExpectedSize(node.arguments().size());
             for (Expression argumentExpression : node.arguments()) {
                 Optional<ConnectorExpression> argument = process(argumentExpression, context);
                 if (argument.isEmpty()) {
                     return Optional.empty();
                 }
-                arguments.add(argument.get());
+                remainingArguments.add(argument.get());
             }
+            List<ConnectorExpression> arguments = node.function().interleaveArguments(
+                    remainingArguments.build(),
+                    bound -> bound);
 
             FunctionName name;
             if (isInlineFunction(functionName)) {
@@ -854,7 +856,7 @@ public final class ConnectorExpressionTranslator
             else {
                 name = new FunctionName(Optional.of(new CatalogSchemaName(functionName.catalogName(), functionName.schemaName())), functionName.functionName());
             }
-            return Optional.of(new io.trino.spi.expression.Call(node.type(), name, arguments.build()));
+            return Optional.of(new io.trino.spi.expression.Call(node.type(), name, arguments));
         }
 
         @Override
@@ -949,21 +951,11 @@ public final class ConnectorExpressionTranslator
 
         private boolean isSpecialType(Type type)
         {
-            return type.equals(JONI_REGEXP) ||
-                    type instanceof Re2JRegexpType ||
-                    type instanceof JsonPathType;
+            return type instanceof JsonPathType;
         }
 
         private ConnectorExpression constantFor(Type type, Object value)
         {
-            if (type == JONI_REGEXP) {
-                Slice pattern = ((JoniRegexp) value).pattern();
-                return new io.trino.spi.expression.Constant(pattern, createVarcharType(countCodePoints(pattern)));
-            }
-            if (type instanceof Re2JRegexpType) {
-                Slice pattern = Slices.utf8Slice(((Re2JRegexp) value).pattern());
-                return new io.trino.spi.expression.Constant(pattern, createVarcharType(countCodePoints(pattern)));
-            }
             if (type instanceof JsonPathType) {
                 Slice pattern = Slices.utf8Slice(((JsonPath) value).pattern());
                 return new io.trino.spi.expression.Constant(pattern, createVarcharType(countCodePoints(pattern)));

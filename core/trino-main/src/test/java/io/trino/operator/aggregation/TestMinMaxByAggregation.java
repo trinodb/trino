@@ -14,7 +14,6 @@
 package io.trino.operator.aggregation;
 
 import com.google.common.collect.ImmutableList;
-import io.trino.FeaturesConfig;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.metadata.TypeRegistry;
 import io.trino.spi.type.ArrayType;
@@ -55,7 +54,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class TestMinMaxByAggregation
 {
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
-    private static final Collection<Type> STANDARD_TYPES = new TypeRegistry(new TypeOperators(), new FeaturesConfig()).getTypes();
+    private static final Collection<Type> STANDARD_TYPES = new TypeRegistry(new TypeOperators()).getTypes();
 
     @Test
     public void testAllRegistered()
