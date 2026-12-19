@@ -3119,6 +3119,12 @@ public class TestGeoFunctions
         assertThat((Double) assertions.function("ST_Y", "ST_Transform(ST_SetSRID(ST_Point(-7913502.22541039, 5215164.63048419), 3857), 4326)").evaluate().value())
                 .isCloseTo(42.3607, within(1e-9));
 
+        assertThat((Double) assertions.function("ST_X", "ST_Transform(ST_SetSRID(ST_Point(-0.7838991186923067, 44.634393397764455), 4326), 2154)").evaluate().value())
+                .isCloseTo(400000, within(1e-3));
+
+        assertThat((Double) assertions.function("ST_Y", "ST_Transform(ST_SetSRID(ST_Point(-0.7838991186923067, 44.634393397764455), 4326), 2154)").evaluate().value())
+                .isCloseTo(6400000, within(1e-3));
+
         assertThat(assertions.function("ST_SRID", "ST_TransformXY(ST_SetSRID(ST_Point(-71.0882, 42.3607, DOUBLE '9'), 4326), 3857)"))
                 .hasType(INTEGER)
                 .isEqualTo(3857);
