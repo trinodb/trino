@@ -277,3 +277,34 @@ A value of `0` disables this optimization.
 
 When enabled the cost based optimizer is used to determine if repartitioning the output of an
 already partitioned stage is necessary.
+
+## `optimizer.share-common-fragments`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `false`
+- **Session property:** `share_common_fragments`
+
+Compute identical parts of a query only once. A query that references a common
+table expression several times is planned with one copy of the expression per
+reference. When the copies are identical, only one of them is executed, and its
+result is read by every reference. Copies that use nondeterministic functions,
+such as `random()`, are not shared. A shared copy also returns the same rows to
+every reference when the result of the expression is not fully determined, for
+example with `LIMIT` and no `ORDER BY`.
+
+Dynamic filters that only some of the copies use are not applied to the shared
+copy. Sharing is not applied when
+[fault-tolerant execution](/admin/fault-tolerant-execution) is enabled.
+
+## `optimizer.share-common-fragments-max-size`
+
+- **Type:** {ref}`prop-type-data-size`
+- **Default value:** `256MB`
+- **Session property:** `share_common_fragments_max_size`
+
+The maximum estimated size of a shared result. The result is kept in memory
+until every reference has read it, also beyond `sink.max-buffer-size`, because
+the references can wait for each other, for example the build and the probe
+side of a join. A query with a shared result can therefore use more memory than
+without sharing when the estimate is too low. Results with an unknown or a
+larger estimated size are not shared.
