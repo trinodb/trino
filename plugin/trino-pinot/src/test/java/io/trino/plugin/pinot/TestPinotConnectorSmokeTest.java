@@ -2107,18 +2107,37 @@ public class TestPinotConnectorSmokeTest
                 AggregationNode.class,
                 ExchangeNode.class,
                 ExchangeNode.class);
-        countDistinctAndNonDistinctNotPushedDown(
-                withPreAggregate,
-                AggregationNode.class,
-                ExchangeNode.class,
-                ExchangeNode.class,
-                AggregationNode.class,
-                ProjectNode.class,
-                AggregationNode.class,
-                ExchangeNode.class,
-                ExchangeNode.class,
-                AggregationNode.class,
-                GroupIdNode.class);
+        // max(long_col) reads a grouping column, so its partial aggregation stays above GroupId
+        for (String aggregations : List.of("MAX(long_col), COUNT(DISTINCT long_col)", "COUNT(DISTINCT long_col), MAX(long_col)")) {
+            assertThat(query(withPreAggregate, "SELECT bool_col, " + aggregations + " FROM " + ALL_TYPES_TABLE + " GROUP BY bool_col"))
+                    .isNotFullyPushedDown(
+                            AggregationNode.class,
+                            ExchangeNode.class,
+                            ExchangeNode.class,
+                            AggregationNode.class,
+                            ProjectNode.class,
+                            AggregationNode.class,
+                            ExchangeNode.class,
+                            ExchangeNode.class,
+                            AggregationNode.class,
+                            GroupIdNode.class);
+        }
+        // count(*) is pre-aggregated below GroupId
+        for (String aggregations : List.of("COUNT(*), COUNT(DISTINCT long_col)", "COUNT(DISTINCT long_col), COUNT(*)")) {
+            assertThat(query(withPreAggregate, "SELECT bool_col, " + aggregations + " FROM " + ALL_TYPES_TABLE + " GROUP BY bool_col"))
+                    .isNotFullyPushedDown(
+                            AggregationNode.class,
+                            ExchangeNode.class,
+                            ExchangeNode.class,
+                            AggregationNode.class,
+                            ProjectNode.class,
+                            AggregationNode.class,
+                            ExchangeNode.class,
+                            ExchangeNode.class,
+                            AggregationNode.class,
+                            GroupIdNode.class,
+                            AggregationNode.class);
+        }
         // Test queries with no grouping columns
         globalCountDistinctAndNonDistinctNotPushedDown(
                 withMarkDistinct,
