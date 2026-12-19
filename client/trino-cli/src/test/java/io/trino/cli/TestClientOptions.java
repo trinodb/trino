@@ -23,12 +23,14 @@ import io.trino.cli.ClientOptions.OutputFormat;
 import io.trino.client.ClientSession;
 import io.trino.client.uri.TrinoUri;
 import io.trino.jdbc.NonRegisteringTrinoDriver;
+import io.trino.jdbc.TrinoConnectionProperty;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import picocli.CommandLine;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -238,10 +240,8 @@ public class TestClientOptions
             Set<String> names = Arrays.stream(driver.getPropertyInfo("jdbc:trino://localhost", new Properties()))
                     .map(property -> property.name)
                     .collect(toImmutableSet());
-            for (Field field : TrinoConnectionProperties.class.getDeclaredFields()) {
-                if (field.getType() == String.class && Modifier.isStatic(field.getModifiers())) {
-                    assertThat(names).contains((String) field.get(null));
-                }
+            for (TrinoConnectionProperty property : TrinoConnectionProperty.values()) {
+                assertThat(names).contains(property.getKey());
             }
         }
     }
@@ -313,6 +313,17 @@ public class TestClientOptions
         assertThat(properties.getProperty("SSL")).isEqualTo("false");
         assertThat(properties.getProperty("source")).isEqualTo("trino-cli");
         assertThat(properties.getProperty("externalAuthenticationTokenCache")).isEqualTo("MEMORY");
+    }
+
+    @Test
+    public void testExplicitUrlProperties()
+    {
+        assertThat(NonRegisteringTrinoDriver.getExplicitPropertyNames(URI.create("trino://example.com:443/catalog/schema?source=test")))
+                .containsExactlyInAnyOrder("catalog", "schema", "source");
+        assertThat(NonRegisteringTrinoDriver.getExplicitPropertyNames(URI.create("https://example.com?SSL=false")))
+                .containsExactly("SSL");
+        assertThatThrownBy(() -> TrinoConnectionFactory.toJdbcUrl(createConsole("trino://example.com?source=a&source=b").clientOptions, ImmutableMap.of()))
+                .hasMessage("Connection property source is in the URL multiple times");
     }
 
     @Test

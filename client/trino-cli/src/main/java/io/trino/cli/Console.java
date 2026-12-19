@@ -21,6 +21,7 @@ import io.trino.cli.ClientOptions.PropertyMapping;
 import io.trino.cli.Trino.VersionProvider;
 import io.trino.cli.lexer.StatementSplitter;
 import io.trino.cli.lexer.StatementSplitter.Statement;
+import io.trino.jdbc.TrinoConnectionProperty;
 import org.jline.reader.EndOfFileException;
 import org.jline.reader.History;
 import org.jline.reader.UserInterruptException;
@@ -251,7 +252,8 @@ public class Console
     {
         if (userObject instanceof Field) {
             return Optional.ofNullable(((Field) userObject).getAnnotation(PropertyMapping.class))
-                    .map(PropertyMapping::value);
+                    .map(PropertyMapping::value)
+                    .map(TrinoConnectionProperty::getKey);
         }
 
         return Optional.empty();

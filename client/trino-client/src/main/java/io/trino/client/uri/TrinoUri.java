@@ -135,7 +135,11 @@ public class TrinoUri
     {
         this.restrictedProperties = ImmutableList.copyOf(requireNonNull(restrictedProperties, "restrictedProperties is null"));
         this.uri = requireNonNull(uri, "uri is null");
-        this.properties = mergeConnectionProperties(extractPropertiesFromUri(uri, restrictedProperties), requireNonNull(explicitProperties, "explicitProperties is null"));
+        Properties urlProperties = extractPropertiesFromUri(uri, restrictedProperties);
+        if (isSecureConnection(uri)) {
+            urlProperties.putIfAbsent(SSL.getKey(), SSL.encodeValue(true));
+        }
+        this.properties = mergeConnectionProperties(urlProperties, requireNonNull(explicitProperties, "explicitProperties is null"));
 
         // Validate passed properties
         validateConnectionProperties(properties);
@@ -577,6 +581,11 @@ public class TrinoUri
         return ConnectionProperties.allProperties();
     }
 
+    public static Set<String> getExplicitPropertyNames(URI uri)
+    {
+        return extractPropertiesFromUri(uri, ImmutableList.of()).stringPropertyNames();
+    }
+
     private static Properties extractPropertiesFromUri(URI uri, List<PropertyName> restrictedProperties)
     {
         Properties result = new Properties();
@@ -591,10 +600,6 @@ public class TrinoUri
 
         catalogAndSchema.getCatalog().ifPresent(value -> result.put(CATALOG.getKey(), value));
         catalogAndSchema.getSchema().ifPresent(value -> result.put(SCHEMA.getKey(), value));
-
-        if (isSecureConnection(uri)) {
-            result.put(SSL.getKey(), SSL.encodeValue(true));
-        }
 
         if (isNullOrEmpty(uri.getQuery())) {
             return result;

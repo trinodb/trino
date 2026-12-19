@@ -25,17 +25,17 @@ import java.util.Properties;
 import java.util.Set;
 
 import static io.trino.cli.JdbcUtils.configureConnection;
-import static io.trino.cli.TrinoConnectionProperties.CATALOG;
-import static io.trino.cli.TrinoConnectionProperties.PASSWORD;
-import static io.trino.cli.TrinoConnectionProperties.SCHEMA;
-import static io.trino.cli.TrinoConnectionProperties.USER;
+import static io.trino.jdbc.TrinoConnectionProperty.CATALOG;
+import static io.trino.jdbc.TrinoConnectionProperty.PASSWORD;
+import static io.trino.jdbc.TrinoConnectionProperty.SCHEMA;
+import static io.trino.jdbc.TrinoConnectionProperty.USER;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 class DriverManagerConnectionFactory
         implements ConnectionFactory
 {
-    private static final Set<String> GENERIC_DRIVER_PROPERTIES = ImmutableSet.of(USER, PASSWORD, CATALOG, SCHEMA);
+    private static final Set<String> GENERIC_DRIVER_PROPERTIES = ImmutableSet.of(USER.getKey(), PASSWORD.getKey(), CATALOG.getKey(), SCHEMA.getKey());
 
     private final String url;
     private final Properties properties;
@@ -60,11 +60,11 @@ class DriverManagerConnectionFactory
                     restrictedProperties.get(unsupportedProperties.iterator().next())));
         }
         Properties properties = new Properties();
-        if (options.password || restrictedProperties.containsKey(USER)) {
-            options.user.ifPresent(value -> properties.setProperty("user", value));
+        if (options.password || restrictedProperties.containsKey(USER.getKey())) {
+            options.user.ifPresent(value -> properties.setProperty(USER.getKey(), value));
         }
         if (options.password) {
-            properties.setProperty("password", options.getPassword());
+            properties.setProperty(PASSWORD.getKey(), options.getPassword());
         }
         return new DriverManagerConnectionFactory(jdbcUrl, properties, options.catalog, options.schema);
     }

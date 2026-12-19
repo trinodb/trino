@@ -15,6 +15,7 @@ package io.trino.jdbc;
 
 import io.trino.client.spooling.encoding.QueryDataDecoders;
 import io.trino.client.uri.HttpClientFactory;
+import io.trino.client.uri.TrinoUri;
 import okhttp3.Call;
 import okhttp3.ConnectionPool;
 import okhttp3.Dispatcher;
@@ -22,6 +23,7 @@ import okhttp3.OkHttpClient;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.net.URI;
 import java.sql.Connection;
 import java.sql.Driver;
 import java.sql.DriverPropertyInfo;
@@ -29,6 +31,7 @@ import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.util.List;
 import java.util.Properties;
+import java.util.Set;
 import java.util.logging.Logger;
 
 import static io.trino.client.UserAgentBuilder.createUserAgent;
@@ -119,6 +122,11 @@ public class NonRegisteringTrinoDriver
     public static List<String> getSupportedEncodings()
     {
         return List.copyOf(QueryDataDecoders.getSupportedEncodings());
+    }
+
+    public static Set<String> getExplicitPropertyNames(URI uri)
+    {
+        return TrinoUri.getExplicitPropertyNames(uri);
     }
 
     @Override
