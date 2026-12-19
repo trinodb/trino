@@ -21,8 +21,6 @@ import io.trino.spi.block.VariableWidthBlockBuilder;
 import io.trino.spi.type.AbstractVariableWidthType;
 import io.trino.spi.type.TypeDescriptor;
 
-import static io.trino.operator.scalar.RegulatorRegexpCasts.regulatorRegexp;
-
 public class RegulatorRegexpType
         extends AbstractVariableWidthType
 {
@@ -61,7 +59,7 @@ public class RegulatorRegexpType
 
         VariableWidthBlock valueBlock = (VariableWidthBlock) block.getUnderlyingValueBlock();
         int valuePosition = block.getUnderlyingValuePosition(position);
-        return regulatorRegexp(valueBlock.getSlice(valuePosition));
+        return RegulatorRegexp.fromValidatedPattern(valueBlock.getSlice(valuePosition));
     }
 
     @Override

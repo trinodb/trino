@@ -54,6 +54,7 @@ import io.trino.transaction.TestingTransactionManager;
 import io.trino.transaction.TransactionManager;
 import io.trino.type.CharVarcharCoercion;
 import io.trino.type.LikeFunctions;
+import io.trino.type.RegulatorRegexp;
 import org.junit.jupiter.api.Test;
 
 import java.util.EnumSet;
@@ -70,7 +71,6 @@ import static io.trino.operator.scalar.ArrayTransformFunction.ARRAY_TRANSFORM_NA
 import static io.trino.operator.scalar.JoniRegexpCasts.joniRegexp;
 import static io.trino.operator.scalar.JsonStringToArrayCast.JSON_STRING_TO_ARRAY_NAME;
 import static io.trino.operator.scalar.JsonStringToMapCast.JSON_STRING_TO_MAP_NAME;
-import static io.trino.operator.scalar.RegulatorRegexpCasts.regulatorRegexp;
 import static io.trino.spi.expression.StandardFunctions.ADD_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.AND_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.ARRAY_CONSTRUCTOR_FUNCTION_NAME;
@@ -685,7 +685,7 @@ public class TestConnectorExpressionTranslator
 
                     Call regulatorInput = BuiltinFunctionCallBuilder.resolve(regulatorPlannerContext.getMetadata(), getCharVarcharCoercion(transactionSession))
                             .setName("regexp_like").addArgument(VARCHAR_TYPE, new Reference(VARCHAR_TYPE, "varchar_symbol_1"))
-                            .addArgument(new Constant(REGULATOR_REGEXP, regulatorRegexp(utf8Slice("a+"))))
+                            .addArgument(new Constant(REGULATOR_REGEXP, RegulatorRegexp.parse(utf8Slice("a+"))))
                             .build();
                     Call regulatorTranslatedBack = BuiltinFunctionCallBuilder.resolve(regulatorPlannerContext.getMetadata(), getCharVarcharCoercion(transactionSession))
                             .setName("regexp_like").addArgument(VARCHAR_TYPE, new Reference(VARCHAR_TYPE, "varchar_symbol_1"))

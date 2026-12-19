@@ -24,6 +24,7 @@ import io.airlift.bytecode.Scope;
 import io.airlift.bytecode.Variable;
 import io.airlift.bytecode.expression.BytecodeExpression;
 import io.airlift.bytecode.expression.BytecodeExpressions;
+import io.airlift.slice.Slice;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.operator.project.InputChannels;
@@ -38,6 +39,7 @@ import io.trino.spi.type.Type;
 import io.trino.sql.gen.Binding;
 import io.trino.sql.gen.CallSiteBinder;
 import io.trino.sql.gen.ClassTemplateCache;
+import io.trino.sql.gen.RegulatorExpressionCompiler;
 import io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.InputChannel;
 import io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.RowAccess;
 import io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.RowEvaluator;
@@ -51,6 +53,7 @@ import java.lang.invoke.MethodType;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BiConsumer;
 import java.util.function.BinaryOperator;
 import java.util.function.Function;
 
@@ -135,9 +138,21 @@ public class CallColumnarFilterGenerator
 
         List<Boolean> argumentNullable = function.functionNullability().getArgumentNullable();
         List<InputChannel> channels = inputChannels(arguments, layout, argumentNullable, callSiteBinder);
+        BiConsumer<Scope, BytecodeBlock> setup = (scope, body) -> declareConstantVariables(callSiteBinder, scope, body);
         RowEvaluator evaluator;
         Optional<BinaryOperator<BytecodeExpression>> directLongComparison = directLongComparison(argumentNullable);
-        if (directLongComparison.isPresent()) {
+        Optional<Binding> pattern = channels.isEmpty() ? Optional.empty() : RegulatorExpressionCompiler.bindPattern(callSiteBinder, function, arguments);
+        if (pattern.isPresent()) {
+            // The handle already holds the pattern. Only the input string is read from the page.
+            setup = (_, _) -> {};
+            int field = channels.getFirst().field();
+            Binding binding = pattern.orElseThrow();
+            evaluator = (_, row, result) -> result.set(invoke(
+                    binding,
+                    function.name().functionName(),
+                    row.valueBlock(field).invoke("getSlice", Slice.class, row.valuePosition(field))));
+        }
+        else if (directLongComparison.isPresent()) {
             BinaryOperator<BytecodeExpression> comparison = directLongComparison.get();
             evaluator = (scope, row, result) -> result.set(comparison.apply(argumentValue(0, scope, row), argumentValue(1, scope, row)));
         }
@@ -145,11 +160,7 @@ public class CallColumnarFilterGenerator
             evaluator = functionCallEvaluator(argumentNullable, cachedInstanceBinder, callSiteBinder);
         }
 
-        generateFilterMethods(
-                classDefinition,
-                channels,
-                (scope, body) -> declareConstantVariables(callSiteBinder, scope, body),
-                evaluator);
+        generateFilterMethods(classDefinition, channels, setup, evaluator);
 
         generateConstructor(classDefinition, cachedInstanceBinder, inputChannelsField);
         return classDefinition;

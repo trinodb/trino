@@ -13,11 +13,7 @@
  */
 package io.trino.operator.scalar;
 
-import io.airlift.regulator.RegexpCompileException;
-import io.airlift.regulator.RegexpParseException;
-import io.airlift.regulator.TrinoRegexp;
 import io.airlift.slice.Slice;
-import io.trino.spi.TrinoException;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.OperatorType;
@@ -27,7 +23,6 @@ import io.trino.type.RegulatorRegexp;
 import io.trino.type.RegulatorRegexpType;
 import jakarta.annotation.Nullable;
 
-import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.Chars.padSpaces;
 
 public final class RegulatorRegexpCasts
@@ -45,7 +40,7 @@ public final class RegulatorRegexpCasts
         if (cached != null && cached.pattern().equals(pattern)) {
             return cached;
         }
-        RegulatorRegexp compiled = regulatorRegexp(pattern);
+        RegulatorRegexp compiled = RegulatorRegexp.compile(pattern);
         lastPattern = compiled;
         return compiled;
     }
@@ -57,16 +52,5 @@ public final class RegulatorRegexpCasts
     public RegulatorRegexp castCharToRegulatorRegexp(@LiteralParameter("x") int charLength, @SqlType("char(x)") Slice pattern)
     {
         return castVarcharToRegulatorRegexp(padSpaces(pattern, charLength));
-    }
-
-    public static RegulatorRegexp regulatorRegexp(Slice pattern)
-    {
-        try {
-            TrinoRegexp regex = TrinoRegexp.compile(pattern);
-            return new RegulatorRegexp(regex.pattern(), regex);
-        }
-        catch (RegexpParseException | RegexpCompileException e) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
-        }
     }
 }

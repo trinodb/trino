@@ -39,8 +39,10 @@ public class LikePattern
     private final Optional<Character> escape;
     @Nullable
     private final LikeMatcher likeMatcher;
+    // Readers can safely use either the original matcher or its generated equivalent.
     @Nullable
-    private final TrinoLikePattern regulatorMatcher;
+    private TrinoLikePattern regulatorMatcher;
+    private boolean bytecodeRequested;
 
     public static LikePattern compile(String pattern, Optional<Character> escape)
     {
@@ -106,6 +108,19 @@ public class LikePattern
             return likeMatcher.match(value.byteArray(), value.byteArrayOffset() + offset, length);
         }
         return regulatorMatcher.matches(value.slice(offset, length));
+    }
+
+    public synchronized TrinoLikePattern regulatorMatcherWithGeneratedBytecode()
+    {
+        if (regulatorMatcher == null) {
+            throw new IllegalStateException("LIKE pattern does not use Regulator");
+        }
+
+        if (!bytecodeRequested) {
+            regulatorMatcher = compileRegulatorPattern(pattern, escape, true);
+            bytecodeRequested = true;
+        }
+        return regulatorMatcher;
     }
 
     @Override
