@@ -36,6 +36,7 @@ import org.apache.parquet.format.SchemaElement;
 import org.apache.parquet.format.Util;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.schema.ColumnOrder;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
@@ -243,6 +244,9 @@ public class ParquetMetadata
     {
         for (int i = 0; i < typeCount; i++) {
             SchemaElement element = schemaIterator.next();
+            // Thrift leaves the union unset when it encounters a logical type it does not recognize.
+            // Use only the physical type in this case. See https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#unsupported-logical-types
+            boolean unrecognizedLogicalType = element.isSetLogicalType() && element.logicalType.getSetField() == null;
             Types.Builder<?, ?> typeBuilder;
             if (element.type == null) {
                 typeBuilder = builder.group(Type.Repetition.valueOf(element.repetition_type.name()));
@@ -259,6 +263,9 @@ public class ParquetMetadata
                 if (element.isSetScale()) {
                     primitiveBuilder.scale(element.scale);
                 }
+                if (unrecognizedLogicalType) {
+                    primitiveBuilder.columnOrder(ColumnOrder.undefined());
+                }
                 typeBuilder = primitiveBuilder;
             }
 
@@ -269,7 +276,7 @@ public class ParquetMetadata
                 annotationFromLogicalType = getLogicalTypeAnnotation(element.logicalType);
                 typeBuilder.as(annotationFromLogicalType);
             }
-            if (element.isSetConverted_type()) {
+            if (element.isSetConverted_type() && !unrecognizedLogicalType) {
                 LogicalTypeAnnotation annotationFromConvertedType = getLogicalTypeAnnotation(element.converted_type, element);
                 if (annotationFromLogicalType != null) {
                     // Both element.logicalType and element.converted_type set
