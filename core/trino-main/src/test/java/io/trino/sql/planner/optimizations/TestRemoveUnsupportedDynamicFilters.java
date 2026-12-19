@@ -66,8 +66,10 @@ import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.CharType.createCharType;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.TimestampType.createTimestampType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.DynamicFilters.createDynamicFilterExpression;
 import static io.trino.sql.ir.Booleans.TRUE;
@@ -340,6 +342,53 @@ public class TestRemoveUnsupportedDynamicFilters
                                 .equiCriteria("LINEITEM_DOUBLE_OK", "ORDERS_OK")
                                 .left(tableScan("lineitem", ImmutableMap.of("LINEITEM_DOUBLE_OK", "orderkey")))
                                 .right(tableScan("orders", ImmutableMap.of("ORDERS_OK", "orderkey"))))));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDateToTimestampCast(boolean preimagesEnabled)
+    {
+        // The cast fails for dates beyond the range of the timestamp. The cast preimage keeps those probe values,
+        // while the saturated casts of the legacy implementation would prune them, so it removes the filter.
+        Symbol lineitemDateSymbol = builder.symbol("LINEITEM_DATE", DATE);
+        Symbol ordersTimestampSymbol = builder.symbol("ORDERS_TIMESTAMP", createTimestampType(3));
+        Expression probe = new Cast(new Reference(DATE, "LINEITEM_DATE"), createTimestampType(3));
+        PlanNode root = builder.output(ImmutableList.of(), ImmutableList.of(),
+                builder.join(
+                        INNER,
+                        builder.filter(
+                                createDynamicFilterExpression(metadata, CHAR_VARCHAR_COERCION, new DynamicFilterId("DF"), createTimestampType(3), probe),
+                                builder.tableScan(
+                                        lineitemTableHandle,
+                                        ImmutableList.of(lineitemDateSymbol),
+                                        ImmutableMap.of(lineitemDateSymbol, new TpchColumnHandle("shipdate", DATE)))),
+                        builder.tableScan(ordersTableScanNode.getTable(),
+                                ImmutableList.of(ordersTimestampSymbol),
+                                ImmutableMap.of(ordersTimestampSymbol, new TpchColumnHandle("orderdate", createTimestampType(3)))),
+                        ImmutableList.of(),
+                        ImmutableList.of(lineitemDateSymbol),
+                        ImmutableList.of(ordersTimestampSymbol),
+                        Optional.empty(),
+                        ImmutableMap.of(new DynamicFilterId("DF"), ordersTimestampSymbol)));
+        PlanNode rewritten = removeUnsupportedDynamicFilters(root, Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty(FUNCTION_PREIMAGES_ENABLED, Boolean.toString(preimagesEnabled))
+                .build());
+        if (!preimagesEnabled) {
+            assertPlan(rewritten, output(join(INNER, builder -> builder
+                    .left(tableScan("lineitem", ImmutableMap.of("LINEITEM_DATE", "shipdate")))
+                    .right(tableScan("orders", ImmutableMap.of("ORDERS_TIMESTAMP", "orderdate"))))));
+            return;
+        }
+        assertPlan(
+                rewritten,
+                output(
+                        join(INNER, builder -> builder
+                                .addDynamicFilter("filter", "ORDERS_TIMESTAMP")
+                                .left(PlanMatchPattern.filter(
+                                        TRUE,
+                                        filters -> filters.addConsumer(consumer -> consumer.alias("filter").expression(probe)),
+                                        tableScan("lineitem", ImmutableMap.of("LINEITEM_DATE", "shipdate"))))
+                                .right(tableScan("orders", ImmutableMap.of("ORDERS_TIMESTAMP", "orderdate"))))));
     }
 
     @ParameterizedTest

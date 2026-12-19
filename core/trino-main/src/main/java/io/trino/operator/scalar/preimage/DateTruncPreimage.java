@@ -14,6 +14,7 @@
 package io.trino.operator.scalar.preimage;
 
 import io.airlift.slice.Slice;
+import io.trino.spi.TrinoException;
 import io.trino.spi.function.DomainPreimage;
 import io.trino.spi.function.DomainPreimage.Context;
 import io.trino.spi.function.PreimageResult;
@@ -32,6 +33,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 
 import static io.trino.spi.function.PreimageResult.Exactness.EXACT;
 import static io.trino.spi.type.DateType.DATE;
@@ -53,13 +55,35 @@ public final class DateTruncPreimage
             // Leave evaluation to the original expression instead of failing a valid query.
             return Optional.empty();
         }
+        catch (TrinoException e) {
+            // The same holds for a constant whose truncation falls below the minimum of the type
+            if (!CastPreimages.conversionFailure(e)) {
+                throw e;
+            }
+            return Optional.empty();
+        }
     }
 
-    private static Optional<PreimageResult> project(Context context, Domain resultDomain)
+    @Override
+    public Optional<ValueSet> definedInputs(Context context)
     {
-        Type type = resultDomain.getType();
-        if (context.signature().getArgumentTypes().size() != 2 || context.inputArgument() != 1 ||
-                !(type.equals(DATE) || type instanceof TimestampType)) {
+        Optional<Slice> unitValue = supportedUnit(context);
+        if (unitValue.isEmpty()) {
+            return Optional.empty();
+        }
+        // Truncation fails when the start of the unit falls below the minimum of the type
+        Type type = context.signature().getArgumentTypes().get(1);
+        Function<Object, Object> truncate = value -> context.functions().invoke(List.of(unitValue.get(), value));
+        return CastPreimages.definedInterval(CastPreimages.representableValues(type), type, truncate);
+    }
+
+    private static Optional<Slice> supportedUnit(Context context)
+    {
+        if (context.signature().getArgumentTypes().size() != 2 || context.inputArgument() != 1) {
+            return Optional.empty();
+        }
+        Type type = context.signature().getArgumentTypes().get(1);
+        if (!(type.equals(DATE) || type instanceof TimestampType)) {
             return Optional.empty();
         }
         Slice unitValue = (Slice) context.arguments().getFirst().orElseThrow().getValue();
@@ -67,6 +91,18 @@ public final class DateTruncPreimage
         if (!Set.of("hour", "day", "week", "month", "quarter", "year").contains(unit) || (type.equals(DATE) && unit.equals("hour"))) {
             return Optional.empty();
         }
+        return Optional.of(unitValue);
+    }
+
+    private static Optional<PreimageResult> project(Context context, Domain resultDomain)
+    {
+        Optional<Slice> supportedUnit = supportedUnit(context);
+        if (supportedUnit.isEmpty() || !resultDomain.getType().equals(context.signature().getArgumentTypes().get(1))) {
+            return Optional.empty();
+        }
+        Type type = resultDomain.getType();
+        Slice unitValue = supportedUnit.get();
+        String unit = unitValue.toStringUtf8().toLowerCase(Locale.ENGLISH);
         List<Range> ranges = new ArrayList<>();
         for (Range range : resultDomain.getValues().getRanges().getOrderedRanges()) {
             ValueSet projected = ValueSet.all(type);

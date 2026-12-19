@@ -46,6 +46,7 @@ import java.util.concurrent.CompletableFuture;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.ALLOW_UNSAFE_PUSHDOWN;
 import static io.trino.SystemSessionProperties.FUNCTION_PREIMAGES_ENABLED;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -57,6 +58,7 @@ import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.spi.type.TimestampType.createTimestampType;
 import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType;
+import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_DAY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
@@ -178,8 +180,55 @@ public class TestLocalDynamicFiltersCollector
     @Test
     public void testConservativeCastPruning()
     {
-        // Casts whose preimage is only a superset still prune the probe side; the join verifies the matches
+        // A cast preimage only needs to be a superset, because the join verifies the matches. It also keeps
+        // the probe values on which the cast fails, so that the cast raises their failure.
         LocalDynamicFiltersCollector collector = new LocalDynamicFiltersCollector(TEST_SESSION);
+        DynamicFilterId filterId = new DynamicFilterId("filter");
+        collector.register(ImmutableSet.of(filterId));
+        Symbol symbol = emptySymbolAllocator().newSymbol("symbol", DATE);
+        ColumnHandle column = new TestingColumnHandle("column");
+        DynamicFilter filter = createDynamicFilter(
+                collector,
+                ImmutableList.of(new DynamicFilters.Descriptor(filterId, new Cast(symbol.toSymbolReference(), createTimestampType(3)))),
+                ImmutableMap.of(symbol, column));
+
+        long day = LocalDate.of(2005, 9, 10).toEpochDay();
+        collector.collectDynamicFilterDomains(ImmutableMap.of(filterId, Domain.singleValue(createTimestampType(3), day * MICROSECONDS_PER_DAY)));
+
+        Domain probe = filter.getCurrentPredicate().getDomains().orElseThrow().get(column);
+        assertThat(probe.includesNullableValue(day)).isTrue();
+        assertThat(probe.includesNullableValue(day + 1)).isFalse();
+        assertThat(probe.includesNullableValue((long) Integer.MAX_VALUE)).isTrue();
+    }
+
+    @Test
+    public void testFallibleCastWithEmptyMatchDomain()
+    {
+        // No build value matches, but the probe values on which the cast fails must still reach it, so the probe
+        // domain is not empty
+        LocalDynamicFiltersCollector collector = new LocalDynamicFiltersCollector(TEST_SESSION);
+        DynamicFilterId filterId = new DynamicFilterId("filter");
+        collector.register(ImmutableSet.of(filterId));
+        Symbol symbol = emptySymbolAllocator().newSymbol("symbol", DATE);
+        ColumnHandle column = new TestingColumnHandle("column");
+        DynamicFilter filter = createDynamicFilter(
+                collector,
+                ImmutableList.of(new DynamicFilters.Descriptor(filterId, new Cast(symbol.toSymbolReference(), createTimestampType(3)))),
+                ImmutableMap.of(symbol, column));
+
+        collector.collectDynamicFilterDomains(ImmutableMap.of(filterId, Domain.none(createTimestampType(3))));
+
+        Domain probe = filter.getCurrentPredicate().getDomains().orElseThrow().get(column);
+        assertThat(probe.isNone()).isFalse();
+        assertThat(probe.includesNullableValue(LocalDate.of(2005, 9, 10).toEpochDay())).isFalse();
+        assertThat(probe.includesNullableValue((long) Integer.MAX_VALUE)).isTrue();
+    }
+
+    @Test
+    public void testVarcharToDateCastPruningAllowingUnsafePushdown()
+    {
+        // Allowing unsafe pushdown accepts pruning strings on which the cast fails
+        LocalDynamicFiltersCollector collector = new LocalDynamicFiltersCollector(Session.builder(TEST_SESSION).setSystemProperty(ALLOW_UNSAFE_PUSHDOWN, "true").build());
         DynamicFilterId filterId = new DynamicFilterId("filter");
         collector.register(ImmutableSet.of(filterId));
         Symbol symbol = emptySymbolAllocator().newSymbol("symbol", VARCHAR);
@@ -197,6 +246,25 @@ public class TestLocalDynamicFiltersCollector
         assertThat(probe.includesNullableValue(utf8Slice(" 2005-09-10"))).isTrue();
         assertThat(probe.includesNullableValue(utf8Slice("2005-09-11"))).isFalse();
         assertThat(probe.includesNullableValue(utf8Slice("2006-01-01"))).isFalse();
+    }
+
+    @Test
+    public void testVarcharToDateCastDoesNotPrune()
+    {
+        // Strings that are not dates make the cast fail, so no probe value can be pruned
+        LocalDynamicFiltersCollector collector = new LocalDynamicFiltersCollector(TEST_SESSION);
+        DynamicFilterId filterId = new DynamicFilterId("filter");
+        collector.register(ImmutableSet.of(filterId));
+        Symbol symbol = emptySymbolAllocator().newSymbol("symbol", VARCHAR);
+        ColumnHandle column = new TestingColumnHandle("column");
+        DynamicFilter filter = createDynamicFilter(
+                collector,
+                ImmutableList.of(new DynamicFilters.Descriptor(filterId, new Cast(symbol.toSymbolReference(), DATE))),
+                ImmutableMap.of(symbol, column));
+
+        collector.collectDynamicFilterDomains(ImmutableMap.of(filterId, Domain.singleValue(DATE, LocalDate.of(2005, 9, 10).toEpochDay())));
+
+        assertThat(filter.getCurrentPredicate().getDomains().orElseThrow()).doesNotContainKey(column);
     }
 
     @Test

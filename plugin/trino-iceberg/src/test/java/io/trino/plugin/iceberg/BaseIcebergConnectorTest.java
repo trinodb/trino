@@ -2604,22 +2604,24 @@ public abstract class BaseIcebergConnectorTest
                 .isFullyPushedDown();
         assertThat(query("SELECT * FROM test_hour_transform_timestamp WHERE date(d) BETWEEN DATE '2015-05-15' AND DATE '2015-06-15'"))
                 .isFullyPushedDown();
+        // A cast from DATE to TIMESTAMP fails beyond the range of the timestamp, so the filter keeps it
         assertThat(query("SELECT * FROM test_hour_transform_timestamp WHERE date(d) BETWEEN TIMESTAMP '2015-05-15 12:00:00' AND TIMESTAMP '2015-06-15 12:00:00.00000'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
 
         // year()
         assertThat(query("SELECT * FROM test_hour_transform_timestamp WHERE year(d) = 2015"))
                 .isFullyPushedDown();
 
         // date_trunc
+        // date_trunc fails when truncation falls below the minimum of the type, so the filter keeps it
         assertThat(query("SELECT * FROM test_hour_transform_timestamp WHERE date_trunc('hour', d) = TIMESTAMP '2015-05-15 12:00:00'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_hour_transform_timestamp WHERE date_trunc('day', d) = DATE '2015-05-15'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_hour_transform_timestamp WHERE date_trunc('month', d) = DATE '2015-05-01'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_hour_transform_timestamp WHERE date_trunc('year', d) = DATE '2015-01-01'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
 
         assertUpdate("DROP TABLE test_hour_transform_timestamp");
     }
@@ -2891,14 +2893,15 @@ public abstract class BaseIcebergConnectorTest
                 .isFullyPushedDown();
 
         // d comparison with TIMESTAMP can be unwrapped
+        // A cast from DATE to TIMESTAMP fails beyond the range of the timestamp, so the filter keeps it
         assertThat(query("SELECT * FROM test_day_transform_date WHERE d >= TIMESTAMP '2015-01-13 00:00:00'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_day_transform_date WHERE d >= TIMESTAMP '2015-01-13 00:00:00.000001'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
 
-        // date()
+        // date() coerces the date to a timestamp, which can fail
         assertThat(query("SELECT * FROM test_day_transform_date WHERE date(d) = DATE '2015-01-13'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
 
         // year()
         assertThat(query("SELECT * FROM test_day_transform_date WHERE year(d) = 2015"))
@@ -2907,14 +2910,15 @@ public abstract class BaseIcebergConnectorTest
         // date_trunc
         assertThat(query("SELECT * FROM test_day_transform_date WHERE date_trunc('day', d) = DATE '2015-01-13'"))
                 .isFullyPushedDown();
+        // date_trunc fails when truncation falls below the minimum of the type, so the filter keeps it
         assertThat(query("SELECT * FROM test_day_transform_date WHERE date_trunc('week', d) = DATE '2015-01-12'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_day_transform_date WHERE date_trunc('month', d) = DATE '2015-01-01'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_day_transform_date WHERE date_trunc('quarter', d) = DATE '2015-01-01'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_day_transform_date WHERE date_trunc('year', d) = DATE '2015-01-01'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
 
         assertUpdate("DROP TABLE test_day_transform_date");
     }
@@ -3029,16 +3033,17 @@ public abstract class BaseIcebergConnectorTest
                 .isFullyPushedDown();
 
         // date_trunc
+        // date_trunc fails when truncation falls below the minimum of the type, so the filter keeps it
         assertThat(query("SELECT * FROM test_day_transform_timestamp WHERE date_trunc('day', d) = DATE '2015-05-15'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_day_transform_timestamp WHERE date_trunc('week', d) = DATE '2015-05-11'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_day_transform_timestamp WHERE date_trunc('month', d) = DATE '2015-05-01'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_day_transform_timestamp WHERE date_trunc('quarter', d) = DATE '2015-04-01'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_day_transform_timestamp WHERE date_trunc('year', d) = DATE '2015-01-01'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
 
         assertUpdate("DROP TABLE test_day_transform_timestamp");
     }
@@ -3245,22 +3250,24 @@ public abstract class BaseIcebergConnectorTest
                 .isFullyPushedDown();
 
         // d comparison with TIMESTAMP can be unwrapped
+        // A cast from DATE to TIMESTAMP fails beyond the range of the timestamp, so the filter keeps it
         assertThat(query("SELECT * FROM test_month_transform_date WHERE d >= TIMESTAMP '2015-06-01 00:00:00'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_month_transform_date WHERE d >= TIMESTAMP '2015-05-01 00:00:00.000001'"))
                 .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_month_transform_date WHERE d BETWEEN TIMESTAMP '2015-05-01 00:00:00' AND TIMESTAMP '2015-06-30 00:00:00'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
 
         // year()
         assertThat(query("SELECT * FROM test_month_transform_date WHERE year(d) = 2015"))
                 .isFullyPushedDown();
 
         // date_trunc
+        // date_trunc fails when truncation falls below the minimum of the type, so the filter keeps it
         assertThat(query("SELECT * FROM test_month_transform_date WHERE date_trunc('month', d) = DATE '2015-01-01'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_month_transform_date WHERE date_trunc('year', d) = DATE '2015-01-01'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
 
         if (format != AVRO) {
             assertThat(query("SHOW STATS FOR test_month_transform_date"))
@@ -3386,10 +3393,11 @@ public abstract class BaseIcebergConnectorTest
                 .isFullyPushedDown();
 
         // date_trunc
+        // date_trunc fails when truncation falls below the minimum of the type, so the filter keeps it
         assertThat(query("SELECT * FROM test_month_transform_timestamp WHERE date_trunc('month', d) = DATE '2015-05-01'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_month_transform_timestamp WHERE date_trunc('year', d) = DATE '2015-01-01'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
 
         assertUpdate("DROP TABLE test_month_transform_timestamp");
     }
@@ -3587,12 +3595,13 @@ public abstract class BaseIcebergConnectorTest
                 .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_year_transform_date WHERE d BETWEEN DATE '2015-01-01' AND DATE '2016-01-01'"))
                 .isNotFullyPushedDown(FilterNode.class);
+        // A cast from DATE to TIMESTAMP fails beyond the range of the timestamp, so the filter keeps it
         assertThat(query("SELECT * FROM test_year_transform_date WHERE d BETWEEN DATE '2015-01-01' AND TIMESTAMP '2015-12-31 23:59:59.999999'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
 
         // d comparison with TIMESTAMP can be unwrapped
         assertThat(query("SELECT * FROM test_year_transform_date WHERE d >= TIMESTAMP '2015-01-01 00:00:00'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
         assertThat(query("SELECT * FROM test_year_transform_date WHERE d >= TIMESTAMP '2015-01-01 00:00:00.000001'"))
                 .isNotFullyPushedDown(FilterNode.class);
 
@@ -3601,8 +3610,9 @@ public abstract class BaseIcebergConnectorTest
                 .isFullyPushedDown();
 
         // date_trunc
+        // date_trunc fails when truncation falls below the minimum of the type, so the filter keeps it
         assertThat(query("SELECT * FROM test_year_transform_date WHERE date_trunc('year', d) = DATE '2015-01-01'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
 
         if (format != AVRO) {
             assertThat(query("SHOW STATS FOR test_year_transform_date"))
@@ -3722,8 +3732,9 @@ public abstract class BaseIcebergConnectorTest
                 .isFullyPushedDown();
 
         // date_trunc
+        // date_trunc fails when truncation falls below the minimum of the type, so the filter keeps it
         assertThat(query("SELECT * FROM test_year_transform_timestamp WHERE date_trunc('year', d) = DATE '2015-01-01'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
 
         assertUpdate("DROP TABLE test_year_transform_timestamp");
     }
@@ -3880,8 +3891,9 @@ public abstract class BaseIcebergConnectorTest
                 .isFullyPushedDown();
 
         // date_trunc
+        // date_trunc fails when truncation falls below the minimum of the type, so the filter keeps it
         assertThat(query("SELECT * FROM test_year_transform_ts_nano WHERE date_trunc('year', d) = DATE '2020-01-01'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
 
         assertUpdate("DROP TABLE test_year_transform_ts_nano");
     }
@@ -3955,10 +3967,43 @@ public abstract class BaseIcebergConnectorTest
                 .matches("VALUES 3, 4");
 
         // date_trunc
+        // date_trunc fails when truncation falls below the minimum of the type, so the filter keeps it
         assertThat(query("SELECT * FROM test_hour_transform_ts_nano WHERE date_trunc('hour', d) = TIMESTAMP '2024-01-15 10:00:00'"))
-                .isFullyPushedDown();
+                .isNotFullyPushedDown(FilterNode.class);
 
         assertUpdate("DROP TABLE test_hour_transform_ts_nano");
+    }
+
+    @Test
+    public void testPartitionedTimestampNanoBoundOutsideRange()
+    {
+        assertUpdate("CREATE TABLE test_nano_bound_outside_range (d TIMESTAMP(9), b INTEGER) WITH (format_version = 3, partitioning = ARRAY['hour(d)'])");
+        assertUpdate("INSERT INTO test_nano_bound_outside_range VALUES (TIMESTAMP '2024-01-15 10:00:00.000000001', 1)", 1);
+
+        // Nanosecond timestamps cannot hold values this far from the epoch, so no partition lies beyond these bounds
+        assertThat(query("SELECT b FROM test_nano_bound_outside_range WHERE d > TIMESTAMP '-290000-01-01 00:00:00.000000000'"))
+                .matches("VALUES 1");
+        assertThat(query("SELECT b FROM test_nano_bound_outside_range WHERE d < TIMESTAMP '290000-01-01 00:00:00.000000000'"))
+                .matches("VALUES 1");
+        assertQueryReturnsEmptyResult("SELECT b FROM test_nano_bound_outside_range WHERE d < TIMESTAMP '-290000-01-01 00:00:00.000000000'");
+        assertQueryReturnsEmptyResult("SELECT b FROM test_nano_bound_outside_range WHERE d > TIMESTAMP '290000-01-01 00:00:00.000000000'");
+
+        assertUpdate("DROP TABLE test_nano_bound_outside_range");
+
+        assertUpdate("CREATE TABLE test_nano_tz_bound_outside_range (d TIMESTAMP(9) WITH TIME ZONE, b INTEGER) WITH (format_version = 3, partitioning = ARRAY['hour(d)'])");
+        assertUpdate("INSERT INTO test_nano_tz_bound_outside_range VALUES (TIMESTAMP '2024-01-15 10:00:00.000000001 UTC', 1)", 1);
+
+        assertThat(query("SELECT b FROM test_nano_tz_bound_outside_range WHERE d > TIMESTAMP '-69000-01-01 00:00:00.000000000 UTC'"))
+                .matches("VALUES 1");
+        assertThat(query("SELECT b FROM test_nano_tz_bound_outside_range WHERE d < TIMESTAMP '69000-01-01 00:00:00.000000000 UTC'"))
+                .matches("VALUES 1");
+        assertQueryReturnsEmptyResult("SELECT b FROM test_nano_tz_bound_outside_range WHERE d > TIMESTAMP '69000-01-01 00:00:00.000000000 UTC'");
+        // The maximum nanosecond timestamp fits, but the value after it does not
+        assertThat(query("SELECT b FROM test_nano_tz_bound_outside_range WHERE d <= TIMESTAMP '2262-04-11 23:47:16.854775807 UTC'"))
+                .matches("VALUES 1");
+        assertQueryReturnsEmptyResult("SELECT b FROM test_nano_tz_bound_outside_range WHERE d > TIMESTAMP '2262-04-11 23:47:16.854775807 UTC'");
+
+        assertUpdate("DROP TABLE test_nano_tz_bound_outside_range");
     }
 
     @Test
@@ -5495,35 +5540,23 @@ public abstract class BaseIcebergConnectorTest
         // over it prune partitions exactly like comparisons on the column itself
         verifySplitCount("SELECT * FROM " + tableName + " WHERE at_timezone(ts, 'UTC') = TIMESTAMP '2025-01-15 10:00:00.000000 UTC'", 1);
         verifySplitCount("SELECT * FROM " + tableName + " WHERE at_timezone(ts, 'Asia/Jerusalem') < TIMESTAMP '2025-02-01 00:00:00.000000 UTC'", 1);
-        // the zone argument may be a column, as in views exposing each row's timestamp in its own zone
-        verifySplitCount("SELECT * FROM " + tableName + " WHERE at_timezone(ts, zone) = TIMESTAMP '2025-01-15 10:00:00.000000 UTC'", 1);
-        verifySplitCount("SELECT * FROM " + tableName + " WHERE at_timezone(ts, zone) BETWEEN TIMESTAMP '2025-02-01 00:00:00.000000 UTC' AND TIMESTAMP '2025-02-28 00:00:00.000000 UTC'", 1);
-        verifySplitCount("SELECT * FROM " + tableName + " WHERE at_timezone(ts, zone) < TIMESTAMP '2020-01-01 00:00:00.000000 UTC'", 0);
+        // A zone that is a column, as in views exposing each row's timestamp in its own zone, may be invalid on some
+        // row, where at_timezone fails. That failure decides the comparison, so no partition is pruned.
+        verifySplitCount("SELECT * FROM " + tableName + " WHERE at_timezone(ts, zone) = TIMESTAMP '2025-01-15 10:00:00.000000 UTC'", 3);
+        verifySplitCount("SELECT * FROM " + tableName + " WHERE at_timezone(ts, zone) < TIMESTAMP '2020-01-01 00:00:00.000000 UTC'", 3);
 
-        // A row with an invalid zone pins the pruning boundary. It is inserted after the checks
-        // above because verifySplitCount cross-checks against a pushdown-disabled run, which would
-        // evaluate the invalid zone on every row.
-        assertUpdate("INSERT INTO " + tableName + " VALUES (4, 'bogus_zone', TIMESTAMP '2025-04-15 10:00:00.000000 UTC')", 1);
-
-        // the invalid-zone row's partition is outside the derived instant range, so it is pruned
-        // and never evaluated: the query succeeds
-        MaterializedResultWithPlan pruned = getDistributedQueryRunner().executeWithPlan(
-                getSession(),
-                "SELECT id FROM " + tableName + " WHERE at_timezone(ts, zone) < TIMESTAMP '2025-02-01 00:00:00.000000 UTC'");
-        assertThat(pruned.result().getOnlyValue()).isEqualTo(1L);
-        verifySplitCount(pruned.queryId(), 1);
-
-        // a non-deterministic disjunct prevents domain derivation: no pruning, the row is
-        // evaluated, and the invalid zone fails the query
-        assertQueryFails(
-                "SELECT id FROM " + tableName + " WHERE at_timezone(ts, zone) < TIMESTAMP '2025-02-01 00:00:00.000000 UTC' OR rand() < 42",
-                "'bogus_zone' is not a valid time zone");
-
-        // a row with the matching instant but a null zone lands in the same partition as row 1, so
-        // it survives pruning; the retained predicate evaluates to null for it and filters it out
+        // a row with the matching instant but a null zone is null in the retained predicate, which filters it out
         assertUpdate("INSERT INTO " + tableName + " VALUES (5, NULL, TIMESTAMP '2025-01-15 10:00:00.000000 UTC')", 1);
         assertThat(query("SELECT id FROM " + tableName + " WHERE at_timezone(ts, zone) = TIMESTAMP '2025-01-15 10:00:00.000000 UTC'"))
                 .matches("VALUES BIGINT '1'");
+
+        // A row with an invalid zone in a partition outside the instant range still fails the query. It is inserted
+        // after the checks above because verifySplitCount cross-checks against a pushdown-disabled run, which would
+        // evaluate the invalid zone on every row.
+        assertUpdate("INSERT INTO " + tableName + " VALUES (4, 'bogus_zone', TIMESTAMP '2025-04-15 10:00:00.000000 UTC')", 1);
+        assertQueryFails(
+                "SELECT id FROM " + tableName + " WHERE at_timezone(ts, zone) < TIMESTAMP '2025-02-01 00:00:00.000000 UTC'",
+                "'bogus_zone' is not a valid time zone");
 
         assertUpdate("DROP TABLE " + tableName);
     }
@@ -5540,8 +5573,6 @@ public abstract class BaseIcebergConnectorTest
                 .setSystemProperty("redistribute_writes", "false")
                 .build();
 
-        // The zone is a column: a constant zone is unwrapped by the comparison preimage rule before
-        // pushdown, so only a column zone exercises the DomainTranslator derivation.
         assertUpdate("CREATE TABLE " + tableName + " (id BIGINT, zone VARCHAR, ts TIMESTAMP(6) WITH TIME ZONE) WITH (partitioning = ARRAY['month(ts)'])");
         // The wall time 2020-10-25 02:31:18 Europe/Warsaw is ambiguous: it occurs at 00:31:18 UTC
         // (CEST, before the DST fall-back) and again at 01:31:18 UTC (CET, after). Store a row at
@@ -5553,15 +5584,15 @@ public abstract class BaseIcebergConnectorTest
 
         // an ambiguous literal resolves to a single instant (the earlier offset) during analysis;
         // the pruned plan must match exactly the same row as the comparison itself
-        assertThat(query("SELECT id FROM " + tableName + " WHERE at_timezone(ts, zone) = TIMESTAMP '2020-10-25 02:31:18.000000 Europe/Warsaw'"))
+        assertThat(query("SELECT id FROM " + tableName + " WHERE at_timezone(ts, 'Europe/Warsaw') = TIMESTAMP '2020-10-25 02:31:18.000000 Europe/Warsaw'"))
                 .matches("VALUES BIGINT '1'");
-        verifySplitCount("SELECT * FROM " + tableName + " WHERE at_timezone(ts, zone) = TIMESTAMP '2020-10-25 02:31:18.000000 Europe/Warsaw'", 1);
+        verifySplitCount("SELECT * FROM " + tableName + " WHERE at_timezone(ts, 'Europe/Warsaw') = TIMESTAMP '2020-10-25 02:31:18.000000 Europe/Warsaw'", 1);
 
         // a range spanning the repeated hour matches both occurrences
-        assertThat(query("SELECT id FROM " + tableName + " WHERE at_timezone(ts, zone)" +
+        assertThat(query("SELECT id FROM " + tableName + " WHERE at_timezone(ts, 'Europe/Warsaw')" +
                 " BETWEEN TIMESTAMP '2020-10-25 02:00:00.000000 Europe/Warsaw' AND TIMESTAMP '2020-10-25 03:00:00.000000 Europe/Warsaw'"))
                 .matches("VALUES BIGINT '1', BIGINT '2'");
-        verifySplitCount("SELECT * FROM " + tableName + " WHERE at_timezone(ts, zone)" +
+        verifySplitCount("SELECT * FROM " + tableName + " WHERE at_timezone(ts, 'Europe/Warsaw')" +
                 " BETWEEN TIMESTAMP '2020-10-25 02:00:00.000000 Europe/Warsaw' AND TIMESTAMP '2020-10-25 03:00:00.000000 Europe/Warsaw'", 1);
 
         assertUpdate("DROP TABLE " + tableName);

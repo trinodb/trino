@@ -327,7 +327,12 @@ public final class DateTimeFunctions
     public static long truncateDate(@SqlType("varchar(x)") Slice unit, @SqlType(StandardTypes.DATE) long date)
     {
         long millis = getDateField(UTC_CHRONOLOGY, unit).roundFloor(DAYS.toMillis(date));
-        return MILLISECONDS.toDays(millis);
+        long days = MILLISECONDS.toDays(millis);
+        // The start of the unit can fall below the minimum date, which a comparison could otherwise consume as a value
+        if (days < Integer.MIN_VALUE) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Date out of range: truncation falls below the minimum date");
+        }
+        return days;
     }
 
     @Description("Add the specified amount of date to the given date")

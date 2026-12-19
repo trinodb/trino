@@ -39,6 +39,7 @@ import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.SymbolsExtractor;
 import io.trino.type.CharVarcharCoercion;
+import io.trino.type.CoercionFailures;
 import io.trino.type.TypeCoercion;
 import jakarta.annotation.Nullable;
 
@@ -534,9 +535,10 @@ public final class IrExpressions
             return false;
         }
 
+        // An implicit coercion widens its input, but some cannot represent every input value
         TypeCoercion coercions = new TypeCoercion(plannerContext.getTypeManager()::getType, charVarcharCoercion);
         if (coercions.canCoerce(cast.expression().type(), cast.type())) {
-            return false;
+            return CoercionFailures.mayFail(cast.expression().type(), cast.type());
         }
 
         return !cast.type().equals(VARCHAR);

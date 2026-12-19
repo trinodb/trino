@@ -372,8 +372,13 @@ public class TestUnwrapYearInComparison
     @Test
     public void testUnwrapYearInKeepsUnreferencedOperandUnbound()
     {
-        assertThat(unwrap(new In(yearTimestamp(randomTimestamp()), ImmutableList.of(new Constant(BIGINT, null)))))
+        // An operand that cannot fail need not be evaluated when the result does not depend on it
+        Expression operand = new Reference(TIMESTAMP_MILLIS, "a");
+        assertThat(unwrap(new In(yearTimestamp(operand), ImmutableList.of(new Constant(BIGINT, null)))))
                 .isEqualTo(new Constant(BOOLEAN, null));
+        // An operand that may fail decides the comparison where it fails, so the comparison is kept
+        Expression fallible = new In(yearTimestamp(randomTimestamp()), ImmutableList.of(new Constant(BIGINT, null)));
+        assertThat(unwrap(fallible)).isEqualTo(fallible);
     }
 
     @Test
