@@ -285,28 +285,28 @@ abstract class AbstractTrinoResultSet
     public byte getByte(int columnIndex)
             throws SQLException
     {
-        return toNumber(column(columnIndex)).byteValue();
+        return (byte) toIntegral(toNumber(column(columnIndex)), Byte.MIN_VALUE, Byte.MAX_VALUE, "byte");
     }
 
     @Override
     public short getShort(int columnIndex)
             throws SQLException
     {
-        return toNumber(column(columnIndex)).shortValue();
+        return (short) toIntegral(toNumber(column(columnIndex)), Short.MIN_VALUE, Short.MAX_VALUE, "short");
     }
 
     @Override
     public int getInt(int columnIndex)
             throws SQLException
     {
-        return toNumber(column(columnIndex)).intValue();
+        return (int) toIntegral(toNumber(column(columnIndex)), Integer.MIN_VALUE, Integer.MAX_VALUE, "int");
     }
 
     @Override
     public long getLong(int columnIndex)
             throws SQLException
     {
-        return toNumber(column(columnIndex)).longValue();
+        return toIntegral(toNumber(column(columnIndex)), Long.MIN_VALUE, Long.MAX_VALUE, "long");
     }
 
     @Override
@@ -2008,6 +2008,66 @@ abstract class AbstractTrinoResultSet
             }
         }
         throw new SQLException("Value is not a number: " + value);
+    }
+
+    /**
+     * Returns the value with any fraction truncated toward zero, failing when it is NaN,
+     * infinite, or outside {@code [min, max]}.
+     */
+    private static long toIntegral(Number value, long min, long max, String typeName)
+            throws SQLException
+    {
+        long result;
+        if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
+            result = value.longValue();
+        }
+        else if (value instanceof Float || value instanceof Double) {
+            double doubleValue = value.doubleValue();
+            // Long.MAX_VALUE widens to 2^63, so this rejects NaN, infinities, and values the cast would saturate
+            if (!(doubleValue >= Long.MIN_VALUE && doubleValue < Long.MAX_VALUE)) {
+                throw outOfRange(typeName, value);
+            }
+            result = (long) doubleValue;
+        }
+        else {
+            BigDecimal decimal;
+            if (value instanceof BigDecimal) {
+                decimal = (BigDecimal) value;
+            }
+            else {
+                decimal = toBigDecimal(value.toString())
+                        .orElseThrow(() -> new SQLException("Value is not a number: " + value));
+            }
+            result = decimalToLong(decimal, typeName);
+        }
+        if (result < min || max < result) {
+            throw outOfRange(typeName, value);
+        }
+        return result;
+    }
+
+    private static long decimalToLong(BigDecimal value, String typeName)
+            throws SQLException
+    {
+        // decide from the digit count first, as rescaling a value with a huge scale is slow or overflows
+        long integerDigits = (long) value.precision() - value.scale();
+        if (value.signum() == 0 || integerDigits <= 0) {
+            return 0;
+        }
+        if (integerDigits > 19) {
+            throw outOfRange(typeName, value);
+        }
+        try {
+            return value.toBigInteger().longValueExact();
+        }
+        catch (ArithmeticException e) {
+            throw outOfRange(typeName, value);
+        }
+    }
+
+    private static SQLException outOfRange(String typeName, Number value)
+    {
+        return new SQLException("Value out of range for " + typeName + ": " + value);
     }
 
     private static Optional<BigDecimal> toBigDecimal(String value)
