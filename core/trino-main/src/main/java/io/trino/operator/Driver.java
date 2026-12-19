@@ -301,9 +301,9 @@ public class Driver
         Optional<ListenableFuture<Void>> result = tryWithLock(100, TimeUnit.MILLISECONDS, true, () -> {
             OperationTimer operationTimer = createTimer();
             driverContext.startProcessTimer();
-            driverContext.getYieldSignal().setWithDelay(maxRuntimeInNanos, driverContext.getYieldExecutor());
+            long start = System.nanoTime();
+            driverContext.getYieldSignal().setWithDelay(maxRuntimeInNanos, start);
             try {
-                long start = System.nanoTime();
                 int iterations = 0;
                 while (!isTerminatingOrDoneInternal()) {
                     ListenableFuture<Void> future = processInternal(operationTimer);

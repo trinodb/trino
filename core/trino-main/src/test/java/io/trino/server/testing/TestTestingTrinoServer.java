@@ -176,7 +176,6 @@ final class TestTestingTrinoServer
             assertThat(taskManagerConfig.getHttpResponseThreads()).isEqualTo(4);
             assertThat(taskManagerConfig.getHttpTimeoutThreads()).isEqualTo(1);
             assertThat(taskManagerConfig.getTaskNotificationThreads()).isEqualTo(2);
-            assertThat(taskManagerConfig.getTaskYieldThreads()).isEqualTo(1);
             assertThat(taskManagerConfig.getDriverTimeoutThreads()).isEqualTo(1);
 
             DirectExchangeClientConfig exchangeConfig = server.getInstance(Key.get(DirectExchangeClientConfig.class));

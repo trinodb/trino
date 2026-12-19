@@ -24,6 +24,7 @@ import io.trino.memory.context.LocalMemoryContext;
 import io.trino.memory.context.MemoryTrackingContext;
 import io.trino.operator.DriverContext;
 import io.trino.operator.DriverStats;
+import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorStats;
 import io.trino.operator.PipelineContext;
@@ -66,7 +67,6 @@ public class TestMemoryTracking
     private OperatorContext operatorContext;
     private MemoryPool memoryPool;
     private ExecutorService notificationExecutor;
-    private ScheduledExecutorService yieldExecutor;
     private ScheduledExecutorService timeoutExecutor;
 
     @AfterEach
@@ -74,7 +74,6 @@ public class TestMemoryTracking
     {
         notificationExecutor.shutdownNow();
         timeoutExecutor.shutdownNow();
-        yieldExecutor.shutdownNow();
         queryContext = null;
         taskContext = null;
         pipelineContext = null;
@@ -87,7 +86,6 @@ public class TestMemoryTracking
     public void setUpTest()
     {
         notificationExecutor = newCachedThreadPool(daemonThreadsNamed("local-query-runner-executor-%s"));
-        yieldExecutor = newScheduledThreadPool(2, daemonThreadsNamed("local-query-runner-scheduler-%s"));
         timeoutExecutor = newScheduledThreadPool(2, daemonThreadsNamed("local-query-runner-driver-timeout-%s"));
 
         memoryPool = new MemoryPool(memoryPoolSize);
@@ -97,7 +95,7 @@ public class TestMemoryTracking
                 memoryPool,
                 new TestingGcMonitor(),
                 notificationExecutor,
-                yieldExecutor,
+                DriverYieldScanner.NOOP,
                 timeoutExecutor,
                 queryMaxSpillSize,
                 spillSpaceTracker);

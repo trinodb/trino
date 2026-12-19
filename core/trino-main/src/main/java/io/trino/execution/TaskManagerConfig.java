@@ -47,6 +47,7 @@ import static java.math.BigDecimal.TWO;
         "task.max-memory",
         "task.operator-pre-allocated-memory",
         "task.shard.max-threads",
+        "task.task-yield-threads",
         "task.verbose-stats",
         "task.statistics-cpu-timer-enabled",
 })
@@ -110,7 +111,6 @@ public class TaskManagerConfig
     private int httpTimeoutThreads = 3;
 
     private int taskNotificationThreads = 5;
-    private int taskYieldThreads = 3;
     private int driverTimeoutThreads = 5;
 
     private BigDecimal levelTimeMultiplier = TWO;
@@ -577,20 +577,6 @@ public class TaskManagerConfig
     public TaskManagerConfig setTaskNotificationThreads(String taskNotificationThreads)
     {
         this.taskNotificationThreads = ThreadCountParser.DEFAULT.parse(taskNotificationThreads);
-        return this;
-    }
-
-    @Min(1)
-    public int getTaskYieldThreads()
-    {
-        return taskYieldThreads;
-    }
-
-    @Config("task.task-yield-threads")
-    @ConfigDescription("Number of threads used for setting yield signals")
-    public TaskManagerConfig setTaskYieldThreads(String taskYieldThreads)
-    {
-        this.taskYieldThreads = ThreadCountParser.DEFAULT.parse(taskYieldThreads);
         return this;
     }
 

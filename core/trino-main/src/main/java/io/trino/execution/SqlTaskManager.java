@@ -47,6 +47,7 @@ import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.NodeMemoryConfig;
 import io.trino.memory.QueryContext;
 import io.trino.metadata.LanguageFunctionProvider;
+import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.RetryPolicy;
 import io.trino.operator.scalar.JoniRegexpFunctions;
 import io.trino.operator.scalar.JoniRegexpReplaceLambdaFunction;
@@ -76,7 +77,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -124,7 +124,7 @@ public class SqlTaskManager
     private final ThreadPoolExecutorMBean taskNotificationExecutorMBean;
 
     private final ScheduledExecutorService taskManagementExecutor;
-    private final ScheduledExecutorService driverYieldExecutor;
+    private final DriverYieldScanner driverYieldScanner;
     private final ScheduledExecutorService driverTimeoutExecutor;
 
     private final Duration infoCacheTime;
@@ -216,10 +216,7 @@ public class SqlTaskManager
         taskNotificationExecutorMBean = new ThreadPoolExecutorMBean((ThreadPoolExecutor) taskNotificationExecutor);
 
         this.taskManagementExecutor = taskManagementExecutor.getExecutor();
-        ScheduledThreadPoolExecutor driverYieldExecutor = new ScheduledThreadPoolExecutor(config.getTaskYieldThreads(), threadsNamed("task-yield-%s"));
-        // each driver quantum cancels its yield timer, so cancelled timers leave the queue right away
-        driverYieldExecutor.setRemoveOnCancelPolicy(true);
-        this.driverYieldExecutor = driverYieldExecutor;
+        this.driverYieldScanner = new DriverYieldScanner();
         this.driverTimeoutExecutor = newScheduledThreadPool(config.getDriverTimeoutThreads(), threadsNamed("task-driver-timeout-%s"));
 
         SqlTaskExecutionFactory sqlTaskExecutionFactory = new SqlTaskExecutionFactory(taskNotificationExecutor, taskExecutor, planner, tracer, config);
@@ -277,7 +274,7 @@ public class SqlTaskManager
                 localMemoryManager.getMemoryPool(),
                 gcMonitor,
                 taskNotificationExecutor,
-                driverYieldExecutor,
+                driverYieldScanner,
                 driverTimeoutExecutor,
                 maxQuerySpillPerNode,
                 localSpillManager.getSpillSpaceTracker());
@@ -346,7 +343,7 @@ public class SqlTaskManager
             }
         }
         taskNotificationExecutor.shutdownNow();
-        driverYieldExecutor.shutdownNow();
+        driverYieldScanner.close();
         driverTimeoutExecutor.shutdownNow();
     }
 

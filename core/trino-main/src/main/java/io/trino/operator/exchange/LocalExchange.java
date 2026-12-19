@@ -72,6 +72,7 @@ public class LocalExchange
     private final Supplier<LocalExchanger> exchangerSupplier;
 
     private final List<LocalExchangeSource> sources;
+    private final AtomicInteger openSourcesCount;
 
     private final LocalExchangeMemoryReservation memoryReservation;
 
@@ -105,12 +106,13 @@ public class LocalExchange
             Supplier<Long> totalMemoryUsed)
     {
         int bufferCount = computeBufferCount(partitioning, defaultConcurrency, partitionChannels);
+        openSourcesCount = new AtomicInteger(bufferCount);
         memoryReservation = new LocalExchangeMemoryReservation(memoryContext.newLocalMemoryContext(LocalExchange.class.getSimpleName()));
 
         if (partitioning.equals(SINGLE_DISTRIBUTION) || partitioning.equals(FIXED_ARBITRARY_DISTRIBUTION)) {
             LocalExchangeMemoryManager memoryManager = new LocalExchangeMemoryManager(maxBufferedBytes.toBytes(), memoryReservation);
             sources = IntStream.range(0, bufferCount)
-                    .mapToObj(_ -> new LocalExchangeSource(memoryManager, _ -> checkAllSourcesFinished()))
+                    .mapToObj(_ -> new LocalExchangeSource(memoryManager, this::sourceFinished))
                     .collect(toImmutableList());
             exchangerSupplier = () -> new RandomExchanger(asPageConsumers(sources), memoryManager);
         }
@@ -120,7 +122,7 @@ public class LocalExchange
                     .mapToObj(_ -> new LocalExchangeMemoryManager(maxBufferedBytes.toBytes() / bufferCount, memoryReservation, DEFAULT_REPORT_STEP_BYTES / bufferCount))
                     .collect(toImmutableList());
             sources = memoryManagers.stream()
-                    .map(memoryManager -> new LocalExchangeSource(memoryManager, _ -> checkAllSourcesFinished()))
+                    .map(memoryManager -> new LocalExchangeSource(memoryManager, this::sourceFinished))
                     .collect(toImmutableList());
             AtomicInteger nextSource = new AtomicInteger();
             exchangerSupplier = () -> {
@@ -132,7 +134,7 @@ public class LocalExchange
         else if (partitioning.equals(SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION)) {
             LocalExchangeMemoryManager memoryManager = new LocalExchangeMemoryManager(maxBufferedBytes.toBytes(), memoryReservation);
             sources = IntStream.range(0, bufferCount)
-                    .mapToObj(_ -> new LocalExchangeSource(memoryManager, _ -> checkAllSourcesFinished()))
+                    .mapToObj(_ -> new LocalExchangeSource(memoryManager, this::sourceFinished))
                     .collect(toImmutableList());
             AtomicLong dataProcessed = new AtomicLong(0);
             exchangerSupplier = () -> new ScaleWriterExchanger(
@@ -154,7 +156,7 @@ public class LocalExchange
                     getSkewedPartitionMinDataProcessedRebalanceThreshold(session).toBytes());
             LocalExchangeMemoryManager memoryManager = new LocalExchangeMemoryManager(maxBufferedBytes.toBytes(), memoryReservation);
             sources = IntStream.range(0, bufferCount)
-                    .mapToObj(_ -> new LocalExchangeSource(memoryManager, _ -> checkAllSourcesFinished()))
+                    .mapToObj(_ -> new LocalExchangeSource(memoryManager, this::sourceFinished))
                     .collect(toImmutableList());
 
             exchangerSupplier = () -> {
@@ -184,7 +186,7 @@ public class LocalExchange
                 (partitioning.getConnectorHandle() instanceof MergePartitioningHandle)) {
             LocalExchangeMemoryManager memoryManager = new LocalExchangeMemoryManager(maxBufferedBytes.toBytes(), memoryReservation);
             sources = IntStream.range(0, bufferCount)
-                    .mapToObj(_ -> new LocalExchangeSource(memoryManager, _ -> checkAllSourcesFinished()))
+                    .mapToObj(_ -> new LocalExchangeSource(memoryManager, this::sourceFinished))
                     .collect(toImmutableList());
             exchangerSupplier = () -> {
                 PartitionFunction partitionFunction = createPartitionFunction(
@@ -290,11 +292,11 @@ public class LocalExchange
         return partitionFunctionProvider.getPartitionFunction(session, partitioningHandle, partitionChannelTypes, bucketToPartition);
     }
 
-    private void checkAllSourcesFinished()
+    private void sourceFinished()
     {
         checkNotHoldsLock(this);
 
-        if (!sources.stream().allMatch(LocalExchangeSource::isFinished)) {
+        if (openSourcesCount.decrementAndGet() != 0) {
             return;
         }
 

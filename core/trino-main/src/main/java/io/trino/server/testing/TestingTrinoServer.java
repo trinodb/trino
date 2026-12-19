@@ -298,7 +298,6 @@ public class TestingTrinoServer
         defaultProperties.put("task.http-response-threads", "4");
         defaultProperties.put("task.http-timeout-threads", "1");
         defaultProperties.put("task.task-notification-threads", "2");
-        defaultProperties.put("task.task-yield-threads", "1");
         defaultProperties.put("task.driver-timeout-threads", "1");
         defaultProperties.put("exchange.page-buffer-client.max-callback-threads", "4");
 
