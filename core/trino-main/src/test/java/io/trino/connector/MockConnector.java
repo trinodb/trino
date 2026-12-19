@@ -107,6 +107,7 @@ import io.trino.spi.session.PropertyMetadata;
 import io.trino.spi.statistics.ComputedStatistics;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.transaction.IsolationLevel;
+import io.trino.spi.type.TimeZoneKey;
 import io.trino.spi.type.Type;
 
 import java.util.Collection;
@@ -672,7 +673,15 @@ public class MockConnector
         public ColumnMetadata getColumnMetadata(ConnectorSession session, ConnectorTableHandle tableHandle, ColumnHandle columnHandle)
         {
             MockConnectorColumnHandle mockColumnHandle = (MockConnectorColumnHandle) columnHandle;
-            return new ColumnMetadata(mockColumnHandle.name(), mockColumnHandle.type());
+            Optional<TimeZoneKey> timeZone = getColumns.apply(((MockConnectorTableHandle) tableHandle).getTableName()).stream()
+                    .filter(column -> column.getName().equals(mockColumnHandle.name()))
+                    .findFirst()
+                    .flatMap(ColumnMetadata::getTimeZone);
+            return ColumnMetadata.builder()
+                    .setName(mockColumnHandle.name())
+                    .setType(mockColumnHandle.type())
+                    .setTimeZone(timeZone)
+                    .build();
         }
 
         @Override

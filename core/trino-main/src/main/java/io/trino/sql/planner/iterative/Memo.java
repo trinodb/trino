@@ -20,12 +20,16 @@ import com.google.common.collect.Multiset;
 import io.trino.cost.PlanCostEstimate;
 import io.trino.cost.PlanNodeStatsEstimate;
 import io.trino.sql.planner.PlanNodeIdAllocator;
+import io.trino.sql.planner.StaticTimeZones.Zone;
+import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.plan.PlanNode;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import jakarta.annotation.Nullable;
 
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -132,6 +136,7 @@ public class Memo
         group.membership = node;
         decrementReferenceCounts(old, groupId);
         evictStatisticsAndCost(group);
+        evictZones(group);
 
         return node;
     }
@@ -143,6 +148,16 @@ public class Memo
         for (int parentGroup : group.incomingReferences.elementSet()) {
             if (parentGroup != ROOT_GROUP_REF) {
                 evictStatisticsAndCost(getGroup(parentGroup));
+            }
+        }
+    }
+
+    private void evictZones(Group group)
+    {
+        group.zones.clear();
+        for (int parentGroup : group.incomingReferences.elementSet()) {
+            if (parentGroup != ROOT_GROUP_REF) {
+                evictZones(getGroup(parentGroup));
             }
         }
     }
@@ -169,6 +184,16 @@ public class Memo
     public void storeCost(int group, PlanCostEstimate cost)
     {
         getGroup(group).cost = requireNonNull(cost, "cost is null");
+    }
+
+    public Optional<Zone> getZone(int group, Symbol symbol)
+    {
+        return Optional.ofNullable(getGroup(group).zones.get(symbol));
+    }
+
+    public void storeZone(int group, Symbol symbol, Zone zone)
+    {
+        getGroup(group).zones.put(requireNonNull(symbol, "symbol is null"), requireNonNull(zone, "zone is null"));
     }
 
     private void incrementReferenceCounts(PlanNode fromNode, int fromGroup)
@@ -260,6 +285,7 @@ public class Memo
         private PlanNodeStatsEstimate stats;
         @Nullable
         private PlanCostEstimate cost;
+        private final Map<Symbol, Zone> zones = new HashMap<>(0);
 
         private Group(PlanNode member)
         {

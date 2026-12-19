@@ -35,8 +35,10 @@ import io.trino.matching.MatchCursor;
 import io.trino.spi.TrinoException;
 import io.trino.spi.eventlistener.QueryPlanOptimizerStatistics;
 import io.trino.sql.PlannerContext;
+import io.trino.sql.planner.CachingStaticTimeZoneProvider;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.RuleStatsRecorder;
+import io.trino.sql.planner.StaticTimeZoneProvider;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.optimizations.AdaptivePlanOptimizer;
 import io.trino.sql.planner.optimizations.PlanOptimizer;
@@ -277,6 +279,7 @@ public class IterativeOptimizer
     {
         StatsProvider statsProvider = new CachingStatsProvider(statsCalculator, Optional.of(context.memo), context.lookup, context.session, context.tableStatsProvider, context.runtimeStatsProvider);
         CostProvider costProvider = new CachingCostProvider(costCalculator, statsProvider, Optional.of(context.memo), context.session);
+        StaticTimeZoneProvider staticTimeZoneProvider = new CachingStaticTimeZoneProvider(context.session, plannerContext.getMetadata(), Optional.of(context.memo));
 
         return new Rule.Context()
         {
@@ -314,6 +317,12 @@ public class IterativeOptimizer
             public CostProvider getCostProvider()
             {
                 return costProvider;
+            }
+
+            @Override
+            public StaticTimeZoneProvider getStaticTimeZoneProvider()
+            {
+                return staticTimeZoneProvider;
             }
 
             @Override
