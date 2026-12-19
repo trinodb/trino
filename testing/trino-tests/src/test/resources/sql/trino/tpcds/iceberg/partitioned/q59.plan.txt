@@ -22,24 +22,24 @@ local exchange (GATHER, SINGLE, [])
                     local exchange (GATHER, SINGLE, [])
                         remote exchange (REPARTITION, HASH, [operator_subtract, s_store_sk])
                             join (INNER, PARTITIONED):
-                                remote exchange (REPARTITION, HASH, [ss_store_sk_52])
+                                remote exchange (REPARTITION, HASH, [ss_store_sk_55])
                                     join (INNER, REPLICATED):
                                         join (INNER, REPLICATED):
-                                            final aggregation over (d_week_seq_76, ss_store_sk_52)
+                                            final aggregation over (d_week_seq_80, ss_store_sk_55)
                                                 local exchange (GATHER, SINGLE, [])
-                                                    remote exchange (REPARTITION, HASH, [d_week_seq_76, ss_store_sk_52])
-                                                        partial aggregation over (d_week_seq_76, ss_store_sk_52)
-                                                            final aggregation over (d_day_name_86, d_week_seq_76, ss_store_sk_52)
+                                                    remote exchange (REPARTITION, HASH, [d_week_seq_80, ss_store_sk_55])
+                                                        partial aggregation over (d_week_seq_80, ss_store_sk_55)
+                                                            final aggregation over (d_day_name_90, d_week_seq_80, ss_store_sk_55)
                                                                 local exchange (GATHER, SINGLE, [])
-                                                                    remote exchange (REPARTITION, HASH, [d_day_name_86, d_week_seq_76, ss_store_sk_52])
-                                                                        intermediate aggregation over (d_day_name_86, d_week_seq_76, ss_store_sk_52)
+                                                                    remote exchange (REPARTITION, HASH, [d_day_name_90, d_week_seq_80, ss_store_sk_55])
+                                                                        intermediate aggregation over (d_day_name_90, d_week_seq_80, ss_store_sk_55)
                                                                             join (INNER, REPLICATED):
-                                                                                partial aggregation over (ss_store_sk_52, ss_sold_date_sk_68)
-                                                                                    dynamic filter (ss_store_sk_52::EQUAL, ss_sold_date_sk_68::EQUAL)
+                                                                                partial aggregation over (ss_store_sk_55, ss_sold_date_sk_71)
+                                                                                    dynamic filter (ss_store_sk_55::EQUAL, ss_sold_date_sk_71::EQUAL)
                                                                                         scan store_sales
                                                                                 local exchange (GATHER, SINGLE, [])
                                                                                     remote exchange (REPLICATE, BROADCAST, [])
-                                                                                        dynamic filter (d_week_seq_76::EQUAL)
+                                                                                        dynamic filter (d_week_seq_80::EQUAL)
                                                                                             scan date_dim
                                             local exchange (GATHER, SINGLE, [])
                                                 remote exchange (REPLICATE, BROADCAST, [])
@@ -48,11 +48,11 @@ local exchange (GATHER, SINGLE, [])
                                             remote exchange (REPLICATE, BROADCAST, [])
                                                 scan date_dim
                                 local exchange (GATHER, SINGLE, [])
-                                    remote exchange (REPARTITION, HASH, [s_store_sk_116])
+                                    remote exchange (REPARTITION, HASH, [s_store_sk_121])
                                         join (INNER, PARTITIONED):
                                             remote exchange (REPARTITION, HASH, [s_store_id])
                                                 dynamic filter (s_store_id::EQUAL)
                                                     scan store
                                             local exchange (GATHER, SINGLE, [])
-                                                remote exchange (REPARTITION, HASH, [s_store_id_117])
+                                                remote exchange (REPARTITION, HASH, [s_store_id_122])
                                                     scan store
