@@ -27,6 +27,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 import org.testcontainers.containers.Network;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -37,6 +38,7 @@ import java.util.concurrent.Executors;
 
 import static io.trino.plugin.ldapgroup.LdapFilteringGroupProviderConfig.LdapGroupSearchMode.DIRECT;
 import static io.trino.plugin.ldapgroup.LdapFilteringGroupProviderConfig.LdapGroupSearchMode.RECURSIVE;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -66,9 +68,15 @@ public class TestLdapGroupProviderIntegration
     };
 
     private static final List<ConfigBuilder> CONFIG_BUILDERS = ImmutableList.of(WITH_MEMBER_OF, WITH_GROUP_FILTER, WITH_GROUP_FILTER_NESTED);
+    private static final List<String> CACHE_EXPIRATION_USERS = ImmutableList.of(
+            "cache-expiration-member-of",
+            "cache-expiration-group-filter",
+            "cache-expiration-group-filter-nested");
 
     private Closer closer;
+    private TestingOpenLdapServer openLdapServer;
     private Map<String, String> baseConfig;
+    private List<DisposableSubContext> cacheExpirationUsers;
     private DisposableSubContext clients;
     private DisposableSubContext developers;
     private DisposableSubContext qualityAssurance;
@@ -83,7 +91,7 @@ public class TestLdapGroupProviderIntegration
         Network network = Network.newNetwork();
         closer.register(network::close);
 
-        TestingOpenLdapServer openLdapServer = closer.register(new TestingOpenLdapServer(network));
+        openLdapServer = closer.register(new TestingOpenLdapServer(network));
         openLdapServer.start();
 
         baseConfig = Map.of(
@@ -97,6 +105,10 @@ public class TestLdapGroupProviderIntegration
         DisposableSubContext groupsOU = openLdapServer.createOrganization("groups");
         DisposableSubContext externalGroupsOU = openLdapServer.createOrganization("external", groupsOU);
         DisposableSubContext usersOU = openLdapServer.createOrganization("users");
+        cacheExpirationUsers = new ArrayList<>();
+        for (String userName : CACHE_EXPIRATION_USERS) {
+            cacheExpirationUsers.add(openLdapServer.createUser(usersOU, userName, ""));
+        }
 
         DisposableSubContext johnb = openLdapServer.createUser(usersOU, "johnb", "");
         DisposableSubContext alicea = openLdapServer.createUser(usersOU, "alicea", "");
@@ -276,6 +288,67 @@ public class TestLdapGroupProviderIntegration
                     .thenAccept(groups -> assertThat(groups).isEmpty());
 
             CompletableFuture.allOf(alice, bob, john, carl).join();
+        }
+    }
+
+    @Test
+    public void testGroupsCacheWithTtl()
+    {
+        assertGroupsCacheWithTtl(WITH_MEMBER_OF, ImmutableSet.of("clients", "qualityAssurance", "developers"));
+        assertGroupsCacheWithTtl(WITH_GROUP_FILTER, ImmutableSet.of("clients", "qualityAssurance", "developers"));
+        assertGroupsCacheWithTtl(WITH_GROUP_FILTER_NESTED, ImmutableSet.of("clients", "qualityAssurance", "developers", "engineering", "division"));
+    }
+
+    private void assertGroupsCacheWithTtl(ConfigBuilder configBuilder, Set<String> expectedGroups)
+    {
+        // Test with cache enabled (10 minute TTL)
+        Map<String, String> config = configBuilder.apply(new HashMap<>(baseConfig));
+        config.put("ldap.group-cache-ttl", "10m");
+        GroupProvider groupsProvider = factory.create(config);
+
+        // First call - should query LDAP
+        long start = System.nanoTime();
+        Set<String> groups1 = groupsProvider.getGroups("alicea");
+        long firstCallTime = System.nanoTime() - start;
+        assertThat(groups1).isEqualTo(expectedGroups);
+
+        // Second call - should be cached (much faster)
+        start = System.nanoTime();
+        Set<String> groups2 = groupsProvider.getGroups("alicea");
+        long cachedCallTime = System.nanoTime() - start;
+        assertThat(groups2).isEqualTo(groups1);
+
+        // Cached call should be significantly faster (at least 10x faster as a rough heuristic)
+        // Note: This is a heuristic test - actual performance may vary
+        assertThat(cachedCallTime).isLessThan(firstCallTime / 10);
+    }
+
+    @Test
+    public void testGroupsCacheExpiration()
+            throws Exception
+    {
+        for (int index = 0; index < CONFIG_BUILDERS.size(); index++) {
+            // Test with very short cache TTL (100ms)
+            Map<String, String> config = CONFIG_BUILDERS.get(index).apply(new HashMap<>(baseConfig));
+            config.put("ldap.group-cache-ttl", "100ms");
+            GroupProvider groupsProvider = factory.create(config);
+            String userName = CACHE_EXPIRATION_USERS.get(index);
+
+            // First call
+            Set<String> groups1 = groupsProvider.getGroups(userName);
+            assertThat(groups1).isEmpty();
+
+            // Immediate second call should be cached
+            openLdapServer.addUserToGroup(cacheExpirationUsers.get(index), clients);
+            Set<String> groups2 = groupsProvider.getGroups(userName);
+            assertThat(groups2).isEqualTo(groups1);
+
+            // Wait for cache to expire
+            MILLISECONDS.sleep(150);
+
+            // Call after expiration should query LDAP again and see the changed membership
+            Set<String> groups3 = groupsProvider.getGroups(userName);
+            assertThat(groups3).isEqualTo(ImmutableSet.of("clients"));
         }
     }
 
