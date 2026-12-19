@@ -34,6 +34,7 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.testing.DataProviders.cartesianProduct;
 import static io.trino.testing.DataProviders.toDataProvider;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestSelectedPositions
 {
@@ -62,6 +63,20 @@ public class TestSelectedPositions
         assertThat(NON_EMPTY_LIST.difference(EMPTY_LIST)).isEqualTo(NON_EMPTY_LIST);
         assertThat(EMPTY_RANGE.difference(NON_EMPTY_RANGE)).isEqualTo(EMPTY_RANGE);
         assertThat(NON_EMPTY_RANGE.difference(EMPTY_RANGE)).isEqualTo(NON_EMPTY_RANGE);
+    }
+
+    @Test
+    public void testPosition()
+    {
+        SelectedPositions list = positionsList(new int[] {0, 7, 3, 7, 4}, 1, 3);
+        assertThat(list.position(0)).isEqualTo(7);
+        assertThat(list.position(1)).isEqualTo(3);
+        assertThat(list.position(2)).isEqualTo(7);
+        assertThatThrownBy(() -> list.position(3)).isInstanceOf(IndexOutOfBoundsException.class);
+
+        SelectedPositions range = positionsRange(4, 2);
+        assertThat(range.position(1)).isEqualTo(5);
+        assertThatThrownBy(() -> range.position(-1)).isInstanceOf(IndexOutOfBoundsException.class);
     }
 
     @Test

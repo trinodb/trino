@@ -733,6 +733,7 @@ public class PageFunctionCompiler
     {
         Parameter session = arg("session", ConnectorSession.class);
         Parameter page = arg("page", SourcePage.class);
+        Parameter activePositions = arg("activePositions", SelectedPositions.class);
 
         MethodDefinition method = classDefinition.declareMethod(
                 a(PUBLIC),
@@ -741,32 +742,49 @@ public class PageFunctionCompiler
                 ImmutableList.<Parameter>builder()
                         .add(session)
                         .add(page)
+                        .add(activePositions)
                         .build());
 
         Scope scope = method.getScope();
         Variable thisVariable = method.getThis();
         BytecodeBlock body = method.getBody();
 
-        Variable positionCount = scope.declareVariable("positionCount", body, page.invoke("getPositionCount", int.class));
+        Variable size = scope.declareVariable("size", body, activePositions.invoke("size", int.class));
+        Variable offset = scope.declareVariable("offset", body, activePositions.invoke("getOffset", int.class));
 
         body.append(new IfStatement("grow selectedPositions if necessary")
-                .condition(lessThan(thisVariable.getField(selectedPositionsField).length(), positionCount))
-                .ifTrue(thisVariable.setField(selectedPositionsField, newArray(type(boolean[].class), positionCount))));
+                .condition(lessThan(thisVariable.getField(selectedPositionsField).length(), size))
+                .ifTrue(thisVariable.setField(selectedPositionsField, newArray(type(boolean[].class), size))));
 
         Variable selectedPositions = scope.declareVariable("selectedPositions", body, thisVariable.getField(selectedPositionsField));
-        Variable position = scope.declareVariable(int.class, "position");
-        body.append(new ForLoop()
-                .initialize(position.set(constantInt(0)))
-                .condition(lessThan(position, positionCount))
-                .update(position.increment())
-                .body(selectedPositions.setElement(position, thisVariable.invoke("filter", boolean.class, session, page, position))));
+        Variable index = scope.declareVariable(int.class, "index");
+        Variable positions = scope.declareVariable(int[].class, "positions");
+
+        body.append(new IfStatement("iterate activePositions")
+                .condition(activePositions.invoke("isList", boolean.class))
+                .ifTrue(new BytecodeBlock()
+                        .append(positions.set(activePositions.invoke("getPositions", int[].class)))
+                        .append(new ForLoop("positions loop")
+                                .initialize(index.set(constantInt(0)))
+                                .condition(lessThan(index, size))
+                                .update(index.increment())
+                                .body(selectedPositions.setElement(
+                                        index,
+                                        thisVariable.invoke("filter", boolean.class, session, page, positions.getElement(add(offset, index)))))))
+                .ifFalse(new ForLoop("range based loop")
+                        .initialize(index.set(constantInt(0)))
+                        .condition(lessThan(index, size))
+                        .update(index.increment())
+                        .body(selectedPositions.setElement(
+                                index,
+                                thisVariable.invoke("filter", boolean.class, session, page, add(offset, index))))));
 
         body.append(invokeStatic(
                 PageFilter.class,
                 "positionsArrayToSelectedPositions",
                 SelectedPositions.class,
                 selectedPositions,
-                positionCount)
+                activePositions)
                 .ret());
 
         return method;

@@ -14,6 +14,7 @@
 package io.trino.operator.project;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
@@ -25,12 +26,18 @@ import it.unimi.dsi.fastutil.ints.IntArraySet;
 import it.unimi.dsi.fastutil.ints.IntSet;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.stream.IntStream;
 
+import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.operator.project.SelectedPositions.positionsList;
+import static io.trino.operator.project.SelectedPositions.positionsRange;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.testing.TestingConnectorSession.SESSION;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -142,6 +149,180 @@ public class TestDictionaryAwarePageFilter
         // last dictionary not effective, but incoming dictionary is effective, so dictionary processing stays enabled
         nestedFilter.setExpectedType(LongArrayBlock.class);
         testFilter(filter, effectiveBlock, true);
+    }
+
+    @Test
+    public void testPartialDictionaryReuse()
+    {
+        var visited = new ArrayList<Long>();
+        DictionaryAwarePageFilter filter = recordingFilter(visited);
+        Block dictionary = createLongsBlock(2L, null, -1L, 5L);
+        SourcePage page = SourcePage.create(DictionaryBlock.create(10, dictionary, new int[] {1, 0, 1, 0, 2, 0, 3, 2, 1, 0}).getRegion(1, 8));
+
+        // First block processes the whole dictionary and applies it to a list selection with nonzero block and list offsets.
+        assertSelected(filter, page, positionsList(new int[] {-1, 0, 1, 2, 3, 5, -1}, 1, 5), 0, 2, 5);
+        assertThat(visited).containsExactlyInAnyOrder(2L, null, -1L, 5L);
+
+        // Subsequent range and list selections (all-match, partial-match, zero-match) reuse the cached mask.
+        visited.clear();
+        assertSelected(filter, page, positionsRange(2, 4), 2, 4, 5);
+        assertSelected(filter, page, positionsList(new int[] {-1, 0, 2, 5, -1}, 1, 3), 0, 2, 5);
+        assertSelected(filter, page, positionsList(new int[] {1, 3, 6, 7}, 0, 4));
+        assertSelected(filter, page, positionsRange(0, 8), 0, 2, 4, 5);
+
+        // A different block sharing the same dictionary also reuses the cached mask.
+        SourcePage shared = dictionaryPage(dictionary, 1, 3, 2, 0);
+        assertSelected(filter, shared, positionsList(new int[] {-1, 1, 2, 3, -1}, 1, 3), 1, 3);
+        assertThat(visited).isEmpty();
+    }
+
+    @Test
+    public void testPartialDictionaryWithExcludedFailure()
+    {
+        var visited = new ArrayList<Long>();
+        DictionaryAwarePageFilter filter = recordingFilter(visited);
+
+        // The block references every ID, but the active positions exclude the zero value.
+        SourcePage page = SourcePage.create(DictionaryBlock.create(10, createLongsBlock(2L, 0L, null, -1L), new int[] {0, 1, 0, 2, 0, 3, 0, 2, 1, 0}).getRegion(1, 8));
+        assertSelected(filter, page, positionsList(new int[] {-1, 1, 2, 3, 4, 5, 6, -1}, 1, 6), 1, 3, 5);
+
+        // After the whole-dictionary attempt fails on the excluded zero, repeats filter active rows directly without retrying the dictionary.
+        visited.clear();
+        assertSelected(filter, page, positionsRange(1, 6), 1, 3, 5);
+        assertThat(visited).containsExactly(2L, null, 2L, -1L, 2L, null);
+
+        // Including the zero value in the active selection fails.
+        assertThatThrownBy(() -> filter.filter(SESSION, page, positionsRange(0, 6)))
+                .isInstanceOf(ArithmeticException.class);
+    }
+
+    @Test
+    public void testNewDictionaryWithSameSourceId()
+    {
+        var visited = new ArrayList<Long>();
+        DictionaryAwarePageFilter filter = recordingFilter(visited);
+        SourcePage first = dictionaryPage(createLongsBlock(2L, -1L, null), 0, 1, 0, 2, 0, 1);
+        assertSelected(filter, first, positionsRange(0, 5), 0, 2, 4);
+        assertThat(visited).containsExactlyInAnyOrder(2L, -1L, null);
+
+        // A different value dictionary with the same source ID must not reuse the cached results.
+        SourcePage replacement = SourcePage.create(DictionaryBlock.createProjectedDictionaryBlock(
+                6,
+                createLongsBlock(-1L, 2L, null),
+                new int[] {2, 0, 1, 0, 2, 1},
+                ((DictionaryBlock) first.getBlock(0)).getDictionarySourceId()));
+        visited.clear();
+        assertSelected(filter, replacement, positionsRange(1, 5), 2, 5);
+        assertThat(visited).containsExactlyInAnyOrder(-1L, 2L, null);
+    }
+
+    @Test
+    public void testEmptySelectionPreservesDictionaryState()
+    {
+        var visited = new ArrayList<Long>();
+        DictionaryAwarePageFilter filter = recordingFilter(visited);
+        SourcePage page = dictionaryPage(createLongsBlock(2L, -1L, 5L), 0, 1, 2, 0);
+        assertSelected(filter, page, positionsRange(0, 2), 0);
+        assertThat(visited).containsExactlyInAnyOrder(2L, -1L, 5L);
+
+        // Empty selections must return early without evaluating the RLE value or clearing cached dictionary state.
+        visited.clear();
+        SourcePage failingRle = SourcePage.create(RunLengthEncodedBlock.create(createLongsBlock(0), 4));
+        assertSelected(filter, failingRle, positionsRange(0, 0));
+        assertSelected(filter, failingRle, positionsList(new int[] {0}, 0, 0));
+        assertSelected(filter, page, positionsRange(1, 3), 2, 3);
+        assertThat(visited).isEmpty();
+    }
+
+    @Test
+    public void testDictionaryUsageOnReplacement()
+    {
+        var visited = new ArrayList<Long>();
+        DictionaryAwarePageFilter filter = recordingFilter(visited);
+
+        // First block processes the whole dictionary, counting only the 2 active rows (not all 5 page rows).
+        SourcePage first = dictionaryPage(createLongsBlock(2, 3, 4), 0, 1, 2, 0, 1);
+        assertSelected(filter, first, positionsRange(0, 2), 0, 1);
+        assertThat(visited).containsExactly(2L, 3L, 4L);
+
+        // Whole-dictionary evaluation is skipped because both dictionaries have more entries than active rows.
+        Block secondDictionary = createLongsBlock(5, 6, 7);
+        SourcePage skipped = dictionaryPage(secondDictionary, 0, 0, 1, 2, 0);
+        visited.clear();
+        assertSelected(filter, skipped, positionsRange(0, 2), 0, 1);
+        assertThat(visited).containsExactly(5L, 5L);
+
+        // A second partial selection accumulates 4 active rows (>= 3 entries) while staying on direct row filtering.
+        visited.clear();
+        assertSelected(filter, skipped, positionsRange(1, 2), 1, 2);
+        assertThat(visited).containsExactly(5L, 6L);
+
+        // Previous dictionary reached 4 active rows (>= 3 entries), so the replacement processes the whole dictionary.
+        visited.clear();
+        SourcePage third = dictionaryPage(createLongsBlock(8, 9, 10), 0, 1, 2, 0, 1);
+        assertSelected(filter, third, positionsRange(0, 2), 0, 1);
+        assertThat(visited).containsExactly(8L, 9L, 10L);
+
+        // Switching to a run-length encoded block evaluates once, reuses on repeat, and resets usage to 0,
+        // so the next dictionary with fewer active rows than entries skips whole-dictionary evaluation.
+        visited.clear();
+        SourcePage repeated = SourcePage.create(RunLengthEncodedBlock.create(createLongsBlock(1), 4));
+        assertSelected(filter, repeated, positionsRange(1, 2), 1, 2);
+        assertSelected(filter, repeated, positionsList(new int[] {0, 1, 3}, 1, 2), 1, 3);
+        assertThat(visited).containsExactly(1L);
+
+        visited.clear();
+        assertSelected(filter, first, positionsRange(0, 2), 0, 1);
+        assertThat(visited).containsExactly(2L, 3L);
+
+        // When active rows reach the incoming dictionary size, whole-dictionary evaluation is re-enabled immediately.
+        visited.clear();
+        SourcePage fourth = dictionaryPage(createLongsBlock(1, 2, 5), 0, 1, 2, 0, 1);
+        assertSelected(filter, fourth, positionsRange(1, 3), 1, 2, 3);
+        assertThat(visited).containsExactly(1L, 2L, 5L);
+    }
+
+    private static SourcePage dictionaryPage(Block dictionary, int... ids)
+    {
+        return SourcePage.create(DictionaryBlock.create(ids.length, dictionary, ids));
+    }
+
+    private static DictionaryAwarePageFilter recordingFilter(List<Long> visited)
+    {
+        return new DictionaryAwarePageFilter(new PageFilter()
+        {
+            @Override
+            public boolean isDeterministic()
+            {
+                return true;
+            }
+
+            @Override
+            public InputChannels getInputChannels()
+            {
+                return new InputChannels(ImmutableList.of(0), ImmutableSet.of(0));
+            }
+
+            @Override
+            public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
+            {
+                Block block = page.getBlock(0);
+                boolean[] selected = new boolean[activePositions.size()];
+                for (int index = 0; index < activePositions.size(); index++) {
+                    int position = activePositions.position(index);
+                    Long value = block.isNull(position) ? null : BIGINT.getLong(block, position);
+                    visited.add(value);
+                    selected[index] = value != null && 10 / value > 0;
+                }
+                return PageFilter.positionsArrayToSelectedPositions(selected, activePositions);
+            }
+        });
+    }
+
+    private static void assertSelected(DictionaryAwarePageFilter filter, SourcePage page, SelectedPositions active, int... expected)
+    {
+        SelectedPositions selected = filter.filter(SESSION, page, active);
+        assertBlockEquals(BIGINT, selected.select(createLongSequenceBlock(0, page.getPositionCount())), createLongsBlock(expected));
     }
 
     private static Block createDictionaryBlock(int dictionarySize, int blockSize)
@@ -264,14 +445,15 @@ public class TestDictionaryAwarePageFilter
         }
 
         @Override
-        public SelectedPositions filter(ConnectorSession session, SourcePage page)
+        public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
         {
             assertThat(page.getChannelCount()).isEqualTo(1);
             Block block = page.getBlock(0);
 
             boolean sequential = true;
             IntArrayList selectedPositions = new IntArrayList();
-            for (int position = 0; position < block.getPositionCount(); position++) {
+            for (int index = 0; index < activePositions.size(); index++) {
+                int position = activePositions.position(index);
                 long value = BIGINT.getLong(block, position);
                 verifyPositive(value);
 

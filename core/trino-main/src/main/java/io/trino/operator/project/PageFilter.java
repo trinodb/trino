@@ -16,36 +16,66 @@ package io.trino.operator.project;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
 
+import static io.trino.operator.project.SelectedPositions.positionsList;
+import static io.trino.operator.project.SelectedPositions.positionsRange;
+
 public interface PageFilter
 {
     boolean isDeterministic();
 
     InputChannels getInputChannels();
 
-    SelectedPositions filter(ConnectorSession session, SourcePage page);
-
-    static SelectedPositions positionsArrayToSelectedPositions(boolean[] selectedPositions, int size)
+    default SelectedPositions filter(ConnectorSession session, SourcePage page)
     {
+        return filter(session, page, positionsRange(0, page.getPositionCount()));
+    }
+
+    /**
+     * Evaluates the filter on {@code activePositions} only and returns matching positions in {@code page}
+     * in the order of {@code activePositions}. The result may be {@code activePositions} itself or share
+     * its positions array. Implementations must not modify or retain the positions array after the call.
+     */
+    SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions);
+
+    /**
+     * Converts a per-active-position match mask to selected page positions. For {@code 0 <= i < activePositions.size()},
+     * {@code selectedPositions[i]} indicates whether {@code activePositions.position(i)} matched; any trailing entries are
+     * ignored. Returns {@code activePositions} itself when every active position matches.
+     */
+    static SelectedPositions positionsArrayToSelectedPositions(boolean[] selectedPositions, SelectedPositions activePositions)
+    {
+        int size = activePositions.size();
         int selectedCount = 0;
-        for (int i = 0; i < size; i++) {
-            boolean selectedPosition = selectedPositions[i];
+        for (int index = 0; index < size; index++) {
             // Avoid branching by casting boolean to integer.
             // This improves CPU utilization by avoiding branch mispredictions.
-            selectedCount += selectedPosition ? 1 : 0;
+            selectedCount += selectedPositions[index] ? 1 : 0;
         }
 
-        if (selectedCount == 0 || selectedCount == size) {
-            return SelectedPositions.positionsRange(0, selectedCount);
+        if (selectedCount == 0) {
+            return positionsRange(0, 0);
+        }
+        if (selectedCount == size) {
+            return activePositions;
         }
 
         int[] positions = new int[selectedCount];
-        int index = 0;
-        for (int position = 0; index < selectedCount; position++) {
-            // Improve CPU utilization by avoiding setting of position conditionally.
-            // This improves CPU utilization by avoiding branch mispredictions.
-            positions[index] = position;
-            index += selectedPositions[position] ? 1 : 0;
+        int outputIndex = 0;
+        int offset = activePositions.getOffset();
+        // Write each candidate position unconditionally and advance only on a match to avoid branch mispredictions.
+        if (activePositions.isList()) {
+            int[] active = activePositions.getPositions();
+            for (int index = 0; outputIndex < selectedCount; index++) {
+                positions[outputIndex] = active[offset + index];
+                outputIndex += selectedPositions[index] ? 1 : 0;
+            }
         }
-        return SelectedPositions.positionsList(positions, 0, selectedCount);
+        else {
+            for (int index = 0; outputIndex < selectedCount; index++) {
+                positions[outputIndex] = offset + index;
+                outputIndex += selectedPositions[index] ? 1 : 0;
+            }
+        }
+        return positionsList(positions, 0, selectedCount);
     }
 }
