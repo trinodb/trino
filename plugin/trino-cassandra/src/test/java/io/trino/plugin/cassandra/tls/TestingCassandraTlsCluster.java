@@ -15,6 +15,7 @@ package io.trino.plugin.cassandra.tls;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.io.Resources;
+import org.testcontainers.containers.ContainerLaunchException;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.wait.strategy.Wait;
@@ -37,9 +38,11 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static com.google.common.base.Throwables.getCausalChain;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
@@ -61,6 +64,10 @@ final class TestingCassandraTlsCluster
     private static final String KEYSTORE_PASSWORD = "cassandra";
     private static final String SEED_ALIAS = "cassandra-tls-1";
     private static final Pattern PRIVATE_KEY = Pattern.compile("-----BEGIN PRIVATE KEY-----(.*?)-----END PRIVATE KEY-----", Pattern.DOTALL);
+    // The ephemeral port range starts at 32768 on Linux and at 49152 on macOS
+    private static final int MIN_PORT = 20000;
+    private static final int MAX_PORT = 32767;
+    private static final int START_ATTEMPTS = 3;
 
     private final Network network = Network.newNetwork();
     private final List<Path> directories = new ArrayList<>();
@@ -83,12 +90,25 @@ final class TestingCassandraTlsCluster
         ImmutableList.Builder<Integer> ports = ImmutableList.builder();
         try {
             for (int index = 0; index < nodeCertificates.size(); index++) {
-                int port = findFreePort();
-                GenericContainer<?> node = createNode(index, port, nodeCertificates.get(index), trustedClientCertificate);
-                nodes.add(node);
-                ports.add(port);
                 // Nodes are started one by one, as Cassandra does not allow several nodes to join at the same time
-                node.start();
+                for (int attempt = 1; ; attempt++) {
+                    int port = findFreePort();
+                    GenericContainer<?> node = createNode(index, port, nodeCertificates.get(index), trustedClientCertificate);
+                    nodes.add(node);
+                    try {
+                        node.start();
+                        ports.add(port);
+                        break;
+                    }
+                    catch (ContainerLaunchException e) {
+                        // Nothing reserves the port between finding it and publishing it, so something else may have taken it
+                        if (attempt == START_ATTEMPTS || !isPortTaken(e)) {
+                            throw e;
+                        }
+                        nodes.remove(node);
+                        node.close();
+                    }
+                }
             }
             this.nodes = ImmutableList.copyOf(nodes);
             this.ports = ports.build();
@@ -218,12 +238,29 @@ final class TestingCassandraTlsCluster
         throw new IllegalStateException("Cassandra nodes did not join the cluster: " + status);
     }
 
+    /// Finds a free port below the ephemeral port range.
+    ///
+    /// Docker publishes the ports of other containers on ports it takes from the ephemeral port range,
+    /// so a port from that range can be taken by the time the node is started.
     private static int findFreePort()
-            throws IOException
     {
-        try (ServerSocket socket = new ServerSocket(0)) {
-            return socket.getLocalPort();
+        for (int attempt = 0; attempt < 100; attempt++) {
+            int port = ThreadLocalRandom.current().nextInt(MIN_PORT, MAX_PORT + 1);
+            try (ServerSocket _ = new ServerSocket(port)) {
+                return port;
+            }
+            catch (IOException _) {
+                // The port is in use
+            }
         }
+        throw new IllegalStateException("No free port between %s and %s".formatted(MIN_PORT, MAX_PORT));
+    }
+
+    private static boolean isPortTaken(Throwable failure)
+    {
+        return getCausalChain(failure).stream()
+                .map(Throwable::getMessage)
+                .anyMatch(message -> message != null && (message.contains("port is already allocated") || message.contains("address already in use")));
     }
 
     /// The native protocol port of the node, which is the same in the cluster and on the host.
