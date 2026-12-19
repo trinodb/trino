@@ -16,6 +16,7 @@ package io.trino.spi.block;
 import io.airlift.slice.SliceInput;
 import io.airlift.slice.SliceOutput;
 import jakarta.annotation.Nullable;
+import jdk.incubator.vector.LongVector;
 import jdk.incubator.vector.ShortVector;
 import jdk.incubator.vector.VectorMask;
 import jdk.incubator.vector.VectorSpecies;
@@ -24,8 +25,13 @@ import static io.trino.spi.block.Bitmap.getBits;
 import static io.trino.spi.block.Bitmap.isSet;
 import static io.trino.spi.block.EncoderUtil.decodeValidityAsLongs;
 import static io.trino.spi.block.EncoderUtil.encodeValidityAsLongs;
+import static io.trino.spi.block.ValidityMasks.ShortLanes.SHORT_LANE_BITS;
+import static io.trino.spi.block.ValidityMasks.ShortLanes.SHORT_LANE_WORD_ELEMENT;
+import static io.trino.spi.block.ValidityMasks.USE_FROM_LONG;
+import static io.trino.spi.block.ValidityMasks.VALIDITY_WORD_SPECIES;
 import static java.lang.Long.bitCount;
 import static java.util.Objects.checkFromIndexSize;
+import static jdk.incubator.vector.VectorOperators.NE;
 
 public class ShortArrayBlockEncoding
         implements BlockEncoding
@@ -105,7 +111,9 @@ public class ShortArrayBlockEncoding
         int compactedIndex = 0;
         for (; valuesIndex < SHORT_SPECIES.loopBound(length); valuesIndex += SHORT_SPECIES.length()) {
             long validBits = getBits(valueIsValid, offset, valuesIndex, SHORT_SPECIES.length());
-            VectorMask<Short> mask = VectorMask.fromLong(SHORT_SPECIES, validBits);
+            VectorMask<Short> mask = USE_FROM_LONG
+                    ? VectorMask.fromLong(SHORT_SPECIES, validBits)
+                    : LongVector.broadcast(VALIDITY_WORD_SPECIES, validBits).reinterpretAsShorts().rearrange(SHORT_LANE_WORD_ELEMENT).and(SHORT_LANE_BITS).compare(NE, 0);
             ShortVector.fromArray(SHORT_SPECIES, values, valuesIndex + offset)
                     .compress(mask)
                     .intoArray(compacted, compactedIndex);
@@ -162,7 +170,9 @@ public class ShortArrayBlockEncoding
         for (; position < nonNullIndex && nonNullIndex + SHORT_SPECIES.length() < values.length; position += SHORT_SPECIES.length()) {
             long validBits = getBits(valueIsValid, 0, position, SHORT_SPECIES.length());
             ShortVector nonNullValues = ShortVector.fromArray(SHORT_SPECIES, values, nonNullIndex);
-            VectorMask<Short> nonNullMask = VectorMask.fromLong(SHORT_SPECIES, validBits);
+            VectorMask<Short> nonNullMask = USE_FROM_LONG
+                    ? VectorMask.fromLong(SHORT_SPECIES, validBits)
+                    : LongVector.broadcast(VALIDITY_WORD_SPECIES, validBits).reinterpretAsShorts().rearrange(SHORT_LANE_WORD_ELEMENT).and(SHORT_LANE_BITS).compare(NE, 0);
             nonNullIndex += bitCount(validBits);
             nonNullValues
                     .expand(nonNullMask)

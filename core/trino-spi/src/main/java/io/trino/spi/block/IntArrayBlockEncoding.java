@@ -17,6 +17,7 @@ import io.airlift.slice.SliceInput;
 import io.airlift.slice.SliceOutput;
 import jakarta.annotation.Nullable;
 import jdk.incubator.vector.IntVector;
+import jdk.incubator.vector.LongVector;
 import jdk.incubator.vector.VectorMask;
 import jdk.incubator.vector.VectorSpecies;
 
@@ -24,8 +25,13 @@ import static io.trino.spi.block.Bitmap.getBits;
 import static io.trino.spi.block.Bitmap.isSet;
 import static io.trino.spi.block.EncoderUtil.decodeValidityAsLongs;
 import static io.trino.spi.block.EncoderUtil.encodeValidityAsLongs;
+import static io.trino.spi.block.ValidityMasks.IntLanes.INT_LANE_BITS;
+import static io.trino.spi.block.ValidityMasks.IntLanes.INT_LANE_WORD_ELEMENT;
+import static io.trino.spi.block.ValidityMasks.USE_FROM_LONG;
+import static io.trino.spi.block.ValidityMasks.VALIDITY_WORD_SPECIES;
 import static java.lang.Long.bitCount;
 import static java.util.Objects.checkFromIndexSize;
+import static jdk.incubator.vector.VectorOperators.NE;
 
 public class IntArrayBlockEncoding
         implements BlockEncoding
@@ -105,7 +111,9 @@ public class IntArrayBlockEncoding
         int compactedIndex = 0;
         for (; valuesIndex < INT_SPECIES.loopBound(length); valuesIndex += INT_SPECIES.length()) {
             long validBits = getBits(valueIsValid, offset, valuesIndex, INT_SPECIES.length());
-            VectorMask<Integer> mask = VectorMask.fromLong(INT_SPECIES, validBits);
+            VectorMask<Integer> mask = USE_FROM_LONG
+                    ? VectorMask.fromLong(INT_SPECIES, validBits)
+                    : LongVector.broadcast(VALIDITY_WORD_SPECIES, validBits).reinterpretAsInts().rearrange(INT_LANE_WORD_ELEMENT).and(INT_LANE_BITS).compare(NE, 0);
             IntVector.fromArray(INT_SPECIES, values, valuesIndex + offset)
                     .compress(mask)
                     .intoArray(compacted, compactedIndex);
@@ -162,7 +170,9 @@ public class IntArrayBlockEncoding
                 long validBits = getBits(valueIsValid, 0, position, INT_SPECIES.length());
                 if (validBits != 0) {
                     IntVector nonNullValues = IntVector.fromArray(INT_SPECIES, values, nonNullIndex);
-                    VectorMask<Integer> nonNullMask = VectorMask.fromLong(INT_SPECIES, validBits);
+                    VectorMask<Integer> nonNullMask = USE_FROM_LONG
+                            ? VectorMask.fromLong(INT_SPECIES, validBits)
+                            : LongVector.broadcast(VALIDITY_WORD_SPECIES, validBits).reinterpretAsInts().rearrange(INT_LANE_WORD_ELEMENT).and(INT_LANE_BITS).compare(NE, 0);
                     nonNullIndex += bitCount(validBits);
                     nonNullValues
                             .expand(nonNullMask)
@@ -174,7 +184,9 @@ public class IntArrayBlockEncoding
             for (; position < nonNullIndex && nonNullIndex + INT_SPECIES.length() < values.length; position += INT_SPECIES.length()) {
                 long validBits = getBits(valueIsValid, 0, position, INT_SPECIES.length());
                 IntVector nonNullValues = IntVector.fromArray(INT_SPECIES, values, nonNullIndex);
-                VectorMask<Integer> nonNullMask = VectorMask.fromLong(INT_SPECIES, validBits);
+                VectorMask<Integer> nonNullMask = USE_FROM_LONG
+                        ? VectorMask.fromLong(INT_SPECIES, validBits)
+                        : LongVector.broadcast(VALIDITY_WORD_SPECIES, validBits).reinterpretAsInts().rearrange(INT_LANE_WORD_ELEMENT).and(INT_LANE_BITS).compare(NE, 0);
                 nonNullIndex += bitCount(validBits);
                 nonNullValues
                         .expand(nonNullMask)

@@ -28,6 +28,7 @@ import static io.trino.spi.block.ByteArrayBlockEncoding.expandBytesWithNulls;
 import static io.trino.spi.block.ByteArrayBlockEncoding.expandBytesWithNullsVectorized;
 import static io.trino.spi.block.TestEncoderUtil.assertBlockEquals;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestByteArrayBlockEncoding
         extends BaseBlockEncodingTest<Byte>
@@ -67,6 +68,7 @@ final class TestByteArrayBlockEncoding
                     assertBlockEquals(TINYINT, actualBlock, expectedBlock);
 
                     byte[] vectorizedCompactedValues = compactBytesVectorized(values, validity, offset, length);
+                    assertThat(vectorizedCompactedValues).isEqualTo(compactedValues);
                     ByteArrayBlock vectorizedActualBlock = expandBytesWithNullsVectorized(Slices.wrappedBuffer(vectorizedCompactedValues).getInput(), length, compactedValidity);
                     assertBlockEquals(TINYINT, vectorizedActualBlock, expectedBlock);
                 }
