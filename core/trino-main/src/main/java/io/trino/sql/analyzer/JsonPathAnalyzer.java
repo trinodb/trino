@@ -525,15 +525,10 @@ public class JsonPathAnalyzer
             //      unsupported constructs.
             try {
                 XQueryRegex.validatePattern(node.getPattern());
+                String translated = XQueryRegex.patternWithFlags(node.getPattern(), flags);
+                JsonPathRegex.validate(JsonPathRegex.resolveRegexType(metadata, charVarcharCoercion), translated);
             }
-            catch (IllegalArgumentException e) {
-                throw semanticException(INVALID_PATH, pathNode, e, "invalid like_regex pattern in JSON path: %s", e.getMessage());
-            }
-            String translated = XQueryRegex.patternWithFlags(node.getPattern(), flags);
-            try {
-                JsonPathRegex.compile(JsonPathRegex.resolveRegexType(metadata, charVarcharCoercion), translated);
-            }
-            catch (TrinoException e) {
+            catch (IllegalArgumentException | TrinoException e) {
                 throw semanticException(INVALID_PATH, pathNode, e, "invalid like_regex pattern in JSON path: %s", e.getMessage());
             }
             types.put(PathNodeRef.of(node), BOOLEAN);

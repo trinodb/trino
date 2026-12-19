@@ -36,9 +36,21 @@ public class TestRegulatorJsonExistsFunction
     @Test
     public void testUnsupportedPatternFailsDuringAnalysis()
     {
-        assertThat(assertions.query("SELECT json_exists('\"a\"', 'lax $ ? (@ like_regex \"a{1001}\")' TRUE ON ERROR)"))
+        assertThat(assertions.query("EXPLAIN (TYPE VALIDATE) SELECT json_exists('\"a\"', 'lax $ ? (@ like_regex \"a{1001}\")' TRUE ON ERROR)"))
                 .failure()
                 .hasErrorCode(INVALID_PATH)
                 .hasMessageContaining("invalid like_regex pattern");
+    }
+
+    @Test
+    public void testAnalysisDoesNotCompilePattern()
+    {
+        // Valid syntax, but expanding the Unicode classes exceeds Regulator's compilation budget.
+        String query = "SELECT json_exists('\"a\"', 'lax $ ? (@ like_regex \"(\\p{L}\\p{N}){1000}\")' TRUE ON ERROR)";
+        assertThat(assertions.query("EXPLAIN (TYPE VALIDATE) " + query)).matches("VALUES true");
+        assertThat(assertions.query(query))
+                .failure()
+                .hasErrorCode(INVALID_PATH)
+                .hasMessageContaining("memory limit");
     }
 }
