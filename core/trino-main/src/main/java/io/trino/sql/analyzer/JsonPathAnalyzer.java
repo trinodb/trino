@@ -22,7 +22,7 @@ import io.trino.jsonpath.JsonDateTimeTemplate;
 import io.trino.jsonpath.XQueryRegex;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.OperatorNotFoundException;
-import io.trino.operator.scalar.JoniRegexpCasts;
+import io.trino.operator.scalar.JoniRegexp;
 import io.trino.spi.TrinoException;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.OperatorType;
@@ -522,7 +522,7 @@ public class JsonPathAnalyzer
             //   1. XQueryRegex.validatePattern rejects Joni-isms that aren't valid XQuery regex
             //      (POSIX classes, named groups, lookaround, possessive quantifiers, hex / unicode
             //      escapes outside the XQuery \x{HHHH} form, etc.) — keeps the dialect honest.
-            //   2. JoniRegexpCasts.joniRegexp catches the remaining structural errors (unbalanced
+            //   2. JoniRegexp.compile catches the remaining structural errors (unbalanced
             //      brackets, dangling quantifiers, ...) via Joni's parser.
             try {
                 XQueryRegex.validatePattern(node.getPattern());
@@ -532,7 +532,7 @@ public class JsonPathAnalyzer
             }
             String translated = XQueryRegex.patternWithFlags(node.getPattern(), flags);
             try {
-                JoniRegexpCasts.joniRegexp(Slices.utf8Slice(translated));
+                JoniRegexp.compile(Slices.utf8Slice(translated));
             }
             catch (TrinoException e) {
                 throw semanticException(INVALID_PATH, pathNode, e, "invalid like_regex pattern in JSON path: %s", e.getMessage());

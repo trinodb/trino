@@ -13,30 +13,38 @@
  */
 package io.trino.operator.scalar;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.io.Resources;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.metadata.FunctionManager;
+import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
-import io.trino.type.JoniRegexp;
+import io.trino.spi.function.InvocationConvention;
+import io.trino.spi.function.ScalarFunctionImplementation;
+import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.optimizer.IrExpressionOptimizer;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
-import static io.trino.operator.scalar.JoniRegexpCasts.joniRegexp;
-import static io.trino.operator.scalar.JoniRegexpFunctions.regexpCount;
-import static io.trino.operator.scalar.JoniRegexpFunctions.regexpExtract;
-import static io.trino.operator.scalar.JoniRegexpFunctions.regexpExtractAll;
-import static io.trino.operator.scalar.JoniRegexpFunctions.regexpLike;
-import static io.trino.operator.scalar.JoniRegexpFunctions.regexpPosition;
-import static io.trino.operator.scalar.JoniRegexpFunctions.regexpReplace;
-import static io.trino.operator.scalar.JoniRegexpFunctions.regexpSplit;
 import static io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.RegexLibrary.JONI;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
+import static io.trino.testing.TestingSession.testSession;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -67,7 +75,7 @@ public class TestJoniRegexpFunctions
     {
         Slice plain = utf8Slice(value);
         Slice shifted = sliceAtNonZeroOffset(value);
-        JoniRegexp regex = joniRegexp(utf8Slice(pattern));
+        JoniRegexp regex = JoniRegexp.compile(utf8Slice(pattern));
 
         String context = "value='%s' pattern='%s'".formatted(value, pattern);
         if (!value.isEmpty()) {
@@ -76,23 +84,23 @@ public class TestJoniRegexpFunctions
         }
         assertThat(shifted).describedAs(context).isEqualTo(plain);
 
-        assertThat(regexpLike(shifted, regex))
+        assertThat(regex.like(shifted))
                 .describedAs("regexpLike %s", context)
-                .isEqualTo(regexpLike(plain, regex));
-        assertThat(regexpCount(shifted, regex))
+                .isEqualTo(regex.like(plain));
+        assertThat(regex.count(shifted))
                 .describedAs("regexpCount %s", context)
-                .isEqualTo(regexpCount(plain, regex));
-        assertThat(regexpPosition(shifted, regex))
+                .isEqualTo(regex.count(plain));
+        assertThat(regex.position(shifted, 1, 1))
                 .describedAs("regexpPosition %s", context)
-                .isEqualTo(regexpPosition(plain, regex));
-        assertThat(regexpExtract(shifted, regex))
+                .isEqualTo(regex.position(plain, 1, 1));
+        assertThat(regex.extract(shifted, 0))
                 .describedAs("regexpExtract %s", context)
-                .isEqualTo(regexpExtract(plain, regex));
-        assertThat(regexpReplace(shifted, regex, utf8Slice("<$0>")))
+                .isEqualTo(regex.extract(plain, 0));
+        assertThat(regex.replace(shifted, utf8Slice("<$0>")))
                 .describedAs("regexpReplace %s", context)
-                .isEqualTo(regexpReplace(plain, regex, utf8Slice("<$0>")));
-        assertBlockEquals(regexpSplit(shifted, regex), regexpSplit(plain, regex), "regexpSplit " + context);
-        assertBlockEquals(regexpExtractAll(shifted, regex), regexpExtractAll(plain, regex), "regexpExtractAll " + context);
+                .isEqualTo(regex.replace(plain, utf8Slice("<$0>")));
+        assertBlockEquals(regex.split(shifted), regex.split(plain), "regexpSplit " + context);
+        assertBlockEquals(regex.extractAll(shifted, 0), regex.extractAll(plain, 0), "regexpExtractAll " + context);
     }
 
     private static void assertBlockEquals(Block actual, Block expected, String context)
@@ -128,7 +136,7 @@ public class TestJoniRegexpFunctions
         String source = Resources.toString(Resources.getResource("regularExpressionExtraLongSource.txt"), UTF_8);
         String pattern = "\\((.*,)+(.*\\))";
         // Test the interruptible version of `Matcher#search` by "REGEXP_REPLACE"
-        testJoniRegexpFunctionsInterruptible(() -> regexpReplace(utf8Slice(source), joniRegexp(utf8Slice(pattern))));
+        testJoniRegexpFunctionsInterruptible(() -> JoniRegexp.compile(utf8Slice(pattern)).replace(utf8Slice(source), EMPTY_SLICE));
     }
 
     private static void testJoniRegexpFunctionsInterruptible(Runnable joniRegexpRunnable)
@@ -154,5 +162,23 @@ public class TestJoniRegexpFunctions
         searchChildThread.join();
         assertThat(trinoException.get()).isNotNull();
         assertThat(trinoException.get().getErrorCode()).isEqualTo(GENERIC_USER_ERROR.toErrorCode());
+    }
+
+    @Test
+    public void testCompiledJoniRegexpIsShared()
+    {
+        TestingFunctionResolution functions = new TestingFunctionResolution(assertions.getQueryRunner());
+        FunctionManager functionManager = functions.getPlannerContext().getFunctionManager();
+        IrExpressionOptimizer optimizer = IrExpressionOptimizer.newOptimizer(functions.getPlannerContext());
+
+        ResolvedFunction regexpLike = functions.resolveFunction("regexp_like", fromTypes(VARCHAR, VARCHAR));
+        Call call = new Call(regexpLike, List.of(new Reference(VARCHAR, "s"), new Constant(VARCHAR, utf8Slice("a.*"))));
+        Call optimized = (Call) optimizer.process(call, testSession(), emptySymbolAllocator(), ImmutableMap.of()).orElseThrow();
+
+        assertThat(functionManager.requirePartialEvaluationState(optimized.function()))
+                .isInstanceOf(JoniRegexp.class);
+        InvocationConvention convention = new InvocationConvention(List.of(NEVER_NULL), FAIL_ON_NULL, false, true);
+        ScalarFunctionImplementation implementation = functionManager.getScalarFunctionImplementation(optimized.function(), convention);
+        assertThat(implementation.getInstanceFactory()).isEmpty();
     }
 }

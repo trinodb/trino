@@ -16,7 +16,6 @@ package io.trino.plugin.postgresql;
 import io.airlift.tracing.Tracing;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Tracer;
-import io.trino.FeaturesConfig;
 import io.trino.connector.DefaultNodeManager;
 import io.trino.metadata.TypeRegistry;
 import io.trino.node.TestingInternalNodeManager;
@@ -55,7 +54,7 @@ public class TestingPostgreSqlConnectorContext
     {
         pageIndexerFactory = new GroupByHashPageIndexerFactory(new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())));
         nodeManager = new DefaultNodeManager(CURRENT_NODE, TestingInternalNodeManager.createDefault(), true);
-        TypeRegistry typeRegistry = new TypeRegistry(new TypeOperators(), new FeaturesConfig());
+        TypeRegistry typeRegistry = new TypeRegistry(new TypeOperators());
         typeRegistry.addType(GeometryType.GEOMETRY);
         typeManager = new InternalTypeManager(typeRegistry);
         flatHashStrategyCompiler = new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators()));

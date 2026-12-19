@@ -40,7 +40,6 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.VariantType;
 import io.trino.spi.variant.Variant;
 import io.trino.type.CodePoints;
-import io.trino.type.JoniRegexp;
 import io.trino.type.JsonType;
 import io.trino.type.LikePattern;
 import io.trino.type.LongInterval;
@@ -146,7 +145,6 @@ public record Constant(Type type, @JsonIgnore Object value)
                         javaType == LongInterval.class ||
                         javaType == Geometry.class ||
                         javaType == CodePoints.class ||
-                        javaType == JoniRegexp.class ||
                         javaType == JsonPath.class ||
                         javaType == LikePattern.class ||
                         javaType == IrJsonPath.class ||

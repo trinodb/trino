@@ -49,8 +49,7 @@ import io.trino.memory.QueryContext;
 import io.trino.metadata.LanguageFunctionProvider;
 import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.RetryPolicy;
-import io.trino.operator.scalar.JoniRegexpFunctions;
-import io.trino.operator.scalar.JoniRegexpReplaceLambdaFunction;
+import io.trino.operator.scalar.JoniRegexp;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
 import io.trino.spi.VersionEmbedder;
@@ -112,11 +111,8 @@ public class SqlTaskManager
         implements Closeable
 {
     private static final Logger log = Logger.get(SqlTaskManager.class);
-    private static final Set<String> JONI_REGEXP_FUNCTION_CLASS_NAMES = ImmutableSet.of(
-            JoniRegexpFunctions.class.getName(),
-            JoniRegexpReplaceLambdaFunction.class.getName());
     private static final Predicate<List<StackTraceElement>> STUCK_SPLIT_STACK_TRACE_PREDICATE =
-            elements -> elements.stream().anyMatch(stackTraceElement -> JONI_REGEXP_FUNCTION_CLASS_NAMES.contains(stackTraceElement.getClassName()));
+            elements -> elements.stream().anyMatch(stackTraceElement -> JoniRegexp.class.getName().equals(stackTraceElement.getClassName()));
 
     private final VersionEmbedder versionEmbedder;
     private final ConnectorServicesProvider connectorServicesProvider;

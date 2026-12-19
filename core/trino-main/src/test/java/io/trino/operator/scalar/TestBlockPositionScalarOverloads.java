@@ -13,36 +13,53 @@
  */
 package io.trino.operator.scalar;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.metadata.FunctionManager;
+import io.trino.metadata.InternalFunctionDependencies;
+import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.SqlScalarFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.scalar.annotations.ScalarFromAnnotationsParser;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.BufferedArrayValueBuilder;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.block.VariableWidthBlock;
+import io.trino.spi.expression.Constant;
+import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.InvocationConvention.InvocationArgumentConvention;
 import io.trino.spi.function.InvocationConvention.InvocationReturnConvention;
+import io.trino.spi.function.PartialEvaluationContext;
+import io.trino.spi.function.PartialEvaluationResult;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeTemplate;
+import io.trino.sql.gen.lambda.UnaryFunctionInterface;
 import io.trino.type.LikeFunctions;
 import io.trino.type.LikePattern;
 import org.junit.jupiter.api.Test;
 
 import java.lang.invoke.MethodHandle;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.block.BlockAssertions.createStringsBlock;
+import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.AnnotationEngineAssertions.assertHasNativeChoice;
-import static io.trino.operator.scalar.JoniRegexpCasts.joniRegexp;
+import static io.trino.operator.scalar.RegexpFunctions.regexpFunctions;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.TypeTemplates.fromTypeDescriptor;
 import static io.trino.spi.type.TypeTemplates.numericVariable;
 import static io.trino.spi.type.TypeTemplates.type;
@@ -50,7 +67,6 @@ import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
-import static io.trino.type.JoniRegexpType.JONI_REGEXP;
 import static io.trino.type.LikeFunctions.LIKE_FUNCTION_NAME;
 import static io.trino.type.LikePatternType.LIKE_PATTERN;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -63,13 +79,13 @@ final class TestBlockPositionScalarOverloads
 
     @Test
     void testNativeBlockPositionChoicesRegistered()
+            throws Throwable
     {
         TypeTemplate varcharX = type("varchar", numericVariable("x"));
         TypeTemplate varcharY = type("varchar", numericVariable("y"));
         TypeTemplate bigintTemplate = fromTypeDescriptor(BIGINT.getTypeDescriptor());
         TypeTemplate varbinaryTemplate = fromTypeDescriptor(VARBINARY.getTypeDescriptor());
         TypeTemplate likePatternTemplate = fromTypeDescriptor(LIKE_PATTERN.getTypeDescriptor());
-        TypeTemplate joniRegexpTemplate = fromTypeDescriptor(JONI_REGEXP.getTypeDescriptor());
 
         List<SqlScalarFunction> stringFunctions = ScalarFromAnnotationsParser.parseFunctionDefinitions(StringFunctions.class);
         assertHasNativeChoice(stringFunctions, "length", Optional.empty(), List.of(varcharX), List.of(VALUE_BLOCK_POSITION_NOT_NULL));
@@ -90,12 +106,8 @@ final class TestBlockPositionScalarOverloads
                 Optional.empty(),
                 List.of(varcharX, likePatternTemplate),
                 List.of(VALUE_BLOCK_POSITION_NOT_NULL, NEVER_NULL));
-        assertHasNativeChoice(
-                ScalarFromAnnotationsParser.parseFunctionDefinitions(JoniRegexpFunctions.class),
-                "regexp_like",
-                Optional.empty(),
-                List.of(varcharX, joniRegexpTemplate),
-                List.of(VALUE_BLOCK_POSITION_NOT_NULL, NEVER_NULL));
+        assertRegexpLikeUsesNativeBlockPositionChoice(VARCHAR, fromTypeDescriptor(VARCHAR.getTypeDescriptor()), utf8Slice("foo"));
+        assertRegexpLikeUsesNativeBlockPositionChoice(createCharType(3), type("char", numericVariable("p")), utf8Slice("foo"));
     }
 
     @Test
@@ -137,12 +149,21 @@ final class TestBlockPositionScalarOverloads
         MethodHandle strpos3Plain = resolveFunction("strpos", List.of(VARCHAR, VARCHAR, BIGINT), FAIL_ON_NULL, NEVER_NULL, NEVER_NULL, NEVER_NULL);
         MethodHandle likeBlock = resolveFunction(LIKE_FUNCTION_NAME, List.of(VARCHAR, LIKE_PATTERN), FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, NEVER_NULL);
         MethodHandle likePlain = resolveFunction(LIKE_FUNCTION_NAME, List.of(VARCHAR, LIKE_PATTERN), FAIL_ON_NULL, NEVER_NULL, NEVER_NULL);
-        MethodHandle regexpLikeBlock = resolveFunction("regexp_like", List.of(VARCHAR, JONI_REGEXP), FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, NEVER_NULL);
-        MethodHandle regexpLikePlain = resolveFunction("regexp_like", List.of(VARCHAR, JONI_REGEXP), FAIL_ON_NULL, NEVER_NULL, NEVER_NULL);
+        MethodHandle regexpLikeBlock = resolveFunction("regexp_like", List.of(VARCHAR, VARCHAR), FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, NEVER_NULL);
+        MethodHandle regexpLikePlain = resolveFunction("regexp_like", List.of(VARCHAR, VARCHAR), FAIL_ON_NULL, NEVER_NULL, NEVER_NULL);
 
         // Anchored patterns ensure a missing byteArrayOffset() fails on the sub-sliced block
         LikePattern likePattern = LikePattern.compile("foo%baz", Optional.empty(), /* optimize */ false);
-        var regexpPattern = joniRegexp(utf8Slice("^foo_bar_foo_baz$"));
+        Slice regexpPattern = utf8Slice("^foo_bar_foo_baz$");
+        ResolvedFunction partialRegexpLike = RESOLUTION.resolveFunction("regexp_like", fromTypes(VARCHAR, VARCHAR))
+                .withPartialEvaluation(ImmutableMap.of(1, new Constant(regexpPattern, VARCHAR)), ImmutableSet.of(), false);
+        Regexp compiledRegexp = (Regexp) FUNCTION_MANAGER.requirePartialEvaluationState(partialRegexpLike);
+        MethodHandle partialRegexpLikeBlock = FUNCTION_MANAGER.getScalarFunctionImplementation(
+                partialRegexpLike,
+                simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL)).getMethodHandle();
+        MethodHandle partialRegexpLikePlain = FUNCTION_MANAGER.getScalarFunctionImplementation(
+                partialRegexpLike,
+                simpleConvention(FAIL_ON_NULL, NEVER_NULL)).getMethodHandle();
 
         for (int position = 0; position < block.getPositionCount(); position++) {
             Slice value = block.getSlice(position);
@@ -173,6 +194,8 @@ final class TestBlockPositionScalarOverloads
                     .isEqualTo((boolean) likePlain.invokeExact(value, likePattern));
             assertThat((boolean) regexpLikeBlock.invokeExact((ValueBlock) block, position, regexpPattern))
                     .isEqualTo((boolean) regexpLikePlain.invokeExact(value, regexpPattern));
+            assertThat((boolean) partialRegexpLikeBlock.invokeExact(compiledRegexp, (ValueBlock) block, position))
+                    .isEqualTo((boolean) partialRegexpLikePlain.invokeExact(compiledRegexp, value));
         }
 
         // Explicitly verify non-zero position multi-byte varbinary length (11 bytes vs 7 code points) and starts_with
@@ -181,6 +204,7 @@ final class TestBlockPositionScalarOverloads
         assertThat((boolean) startsWithBlock.invokeExact((ValueBlock) block, 2, utf8Slice("foo_bar"))).isTrue();
         assertThat((boolean) likeBlock.invokeExact((ValueBlock) block, 2, likePattern)).isTrue();
         assertThat((boolean) regexpLikeBlock.invokeExact((ValueBlock) block, 2, regexpPattern)).isTrue();
+        assertThat((boolean) partialRegexpLikeBlock.invokeExact(compiledRegexp, (ValueBlock) block, 2)).isTrue();
     }
 
     /**
@@ -217,5 +241,105 @@ final class TestBlockPositionScalarOverloads
     private static MethodHandle resolveFunction(String name, List<Type> types, InvocationReturnConvention returnConvention, InvocationArgumentConvention... argumentConventions)
     {
         return FUNCTION_MANAGER.getScalarFunctionImplementation(RESOLUTION.resolveFunction(name, fromTypes(types)), simpleConvention(returnConvention, argumentConventions)).getMethodHandle();
+    }
+
+    private static void assertRegexpLikeUsesNativeBlockPositionChoice(Type patternType, TypeTemplate patternTemplate, Slice pattern)
+            throws Throwable
+    {
+        AtomicInteger blockPositionCalls = new AtomicInteger();
+        Regexp regexp = new RecordingBlockPositionRegexp(blockPositionCalls);
+        BoundSignature boundSignature = new BoundSignature(builtinFunctionName("regexp_like"), BOOLEAN, ImmutableList.of(VARCHAR, patternType));
+        SqlScalarFunction regexpLike = Arrays.stream(regexpFunctions(_ -> regexp, false))
+                .filter(function -> function.getFunctionMetadata().getCanonicalName().equals("regexp_like"))
+                .filter(function -> function.getFunctionMetadata().getSignature().getArgumentTypes().get(1).equals(patternTemplate))
+                .findFirst()
+                .orElseThrow();
+        SpecializedSqlScalarFunction specialized = regexpLike.specialize(
+                boundSignature,
+                new InternalFunctionDependencies((_, _) -> {
+                    throw new AssertionError("Unexpected function dependency");
+                }, ImmutableMap.of(), ImmutableList.of()));
+
+        VariableWidthBlock block = (VariableWidthBlock) createStringsBlock("foo");
+
+        MethodHandle plainBlock = specialized.getScalarFunctionImplementation(
+                simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, NEVER_NULL)).getMethodHandle();
+        assertThat((boolean) plainBlock.invokeExact((ValueBlock) block, 0, pattern)).isTrue();
+        assertThat(blockPositionCalls.get()).isEqualTo(1);
+
+        PartialEvaluationResult.PartiallyEvaluated partial = (PartialEvaluationResult.PartiallyEvaluated) specialized.partiallyEvaluate(
+                        new PartialEvaluationContext(ImmutableList.of(Optional.empty(), Optional.of(new Constant(pattern, patternType)))))
+                .orElseThrow();
+        MethodHandle partialBlock = specialized.getPartiallyEvaluatedScalarFunctionImplementation(
+                partial.constantPositions(),
+                simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL)).getMethodHandle();
+        assertThat((boolean) partialBlock.invokeExact((Regexp) partial.state(), (ValueBlock) block, 0)).isTrue();
+        assertThat(blockPositionCalls.get()).isEqualTo(2);
+    }
+
+    private static final class RecordingBlockPositionRegexp
+            implements Regexp
+    {
+        private final AtomicInteger blockPositionCalls;
+
+        private RecordingBlockPositionRegexp(AtomicInteger blockPositionCalls)
+        {
+            this.blockPositionCalls = blockPositionCalls;
+        }
+
+        @Override
+        public boolean like(Slice source)
+        {
+            throw new AssertionError("Expected native block-position choice instead of Slice fallback");
+        }
+
+        @Override
+        public boolean like(VariableWidthBlock block, int position)
+        {
+            blockPositionCalls.incrementAndGet();
+            return true;
+        }
+
+        @Override
+        public Slice replace(Slice source, Slice replacement)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Slice replace(Slice source, UnaryFunctionInterface replacer, BufferedArrayValueBuilder arrayValueBuilder)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Block extractAll(Slice source, long group)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Slice extract(Slice source, long group)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Block split(Slice source)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long position(Slice source, long start, long occurrence)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long count(Slice source)
+        {
+            throw new UnsupportedOperationException();
+        }
     }
 }

@@ -165,6 +165,7 @@ public class IrExpressionOptimizer
                 new EvaluateMatch(context),
                 new EvaluateCase(),
                 new EvaluateCall(context),
+                new PartiallyEvaluateCall(context),
                 new EvaluateIn(context),
                 new EvaluateLogical()));
     }
