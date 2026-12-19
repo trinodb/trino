@@ -21,11 +21,14 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.AccumulatorStateSerializer;
 import io.trino.spi.type.Type;
 
+import static io.airlift.slice.SizeOf.instanceSize;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 
 public class StringApproximateMostFrequentStateSerializer
         implements AccumulatorStateSerializer<VarcharApproximateMostFrequent.State>
 {
+    private static final int SLICE_INSTANCE_SIZE = instanceSize(Slice.class);
+
     public static void serializeBucket(Slice key, Long count, DynamicSliceOutput output)
     {
         output.appendInt(key.length());
@@ -36,9 +39,15 @@ public class StringApproximateMostFrequentStateSerializer
     public static void deserializeBucket(SliceInput input, ApproximateMostFrequentHistogram<Slice> histogram)
     {
         int keySize = input.readInt();
-        Slice key = input.readSlice(keySize);
+        // copy the key so it does not retain the buffer holding the serialized histogram
+        Slice key = input.readSlice(keySize).copy();
         long count = input.readLong();
         histogram.add(key, count);
+    }
+
+    public static long estimatedKeySize(Slice key)
+    {
+        return SLICE_INSTANCE_SIZE + key.length();
     }
 
     @Override
@@ -64,6 +73,7 @@ public class StringApproximateMostFrequentStateSerializer
         state.set(new ApproximateMostFrequentHistogram<Slice>(
                 VARBINARY.getSlice(block, index),
                 StringApproximateMostFrequentStateSerializer::serializeBucket,
-                StringApproximateMostFrequentStateSerializer::deserializeBucket));
+                StringApproximateMostFrequentStateSerializer::deserializeBucket,
+                StringApproximateMostFrequentStateSerializer::estimatedKeySize));
     }
 }

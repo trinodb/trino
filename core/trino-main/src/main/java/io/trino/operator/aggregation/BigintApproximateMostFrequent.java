@@ -56,6 +56,8 @@ public final class BigintApproximateMostFrequent
         ApproximateMostFrequentHistogram<Long> get();
 
         void set(ApproximateMostFrequentHistogram<Long> value);
+
+        void addMemoryUsage(long value);
     }
 
     @InputFunction
@@ -68,11 +70,14 @@ public final class BigintApproximateMostFrequent
                     toIntExact(buckets),
                     toIntExact(capacity),
                     LongApproximateMostFrequentStateSerializer::serializeBucket,
-                    LongApproximateMostFrequentStateSerializer::deserializeBucket);
+                    LongApproximateMostFrequentStateSerializer::deserializeBucket,
+                    LongApproximateMostFrequentStateSerializer::estimatedKeySize);
             state.set(histogram);
         }
 
+        state.addMemoryUsage(-histogram.estimatedInMemorySize());
         histogram.add(value);
+        state.addMemoryUsage(histogram.estimatedInMemorySize());
     }
 
     @CombineFunction
@@ -85,7 +90,9 @@ public final class BigintApproximateMostFrequent
             state.set(otherHistogram);
         }
         else {
+            state.addMemoryUsage(-histogram.estimatedInMemorySize());
             histogram.merge(otherHistogram);
+            state.addMemoryUsage(histogram.estimatedInMemorySize());
         }
     }
 

@@ -20,6 +20,7 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.AccumulatorStateSerializer;
 import io.trino.spi.type.Type;
 
+import static io.airlift.slice.SizeOf.LONG_INSTANCE_SIZE;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 
 public class LongApproximateMostFrequentStateSerializer
@@ -36,6 +37,11 @@ public class LongApproximateMostFrequentStateSerializer
         long key = input.readLong();
         long count = input.readLong();
         histogram.add(key, count);
+    }
+
+    public static long estimatedKeySize(Long key)
+    {
+        return LONG_INSTANCE_SIZE;
     }
 
     @Override
@@ -61,6 +67,7 @@ public class LongApproximateMostFrequentStateSerializer
         state.set(new ApproximateMostFrequentHistogram<Long>(
                 VARBINARY.getSlice(block, index),
                 LongApproximateMostFrequentStateSerializer::serializeBucket,
-                LongApproximateMostFrequentStateSerializer::deserializeBucket));
+                LongApproximateMostFrequentStateSerializer::deserializeBucket,
+                LongApproximateMostFrequentStateSerializer::estimatedKeySize));
     }
 }

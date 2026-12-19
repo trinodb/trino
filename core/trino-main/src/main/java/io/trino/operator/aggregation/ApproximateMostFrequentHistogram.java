@@ -16,6 +16,7 @@ package io.trino.operator.aggregation;
 import com.clearspring.analytics.stream.Counter;
 import com.clearspring.analytics.stream.StreamSummary;
 import com.clearspring.analytics.util.ListNode2;
+import com.clearspring.analytics.util.Pair;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.DynamicSliceOutput;
@@ -24,6 +25,7 @@ import io.airlift.slice.SliceInput;
 
 import java.util.List;
 import java.util.Map;
+import java.util.function.ToLongFunction;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.instanceSize;
@@ -44,38 +46,49 @@ public class ApproximateMostFrequentHistogram<K>
     private static final int STREAM_SUMMARY_SIZE = instanceSize(StreamSummary.class);
     private static final int LIST_NODE2_SIZE = instanceSize(ListNode2.class);
     private static final int COUNTER_SIZE = instanceSize(Counter.class);
+    // HashMap.Node: 12-byte header, int hash, and key, value, and next references
+    private static final int HASH_MAP_NODE_SIZE = 32;
+    // the HashMap table stays sized above the entry count, at about two references per entry
+    private static final int HASH_MAP_TABLE_SLOT_SIZE = 8;
 
     private final StreamSummary<K> streamSummary;
     private final int maxBuckets;
     private final int capacity;
     private final ApproximateMostFrequentBucketSerializer<K> serializer;
     private final ApproximateMostFrequentBucketDeserializer<K> deserializer;
+    private final ToLongFunction<K> keySize;
+    private long keysSize;
 
     /**
      * @param maxBuckets The maximum number of elements stored in the bucket.
      * @param capacity The maximum capacity of the stream summary data structure.
      * @param serializer It serializes a bucket into varbinary slice.
      * @param deserializer It appends a bucket into the histogram.
+     * @param keySize It estimates the in-memory size of a stored key.
      */
     public ApproximateMostFrequentHistogram(
             int maxBuckets,
             int capacity,
             ApproximateMostFrequentBucketSerializer<K> serializer,
-            ApproximateMostFrequentBucketDeserializer<K> deserializer)
+            ApproximateMostFrequentBucketDeserializer<K> deserializer,
+            ToLongFunction<K> keySize)
     {
         requireNonNull(serializer, "serializer is null");
         requireNonNull(deserializer, "deserializer is null");
+        requireNonNull(keySize, "keySize is null");
         streamSummary = new StreamSummary<>(capacity);
         this.maxBuckets = maxBuckets;
         this.capacity = capacity;
         this.serializer = serializer;
         this.deserializer = deserializer;
+        this.keySize = keySize;
     }
 
     public ApproximateMostFrequentHistogram(
             Slice serialized,
             ApproximateMostFrequentBucketSerializer<K> serializer,
-            ApproximateMostFrequentBucketDeserializer<K> deserializer)
+            ApproximateMostFrequentBucketDeserializer<K> deserializer,
+            ToLongFunction<K> keySize)
     {
         SliceInput input = serialized.getInput();
 
@@ -87,6 +100,7 @@ public class ApproximateMostFrequentHistogram<K>
         this.streamSummary = new StreamSummary<>(capacity);
         this.serializer = serializer;
         this.deserializer = deserializer;
+        this.keySize = requireNonNull(keySize, "keySize is null");
 
         for (int i = 0; i < bucketSize; i++) {
             this.deserializer.deserialize(input, this);
@@ -95,12 +109,18 @@ public class ApproximateMostFrequentHistogram<K>
 
     public void add(K value)
     {
-        streamSummary.offer(value);
+        add(value, 1);
     }
 
     public void add(K value, long incrementCount)
     {
-        streamSummary.offer(value, toIntExact(incrementCount));
+        Pair<Boolean, K> result = streamSummary.offerReturnAll(value, toIntExact(incrementCount));
+        if (result.left) {
+            keysSize += keySize.applyAsLong(value);
+        }
+        if (result.right != null) {
+            keysSize -= keySize.applyAsLong(result.right);
+        }
     }
 
     public Slice serialize()
@@ -154,6 +174,7 @@ public class ApproximateMostFrequentHistogram<K>
         // imperfect estimate of the size of the underlying StreamSummary. TODO: reimplement StreamSummary with flat structures and proper size accounting
         return INSTANCE_SIZE +
                 STREAM_SUMMARY_SIZE +
-                streamSummary.size() * (LIST_NODE2_SIZE + COUNTER_SIZE + Long.BYTES); // Long.BYTES as a proxy for the size of K
+                (long) streamSummary.size() * (LIST_NODE2_SIZE + COUNTER_SIZE + HASH_MAP_NODE_SIZE + HASH_MAP_TABLE_SLOT_SIZE) +
+                keysSize;
     }
 }
