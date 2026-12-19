@@ -81,6 +81,7 @@ import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Long.parseLong;
 import static java.util.Objects.requireNonNull;
+import static java.util.Objects.requireNonNullElse;
 import static java.util.function.Function.identity;
 import static java.util.stream.Collectors.toUnmodifiableMap;
 import static org.apache.iceberg.IcebergManifestUtils.liveEntries;
@@ -157,7 +158,7 @@ public final class TableStatisticsReader
 
         PartitionFieldPredicate partitionFieldPredicate = PartitionFieldPredicate.fromPredicate(effectivePredicate);
         Domain pathDomain = getPathDomain(effectivePredicate);
-        Expression filter = toIcebergExpression(effectivePredicate.filter((column, _) -> !column.isMetadataColumn()));
+        Expression filter = toIcebergExpression(effectivePredicate.filter((column, _) -> !column.isMetadataColumn()), icebergTable.schema());
 
         NonEvictableLoadingCache<Integer, ManifestEvaluator> manifestPartitionFilterEvaluators = buildNonEvictableCache(
                 CacheBuilder.newBuilder().maximumSize(1000),
@@ -250,8 +251,9 @@ public final class TableStatisticsReader
                 columnBuilder.setNullsFraction(Estimate.of(nullCount / recordCount));
             }
             if (idToType.get(columnHandle.getId()) instanceof Types.FixedType fixedType) {
-                long columnSize = fixedType.length();
-                columnBuilder.setDataSize(Estimate.of(columnSize));
+                // every value that is not null has the same size
+                double nonNullCount = recordCount - requireNonNullElse(nullCount, 0L);
+                columnBuilder.setDataSize(Estimate.of(fixedType.length() * nonNullCount));
             }
             else if (summary.columnSizes() != null) {
                 Long columnSize = summary.columnSizes().get(fieldId);

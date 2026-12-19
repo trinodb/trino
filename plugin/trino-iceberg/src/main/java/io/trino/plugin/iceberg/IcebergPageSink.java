@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.iceberg;
 
+import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Streams;
@@ -33,10 +34,12 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.ColumnarMap;
 import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
+import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.connector.ConnectorPageSink;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.type.ArrayType;
@@ -69,6 +72,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -92,6 +96,9 @@ import static io.trino.plugin.iceberg.util.Timestamps.timestampTzToMicros;
 import static io.trino.plugin.iceberg.util.Timestamps.timestampTzToNanos;
 import static io.trino.spi.StandardErrorCode.CONSTRAINT_VIOLATION;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static io.trino.spi.block.ColumnarArray.toColumnarArray;
+import static io.trino.spi.block.ColumnarMap.toColumnarMap;
+import static io.trino.spi.block.RowBlock.getNullSuppressedRowFieldsFromBlock;
 import static io.trino.spi.block.RowBlock.getRowFieldsFromBlock;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -151,6 +158,7 @@ public class IcebergPageSink
     private final List<List<Integer>> sortIndexPaths;
     // Maps column index to top-level types that contain geometry
     private final Map<Integer, org.apache.iceberg.types.Type> columnsWithGeometry;
+    private final Map<Integer, Consumer<Block>> fixedLengthChecks;
 
     private final List<WriteContext> writers = new ArrayList<>();
     private final List<RollbackAction> closedWriterRollbackActions = new ArrayList<>();
@@ -213,14 +221,18 @@ public class IcebergPageSink
 
         // Build mapping of top-level columns that contain geospatial values
         ImmutableMap.Builder<Integer, org.apache.iceberg.types.Type> columnsWithGeometry = ImmutableMap.builder();
+        ImmutableMap.Builder<Integer, Consumer<Block>> fixedLengthChecks = ImmutableMap.builder();
         List<Types.NestedField> columns = outputSchema.columns();
         for (int i = 0; i < columns.size(); i++) {
             Types.NestedField field = columns.get(i);
             if (containsGeospatial(field.type())) {
                 columnsWithGeometry.put(i, field.type());
             }
+            int channel = i;
+            fixedLengthCheck(outputSchema, field).ifPresent(check -> fixedLengthChecks.put(channel, check));
         }
         this.columnsWithGeometry = columnsWithGeometry.buildOrThrow();
+        this.fixedLengthChecks = fixedLengthChecks.buildOrThrow();
 
         this.tempDirectory = sortedWritingLocalStagingPath
                 .map(path -> path.replace("${USER}", session.getIdentity().getUser()))
@@ -309,6 +321,8 @@ public class IcebergPageSink
 
     private void writePage(Page page)
     {
+        fixedLengthChecks.forEach((channel, check) -> check.accept(page.getBlock(channel)));
+
         int[] writerIndexes = getWriterIndexes(page);
 
         // position count for each writer
@@ -385,6 +399,50 @@ public class IcebergPageSink
             blocks[channel] = block;
         }
         return new Page(page.getPositionCount(), blocks);
+    }
+
+    // Trino writes a fixed column as varbinary, so a value can have a different length than the column
+    private static Optional<Consumer<Block>> fixedLengthCheck(Schema schema, Types.NestedField field)
+    {
+        if (field.type() instanceof Types.FixedType fixedType) {
+            String columnName = schema.findColumnName(field.fieldId());
+            return Optional.of(block -> {
+                VariableWidthBlock valueBlock = (VariableWidthBlock) block.getUnderlyingValueBlock();
+                for (int position = 0; position < block.getPositionCount(); position++) {
+                    if (block.isNull(position)) {
+                        continue;
+                    }
+                    int length = valueBlock.getSliceLength(block.getUnderlyingValuePosition(position));
+                    if (length != fixedType.length()) {
+                        throw new TrinoException(CONSTRAINT_VIOLATION, format("Value of length %s not allowed for %s column: %s", length, fixedType, columnName));
+                    }
+                }
+            });
+        }
+        if (!field.type().isNestedType()) {
+            return Optional.empty();
+        }
+        List<Optional<Consumer<Block>>> checks = field.type().asNestedType().fields().stream()
+                .map(nestedField -> fixedLengthCheck(schema, nestedField))
+                .collect(toImmutableList());
+        if (checks.stream().allMatch(Optional::isEmpty)) {
+            return Optional.empty();
+        }
+        return Optional.of(block -> {
+            List<Block> nestedBlocks = switch (field.type().typeId()) {
+                case STRUCT -> getNullSuppressedRowFieldsFromBlock(block);
+                case LIST -> ImmutableList.of(toColumnarArray(block).getElementsBlock());
+                case MAP -> {
+                    ColumnarMap map = toColumnarMap(block);
+                    yield ImmutableList.of(map.getKeysBlock(), map.getValuesBlock());
+                }
+                default -> throw new VerifyException("Unexpected nested type: " + field.type());
+            };
+            for (int i = 0; i < checks.size(); i++) {
+                Block nestedBlock = nestedBlocks.get(i);
+                checks.get(i).ifPresent(check -> check.accept(nestedBlock));
+            }
+        });
     }
 
     private static boolean containsGeospatial(org.apache.iceberg.types.Type type)
