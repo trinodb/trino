@@ -70,7 +70,7 @@ public class BenchmarkJoinDomainBuilder
             case "timestamp(12)" -> TIMESTAMP_PICOS;
             default -> throw new IllegalArgumentException(typeName);
         };
-        joinDomainBuilder = new JoinDomainBuilder(type, distinctValues, DataSize.ofBytes(Long.MAX_VALUE), false, () -> {}, new TypeOperators());
+        joinDomainBuilder = new JoinDomainBuilder(JoinDomainBuilder.Operators.create(type, new TypeOperators()), distinctValues, DataSize.ofBytes(Long.MAX_VALUE), false, () -> {});
 
         Random random = new Random(42);
         BlockBuilder blockBuilder = type.createBlockBuilder(null, distinctValues);
