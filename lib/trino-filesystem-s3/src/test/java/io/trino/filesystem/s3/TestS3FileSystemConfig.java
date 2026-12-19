@@ -86,7 +86,9 @@ public class TestS3FileSystemConfig
                 .setHttpProxyPassword(null)
                 .setHttpProxyPreemptiveBasicProxyAuth(false)
                 .setCrossRegionAccessEnabled(false)
-                .setApplicationId("Trino"));
+                .setApplicationId("Trino")
+                .setLakeFormationAccessGrantsEnabled(false)
+                .setLakeFormationAccessGrantsFallbackEnabled(true));
     }
 
     private static void addCommonProperties(ImmutableMap.Builder<String, String> builder)
@@ -122,7 +124,9 @@ public class TestS3FileSystemConfig
                 .put("s3.http-proxy.password", "test")
                 .put("s3.http-proxy.preemptive-basic-auth", "true")
                 .put("s3.application-id", "application id")
-                .put("s3.cross-region-access", "true");
+                .put("s3.cross-region-access", "true")
+                .put("s3.lake-formation-access-grants.enabled", "true")
+                .put("s3.lake-formation-access-grants.enable-fallback", "false");
     }
 
     private static S3FileSystemConfig setCommonConfig(S3FileSystemConfig config)
@@ -159,7 +163,9 @@ public class TestS3FileSystemConfig
                 .setHttpProxyPassword("test")
                 .setHttpProxyPreemptiveBasicProxyAuth(true)
                 .setCrossRegionAccessEnabled(true)
-                .setApplicationId("application id");
+                .setApplicationId("application id")
+                .setLakeFormationAccessGrantsEnabled(true)
+                .setLakeFormationAccessGrantsFallbackEnabled(false);
     }
 
     @Test

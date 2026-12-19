@@ -2181,6 +2181,19 @@
             </dependency>
 
             <dependency>
+                <groupId>software.amazon.lakeformation.plugin.accessgrants</groupId>
+                <artifactId>aws-lakeformation-accessgrants-java-plugin</artifactId>
+                <version>1.4.3</version>
+                <exclusions>
+                    <!-- Pulled in by aws-s3-accessgrants-java-plugin; Trino logs through airlift -->
+                    <exclusion>
+                        <groupId>org.apache.logging.log4j</groupId>
+                        <artifactId>log4j-slf4j-impl</artifactId>
+                    </exclusion>
+                </exclusions>
+            </dependency>
+
+            <dependency>
                 <groupId>io.confluent</groupId>
                 <artifactId>kafka-protobuf-provider</artifactId>
                 <version>${dep.confluent.version}</version>
