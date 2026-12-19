@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.deltalake.statistics;
 
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.trino.filesystem.Location;
 import io.trino.plugin.deltalake.DeltaLakeColumnHandle;
@@ -66,7 +67,6 @@ import static java.lang.Double.POSITIVE_INFINITY;
 import static java.util.Objects.requireNonNull;
 
 public class FileBasedTableStatisticsProvider
-        implements DeltaLakeTableStatisticsProvider
 {
     private final TypeManager typeManager;
     private final TransactionLogAccess transactionLogAccess;
@@ -83,8 +83,35 @@ public class FileBasedTableStatisticsProvider
         this.statisticsAccess = requireNonNull(statisticsAccess, "statisticsAccess is null");
     }
 
-    @Override
-    public TableStatistics getTableStatistics(ConnectorSession session, DeltaLakeTableHandle tableHandle, TableSnapshot tableSnapshot, Optional<DeltaLakeTableCredentials> tableCredentials)
+    public TableStatistics withExtendedStatistics(ConnectorSession session, DeltaLakeTableHandle tableHandle, Optional<DeltaLakeTableCredentials> tableCredentials, TableStatistics fileStatistics)
+    {
+        Estimate rowCount = fileStatistics.getRowCount();
+        if (!isExtendedStatisticsEnabled(session) || rowCount.isUnknown() || rowCount.getValue() == 0) {
+            return fileStatistics;
+        }
+        Optional<ExtendedStatistics> extendedStatistics = statisticsAccess.readExtendedStatistics(session, tableHandle.getSchemaTableName(), tableHandle.getLocation(), tableCredentials);
+        if (extendedStatistics.isEmpty()) {
+            return fileStatistics;
+        }
+        TableStatistics.Builder statsBuilder = TableStatistics.builder().setRowCount(rowCount);
+        fileStatistics.getColumnStatistics().forEach((columnHandle, columnStatistics) -> {
+            DeltaLakeColumnHandle column = (DeltaLakeColumnHandle) columnHandle;
+            DeltaLakeColumnStatistics extendedColumnStatistics = extendedStatistics.get().getColumnStatistics().get(column.basePhysicalColumnName());
+            if (extendedColumnStatistics == null || column.columnType() == PARTITION_KEY) {
+                statsBuilder.setColumnStatistics(column, columnStatistics);
+                return;
+            }
+            ColumnStatistics.Builder columnStatsBuilder = ColumnStatistics.builder()
+                    .setNullsFraction(columnStatistics.getNullsFraction())
+                    .setRange(columnStatistics.getRange())
+                    .setDistinctValuesCount(Estimate.of(extendedColumnStatistics.getNdvSummary().cardinality()));
+            extendedColumnStatistics.getTotalSizeInBytes().ifPresent(size -> columnStatsBuilder.setDataSize(Estimate.of(size)));
+            statsBuilder.setColumnStatistics(column, columnStatsBuilder.build());
+        });
+        return statsBuilder.build();
+    }
+
+    public TableStatistics getFileStatistics(ConnectorSession session, DeltaLakeTableHandle tableHandle, TableSnapshot tableSnapshot, Optional<DeltaLakeTableCredentials> tableCredentials)
     {
         double numRecords = 0L;
 
@@ -133,7 +160,7 @@ public class FileBasedTableStatisticsProvider
         Domain pathDomain = getPathDomain(tableHandle.getNonPartitionConstraint());
         Domain fileModifiedDomain = getFileModifiedTimeDomain(tableHandle.getNonPartitionConstraint());
         Domain fileSizeDomain = getFileSizeDomain(tableHandle.getNonPartitionConstraint());
-        try (Stream<AddFileEntry> addEntries = transactionLogAccess.getActiveFiles(session, tableHandle, tableCredentials, tableSnapshot)) {
+        try (Stream<AddFileEntry> addEntries = transactionLogAccess.getActiveFiles(session, tableHandle.withProjectedColumns(ImmutableSet.copyOf(columns)), tableCredentials, tableSnapshot)) {
             Iterator<AddFileEntry> addEntryIterator = addEntries.iterator();
             while (addEntryIterator.hasNext()) {
                 AddFileEntry addEntry = addEntryIterator.next();
@@ -219,11 +246,6 @@ public class FileBasedTableStatisticsProvider
 
         TableStatistics.Builder statsBuilder = new TableStatistics.Builder().setRowCount(Estimate.of(numRecords));
 
-        Optional<ExtendedStatistics> statistics = Optional.empty();
-        if (isExtendedStatisticsEnabled(session)) {
-            statistics = statisticsAccess.readExtendedStatistics(session, tableHandle.getSchemaTableName(), tableHandle.getLocation(), tableCredentials);
-        }
-
         for (DeltaLakeColumnHandle column : columns) {
             ColumnStatistics.Builder columnStatsBuilder = new ColumnStatistics.Builder();
             Double nullCount = nullCounts.get(column);
@@ -245,13 +267,6 @@ public class FileBasedTableStatisticsProvider
             // extend statistics with NDV
             if (column.columnType() == PARTITION_KEY) {
                 columnStatsBuilder.setDistinctValuesCount(Estimate.of(partitioningColumnsDistinctValues.get(column).size()));
-            }
-            if (statistics.isPresent()) {
-                DeltaLakeColumnStatistics deltaLakeColumnStatistics = statistics.get().getColumnStatistics().get(column.basePhysicalColumnName());
-                if (deltaLakeColumnStatistics != null && column.columnType() != PARTITION_KEY) {
-                    deltaLakeColumnStatistics.getTotalSizeInBytes().ifPresent(size -> columnStatsBuilder.setDataSize(Estimate.of(size)));
-                    columnStatsBuilder.setDistinctValuesCount(Estimate.of(deltaLakeColumnStatistics.getNdvSummary().cardinality()));
-                }
             }
 
             statsBuilder.setColumnStatistics(column, columnStatsBuilder.build());
