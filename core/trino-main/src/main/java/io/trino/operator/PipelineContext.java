@@ -56,7 +56,7 @@ public class PipelineContext
 {
     private final TaskContext taskContext;
     private final Executor notificationExecutor;
-    private final ScheduledExecutorService yieldExecutor;
+    private final DriverYieldScanner yieldScanner;
     private final ScheduledExecutorService timeoutExecutor;
     private final int pipelineId;
 
@@ -113,7 +113,7 @@ public class PipelineContext
 
     private final MemoryTrackingContext pipelineMemoryContext;
 
-    public PipelineContext(int pipelineId, TaskContext taskContext, Executor notificationExecutor, ScheduledExecutorService yieldExecutor, ScheduledExecutorService timeoutExecutor, MemoryTrackingContext pipelineMemoryContext, boolean inputPipeline, boolean outputPipeline, boolean partitioned)
+    public PipelineContext(int pipelineId, TaskContext taskContext, Executor notificationExecutor, DriverYieldScanner yieldScanner, ScheduledExecutorService timeoutExecutor, MemoryTrackingContext pipelineMemoryContext, boolean inputPipeline, boolean outputPipeline, boolean partitioned)
     {
         this.pipelineId = pipelineId;
         this.inputPipeline = inputPipeline;
@@ -121,7 +121,7 @@ public class PipelineContext
         this.partitioned = partitioned;
         this.taskContext = requireNonNull(taskContext, "taskContext is null");
         this.notificationExecutor = requireNonNull(notificationExecutor, "notificationExecutor is null");
-        this.yieldExecutor = requireNonNull(yieldExecutor, "yieldExecutor is null");
+        this.yieldScanner = requireNonNull(yieldScanner, "yieldScanner is null");
         this.timeoutExecutor = requireNonNull(timeoutExecutor, "timeoutExecutor is null");
         this.pipelineMemoryContext = requireNonNull(pipelineMemoryContext, "pipelineMemoryContext is null");
     }
@@ -163,7 +163,7 @@ public class PipelineContext
         DriverContext driverContext = new DriverContext(
                 this,
                 notificationExecutor,
-                yieldExecutor,
+                yieldScanner,
                 timeoutExecutor,
                 pipelineMemoryContext.newMemoryTrackingContext(),
                 splitWeight,

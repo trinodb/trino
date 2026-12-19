@@ -84,7 +84,7 @@ public final class GroupByHashYieldAssertion
                 memoryPool,
                 new TestingGcMonitor(),
                 EXECUTOR,
-                SCHEDULED_EXECUTOR,
+                DriverYieldScanner.NOOP,
                 SCHEDULED_EXECUTOR,
                 DataSize.of(512, MEGABYTE),
                 new SpillSpaceTracker(DataSize.of(512, MEGABYTE)));

@@ -73,7 +73,7 @@ public class TaskContext
     private final Map<PlanNodeId, ConnectorTableCredentials> tableCredentials;
     private final GcMonitor gcMonitor;
     private final Executor notificationExecutor;
-    private final ScheduledExecutorService yieldExecutor;
+    private final DriverYieldScanner yieldScanner;
     private final ScheduledExecutorService timeoutExecutor;
     private final Session session;
 
@@ -124,7 +124,7 @@ public class TaskContext
             Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
             GcMonitor gcMonitor,
             Executor notificationExecutor,
-            ScheduledExecutorService yieldExecutor,
+            DriverYieldScanner yieldScanner,
             ScheduledExecutorService timeoutExecutor,
             Session session,
             MemoryTrackingContext taskMemoryContext,
@@ -138,7 +138,7 @@ public class TaskContext
                 tableCredentials,
                 gcMonitor,
                 notificationExecutor,
-                yieldExecutor,
+                yieldScanner,
                 timeoutExecutor,
                 session,
                 taskMemoryContext,
@@ -155,7 +155,7 @@ public class TaskContext
             Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
             GcMonitor gcMonitor,
             Executor notificationExecutor,
-            ScheduledExecutorService yieldExecutor,
+            DriverYieldScanner yieldScanner,
             ScheduledExecutorService timeoutExecutor,
             Session session,
             MemoryTrackingContext taskMemoryContext,
@@ -168,7 +168,7 @@ public class TaskContext
         this.gcMonitor = requireNonNull(gcMonitor, "gcMonitor is null");
         this.queryContext = requireNonNull(queryContext, "queryContext is null");
         this.notificationExecutor = requireNonNull(notificationExecutor, "notificationExecutor is null");
-        this.yieldExecutor = requireNonNull(yieldExecutor, "yieldExecutor is null");
+        this.yieldScanner = requireNonNull(yieldScanner, "yieldScanner is null");
         this.timeoutExecutor = requireNonNull(timeoutExecutor, "timeoutExecutor is null");
         this.session = session;
         this.taskMemoryContext = requireNonNull(taskMemoryContext, "taskMemoryContext is null");
@@ -203,7 +203,7 @@ public class TaskContext
                 pipelineId,
                 this,
                 notificationExecutor,
-                yieldExecutor,
+                yieldScanner,
                 timeoutExecutor,
                 taskMemoryContext.newMemoryTrackingContext(),
                 inputPipeline,

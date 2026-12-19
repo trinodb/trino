@@ -39,6 +39,7 @@ import io.trino.execution.executor.TaskExecutor;
 import io.trino.execution.executor.timesharing.TimeSharingTaskExecutor;
 import io.trino.memory.MemoryPool;
 import io.trino.memory.QueryContext;
+import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.TaskContext;
 import io.trino.spi.QueryId;
 import io.trino.spi.predicate.Domain;
@@ -93,7 +94,6 @@ public class TestSqlTask
 
     private TaskExecutor taskExecutor;
     private ScheduledExecutorService taskNotificationExecutor;
-    private ScheduledExecutorService driverYieldExecutor;
     private ScheduledExecutorService driverTimeoutExecutor;
     private SqlTaskExecutionFactory sqlTaskExecutionFactory;
 
@@ -106,7 +106,6 @@ public class TestSqlTask
         taskExecutor.start();
 
         taskNotificationExecutor = newScheduledThreadPool(10, threadsNamed("task-notification-%s"));
-        driverYieldExecutor = newScheduledThreadPool(2, threadsNamed("driver-yield-%s"));
         driverTimeoutExecutor = newScheduledThreadPool(2, threadsNamed("driver-timeout-%s"));
         LocalExecutionPlanner planner = createTestingPlanner();
 
@@ -124,7 +123,6 @@ public class TestSqlTask
         taskExecutor.stop();
         taskExecutor = null;
         taskNotificationExecutor.shutdownNow();
-        driverYieldExecutor.shutdown();
         driverTimeoutExecutor.shutdown();
         sqlTaskExecutionFactory = null;
     }
@@ -450,7 +448,7 @@ public class TestSqlTask
                 new MemoryPool(DataSize.of(1, GIGABYTE)),
                 new TestingGcMonitor(),
                 taskNotificationExecutor,
-                driverYieldExecutor,
+                DriverYieldScanner.NOOP,
                 driverTimeoutExecutor,
                 DataSize.of(1, MEGABYTE),
                 new SpillSpaceTracker(DataSize.of(1, GIGABYTE)));

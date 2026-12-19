@@ -45,6 +45,7 @@ import io.trino.memory.QueryContext;
 import io.trino.memory.context.SimpleLocalMemoryContext;
 import io.trino.metadata.Split;
 import io.trino.node.InternalNode;
+import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.TaskContext;
 import io.trino.operator.TaskStats;
 import io.trino.plugin.base.util.Lazy;
@@ -225,7 +226,7 @@ public class MockRemoteTaskFactory
                     memoryPool,
                     new TestingGcMonitor(),
                     executor,
-                    scheduledExecutor,
+                    DriverYieldScanner.NOOP,
                     scheduledExecutor,
                     DataSize.of(1, MEGABYTE),
                     spillSpaceTracker);
