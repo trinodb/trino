@@ -49,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -859,6 +860,178 @@ public class TestHttpPageBufferClient
         assertThat(callback.getFinishedBuffers()).isEqualTo(0);
         assertThat(callback.getFailedBuffers()).isEqualTo(1);
         assertThat(callback.getFailure()).isEqualTo(expectedException);
+    }
+
+    @Test
+    public void testElideAcknowledgeWhenNextRequestScheduledImmediately()
+            throws Exception
+    {
+        DataSize maxResponseSize = DataSize.of(10, MEGABYTE);
+        MockExchangeRequestProcessor delegate = new MockExchangeRequestProcessor(maxResponseSize);
+        List<String> requestPaths = Collections.synchronizedList(new ArrayList<>());
+        TestingHttpClient.Processor recordingProcessor = request -> {
+            requestPaths.add(request.getMethod() + " " + request.getUri().getPath());
+            return delegate.handle(request);
+        };
+
+        URI location = URI.create("http://localhost:8080");
+        delegate.addPage(location, new Page(10));
+        delegate.addPage(location, new Page(20));
+        delegate.setComplete(location);
+
+        CyclicBarrier done = new CyclicBarrier(2);
+        TestingClientCallback callback = new TestingClientCallback(done)
+        {
+            @Override
+            public void requestComplete(PageBufferClient client)
+            {
+                if (getFailure() == null) {
+                    client.scheduleRequest();
+                    return;
+                }
+                super.requestComplete(client);
+            }
+        };
+
+        HttpPageBufferClient client = new HttpPageBufferClient(
+                "localhost",
+                new TestingHttpClient(recordingProcessor),
+                DataIntegrityVerification.ABORT,
+                maxResponseSize,
+                MAX_RESPONSE_CONTENT_LENGTH,
+                new Duration(1, MINUTES),
+                true,
+                TASK_ID,
+                location,
+                "node-instance",
+                callback,
+                scheduler,
+                pageBufferClientCallbackExecutor);
+
+        client.scheduleRequest();
+        done.await(10, SECONDS);
+        assertThat(callback.getFailure()).isNull();
+        assertThat(callback.getFinishedBuffers()).isEqualTo(1);
+        assertThat(callback.getPages()).hasSize(2);
+        assertThat(requestPaths).containsExactly("GET /0", "GET /2", "DELETE ");
+    }
+
+    @Test
+    public void testSendAcknowledgeWhenNotImmediatelyRescheduled()
+            throws Exception
+    {
+        DataSize maxResponseSize = DataSize.of(10, MEGABYTE);
+        MockExchangeRequestProcessor delegate = new MockExchangeRequestProcessor(maxResponseSize);
+        List<String> requestPaths = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch acknowledgeReceived = new CountDownLatch(1);
+        TestingHttpClient.Processor recordingProcessor = request -> {
+            String path = request.getUri().getPath();
+            requestPaths.add(request.getMethod() + " " + path);
+            if (path.endsWith("/acknowledge")) {
+                acknowledgeReceived.countDown();
+                return new TestingResponse(NO_CONTENT, ImmutableListMultimap.of(), new byte[0]);
+            }
+            return delegate.handle(request);
+        };
+
+        URI location = URI.create("http://localhost:8080");
+        delegate.addPage(location, new Page(10));
+
+        CyclicBarrier done = new CyclicBarrier(2);
+        TestingClientCallback callback = new TestingClientCallback(done);
+
+        HttpPageBufferClient client = new HttpPageBufferClient(
+                "localhost",
+                new TestingHttpClient(recordingProcessor),
+                DataIntegrityVerification.ABORT,
+                maxResponseSize,
+                MAX_RESPONSE_CONTENT_LENGTH,
+                new Duration(1, MINUTES),
+                true,
+                TASK_ID,
+                location,
+                "node-instance",
+                callback,
+                scheduler,
+                pageBufferClientCallbackExecutor);
+
+        client.scheduleRequest();
+        done.await(10, SECONDS);
+        assertThat(callback.getFailure()).isNull();
+        assertThat(acknowledgeReceived.await(10, SECONDS)).isTrue();
+        assertThat(requestPaths).containsExactly("GET /0", "GET /1/acknowledge");
+
+        client.close();
+        done.await(10, SECONDS);
+        assertThat(callback.getFailure()).isNull();
+        assertThat(callback.getFinishedBuffers()).isEqualTo(1);
+    }
+
+    @Test
+    public void testSendAcknowledgeOnRetryableFailureAfterSkippedAcknowledge()
+            throws Exception
+    {
+        DataSize maxResponseSize = DataSize.of(10, MEGABYTE);
+        MockExchangeRequestProcessor delegate = new MockExchangeRequestProcessor(maxResponseSize);
+        List<String> requestPaths = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch acknowledgeReceived = new CountDownLatch(1);
+        TestingHttpClient.Processor recordingProcessor = request -> {
+            String path = request.getUri().getPath();
+            requestPaths.add(request.getMethod() + " " + path);
+            if (path.endsWith("/acknowledge")) {
+                acknowledgeReceived.countDown();
+                return new TestingResponse(NO_CONTENT, ImmutableListMultimap.of(), new byte[0]);
+            }
+            if (path.equals("/1")) {
+                return new TestingResponse(SERVICE_UNAVAILABLE, ImmutableListMultimap.of(CONTENT_TYPE, "text/plain"), "Trino server is still initializing".getBytes(UTF_8));
+            }
+            return delegate.handle(request);
+        };
+
+        URI location = URI.create("http://localhost:8080");
+        delegate.addPage(location, new Page(10));
+
+        CyclicBarrier done = new CyclicBarrier(2);
+        AtomicBoolean rescheduled = new AtomicBoolean();
+        TestingClientCallback callback = new TestingClientCallback(done)
+        {
+            @Override
+            public void requestComplete(PageBufferClient client)
+            {
+                if (getFailure() == null && rescheduled.compareAndSet(false, true)) {
+                    client.scheduleRequest();
+                    return;
+                }
+                super.requestComplete(client);
+            }
+        };
+
+        HttpPageBufferClient client = new HttpPageBufferClient(
+                "localhost",
+                new TestingHttpClient(recordingProcessor),
+                DataIntegrityVerification.ABORT,
+                maxResponseSize,
+                MAX_RESPONSE_CONTENT_LENGTH,
+                new Duration(1, MINUTES),
+                true,
+                TASK_ID,
+                location,
+                "node-instance",
+                callback,
+                scheduler,
+                pageBufferClientCallbackExecutor);
+
+        client.scheduleRequest();
+        done.await(10, SECONDS);
+        assertThat(callback.getFailure()).isNull();
+        assertThat(callback.getFailedBuffers()).isEqualTo(0);
+        assertThat(acknowledgeReceived.await(10, SECONDS)).isTrue();
+        assertThat(requestPaths).containsExactly("GET /0", "GET /1", "GET /1/acknowledge");
+
+        client.close();
+        done.await(10, SECONDS);
+        assertThat(callback.getFailure()).isNull();
+        assertThat(callback.getFinishedBuffers()).isEqualTo(1);
     }
 
     private static void assertStatus(

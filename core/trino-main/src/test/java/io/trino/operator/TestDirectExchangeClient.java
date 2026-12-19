@@ -200,7 +200,7 @@ public class TestDirectExchangeClient
         DirectExchangeClientStatus status = exchangeClient.getStatus();
         assertThat(status.getBufferedPages()).isEqualTo(0);
 
-        // client should have sent only 3 requests: one to get all pages, one to acknowledge and one to get the done signal
+        // client should have sent only 3 requests: GET the pages, GET the completion signal, then DELETE the buffer
         assertStatus(getOnlyElement(exchangeClient.getPageBufferClientStatuses()), location, "closed", 3, 3, 3, "not scheduled");
         assertThat(status.getRequestDuration().getDigest().getCount()).isEqualTo(2.0);
 
@@ -258,7 +258,7 @@ public class TestDirectExchangeClient
         DirectExchangeClientStatus status = exchangeClient.getStatus();
         assertThat(status.getBufferedPages()).isEqualTo(0);
 
-        // client should have sent only 3 requests: one to get all pages, one to acknowledge and one to get the done signal
+        // client should have sent only 3 requests: GET the pages, GET the completion signal, then DELETE the buffer
         assertStatus(getOnlyElement(exchangeClient.getPageBufferClientStatuses()), location, "closed", 3, 3, 3, "not scheduled");
 
         exchangeClient.close();
