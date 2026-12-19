@@ -34,6 +34,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.sql.Array;
@@ -285,28 +286,28 @@ abstract class AbstractTrinoResultSet
     public byte getByte(int columnIndex)
             throws SQLException
     {
-        return toNumber(column(columnIndex)).byteValue();
+        return (byte) toIntegral(toNumber(column(columnIndex)), Byte.MIN_VALUE, Byte.MAX_VALUE, "byte");
     }
 
     @Override
     public short getShort(int columnIndex)
             throws SQLException
     {
-        return toNumber(column(columnIndex)).shortValue();
+        return (short) toIntegral(toNumber(column(columnIndex)), Short.MIN_VALUE, Short.MAX_VALUE, "short");
     }
 
     @Override
     public int getInt(int columnIndex)
             throws SQLException
     {
-        return toNumber(column(columnIndex)).intValue();
+        return (int) toIntegral(toNumber(column(columnIndex)), Integer.MIN_VALUE, Integer.MAX_VALUE, "int");
     }
 
     @Override
     public long getLong(int columnIndex)
             throws SQLException
     {
-        return toNumber(column(columnIndex)).longValue();
+        return toIntegral(toNumber(column(columnIndex)), Long.MIN_VALUE, Long.MAX_VALUE, "long");
     }
 
     @Override
@@ -2008,6 +2009,57 @@ abstract class AbstractTrinoResultSet
             }
         }
         throw new SQLException("Value is not a number: " + value);
+    }
+
+    /**
+     * Narrows the number to an integral value in the range {@code [min, max]}. The fractional
+     * part is discarded (truncation towards zero), but a value outside of the range, as well
+     * as NaN and infinities, is reported with an {@link SQLException} rather than silently wrapped.
+     */
+    private static long toIntegral(Number value, long min, long max, String typeName)
+            throws SQLException
+    {
+        long result;
+        if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
+            result = value.longValue();
+        }
+        else {
+            BigInteger integral;
+            if (value instanceof BigDecimal) {
+                integral = ((BigDecimal) value).toBigInteger();
+            }
+            else if (value instanceof BigInteger) {
+                integral = (BigInteger) value;
+            }
+            else if (value instanceof Double || value instanceof Float) {
+                double doubleValue = value.doubleValue();
+                if (Double.isNaN(doubleValue) || Double.isInfinite(doubleValue)) {
+                    throw outOfRange(typeName, value);
+                }
+                integral = new BigDecimal(doubleValue).toBigInteger();
+            }
+            else {
+                try {
+                    integral = new BigDecimal(value.toString()).toBigInteger();
+                }
+                catch (NumberFormatException e) {
+                    throw outOfRange(typeName, value);
+                }
+            }
+            if (integral.bitLength() > Long.SIZE - 1) {
+                throw outOfRange(typeName, value);
+            }
+            result = integral.longValue();
+        }
+        if (result < min || max < result) {
+            throw outOfRange(typeName, value);
+        }
+        return result;
+    }
+
+    private static SQLException outOfRange(String typeName, Number value)
+    {
+        return new SQLException("Value out of range for " + typeName + ": " + value);
     }
 
     private static Optional<BigDecimal> toBigDecimal(String value)
