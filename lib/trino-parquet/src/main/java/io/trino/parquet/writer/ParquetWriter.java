@@ -27,6 +27,8 @@ import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.ParquetWriteValidation;
 import io.trino.parquet.ParquetWriteValidation.ParquetWriteValidationBuilder;
+import io.trino.parquet.crypto.FileDecryptionProperties;
+import io.trino.parquet.crypto.FileEncryptionContext;
 import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.FileMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
@@ -46,9 +48,11 @@ import org.apache.parquet.format.BloomFilterAlgorithm;
 import org.apache.parquet.format.BloomFilterCompression;
 import org.apache.parquet.format.BloomFilterHash;
 import org.apache.parquet.format.BloomFilterHeader;
+import org.apache.parquet.format.ColumnCryptoMetaData;
 import org.apache.parquet.format.ColumnMetaData;
 import org.apache.parquet.format.ColumnOrder;
 import org.apache.parquet.format.CompressionCodec;
+import org.apache.parquet.format.EncryptionWithFooterKey;
 import org.apache.parquet.format.FileMetaData;
 import org.apache.parquet.format.KeyValue;
 import org.apache.parquet.format.RowGroup;
@@ -85,10 +89,17 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetMetadataConverter.toParquetOffsetIndex;
+import static io.trino.parquet.ParquetReaderUtils.toShortExact;
 import static io.trino.parquet.ParquetTypeUtils.constructField;
 import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
 import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
 import static io.trino.parquet.ParquetTypeUtils.lookupColumnByName;
+import static io.trino.parquet.crypto.AesCipherUtils.createFooterAAD;
+import static io.trino.parquet.crypto.AesCipherUtils.createModuleAAD;
+import static io.trino.parquet.crypto.ModuleType.BloomFilterBitset;
+import static io.trino.parquet.crypto.ModuleType.BloomFilterHeader;
+import static io.trino.parquet.crypto.ModuleType.ColumnIndex;
+import static io.trino.parquet.crypto.ModuleType.OffsetIndex;
 import static io.trino.parquet.metadata.PrunedBlockMetadata.createPrunedColumnsMetadata;
 import static io.trino.parquet.writer.ParquetDataOutput.createDataOutput;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -122,11 +133,14 @@ public class ParquetWriter
     private final FileFooter fileFooter;
     private final ImmutableList.Builder<List<Optional<BloomFilter>>> bloomFilterGroups = ImmutableList.builder();
     private final Optional<ParquetWriteValidationBuilder> validationBuilder;
+    private final Optional<FileEncryptionContext> encryptionContext;
+    private final Slice magic;
 
     private List<ColumnWriter> columnWriters;
     private final List<PageIndexes> pageIndexes = new ArrayList<>();
     private long pageIndexRetainedBytes;
     private long bufferedPageIndexBytes;
+    private int rowGroupCount;
     private int rows;
     private long estimatedBufferedBytes;
     // the page sink asks for the retained size before and after every page, and walking all column writers each time is costly
@@ -139,6 +153,7 @@ public class ParquetWriter
     private FileMetaData fileMetaData;
 
     public static final Slice MAGIC = wrappedBuffer("PAR1".getBytes(US_ASCII));
+    public static final Slice ENCRYPTED_MAGIC = wrappedBuffer("PARE".getBytes(US_ASCII));
 
     public ParquetWriter(
             OutputStream outputStream,
@@ -159,6 +174,8 @@ public class ParquetWriter
         this.parquetTimeZone = requireNonNull(parquetTimeZone, "parquetTimeZone is null");
         String createdBy = formatCreatedBy(requireNonNull(trinoVersion, "trinoVersion is null"));
         this.fileFooter = new FileFooter(messageType, createdBy, parquetTimeZone);
+        this.encryptionContext = writerOption.getFileEncryptionProperties().map(FileEncryptionContext::new);
+        this.magic = encryptionContext.isPresent() ? ENCRYPTED_MAGIC : MAGIC;
 
         recordValidation(validation -> validation.setTimeZone(parquetTimeZone.map(DateTimeZone::getID)));
         recordValidation(validation -> validation.setColumns(messageType.getColumns()));
@@ -255,7 +272,13 @@ public class ParquetWriter
         ParquetWriteValidation writeValidation = validationBuilder.get().build();
         try {
             checkState(footerReadSize.isPresent(), "footer has not been written");
-            ParquetMetadata parquetMetadata = MetadataReader.readFooter(input, DataSize.ofBytes(footerReadSize.orElseThrow()), Optional.empty(), Optional.of(writeValidation), Optional.empty());
+            Optional<FileDecryptionProperties> decryptionProperties = writerOption.getFileEncryptionProperties().map(properties -> {
+                FileDecryptionProperties.Builder builder = FileDecryptionProperties.builder()
+                        .withFooterKey(properties.footerKey());
+                properties.aadPrefix().ifPresent(builder::withAadPrefix);
+                return builder.build();
+            });
+            ParquetMetadata parquetMetadata = MetadataReader.readFooter(input, DataSize.ofBytes(footerReadSize.orElseThrow()), Optional.empty(), Optional.of(writeValidation), decryptionProperties);
             try (ParquetReader parquetReader = createParquetReader(input, parquetMetadata, writeValidation)) {
                 for (SourcePage page = parquetReader.nextPage(); page != null; page = parquetReader.nextPage()) {
                     // fully load the page
@@ -302,7 +325,7 @@ public class ParquetWriter
             rowGroupInfoBuilder.add(new RowGroupInfo(
                     createPrunedColumnsMetadata(block, input.getId(), descriptorsByPath),
                     nextStart,
-                    Optional.of(new TrinoColumnIndexStore(input, block, columnsRead, ImmutableSet.of(), Optional.empty()))));
+                    Optional.of(new TrinoColumnIndexStore(input, block, columnsRead, ImmutableSet.of(), parquetMetadata.getDecryptionContext()))));
             nextStart += block.rowCount();
         }
         return new ParquetReader(
@@ -323,7 +346,7 @@ public class ParquetWriter
                 },
                 ImmutableList.of(),
                 Optional.of(writeValidation),
-                Optional.empty());
+                parquetMetadata.getDecryptionContext());
     }
 
     private void recordValidation(Consumer<ParquetWriteValidationBuilder> task)
@@ -343,7 +366,7 @@ public class ParquetWriter
     {
         // write header
         if (!writeHeader) {
-            createDataOutput(MAGIC).writeData(outputStream);
+            createDataOutput(magic).writeData(outputStream);
             writeHeader = true;
         }
 
@@ -393,16 +416,13 @@ public class ParquetWriter
                 BufferData bufferData = bufferDataList.get(i);
                 Slice columnIndex = Slices.EMPTY_SLICE;
                 if (bufferData.getColumnIndex().isPresent()) {
-                    DynamicSliceOutput output = new DynamicSliceOutput(64);
-                    Util.writeColumnIndex(bufferData.getColumnIndex().orElseThrow(), output);
-                    columnIndex = output.slice();
+                    columnIndex = serializeColumnIndex(bufferData.getColumnIndex().orElseThrow(), rowGroup.getOrdinal(), i);
                 }
-                DynamicSliceOutput output = new DynamicSliceOutput(64);
-                Util.writeOffsetIndex(toParquetOffsetIndex(bufferData.getOffsetIndexBuilder().build(bufferData.getMetaData().getData_page_offset())), output);
-                PageIndexes indexes = new PageIndexes(rowGroup.getColumns().get(i), columnIndex, output.slice());
+                Slice offsetIndex = serializeOffsetIndex(toParquetOffsetIndex(bufferData.getOffsetIndexBuilder().build(bufferData.getMetaData().getData_page_offset())), rowGroup.getOrdinal(), i);
+                PageIndexes indexes = new PageIndexes(rowGroup.getColumns().get(i), columnIndex, offsetIndex);
                 pageIndexes.add(indexes);
                 pageIndexRetainedBytes += indexes.retainedSize();
-                bufferedPageIndexBytes += (long) columnIndex.length() + output.size();
+                bufferedPageIndexBytes += (long) columnIndex.length() + offsetIndex.length();
             }
         }
 
@@ -413,7 +433,7 @@ public class ParquetWriter
             throws IOException
     {
         checkState(closed);
-        Slice footer = serializeFooter(fileMetaData);
+        Slice footer = serializeFooter(fileMetaData, encryptionContext);
         recordValidation(validation -> validation.setRowGroups(fileMetaData.getRow_groups()));
         createDataOutput(footer).writeData(outputStream);
 
@@ -421,8 +441,8 @@ public class ParquetWriter
         footerSize.setInt(0, footer.length());
         createDataOutput(footerSize).writeData(outputStream);
 
-        createDataOutput(MAGIC).writeData(outputStream);
-        footerReadSize = OptionalInt.of(footer.length() + SIZE_OF_INT + MAGIC.length());
+        createDataOutput(magic).writeData(outputStream);
+        footerReadSize = OptionalInt.of(footer.length() + SIZE_OF_INT + magic.length());
     }
 
     private void writePageIndexes()
@@ -457,17 +477,13 @@ public class ParquetWriter
 
                 BloomFilter bloomFilter = bloomFilters.get(i).orElseThrow();
                 long bloomFilterOffset = outputStream.longSize();
+                BloomFilterHeader bloomFilterHeader = new BloomFilterHeader(
+                        bloomFilter.getBitsetSize(),
+                        BloomFilterAlgorithm.BLOCK(new SplitBlockAlgorithm()),
+                        BloomFilterHash.XXHASH(new XxHash()),
+                        BloomFilterCompression.UNCOMPRESSED(new Uncompressed()));
                 try {
-                    Util.writeBloomFilterHeader(
-                            new BloomFilterHeader(
-                                    bloomFilter.getBitsetSize(),
-                                    BloomFilterAlgorithm.BLOCK(new SplitBlockAlgorithm()),
-                                    BloomFilterHash.XXHASH(new XxHash()),
-                                    BloomFilterCompression.UNCOMPRESSED(new Uncompressed())),
-                            outputStream,
-                            null,
-                            null);
-                    bloomFilter.writeTo(outputStream);
+                    writeBloomFilter(bloomFilter, bloomFilterHeader, group, i);
                     columns.get(i).getMeta_data().setBloom_filter_offset(bloomFilterOffset);
                     columns.get(i).getMeta_data().setBloom_filter_length(toIntExact(outputStream.longSize() - bloomFilterOffset));
                 }
@@ -478,16 +494,38 @@ public class ParquetWriter
         }
     }
 
+    private void writeBloomFilter(BloomFilter bloomFilter, BloomFilterHeader bloomFilterHeader, int rowGroupOrdinal, int columnOrdinal)
+            throws IOException
+    {
+        if (encryptionContext.isPresent()) {
+            FileEncryptionContext context = encryptionContext.get();
+            Util.writeBloomFilterHeader(bloomFilterHeader, outputStream, context.getEncryptor(), createModuleAAD(context.getFileAad(), BloomFilterHeader, rowGroupOrdinal, columnOrdinal, -1));
+            byte[] bitset = new byte[bloomFilter.getBitsetSize()];
+            bloomFilter.writeTo(wrappedBuffer(bitset).getOutput());
+            outputStream.writeBytes(context.getEncryptor().encrypt(bitset, createModuleAAD(context.getFileAad(), BloomFilterBitset, rowGroupOrdinal, columnOrdinal, -1)));
+        }
+        else {
+            Util.writeBloomFilterHeader(bloomFilterHeader, outputStream, null, null);
+            bloomFilter.writeTo(outputStream);
+        }
+    }
+
     private RowGroup updateRowGroups(List<ColumnMetaData> columnMetaData, long fileOffset, CompressionStats compressionStats)
     {
         long totalCompressedBytes = columnMetaData.stream().mapToLong(ColumnMetaData::getTotal_compressed_size).sum();
         long totalBytes = columnMetaData.stream().mapToLong(ColumnMetaData::getTotal_uncompressed_size).sum();
         previousCompressionStats = previousCompressionStats.add(compressionStats);
-        List<org.apache.parquet.format.ColumnChunk> columnChunks = columnMetaData.stream().map(ParquetWriter::toColumnChunk).collect(toImmutableList());
+        List<org.apache.parquet.format.ColumnChunk> columnChunks = columnMetaData.stream()
+                .map(metaData -> toColumnChunk(metaData, encryptionContext.isPresent()))
+                .collect(toImmutableList());
         RowGroup rowGroup = new RowGroup(columnChunks, totalBytes, rows)
                 .setTotal_compressed_size(totalCompressedBytes)
                 .setFile_offset(fileOffset);
+        if (encryptionContext.isPresent()) {
+            rowGroup.setOrdinal(toShortExact(rowGroupCount));
+        }
         fileFooter.addRowGroup(rowGroup);
+        rowGroupCount++;
         return rowGroup;
     }
 
@@ -501,19 +539,56 @@ public class ParquetWriter
                 .sum();
     }
 
-    private static Slice serializeFooter(FileMetaData fileMetaData)
+    private static Slice serializeFooter(FileMetaData fileMetaData, Optional<FileEncryptionContext> encryptionContext)
             throws IOException
     {
         DynamicSliceOutput dynamicSliceOutput = new DynamicSliceOutput(40);
-        Util.writeFileMetaData(fileMetaData, dynamicSliceOutput);
+        if (encryptionContext.isPresent()) {
+            Util.writeFileCryptoMetaData(encryptionContext.get().getFileCryptoMetaData(), dynamicSliceOutput);
+            Util.writeFileMetaData(fileMetaData, dynamicSliceOutput, encryptionContext.get().getEncryptor(), createFooterAAD(encryptionContext.get().getFileAad()));
+        }
+        else {
+            Util.writeFileMetaData(fileMetaData, dynamicSliceOutput);
+        }
         return dynamicSliceOutput.slice();
     }
 
-    private static org.apache.parquet.format.ColumnChunk toColumnChunk(ColumnMetaData metaData)
+    private Slice serializeColumnIndex(org.apache.parquet.format.ColumnIndex columnIndex, int rowGroupOrdinal, int columnOrdinal)
+            throws IOException
+    {
+        DynamicSliceOutput output = new DynamicSliceOutput(64);
+        if (encryptionContext.isPresent()) {
+            FileEncryptionContext context = encryptionContext.get();
+            Util.writeColumnIndex(columnIndex, output, context.getEncryptor(), createModuleAAD(context.getFileAad(), ColumnIndex, rowGroupOrdinal, columnOrdinal, -1));
+        }
+        else {
+            Util.writeColumnIndex(columnIndex, output);
+        }
+        return output.slice();
+    }
+
+    private Slice serializeOffsetIndex(org.apache.parquet.format.OffsetIndex offsetIndex, int rowGroupOrdinal, int columnOrdinal)
+            throws IOException
+    {
+        DynamicSliceOutput output = new DynamicSliceOutput(64);
+        if (encryptionContext.isPresent()) {
+            FileEncryptionContext context = encryptionContext.get();
+            Util.writeOffsetIndex(offsetIndex, output, context.getEncryptor(), createModuleAAD(context.getFileAad(), OffsetIndex, rowGroupOrdinal, columnOrdinal, -1));
+        }
+        else {
+            Util.writeOffsetIndex(offsetIndex, output);
+        }
+        return output.slice();
+    }
+
+    private static org.apache.parquet.format.ColumnChunk toColumnChunk(ColumnMetaData metaData, boolean encrypted)
     {
         // TODO Not sure whether file_offset is used
         org.apache.parquet.format.ColumnChunk columnChunk = new org.apache.parquet.format.ColumnChunk(0);
         columnChunk.setMeta_data(metaData);
+        if (encrypted) {
+            columnChunk.setCrypto_metadata(ColumnCryptoMetaData.ENCRYPTION_WITH_FOOTER_KEY(new EncryptionWithFooterKey()));
+        }
         return columnChunk;
     }
 
@@ -548,7 +623,9 @@ public class ParquetWriter
                 compressionCodec,
                 compressionBuffers,
                 writerOption,
-                parquetTimeZone);
+                parquetTimeZone,
+                encryptionContext,
+                rowGroupCount);
     }
 
     private record PageIndexes(org.apache.parquet.format.ColumnChunk chunk, Slice columnIndex, Slice offsetIndex)
