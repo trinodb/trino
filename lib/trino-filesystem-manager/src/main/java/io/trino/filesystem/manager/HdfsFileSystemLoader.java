@@ -13,6 +13,7 @@
  */
 package io.trino.filesystem.manager;
 
+import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.spi.Plugin;
 import io.trino.spi.classloader.ThreadContextClassLoader;
@@ -29,6 +30,9 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
+import java.util.Optional;
+import java.util.function.Function;
 
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.Streams.stream;
@@ -90,6 +94,17 @@ final class HdfsFileSystemLoader
     {
         try (var _ = new ThreadContextClassLoader(classLoader)) {
             return (TrinoFileSystemFactory) manager.getClass().getMethod("create").invoke(manager);
+        }
+        catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public Function<Location, Optional<Entry<Location, Location>>> viewFsResolver()
+    {
+        try (var _ = new ThreadContextClassLoader(classLoader)) {
+            return (Function<Location, Optional<Entry<Location, Location>>>) manager.getClass().getMethod("viewFsResolver").invoke(manager);
         }
         catch (ReflectiveOperationException e) {
             throw new RuntimeException(e);

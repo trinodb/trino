@@ -78,6 +78,30 @@ Use the following properties to configure general aspects of HDFS support:
     set.
 :::
 
+## ViewFS support
+
+When Hadoop ViewFS is configured in `hive.config.resources`, Trino resolves
+mount links targeting object storage (`s3a://`, `gs://`, `abfs://`, and other
+configured schemes) to the corresponding native file system. This applies to
+both the `viewfs://` scheme and overloaded schemes such as `hdfs://` using
+`ViewDistributedFileSystem` or `ViewFileSystemOverloadScheme`. Both
+`fs.hadoop.enabled=true` and the target native file system (such as
+`fs.s3.enabled=true`, `fs.gcs.enabled=true`, or `fs.azure.enabled=true`) must
+be enabled in the catalog.
+
+Mount links routed to native file systems use the catalog's native object
+storage properties and security mappings rather than Hadoop `fs.s3a.*`,
+`fs.gs.*`, or `fs.azure.*` settings.
+
+HDFS mount links and `linkFallback` targets continue to be accessed through
+Hadoop. Native file system support only applies to standard `link` and
+`linkMergeSlash` entries; `linkRegex`, `linkMerge`, `linkNfly`, and nested
+mount links are not routed to native file systems.
+
+Hadoop does not reload ViewFS mount tables after initialization, so changes
+require restarting Trino. This applies to both `hive.config.resources` and
+external mount tables configured with `fs.viewfs.mounttable.path`.
+
 ## Security
 
 HDFS support includes capabilities for user impersonation and Kerberos
