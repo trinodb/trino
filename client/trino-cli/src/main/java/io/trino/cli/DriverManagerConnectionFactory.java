@@ -73,7 +73,18 @@ class DriverManagerConnectionFactory
     public Connection openConnection()
             throws SQLException
     {
-        return configureConnection(DriverManager.getConnection(url, properties), connection -> {
+        Connection jdbcConnection;
+        try {
+            jdbcConnection = DriverManager.getConnection(url, properties);
+        }
+        catch (SQLException e) {
+            // DriverManager includes the entire URL in its missing-driver error.
+            if (e.getMessage() != null && e.getMessage().contains(url)) {
+                throw new SQLException(e.getMessage().replace(url, "[redacted]"), e.getSQLState(), e.getErrorCode());
+            }
+            throw e;
+        }
+        return configureConnection(jdbcConnection, connection -> {
             if (catalog.isPresent()) {
                 connection.setCatalog(catalog.get());
             }

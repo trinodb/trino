@@ -268,24 +268,37 @@ public class TestClientOptions
             throws Exception
     {
         Path config = Files.writeString(tempDirectory.resolve("user.properties"), "user=alice\n");
-        ProcessBuilder builder = new ProcessBuilder(
-                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-cp",
-                System.getProperty("java.class.path"),
-                Trino.class.getName(),
-                "--password",
-                "--no-agent",
-                "--execute",
-                "SELECT CURRENT_USER",
-                "jdbc:h2:mem:");
+        assertThat(runCli(config, 0, "--password", "--no-agent", "--execute", "SELECT CURRENT_USER", "jdbc:h2:mem:"))
+                .contains("ALICE");
+    }
+
+    @Test
+    public void testMissingDriverDoesNotExposeUrl()
+            throws Exception
+    {
+        Path config = Files.createFile(tempDirectory.resolve("empty.properties"));
+        for (String agentOption : ImmutableList.of("--agent", "--no-agent")) {
+            assertThat(runCli(config, 1, agentOption, "--debug", "--execute=select 1", "jdbc:missing://example.org/db?password=secret"))
+                    .containsIgnoringCase("driver")
+                    .doesNotContain("jdbc:missing", "secret");
+        }
+    }
+
+    private static String runCli(Path config, int expectedExitCode, String... arguments)
+            throws Exception
+    {
+        ProcessBuilder builder = new ProcessBuilder(ImmutableList.<String>builder()
+                .add(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-cp", System.getProperty("java.class.path"), Trino.class.getName())
+                .add(arguments)
+                .build());
         builder.environment().put("TRINO_CONFIG", config.toString());
         builder.environment().put("TRINO_PASSWORD", "test-password");
         Process process = builder.redirectErrorStream(true).start();
         try {
             assertThat(process.waitFor(30, SECONDS)).isTrue();
             String output = new String(process.getInputStream().readAllBytes(), UTF_8);
-            assertThat(process.exitValue()).as(output).isZero();
-            assertThat(output).contains("ALICE");
+            assertThat(process.exitValue()).as(output).isEqualTo(expectedExitCode);
+            return output;
         }
         finally {
             process.destroyForcibly();
