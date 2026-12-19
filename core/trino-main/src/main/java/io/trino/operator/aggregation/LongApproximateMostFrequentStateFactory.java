@@ -36,7 +36,6 @@ public class LongApproximateMostFrequentStateFactory
             implements BigintApproximateMostFrequent.State
     {
         private ApproximateMostFrequentHistogram<Long> histogram;
-        private long size;
 
         @Override
         public ApproximateMostFrequentHistogram<Long> get()
@@ -48,13 +47,21 @@ public class LongApproximateMostFrequentStateFactory
         public void set(ApproximateMostFrequentHistogram<Long> histogram)
         {
             this.histogram = histogram;
-            size = histogram.estimatedInMemorySize();
+        }
+
+        @Override
+        public void addMemoryUsage(long value)
+        {
+            // noop
         }
 
         @Override
         public long getEstimatedSize()
         {
-            return size;
+            if (histogram == null) {
+                return 0;
+            }
+            return histogram.estimatedInMemorySize();
         }
     }
 
@@ -85,6 +92,12 @@ public class LongApproximateMostFrequentStateFactory
         public void ensureCapacity(int size)
         {
             histograms.ensureCapacity(size);
+        }
+
+        @Override
+        public void addMemoryUsage(long value)
+        {
+            size += value;
         }
 
         @Override

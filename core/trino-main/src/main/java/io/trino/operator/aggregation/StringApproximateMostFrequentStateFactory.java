@@ -37,7 +37,6 @@ public class StringApproximateMostFrequentStateFactory
             implements VarcharApproximateMostFrequent.State
     {
         private ApproximateMostFrequentHistogram<Slice> histogram;
-        private long size;
 
         @Override
         public ApproximateMostFrequentHistogram<Slice> get()
@@ -49,13 +48,21 @@ public class StringApproximateMostFrequentStateFactory
         public void set(ApproximateMostFrequentHistogram<Slice> histogram)
         {
             this.histogram = histogram;
-            this.size = histogram.estimatedInMemorySize();
+        }
+
+        @Override
+        public void addMemoryUsage(long value)
+        {
+            // noop
         }
 
         @Override
         public long getEstimatedSize()
         {
-            return size;
+            if (histogram == null) {
+                return 0;
+            }
+            return histogram.estimatedInMemorySize();
         }
     }
 
@@ -86,6 +93,12 @@ public class StringApproximateMostFrequentStateFactory
         public void ensureCapacity(int size)
         {
             histograms.ensureCapacity(size);
+        }
+
+        @Override
+        public void addMemoryUsage(long value)
+        {
+            size += value;
         }
 
         @Override

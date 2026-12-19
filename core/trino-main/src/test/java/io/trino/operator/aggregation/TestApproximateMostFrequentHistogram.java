@@ -27,7 +27,7 @@ public class TestApproximateMostFrequentHistogram
     @Test
     public void testLongHistogram()
     {
-        ApproximateMostFrequentHistogram<Long> histogram = new ApproximateMostFrequentHistogram<Long>(3, 15, LongApproximateMostFrequentStateSerializer::serializeBucket, LongApproximateMostFrequentStateSerializer::deserializeBucket);
+        ApproximateMostFrequentHistogram<Long> histogram = new ApproximateMostFrequentHistogram<Long>(3, 15, LongApproximateMostFrequentStateSerializer::serializeBucket, LongApproximateMostFrequentStateSerializer::deserializeBucket, LongApproximateMostFrequentStateSerializer::estimatedKeySize);
 
         histogram.add(1L);
         histogram.add(1L);
@@ -44,7 +44,7 @@ public class TestApproximateMostFrequentHistogram
     @Test
     public void testLongRoundtrip()
     {
-        ApproximateMostFrequentHistogram<Long> original = new ApproximateMostFrequentHistogram<Long>(3, 15, LongApproximateMostFrequentStateSerializer::serializeBucket, LongApproximateMostFrequentStateSerializer::deserializeBucket);
+        ApproximateMostFrequentHistogram<Long> original = new ApproximateMostFrequentHistogram<Long>(3, 15, LongApproximateMostFrequentStateSerializer::serializeBucket, LongApproximateMostFrequentStateSerializer::deserializeBucket, LongApproximateMostFrequentStateSerializer::estimatedKeySize);
 
         original.add(1L);
         original.add(1L);
@@ -54,7 +54,7 @@ public class TestApproximateMostFrequentHistogram
 
         Slice serialized = original.serialize();
 
-        ApproximateMostFrequentHistogram<Long> deserialized = new ApproximateMostFrequentHistogram<Long>(serialized, LongApproximateMostFrequentStateSerializer::serializeBucket, LongApproximateMostFrequentStateSerializer::deserializeBucket);
+        ApproximateMostFrequentHistogram<Long> deserialized = new ApproximateMostFrequentHistogram<Long>(serialized, LongApproximateMostFrequentStateSerializer::serializeBucket, LongApproximateMostFrequentStateSerializer::deserializeBucket, LongApproximateMostFrequentStateSerializer::estimatedKeySize);
 
         assertThat(deserialized.getBuckets()).isEqualTo(original.getBuckets());
     }
@@ -62,13 +62,13 @@ public class TestApproximateMostFrequentHistogram
     @Test
     public void testMerge()
     {
-        ApproximateMostFrequentHistogram<Long> histogram1 = new ApproximateMostFrequentHistogram<Long>(3, 15, LongApproximateMostFrequentStateSerializer::serializeBucket, LongApproximateMostFrequentStateSerializer::deserializeBucket);
+        ApproximateMostFrequentHistogram<Long> histogram1 = new ApproximateMostFrequentHistogram<Long>(3, 15, LongApproximateMostFrequentStateSerializer::serializeBucket, LongApproximateMostFrequentStateSerializer::deserializeBucket, LongApproximateMostFrequentStateSerializer::estimatedKeySize);
 
         histogram1.add(1L);
         histogram1.add(1L);
         histogram1.add(2L);
 
-        ApproximateMostFrequentHistogram<Long> histogram2 = new ApproximateMostFrequentHistogram<Long>(3, 15, LongApproximateMostFrequentStateSerializer::serializeBucket, LongApproximateMostFrequentStateSerializer::deserializeBucket);
+        ApproximateMostFrequentHistogram<Long> histogram2 = new ApproximateMostFrequentHistogram<Long>(3, 15, LongApproximateMostFrequentStateSerializer::serializeBucket, LongApproximateMostFrequentStateSerializer::deserializeBucket, LongApproximateMostFrequentStateSerializer::estimatedKeySize);
         histogram2.add(3L);
         histogram2.add(4L);
 
@@ -82,7 +82,7 @@ public class TestApproximateMostFrequentHistogram
     @Test
     public void testLongMergeOverMaxbuckets()
     {
-        ApproximateMostFrequentHistogram<Long> histogram1 = new ApproximateMostFrequentHistogram<Long>(3, 15, LongApproximateMostFrequentStateSerializer::serializeBucket, LongApproximateMostFrequentStateSerializer::deserializeBucket);
+        ApproximateMostFrequentHistogram<Long> histogram1 = new ApproximateMostFrequentHistogram<Long>(3, 15, LongApproximateMostFrequentStateSerializer::serializeBucket, LongApproximateMostFrequentStateSerializer::deserializeBucket, LongApproximateMostFrequentStateSerializer::estimatedKeySize);
 
         histogram1.add(1L);
         histogram1.add(1L);
@@ -93,7 +93,7 @@ public class TestApproximateMostFrequentHistogram
         histogram1.add(3L);
         histogram1.add(4L);
 
-        ApproximateMostFrequentHistogram<Long> histogram2 = new ApproximateMostFrequentHistogram<Long>(3, 15, LongApproximateMostFrequentStateSerializer::serializeBucket, LongApproximateMostFrequentStateSerializer::deserializeBucket);
+        ApproximateMostFrequentHistogram<Long> histogram2 = new ApproximateMostFrequentHistogram<Long>(3, 15, LongApproximateMostFrequentStateSerializer::serializeBucket, LongApproximateMostFrequentStateSerializer::deserializeBucket, LongApproximateMostFrequentStateSerializer::estimatedKeySize);
         histogram2.add(1L);
         histogram2.add(1L);
         histogram2.add(2L);
@@ -112,7 +112,7 @@ public class TestApproximateMostFrequentHistogram
     @Test
     public void testStringHistogram()
     {
-        ApproximateMostFrequentHistogram<Slice> histogram = new ApproximateMostFrequentHistogram<Slice>(3, 15, StringApproximateMostFrequentStateSerializer::serializeBucket, StringApproximateMostFrequentStateSerializer::deserializeBucket);
+        ApproximateMostFrequentHistogram<Slice> histogram = new ApproximateMostFrequentHistogram<Slice>(3, 15, StringApproximateMostFrequentStateSerializer::serializeBucket, StringApproximateMostFrequentStateSerializer::deserializeBucket, StringApproximateMostFrequentStateSerializer::estimatedKeySize);
 
         histogram.add(Slices.utf8Slice("A"));
         histogram.add(Slices.utf8Slice("A"));
@@ -129,7 +129,7 @@ public class TestApproximateMostFrequentHistogram
     @Test
     public void testStringRoundtrip()
     {
-        ApproximateMostFrequentHistogram<Slice> original = new ApproximateMostFrequentHistogram<Slice>(3, 15, StringApproximateMostFrequentStateSerializer::serializeBucket, StringApproximateMostFrequentStateSerializer::deserializeBucket);
+        ApproximateMostFrequentHistogram<Slice> original = new ApproximateMostFrequentHistogram<Slice>(3, 15, StringApproximateMostFrequentStateSerializer::serializeBucket, StringApproximateMostFrequentStateSerializer::deserializeBucket, StringApproximateMostFrequentStateSerializer::estimatedKeySize);
 
         original.add(Slices.utf8Slice("A"));
         original.add(Slices.utf8Slice("A"));
@@ -139,15 +139,29 @@ public class TestApproximateMostFrequentHistogram
 
         Slice serialized = original.serialize();
 
-        ApproximateMostFrequentHistogram<Slice> deserialized = new ApproximateMostFrequentHistogram<Slice>(serialized, StringApproximateMostFrequentStateSerializer::serializeBucket, StringApproximateMostFrequentStateSerializer::deserializeBucket);
+        ApproximateMostFrequentHistogram<Slice> deserialized = new ApproximateMostFrequentHistogram<Slice>(serialized, StringApproximateMostFrequentStateSerializer::serializeBucket, StringApproximateMostFrequentStateSerializer::deserializeBucket, StringApproximateMostFrequentStateSerializer::estimatedKeySize);
 
         assertThat(deserialized.getBuckets()).isEqualTo(original.getBuckets());
     }
 
     @Test
+    public void testStringEvictionReleasesKeyMemory()
+    {
+        ApproximateMostFrequentHistogram<Slice> histogram = new ApproximateMostFrequentHistogram<Slice>(1, 1, StringApproximateMostFrequentStateSerializer::serializeBucket, StringApproximateMostFrequentStateSerializer::deserializeBucket, StringApproximateMostFrequentStateSerializer::estimatedKeySize);
+        histogram.add(Slices.utf8Slice("evicted key"));
+        histogram.add(Slices.utf8Slice("A"));
+
+        ApproximateMostFrequentHistogram<Slice> expected = new ApproximateMostFrequentHistogram<Slice>(1, 1, StringApproximateMostFrequentStateSerializer::serializeBucket, StringApproximateMostFrequentStateSerializer::deserializeBucket, StringApproximateMostFrequentStateSerializer::estimatedKeySize);
+        expected.add(Slices.utf8Slice("A"));
+
+        assertThat(histogram.getBuckets()).isEqualTo(ImmutableMap.of(Slices.utf8Slice("A"), 2L));
+        assertThat(histogram.estimatedInMemorySize()).isEqualTo(expected.estimatedInMemorySize());
+    }
+
+    @Test
     public void testStringMergeOverMaxbuckets()
     {
-        ApproximateMostFrequentHistogram<Slice> histogram1 = new ApproximateMostFrequentHistogram<Slice>(3, 15, StringApproximateMostFrequentStateSerializer::serializeBucket, StringApproximateMostFrequentStateSerializer::deserializeBucket);
+        ApproximateMostFrequentHistogram<Slice> histogram1 = new ApproximateMostFrequentHistogram<Slice>(3, 15, StringApproximateMostFrequentStateSerializer::serializeBucket, StringApproximateMostFrequentStateSerializer::deserializeBucket, StringApproximateMostFrequentStateSerializer::estimatedKeySize);
 
         histogram1.add(Slices.utf8Slice("A"));
         histogram1.add(Slices.utf8Slice("A"));
@@ -158,7 +172,7 @@ public class TestApproximateMostFrequentHistogram
         histogram1.add(Slices.utf8Slice("C"));
         histogram1.add(Slices.utf8Slice("D"));
 
-        ApproximateMostFrequentHistogram<Slice> histogram2 = new ApproximateMostFrequentHistogram<Slice>(3, 15, StringApproximateMostFrequentStateSerializer::serializeBucket, StringApproximateMostFrequentStateSerializer::deserializeBucket);
+        ApproximateMostFrequentHistogram<Slice> histogram2 = new ApproximateMostFrequentHistogram<Slice>(3, 15, StringApproximateMostFrequentStateSerializer::serializeBucket, StringApproximateMostFrequentStateSerializer::deserializeBucket, StringApproximateMostFrequentStateSerializer::estimatedKeySize);
         histogram2.add(Slices.utf8Slice("A"));
         histogram2.add(Slices.utf8Slice("A"));
         histogram2.add(Slices.utf8Slice("B"));
