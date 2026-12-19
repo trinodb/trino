@@ -15,6 +15,7 @@ package io.trino.operator.join;
 
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import jakarta.annotation.Nullable;
 
 public interface PagesHash
 {
@@ -22,13 +23,37 @@ public interface PagesHash
 
     long getInMemorySizeInBytes();
 
+    /**
+     * Returns whether callers must compute and pass {@code rawHashes} to {@link #getAddressIndex}
+     * and {@link #getAddressIndexRange}. When {@code false}, {@code rawHashes} may be {@code null}.
+     */
+    default boolean requiresExternalHash()
+    {
+        return true;
+    }
+
     int getAddressIndex(int position, Page hashChannelsPage);
 
     int getAddressIndex(int rightPosition, Page hashChannelsPage, long rawHash);
 
-    int[] getAddressIndex(int[] positions, Page hashChannelsPage, long[] rawHashes);
+    int[] getAddressIndex(int[] positions, Page hashChannelsPage, @Nullable long[] rawHashes);
+
+    default int[] getAddressIndexRange(int positionCount, Page hashChannelsPage, @Nullable long[] rawHashes)
+    {
+        int[] allPositions = new int[positionCount];
+        for (int i = 0; i < positionCount; i++) {
+            allPositions[i] = i;
+        }
+        return getAddressIndex(allPositions, hashChannelsPage, rawHashes);
+    }
 
     void appendTo(long position, PageBuilder pageBuilder, int outputChannelOffset);
+
+    @Nullable
+    default LookupSource.BatchedOutput batchedOutput()
+    {
+        return null;
+    }
 
     static int getHashPosition(long rawHash, long mask)
     {
