@@ -37,6 +37,38 @@ public class TestEpsgCoordinateTransforms
     }
 
     @Test
+    public void testTransformToLambert93()
+            throws Exception
+    {
+        // EPSG defines this datum transformation only toward WGS 84, so it has to be inverted
+        MathTransform transform = EpsgCoordinateTransforms.transform(4326, 2154);
+        // EPSG:2154 (400000, 6400000) transformed to EPSG:4326
+        double[] source = {-0.7838991186923067, 44.634393397764455};
+        double[] target = new double[2];
+
+        transform.transform(source, 0, target, 0, 1);
+
+        assertThat(target[0]).isCloseTo(400000, offset(1e-3));
+        assertThat(target[1]).isCloseTo(6400000, offset(1e-3));
+    }
+
+    @Test
+    public void testTransformToRdNew()
+            throws Exception
+    {
+        // Amersfoort to WGS 84 shifts coordinates by about 100 meters, and has to be inverted here
+        MathTransform transform = EpsgCoordinateTransforms.transform(4326, 28992);
+        // EPSG:28992 (155000, 463000) transformed to EPSG:4326
+        double[] source = {5.387203508413769, 52.155172301192195};
+        double[] target = new double[2];
+
+        transform.transform(source, 0, target, 0, 1);
+
+        assertThat(target[0]).isCloseTo(155000, offset(1e-3));
+        assertThat(target[1]).isCloseTo(463000, offset(1e-3));
+    }
+
+    @Test
     public void testTransformFailure()
     {
         assertThatThrownBy(() -> EpsgCoordinateTransforms.transform(-1, 3857))
