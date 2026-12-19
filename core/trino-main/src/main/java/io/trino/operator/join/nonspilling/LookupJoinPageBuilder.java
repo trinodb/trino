@@ -64,13 +64,6 @@ public class LookupJoinPageBuilder
         return probeIndexBuilder.isEmpty() && buildPageBuilder.isEmpty();
     }
 
-    public int getPositionCount()
-    {
-        // when build rows are repeated then position count is equal to probe position count
-        verify(!repeatBuildRow);
-        return probeIndexBuilder.size();
-    }
-
     public void reset()
     {
         // be aware that probeIndexBuilder will not clear its capacity
