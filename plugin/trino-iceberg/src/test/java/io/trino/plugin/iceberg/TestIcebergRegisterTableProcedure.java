@@ -20,6 +20,7 @@ import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.filesystem.TrinoInputStream;
 import io.trino.metastore.HiveMetastore;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.catalog.file.TestingIcebergFileMetastoreCatalogModule;
@@ -552,6 +553,32 @@ public class TestIcebergRegisterTableProcedure
 
         assertUpdate("DROP TABLE " + registeredTableName);
         assertUpdate("DROP TABLE " + tempTableName);
+    }
+
+    @Test
+    void testRegisterTableWithRewrittenMetadataFile()
+            throws IOException
+    {
+        String tableName = "test_register_table_with_rewritten_metadata_file_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " AS SELECT 1 a", 1);
+        assertUpdate("INSERT INTO " + tableName + " VALUES 2", 1);
+        String tableLocation = getTableLocation(tableName);
+        Location previousMetadataLocation = Location.of(getLatestMetadataLocation(fileSystem, tableLocation));
+        assertUpdate("INSERT INTO " + tableName + " VALUES 3", 1);
+        Location latestMetadataLocation = Location.of(getLatestMetadataLocation(fileSystem, tableLocation));
+        assertQuery("SELECT count(*) FROM \"" + tableName + "$snapshots\"", "VALUES 3");
+
+        // Metadata file names repeat when a table with Hadoop-style names is recreated, so a location can get new content
+        assertUpdate("CALL system.unregister_table(CURRENT_SCHEMA, '" + tableName + "')");
+        byte[] previousMetadata;
+        try (TrinoInputStream input = fileSystem.newInputFile(previousMetadataLocation).newStream()) {
+            previousMetadata = input.readAllBytes();
+        }
+        fileSystem.newOutputFile(latestMetadataLocation).createOrOverwrite(previousMetadata);
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '" + tableName + "', '" + tableLocation + "', '" + latestMetadataLocation.fileName() + "')");
+
+        assertQuery("SELECT count(*) FROM \"" + tableName + "$snapshots\"", "VALUES 2");
+        assertUpdate("DROP TABLE " + tableName);
     }
 
     @Test
