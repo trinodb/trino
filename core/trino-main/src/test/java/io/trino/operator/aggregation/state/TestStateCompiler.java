@@ -24,6 +24,7 @@ import io.trino.array.LongBigArray;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
 import io.trino.spi.function.AccumulatorState;
@@ -36,6 +37,7 @@ import io.trino.spi.type.Type;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
+import java.util.Optional;
 
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.Slices.utf8Slice;
@@ -248,6 +250,8 @@ public class TestStateCompiler
                 .isNotInstanceOf(CompactableGroupedState.class);
         assertThat(StateCompiler.generateInOutStateFactory(VARCHAR).createGroupedState())
                 .isInstanceOf(CompactableGroupedState.class);
+        assertThat(StateCompiler.generateInOutStateFactory(new ArrayType(BIGINT)).createGroupedState())
+                .isInstanceOf(CompactableGroupedState.class);
         assertThat(StateCompiler.generateStateFactory(TestSimpleState.class).createGroupedState())
                 .isNotInstanceOf(CompactableGroupedState.class);
     }
@@ -269,6 +273,13 @@ public class TestStateCompiler
             state.setLong(group);
         }
 
+        grouped.setGroupId(0);
+        long[] values = new long[1 << 20];
+        values[1] = 7;
+        state.setBlock(new LongArrayBlock(2, Optional.empty(), values).getRegion(1, 1));
+        grouped.setGroupId(1);
+        state.setBlock(null);
+
         LocalMemoryContext memory = newSimpleAggregatedMemoryContext().newLocalMemoryContext("test");
         grouped.compactIfNecessary(memory);
         assertThat(memory.getBytes()).isZero();
@@ -278,6 +289,8 @@ public class TestStateCompiler
         assertThat(state.getSlice().byteArray()).hasSize(10);
         assertThat(state.getAnotherSlice().byteArray()).hasSize(20);
         assertThat(state.getYetAnotherSlice()).isNull();
+        assertThat(state.getBlock().getRetainedSizeInBytes()).isLessThan(1024);
+        assertThat(BIGINT.getLong(state.getBlock(), 0)).isEqualTo(7);
         grouped.setGroupId(1);
         assertThat(state.getLong()).isEqualTo(1);
     }
