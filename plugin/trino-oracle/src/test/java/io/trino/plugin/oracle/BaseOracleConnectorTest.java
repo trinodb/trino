@@ -636,6 +636,113 @@ public abstract class BaseOracleConnectorTest
         }
     }
 
+    @Test
+    public void testJoinWithCaseInsensitiveCollation()
+    {
+        // Use expression collation since the test database does not support column-level collations.
+        String sql =
+                """
+                SELECT l.x
+                FROM TABLE(system.query('SELECT CAST(''ABC'' AS VARCHAR2(10)) COLLATE BINARY_CI AS x FROM dual')) l
+                JOIN TABLE(system.query('SELECT CAST(''abc'' AS VARCHAR2(10)) COLLATE BINARY_CI AS y FROM dual')) r ON l.x = r.y
+                """;
+        for (Session session : joinPushdownSessions(getSession())) {
+            assertThat(query(session, sql))
+                    .returnsEmptyResult()
+                    .isFullyPushedDown();
+        }
+    }
+
+    @Test
+    public void testJoinWithRoundedNumber()
+    {
+        Session session = Session.builder(getSession())
+                .setCatalogSessionProperty("oracle", "number_default_scale", "2")
+                .setCatalogSessionProperty("oracle", "number_rounding_mode", "HALF_UP")
+                .build();
+        assertJoinWithLossyMapping(session, "NUMBER", "1.231", "1.234", "DECIMAL '1.23'");
+    }
+
+    @Test
+    public void testJoinWithTruncatedTimestampWithTimeZone()
+    {
+        assertJoinWithLossyMapping(
+                getSession(),
+                "TIMESTAMP(6) WITH TIME ZONE",
+                "TIMESTAMP '2021-01-01 00:00:00.123100 +00:00'",
+                "TIMESTAMP '2021-01-01 00:00:00.123900 +00:00'",
+                "TIMESTAMP '2021-01-01 00:00:00.123 UTC'");
+    }
+
+    private void assertJoinWithLossyMapping(Session session, String type, String first, String second, String mappedValue)
+    {
+        // The two values compare equal only after the connector reads them. Pushing down a dynamic filter would also lose the match.
+        try (TestTable left = new TestTable(onRemoteDatabase(), "test_join_left_", "(id varchar2(1), x " + type + ")", List.of("'1', " + first));
+                TestTable right = new TestTable(onRemoteDatabase(), "test_join_right_", "(y " + type + ")", List.of(second))) {
+            assertThat(query(session, "SELECT id FROM " + left.getName() + " WHERE x = " + mappedValue))
+                    .matches("VALUES '1'")
+                    .isNotFullyPushedDown(FilterNode.class);
+
+            String sql = "SELECT l.id FROM " + left.getName() + " l JOIN " + right.getName() + " r ON l.x = r.y";
+            for (Session joinSession : joinPushdownSessions(session)) {
+                assertThat(query(joinSession, sql))
+                        .matches("VALUES '1'")
+                        .joinIsNotFullyPushedDown();
+            }
+        }
+    }
+
+    private List<Session> joinPushdownSessions(Session session)
+    {
+        Session enabled = joinPushdownEnabled(session);
+        return List.of(
+                enabled,
+                Session.builder(enabled)
+                        .setCatalogSessionProperty(session.getCatalog().orElseThrow(), "complex_join_pushdown_enabled", "false")
+                        .build());
+    }
+
+    @Test
+    public void testJoinPushdownWithNaN()
+    {
+        for (String type : List.of("real", "double")) {
+            try (TestTable left = newTrinoTable("test_nan_join_left", "(id varchar(1), x " + type + ")", List.of("'1', nan()", "'2', 1"));
+                    TestTable right = newTrinoTable("test_nan_join_right", "(id varchar(1), y " + type + ")", List.of("'1', nan()", "'2', 1"));
+                    TestTable filterTable = newTrinoTable("test_nan_filter", "(id varchar(1), x " + type + ", y " + type + ")", List.of("'1', nan(), nan()", "'2', 1, 1", "'3', nan(), 1"))) {
+                String joinQuery = "SELECT l.id FROM " + left.getName() + " l JOIN " + right.getName() + " r ON l.x = r.y";
+                for (Session session : joinPushdownSessions(getSession())) {
+                    assertThat(query(session, joinQuery)).matches("VALUES '2'");
+                }
+
+                assertThat(query("SELECT id FROM " + filterTable.getName() + " WHERE x = y"))
+                        .matches("VALUES '2'")
+                        .isNotFullyPushedDown(FilterNode.class);
+                assertThat(query("SELECT id FROM " + filterTable.getName() + " WHERE x <> y"))
+                        .matches("VALUES '1', '3'")
+                        .isNotFullyPushedDown(FilterNode.class);
+                assertThat(query("SELECT id FROM " + filterTable.getName() + " WHERE x > y"))
+                        .returnsEmptyResult()
+                        .isNotFullyPushedDown(FilterNode.class);
+            }
+        }
+    }
+
+    @Test
+    public void testLegacyJoinPushdownWithLob()
+    {
+        Session legacySession = Session.builder(joinPushdownEnabled(getSession()))
+                .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "complex_join_pushdown_enabled", "false")
+                .build();
+        for (String type : ImmutableList.of("varchar", "varbinary")) {
+            try (TestTable left = newTrinoTable("test_lob_join_left", "(id varchar(1), x " + type + ")", ImmutableList.of("'1', CAST('a' AS " + type + ")"));
+                    TestTable right = newTrinoTable("test_lob_join_right", "(id varchar(1), y " + type + ")", ImmutableList.of("'1', CAST('a' AS " + type + ")"))) {
+                assertThat(query(legacySession, "SELECT l.id FROM " + left.getName() + " l JOIN " + right.getName() + " r ON l.x = r.y"))
+                        .matches("VALUES '1'")
+                        .joinIsNotFullyPushedDown();
+            }
+        }
+    }
+
     protected String getUser()
     {
         return TEST_USER;
@@ -645,5 +752,14 @@ public abstract class BaseOracleConnectorTest
     protected TestTable createCollatedVarcharTable(String namePrefix)
     {
         return abort("Oracle column collations need MAX_STRING_SIZE=EXTENDED");
+    }
+
+    @Override
+    protected Session joinPushdownEnabled(Session session)
+    {
+        return Session.builder(super.joinPushdownEnabled(session))
+                // strategy is AUTOMATIC by default and would not work for certain test cases (even if statistics are collected)
+                .setCatalogSessionProperty(session.getCatalog().orElseThrow(), "join_pushdown_strategy", "EAGER")
+                .build();
     }
 }

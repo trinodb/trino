@@ -76,7 +76,7 @@ public class RewriteStringComparison
         return context.defaultRewrite(firstArgument).flatMap(first ->
                 context.defaultRewrite(secondArgument).map(second ->
                         new ParameterizedExpression(
-                                "(%s) %s (%s)".formatted(first.expression(), comparison.getOperator(), second.expression()),
+                                "(%s) COLLATE BINARY %s (%s) COLLATE BINARY".formatted(first.expression(), comparison.getOperator(), second.expression()),
                                 ImmutableList.<QueryParameter>builder()
                                         .addAll(first.parameters())
                                         .addAll(second.parameters())

@@ -22,6 +22,8 @@ import io.trino.plugin.jdbc.logging.RemoteQueryModifier;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.predicate.FloatingPointValueSet;
 import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.CharType;
+import io.trino.spi.type.VarcharType;
 import oracle.jdbc.OracleTypes;
 
 import java.sql.Connection;
@@ -36,6 +38,16 @@ public class OracleQueryBuilder
     public OracleQueryBuilder(RemoteQueryModifier queryModifier)
     {
         super(queryModifier);
+    }
+
+    @Override
+    protected String buildJoinColumn(JdbcClient client, JdbcColumnHandle column)
+    {
+        String expression = super.buildJoinColumn(client, column);
+        if (column.getColumnType() instanceof CharType || column.getColumnType() instanceof VarcharType) {
+            return expression + " COLLATE BINARY";
+        }
+        return expression;
     }
 
     @Override
