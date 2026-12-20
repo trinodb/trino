@@ -128,9 +128,9 @@ public class ParametricScalarImplementation
         }
 
         ParametricScalarImplementationChoice defaultChoice = choices.get(0);
-        boolean hasBlockPositionArgument = defaultChoice.getArgumentConventions().stream()
+        boolean defaultChoiceHasNoBlockPosition = defaultChoice.getArgumentConventions().stream()
                 .noneMatch(argumentConvention -> BLOCK_POSITION == argumentConvention || BLOCK_POSITION_NOT_NULL == argumentConvention);
-        checkArgument(hasBlockPositionArgument, "default choice can not use the block and position calling convention: %s", signature);
+        checkArgument(defaultChoiceHasNoBlockPosition, "default choice can not use the block and position calling convention: %s", signature);
 
         boolean returnNullability = defaultChoice.getReturnConvention().isNullable();
         checkArgument(choices.stream().allMatch(choice -> choice.getReturnConvention().isNullable() == returnNullability), "all choices must have the same nullable flag: %s", signature);
@@ -144,6 +144,14 @@ public class ParametricScalarImplementation
                 choices.stream().allMatch(choice -> matches(argumentNullability, choice.getArgumentConventions())),
                 "all choices must have the same nullable parameter flags: %s",
                 signature);
+    }
+
+    private static boolean isBlockPositionConvention(InvocationArgumentConvention argumentConvention)
+    {
+        return argumentConvention == BLOCK_POSITION ||
+                argumentConvention == BLOCK_POSITION_NOT_NULL ||
+                argumentConvention == VALUE_BLOCK_POSITION ||
+                argumentConvention == VALUE_BLOCK_POSITION_NOT_NULL;
     }
 
     @Override
@@ -187,6 +195,9 @@ public class ParametricScalarImplementation
 
         for (ParametricScalarImplementationChoice choice : choices) {
             MethodHandle boundMethodHandle = bindDependencies(choice.getMethodHandle(), choice.getDependencies(), functionBinding, functionDependencies);
+            if (!hasCompatibleValueBlockParameters(boundMethodHandle, choice, boundSignature)) {
+                continue;
+            }
             Optional<MethodHandle> boundConstructor = choice.getConstructor().map(constructor -> {
                 MethodHandle result = bindDependencies(constructor, choice.getConstructorDependencies(), functionBinding, functionDependencies);
                 checkCondition(
@@ -203,6 +214,9 @@ public class ParametricScalarImplementation
                     choice.getLambdaInterfaces(),
                     boundMethodHandle.asType(javaMethodType(choice, boundSignature)),
                     boundConstructor));
+        }
+        if (implementationChoices.isEmpty()) {
+            return Optional.empty();
         }
         return Optional.of(new ChoicesSpecializedSqlScalarFunction(boundSignature, implementationChoices));
     }
@@ -223,6 +237,34 @@ public class ParametricScalarImplementation
     public List<ParametricScalarImplementationChoice> getChoices()
     {
         return choices;
+    }
+
+    private static boolean hasCompatibleValueBlockParameters(
+            MethodHandle boundMethodHandle,
+            ParametricScalarImplementationChoice choice,
+            BoundSignature signature)
+    {
+        int parameterIndex = 0;
+        if (choice.getConstructor().isPresent()) {
+            parameterIndex++;
+        }
+        if (choice.hasConnectorSession()) {
+            parameterIndex++;
+        }
+
+        List<InvocationArgumentConvention> argumentConventions = choice.getArgumentConventions();
+        for (int i = 0; i < argumentConventions.size(); i++) {
+            InvocationArgumentConvention argumentConvention = argumentConventions.get(i);
+            if (argumentConvention == VALUE_BLOCK_POSITION || argumentConvention == VALUE_BLOCK_POSITION_NOT_NULL) {
+                Type argumentType = signature.getArgumentTypes().get(i);
+                Class<?> declaredBlockType = boundMethodHandle.type().parameterType(parameterIndex);
+                if (!declaredBlockType.isAssignableFrom(argumentType.getValueBlockType())) {
+                    return false;
+                }
+            }
+            parameterIndex += argumentConvention.getParameterCount();
+        }
+        return true;
     }
 
     private static MethodType javaMethodType(ParametricScalarImplementationChoice choice, BoundSignature signature)
@@ -341,6 +383,7 @@ public class ParametricScalarImplementation
         private final List<ImplementationDependency> dependencies;
         private final List<ImplementationDependency> constructorDependencies;
         private final int numberOfBlockPositionArguments;
+        private final int numberOfGenericBlockPositionArguments;
         private final boolean hasConnectorSession;
 
         private ParametricScalarImplementationChoice(
@@ -363,7 +406,10 @@ public class ParametricScalarImplementation
             this.constructorDependencies = ImmutableList.copyOf(requireNonNull(constructorDependencies, "constructorDependencies is null"));
 
             this.numberOfBlockPositionArguments = (int) argumentConventions.stream()
-                    .filter(argumentConvention -> BLOCK_POSITION == argumentConvention || BLOCK_POSITION_NOT_NULL == argumentConvention)
+                    .filter(ParametricScalarImplementation::isBlockPositionConvention)
+                    .count();
+            this.numberOfGenericBlockPositionArguments = (int) argumentConventions.stream()
+                    .filter(argumentConvention -> argumentConvention == BLOCK_POSITION || argumentConvention == BLOCK_POSITION_NOT_NULL)
                     .count();
         }
 
@@ -412,10 +458,11 @@ public class ParametricScalarImplementation
         @Override
         public int compareTo(ParametricScalarImplementationChoice choice)
         {
-            if (choice.numberOfBlockPositionArguments < this.numberOfBlockPositionArguments) {
-                return 1;
+            int comparison = Integer.compare(this.numberOfGenericBlockPositionArguments, choice.numberOfGenericBlockPositionArguments);
+            if (comparison != 0) {
+                return comparison;
             }
-            return -1;
+            return Integer.compare(this.numberOfBlockPositionArguments, choice.numberOfBlockPositionArguments);
         }
     }
 
@@ -436,7 +483,10 @@ public class ParametricScalarImplementation
                 return false;
             }
             SpecializedSignature that = (SpecializedSignature) o;
-            return Objects.equals(signature, that.signature) &&
+            return Objects.equals(signature.getVariables(), that.signature.getVariables()) &&
+                    Objects.equals(signature.getReturnType(), that.signature.getReturnType()) &&
+                    Objects.equals(signature.getArgumentTypes(), that.signature.getArgumentTypes()) &&
+                    signature.isVariableArity() == that.signature.isVariableArity() &&
                     Objects.equals(argumentNativeContainerTypes, that.argumentNativeContainerTypes) &&
                     Objects.equals(specializedTypeParameters, that.specializedTypeParameters) &&
                     Objects.equals(returnNativeContainerType, that.returnNativeContainerType);
@@ -445,7 +495,14 @@ public class ParametricScalarImplementation
         @Override
         public int hashCode()
         {
-            return Objects.hash(signature, argumentNativeContainerTypes, specializedTypeParameters, returnNativeContainerType);
+            return Objects.hash(
+                    signature.getVariables(),
+                    signature.getReturnType(),
+                    signature.getArgumentTypes(),
+                    signature.isVariableArity(),
+                    argumentNativeContainerTypes,
+                    specializedTypeParameters,
+                    returnNativeContainerType);
         }
 
         private SpecializedSignature(
@@ -652,7 +709,7 @@ public class ParametricScalarImplementation
                             }
                         }
 
-                        if (argumentConvention == BLOCK_POSITION || argumentConvention == BLOCK_POSITION_NOT_NULL || argumentConvention == VALUE_BLOCK_POSITION || argumentConvention == VALUE_BLOCK_POSITION_NOT_NULL) {
+                        if (isBlockPositionConvention(argumentConvention)) {
                             argumentNativeContainerTypes.add(Optional.of(type.nativeContainerType()));
                         }
                         else {
