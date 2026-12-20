@@ -17,10 +17,13 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.primitives.Ints;
 import io.airlift.slice.Slice;
+import io.airlift.stats.TDigest;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.AggregationMetrics;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.SqlVarbinary;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 import io.trino.type.setdigest.SetDigest;
@@ -30,7 +33,11 @@ import org.junit.jupiter.params.provider.EnumSource;
 import java.util.List;
 import java.util.OptionalInt;
 
+import static io.airlift.slice.SizeOf.DOUBLE_INSTANCE_SIZE;
+import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.block.BlockAssertions.createDoublesBlock;
 import static io.trino.block.BlockAssertions.createLongRepeatBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
@@ -43,6 +50,7 @@ import static io.trino.operator.aggregation.AggregationTestUtils.getFinalBlock;
 import static io.trino.operator.aggregation.AggregationTestUtils.getGroupValue;
 import static io.trino.operator.aggregation.AggregationTestUtils.getIntermediateBlock;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
@@ -157,6 +165,54 @@ public class TestAggregationMemory
                 new SqlVarbinary(expected.serialize().getBytes()),
                 new Input(new Page(createSlicesBlock(SET_DIGEST, ImmutableList.of(firstSerialized))), first.estimatedInMemorySize()),
                 new Input(new Page(createSlicesBlock(SET_DIGEST, ImmutableList.of(second.serialize()))), expected.estimatedInMemorySize()));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Step.class, names = {"SINGLE", "FINAL"})
+    public void testDoubleApproximatePercentileArray(Step step)
+    {
+        // the final step merges digests that went through the intermediate state, so their sizes differ from raw input
+        TDigest digest;
+        long firstSize;
+        if (step.isInputRaw()) {
+            digest = digestOf(1.0);
+            firstSize = digest.estimatedInMemorySizeInBytes();
+            digest.add(1.0);
+            digest.add(2.0);
+        }
+        else {
+            digest = intermediateDigestOf(1.0);
+            firstSize = digest.estimatedInMemorySizeInBytes();
+            digest.mergeWith(intermediateDigestOf(1.0, 2.0));
+        }
+        long secondSize = digest.estimatedInMemorySizeInBytes();
+        long percentilesSize = instanceSize(ImmutableList.class) + sizeOfObjectArray(2) + 2L * DOUBLE_INSTANCE_SIZE;
+
+        assertAggregationMemory(
+                FUNCTION_RESOLUTION.getAggregateFunction("approx_percentile", fromTypes(DOUBLE, new ArrayType(DOUBLE))),
+                step,
+                ImmutableList.of(1.0, 2.0),
+                new Input(percentilePage(createDoublesBlock(1.0)), firstSize + percentilesSize),
+                new Input(percentilePage(createDoublesBlock(1.0, 2.0)), secondSize + percentilesSize));
+    }
+
+    private static TDigest digestOf(double... values)
+    {
+        TDigest digest = new TDigest();
+        for (double value : values) {
+            digest.add(value);
+        }
+        return digest;
+    }
+
+    private static TDigest intermediateDigestOf(double... values)
+    {
+        return TDigest.deserialize(digestOf(values).serialize());
+    }
+
+    private static Page percentilePage(Block values)
+    {
+        return new Page(values, RunLengthEncodedBlock.create(new ArrayType(DOUBLE), createDoublesBlock(0.0, 1.0), values.getPositionCount()));
     }
 
     private static Page histogramPage(Block values)
