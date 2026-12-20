@@ -17,14 +17,22 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import io.trino.operator.ChannelSet.ChannelSetBuilder;
+import io.trino.operator.join.JoinBridge;
+import io.trino.operator.join.JoinBridgeManager;
+import io.trino.operator.join.OuterPositionIterator;
 import io.trino.spi.Page;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.JoinCompiler;
 import io.trino.sql.planner.plan.PlanNodeId;
 
+import java.util.Optional;
+import java.util.concurrent.Future;
+
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.util.concurrent.Futures.transform;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static java.util.Objects.requireNonNull;
 
 @ThreadSafe
@@ -32,9 +40,11 @@ public class SetBuilderOperator
         implements Operator
 {
     public static class SetSupplier
+            implements JoinBridge
     {
         private final Type type;
         private final SettableFuture<ChannelSet> channelSetFuture = SettableFuture.create();
+        private final SettableFuture<Void> channelSetNoLongerNeeded = SettableFuture.create();
 
         public SetSupplier(Type type)
         {
@@ -51,10 +61,30 @@ public class SetBuilderOperator
             return channelSetFuture;
         }
 
-        void setChannelSet(ChannelSet channelSet)
+        ListenableFuture<Void> setChannelSet(ChannelSet channelSet)
         {
             boolean wasSet = channelSetFuture.set(requireNonNull(channelSet, "channelSet is null"));
             checkState(wasSet, "ChannelSet already set");
+            return channelSetNoLongerNeeded;
+        }
+
+        @Override
+        public OuterPositionIterator getOuterPositionIterator()
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void destroy()
+        {
+            // Let the SetBuilderOperator declare that it's finished.
+            channelSetNoLongerNeeded.set(null);
+        }
+
+        @Override
+        public ListenableFuture<Void> whenBuildFinishes()
+        {
+            return transform(channelSetFuture, _ -> null, directExecutor());
         }
     }
 
@@ -63,7 +93,7 @@ public class SetBuilderOperator
     {
         private final int operatorId;
         private final PlanNodeId planNodeId;
-        private final SetSupplier setProvider;
+        private final JoinBridgeManager<SetSupplier> setSupplierManager;
         private final int setChannel;
         private final int expectedPositions;
         private boolean closed;
@@ -73,7 +103,7 @@ public class SetBuilderOperator
         public SetBuilderOperatorFactory(
                 int operatorId,
                 PlanNodeId planNodeId,
-                Type type,
+                JoinBridgeManager<SetSupplier> setSupplierManager,
                 int setChannel,
                 int expectedPositions,
                 JoinCompiler joinCompiler,
@@ -82,16 +112,11 @@ public class SetBuilderOperator
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
             checkArgument(setChannel >= 0, "setChannel is negative");
-            this.setProvider = new SetSupplier(requireNonNull(type, "type is null"));
+            this.setSupplierManager = requireNonNull(setSupplierManager, "setSupplierManager is null");
             this.setChannel = setChannel;
             this.expectedPositions = expectedPositions;
             this.joinCompiler = requireNonNull(joinCompiler, "joinCompiler is null");
             this.typeOperators = requireNonNull(typeOperators, "blockTypeOperators is null");
-        }
-
-        public SetSupplier getSetProvider()
-        {
-            return setProvider;
         }
 
         @Override
@@ -99,7 +124,8 @@ public class SetBuilderOperator
         {
             checkState(!closed, "Factory is already closed");
             OperatorContext operatorContext = driverContext.addOperatorContext(operatorId, planNodeId, SetBuilderOperator.class.getSimpleName());
-            return new SetBuilderOperator(operatorContext, setProvider, setChannel, expectedPositions, joinCompiler, typeOperators);
+            SetSupplier setSupplier = setSupplierManager.getJoinBridge();
+            return new SetBuilderOperator(operatorContext, setSupplier, setChannel, expectedPositions, joinCompiler, typeOperators);
         }
 
         @Override
@@ -111,7 +137,7 @@ public class SetBuilderOperator
         @Override
         public OperatorFactory duplicate()
         {
-            return new SetBuilderOperatorFactory(operatorId, planNodeId, setProvider.getType(), setChannel, expectedPositions, joinCompiler, typeOperators);
+            return new SetBuilderOperatorFactory(operatorId, planNodeId, setSupplierManager, setChannel, expectedPositions, joinCompiler, typeOperators);
         }
     }
 
@@ -121,7 +147,11 @@ public class SetBuilderOperator
 
     private final ChannelSetBuilder channelSetBuilder;
 
-    private boolean finished;
+    // Initially, probeDoneWithSet is not present.
+    // Once finish is called, probeDoneWithSet will be set to a future that completes when the set is no longer needed by the probe side.
+    // When the set is no longer needed, the isFinished method on this operator will return true.
+    // Until then, the operator keeps the memory reservation for the set.
+    private Optional<ListenableFuture<Void>> probeDoneWithSet = Optional.empty();
 
     public SetBuilderOperator(
             OperatorContext operatorContext,
@@ -152,20 +182,25 @@ public class SetBuilderOperator
     @Override
     public void finish()
     {
-        if (finished) {
+        if (probeDoneWithSet.isPresent()) {
             return;
         }
 
         ChannelSet channelSet = channelSetBuilder.build();
-        setSupplier.setChannelSet(channelSet);
+        probeDoneWithSet = Optional.of(setSupplier.setChannelSet(channelSet));
         operatorContext.recordOutput(channelSet.getEstimatedSizeInBytes(), channelSet.size());
-        finished = true;
     }
 
     @Override
     public boolean isFinished()
     {
-        return finished;
+        return probeDoneWithSet.map(Future::isDone).orElse(false);
+    }
+
+    @Override
+    public ListenableFuture<Void> isBlocked()
+    {
+        return probeDoneWithSet.orElse(NOT_BLOCKED);
     }
 
     @Override
@@ -173,14 +208,14 @@ public class SetBuilderOperator
     {
         // Since SetBuilderOperator doesn't produce any output, the getOutput()
         // method may never be called.
-        return !finished;
+        return probeDoneWithSet.isEmpty();
     }
 
     @Override
     public void addInput(Page page)
     {
         requireNonNull(page, "page is null");
-        checkState(!isFinished(), "Operator is already finished");
+        checkState(probeDoneWithSet.isEmpty(), "Operator is already finishing");
 
         channelSetBuilder.addAll(page.getBlock(setChannel));
     }
