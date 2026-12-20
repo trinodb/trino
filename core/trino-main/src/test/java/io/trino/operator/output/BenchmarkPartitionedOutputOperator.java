@@ -76,6 +76,7 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
@@ -90,6 +91,7 @@ import static io.trino.block.BlockAssertions.chooseNullPositions;
 import static io.trino.block.BlockAssertions.createLongDictionaryBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRandomBlockForType;
+import static io.trino.block.BlockAssertions.createRandomDictionaryBlock;
 import static io.trino.block.BlockAssertions.createRandomLongsBlock;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
@@ -252,6 +254,14 @@ public class BenchmarkPartitionedOutputOperator
             ARRAY_VARCHAR(new ArrayType(VarcharType.VARCHAR), 1000),
             // Dictionary array of VARCHAR data channel, flat BIGINT partition channel, input switches to a new dictionary 8 times.
             DICTIONARY_ARRAY_VARCHAR_ROTATING(new ArrayType(VarcharType.VARCHAR), 1000, PageTestUtils::createRandomDictionaryPage, 8),
+            // Dictionary BIGINT data channel with a new dictionary on every page, flat BIGINT partition channel with 4 values per page, so each page reaches at most four partitions.
+            DICTIONARY_BIGINT_PARTITION_CHANNEL_CLUSTERED(BigintType.BIGINT, 1000, (types, positionCount, nullRate) -> {
+                return page(
+                        positionCount,
+                        types.size(),
+                        () -> createRandomDictionaryBlock(createRandomBlockForType(BigintType.BIGINT, positionCount, nullRate), positionCount),
+                        createClusteredPartitionBlock(positionCount, 4));
+            }, 1000),
             // Flat array of array of BIGINT data channel, flat BIGINT partition channel.
             ARRAY_ARRAY_BIGINT(new ArrayType(new ArrayType(BigintType.BIGINT)), 1000),
             // Flat map<BIGINT, BIGINT> data channel, flat BIGINT partition channel.
@@ -346,6 +356,17 @@ public class BenchmarkPartitionedOutputOperator
                         types.size(),
                         () -> createRandomBlockForType(types.get(0), positionCount, nullRate),
                         createLongDictionaryBlock(0, positionCount, dictionarySize));
+            }
+
+            private static Block createClusteredPartitionBlock(int positionCount, int distinctValueCount)
+            {
+                // the partition channel holds precomputed hashes, so use fresh full-width hashes on each page to reach different
+                // partitions; the small values from createRandomLongsBlock all map to one partition
+                ThreadLocalRandom random = ThreadLocalRandom.current();
+                long[] hashes = random.longs(distinctValueCount).toArray();
+                return createLongsBlock(random.ints(positionCount, 0, distinctValueCount)
+                        .mapToObj(index -> hashes[index])
+                        .collect(toImmutableList()));
             }
         }
 

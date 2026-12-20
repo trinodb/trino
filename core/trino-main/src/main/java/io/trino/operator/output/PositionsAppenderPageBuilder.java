@@ -226,24 +226,40 @@ public final class PositionsAppenderPageBuilder
     }
 
     /**
-     * True when appending {@code page} flattens a buffered dictionary whose flattened size already fills a page.
+     * Flattens the buffered dictionaries that {@code page} does not continue, including those of row fields, or flushes the
+     * builder dictionary-encoded and returns the flushed page when flattening them would fill a page. Other channels count
+     * at their current size.
      */
-    public boolean requiresFlushBeforeFlattening(Page page)
+    public Optional<Page> flushOrFlattenStaleDictionaries(Page page)
     {
-        if (declaredPositions == 0 || !appendFlattensDictionary(page)) {
-            return false;
+        if (declaredPositions == 0) {
+            return Optional.empty();
         }
-        return computeAppenderSizes().getDirectSizeInBytes() >= maxPageSizeInBytes;
-    }
 
-    private boolean appendFlattensDictionary(Page page)
-    {
-        for (int channel = 0; channel < channelAppenders.length; channel++) {
-            if (channelAppenders[channel].appendFlattensDictionary(page.getBlock(channel))) {
-                return true;
-            }
+        int firstStaleChannel = 0;
+        while (firstStaleChannel < channelAppenders.length && !channelAppenders[firstStaleChannel].appendFlattensDictionary(page.getBlock(firstStaleChannel))) {
+            firstStaleChannel++;
         }
-        return false;
+        if (firstStaleChannel == channelAppenders.length) {
+            return Optional.empty();
+        }
+
+        long sizeInBytes = 0;
+        for (int channel = 0; channel < firstStaleChannel; channel++) {
+            sizeInBytes += channelAppenders[channel].getSizeInBytes();
+        }
+        for (int channel = firstStaleChannel; channel < channelAppenders.length && sizeInBytes < maxPageSizeInBytes; channel++) {
+            sizeInBytes += channelAppenders[channel].computeFlattenedSizeInBytes(page.getBlock(channel), maxPageSizeInBytes - sizeInBytes);
+        }
+        if (sizeInBytes >= maxPageSizeInBytes) {
+            // flattening would fill the page, so flush it with the dictionary encoding preserved
+            return Optional.of(build());
+        }
+
+        for (int channel = firstStaleChannel; channel < channelAppenders.length; channel++) {
+            channelAppenders[channel].flattenStaleDictionaries(page.getBlock(channel));
+        }
+        return Optional.empty();
     }
 
     public Optional<Page> flushOrFlattenBeforeRelease()

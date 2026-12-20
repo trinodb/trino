@@ -76,6 +76,7 @@ import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.block.BlockAssertions.createBooleansBlock;
 import static io.trino.block.BlockAssertions.createLongDictionaryBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
@@ -605,6 +606,88 @@ public class TestPagePartitioner
             assertThat(enqueued).hasSize(1);
             assertThat(PAGE_DESERIALIZER.deserialize(enqueued.getFirst()).getPositionCount()).isEqualTo(13);
             assertThat((long) enqueued.getFirst().length()).isLessThan(2 * dictionary.getSizeInBytes());
+        }
+    }
+
+    @Test
+    public void testDictionaryNotContinuedByNextPageIsReserved()
+    {
+        int[] ids = new int[] {0, 1, 0, 1};
+        testDictionaryNotContinuedByNextPageIsReserved(VARCHAR, dictionary -> DictionaryBlock.create(4, dictionary, ids));
+        RowType rowType = RowType.anonymous(List.of(VARCHAR));
+        testDictionaryNotContinuedByNextPageIsReserved(rowType, dictionary -> RowBlock.fromFieldBlocks(4, new Block[] {DictionaryBlock.create(4, dictionary, ids)}));
+        testDictionaryNotContinuedByNextPageIsReserved(rowType, dictionary -> DictionaryBlock.create(4, RowBlock.fromFieldBlocks(4, new Block[] {DictionaryBlock.create(4, dictionary, ids)}), ids));
+    }
+
+    private void testDictionaryNotContinuedByNextPageIsReserved(Type type, Function<Block, Block> blockFactory)
+    {
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        TestOutputBuffer outputBuffer = new TestOutputBuffer();
+        OperatorContext operatorContext = operatorContext();
+        long serializerBytes = PAGES_SERDE_FACTORY.createSerializer(Optional.empty()).getRetainedSizeInBytes();
+        // 4 rows of 10 kB entries flatten to far less than a page
+        Block firstBlock = blockFactory.apply(createStringsBlock("a".repeat(10_000), "b".repeat(10_000)));
+        Block secondBlock = blockFactory.apply(createStringsBlock("c".repeat(10_000), "d".repeat(10_000)));
+        Page firstPage = new Page(createLongsBlock(0, 2, 4, 6), firstBlock);
+        Page secondPage = new Page(createLongsBlock(1, 3, 5, 7), secondBlock);
+        Page thirdPage = new Page(createLongsBlock(0, 2, 4, 6), secondBlock);
+
+        try (PagePartitioner partitioner = pagePartitioner(outputBuffer, BIGINT, type).withMemoryContext(memoryContext).build()) {
+            // the first page goes entirely to partition 0 and the second entirely to partition 1
+            partitioner.partitionPage(firstPage, operatorContext);
+            partitioner.partitionPage(secondPage, operatorContext);
+            assertThat(outputBuffer.getEnqueued()).isEmpty();
+            // partition 0 no longer shares the dictionary of the page being partitioned, so its rows are reserved at their flattened size
+            assertThat(memoryContext.getBytes() - serializerBytes)
+                    .as("%s rows of %s", type, firstBlock.getClass().getSimpleName())
+                    .isGreaterThanOrEqualTo(4 * 10_000);
+            // the third page goes entirely to partition 0, and partition 1 still shares its dictionary
+            partitioner.partitionPage(thirdPage, operatorContext);
+            assertThat(outputBuffer.getEnqueued()).isEmpty();
+        }
+        assertThat(memoryContext.getBytes()).isZero();
+        assertThat(readChannel(outputBuffer.getEnqueuedDeserialized(0), 1, type)).containsExactlyElementsOf(readChannel(Stream.of(firstPage, thirdPage), 1, type));
+        assertThat(readChannel(outputBuffer.getEnqueuedDeserialized(1), 1, type)).containsExactlyElementsOf(readChannel(Stream.of(secondPage), 1, type));
+        List<Slice> enqueued = outputBuffer.getEnqueued(1);
+        assertThat(enqueued).hasSize(1);
+        assertThat(enqueued.getFirst().length())
+                .as("partition 1 keeps the dictionary encoding")
+                .isLessThan(4 * 10_000);
+    }
+
+    @Test
+    public void testPartitionFilledByFlatteningIsEnqueued()
+    {
+        TestOutputBuffer outputBuffer = new TestOutputBuffer();
+        OperatorContext operatorContext = operatorContext();
+        int positionCount = 8192;
+        // with flat BIGINT rows of 73,728 bytes and VARCHAR rows flattening to 950,272 bytes, partition 0 fills a 1 MiB page
+        // when its BOOLEAN rows stay 32,768 bytes of ids, but not when they would flatten to 16,384 bytes
+        Block firstDictionary = createStringsBlock("a".repeat(111), "b".repeat(111));
+        Block secondDictionary = createStringsBlock("c".repeat(111), "d".repeat(111));
+        Block booleanDictionary = createBooleansBlock(true, false);
+        int[] ids = IntStream.range(0, positionCount).map(position -> position % 2).toArray();
+        Page firstPage = new Page(
+                createLongsBlock(nCopies(positionCount, 0L)),
+                DictionaryBlock.create(positionCount, firstDictionary, ids),
+                DictionaryBlock.create(positionCount, booleanDictionary, ids));
+        Page secondPage = new Page(
+                createLongsBlock(nCopies(positionCount, 1L)),
+                DictionaryBlock.create(positionCount, secondDictionary, ids),
+                DictionaryBlock.create(positionCount, booleanDictionary, ids));
+
+        try (PagePartitioner partitioner = pagePartitioner(outputBuffer, BIGINT, VARCHAR, BOOLEAN).build()) {
+            // the first page goes entirely to partition 0 and the second entirely to partition 1
+            partitioner.partitionPage(firstPage, operatorContext);
+            assertThat(outputBuffer.getEnqueued()).isEmpty();
+            // flattening the VARCHAR rows while keeping the BOOLEAN ids would fill partition 0, so it is flushed with both dictionaries
+            partitioner.partitionPage(secondPage, operatorContext);
+            List<Slice> enqueued = outputBuffer.getEnqueued(0);
+            assertThat(enqueued).hasSize(1);
+            assertThat(enqueued.getFirst().length())
+                    .as("partition 0 keeps the dictionary encoding")
+                    .isLessThan(positionCount * 111);
+            assertThat(outputBuffer.getEnqueued(1)).isEmpty();
         }
     }
 
