@@ -275,6 +275,22 @@ public class TestMemoryContexts
         assertThat(reports).containsExactly(granule, 0L);
     }
 
+    @Test
+    public void testCoarseGrainRefusedReport()
+    {
+        long granule = DataSize.of(1, MEGABYTE).toBytes();
+        LocalMemoryContext delegate = newAggregatedMemoryContext(bytes -> {
+            if (bytes > granule) {
+                throw new IllegalStateException("limit exceeded");
+            }
+        }).newLocalMemoryContext("test");
+        CoarseGrainLocalMemoryContext coarseGrainContext = new CoarseGrainLocalMemoryContext(delegate, granule);
+        coarseGrainContext.setBytes(granule);
+        assertThatThrownBy(() -> coarseGrainContext.setBytes(granule + 1)).hasMessage("limit exceeded");
+        assertThat(coarseGrainContext.getBytes()).isEqualTo(granule);
+        assertThat(coarseGrainContext.getExactBytes()).isEqualTo(granule);
+    }
+
     private static class TestMemoryReservationHandler
             implements MemoryReservationHandler
     {
