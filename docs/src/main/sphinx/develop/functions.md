@@ -292,6 +292,41 @@ same `@ScalarFunction` or `@ScalarOperator` annotation as the scalar overloads
 to associate them. A function cannot mix direct columnar methods and a
 columnar specializer for the same SQL signature.
 
+Similarly, `@BlockPosition` overloads in a function-set class pair with their
+matching plain scalar overload by function identity and specialized signature,
+inheriting the plain overload's header attributes (`@Description`, aliases,
+`hidden`, `deterministic`, `neverFails`, `@FunctionPreimage`, and
+`@Deprecated`). Each `@BlockPosition` parameter must declare
+`nativeContainerType` equal to the unwrapped Java container type of the plain
+overload's parameter (for example, `long.class` for a `@SqlNullable Long`
+parameter) and be followed by an `@BlockIndex int` parameter:
+
+```java
+@ScalarFunction("example")
+@LiteralParameters("x")
+@SqlType(StandardTypes.BIGINT)
+public static long example(@SqlType("varchar(x)") Slice value)
+{
+    return value.length();
+}
+
+@ScalarFunction("example")
+@LiteralParameters("x")
+@SqlType(StandardTypes.BIGINT)
+public static long example(
+        @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock block,
+        @BlockIndex int position)
+{
+    return block.getSliceLength(position);
+}
+```
+
+For generic `@TypeParameter` arguments, `@BlockPosition` parameters do not infer
+the type parameter's Java specialization from `nativeContainerType`, so a
+specialized overload requires a specialized return type, another plain `T`
+argument, or an explicit `@TypeParameterSpecialization` to pair with the plain
+overload.
+
 ## Another scalar function example
 
 The `lowercaser` function takes a single `VARCHAR` argument and returns a
