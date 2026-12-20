@@ -17,7 +17,10 @@ import io.trino.metadata.TestingFunctionResolution;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
+import java.util.List;
+import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.block.BlockAssertions.createBooleansBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.aggregation.AggregationTestUtils.assertAggregation;
@@ -117,5 +120,23 @@ public class TestListagg
                 createBooleansBlock(Collections.nCopies(2, true)),
                 createStringsBlock(Collections.nCopies(2, "...")),
                 createBooleansBlock(Collections.nCopies(2, true)));
+    }
+
+    @Test
+    public void testMultipleOf1024Values()
+    {
+        // values are buffered in groups of 1024, and assertAggregation splits the input into two pages,
+        // so both the single state and each serialized partial state end with a full group
+        List<String> values = IntStream.range(0, 2048).mapToObj(String::valueOf).collect(toImmutableList());
+        assertAggregation(
+                FUNCTION_RESOLUTION,
+                "listagg",
+                fromTypes(VARCHAR, VARCHAR, BOOLEAN, VARCHAR, BOOLEAN),
+                String.join(",", values),
+                createStringsBlock(values),
+                createStringsBlock(Collections.nCopies(values.size(), ",")),
+                createBooleansBlock(Collections.nCopies(values.size(), true)),
+                createStringsBlock(Collections.nCopies(values.size(), "...")),
+                createBooleansBlock(Collections.nCopies(values.size(), true)));
     }
 }

@@ -42,6 +42,7 @@ import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
@@ -55,7 +56,7 @@ public abstract class AbstractListaggAggregationState
 
     private static final int RECORDS_PER_GROUP_SHIFT = 10;
     protected static final int RECORDS_PER_GROUP = 1 << RECORDS_PER_GROUP_SHIFT;
-    protected static final int RECORDS_PER_GROUP_MASK = RECORDS_PER_GROUP - 1;
+    private static final int RECORDS_PER_GROUP_MASK = RECORDS_PER_GROUP - 1;
 
     private boolean initialized;
     private Slice separator;
@@ -126,6 +127,12 @@ public abstract class AbstractListaggAggregationState
     protected final long size()
     {
         return size;
+    }
+
+    protected final int openRecordGroupSize()
+    {
+        // a full group stays open until the next value is added, so the count cannot come from masking the size
+        return toIntExact(size - ((long) closedRecordGroups.size() * RECORDS_PER_GROUP));
     }
 
     @Override
@@ -200,7 +207,7 @@ public abstract class AbstractListaggAggregationState
                         recordOffset += recordSize;
                     }
                 }
-                int recordsInOpenGroup = ((int) size) & RECORDS_PER_GROUP_MASK;
+                int recordsInOpenGroup = openRecordGroupSize();
                 int recordOffset = 0;
                 for (int recordIndex = 0; recordIndex < recordsInOpenGroup; recordIndex++) {
                     writeValue(openRecordGroup, recordOffset, valueBuilder);
