@@ -35,6 +35,7 @@ import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
+import io.trino.spi.type.VarcharType;
 import io.trino.sql.InterpretedFunctionInvoker;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.analyzer.Analysis;
@@ -172,7 +173,6 @@ import static io.trino.spi.type.TimeWithTimeZoneType.createTimeWithTimeZoneType;
 import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
-import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.analyzer.ExpressionAnalyzer.JSON_NO_PARAMETERS_ROW_TYPE;
 import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
@@ -1201,12 +1201,11 @@ public class TranslationMap
     private io.trino.sql.ir.Expression translate(AtLocal node)
     {
         String zoneId = session.getTimeZoneKey().getId();
-        Type timeZoneType = createVarcharType(zoneId.length());
         return atTimeZone(
                 analysis.getType(node.getValue()),
                 translateExpression(node.getValue()),
-                timeZoneType,
-                new Constant(timeZoneType, utf8Slice(zoneId)));
+                VARCHAR,
+                new Constant(VARCHAR, utf8Slice(zoneId)));
     }
 
     private io.trino.sql.ir.Expression atTimeZone(Type valueType, io.trino.sql.ir.Expression value, Type timeZoneType, io.trino.sql.ir.Expression timeZone)
@@ -1220,6 +1219,10 @@ public class TranslationMap
                     intervalType.getFractionalPrecision());
             timeZone = cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), timeZone, offsetType);
             timeZoneType = offsetType;
+        }
+        else if (timeZoneType instanceof VarcharType && !timeZoneType.equals(VARCHAR)) {
+            timeZone = cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), timeZone, VARCHAR);
+            timeZoneType = VARCHAR;
         }
 
         return switch (valueType) {

@@ -38,13 +38,17 @@ import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.operator.scalar.TryFunction.TRY_FUNCTION_NAME;
+import static io.trino.operator.scalar.timetz.AtTimeZone.AT_TIMEZONE_FUNCTION_NAME;
 import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
+import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.TimeType.TIME_MILLIS;
 import static io.trino.spi.type.TimeWithTimeZoneType.TIME_TZ_MILLIS;
 import static io.trino.spi.type.TimeWithTimeZoneType.TIME_TZ_PICOS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_PICOS;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
@@ -264,6 +268,61 @@ public class TestRemoveRedundantTry
                     ImmutableMap.of()))
                     .isEmpty();
         }
+    }
+
+    @Test
+    void testPartiallyEvaluatedTimeZoneFunctionsUnwrapTry()
+    {
+        IrExpressionOptimizer fullOptimizer = IrExpressionOptimizer.newOptimizer(PLANNER_CONTEXT);
+
+        // at_timezone and $at_timezone refine neverFails = true -> TRY(...) is unwrapped
+        assertUnwrappedNeverFails(
+                fullOptimizer,
+                call("at_timezone", new Reference(TIMESTAMP_TZ_MILLIS, "ts"), new Constant(VARCHAR, utf8Slice("America/Los_Angeles"))),
+                "at_timezone",
+                1);
+        assertUnwrappedNeverFails(
+                fullOptimizer,
+                call("at_timezone", new Reference(TIMESTAMP_TZ_PICOS, "ts12"), new Constant(VARCHAR, utf8Slice("America/Los_Angeles"))),
+                "at_timezone",
+                1);
+        assertUnwrappedNeverFails(
+                fullOptimizer,
+                call(AT_TIMEZONE_FUNCTION_NAME, new Reference(TIME_TZ_MILLIS, "t"), new Constant(VARCHAR, utf8Slice("America/Los_Angeles"))),
+                AT_TIMEZONE_FUNCTION_NAME,
+                1);
+        assertUnwrappedNeverFails(
+                fullOptimizer,
+                call(AT_TIMEZONE_FUNCTION_NAME, new Reference(TIME_TZ_PICOS, "t12"), new Constant(VARCHAR, utf8Slice("America/Los_Angeles"))),
+                AT_TIMEZONE_FUNCTION_NAME,
+                1);
+
+        // with_timezone and from_unixtime can still fail on out-of-range inputs -> TRY(...) stays wrapped,
+        // while the inner call is still partially evaluated
+        assertTryPreservedWithPartiallyEvaluatedBody(
+                fullOptimizer,
+                call("with_timezone", new Reference(TIMESTAMP_MILLIS, "ts"), new Constant(VARCHAR, utf8Slice("America/Los_Angeles"))),
+                "with_timezone",
+                1);
+        assertTryPreservedWithPartiallyEvaluatedBody(
+                fullOptimizer,
+                call("from_unixtime", new Reference(DOUBLE, "u"), new Constant(VARCHAR, utf8Slice("America/Los_Angeles"))),
+                "from_unixtime",
+                1);
+        assertTryPreservedWithPartiallyEvaluatedBody(
+                fullOptimizer,
+                call("from_unixtime", new Reference(DOUBLE, "u"), new Constant(BIGINT, 2L), new Constant(BIGINT, 0L)),
+                "from_unixtime",
+                1,
+                2);
+
+        // invalid zone cannot be partially evaluated, so TRY(...) stays unchanged
+        assertThat(fullOptimizer.process(
+                tryExpression(call("at_timezone", new Reference(TIMESTAMP_TZ_MILLIS, "ts"), new Constant(VARCHAR, utf8Slice("Mars/Olympus")))),
+                testSession(),
+                emptySymbolAllocator(),
+                ImmutableMap.of()))
+                .isEmpty();
     }
 
     private static Expression call(String name, Expression... arguments)

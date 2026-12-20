@@ -16,6 +16,7 @@ package io.trino.sql.ir;
 import com.google.common.collect.ImmutableList;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
+import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.ArrayType;
@@ -118,10 +119,16 @@ public final class IrExpressions
     /// argument type check excludes any form that changes precision.
     public static boolean isAtTimeZone(Call call)
     {
-        return call.function().name().equals(builtinFunctionName("at_timezone")) &&
-                call.arguments().size() == 2 &&
-                call.type() instanceof TimestampWithTimeZoneType &&
-                call.arguments().getFirst().type().equals(call.type());
+        BoundSignature originalSignature = call.function().originalSignature();
+        if (!originalSignature.getName().equals(builtinFunctionName("at_timezone")) ||
+                originalSignature.getArity() != 2 ||
+                !(call.type() instanceof TimestampWithTimeZoneType) ||
+                !originalSignature.getArgumentType(0).equals(call.type())) {
+            return false;
+        }
+        return call.function().partialApplication()
+                .map(partial -> !partial.boundArguments().containsKey(0))
+                .orElse(true);
     }
 
     /// Decodes the canonical IR form of a comparison back into its operator and operands, or

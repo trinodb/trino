@@ -72,6 +72,7 @@ import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.Int128Math.rescale;
+import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKeyForOffset;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_DAY;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
@@ -175,12 +176,57 @@ public final class DateTimeFunctions
     }
 
     @ScalarFunction("from_unixtime")
-    @LiteralParameters("x")
+    @PartialEvaluation
+    public static final class ConstantFromUnixTimeOffset
+    {
+        private final TimeZoneKey timeZoneKey;
+
+        public ConstantFromUnixTimeOffset(@ConstantArgument(1) long hoursOffset, @ConstantArgument(2) long minutesOffset)
+        {
+            this.timeZoneKey = getTimeZoneKeyForOffset((hoursOffset * 60) + minutesOffset);
+        }
+
+        @SqlType("timestamp(3) with time zone")
+        public long fromUnixTime(@SqlType(StandardTypes.DOUBLE) double unixTime)
+        {
+            return packFromUnixTime(unixTime, timeZoneKey);
+        }
+    }
+
+    @ScalarFunction("from_unixtime")
     @SqlType("timestamp(3) with time zone")
-    public static long fromUnixTime(@SqlType(StandardTypes.DOUBLE) double unixTime, @SqlType("varchar(x)") Slice zoneId)
+    public static long fromUnixTime(@SqlType(StandardTypes.DOUBLE) double unixTime, @SqlType(StandardTypes.VARCHAR) Slice zoneId)
     {
         try {
-            return packDateTimeWithZone(unixTimeToEpochMillis(unixTime), zoneId.toStringUtf8());
+            return packDateTimeWithZone(unixTimeToEpochMillis(unixTime), getTimeZoneKey(zoneId.toStringUtf8()));
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
+        }
+    }
+
+    @ScalarFunction("from_unixtime")
+    @PartialEvaluation
+    public static final class ConstantFromUnixTimeZone
+    {
+        private final TimeZoneKey timeZoneKey;
+
+        public ConstantFromUnixTimeZone(@ConstantArgument(1) Slice zoneId)
+        {
+            this.timeZoneKey = getTimeZoneKey(zoneId.toStringUtf8());
+        }
+
+        @SqlType("timestamp(3) with time zone")
+        public long fromUnixTime(@SqlType(StandardTypes.DOUBLE) double unixTime)
+        {
+            return packFromUnixTime(unixTime, timeZoneKey);
+        }
+    }
+
+    private static long packFromUnixTime(double unixTime, TimeZoneKey timeZoneKey)
+    {
+        try {
+            return packDateTimeWithZone(unixTimeToEpochMillis(unixTime), timeZoneKey);
         }
         catch (IllegalArgumentException e) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);

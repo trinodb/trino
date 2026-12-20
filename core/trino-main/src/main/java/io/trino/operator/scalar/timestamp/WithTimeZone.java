@@ -15,12 +15,15 @@ package io.trino.operator.scalar.timestamp;
 
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.ConstantArgument;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
+import io.trino.spi.function.PartialEvaluation;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
+import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.TimeZoneKey;
 import io.trino.spi.type.TimeZoneNotSupportedException;
 import org.joda.time.DateTimeZone;
@@ -42,20 +45,84 @@ public final class WithTimeZone
 {
     private WithTimeZone() {}
 
-    @LiteralParameters({"x", "p"})
+    @LiteralParameters("p")
     @SqlType("timestamp(p) with time zone")
-    public static long shortPrecision(@LiteralParameter("p") long precision, @SqlType("timestamp(p)") long timestamp, @SqlType("varchar(x)") Slice zoneId)
+    public static long shortPrecision(@LiteralParameter("p") long precision, @SqlType("timestamp(p)") long timestamp, @SqlType(StandardTypes.VARCHAR) Slice zoneId)
     {
         verify(precision <= 3, "Expected precision <= 3");
 
-        TimeZoneKey toTimeZoneKey;
+        TimeZoneKey toTimeZoneKey = parseTimeZoneKey(zoneId);
+        return toShort(timestamp, toTimeZoneKey, getDateTimeZone(toTimeZoneKey));
+    }
+
+    @LiteralParameters("p")
+    @SqlType("timestamp(p) with time zone")
+    public static LongTimestampWithTimeZone mediumPrecision(@LiteralParameter("p") long precision, @SqlType("timestamp(p)") long timestamp, @SqlType(StandardTypes.VARCHAR) Slice zoneId)
+    {
+        verify(precision > 3 && precision <= 6, "Expected precision in [4, 6]");
+        TimeZoneKey toTimeZoneKey = parseTimeZoneKey(zoneId);
+        return toLong(timestamp, 0, toTimeZoneKey, getDateTimeZone(toTimeZoneKey));
+    }
+
+    @LiteralParameters("p")
+    @SqlType("timestamp(p) with time zone")
+    public static LongTimestampWithTimeZone largePrecision(@LiteralParameter("p") long precision, @SqlType("timestamp(p)") LongTimestamp timestamp, @SqlType(StandardTypes.VARCHAR) Slice zoneId)
+    {
+        verify(precision > 6, "Expected precision > 6");
+
+        TimeZoneKey toTimeZoneKey = parseTimeZoneKey(zoneId);
+        return toLong(timestamp.getEpochMicros(), timestamp.getPicosOfMicro(), toTimeZoneKey, getDateTimeZone(toTimeZoneKey));
+    }
+
+    @PartialEvaluation
+    public static final class ConstantZone
+    {
+        private final TimeZoneKey timeZoneKey;
+        private final DateTimeZone dateTimeZone;
+
+        public ConstantZone(@ConstantArgument(1) Slice zoneId)
+        {
+            this.timeZoneKey = parseTimeZoneKey(zoneId);
+            this.dateTimeZone = getDateTimeZone(timeZoneKey);
+        }
+
+        @LiteralParameters("p")
+        @SqlType("timestamp(p) with time zone")
+        public long shortPrecision(@LiteralParameter("p") long precision, @SqlType("timestamp(p)") long timestamp)
+        {
+            verify(precision <= 3, "Expected precision <= 3");
+            return toShort(timestamp, timeZoneKey, dateTimeZone);
+        }
+
+        @LiteralParameters("p")
+        @SqlType("timestamp(p) with time zone")
+        public LongTimestampWithTimeZone mediumPrecision(@LiteralParameter("p") long precision, @SqlType("timestamp(p)") long timestamp)
+        {
+            verify(precision > 3 && precision <= 6, "Expected precision in [4, 6]");
+            return toLong(timestamp, 0, timeZoneKey, dateTimeZone);
+        }
+
+        @LiteralParameters("p")
+        @SqlType("timestamp(p) with time zone")
+        public LongTimestampWithTimeZone largePrecision(@LiteralParameter("p") long precision, @SqlType("timestamp(p)") LongTimestamp timestamp)
+        {
+            verify(precision > 6, "Expected precision > 6");
+            return toLong(timestamp.getEpochMicros(), timestamp.getPicosOfMicro(), timeZoneKey, dateTimeZone);
+        }
+    }
+
+    private static TimeZoneKey parseTimeZoneKey(Slice zoneId)
+    {
         try {
-            toTimeZoneKey = getTimeZoneKey(zoneId.toStringUtf8());
+            return getTimeZoneKey(zoneId.toStringUtf8());
         }
         catch (TimeZoneNotSupportedException e) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, format("'%s' is not a valid time zone", zoneId.toStringUtf8()));
         }
-        DateTimeZone toDateTimeZone = getDateTimeZone(toTimeZoneKey);
+    }
+
+    private static long toShort(long timestamp, TimeZoneKey toTimeZoneKey, DateTimeZone toDateTimeZone)
+    {
         try {
             return packDateTimeWithZone(localMillisToUtc(toDateTimeZone, scaleEpochMicrosToMillis(timestamp)), toTimeZoneKey);
         }
@@ -64,34 +131,8 @@ public final class WithTimeZone
         }
     }
 
-    @LiteralParameters({"x", "p"})
-    @SqlType("timestamp(p) with time zone")
-    public static LongTimestampWithTimeZone mediumPrecision(@LiteralParameter("p") long precision, @SqlType("timestamp(p)") long timestamp, @SqlType("varchar(x)") Slice zoneId)
+    private static LongTimestampWithTimeZone toLong(long epochMicros, int picosOfMicro, TimeZoneKey toTimeZoneKey, DateTimeZone toDateTimeZone)
     {
-        verify(precision > 3 && precision <= 6, "Expected precision in [4, 6]");
-        return toLong(timestamp, 0, zoneId);
-    }
-
-    @LiteralParameters({"x", "p"})
-    @SqlType("timestamp(p) with time zone")
-    public static LongTimestampWithTimeZone largePrecision(@LiteralParameter("p") long precision, @SqlType("timestamp(p)") LongTimestamp timestamp, @SqlType("varchar(x)") Slice zoneId)
-    {
-        verify(precision > 6, "Expected precision > 6");
-
-        return toLong(timestamp.getEpochMicros(), timestamp.getPicosOfMicro(), zoneId);
-    }
-
-    private static LongTimestampWithTimeZone toLong(long epochMicros, int picosOfMicro, Slice zoneId)
-    {
-        TimeZoneKey toTimeZoneKey;
-        try {
-            toTimeZoneKey = getTimeZoneKey(zoneId.toStringUtf8());
-        }
-        catch (TimeZoneNotSupportedException e) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, format("'%s' is not a valid time zone", zoneId.toStringUtf8()));
-        }
-        DateTimeZone toDateTimeZone = getDateTimeZone(toTimeZoneKey);
-
         long epochMillis = scaleEpochMicrosToMillis(epochMicros);
         epochMillis = localMillisToUtc(toDateTimeZone, epochMillis);
 

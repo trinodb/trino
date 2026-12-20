@@ -15,10 +15,12 @@ package io.trino.sql.planner;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Logical;
@@ -37,6 +39,7 @@ import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.spi.type.TimestampType.createTimestampType;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
@@ -103,24 +106,23 @@ public class TestUnwrapAtTimeZoneInComparison
     public void testInvalidZoneIsNotUnwrapped()
     {
         // an invalid zone string fails the query at runtime; unwrapping would silently swallow the failure
-        ResolvedFunction atTimezone = FUNCTIONS.resolveFunction("at_timezone", fromTypes(TIMESTAMP_TZ_MILLIS, createVarcharType(12)));
+        ResolvedFunction atTimezone = FUNCTIONS.resolveFunction("at_timezone", fromTypes(TIMESTAMP_TZ_MILLIS, VARCHAR));
         testUnwrap(
                 "timestamp(3) with time zone",
                 format("at_timezone(a, 'Mars/Olympus') = %s", LITERAL_MILLIS),
                 comparison(
                         EQUAL,
-                        new Call(atTimezone, ImmutableList.of(A_MILLIS, new Constant(createVarcharType(12), utf8Slice("Mars/Olympus")))),
+                        new Call(atTimezone, ImmutableList.of(A_MILLIS, new Constant(VARCHAR, utf8Slice("Mars/Olympus")))),
                         VALUE_MILLIS));
 
         // an empty zone id throws IllegalArgumentException from getTimeZoneKey rather than
         // TimeZoneNotSupportedException; the rule must bail, not fail planning
-        ResolvedFunction atTimezoneEmptyZone = FUNCTIONS.resolveFunction("at_timezone", fromTypes(TIMESTAMP_TZ_MILLIS, createVarcharType(0)));
         testUnwrap(
                 "timestamp(3) with time zone",
                 format("at_timezone(a, '') = %s", LITERAL_MILLIS),
                 comparison(
                         EQUAL,
-                        new Call(atTimezoneEmptyZone, ImmutableList.of(A_MILLIS, new Constant(createVarcharType(0), utf8Slice("")))),
+                        new Call(atTimezone, ImmutableList.of(A_MILLIS, new Constant(VARCHAR, utf8Slice("")))),
                         VALUE_MILLIS));
     }
 
@@ -128,13 +130,14 @@ public class TestUnwrapAtTimeZoneInComparison
     public void testWithTimezoneIsNotUnwrapped()
     {
         // with_timezone reinterprets the wall time, changing the instant; it must never be unwrapped
-        ResolvedFunction withTimezone = FUNCTIONS.resolveFunction("with_timezone", fromTypes(createTimestampType(3), createVarcharType(3)));
+        ResolvedFunction withTimezone = FUNCTIONS.resolveFunction("with_timezone", fromTypes(createTimestampType(3), VARCHAR))
+                .withPartialEvaluation(ImmutableMap.of(1, new io.trino.spi.expression.Constant(utf8Slice("UTC"), VARCHAR)), ImmutableSet.of(), false);
         testUnwrap(
                 "timestamp(3)",
                 format("with_timezone(a, 'UTC') = %s", LITERAL_MILLIS),
                 comparison(
                         EQUAL,
-                        new Call(withTimezone, ImmutableList.of(new Reference(createTimestampType(3), "a"), new Constant(createVarcharType(3), utf8Slice("UTC")))),
+                        new Call(withTimezone, ImmutableList.of(new Reference(createTimestampType(3), "a"))),
                         VALUE_MILLIS));
     }
 
@@ -142,7 +145,7 @@ public class TestUnwrapAtTimeZoneInComparison
     public void testNonConstantZoneIsNotUnwrapped()
     {
         // a null zone makes the comparison null (row filtered); a bare comparison could wrongly match
-        ResolvedFunction atTimezone = FUNCTIONS.resolveFunction("at_timezone", fromTypes(TIMESTAMP_TZ_MILLIS, createVarcharType(30)));
+        ResolvedFunction atTimezone = FUNCTIONS.resolveFunction("at_timezone", fromTypes(TIMESTAMP_TZ_MILLIS, VARCHAR));
         assertPlan(
                 format("SELECT * FROM (VALUES (CAST(NULL AS timestamp(3) with time zone), CAST(NULL AS varchar(30)))) t(a, z) WHERE at_timezone(a, z) = %s OR rand() = 42", LITERAL_MILLIS),
                 getPlanTester().getDefaultSession(),
@@ -151,7 +154,7 @@ public class TestUnwrapAtTimeZoneInComparison
                                 new Logical(OR, ImmutableList.of(
                                         comparison(
                                                 EQUAL,
-                                                new Call(atTimezone, ImmutableList.of(A_MILLIS, new Reference(createVarcharType(30), "z"))),
+                                                new Call(atTimezone, ImmutableList.of(A_MILLIS, new Cast(new Reference(createVarcharType(30), "z"), VARCHAR))),
                                                 VALUE_MILLIS),
                                         antiOptimization())),
                                 values("a", "z"))));
