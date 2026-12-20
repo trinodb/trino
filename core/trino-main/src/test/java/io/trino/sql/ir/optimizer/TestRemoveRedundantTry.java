@@ -50,6 +50,7 @@ import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 import static io.trino.testing.TestingSession.testSession;
+import static io.trino.type.IpAddressType.IPADDRESS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestRemoveRedundantTry
@@ -216,6 +217,26 @@ public class TestRemoveRedundantTry
         // invalid constant cannot be partially evaluated, so TRY(...) stays unchanged
         assertThat(fullOptimizer.process(
                 tryExpression(call("date_trunc", new Constant(VARCHAR, utf8Slice("bogus")), new Reference(DATE, "d"))),
+                testSession(),
+                emptySymbolAllocator(),
+                ImmutableMap.of()))
+                .isEmpty();
+    }
+
+    @Test
+    void testPartiallyEvaluatedIpAddressContainsUnwrapsTry()
+    {
+        IrExpressionOptimizer fullOptimizer = IrExpressionOptimizer.newOptimizer(PLANNER_CONTEXT);
+
+        assertUnwrappedNeverFails(
+                fullOptimizer,
+                call("contains", new Constant(VARCHAR, utf8Slice("10.0.0.0/8")), new Reference(IPADDRESS, "addr")),
+                "contains",
+                0);
+
+        // invalid CIDR cannot be partially evaluated, so TRY(...) must be preserved
+        assertThat(fullOptimizer.process(
+                tryExpression(call("contains", new Constant(VARCHAR, utf8Slice("invalid")), new Reference(IPADDRESS, "addr"))),
                 testSession(),
                 emptySymbolAllocator(),
                 ImmutableMap.of()))
