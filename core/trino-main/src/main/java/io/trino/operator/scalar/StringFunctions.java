@@ -275,7 +275,7 @@ public final class StringFunctions
     @SqlType(StandardTypes.BIGINT)
     public static long stringPosition(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice substring)
     {
-        return stringPosition(string, substring, 1);
+        return stringPosition(string, 0, string.length(), substring, 1);
     }
 
     @Description("Returns index of n-th occurrence of a substring (or 0 if not found)")
@@ -284,53 +284,60 @@ public final class StringFunctions
     @SqlType(StandardTypes.BIGINT)
     public static long stringPosition(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice substring, @SqlType(StandardTypes.BIGINT) long instance)
     {
+        return stringPosition(string, 0, string.length(), substring, instance);
+    }
+
+    private static long stringPosition(Slice string, int stringOffset, int stringLength, Slice substring, long instance)
+    {
+        if (instance == 0) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "'instance' must be a positive or negative number.");
+        }
+        int substringLength = substring.length();
+        if (substringLength == 0) {
+            return 1;
+        }
+        if (substringLength > stringLength) {
+            return 0;
+        }
+
         if (instance < 0) {
             // Negate, clamping Long.MIN_VALUE, whose negation overflows. No string has Long.MAX_VALUE
             // occurrences of a substring, so the clamp does not change the result.
             long instanceFromEnd = -max(instance, -Long.MAX_VALUE);
-            return stringPositionFromEnd(string, substring, instanceFromEnd);
+            return stringPositionFromEnd(string, stringOffset, stringLength, substring, instanceFromEnd);
         }
-        return stringPositionFromStart(string, substring, instance);
+        return stringPositionFromStart(string, stringOffset, stringLength, substring, instance);
     }
 
-    private static long stringPositionFromStart(Slice string, Slice substring, long instance)
+    private static long stringPositionFromStart(Slice string, int stringOffset, int stringLength, Slice substring, long instance)
     {
-        if (instance <= 0) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "'instance' must be a positive or negative number.");
-        }
-        if (substring.length() == 0) {
-            return 1;
-        }
-
+        int stringEnd = stringOffset + stringLength;
         int foundInstances = 0;
-        int index = -1;
-        do {
-            // step forwards through string
-            index = string.indexOf(substring, index + 1);
+        int searchStart = stringOffset;
+        while (true) {
+            int index = string.indexOf(substring, searchStart, stringEnd - searchStart);
             if (index < 0) {
                 return 0;
             }
             foundInstances++;
+            if (foundInstances == instance) {
+                return countCodePoints(string, stringOffset, index - stringOffset) + 1;
+            }
+            searchStart = index + 1;
         }
-        while (foundInstances < instance);
-
-        return countCodePoints(string, 0, index) + 1;
     }
 
-    private static long stringPositionFromEnd(Slice string, Slice substring, long instance)
+    private static long stringPositionFromEnd(Slice string, int stringOffset, int stringLength, Slice substring, long instance)
     {
-        if (instance <= 0) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "'instance' must be a positive or negative number.");
-        }
-        if (substring.length() == 0) {
-            return 1;
-        }
-
+        // Slice.lastIndexOf has no range-bounded overload; bound the row slice to keep word-at-a-time search without scanning past the row
+        Slice searchSlice = stringOffset == 0 && stringLength == string.length()
+                ? string
+                : string.slice(stringOffset, stringLength);
         int foundInstances = 0;
-        int index = string.length();
+        int index = stringLength;
         do {
             // step backwards through string
-            index = string.lastIndexOf(substring, index - 1);
+            index = searchSlice.lastIndexOf(substring, index - 1);
             if (index < 0) {
                 return 0;
             }
@@ -338,7 +345,7 @@ public final class StringFunctions
         }
         while (foundInstances < instance);
 
-        return countCodePoints(string, 0, index + 1);
+        return countCodePoints(searchSlice, 0, index) + 1;
     }
 
     @ColumnarScalar
@@ -1294,10 +1301,13 @@ public final class StringFunctions
     @SqlType(StandardTypes.BOOLEAN)
     public static boolean startsWith(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice prefix)
     {
-        if (source.length() < prefix.length()) {
-            return false;
-        }
-        return source.compareTo(0, prefix.length(), prefix, 0, prefix.length()) == 0;
+        return startsWith(source, 0, source.length(), prefix);
+    }
+
+    private static boolean startsWith(Slice source, int sourceOffset, int sourceLength, Slice prefix)
+    {
+        int prefixLength = prefix.length();
+        return sourceLength >= prefixLength && source.equals(sourceOffset, prefixLength, prefix, 0, prefixLength);
     }
 
     @Description("Determine whether source ends with suffix or not")
@@ -1306,10 +1316,13 @@ public final class StringFunctions
     @SqlType(StandardTypes.BOOLEAN)
     public static boolean endsWith(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice suffix)
     {
-        if (source.length() < suffix.length()) {
-            return false;
-        }
-        return source.compareTo(source.length() - suffix.length(), suffix.length(), suffix, 0, suffix.length()) == 0;
+        return endsWith(source, 0, source.length(), suffix);
+    }
+
+    private static boolean endsWith(Slice source, int sourceOffset, int sourceLength, Slice suffix)
+    {
+        int suffixLength = suffix.length();
+        return sourceLength >= suffixLength && source.equals(sourceOffset + sourceLength - suffixLength, suffixLength, suffix, 0, suffixLength);
     }
 
     @ColumnarScalar
