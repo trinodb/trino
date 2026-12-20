@@ -57,7 +57,7 @@ import static java.lang.Math.toIntExact;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @SequentialMethods
-abstract class AbstractTestIcebergRestCatalogVendedCredentialsRefresh
+public abstract class AbstractTestIcebergRestCatalogVendedCredentialsRefresh
         extends AbstractTestQueryFramework
 {
     private static final List<TpchTable<?>> REQUIRED_TPCH_TABLES = ImmutableList.of(REGION);
