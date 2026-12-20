@@ -34,6 +34,7 @@ import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -201,6 +202,33 @@ public class TestListaggAggregationFunction
         assertThat(getOutputStateOnlyValue(state, 19)).isEqualTo("a###b###c###dd###e###...(7)");
         assertThat(getOutputStateOnlyValue(state, 20)).isEqualTo("a###b###c###dd###e###...(7)");
         assertThat(getOutputStateOnlyValue(state, 21)).isEqualTo("a###b###c###dd###e###...(7)");
+    }
+
+    @Test
+    public void testCopyIsIndependent()
+    {
+        String value = "x".repeat(128);
+        ValueBlock valueBlock = createStringsBlock(value);
+        int maxOutputLength = 16 * 1024;
+
+        // an ordered window copies its empty initial state and replays the frame into the copy
+        var empty = createListaggAggregationState(",", true, "...", false, List.of());
+        long emptySize = empty.getEstimatedSize();
+        var emptyCopy = (SingleListaggAggregationState) empty.copy();
+        emptyCopy.add(valueBlock, 0);
+        assertThat(empty.getEstimatedSize()).isEqualTo(emptySize);
+
+        var original = createListaggAggregationState(",", true, "...", false, List.of(value));
+        long originalSize = original.getEstimatedSize();
+        var copy = (SingleListaggAggregationState) original.copy();
+        // 100 values of 128 bytes overflow the first storage chunk, which is sized for 32 values
+        for (int i = 0; i < 100; i++) {
+            copy.add(valueBlock, 0);
+        }
+
+        assertThat(original.getEstimatedSize()).isEqualTo(originalSize);
+        assertThat(getOutputStateOnlyValue(original, maxOutputLength)).isEqualTo(value);
+        assertThat(getOutputStateOnlyValue(copy, maxOutputLength)).isEqualTo(String.join(",", nCopies(101, value)));
     }
 
     @Test
