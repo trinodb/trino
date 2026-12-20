@@ -103,9 +103,10 @@ public abstract class AbstractListaggAggregationState
 
         this.recordSize = state.recordSize;
 
-        this.variableWidthData = state.variableWidthData;
+        this.variableWidthData = new VariableWidthData(state.variableWidthData);
         this.capacity = state.capacity;
         this.size = state.size;
+        // only single states are copied, and they never change a closed group
         this.closedRecordGroups.addAll(state.closedRecordGroups);
         // the last open record group must be cloned because it is still being written to
         if (state.openRecordGroup != null) {
