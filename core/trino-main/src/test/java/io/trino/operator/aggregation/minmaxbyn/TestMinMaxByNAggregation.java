@@ -18,7 +18,10 @@ import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.aggregation.TestingAggregationFunction;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.VariantBlockBuilder;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.variant.Variant;
 import io.trino.sql.analyzer.TypeDescriptorProvider;
 import org.junit.jupiter.api.Test;
 
@@ -37,6 +40,7 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -579,6 +583,38 @@ public class TestMinMaxByNAggregation
                 createStringsBlock("z", "a", "x", "b"),
                 createArrayBigintBlock(ImmutableList.of(ImmutableList.of(1L, 2L), ImmutableList.of(2L, 3L), ImmutableList.of(0L, 3L), ImmutableList.of(0L, 2L))),
                 createRepeatedValuesBlock(3L, 4));
+    }
+
+    @Test
+    public void testMinMaxVariantWithNulls()
+    {
+        Variant first = Variant.ofInt(1);
+        Variant second = Variant.ofString("two");
+        VariantBlockBuilder valuesBuilder = new VariantBlockBuilder(null, 4);
+        valuesBuilder.writeEntry(first);
+        valuesBuilder.appendNull();
+        valuesBuilder.writeEntry(second);
+        valuesBuilder.appendNull();
+        Block variantBlock = valuesBuilder.build();
+
+        List<TypeDescriptorProvider> parameterTypes = fromTypes(VARIANT, BIGINT, BIGINT);
+        assertAggregation(
+                FUNCTION_RESOLUTION,
+                "max_by",
+                parameterTypes,
+                Arrays.asList(null, second),
+                variantBlock,
+                createLongsBlock(1L, 4L, 3L, 2L),
+                createRepeatedValuesBlock(2L, 4));
+
+        assertAggregation(
+                FUNCTION_RESOLUTION,
+                "min_by",
+                parameterTypes,
+                Arrays.asList(first, null),
+                variantBlock,
+                createLongsBlock(1L, 4L, 3L, 2L),
+                createRepeatedValuesBlock(2L, 4));
     }
 
     @Test

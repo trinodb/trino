@@ -239,6 +239,19 @@ public final class VariantUtils
         return VariantEquality.equals(leftMetadata, leftSlice, leftOffset, rightMetadata, rightSlice, rightOffset);
     }
 
+    public static boolean equals(
+            Metadata leftMetadata,
+            Slice leftSlice,
+            int leftOffset,
+            int leftLength,
+            Metadata rightMetadata,
+            Slice rightSlice,
+            int rightOffset,
+            int rightLength)
+    {
+        return VariantEquality.equals(leftMetadata, leftSlice, leftOffset, leftLength, rightMetadata, rightSlice, rightOffset, rightLength);
+    }
+
     static boolean isExactNumeric(PrimitiveType primitiveType)
     {
         return switch (primitiveType) {
@@ -442,6 +455,11 @@ public final class VariantUtils
     public static long hashCode(Metadata metadata, Slice slice, int offset)
     {
         return VariantHashing.hashCode(metadata, slice, offset);
+    }
+
+    public static long hashCode(Metadata metadata, Slice slice, int offset, int length)
+    {
+        return VariantHashing.hashCode(metadata, slice, offset, length);
     }
 
     static void checkArgument(boolean test, String message)

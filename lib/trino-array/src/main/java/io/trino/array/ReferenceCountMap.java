@@ -17,6 +17,8 @@ import io.airlift.slice.SizeOf;
 import io.airlift.slice.Slice;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.MapHashTables;
+import io.trino.spi.block.VariantBlock;
+import io.trino.spi.block.VariantMetadataCache;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 
 import static io.airlift.slice.SizeOf.instanceSize;
@@ -92,6 +94,11 @@ public final class ReferenceCountMap
         if (key == null) {
             extraIdentity = 0;
         }
+        else if (key instanceof VariantBlock variantBlock) {
+            // VariantBlock's retained size grows lazily as its VariantMetadataCache populates,
+            // so use a stable extra identity to keep increment and decrement keys consistent.
+            extraIdentity = variantBlock.getPositionCount();
+        }
         else if (key instanceof Block block) {
             extraIdentity = (int) block.getRetainedSizeInBytes();
         }
@@ -103,6 +110,11 @@ public final class ReferenceCountMap
         }
         else if (key instanceof MapHashTables mapHashTables) {
             extraIdentity = (int) mapHashTables.getRetainedSizeInBytes();
+        }
+        else if (key instanceof VariantMetadataCache) {
+            // VariantMetadataCache grows lazily as metadata entries are parsed, so use a
+            // stable extra identity to keep increment and decrement keys consistent.
+            extraIdentity = 0;
         }
         else {
             throw new IllegalArgumentException(format("Unsupported type for %s", key));

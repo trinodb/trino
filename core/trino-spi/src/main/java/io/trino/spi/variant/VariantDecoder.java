@@ -95,52 +95,162 @@ public final class VariantDecoder
 
     public static int valueSize(Slice data, int offset)
     {
+        return valueSize(data, offset, data.length() - offset);
+    }
+
+    /// Returns the encoded byte length of the variant value at {@code offset}, validating that the
+    /// value's header and payload fit within {@code length} bytes.
+    ///
+    /// @throws IndexOutOfBoundsException if the encoded value extends past {@code offset + length}
+    /// @throws IllegalStateException if a container has a negative element or field count
+    public static int valueSize(Slice data, int offset, int length)
+    {
+        checkFromIndexSize(offset, length, data.length());
+        checkFromIndexSize(0, 1, length);
+        int endOffset = offset + length;
         byte header = data.getByte(offset);
-        return switch (Header.getBasicType(header)) {
+        int size = switch (Header.getBasicType(header)) {
             case PRIMITIVE -> switch (getPrimitiveType(header)) {
                 case NULL -> ENCODED_NULL_SIZE;
                 case BOOLEAN_TRUE, BOOLEAN_FALSE -> ENCODED_BOOLEAN_SIZE;
-                case INT8 -> ENCODED_BYTE_SIZE;
-                case INT16 -> ENCODED_SHORT_SIZE;
-                case INT32 -> ENCODED_INT_SIZE;
-                case INT64 -> ENCODED_LONG_SIZE;
-                case DOUBLE -> ENCODED_DOUBLE_SIZE;
-                case DECIMAL4 -> ENCODED_DECIMAL4_SIZE;
-                case DECIMAL8 -> ENCODED_DECIMAL8_SIZE;
-                case DECIMAL16 -> ENCODED_DECIMAL16_SIZE;
+                case INT8, INT16, INT32, INT64, FLOAT, DOUBLE, DECIMAL4, DECIMAL8, DECIMAL16 -> numericEncodedSize(getPrimitiveType(header));
                 case DATE -> ENCODED_DATE_SIZE;
                 case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS, TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> ENCODED_TIMESTAMP_SIZE;
-                case FLOAT -> ENCODED_FLOAT_SIZE;
-                case BINARY, STRING -> 5 + data.getInt(offset + 1);
+                case BINARY, STRING -> 5 + readLengthPrefixedPayloadLength(data, offset, endOffset);
                 case TIME_NTZ_MICROS -> ENCODED_TIME_SIZE;
                 case UUID -> ENCODED_UUID_SIZE;
             };
             case SHORT_STRING -> 1 + shortStringLength(header);
-            case ARRAY -> arraySize(data, offset, header);
-            case OBJECT -> objectSize(data, offset, header);
+            case ARRAY -> arraySize(data, offset, endOffset, header);
+            case OBJECT -> objectSize(data, offset, endOffset, header);
+        };
+        checkFromIndexSize(0, size, length);
+        return size;
+    }
+
+    static int numericEncodedSize(PrimitiveType primitiveType)
+    {
+        return switch (primitiveType) {
+            case INT8 -> ENCODED_BYTE_SIZE;
+            case INT16 -> ENCODED_SHORT_SIZE;
+            case INT32 -> ENCODED_INT_SIZE;
+            case INT64 -> ENCODED_LONG_SIZE;
+            case FLOAT -> ENCODED_FLOAT_SIZE;
+            case DOUBLE -> ENCODED_DOUBLE_SIZE;
+            case DECIMAL4 -> ENCODED_DECIMAL4_SIZE;
+            case DECIMAL8 -> ENCODED_DECIMAL8_SIZE;
+            case DECIMAL16 -> ENCODED_DECIMAL16_SIZE;
+            default -> throw new VerifyException("Unexpected numeric type: " + primitiveType);
         };
     }
 
-    private static int arraySize(Slice data, int offset, byte header)
+    static int readLengthPrefixedPayloadLength(Slice data, int offset, int endOffset)
+    {
+        checkFromIndexSize(offset, 5, endOffset);
+        int payloadLength = data.getInt(offset + 1);
+        checkFromIndexSize(offset + 5, payloadLength, endOffset);
+        return payloadLength;
+    }
+
+    static int stringDataOffset(int offset, byte header)
+    {
+        return getBasicType(header) == SHORT_STRING ? offset + 1 : offset + 5;
+    }
+
+    static int readStringLength(Slice data, int offset, int endOffset, byte header)
+    {
+        if (getBasicType(header) == SHORT_STRING) {
+            int length = shortStringLength(header);
+            checkFromIndexSize(offset + 1, length, endOffset);
+            return length;
+        }
+        return readLengthPrefixedPayloadLength(data, offset, endOffset);
+    }
+
+    static int checkContainerCount(Slice data, int offset, int endOffset, boolean large, String kind)
+    {
+        int headerPrefix = 1 + (large ? 4 : 1);
+        checkFromIndexSize(offset, headerPrefix, endOffset);
+        int count = large ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
+        if (count < 0) {
+            throw new IllegalStateException("Corrupt " + kind + " count: " + count);
+        }
+        return count;
+    }
+
+    static int checkArrayValuesStart(Slice data, int offset, int endOffset, int headerPrefix, int count, int offsetSize)
+    {
+        int valuesStart = checkArrayHeader(offset, endOffset, headerPrefix, count, offsetSize);
+        checkContainerTotalValuesSize(data, offset + headerPrefix, valuesStart, endOffset, count, offsetSize);
+        return valuesStart;
+    }
+
+    static int checkObjectValuesStart(Slice data, int offset, int endOffset, int headerPrefix, int count, int idSize, int offsetSize)
+    {
+        int valuesStart = checkObjectHeader(offset, endOffset, headerPrefix, count, idSize, offsetSize);
+        checkContainerTotalValuesSize(data, offset + headerPrefix + count * idSize, valuesStart, endOffset, count, offsetSize);
+        return valuesStart;
+    }
+
+    private static int checkArrayHeader(int offset, int endOffset, int headerPrefix, int count, int offsetSize)
+    {
+        long valuesStartLong = (long) offset + headerPrefix + (count + 1L) * offsetSize;
+        if (valuesStartLong > endOffset) {
+            throw new IndexOutOfBoundsException("Array header end %d exceeds value end %d".formatted(valuesStartLong, endOffset));
+        }
+        return (int) valuesStartLong;
+    }
+
+    private static int checkObjectHeader(int offset, int endOffset, int headerPrefix, int count, int idSize, int offsetSize)
+    {
+        long offsetsStartLong = (long) offset + headerPrefix + (long) count * idSize;
+        long valuesStartLong = offsetsStartLong + (count + 1L) * offsetSize;
+        if (valuesStartLong > endOffset) {
+            throw new IndexOutOfBoundsException("Object header end %d exceeds value end %d".formatted(valuesStartLong, endOffset));
+        }
+        return (int) valuesStartLong;
+    }
+
+    private static int checkContainerTotalValuesSize(Slice data, int offsetsStart, int valuesStart, int endOffset, int count, int offsetSize)
+    {
+        int totalValuesSize = readOffset(data, offsetsStart + count * offsetSize, offsetSize);
+        checkFromIndexSize(valuesStart, totalValuesSize, endOffset);
+        return totalValuesSize;
+    }
+
+    static int checkElementOffset(int valuesStart, int relativeOffset, int endOffset, String kind)
+    {
+        if (relativeOffset < 0) {
+            throw new IllegalStateException("Corrupt " + kind + " offset: " + relativeOffset);
+        }
+        int elementStart = valuesStart + relativeOffset;
+        if (elementStart < valuesStart || elementStart > endOffset) {
+            throw new IndexOutOfBoundsException("Corrupt %s offset %d exceeds value end %d".formatted(kind, elementStart, endOffset));
+        }
+        return elementStart;
+    }
+
+    private static int arraySize(Slice data, int offset, int endOffset, byte header)
     {
         boolean large = arrayIsLarge(header);
         int offsetSize = arrayFieldOffsetSize(header);
-        int count = large ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
-        int offsetsStart = offset + 1 + (large ? 4 : 1);
-        int valuesStart = offsetsStart + (count + 1) * offsetSize;
-        return valuesStart - offset + readOffset(data, offsetsStart + count * offsetSize, offsetSize);
+        int headerPrefix = 1 + (large ? 4 : 1);
+        int count = checkContainerCount(data, offset, endOffset, large, "array");
+        int valuesStart = checkArrayHeader(offset, endOffset, headerPrefix, count, offsetSize);
+        int totalValuesSize = checkContainerTotalValuesSize(data, offset + headerPrefix, valuesStart, endOffset, count, offsetSize);
+        return (valuesStart - offset) + totalValuesSize;
     }
 
-    private static int objectSize(Slice data, int offset, byte header)
+    private static int objectSize(Slice data, int offset, int endOffset, byte header)
     {
         boolean large = objectIsLarge(header);
         int offsetSize = objectFieldOffsetSize(header);
         int idSize = objectFieldIdSize(header);
-        int count = large ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
-        int idsStart = offset + 1 + (large ? 4 : 1);
-        int offsetsStart = idsStart + count * idSize;
-        int valuesStart = offsetsStart + (count + 1) * offsetSize;
-        return valuesStart - offset + readOffset(data, offsetsStart + count * offsetSize, offsetSize);
+        int headerPrefix = 1 + (large ? 4 : 1);
+        int count = checkContainerCount(data, offset, endOffset, large, "object field");
+        int valuesStart = checkObjectHeader(offset, endOffset, headerPrefix, count, idSize, offsetSize);
+        int totalValuesSize = checkContainerTotalValuesSize(data, offset + headerPrefix + count * idSize, valuesStart, endOffset, count, offsetSize);
+        return (valuesStart - offset) + totalValuesSize;
     }
 
     public static boolean isNull(Slice data, int offset)
@@ -415,7 +525,11 @@ public final class VariantDecoder
 
         int offsetsStart = offset + 1 + (large ? 4 : 1);
         int valuesStart = offsetsStart + (count + 1) * offsetSize;
-        return valuesStart + readOffset(data, offsetsStart + index * offsetSize, offsetSize);
+        int relativeOffset = readOffset(data, offsetsStart + index * offsetSize, offsetSize);
+        checkState(relativeOffset >= 0, () -> "Corrupt array element offset: " + relativeOffset);
+        int start = valuesStart + relativeOffset;
+        checkState(start >= valuesStart, () -> "Corrupt array element offset: " + relativeOffset);
+        return start;
     }
 
     static Slice getArrayElementSlice(Slice data, int offset, int index)
@@ -600,16 +714,28 @@ public final class VariantDecoder
             return elementStart(index);
         }
 
+        public int elementEndOffset(int index)
+        {
+            checkIndex(index, count);
+            return elementEnd(index);
+        }
+
         int elementStart(int index)
         {
-            int offsetPosition = offsetsStart + index * offsetSize;
-            return valuesStart + readOffset(data, offsetPosition, offsetSize);
+            int relativeOffset = readOffset(data, offsetsStart + index * offsetSize, offsetSize);
+            checkState(relativeOffset >= 0, () -> "Corrupt array element offset: " + relativeOffset);
+            int start = valuesStart + relativeOffset;
+            checkState(start >= valuesStart, () -> "Corrupt array element offset: " + relativeOffset);
+            return start;
         }
 
         int elementEnd(int index)
         {
-            int offsetPosition = offsetsStart + (index + 1) * offsetSize;
-            return valuesStart + readOffset(data, offsetPosition, offsetSize);
+            int relativeOffset = readOffset(data, offsetsStart + (index + 1) * offsetSize, offsetSize);
+            checkState(relativeOffset >= 0, () -> "Corrupt array element end offset: " + relativeOffset);
+            int end = valuesStart + relativeOffset;
+            checkState(end >= valuesStart, () -> "Corrupt array element end offset: " + relativeOffset);
+            return end;
         }
     }
 

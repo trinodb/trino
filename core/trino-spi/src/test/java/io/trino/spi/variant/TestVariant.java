@@ -16,6 +16,7 @@ package io.trino.spi.variant;
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.spi.variant.Header.PrimitiveType;
 import org.apache.iceberg.variants.PhysicalType;
 import org.apache.iceberg.variants.ValueArray;
 import org.apache.iceberg.variants.VariantArray;
@@ -2252,6 +2253,186 @@ class TestVariant
         }
 
         return Variant.from(metadata, data);
+    }
+
+    @Test
+    void testTruncatedAndMalformedBounds()
+    {
+        Metadata singleFieldMetadata = Metadata.of(List.of(utf8Slice("a")));
+        Variant validInt = Variant.ofInt(1);
+        Variant validString = Variant.ofString("abcdef");
+        Variant validBinary = Variant.ofBinary(wrappedBuffer((byte) 1, (byte) 2, (byte) 3));
+        Variant validArray = Variant.ofArray(List.of(Variant.ofInt(1)));
+        Variant validObject = Variant.ofObject(Map.of(utf8Slice("a"), Variant.ofInt(1)));
+        Variant validDate = Variant.ofDate(LocalDate.of(2024, 1, 1));
+        Variant validTime = Variant.ofTimeMicrosNtz(12345L);
+        Variant validTimestamp = Variant.ofTimestampMicrosUtc(Instant.EPOCH);
+        Variant validUuid = Variant.ofUuid(new UUID(1, 2));
+
+        // Each case encodes a malformed value in the first N bytes, followed by trailing page bytes
+        // from a valid sibling row so unchecked reads would silently cross the row boundary.
+
+        record MalformedCase(
+                String name,
+                Metadata metadata,
+                Slice malformedBytes,
+                Variant matchingValid,
+                Class<? extends RuntimeException> expectedException,
+                boolean testValueSize,
+                boolean testSelfEqualityOnly) {}
+
+        // Large array with count = Integer.MAX_VALUE and 2-byte offsets padded to 32,772 bytes:
+        // without (count + 1L), (int) (count + 1) * 2 overflows so the old check returned 32,772 instead of throwing.
+
+        Slice largeArrayOverflowCount = Slices.allocate(32_772);
+        largeArrayOverflowCount.setByte(0, Header.arrayHeader(2, true));
+        largeArrayOverflowCount.setInt(1, Integer.MAX_VALUE);
+
+        // Large object with count = Integer.MAX_VALUE and 2-byte IDs/offsets padded to 65,538 bytes:
+        // without (count + 1L), (int) (count + 1) * 2 overflows so the old check returned 65,538 instead of throwing.
+        Slice largeObjectOverflowCount = Slices.allocate(65_538);
+        largeObjectOverflowCount.setByte(0, Header.objectHeader(2, 2, true));
+        largeObjectOverflowCount.setInt(1, Integer.MAX_VALUE);
+
+        // Large array with negative count
+        Slice largeArrayNegativeCount = Slices.allocate(16);
+        largeArrayNegativeCount.setByte(0, Header.arrayHeader(1, true));
+        largeArrayNegativeCount.setInt(1, -1);
+
+        // Large object with negative count
+        Slice largeObjectNegativeCount = Slices.allocate(16);
+        largeObjectNegativeCount.setByte(0, Header.objectHeader(1, 1, true));
+        largeObjectNegativeCount.setInt(1, -1);
+
+        // Array with 4-byte negative element offset (0x80000000)
+        Slice arrayNegativeElementOffset = Slices.allocate(1 + 1 + 2 * 4 + 2);
+        arrayNegativeElementOffset.setByte(0, Header.arrayHeader(4, false));
+        arrayNegativeElementOffset.setByte(1, 1);
+        arrayNegativeElementOffset.setInt(2, Integer.MIN_VALUE);
+        arrayNegativeElementOffset.setInt(6, 2);
+        arrayNegativeElementOffset.setByte(10, Header.primitiveHeader(PrimitiveType.INT8));
+        arrayNegativeElementOffset.setByte(11, 1);
+
+        // Object with 4-byte negative field offset (0x80000000)
+        Slice objectNegativeFieldOffset = Slices.allocate(1 + 1 + 1 + 2 * 4 + 2);
+        objectNegativeFieldOffset.setByte(0, Header.objectHeader(1, 4, false));
+        objectNegativeFieldOffset.setByte(1, 1);
+        objectNegativeFieldOffset.setByte(2, 0);
+        objectNegativeFieldOffset.setInt(3, Integer.MIN_VALUE);
+        objectNegativeFieldOffset.setInt(7, 2);
+        objectNegativeFieldOffset.setByte(11, Header.primitiveHeader(PrimitiveType.INT8));
+        objectNegativeFieldOffset.setByte(12, 1);
+
+        // Array with element offset exceeding end
+        Slice arrayOutOfBoundsElementOffset = wrappedBuffer(
+                Header.arrayHeader(1, false),
+                (byte) 1,
+                (byte) 50,
+                (byte) 2,
+                Header.primitiveHeader(PrimitiveType.INT8),
+                (byte) 1);
+
+        // Object with field offset exceeding end
+        Slice objectOutOfBoundsFieldOffset = wrappedBuffer(
+                Header.objectHeader(1, 1, false),
+                (byte) 1,
+                (byte) 0,
+                (byte) 50,
+                (byte) 2,
+                Header.primitiveHeader(PrimitiveType.INT8),
+                (byte) 1);
+
+        List<MalformedCase> cases = List.of(
+                new MalformedCase("empty", EMPTY_METADATA, Slices.EMPTY_SLICE, validInt, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("truncated int32", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.INT32), (byte) 1), validInt, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("truncated int64", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.INT64), (byte) 1, (byte) 2), validInt, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("truncated double", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.DOUBLE), (byte) 1), validInt, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("truncated date", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.DATE), (byte) 1), validDate, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("truncated time", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.TIME_NTZ_MICROS), (byte) 1), validTime, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("truncated timestamp", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.TIMESTAMP_UTC_MICROS), (byte) 1), validTimestamp, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("truncated uuid", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.UUID), (byte) 1), validUuid, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("truncated short string", EMPTY_METADATA, wrappedBuffer(Header.shortStringHeader(6), (byte) 'a', (byte) 'b'), validString, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("truncated long string header", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.STRING), (byte) 1), validString, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("truncated long string payload", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.STRING), (byte) 10, (byte) 0, (byte) 0, (byte) 0, (byte) 'a'), validString, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("truncated binary payload", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.BINARY), (byte) 10, (byte) 0, (byte) 0, (byte) 0, (byte) 1), validBinary, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("truncated array header", EMPTY_METADATA, wrappedBuffer(Header.arrayHeader(1, false)), validArray, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("truncated array offsets", EMPTY_METADATA, wrappedBuffer(Header.arrayHeader(1, false), (byte) 1, (byte) 0), validArray, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("truncated array total size", EMPTY_METADATA, wrappedBuffer(Header.arrayHeader(1, false), (byte) 1, (byte) 0, (byte) 10, (byte) 1), validArray, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("overflow array count", EMPTY_METADATA, largeArrayOverflowCount, validArray, IndexOutOfBoundsException.class, true, true),
+                new MalformedCase("negative array count", EMPTY_METADATA, largeArrayNegativeCount, validArray, IllegalStateException.class, true, false),
+                new MalformedCase("negative array element offset", EMPTY_METADATA, arrayNegativeElementOffset, validArray, IllegalStateException.class, false, false),
+                new MalformedCase("out-of-bounds array element offset", EMPTY_METADATA, arrayOutOfBoundsElementOffset, validArray, IndexOutOfBoundsException.class, false, false),
+                new MalformedCase("truncated object header", singleFieldMetadata, wrappedBuffer(Header.objectHeader(1, 1, false)), validObject, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("truncated object offsets", singleFieldMetadata, wrappedBuffer(Header.objectHeader(1, 1, false), (byte) 1, (byte) 0), validObject, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("truncated object total size", singleFieldMetadata, wrappedBuffer(Header.objectHeader(1, 1, false), (byte) 1, (byte) 0, (byte) 0, (byte) 10, (byte) 1), validObject, IndexOutOfBoundsException.class, true, false),
+                new MalformedCase("overflow object count", singleFieldMetadata, largeObjectOverflowCount, validObject, IndexOutOfBoundsException.class, true, true),
+                new MalformedCase("negative object count", singleFieldMetadata, largeObjectNegativeCount, validObject, IllegalStateException.class, true, false),
+                new MalformedCase("negative object field offset", singleFieldMetadata, objectNegativeFieldOffset, validObject, IllegalStateException.class, false, false),
+                new MalformedCase("out-of-bounds object field offset", singleFieldMetadata, objectOutOfBoundsFieldOffset, validObject, IndexOutOfBoundsException.class, false, false));
+
+        Slice padding = Slices.allocate(64);
+        for (MalformedCase testCase : cases) {
+            int rowOffset = 3;
+            int rowLength = testCase.malformedBytes().length();
+            Slice pageSlice = Slices.allocate(rowOffset + rowLength + padding.length());
+            pageSlice.setBytes(rowOffset, testCase.malformedBytes());
+            pageSlice.setBytes(rowOffset + rowLength, padding);
+
+            if (testCase.testValueSize()) {
+                assertThatThrownBy(() -> VariantDecoder.valueSize(pageSlice, rowOffset, rowLength))
+                        .as("valueSize: %s", testCase.name())
+                        .isInstanceOf(testCase.expectedException());
+            }
+
+            assertThatThrownBy(() -> VariantUtils.hashCode(testCase.metadata(), pageSlice, rowOffset, rowLength))
+                    .as("hashCode: %s", testCase.name())
+                    .isInstanceOf(testCase.expectedException());
+
+            if (testCase.testSelfEqualityOnly()) {
+                assertThatThrownBy(() -> VariantUtils.equals(
+                        testCase.metadata(),
+                        pageSlice,
+                        rowOffset,
+                        rowLength,
+                        testCase.metadata(),
+                        pageSlice,
+                        rowOffset,
+                        rowLength))
+                        .as("equals(malformed, malformed): %s", testCase.name())
+                        .isInstanceOf(testCase.expectedException());
+            }
+            else {
+                Variant valid = testCase.matchingValid();
+                assertThatThrownBy(() -> VariantUtils.equals(
+                        testCase.metadata(),
+                        pageSlice,
+                        rowOffset,
+                        rowLength,
+                        valid.metadata(),
+                        valid.data(),
+                        0,
+                        valid.data().length()))
+                        .as("equals(malformed, valid): %s", testCase.name())
+                        .isInstanceOf(testCase.expectedException());
+
+                assertThatThrownBy(() -> VariantUtils.equals(
+                        valid.metadata(),
+                        valid.data(),
+                        0,
+                        valid.data().length(),
+                        testCase.metadata(),
+                        pageSlice,
+                        rowOffset,
+                        rowLength))
+                        .as("equals(valid, malformed): %s", testCase.name())
+                        .isInstanceOf(testCase.expectedException());
+            }
+        }
+
+        // getArrayElementOffset must also reject a negative 4-byte offset
+        assertThatThrownBy(() -> VariantDecoder.getArrayElementOffset(arrayNegativeElementOffset, 0, 0))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Corrupt array element offset");
     }
 
     private record ObjectField(int fieldId, Slice variantValue)

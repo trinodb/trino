@@ -18,7 +18,6 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.BlockBuilderStatus;
 import io.trino.spi.block.PageBuilderStatus;
-import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.block.VariantBlock;
 import io.trino.spi.block.VariantBlockBuilder;
 import io.trino.spi.function.BlockIndex;
@@ -31,6 +30,7 @@ import io.trino.spi.function.ScalarOperator;
 import io.trino.spi.variant.Header;
 import io.trino.spi.variant.Metadata;
 import io.trino.spi.variant.Variant;
+import io.trino.spi.variant.VariantUtils;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
@@ -47,6 +47,7 @@ import static java.lang.Math.abs;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.lang.invoke.MethodHandles.lookup;
+import static java.util.Objects.checkFromIndexSize;
 
 public final class VariantType
         extends AbstractType
@@ -151,20 +152,17 @@ public final class VariantType
     public int getFlatVariableWidthSize(Block block, int position)
     {
         VariantBlock variantBlock = (VariantBlock) block.getUnderlyingValueBlock();
-        int rawPosition = block.getUnderlyingValuePosition(position) + variantBlock.getRawOffset();
-        if (variantBlock.getBasicType(rawPosition).isContainer()) {
-            long length = Integer.BYTES;
-            length += getSliceLength(variantBlock.getRawMetadata(), rawPosition);
-            length += getSliceLength(variantBlock.getRawValues(), rawPosition);
-            return toIntExact(length);
+        int valuePosition = block.getUnderlyingValuePosition(position);
+        int valueLength = variantBlock.getValueLength(valuePosition);
+        if (valueLength == 0) {
+            return 0;
         }
-        return getSliceLength(variantBlock.getRawValues(), rawPosition);
-    }
-
-    private static int getSliceLength(Block nestedBlock, int position)
-    {
-        VariableWidthBlock variableWidthBlock = (VariableWidthBlock) nestedBlock.getUnderlyingValueBlock();
-        return variableWidthBlock.getSliceLength(nestedBlock.getUnderlyingValuePosition(position));
+        Slice valueSlice = variantBlock.getRawValueSlice();
+        int valueOffset = variantBlock.getValueOffset(valuePosition);
+        if (Header.getBasicType(valueSlice.getByte(valueOffset)).isContainer()) {
+            return toIntExact((long) Integer.BYTES + variantBlock.getMetadataLength(valuePosition) + valueLength);
+        }
+        return valueLength;
     }
 
     @Override
@@ -232,7 +230,23 @@ public final class VariantType
             @FlatVariableWidth byte[] variableSizeSlice,
             @FlatVariableOffset int variableSizeOffset)
     {
-        writeFlat(value.metadata().toSlice(), value.data(), fixedSizeSlice, fixedSizeOffset, variableSizeSlice, variableSizeOffset);
+        Slice data = value.data();
+        if (!value.basicType().isContainer()) {
+            writeFlatPrimitive(data, 0, data.length(), fixedSizeSlice, fixedSizeOffset, variableSizeSlice, variableSizeOffset);
+            return;
+        }
+        Slice metadataSlice = value.metadata().toSlice();
+        writeFlatContainer(
+                metadataSlice,
+                0,
+                metadataSlice.length(),
+                data,
+                0,
+                data.length(),
+                fixedSizeSlice,
+                fixedSizeOffset,
+                variableSizeSlice,
+                variableSizeOffset);
     }
 
     @ScalarOperator(READ_VALUE)
@@ -244,43 +258,133 @@ public final class VariantType
             @FlatVariableWidth byte[] variableSizeSlice,
             @FlatVariableOffset int variableSizeOffset)
     {
-        int rawPosition = position + block.getRawOffset();
-        Slice metadataSlice = ((VariableWidthBlock) block.getRawMetadata().getUnderlyingValueBlock())
-                .getSlice(block.getRawMetadata().getUnderlyingValuePosition(rawPosition));
-        Slice data = ((VariableWidthBlock) block.getRawValues().getUnderlyingValueBlock())
-                .getSlice(block.getRawValues().getUnderlyingValuePosition(rawPosition));
-        writeFlat(metadataSlice, data, fixedSizeSlice, fixedSizeOffset, variableSizeSlice, variableSizeOffset);
-    }
-
-    private static void writeFlat(Slice metadataSlice, Slice data, byte[] fixedSizeSlice, int fixedSizeOffset, byte[] variableSizeSlice, int variableSizeOffset)
-    {
-        if (!Header.getBasicType(data.getByte(0)).isContainer()) {
-            int length = data.length();
-            INT_HANDLE.set(fixedSizeSlice, fixedSizeOffset, length);
-            data.getBytes(0, variableSizeSlice, variableSizeOffset, length);
+        Slice valueSlice = block.getRawValueSlice();
+        int valueOffset = block.getValueOffset(position);
+        int valueLength = block.getValueLength(position);
+        checkFromIndexSize(0, 1, valueLength);
+        if (!Header.getBasicType(valueSlice.getByte(valueOffset)).isContainer()) {
+            writeFlatPrimitive(valueSlice, valueOffset, valueLength, fixedSizeSlice, fixedSizeOffset, variableSizeSlice, variableSizeOffset);
             return;
         }
+        writeFlatContainer(
+                block.getRawMetadataSlice(),
+                block.getMetadataOffset(position),
+                block.getMetadataLength(position),
+                valueSlice,
+                valueOffset,
+                valueLength,
+                fixedSizeSlice,
+                fixedSizeOffset,
+                variableSizeSlice,
+                variableSizeOffset);
+    }
 
-        int fixedValue = -(Integer.BYTES + metadataSlice.length() + data.length());
+    private static void writeFlatPrimitive(
+            Slice valueSlice,
+            int valueOffset,
+            int valueLength,
+            byte[] fixedSizeSlice,
+            int fixedSizeOffset,
+            byte[] variableSizeSlice,
+            int variableSizeOffset)
+    {
+        INT_HANDLE.set(fixedSizeSlice, fixedSizeOffset, valueLength);
+        valueSlice.getBytes(valueOffset, variableSizeSlice, variableSizeOffset, valueLength);
+    }
 
+    private static void writeFlatContainer(
+            Slice metadataSlice,
+            int metadataOffset,
+            int metadataLength,
+            Slice valueSlice,
+            int valueOffset,
+            int valueLength,
+            byte[] fixedSizeSlice,
+            int fixedSizeOffset,
+            byte[] variableSizeSlice,
+            int variableSizeOffset)
+    {
         // fixed part is negative total length
-        INT_HANDLE.set(fixedSizeSlice, fixedSizeOffset, fixedValue);
+        INT_HANDLE.set(fixedSizeSlice, fixedSizeOffset, -(Integer.BYTES + metadataLength + valueLength));
 
         // variable part is: metadata length, metadata, data
-        INT_HANDLE.set(variableSizeSlice, variableSizeOffset, metadataSlice.length());
-        metadataSlice.getBytes(0, variableSizeSlice, variableSizeOffset + Integer.BYTES, metadataSlice.length());
-        data.getBytes(0, variableSizeSlice, variableSizeOffset + Integer.BYTES + metadataSlice.length(), data.length());
+        INT_HANDLE.set(variableSizeSlice, variableSizeOffset, metadataLength);
+        metadataSlice.getBytes(metadataOffset, variableSizeSlice, variableSizeOffset + Integer.BYTES, metadataLength);
+        valueSlice.getBytes(valueOffset, variableSizeSlice, variableSizeOffset + Integer.BYTES + metadataLength, valueLength);
     }
 
     @ScalarOperator(EQUAL)
     private static boolean equalOperator(Variant left, Variant right)
     {
-        return left.equals(right);
+        return VariantUtils.equals(left.metadata(), left.data(), 0, left.data().length(), right.metadata(), right.data(), 0, right.data().length());
+    }
+
+    @ScalarOperator(EQUAL)
+    private static boolean equalOperator(
+            @BlockPosition VariantBlock leftBlock,
+            @BlockIndex int leftPosition,
+            @BlockPosition VariantBlock rightBlock,
+            @BlockIndex int rightPosition)
+    {
+        Slice leftSlice = leftBlock.getRawValueSlice();
+        int leftOffset = leftBlock.getValueOffset(leftPosition);
+        int leftLength = leftBlock.getValueLength(leftPosition);
+        Slice rightSlice = rightBlock.getRawValueSlice();
+        int rightOffset = rightBlock.getValueOffset(rightPosition);
+        int rightLength = rightBlock.getValueLength(rightPosition);
+
+        Metadata leftMetadata = EMPTY_METADATA;
+        Metadata rightMetadata = EMPTY_METADATA;
+        if (areMatchingContainers(leftSlice, leftOffset, leftLength, rightSlice, rightOffset, rightLength)) {
+            leftMetadata = leftBlock.getMetadata(leftPosition);
+            rightMetadata = rightBlock.getMetadata(rightPosition);
+        }
+        return VariantUtils.equals(leftMetadata, leftSlice, leftOffset, leftLength, rightMetadata, rightSlice, rightOffset, rightLength);
+    }
+
+    @ScalarOperator(EQUAL)
+    private static boolean equalOperator(@BlockPosition VariantBlock leftBlock, @BlockIndex int leftPosition, Variant right)
+    {
+        Slice leftSlice = leftBlock.getRawValueSlice();
+        int leftOffset = leftBlock.getValueOffset(leftPosition);
+        int leftLength = leftBlock.getValueLength(leftPosition);
+        Slice rightSlice = right.data();
+        int rightLength = rightSlice.length();
+
+        Metadata leftMetadata = areMatchingContainers(leftSlice, leftOffset, leftLength, rightSlice, 0, rightLength)
+                ? leftBlock.getMetadata(leftPosition)
+                : EMPTY_METADATA;
+        return VariantUtils.equals(leftMetadata, leftSlice, leftOffset, leftLength, right.metadata(), rightSlice, 0, rightLength);
+    }
+
+    private static boolean areMatchingContainers(Slice leftSlice, int leftOffset, int leftLength, Slice rightSlice, int rightOffset, int rightLength)
+    {
+        if (leftLength == 0 || rightLength == 0) {
+            return false;
+        }
+        Header.BasicType leftType = Header.getBasicType(leftSlice.getByte(leftOffset));
+        return leftType.isContainer() && leftType == Header.getBasicType(rightSlice.getByte(rightOffset));
+    }
+
+    @ScalarOperator(EQUAL)
+    private static boolean equalOperator(Variant left, @BlockPosition VariantBlock rightBlock, @BlockIndex int rightPosition)
+    {
+        return equalOperator(rightBlock, rightPosition, left);
     }
 
     @ScalarOperator(XX_HASH_64)
     private static long xxHash64Operator(Variant value)
     {
         return value.longHashCode();
+    }
+
+    @ScalarOperator(XX_HASH_64)
+    private static long xxHash64Operator(@BlockPosition VariantBlock block, @BlockIndex int position)
+    {
+        return VariantUtils.hashCode(
+                block.getMetadata(position),
+                block.getRawValueSlice(),
+                block.getValueOffset(position),
+                block.getValueLength(position));
     }
 }
