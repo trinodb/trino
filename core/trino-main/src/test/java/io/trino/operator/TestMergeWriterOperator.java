@@ -157,6 +157,33 @@ public class TestMergeWriterOperator
         assertThat(mergeSinkProvider.sink().isAborted()).isTrue();
     }
 
+    @Test
+    public void testMergeSinkAsyncFinishUpdatesWrittenBytes()
+            throws Exception
+    {
+        CompletableFuture<Collection<Slice>> finishFuture = new CompletableFuture<>();
+        MemoryReportingMergeSinkProvider mergeSinkProvider = new MemoryReportingMergeSinkProvider(false, Optional.of(finishFuture));
+        Operator operator = createMergeWriterOperator(mergeSinkProvider);
+        OperatorContext operatorContext = operator.getOperatorContext();
+
+        operator.addInput(createMergePage(42));
+        mergeSinkProvider.sink().setCompletedBytes(100);
+        operator.finish();
+        assertThat(operator.isBlocked().isDone()).isFalse();
+        assertThat(operator.getOutput()).isNull();
+        assertThat(operatorContext.getPhysicalWrittenDataSize()).isEqualTo(100);
+
+        mergeSinkProvider.sink().setCompletedBytes(350);
+        finishFuture.complete(ImmutableList.of());
+        assertThat(operator.isBlocked().isDone()).isTrue();
+        assertThat(operator.getOutput()).isNotNull();
+        assertThat(operator.isFinished()).isTrue();
+        assertThat(operatorContext.getPhysicalWrittenDataSize()).isEqualTo(350);
+
+        operator.close();
+        assertThat(mergeSinkProvider.sink().isAborted()).isFalse();
+    }
+
     private Operator createMergeWriterOperator(MemoryReportingMergeSinkProvider mergeSinkProvider)
     {
         PageSinkManager pageSinkManager = new PageSinkManager(CatalogServiceProvider.singleton(TEST_CATALOG_HANDLE, mergeSinkProvider));
@@ -208,16 +235,23 @@ public class TestMergeWriterOperator
             implements ConnectorPageSinkProvider
     {
         private final boolean failOnFinish;
+        private final Optional<CompletableFuture<Collection<Slice>>> finishFuture;
         private MemoryReportingMergeSink sink;
 
         public MemoryReportingMergeSinkProvider()
         {
-            this(false);
+            this(false, Optional.empty());
         }
 
         public MemoryReportingMergeSinkProvider(boolean failOnFinish)
         {
+            this(failOnFinish, Optional.empty());
+        }
+
+        public MemoryReportingMergeSinkProvider(boolean failOnFinish, Optional<CompletableFuture<Collection<Slice>>> finishFuture)
+        {
             this.failOnFinish = failOnFinish;
+            this.finishFuture = requireNonNull(finishFuture, "finishFuture is null");
         }
 
         public MemoryReportingMergeSink sink()
@@ -256,7 +290,7 @@ public class TestMergeWriterOperator
                 ConnectorPageSinkId pageSinkId,
                 MemoryContext memoryContext)
         {
-            sink = new MemoryReportingMergeSink(memoryContext, failOnFinish);
+            sink = new MemoryReportingMergeSink(memoryContext, failOnFinish, finishFuture);
             return sink;
         }
     }
@@ -266,13 +300,27 @@ public class TestMergeWriterOperator
     {
         private final MemoryContext memoryContext;
         private final boolean failOnFinish;
+        private final Optional<CompletableFuture<Collection<Slice>>> finishFuture;
         private long reportedMemory;
+        private long completedBytes;
         private boolean aborted;
 
-        public MemoryReportingMergeSink(MemoryContext memoryContext, boolean failOnFinish)
+        public MemoryReportingMergeSink(MemoryContext memoryContext, boolean failOnFinish, Optional<CompletableFuture<Collection<Slice>>> finishFuture)
         {
             this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
             this.failOnFinish = failOnFinish;
+            this.finishFuture = requireNonNull(finishFuture, "finishFuture is null");
+        }
+
+        public void setCompletedBytes(long completedBytes)
+        {
+            this.completedBytes = completedBytes;
+        }
+
+        @Override
+        public long getCompletedBytes()
+        {
+            return completedBytes;
         }
 
         public long reportedMemory()
@@ -300,7 +348,7 @@ public class TestMergeWriterOperator
             if (failOnFinish) {
                 return failedFuture(new RuntimeException("finish failed"));
             }
-            return completedFuture(ImmutableList.of());
+            return finishFuture.orElseGet(() -> completedFuture(ImmutableList.of()));
         }
 
         @Override
