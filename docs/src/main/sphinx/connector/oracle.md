@@ -563,6 +563,13 @@ following functions:
 - {func}`min()`
 - {func}`sum()`
 
+Trino evaluates `GROUP BY`, `count(x)`, `count(DISTINCT x)`, `min()`, and
+`max()` on Oracle `CLOB`, `NCLOB`, and `BLOB` columns locally.
+
+When the legacy mapping from `NUMBER` to `DECIMAL` can round values, Trino
+evaluates `sum()`, `avg()`, and casts to `VARCHAR` locally so each input is
+rounded first.
+
 Pushdown is only supported for `DOUBLE` type columns with the
 following functions:
 
@@ -590,6 +597,12 @@ with the following functions:
 The connector does not support pushdown of any predicates on columns that use
 the `CLOB`, `NCLOB`, `BLOB`, or `RAW(n)` Oracle database types, or Trino
 data types that {ref}`map <oracle-type-mapping>` to these Oracle database types.
+
+When the legacy mapping from Oracle `NUMBER` to `DECIMAL` can round values,
+the connector pushes down only `IS NULL` and `IS NOT NULL` predicates on
+these columns. With `number_rounding_mode` set to `UNNECESSARY`, the
+connector can also push down comparisons even when `number_default_scale`
+is set.
 
 In the following example, the predicate is not pushed down for either query
 since `name` is a column of type `VARCHAR`, which maps to `NCLOB` in

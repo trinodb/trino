@@ -19,6 +19,7 @@ import io.trino.plugin.jdbc.BaseJdbcConfig;
 import io.trino.plugin.jdbc.ConnectionFactory;
 import io.trino.plugin.jdbc.JdbcClient;
 import io.trino.plugin.jdbc.JdbcColumnHandle;
+import io.trino.plugin.jdbc.JdbcJoinCondition;
 import io.trino.plugin.jdbc.JdbcQueryRelationHandle;
 import io.trino.plugin.jdbc.JdbcStatisticsConfig;
 import io.trino.plugin.jdbc.JdbcTableHandle;
@@ -29,8 +30,11 @@ import io.trino.plugin.jdbc.WriteFunction;
 import io.trino.plugin.jdbc.WriteMapping;
 import io.trino.plugin.jdbc.logging.RemoteQueryModifier;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.connector.JoinCondition;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
+import io.trino.spi.expression.Call;
+import io.trino.spi.expression.Variable;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.statistics.ColumnStatistics;
 import io.trino.spi.statistics.Estimate;
@@ -57,6 +61,7 @@ import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.reflect.Reflection.newProxy;
+import static io.trino.spi.expression.StandardFunctions.EQUAL_OPERATOR_FUNCTION_NAME;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.CharType.createCharType;
@@ -113,6 +118,21 @@ public class TestOracleClient
             .setJdbcTypeHandle(new JdbcTypeHandle(OracleTypes.VARCHAR, Optional.of("VARCHAR2"), Optional.of(100), Optional.empty(), Optional.empty(), Optional.empty()))
             .setColumnType(createVarcharType(100))
             .build();
+
+    @Test
+    public void testCharacterEqualityKeepsIndexablePredicate()
+    {
+        Call equality = new Call(BOOLEAN, EQUAL_OPERATOR_FUNCTION_NAME, List.of(
+                new Variable("name", NAME_COLUMN.getColumnType()),
+                new Variable("notes", NOTES_COLUMN.getColumnType())));
+        assertThat(CLIENT.convertPredicate(SESSION, equality, Map.of("name", NAME_COLUMN, "notes", NOTES_COLUMN)).orElseThrow().expression())
+                .isEqualTo("(\"NAME\" = \"NOTES\" AND \"NAME\" COLLATE BINARY = \"NOTES\" COLLATE BINARY)");
+
+        OracleQueryBuilder builder = new OracleQueryBuilder(RemoteQueryModifier.NONE);
+        JdbcJoinCondition condition = new JdbcJoinCondition(NAME_COLUMN, JoinCondition.Operator.EQUAL, NOTES_COLUMN);
+        assertThat(builder.formatJoinCondition(CLIENT, "l", "r", condition))
+                .isEqualTo("(l.\"NAME\" = r.\"NOTES\" AND l.\"NAME\" COLLATE BINARY = r.\"NOTES\" COLLATE BINARY)");
+    }
 
     @Test
     public void testTypedNullWriteMapping()

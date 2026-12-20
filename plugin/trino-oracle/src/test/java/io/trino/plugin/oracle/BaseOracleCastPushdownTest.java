@@ -314,6 +314,33 @@ public abstract class BaseOracleCastPushdownTest
     }
 
     @Test
+    public void testFilterOnColumnsMappedToVarchar()
+    {
+        try (TestTable table = new TestTable(onRemoteDatabase(), "test_interval_filter_", "(id varchar2(1), x interval year to month, y interval year to month)", List.of(
+                "'1', INTERVAL '1-2' YEAR TO MONTH, INTERVAL '1-2' YEAR TO MONTH",
+                "'2', INTERVAL '1-2' YEAR TO MONTH, INTERVAL '3-4' YEAR TO MONTH"))) {
+            assertThat(query("SELECT id FROM " + table.getName() + " WHERE x = y"))
+                    .matches("VALUES '1'")
+                    .isFullyPushedDown();
+        }
+    }
+
+    @Test
+    public void testJoinOnColumnsMappedToVarchar()
+    {
+        Session legacyJoin = Session.builder(getSession())
+                .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "complex_join_pushdown_enabled", "false")
+                .build();
+        for (Session session : List.of(getSession(), legacyJoin)) {
+            for (String column : List.of("c_interval_ym", "c_timestamp_ltz")) {
+                assertThat(query(session, "SELECT l.id FROM %s l JOIN %s r ON l.%s = r.%s".formatted(leftTable(), rightTable(), column, column)))
+                        .matches("VALUES CAST(11 AS DECIMAL(10, 0))")
+                        .isFullyPushedDown();
+            }
+        }
+    }
+
+    @Test
     public void testCastPushdownWithForcedTypedToVarchar()
     {
         // These column types are not supported by default by trino. These types are forced mapped to varchar.
