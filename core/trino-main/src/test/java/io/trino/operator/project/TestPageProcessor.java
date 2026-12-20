@@ -23,6 +23,7 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
 import io.trino.sql.gen.columnar.PageFilterEvaluator;
@@ -505,6 +506,26 @@ public class TestPageProcessor
 
         // verify we do not count block sizes twice
         assertThat(memoryContext.getBytes()).isCloseTo(inputPage.getRetainedSizeInBytes(), Offset.offset(200L));
+    }
+
+    @Test
+    public void testRetainedSizeCountsNestedBlockOnce()
+    {
+        PageProcessor pageProcessor = new PageProcessor(
+                Optional.empty(),
+                Optional.empty(),
+                ImmutableList.of(new TestingPassthroughProjection(0), new TestingPassthroughProjection(1)),
+                OptionalInt.of(1));
+
+        Block field = createLongSequenceBlock(0, 100_000);
+        Block row = RowBlock.fromFieldBlocks(field.getPositionCount(), new Block[] {field});
+        SourcePage inputPage = SourcePage.create(new Page(field, row));
+
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        Iterator<Optional<Page>> output = processAndAssertRetainedPageSize(pageProcessor, memoryContext, inputPage);
+        assertThat(output.hasNext()).isTrue();
+
+        assertThat(memoryContext.getBytes()).isCloseTo(row.getRetainedSizeInBytes(), Offset.offset(500L));
     }
 
     @Test
