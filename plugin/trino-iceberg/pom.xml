@@ -967,13 +967,7 @@
                         <exclude>**/Test*Avro*.java</exclude>
                         <exclude>**/Test*Floci*.java</exclude>
                         <exclude>**/TestIcebergS3AndGlueAws.java</exclude>
-                        <exclude>**/TestIcebergS3TablesConnectorSmokeTest.java</exclude>
-                        <exclude>**/TestIcebergBigLakeMetastoreConnectorSmokeTest.java</exclude>
-                        <exclude>**/TestIcebergBigLakeVendedCredentials.java</exclude>
-                        <exclude>**/TestIcebergAbfsVendingRestCatalogConnectorSmokeTest.java</exclude>
-                        <exclude>**/TestIcebergAzureRestCatalogStorageCredentialsRefresh.java</exclude>
-                        <exclude>**/TestIcebergAzureRestCatalogVendedCredentialsRefresh.java</exclude>
-                        <exclude>**/TestIcebergAbfsConnectorSmokeTest.java</exclude>
+                        <exclude>io/trino/plugin/iceberg/cloud/**/*.java</exclude>
                         <exclude>**/Test*FailureRecoveryTest.java</exclude>
                         <exclude>**/TestIcebergSnowflakeCatalogConnectorSmokeTest.java</exclude>
                         <exclude>**/TestTrinoSnowflakeCatalog.java</exclude>
@@ -1140,13 +1134,7 @@
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
                             <includes>
-                                <include>**/TestIcebergS3TablesConnectorSmokeTest.java</include>
-                                <include>**/TestIcebergBigLakeMetastoreConnectorSmokeTest.java</include>
-                                <include>**/TestIcebergBigLakeVendedCredentials.java</include>
-                                <include>**/TestIcebergAbfsVendingRestCatalogConnectorSmokeTest.java</include>
-                                <include>**/TestIcebergAzureRestCatalogStorageCredentialsRefresh.java</include>
-                                <include>**/TestIcebergAzureRestCatalogVendedCredentialsRefresh.java</include>
-                                <include>**/TestIcebergAbfsConnectorSmokeTest.java</include>
+                                <include>io/trino/plugin/iceberg/cloud/**/*.java</include>
                                 <!-- TODO https://github.com/trinodb/trino/pull/31094 Re-enable these tests -->
                                 <!-- <include>**/TestIcebergSnowflakeCatalogConnectorSmokeTest.java</include> -->
                                 <!-- <include>**/TestTrinoSnowflakeCatalog.java</include> -->

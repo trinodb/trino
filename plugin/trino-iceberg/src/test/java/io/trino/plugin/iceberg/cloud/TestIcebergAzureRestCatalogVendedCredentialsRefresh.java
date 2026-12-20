@@ -11,7 +11,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package io.trino.plugin.iceberg.catalog.rest;
+package io.trino.plugin.iceberg.cloud;
 
 import com.azure.storage.blob.BlobServiceClient;
 import com.azure.storage.blob.BlobServiceClientBuilder;
@@ -28,22 +28,18 @@ import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.azure.AzureAuthAccessKey;
 import io.trino.filesystem.azure.AzureFileSystemConfig;
 import io.trino.filesystem.azure.AzureFileSystemFactory;
+import io.trino.plugin.iceberg.catalog.rest.AbstractTestIcebergRestCatalogVendedCredentialsRefresh;
+import io.trino.plugin.iceberg.catalog.rest.VendedCredentialsRestCatalogAdapter;
+import io.trino.plugin.iceberg.catalog.rest.VendedCredentialsRestCatalogServlet;
 import org.apache.iceberg.azure.AzureProperties;
 import org.apache.iceberg.azure.adlsv2.ADLSFileIO;
 import org.apache.iceberg.catalog.Catalog;
-import org.apache.iceberg.rest.HTTPRequest;
-import org.apache.iceberg.rest.RESTCatalogAdapter;
-import org.apache.iceberg.rest.RESTResponse;
-import org.apache.iceberg.rest.credentials.ImmutableCredential;
-import org.apache.iceberg.rest.responses.ErrorResponse;
-import org.apache.iceberg.rest.responses.LoadTableResponse;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 
 import java.io.IOException;
 import java.time.OffsetDateTime;
 import java.util.Map;
-import java.util.function.Consumer;
 
 import static io.trino.testing.TestingConnectorSession.SESSION;
 import static io.trino.testing.TestingNames.randomNameSuffix;
@@ -51,17 +47,14 @@ import static io.trino.testing.TestingProperties.requiredNonEmptySystemProperty;
 import static org.apache.iceberg.CatalogProperties.FILE_IO_IMPL;
 import static org.apache.iceberg.util.LocationUtil.stripTrailingSlash;
 
-final class TestIcebergAzureRestCatalogStorageCredentialsRefresh
+final class TestIcebergAzureRestCatalogVendedCredentialsRefresh
         extends AbstractTestIcebergRestCatalogVendedCredentialsRefresh
 {
-    private static final Logger LOG = Logger.get(TestIcebergAzureRestCatalogStorageCredentialsRefresh.class);
+    private static final Logger LOG = Logger.get(TestIcebergAzureRestCatalogVendedCredentialsRefresh.class);
 
     private final String container = requiredNonEmptySystemProperty("testing.azure-abfs-container");
     private final String account = requiredNonEmptySystemProperty("testing.azure-abfs-account");
     private final String accessKey = requiredNonEmptySystemProperty("testing.azure-abfs-access-key");
-    // Vending catalogs may key SAS token properties by the account host instead of the bare account name
-    private final String accountHost = account + ".dfs.core.windows.net";
-    private final String containerLocation = "abfss://%s@%s/".formatted(container, accountHost);
 
     private String sasToken;
     private TrinoFileSystem fileSystem;
@@ -97,7 +90,7 @@ final class TestIcebergAzureRestCatalogStorageCredentialsRefresh
         OffsetDateTime sasTokenExpiry = OffsetDateTime.now().plusHours(1);
         sasToken = generateAccountSasToken(sasTokenExpiry);
 
-        return "%sazure-storage-creds-rest-refresh-test-%s/".formatted(containerLocation, randomNameSuffix());
+        return "abfss://%s@%s.dfs.core.windows.net/azure-vending-rest-refresh-test-%s/".formatted(container, account, randomNameSuffix());
     }
 
     @Override
@@ -113,37 +106,17 @@ final class TestIcebergAzureRestCatalogStorageCredentialsRefresh
     @Override
     protected VendedCredentialsRestCatalogServlet createServlet(Catalog backendCatalog)
     {
-        RESTCatalogAdapter adapter = new RESTCatalogAdapter(backendCatalog)
+        VendedCredentialsRestCatalogAdapter adapter = new VendedCredentialsRestCatalogAdapter(backendCatalog)
         {
             @Override
-            protected <T extends RESTResponse> T execute(
-                    HTTPRequest request,
-                    Class<T> responseType,
-                    Consumer<ErrorResponse> errorHandler,
-                    Consumer<Map<String, String>> responseHeaders)
+            public Map<String, String> getVendedCredentialsConfig(String restServerUri)
             {
-                T response = super.execute(request, responseType, errorHandler, responseHeaders);
-                if (response instanceof LoadTableResponse loadTableResponse) {
-                    String host = request.headers().entries("host").stream()
-                            .findFirst()
-                            .orElseThrow(() -> new IllegalStateException("Host header not found in request"))
-                            .value();
-                    String restServerUri = "http://" + host;
-                    return responseType.cast(LoadTableResponse.builder()
-                            .withTableMetadata(loadTableResponse.tableMetadata())
-                            // Credentials are returned as storage credentials in the credentials list, not as flat config
-                            .addCredential(ImmutableCredential.builder()
-                                    .prefix(containerLocation)
-                                    .putAllConfig(ImmutableMap.<String, String>builder()
-                                            .put(AzureProperties.ADLS_SAS_TOKEN_PREFIX + accountHost, sasToken)
-                                            .put(AzureProperties.ADLS_REFRESH_CREDENTIALS_ENABLED, "true")
-                                            .put(AzureProperties.ADLS_REFRESH_CREDENTIALS_ENDPOINT, restServerUri + "/credentials")
-                                            .put(AzureProperties.ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX + accountHost, Long.toString(sessionTokenExpirationTime.get().toEpochMilli()))
-                                            .buildOrThrow())
-                                    .build())
-                            .build());
-                }
-                return response;
+                return ImmutableMap.<String, String>builder()
+                        .put(AzureProperties.ADLS_SAS_TOKEN_PREFIX + account, sasToken)
+                        .put(AzureProperties.ADLS_REFRESH_CREDENTIALS_ENABLED, "true")
+                        .put(AzureProperties.ADLS_REFRESH_CREDENTIALS_ENDPOINT, restServerUri + "/credentials")
+                        .put(AzureProperties.ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX + account, Long.toString(sessionTokenExpirationTime.get().toEpochMilli()))
+                        .buildOrThrow();
             }
         };
         return new VendedCredentialsRestCatalogServlet(adapter)
@@ -151,16 +124,16 @@ final class TestIcebergAzureRestCatalogStorageCredentialsRefresh
             @Override
             public String getPrefix()
             {
-                return containerLocation;
+                return "abfss://";
             }
 
             @Override
             public Map<String, String> getCredentialsConfig()
             {
                 return ImmutableMap.<String, String>builder()
-                        .put(AzureProperties.ADLS_SAS_TOKEN_PREFIX + accountHost, sasToken)
+                        .put(AzureProperties.ADLS_SAS_TOKEN_PREFIX + account, sasToken)
                         .put(AzureProperties.ADLS_REFRESH_CREDENTIALS_ENABLED, "true")
-                        .put(AzureProperties.ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX + accountHost, Long.toString(sessionTokenExpirationTime.get().toEpochMilli()))
+                        .put(AzureProperties.ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX + account, Long.toString(sessionTokenExpirationTime.get().toEpochMilli()))
                         .buildOrThrow();
             }
         };
