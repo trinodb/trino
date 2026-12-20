@@ -119,8 +119,15 @@ public class FlatArrayBuilder
         this.variableWidthData = state.variableWidthData == null ? null : new AppendOnlyVariableWidthData(state.variableWidthData);
         this.capacity = state.capacity;
         this.size = state.size;
-        this.closedRecordGroups.addAll(state.closedRecordGroups);
-        // the last open record group must be cloned because it is still being written to
+        // linked builders rewrite next indexes in closed groups, so a copy needs its own; other builders only append to the open group
+        if (hasNextIndex) {
+            for (byte[] records : state.closedRecordGroups) {
+                this.closedRecordGroups.add(records.clone());
+            }
+        }
+        else {
+            this.closedRecordGroups.addAll(state.closedRecordGroups);
+        }
         if (state.openRecordGroup != null) {
             this.openRecordGroup = state.openRecordGroup.clone();
         }
