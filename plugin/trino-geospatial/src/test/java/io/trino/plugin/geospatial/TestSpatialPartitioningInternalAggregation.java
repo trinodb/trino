@@ -168,36 +168,52 @@ public class TestSpatialPartitioningInternalAggregation
         assertThat(aggregate(function, infiniteY, 2)).isEqualTo(expectedInfiniteY.toStringUtf8());
     }
 
+    @Test
+    public void testGroupedSamplesMemory()
+    {
+        TestingAggregationFunction function = new TestingFunctionResolution(new GeoPlugin())
+                .getAggregateFunction("spatial_partitioning", fromTypes(GEOMETRY, INTEGER));
+        AggregatorFactory aggregatorFactory = function.createAggregatorFactory(SINGLE, Ints.asList(0, 1), OptionalInt.empty());
+        long rectangleSize = new Rectangle(0, 0, 0, 0).estimateMemorySize();
+
+        // each group is charged its extent and each sample
+        GroupedAggregator groupedAggregator = aggregatorFactory.createGroupedAggregator(new AggregationMetrics());
+        long groupedEmptySize = groupedAggregator.getEstimatedSize();
+        groupedAggregator.processPage(2, new int[] {0, 1}, geometryPage(ImmutableList.of(point(0, 0), point(5, 5)), 2));
+        assertThat(groupedAggregator.getEstimatedSize()).isEqualTo(groupedEmptySize + 4 * rectangleSize);
+        groupedAggregator.processPage(2, new int[] {0, 1, 0}, geometryPage(ImmutableList.of(point(1, 1), point(6, 6), point(2, 2)), 2));
+        assertThat(groupedAggregator.getEstimatedSize()).isEqualTo(groupedEmptySize + 7 * rectangleSize);
+
+        // the global state is charged one extent and three samples
+        Aggregator aggregator = aggregatorFactory.createAggregator(new AggregationMetrics());
+        long emptySize = aggregator.getEstimatedSize();
+        aggregator.processPage(geometryPage(ImmutableList.of(point(0, 0), point(1, 1), point(2, 2)), 2));
+        assertThat(aggregator.getEstimatedSize()).isEqualTo(emptySize + 4 * rectangleSize);
+    }
+
     private String aggregate(TestingAggregationFunction function, List<? extends Geometry> geometries, int partitionCount)
     {
-        Block geometryBlock = makeGeometryBlock(geometries);
-
-        BlockBuilder blockBuilder = INTEGER.createFixedSizeBlockBuilder(1);
-        INTEGER.writeInt(blockBuilder, partitionCount);
-        Block partitionCountBlock = RunLengthEncodedBlock.create(blockBuilder.build(), geometries.size());
-
         AggregatorFactory aggregatorFactory = function.createAggregatorFactory(SINGLE, Ints.asList(0, 1), OptionalInt.empty());
-        Page page = new Page(geometryBlock, partitionCountBlock);
-
         Aggregator aggregator = aggregatorFactory.createAggregator(new AggregationMetrics());
-        aggregator.processPage(page);
+        aggregator.processPage(geometryPage(geometries, partitionCount));
         return (String) BlockAssertions.getOnlyValue(function.getFinalType(), getFinalBlock(function.getFinalType(), aggregator));
     }
 
     private String groupedAggregate(TestingAggregationFunction function, List<? extends Geometry> geometries, int partitionCount)
     {
-        Block geometryBlock = makeGeometryBlock(geometries);
+        AggregatorFactory aggregatorFactory = function.createAggregatorFactory(SINGLE, Ints.asList(0, 1), OptionalInt.empty());
+        GroupedAggregator groupedAggregator = aggregatorFactory.createGroupedAggregator(new AggregationMetrics());
+        Page page = geometryPage(geometries, partitionCount);
+        groupedAggregator.processPage(0, createGroupByIdBlock(0, page.getPositionCount()), page);
+        return (String) getGroupValue(function.getFinalType(), groupedAggregator, 0);
+    }
 
+    private Page geometryPage(List<? extends Geometry> geometries, int partitionCount)
+    {
         BlockBuilder blockBuilder = INTEGER.createFixedSizeBlockBuilder(1);
         INTEGER.writeInt(blockBuilder, partitionCount);
         Block partitionCountBlock = RunLengthEncodedBlock.create(blockBuilder.build(), geometries.size());
-
-        AggregatorFactory aggregatorFactory = function.createAggregatorFactory(SINGLE, Ints.asList(0, 1), OptionalInt.empty());
-        Page page = new Page(geometryBlock, partitionCountBlock);
-
-        GroupedAggregator groupedAggregator = aggregatorFactory.createGroupedAggregator(new AggregationMetrics());
-        groupedAggregator.processPage(0, createGroupByIdBlock(0, page.getPositionCount()), page);
-        return (String) getGroupValue(function.getFinalType(), groupedAggregator, 0);
+        return new Page(makeGeometryBlock(geometries), partitionCountBlock);
     }
 
     private List<Point> makeGeometries()
