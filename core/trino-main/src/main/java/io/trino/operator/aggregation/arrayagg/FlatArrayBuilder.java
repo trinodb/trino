@@ -116,7 +116,7 @@ public class FlatArrayBuilder
         this.recordValueOffset = state.recordValueOffset;
         this.recordSize = state.recordSize;
 
-        this.variableWidthData = state.variableWidthData;
+        this.variableWidthData = state.variableWidthData == null ? null : new AppendOnlyVariableWidthData(state.variableWidthData);
         this.capacity = state.capacity;
         this.size = state.size;
         this.closedRecordGroups.addAll(state.closedRecordGroups);
