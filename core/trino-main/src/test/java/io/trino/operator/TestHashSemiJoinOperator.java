@@ -14,12 +14,15 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.ExceededMemoryLimitException;
 import io.trino.RowPagesBuilder;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.ChannelSet.ChannelSetBuilder;
 import io.trino.operator.SetBuilderOperator.SetBuilderOperatorFactory;
+import io.trino.operator.SetBuilderOperator.SetSupplier;
+import io.trino.operator.join.JoinBridgeManager;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.type.Type;
@@ -89,31 +92,14 @@ public class TestHashSemiJoinOperator
         DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
 
         // build
-        OperatorContext operatorContext = driverContext.addOperatorContext(0, new PlanNodeId("test"), ValuesOperator.class.getSimpleName());
-        RowPagesBuilder rowPagesBuilder = rowPagesBuilder(BIGINT);
-        Operator buildOperator = new ValuesOperator(operatorContext, rowPagesBuilder
+        RowPagesBuilder buildPages = rowPagesBuilder(BIGINT)
                 .row(10L)
                 .row(30L)
                 .row(30L)
                 .row(35L)
                 .row(36L)
                 .row(37L)
-                .row(50L)
-                .build());
-        SetBuilderOperatorFactory setBuilderOperatorFactory = new SetBuilderOperatorFactory(
-                1,
-                new PlanNodeId("test"),
-                getOnlyElement(rowPagesBuilder.getTypes()),
-                0,
-                10,
-                new JoinCompiler(typeOperators),
-                typeOperators);
-        Operator setBuilderOperator = setBuilderOperatorFactory.createOperator(driverContext);
-
-        Driver driver = Driver.createDriver(driverContext, buildOperator, setBuilderOperator);
-        while (!driver.isFinished()) {
-            driver.processUntilBlocked();
-        }
+                .row(50L);
 
         // probe
         List<Type> probeTypes = ImmutableList.of(BIGINT, BIGINT);
@@ -121,12 +107,7 @@ public class TestHashSemiJoinOperator
         List<Page> probeInput = rowPagesBuilderProbe
                 .addSequencePage(10, 30, 0)
                 .build();
-        OperatorFactory joinOperatorFactory = HashSemiJoinOperator.createOperatorFactory(
-                2,
-                new PlanNodeId("test"),
-                setBuilderOperatorFactory.getSetProvider(),
-                rowPagesBuilderProbe.getTypes(),
-                0);
+        OperatorFactory joinOperatorFactory = createJoinOperatorFactoryWithCompletedBuild(driverContext, buildPages, rowPagesBuilderProbe.getTypes());
 
         // expected
         MaterializedResult expected = resultBuilder(concat(probeTypes, ImmutableList.of(BOOLEAN)))
@@ -151,31 +132,14 @@ public class TestHashSemiJoinOperator
         DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
 
         // build
-        OperatorContext operatorContext = driverContext.addOperatorContext(0, new PlanNodeId("test"), ValuesOperator.class.getSimpleName());
-        RowPagesBuilder rowPagesBuilder = rowPagesBuilder(VARCHAR);
-        Operator buildOperator = new ValuesOperator(operatorContext, rowPagesBuilder
+        RowPagesBuilder buildPages = rowPagesBuilder(VARCHAR)
                 .row("10")
                 .row("30")
                 .row("30")
                 .row("35")
                 .row("36")
                 .row("37")
-                .row("50")
-                .build());
-        SetBuilderOperatorFactory setBuilderOperatorFactory = new SetBuilderOperatorFactory(
-                1,
-                new PlanNodeId("test"),
-                getOnlyElement(rowPagesBuilder.getTypes()),
-                0,
-                10,
-                new JoinCompiler(typeOperators),
-                typeOperators);
-        Operator setBuilderOperator = setBuilderOperatorFactory.createOperator(driverContext);
-
-        Driver driver = Driver.createDriver(driverContext, buildOperator, setBuilderOperator);
-        while (!driver.isFinished()) {
-            driver.processUntilBlocked();
-        }
+                .row("50");
 
         // probe
         List<Type> probeTypes = ImmutableList.of(VARCHAR, BIGINT);
@@ -183,12 +147,7 @@ public class TestHashSemiJoinOperator
         List<Page> probeInput = rowPagesBuilderProbe
                 .addSequencePage(10, 30, 0)
                 .build();
-        OperatorFactory joinOperatorFactory = HashSemiJoinOperator.createOperatorFactory(
-                2,
-                new PlanNodeId("test"),
-                setBuilderOperatorFactory.getSetProvider(),
-                rowPagesBuilderProbe.getTypes(),
-                0);
+        OperatorFactory joinOperatorFactory = createJoinOperatorFactoryWithCompletedBuild(driverContext, buildPages, rowPagesBuilderProbe.getTypes());
 
         // expected
         MaterializedResult expected = resultBuilder(concat(probeTypes, ImmutableList.of(BOOLEAN)))
@@ -213,31 +172,14 @@ public class TestHashSemiJoinOperator
         DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
 
         // build
-        OperatorContext operatorContext = driverContext.addOperatorContext(0, new PlanNodeId("test"), ValuesOperator.class.getSimpleName());
         Type buildType = BIGINT;
-        RowPagesBuilder rowPagesBuilder = rowPagesBuilder(buildType);
-        Operator buildOperator = new ValuesOperator(operatorContext, rowPagesBuilder
+        RowPagesBuilder buildPages = rowPagesBuilder(buildType)
                 .row(0L)
                 .row(1L)
                 .row(2L)
                 .row(2L)
                 .row(3L)
-                .row((Object) null)
-                .build());
-        SetBuilderOperatorFactory setBuilderOperatorFactory = new SetBuilderOperatorFactory(
-                1,
-                new PlanNodeId("test"),
-                buildType,
-                0,
-                10,
-                new JoinCompiler(typeOperators),
-                typeOperators);
-        Operator setBuilderOperator = setBuilderOperatorFactory.createOperator(driverContext);
-
-        Driver driver = Driver.createDriver(driverContext, buildOperator, setBuilderOperator);
-        while (!driver.isFinished()) {
-            driver.processUntilBlocked();
-        }
+                .row((Object) null);
 
         // probe
         List<Type> probeTypes = ImmutableList.of(BIGINT);
@@ -245,12 +187,7 @@ public class TestHashSemiJoinOperator
         List<Page> probeInput = rowPagesBuilderProbe
                 .addSequencePage(4, 1)
                 .build();
-        OperatorFactory joinOperatorFactory = HashSemiJoinOperator.createOperatorFactory(
-                2,
-                new PlanNodeId("test"),
-                setBuilderOperatorFactory.getSetProvider(),
-                rowPagesBuilderProbe.getTypes(),
-                0);
+        OperatorFactory joinOperatorFactory = createJoinOperatorFactoryWithCompletedBuild(driverContext, buildPages, rowPagesBuilderProbe.getTypes());
 
         // expected
         MaterializedResult expected = resultBuilder(concat(probeTypes, ImmutableList.of(BOOLEAN)))
@@ -269,28 +206,11 @@ public class TestHashSemiJoinOperator
         DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
 
         // build
-        OperatorContext operatorContext = driverContext.addOperatorContext(0, new PlanNodeId("test"), ValuesOperator.class.getSimpleName());
         Type buildType = BIGINT;
-        RowPagesBuilder rowPagesBuilder = rowPagesBuilder(buildType);
-        Operator buildOperator = new ValuesOperator(operatorContext, rowPagesBuilder
+        RowPagesBuilder buildPages = rowPagesBuilder(buildType)
                 .row(0L)
                 .row(1L)
-                .row(3L)
-                .build());
-        SetBuilderOperatorFactory setBuilderOperatorFactory = new SetBuilderOperatorFactory(
-                1,
-                new PlanNodeId("test"),
-                buildType,
-                0,
-                10,
-                new JoinCompiler(typeOperators),
-                typeOperators);
-        Operator setBuilderOperator = setBuilderOperatorFactory.createOperator(driverContext);
-
-        Driver driver = Driver.createDriver(driverContext, buildOperator, setBuilderOperator);
-        while (!driver.isFinished()) {
-            driver.processUntilBlocked();
-        }
+                .row(3L);
 
         // probe
         List<Type> probeTypes = ImmutableList.of(BIGINT);
@@ -301,12 +221,7 @@ public class TestHashSemiJoinOperator
                 .row(1L)
                 .row(2L)
                 .build();
-        OperatorFactory joinOperatorFactory = HashSemiJoinOperator.createOperatorFactory(
-                2,
-                new PlanNodeId("test"),
-                setBuilderOperatorFactory.getSetProvider(),
-                rowPagesBuilderProbe.getTypes(),
-                0);
+        OperatorFactory joinOperatorFactory = createJoinOperatorFactoryWithCompletedBuild(driverContext, buildPages, rowPagesBuilderProbe.getTypes());
 
         // expected
         MaterializedResult expected = resultBuilder(concat(probeTypes, ImmutableList.of(BOOLEAN)))
@@ -325,29 +240,12 @@ public class TestHashSemiJoinOperator
         DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
 
         // build
-        OperatorContext operatorContext = driverContext.addOperatorContext(0, new PlanNodeId("test"), ValuesOperator.class.getSimpleName());
         Type buildType = BIGINT;
-        RowPagesBuilder rowPagesBuilder = rowPagesBuilder(buildType);
-        Operator buildOperator = new ValuesOperator(operatorContext, rowPagesBuilder
+        RowPagesBuilder buildPages = rowPagesBuilder(buildType)
                 .row(0L)
                 .row(1L)
                 .row((Object) null)
-                .row(3L)
-                .build());
-        SetBuilderOperatorFactory setBuilderOperatorFactory = new SetBuilderOperatorFactory(
-                1,
-                new PlanNodeId("test"),
-                buildType,
-                0,
-                10,
-                new JoinCompiler(typeOperators),
-                typeOperators);
-        Operator setBuilderOperator = setBuilderOperatorFactory.createOperator(driverContext);
-
-        Driver driver = Driver.createDriver(driverContext, buildOperator, setBuilderOperator);
-        while (!driver.isFinished()) {
-            driver.processUntilBlocked();
-        }
+                .row(3L);
 
         // probe
         List<Type> probeTypes = ImmutableList.of(BIGINT);
@@ -358,12 +256,7 @@ public class TestHashSemiJoinOperator
                 .row(1L)
                 .row(2L)
                 .build();
-        OperatorFactory joinOperatorFactory = HashSemiJoinOperator.createOperatorFactory(
-                2,
-                new PlanNodeId("test"),
-                setBuilderOperatorFactory.getSetProvider(),
-                rowPagesBuilderProbe.getTypes(),
-                0);
+        OperatorFactory joinOperatorFactory = createJoinOperatorFactoryWithCompletedBuild(driverContext, buildPages, rowPagesBuilderProbe.getTypes());
 
         // expected
         MaterializedResult expected = resultBuilder(concat(probeTypes, ImmutableList.of(BOOLEAN)))
@@ -393,7 +286,7 @@ public class TestHashSemiJoinOperator
             SetBuilderOperatorFactory setBuilderOperatorFactory = new SetBuilderOperatorFactory(
                     1,
                     new PlanNodeId("test"),
-                    buildType,
+                    createSetSupplierManager(buildType),
                     0,
                     10,
                     new JoinCompiler(typeOperators),
@@ -413,10 +306,11 @@ public class TestHashSemiJoinOperator
     public void testSetGrowthReservesOldAndNewTables()
     {
         DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
+        JoinBridgeManager<SetSupplier> setSupplierManager = createSetSupplierManager(BIGINT);
         SetBuilderOperatorFactory setBuilderOperatorFactory = new SetBuilderOperatorFactory(
                 1,
                 new PlanNodeId("test"),
-                BIGINT,
+                setSupplierManager,
                 0,
                 10,
                 new JoinCompiler(typeOperators),
@@ -437,7 +331,50 @@ public class TestHashSemiJoinOperator
         // the published set is the one the reservation counts
         setBuilderOperator.finish();
         assertThat(operatorContext.getOperatorStats().getUserMemoryReservation().toBytes()).isEqualTo(after);
-        assertThat(getDone(setBuilderOperatorFactory.getSetProvider().getChannelSet()).getEstimatedSizeInBytes()).isEqualTo(after);
+        assertThat(getDone(setSupplierManager.getJoinBridge().getChannelSet()).getEstimatedSizeInBytes()).isEqualTo(after);
+    }
+
+    @Test
+    public void testSetBuilderKeepsSetReservedUntilProbeCloses()
+            throws Exception
+    {
+        DriverContext buildDriverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
+        DriverContext probeDriverContext = taskContext.addPipelineContext(1, true, true, false).addDriverContext();
+        JoinBridgeManager<SetSupplier> setSupplierManager = createSetSupplierManager(BIGINT);
+        SetBuilderOperatorFactory setBuilderOperatorFactory = new SetBuilderOperatorFactory(
+                1,
+                new PlanNodeId("test"),
+                setSupplierManager,
+                0,
+                10,
+                new JoinCompiler(typeOperators),
+                typeOperators);
+        OperatorFactory joinOperatorFactory = HashSemiJoinOperator.createOperatorFactory(2, new PlanNodeId("test"), setSupplierManager, ImmutableList.of(BIGINT), 0);
+
+        OperatorContext valuesOperatorContext = buildDriverContext.addOperatorContext(0, new PlanNodeId("test"), ValuesOperator.class.getSimpleName());
+        Operator buildOperator = new ValuesOperator(valuesOperatorContext, ImmutableList.of(new Page(createLongSequenceBlock(0, 1000))));
+        Operator setBuilderOperator = setBuilderOperatorFactory.createOperator(buildDriverContext);
+        OperatorContext setBuilderOperatorContext = setBuilderOperator.getOperatorContext();
+        Driver buildDriver = Driver.createDriver(buildDriverContext, buildOperator, setBuilderOperator);
+        Operator joinOperator = joinOperatorFactory.createOperator(probeDriverContext);
+
+        // the set is published, and while a probe operator may read it, the set builder blocks and keeps it reserved
+        ListenableFuture<Void> setReleased = buildDriver.processForNumberOfIterations(10);
+        long setSize = getDone(setSupplierManager.getJoinBridge().getChannelSet()).getEstimatedSizeInBytes();
+        assertThat(setReleased.isDone()).isFalse();
+        assertThat(setBuilderOperatorContext.getOperatorStats().getUserMemoryReservation().toBytes()).isEqualTo(setSize);
+
+        // closing the probe factory does not release the set, since its probe operator can still read it
+        joinOperatorFactory.noMoreOperators();
+        assertThat(setReleased.isDone()).isFalse();
+        assertThat(setBuilderOperatorContext.getOperatorStats().getUserMemoryReservation().toBytes()).isEqualTo(setSize);
+
+        // once no probe operator can read the set, the set builder wakes up, finishes, and releases the reservation
+        joinOperator.close();
+        assertThat(setReleased.isDone()).isTrue();
+        buildDriver.processForNumberOfIterations(10);
+        assertThat(buildDriver.isFinished()).isTrue();
+        assertThat(setBuilderOperatorContext.getOperatorStats().getUserMemoryReservation().toBytes()).isZero();
     }
 
     @Test
@@ -474,6 +411,35 @@ public class TestHashSemiJoinOperator
         ChannelSet channelSet = channelSetBuilder.build();
         assertThat(channelSet.size()).isEqualTo(20);
         assertThat(channelSet.contains(createStringsBlock(""), 0)).isFalse();
+    }
+
+    private OperatorFactory createJoinOperatorFactoryWithCompletedBuild(DriverContext driverContext, RowPagesBuilder buildPages, List<Type> probeTypes)
+    {
+        JoinBridgeManager<SetSupplier> setSupplierManager = createSetSupplierManager(getOnlyElement(buildPages.getTypes()));
+        SetBuilderOperatorFactory setBuilderOperatorFactory = new SetBuilderOperatorFactory(
+                1,
+                new PlanNodeId("test"),
+                setSupplierManager,
+                0,
+                10,
+                new JoinCompiler(typeOperators),
+                typeOperators);
+        OperatorFactory joinOperatorFactory = HashSemiJoinOperator.createOperatorFactory(2, new PlanNodeId("test"), setSupplierManager, probeTypes, 0);
+
+        OperatorContext operatorContext = driverContext.addOperatorContext(0, new PlanNodeId("test"), ValuesOperator.class.getSimpleName());
+        Operator buildOperator = new ValuesOperator(operatorContext, buildPages.build());
+        Operator setBuilderOperator = setBuilderOperatorFactory.createOperator(driverContext);
+        Driver driver = Driver.createDriver(driverContext, buildOperator, setBuilderOperator);
+
+        driver.processForNumberOfIterations(10);
+        assertThat(setSupplierManager.getJoinBridge().getChannelSet()).isDone();
+
+        return joinOperatorFactory;
+    }
+
+    private static JoinBridgeManager<SetSupplier> createSetSupplierManager(Type type)
+    {
+        return new JoinBridgeManager<>(false, false, new SetSupplier(type), ImmutableList.of(type));
     }
 
     private LocalMemoryContext createLimitedMemoryContext(long memoryLimit)

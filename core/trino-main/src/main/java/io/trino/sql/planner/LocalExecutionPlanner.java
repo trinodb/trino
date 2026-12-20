@@ -3351,15 +3351,20 @@ public class LocalExecutionPlanner
                         buildSource);
             }
 
+            Type buildType = buildSource.getTypes().get(buildChannel);
+            JoinBridgeManager<SetSupplier> setSupplierManager = new JoinBridgeManager<>(
+                    false,
+                    false,
+                    new SetSupplier(buildType),
+                    ImmutableList.of(buildType));
             SetBuilderOperatorFactory setBuilderOperatorFactory = new SetBuilderOperatorFactory(
                     buildContext.getNextOperatorId(),
                     node.getId(),
-                    buildSource.getTypes().get(buildChannel),
+                    setSupplierManager,
                     buildChannel,
                     10_000,
                     joinCompiler,
                     typeOperators);
-            SetSupplier setProvider = setBuilderOperatorFactory.getSetProvider();
             context.addDriverFactory(
                     false,
                     new PhysicalOperation(setBuilderOperatorFactory, ImmutableMap.of(), buildSource),
@@ -3371,7 +3376,7 @@ public class LocalExecutionPlanner
                     .put(node.getSemiJoinOutput(), probeSource.getLayout().size())
                     .buildOrThrow();
 
-            OperatorFactory operator = HashSemiJoinOperator.createOperatorFactory(context.getNextOperatorId(), node.getId(), setProvider, probeSource.getTypes(), probeChannel);
+            OperatorFactory operator = HashSemiJoinOperator.createOperatorFactory(context.getNextOperatorId(), node.getId(), setSupplierManager, probeSource.getTypes(), probeChannel);
             return new PhysicalOperation(operator, outputMappings, probeSource);
         }
 
