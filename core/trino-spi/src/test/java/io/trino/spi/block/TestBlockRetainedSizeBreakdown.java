@@ -15,6 +15,7 @@ package io.trino.spi.block;
 
 import io.airlift.slice.DynamicSliceOutput;
 import io.trino.spi.type.Type;
+import io.trino.spi.variant.Variant;
 import it.unimi.dsi.fastutil.Hash.Strategy;
 import it.unimi.dsi.fastutil.objects.Object2LongOpenCustomHashMap;
 import org.junit.jupiter.api.Test;
@@ -126,6 +127,16 @@ final class TestBlockRetainedSizeBreakdown
         }
         Block block = new Int128ArrayBlock(EXPECTED_ENTRIES, Optional.empty(), longs);
         checkRetainedSize(block, false);
+    }
+
+    @Test
+    public void testVariantBlock()
+    {
+        VariantBlockBuilder blockBuilder = new VariantBlockBuilder(null, EXPECTED_ENTRIES);
+        for (int i = 0; i < EXPECTED_ENTRIES; i++) {
+            blockBuilder.writeEntry(Variant.ofInt(i));
+        }
+        checkRetainedSize(blockBuilder.build(), false);
     }
 
     private static final class ObjectStrategy

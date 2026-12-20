@@ -32,7 +32,20 @@ import static io.trino.spi.variant.Header.getPrimitiveType;
 import static io.trino.spi.variant.Header.objectFieldIdSize;
 import static io.trino.spi.variant.Header.objectFieldOffsetSize;
 import static io.trino.spi.variant.Header.objectIsLarge;
+import static io.trino.spi.variant.VariantDecoder.checkArrayValuesStart;
+import static io.trino.spi.variant.VariantDecoder.checkContainerCount;
+import static io.trino.spi.variant.VariantDecoder.checkElementOffset;
+import static io.trino.spi.variant.VariantDecoder.checkObjectValuesStart;
+import static io.trino.spi.variant.VariantDecoder.numericEncodedSize;
+import static io.trino.spi.variant.VariantDecoder.readLengthPrefixedPayloadLength;
+import static io.trino.spi.variant.VariantDecoder.readStringLength;
+import static io.trino.spi.variant.VariantDecoder.stringDataOffset;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_DATE_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_TIMESTAMP_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_TIME_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_UUID_SIZE;
 import static io.trino.spi.variant.VariantUtils.readOffset;
+import static java.util.Objects.checkFromIndexSize;
 
 final class VariantEquality
 {
@@ -46,9 +59,36 @@ final class VariantEquality
             Slice rightSlice,
             int rightOffset)
     {
-        if (leftMetadata == rightMetadata && leftSlice == rightSlice && leftOffset == rightOffset) {
-            return true;
-        }
+        return equals(leftMetadata, leftSlice, leftOffset, leftSlice.length() - leftOffset, rightMetadata, rightSlice, rightOffset, rightSlice.length() - rightOffset);
+    }
+
+    public static boolean equals(
+            Metadata leftMetadata,
+            Slice leftSlice,
+            int leftOffset,
+            int leftLength,
+            Metadata rightMetadata,
+            Slice rightSlice,
+            int rightOffset,
+            int rightLength)
+    {
+        checkFromIndexSize(leftOffset, leftLength, leftSlice.length());
+        checkFromIndexSize(rightOffset, rightLength, rightSlice.length());
+        return equalsRange(leftMetadata, leftSlice, leftOffset, leftOffset + leftLength, rightMetadata, rightSlice, rightOffset, rightOffset + rightLength);
+    }
+
+    private static boolean equalsRange(
+            Metadata leftMetadata,
+            Slice leftSlice,
+            int leftOffset,
+            int leftEndOffset,
+            Metadata rightMetadata,
+            Slice rightSlice,
+            int rightOffset,
+            int rightEndOffset)
+    {
+        checkFromIndexSize(leftOffset, 1, leftEndOffset);
+        checkFromIndexSize(rightOffset, 1, rightEndOffset);
 
         byte leftHeader = leftSlice.getByte(leftOffset);
         byte rightHeader = rightSlice.getByte(rightOffset);
@@ -63,15 +103,35 @@ final class VariantEquality
         return switch (leftValueClass) {
             case NULL -> true;
             case BOOLEAN -> leftHeader == rightHeader;
-            case NUMERIC -> equalsNumeric(leftHeader, leftSlice, leftOffset, rightHeader, rightSlice, rightOffset);
-            case DATE -> leftSlice.getInt(leftOffset + 1) == rightSlice.getInt(rightOffset + 1);
-            case TIME_NTZ -> leftSlice.getLong(leftOffset + 1) == rightSlice.getLong(rightOffset + 1);
-            case TIMESTAMP_UTC, TIMESTAMP_NTZ -> equalsTimestamp(leftHeader, leftSlice, leftOffset, rightHeader, rightSlice, rightOffset);
-            case BINARY -> leftSlice.equals(leftOffset + 5, leftSlice.getInt(leftOffset + 1), rightSlice, rightOffset + 5, rightSlice.getInt(rightOffset + 1));
-            case STRING -> equalsStringLike(leftSlice, leftOffset, rightSlice, rightOffset);
-            case UUID -> leftSlice.equals(leftOffset + 1, 16, rightSlice, rightOffset + 1, 16);
-            case OBJECT -> equalsObject(leftMetadata, leftSlice, leftOffset, rightMetadata, rightSlice, rightOffset);
-            case ARRAY -> equalsArray(leftMetadata, leftSlice, leftOffset, rightMetadata, rightSlice, rightOffset);
+            case NUMERIC -> equalsNumeric(leftHeader, leftSlice, leftOffset, leftEndOffset, rightHeader, rightSlice, rightOffset, rightEndOffset);
+            case DATE -> {
+                checkFromIndexSize(leftOffset, ENCODED_DATE_SIZE, leftEndOffset);
+                checkFromIndexSize(rightOffset, ENCODED_DATE_SIZE, rightEndOffset);
+                yield leftSlice.getInt(leftOffset + 1) == rightSlice.getInt(rightOffset + 1);
+            }
+            case TIME_NTZ -> {
+                checkFromIndexSize(leftOffset, ENCODED_TIME_SIZE, leftEndOffset);
+                checkFromIndexSize(rightOffset, ENCODED_TIME_SIZE, rightEndOffset);
+                yield leftSlice.getLong(leftOffset + 1) == rightSlice.getLong(rightOffset + 1);
+            }
+            case TIMESTAMP_UTC, TIMESTAMP_NTZ -> {
+                checkFromIndexSize(leftOffset, ENCODED_TIMESTAMP_SIZE, leftEndOffset);
+                checkFromIndexSize(rightOffset, ENCODED_TIMESTAMP_SIZE, rightEndOffset);
+                yield equalsTimestamp(leftHeader, leftSlice, leftOffset, rightHeader, rightSlice, rightOffset);
+            }
+            case BINARY -> {
+                int leftLength = readLengthPrefixedPayloadLength(leftSlice, leftOffset, leftEndOffset);
+                int rightLength = readLengthPrefixedPayloadLength(rightSlice, rightOffset, rightEndOffset);
+                yield leftSlice.equals(leftOffset + 5, leftLength, rightSlice, rightOffset + 5, rightLength);
+            }
+            case STRING -> equalsStringLike(leftHeader, leftSlice, leftOffset, leftEndOffset, rightHeader, rightSlice, rightOffset, rightEndOffset);
+            case UUID -> {
+                checkFromIndexSize(leftOffset, ENCODED_UUID_SIZE, leftEndOffset);
+                checkFromIndexSize(rightOffset, ENCODED_UUID_SIZE, rightEndOffset);
+                yield leftSlice.equals(leftOffset + 1, 16, rightSlice, rightOffset + 1, 16);
+            }
+            case OBJECT -> equalsObject(leftMetadata, leftSlice, leftOffset, leftEndOffset, rightMetadata, rightSlice, rightOffset, rightEndOffset);
+            case ARRAY -> equalsArray(leftMetadata, leftSlice, leftOffset, leftEndOffset, rightMetadata, rightSlice, rightOffset, rightEndOffset);
         };
     }
 
@@ -79,12 +139,16 @@ final class VariantEquality
             byte leftHeader,
             Slice leftSlice,
             int leftOffset,
+            int leftEndOffset,
             byte rightHeader,
             Slice rightSlice,
-            int rightOffset)
+            int rightOffset,
+            int rightEndOffset)
     {
         PrimitiveType leftType = getPrimitiveType(leftHeader);
         PrimitiveType rightType = getPrimitiveType(rightHeader);
+        checkFromIndexSize(leftOffset, numericEncodedSize(leftType), leftEndOffset);
+        checkFromIndexSize(rightOffset, numericEncodedSize(rightType), rightEndOffset);
 
         if (VariantUtils.isExactNumeric(leftType) && VariantUtils.isExactNumeric(rightType)) {
             return equalsExactNumeric(leftHeader, leftSlice, leftOffset, rightHeader, rightSlice, rightOffset);
@@ -273,35 +337,44 @@ final class VariantEquality
     }
 
     private static boolean equalsStringLike(
+            byte leftHeader,
             Slice leftSlice,
             int leftOffset,
+            int leftEndOffset,
+            byte rightHeader,
             Slice rightSlice,
-            int rightOffset)
+            int rightOffset,
+            int rightEndOffset)
     {
-        return leftSlice.equals(
-                VariantDecoder.getStringOffset(leftSlice, leftOffset),
-                VariantDecoder.getStringLength(leftSlice, leftOffset),
-                rightSlice,
-                VariantDecoder.getStringOffset(rightSlice, rightOffset),
-                VariantDecoder.getStringLength(rightSlice, rightOffset));
+        int leftDataOffset = stringDataOffset(leftOffset, leftHeader);
+        int leftLength = readStringLength(leftSlice, leftOffset, leftEndOffset, leftHeader);
+
+        int rightDataOffset = stringDataOffset(rightOffset, rightHeader);
+        int rightLength = readStringLength(rightSlice, rightOffset, rightEndOffset, rightHeader);
+
+        return leftSlice.equals(leftDataOffset, leftLength, rightSlice, rightDataOffset, rightLength);
     }
 
     private static boolean equalsObject(
             Metadata leftMetadata,
             Slice leftSlice,
             int leftOffset,
+            int leftEndOffset,
             Metadata rightMetadata,
             Slice rightSlice,
-            int rightOffset)
+            int rightOffset,
+            int rightEndOffset)
     {
         byte leftHeader = leftSlice.getByte(leftOffset);
         byte rightHeader = rightSlice.getByte(rightOffset);
 
         boolean leftLarge = objectIsLarge(leftHeader);
         boolean rightLarge = objectIsLarge(rightHeader);
+        int leftHeaderPrefix = 1 + (leftLarge ? 4 : 1);
+        int rightHeaderPrefix = 1 + (rightLarge ? 4 : 1);
 
-        int leftCount = leftLarge ? leftSlice.getInt(leftOffset + 1) : (leftSlice.getByte(leftOffset + 1) & 0xFF);
-        int rightCount = rightLarge ? rightSlice.getInt(rightOffset + 1) : (rightSlice.getByte(rightOffset + 1) & 0xFF);
+        int leftCount = checkContainerCount(leftSlice, leftOffset, leftEndOffset, leftLarge, "object field");
+        int rightCount = checkContainerCount(rightSlice, rightOffset, rightEndOffset, rightLarge, "object field");
         if (leftCount != rightCount) {
             return false;
         }
@@ -311,14 +384,16 @@ final class VariantEquality
         int rightIdSize = objectFieldIdSize(rightHeader);
         int rightFieldOffsetSize = objectFieldOffsetSize(rightHeader);
 
-        int leftIdsStart = leftOffset + 1 + (leftLarge ? 4 : 1);
-        int rightIdsStart = rightOffset + 1 + (rightLarge ? 4 : 1);
+        int leftValuesStart = checkObjectValuesStart(leftSlice, leftOffset, leftEndOffset, leftHeaderPrefix, leftCount, leftIdSize, leftFieldOffsetSize);
+        int rightValuesStart = checkObjectValuesStart(rightSlice, rightOffset, rightEndOffset, rightHeaderPrefix, rightCount, rightIdSize, rightFieldOffsetSize);
+        int leftIdsStart = leftOffset + leftHeaderPrefix;
+        int rightIdsStart = rightOffset + rightHeaderPrefix;
         int leftOffsetsStart = leftIdsStart + leftCount * leftIdSize;
         int rightOffsetsStart = rightIdsStart + rightCount * rightIdSize;
-        int leftValuesStart = leftOffsetsStart + (leftCount + 1) * leftFieldOffsetSize;
-        int rightValuesStart = rightOffsetsStart + (rightCount + 1) * rightFieldOffsetSize;
 
-        if (leftMetadata == rightMetadata) {
+        // Only compare field IDs directly when the shared dictionary is sorted,
+        // because an unsorted dictionary may contain duplicate field names under distinct IDs.
+        if (leftMetadata == rightMetadata && leftMetadata.isSorted()) {
             for (int index = 0; index < leftCount; index++) {
                 int leftFieldId = readOffset(leftSlice, leftIdsStart + index * leftIdSize, leftIdSize);
                 int rightFieldId = readOffset(rightSlice, rightIdsStart + index * rightIdSize, rightIdSize);
@@ -341,10 +416,12 @@ final class VariantEquality
         }
 
         for (int index = 0; index < leftCount; index++) {
-            int leftValueStart = leftValuesStart + readOffset(leftSlice, leftOffsetsStart + index * leftFieldOffsetSize, leftFieldOffsetSize);
-            int rightValueStart = rightValuesStart + readOffset(rightSlice, rightOffsetsStart + index * rightFieldOffsetSize, rightFieldOffsetSize);
+            int leftRelativeOffset = readOffset(leftSlice, leftOffsetsStart + index * leftFieldOffsetSize, leftFieldOffsetSize);
+            int rightRelativeOffset = readOffset(rightSlice, rightOffsetsStart + index * rightFieldOffsetSize, rightFieldOffsetSize);
+            int leftValueStart = checkElementOffset(leftValuesStart, leftRelativeOffset, leftEndOffset, "object field");
+            int rightValueStart = checkElementOffset(rightValuesStart, rightRelativeOffset, rightEndOffset, "object field");
 
-            if (!equals(leftMetadata, leftSlice, leftValueStart, rightMetadata, rightSlice, rightValueStart)) {
+            if (!equalsRange(leftMetadata, leftSlice, leftValueStart, leftEndOffset, rightMetadata, rightSlice, rightValueStart, rightEndOffset)) {
                 return false;
             }
         }
@@ -356,34 +433,40 @@ final class VariantEquality
             Metadata leftMetadata,
             Slice leftSlice,
             int leftOffset,
+            int leftEndOffset,
             Metadata rightMetadata,
             Slice rightSlice,
-            int rightOffset)
+            int rightOffset,
+            int rightEndOffset)
     {
         byte leftHeader = leftSlice.getByte(leftOffset);
         byte rightHeader = rightSlice.getByte(rightOffset);
 
         boolean leftLarge = arrayIsLarge(leftHeader);
         boolean rightLarge = arrayIsLarge(rightHeader);
+        int leftHeaderPrefix = 1 + (leftLarge ? 4 : 1);
+        int rightHeaderPrefix = 1 + (rightLarge ? 4 : 1);
 
-        int leftCount = leftLarge ? leftSlice.getInt(leftOffset + 1) : (leftSlice.getByte(leftOffset + 1) & 0xFF);
-        int rightCount = rightLarge ? rightSlice.getInt(rightOffset + 1) : (rightSlice.getByte(rightOffset + 1) & 0xFF);
+        int leftCount = checkContainerCount(leftSlice, leftOffset, leftEndOffset, leftLarge, "array");
+        int rightCount = checkContainerCount(rightSlice, rightOffset, rightEndOffset, rightLarge, "array");
         if (leftCount != rightCount) {
             return false;
         }
 
         int leftOffsetSize = arrayFieldOffsetSize(leftHeader);
         int rightOffsetSize = arrayFieldOffsetSize(rightHeader);
-        int leftOffsetsStart = leftOffset + 1 + (leftLarge ? 4 : 1);
-        int rightOffsetsStart = rightOffset + 1 + (rightLarge ? 4 : 1);
-        int leftValuesStart = leftOffsetsStart + (leftCount + 1) * leftOffsetSize;
-        int rightValuesStart = rightOffsetsStart + (rightCount + 1) * rightOffsetSize;
+        int leftValuesStart = checkArrayValuesStart(leftSlice, leftOffset, leftEndOffset, leftHeaderPrefix, leftCount, leftOffsetSize);
+        int rightValuesStart = checkArrayValuesStart(rightSlice, rightOffset, rightEndOffset, rightHeaderPrefix, rightCount, rightOffsetSize);
+        int leftOffsetsStart = leftOffset + leftHeaderPrefix;
+        int rightOffsetsStart = rightOffset + rightHeaderPrefix;
 
         for (int index = 0; index < leftCount; index++) {
-            int leftElementStart = leftValuesStart + readOffset(leftSlice, leftOffsetsStart + index * leftOffsetSize, leftOffsetSize);
-            int rightElementStart = rightValuesStart + readOffset(rightSlice, rightOffsetsStart + index * rightOffsetSize, rightOffsetSize);
+            int leftRelativeOffset = readOffset(leftSlice, leftOffsetsStart + index * leftOffsetSize, leftOffsetSize);
+            int rightRelativeOffset = readOffset(rightSlice, rightOffsetsStart + index * rightOffsetSize, rightOffsetSize);
+            int leftElementStart = checkElementOffset(leftValuesStart, leftRelativeOffset, leftEndOffset, "array element");
+            int rightElementStart = checkElementOffset(rightValuesStart, rightRelativeOffset, rightEndOffset, "array element");
 
-            if (!equals(leftMetadata, leftSlice, leftElementStart, rightMetadata, rightSlice, rightElementStart)) {
+            if (!equalsRange(leftMetadata, leftSlice, leftElementStart, leftEndOffset, rightMetadata, rightSlice, rightElementStart, rightEndOffset)) {
                 return false;
             }
         }

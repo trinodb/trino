@@ -48,6 +48,17 @@ class TestMetadata
         assertThat(EMPTY_METADATA_SLICE).isEqualTo(SERIALIZED_EMPTY_METADATA);
 
         assertThat(Metadata.of(List.of())).isSameAs(EMPTY_METADATA);
+        assertThat(Metadata.from(EMPTY_METADATA_SLICE.copy())).isSameAs(EMPTY_METADATA);
+        assertThat(Metadata.isEmptyMetadata(EMPTY_METADATA_SLICE, 0, EMPTY_METADATA_SLICE.length())).isTrue();
+        assertThat(Metadata.isEmptyMetadata(EMPTY_METADATA_SLICE, 0, 2)).isFalse();
+        Slice prefixedEmpty = wrappedBuffer(new byte[] {0x7F, 0x7F, 0x01, 0x00, 0x00, 0x7F});
+        assertThat(Metadata.isEmptyMetadata(prefixedEmpty, 2, 3)).isTrue();
+        assertThat(Metadata.isEmptyMetadata(prefixedEmpty, 2, 2)).isFalse();
+        assertThat(Metadata.isEmptyMetadata(prefixedEmpty, 0, 3)).isFalse();
+        // Sorted empty dictionary is non-canonical: isEmpty() is true, isEmptyMetadata() is false
+        Slice sortedEmpty = wrappedBuffer(new byte[] {0x7F, Header.metadataHeader(true, 1), 0x00, 0x00});
+        assertThat(Metadata.isEmptyMetadata(sortedEmpty, 1, 3)).isFalse();
+        assertThat(Metadata.from(sortedEmpty.slice(1, 3)).isEmpty()).isTrue();
         assertThat(EMPTY_METADATA.dictionarySize()).isEqualTo(0);
         assertThat(EMPTY_METADATA.toSlice()).isSameAs(EMPTY_METADATA_SLICE);
         assertThat(EMPTY_METADATA.id(Slices.utf8Slice("non_existent_field"))).isEqualTo(-1);
