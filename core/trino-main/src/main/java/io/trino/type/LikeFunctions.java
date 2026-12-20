@@ -16,6 +16,9 @@ package io.trino.type;
 import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.VariableWidthBlock;
+import io.trino.spi.function.BlockIndex;
+import io.trino.spi.function.BlockPosition;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
@@ -52,6 +55,21 @@ public final class LikeFunctions
     public static boolean likeVarchar(@SqlType("varchar(x)") Slice value, @SqlType(LikePatternType.NAME) LikePattern pattern)
     {
         return pattern.getMatcher().match(value.byteArray(), value.byteArrayOffset(), value.length());
+    }
+
+    @ScalarFunction(LIKE_FUNCTION_NAME)
+    @LiteralParameters("x")
+    @SqlType(StandardTypes.BOOLEAN)
+    public static boolean likeVarchar(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock block,
+            @BlockIndex int position,
+            @SqlType(LikePatternType.NAME) LikePattern pattern)
+    {
+        Slice rawSlice = block.getRawSlice();
+        return pattern.getMatcher().match(
+                rawSlice.byteArray(),
+                rawSlice.byteArrayOffset() + block.getRawSliceOffset(position),
+                block.getSliceLength(position));
     }
 
     @ScalarFunction(value = LIKE_PATTERN_FUNCTION_NAME, hidden = true)
