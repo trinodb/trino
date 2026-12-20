@@ -44,6 +44,7 @@ public class IcebergExecutorModule
         closingBinder(binder).registerExecutor(Key.get(ExecutorService.class, ForIcebergSplitManager.class));
         closingBinder(binder).registerExecutor(Key.get(ExecutorService.class, ForIcebergPlanning.class));
         closingBinder(binder).registerExecutor(Key.get(ExecutorService.class, ForIcebergDeleteLoading.class));
+        closingBinder(binder).registerExecutor(Key.get(ExecutorService.class, ForIcebergWriterClose.class));
     }
 
     @Singleton
@@ -117,5 +118,14 @@ public class IcebergExecutorModule
         }
         // Delete loading only opens delete files and is primarily I/O bound; parallelism is bounded by BoundedExecutor
         return newThreadPerTaskExecutor(virtualThreadsNamed("iceberg-delete-loading-" + catalogName + "#v%s"));
+    }
+
+    @Provides
+    @Singleton
+    @ForIcebergWriterClose
+    public ExecutorService createWriterCloseExecutor(CatalogName catalogName)
+    {
+        // Writer closing flushes final parts and commits objects to storage; parallelism is bounded by BoundedExecutor
+        return newThreadPerTaskExecutor(virtualThreadsNamed("iceberg-writer-close-" + catalogName + "#v%s"));
     }
 }
