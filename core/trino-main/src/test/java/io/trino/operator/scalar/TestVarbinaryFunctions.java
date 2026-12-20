@@ -14,13 +14,23 @@
 package io.trino.operator.scalar;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.io.BaseEncoding;
+import io.airlift.slice.Slice;
+import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.scalar.PartialEvaluationAssertions.Typed;
+import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.sql.gen.ColumnarProjectionAssertions;
 import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
+import io.trino.sql.gen.PageFunctionCompiler;
+import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.optimizer.IrExpressionOptimizer;
+import io.trino.sql.planner.Symbol;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -29,26 +39,37 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.function.IntPredicate;
 
 import static com.google.common.io.BaseEncoding.base16;
+import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.trino.operator.scalar.PartialEvaluationAssertions.project;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.function.OperatorType.INDETERMINATE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.sliceBlock;
+import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 import static io.trino.testing.SqlVarbinaryTestingUtil.sqlVarbinary;
 import static io.trino.testing.SqlVarbinaryTestingUtil.sqlVarbinaryFromHex;
+import static io.trino.testing.TestingSession.testSession;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
@@ -986,6 +1007,65 @@ public class TestVarbinaryFunctions
         assertThat(assertions.function("hmac_sha512", "CAST('hashme' AS VARBINARY)", "CAST('key' AS VARBINARY)"))
                 .isEqualTo(sqlVarbinaryFromHex("FEFA712B67DED871E1ED987F8B20D6A69EB9FCC87974218B9A1A6D5202B54C18" +
                         "ECDA4839A979DED22F07E0881CF40B762691992D120408F49D6212E112509D72"));
+    }
+
+    @Test
+    public void testHmacPartialEvaluation()
+    {
+        PartialEvaluationAssertions parity = new PartialEvaluationAssertions(new TestingFunctionResolution(assertions.getQueryRunner()));
+        List<String> functions = List.of("hmac_md5", "hmac_sha1", "hmac_sha256", "hmac_sha512");
+        List<Slice> keys = List.of(utf8Slice("k"), utf8Slice("key"), wrappedBuffer(ALL_BYTES));
+        List<Slice> payloads = List.of(EMPTY_SLICE, utf8Slice("hashme"), wrappedBuffer(ALL_BYTES));
+
+        for (String function : functions) {
+            for (Slice key : keys) {
+                Typed keyValue = new Typed(VARBINARY, key);
+                for (Slice payload : payloads) {
+                    parity.assertParity(function, Set.of(1), new Typed(VARBINARY, payload), keyValue);
+                }
+                parity.assertParity(function, Set.of(1), new Typed(VARBINARY, null), keyValue);
+            }
+
+            // Empty key must decline partial evaluation: NULL payload still returns NULL,
+            // non-NULL payload fails at runtime with Empty key
+            assertThat(assertions.expression(function + "(data, X'')")
+                    .binding("data", "CAST(NULL AS VARBINARY)"))
+                    .isNull(VARBINARY);
+            assertThatThrownBy(assertions.expression(function + "(data, X'')")
+                    .binding("data", "X'01'")::evaluate)
+                    .hasMessageContaining("Empty key");
+        }
+    }
+
+    @Test
+    public void testHmacSharesTemplateAcrossDifferentKeys()
+    {
+        TestingFunctionResolution functions = new TestingFunctionResolution(assertions.getQueryRunner());
+        IrExpressionOptimizer optimizer = IrExpressionOptimizer.newOptimizer(functions.getPlannerContext());
+        PageFunctionCompiler compiler = functions.getPageFunctionCompiler(100);
+
+        ResolvedFunction hmacSha256 = functions.resolveFunction("hmac_sha256", fromTypes(VARBINARY, VARBINARY));
+        Reference dataColumn = new Reference(VARBINARY, "data");
+        Map<Symbol, Integer> layout = Map.of(new Symbol(VARBINARY, "data"), 0);
+        Slice payload = utf8Slice("hashme");
+        Block input = writeNativeValue(VARBINARY, payload);
+
+        List<Slice> keys = List.of(utf8Slice("k"), utf8Slice("key"), utf8Slice("longer-secret-key"), wrappedBuffer(ALL_BYTES));
+        for (Slice key : keys) {
+            Expression expr = new Call(hmacSha256, List.of(dataColumn, new Constant(VARBINARY, key)));
+            Expression optimized = optimizer.process(expr, testSession(), emptySymbolAllocator(), ImmutableMap.of()).orElseThrow();
+            assertThat(optimized).isInstanceOfSatisfying(Call.class, call -> {
+                assertThat(call.function().neverFails()).isTrue();
+                assertThat(call.function().partialApplication())
+                        .hasValueSatisfying(partial -> assertThat(partial.boundArguments().keySet()).containsExactly(1));
+            });
+            Block result = project(compiler, optimized, layout, new Page(input));
+            assertThat(VARBINARY.getSlice(result, 0)).isEqualTo(HmacFunctions.hmacSha256(payload, key));
+        }
+
+        assertThat(compiler.getProjectionTemplateCache().size()).isEqualTo(1);
+        assertThat(compiler.getProjectionTemplateCache().getRequestCount()).isEqualTo(keys.size());
+        assertThat(compiler.getProjectionTemplateCache().getHitRate()).isEqualTo(0.75);
     }
 
     @Test

@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
 
+import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.operator.scalar.TryFunction.TRY_FUNCTION_NAME;
@@ -241,6 +242,28 @@ public class TestRemoveRedundantTry
                 emptySymbolAllocator(),
                 ImmutableMap.of()))
                 .isEmpty();
+    }
+
+    @Test
+    void testPartiallyEvaluatedHmacFunctionsUnwrapTry()
+    {
+        IrExpressionOptimizer fullOptimizer = IrExpressionOptimizer.newOptimizer(PLANNER_CONTEXT);
+
+        for (String name : ImmutableList.of("hmac_md5", "hmac_sha1", "hmac_sha256", "hmac_sha512")) {
+            assertUnwrappedNeverFails(
+                    fullOptimizer,
+                    call(name, new Reference(VARBINARY, "data"), new Constant(VARBINARY, utf8Slice("secret"))),
+                    name,
+                    1);
+
+            // empty key cannot be partially evaluated, so TRY(...) must be preserved
+            assertThat(fullOptimizer.process(
+                    tryExpression(call(name, new Reference(VARBINARY, "data"), new Constant(VARBINARY, EMPTY_SLICE))),
+                    testSession(),
+                    emptySymbolAllocator(),
+                    ImmutableMap.of()))
+                    .isEmpty();
+        }
     }
 
     private static Expression call(String name, Expression... arguments)
