@@ -68,7 +68,7 @@ public class SingleListaggAggregationState
                 recordOffset += recordSize;
             }
         }
-        int recordsInOpenGroup = entryCount & RECORDS_PER_GROUP_MASK;
+        int recordsInOpenGroup = openRecordGroupSize();
         int recordOffset = 0;
         for (int recordIndex = 0; recordIndex < recordsInOpenGroup; recordIndex++) {
             if (!writeEntry(openRecordGroup, recordOffset, out, entryCount, emittedCount)) {
