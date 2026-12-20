@@ -39,6 +39,7 @@ import static io.trino.plugin.base.expression.ConnectorExpressionPatterns.call;
 import static io.trino.plugin.base.expression.ConnectorExpressionPatterns.functionName;
 import static io.trino.plugin.base.expression.ConnectorExpressionPatterns.type;
 import static io.trino.plugin.base.expression.ConnectorExpressionPatterns.variable;
+import static io.trino.plugin.oracle.OracleQueryBuilder.collateBinary;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 
 public class RewriteStringComparison
@@ -70,22 +71,27 @@ public class RewriteStringComparison
         Variable firstArgument = captures.get(FIRST_ARGUMENT);
         Variable secondArgument = captures.get(SECOND_ARGUMENT);
 
-        if (isClob(firstArgument, context) || isClob(secondArgument, context)) {
+        JdbcColumnHandle firstColumn = (JdbcColumnHandle) context.getAssignment(firstArgument.getName());
+        JdbcColumnHandle secondColumn = (JdbcColumnHandle) context.getAssignment(secondArgument.getName());
+        if (isClob(firstColumn) || isClob(secondColumn)) {
             return Optional.empty();
         }
         return context.defaultRewrite(firstArgument).flatMap(first ->
                 context.defaultRewrite(secondArgument).map(second ->
                         new ParameterizedExpression(
-                                "(%s) %s (%s)".formatted(first.expression(), comparison.getOperator(), second.expression()),
+                                "%s %s %s".formatted(
+                                        collateBinary(firstColumn, "(" + first.expression() + ")"),
+                                        comparison.getOperator(),
+                                        collateBinary(secondColumn, "(" + second.expression() + ")")),
                                 ImmutableList.<QueryParameter>builder()
                                         .addAll(first.parameters())
                                         .addAll(second.parameters())
                                         .build())));
     }
 
-    private static boolean isClob(Variable variable, RewriteContext<?> context)
+    private static boolean isClob(JdbcColumnHandle column)
     {
-        return switch (((JdbcColumnHandle) context.getAssignment(variable.getName())).getJdbcTypeHandle().jdbcType()) {
+        return switch (column.getJdbcTypeHandle().jdbcType()) {
             case OracleTypes.CLOB, OracleTypes.NCLOB -> true;
             default -> false;
         };

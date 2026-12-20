@@ -591,6 +591,11 @@ The connector does not support pushdown of any predicates on columns that use
 the `CLOB`, `NCLOB`, `BLOB`, or `RAW(n)` Oracle database types, or Trino
 data types that {ref}`map <oracle-type-mapping>` to these Oracle database types.
 
+The connector also does not push down predicates on Oracle `NUMBER` columns
+when the legacy mapping to `DECIMAL` can round values. With
+`number_rounding_mode` set to `UNNECESSARY`, the connector can push down
+predicates even when `number_default_scale` is set.
+
 In the following example, the predicate is not pushed down for either query
 since `name` is a column of type `VARCHAR`, which maps to `NCLOB` in
 Oracle:
