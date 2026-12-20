@@ -197,18 +197,18 @@ public class TestPositionsAppenderPageBuilder
         pageBuilder.appendToOutputPartition(inputPage, IntArrayList.wrap(new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
 
         assertThat(pageBuilder.isFull()).isFalse();
-        assertThat(pageBuilder.computeAppenderSizes().getDirectSizeInBytes()).isGreaterThanOrEqualTo(maxPageBytes);
-        assertThat(pageBuilder.requiresFlushBeforeFlattening(inputPage))
+        assertThat(pageBuilder.flushOrFlattenStaleDictionaries(inputPage))
                 .as("appending the same dictionary does not flatten")
-                .isFalse();
+                .isEmpty();
 
         Page pageWithOtherDictionary = new Page(DictionaryBlock.create(10, createVarcharDictionary(), ids));
-        assertThat(pageBuilder.requiresFlushBeforeFlattening(pageWithOtherDictionary))
+        // the 10 buffered ids flatten to 105 bytes, more than the 100 byte page
+        Optional<Page> flushedPage = pageBuilder.flushOrFlattenStaleDictionaries(pageWithOtherDictionary);
+        assertThat(flushedPage)
                 .as("pageBuilder should flush before flattening the dictionary")
-                .isTrue();
-        Page flushedPage = pageBuilder.build();
-        assertThat(flushedPage.getPositionCount()).isEqualTo(10);
-        assertThat(flushedPage.getBlock(0) instanceof DictionaryBlock)
+                .isPresent();
+        assertThat(flushedPage.get().getPositionCount()).isEqualTo(10);
+        assertThat(flushedPage.get().getBlock(0) instanceof DictionaryBlock)
                 .as("result should be dictionary encoded")
                 .isTrue();
     }
@@ -221,18 +221,69 @@ public class TestPositionsAppenderPageBuilder
         PositionsAppenderPageBuilder pageBuilder = PositionsAppenderPageBuilder.withMaxPageSize(
                 maxPageBytes,
                 maxDirectSize,
-                List.of(VARCHAR),
+                List.of(VARCHAR, VARCHAR),
                 new PositionsAppenderFactory(new BlockTypeOperators()));
 
         int[] ids = new int[] {0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
-        Page inputPage = new Page(DictionaryBlock.create(10, createVarcharDictionary(), ids));
+        Block continuedDictionary = createVarcharDictionary();
+        Page inputPage = new Page(DictionaryBlock.create(10, createVarcharDictionary(), ids), DictionaryBlock.create(10, continuedDictionary, ids));
         pageBuilder.appendToOutputPartition(inputPage, IntArrayList.wrap(new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
 
-        assertThat(pageBuilder.computeAppenderSizes().getDirectSizeInBytes()).isLessThan(maxPageBytes);
-        Page pageWithOtherDictionary = new Page(DictionaryBlock.create(10, createVarcharDictionary(), ids));
-        assertThat(pageBuilder.requiresFlushBeforeFlattening(pageWithOtherDictionary))
+        // the next page continues only the second channel's dictionary
+        Page pageWithOtherDictionary = new Page(DictionaryBlock.create(10, createVarcharDictionary(), ids), DictionaryBlock.create(10, continuedDictionary, ids));
+        // the 10 buffered ids of the first channel flatten to 105 bytes, less than the 1000 byte page
+        assertThat(pageBuilder.flushOrFlattenStaleDictionaries(pageWithOtherDictionary))
                 .as("flattening a dictionary that fits in the current page does not flush")
+                .isEmpty();
+
+        Page result = pageBuilder.build();
+        assertThat(result.getBlock(0) instanceof DictionaryBlock)
+                .as("the dictionary the next page does not continue should be flattened")
                 .isFalse();
+        assertThat(result.getBlock(1) instanceof DictionaryBlock)
+                .as("the dictionary the next page continues should stay encoded")
+                .isTrue();
+        assertThat(((DictionaryBlock) result.getBlock(1)).getDictionary()).isSameAs(continuedDictionary);
+    }
+
+    @Test
+    public void testFlushSkewedDictionaryBeforeFlattening()
+    {
+        int maxPageBytes = 1000;
+        int maxDirectSize = maxPageBytes * 8;
+        PositionsAppenderPageBuilder pageBuilder = PositionsAppenderPageBuilder.withMaxPageSize(
+                maxPageBytes,
+                maxDirectSize,
+                List.of(VARCHAR),
+                new PositionsAppenderFactory(new BlockTypeOperators()));
+
+        // the average entry estimates the 4 buffered ids at 510 bytes, but each references the 250 byte entry
+        // (245 bytes plus 5 bytes of offset and null flag), so together they reach exactly the 1000 byte page
+        Block dictionary = createStringsBlock("", "a".repeat(245));
+        int[] ids = new int[] {1, 1, 1, 1};
+        pageBuilder.appendToOutputPartition(new Page(DictionaryBlock.create(4, dictionary, ids)), IntArrayList.wrap(new int[] {0, 1, 2, 3}));
+        assertThat(pageBuilder.isFull()).isFalse();
+
+        Page pageWithOtherDictionary = new Page(DictionaryBlock.create(4, createVarcharDictionary(), ids));
+        assertThat(pageBuilder.flushOrFlattenStaleDictionaries(pageWithOtherDictionary))
+                .as("flattened size is measured from the referenced entries, not the average entry")
+                .isPresent();
+
+        // the average entry estimates 8 buffered ids at 1020 bytes, but each references the 5 byte empty entry
+        pageBuilder = PositionsAppenderPageBuilder.withMaxPageSize(
+                maxPageBytes,
+                maxDirectSize,
+                List.of(VARCHAR),
+                new PositionsAppenderFactory(new BlockTypeOperators()));
+        int[] smallEntryIds = new int[8];
+        pageBuilder.appendToOutputPartition(new Page(DictionaryBlock.create(8, dictionary, smallEntryIds)), IntArrayList.wrap(new int[] {0, 1, 2, 3, 4, 5, 6, 7}));
+        assertThat(pageBuilder.isFull()).isFalse();
+
+        Optional<Page> flushedPage = pageBuilder.flushOrFlattenStaleDictionaries(new Page(DictionaryBlock.create(8, createVarcharDictionary(), smallEntryIds)));
+        assertThat(flushedPage)
+                .as("flushed when the average entry estimate fills the page, even though the referenced entries are small")
+                .isPresent();
+        assertThat(flushedPage.get().getBlock(0)).isInstanceOf(DictionaryBlock.class);
     }
 
     private static Block createVarcharDictionary()
@@ -279,6 +330,19 @@ public class TestPositionsAppenderPageBuilder
         pageBuilder.appendToOutputPartition(inputPage, IntArrayList.of(1, 1, 0));
         assertBlockEquals(VARCHAR, pageBuilder.build().getBlock(0), createStringsBlock("second", "second", "first"));
         assertBlockEquals(VARCHAR, flushedPage.orElseThrow().getBlock(0), dictionaryBlock);
+
+        // a dictionary in a row field is flushed with its encoding preserved
+        PositionsAppenderPageBuilder rowPageBuilder = PositionsAppenderPageBuilder.withMaxPageSize(
+                maxPageBytes,
+                maxDirectSize,
+                List.of(RowType.anonymous(List.of(VARCHAR))),
+                new PositionsAppenderFactory(new BlockTypeOperators()));
+        rowPageBuilder.appendToOutputPartition(new Page(RowBlock.fromFieldBlocks(10, new Block[] {dictionaryBlock})), IntArrayList.wrap(new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+        assertThat(rowPageBuilder.isFull()).isFalse();
+
+        Block flushedField = ((RowBlock) rowPageBuilder.flushOrFlattenBeforeRelease().orElseThrow().getBlock(0)).getFieldBlock(0);
+        assertThat(flushedField).isInstanceOf(DictionaryBlock.class);
+        assertBlockEquals(VARCHAR, flushedField, dictionaryBlock);
     }
 
     @Test
@@ -313,6 +377,19 @@ public class TestPositionsAppenderPageBuilder
         assertThat(result.getBlock(0) instanceof ValueBlock)
                 .as("result should not be a dictionary block")
                 .isTrue();
+
+        // a dictionary in a row field is flattened too
+        PositionsAppenderPageBuilder rowPageBuilder = PositionsAppenderPageBuilder.withMaxPageSize(
+                maxPageBytes,
+                maxDirectSize,
+                List.of(RowType.anonymous(List.of(VARCHAR))),
+                new PositionsAppenderFactory(new BlockTypeOperators()));
+        rowPageBuilder.appendToOutputPartition(new Page(RowBlock.fromFieldBlocks(10, new Block[] {dictionaryBlock})), IntArrayList.wrap(new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+
+        assertThat(rowPageBuilder.flushOrFlattenBeforeRelease()).isEmpty();
+        Block flattenedField = ((RowBlock) rowPageBuilder.build().getBlock(0)).getFieldBlock(0);
+        assertThat(flattenedField).isInstanceOf(ValueBlock.class);
+        assertBlockEquals(VARCHAR, flattenedField, dictionaryBlock);
     }
 
     @Test

@@ -258,6 +258,8 @@ public final class UnnestingPositionsAppender
 
     public long getRetainedSizeInBytes()
     {
+        // the dictionary is excluded because the input page holds the current one; stale ones, including those of row fields,
+        // are flattened or flushed before each page, and all of them before release
         return INSTANCE_SIZE +
                 delegate.getRetainedSizeInBytes() +
                 (dictionaryIdsBuilder != null ? dictionaryIdsBuilder.getRetainedSizeInBytes() : 0) +
@@ -278,30 +280,90 @@ public final class UnnestingPositionsAppender
         long directSizeInBytes = switch (state) {
             case UNINITIALIZED, DIRECT -> sizeInBytes;
             case RLE -> rleValue.getSizeInBytes() * rlePositionCount;
-            // buffered ids expand to the average dictionary entry size when flattened
+            // estimate the flattened size from the average dictionary entry size; the stale dictionary check before each page
+            // sums the referenced entries instead when this estimate fits in a page
             case DICTIONARY -> (long) (averageDictionaryEntrySizeInBytes * dictionaryIdsBuilder.size());
         };
         accumulator.accumulate(sizeInBytes, directSizeInBytes);
     }
 
+    /**
+     * Flattens the buffered dictionary and those buffered by row field appenders.
+     */
     public void flattenPendingDictionary()
     {
         if (state == State.DICTIONARY && dictionary != null) {
             transitionToDirect();
         }
+        if (state == State.DIRECT && delegate instanceof RowPositionsAppender rowAppender) {
+            rowAppender.flattenPendingDictionary();
+        }
     }
 
     /**
-     * True when appending positions from {@code source} flattens the buffered dictionary into the delegate.
+     * True when appending positions from {@code source} flattens a buffered dictionary into the delegate, either this
+     * appender's own or one buffered by a row field appender.
      */
     public boolean appendFlattensDictionary(Block source)
     {
-        if (state != State.DICTIONARY) {
-            return false;
-        }
-        return !(source instanceof DictionaryBlock dictionaryBlock) || dictionaryBlock.getDictionary() != dictionary;
+        return switch (state) {
+            case DICTIONARY -> !(source instanceof DictionaryBlock dictionaryBlock) || dictionaryBlock.getDictionary() != dictionary;
+            case DIRECT -> delegate instanceof RowPositionsAppender rowAppender && rowAppender.appendFlattensDictionary(source);
+            case UNINITIALIZED, RLE -> false;
+        };
     }
 
+    /**
+     * Returns the size of this appender once the dictionaries that appending positions from {@code source} flattens are
+     * flattened, stopping once the size reaches {@code maxSizeInBytes}.
+     */
+    public long computeFlattenedSizeInBytes(Block source, long maxSizeInBytes)
+    {
+        if (state == State.DICTIONARY && appendFlattensDictionary(source)) {
+            return computeFlattenedDictionarySizeInBytes(maxSizeInBytes);
+        }
+        if (state == State.DIRECT && delegate instanceof RowPositionsAppender rowAppender) {
+            return rowAppender.computeFlattenedSizeInBytes(source, maxSizeInBytes);
+        }
+        return getSizeInBytes();
+    }
+
+    /**
+     * Returns the average entry estimate when it reaches {@code maxSizeInBytes}, otherwise sums the size of each dictionary
+     * entry the buffered ids reference, stopping once the sum reaches {@code maxSizeInBytes}.
+     */
+    private long computeFlattenedDictionarySizeInBytes(long maxSizeInBytes)
+    {
+        long averageSizeInBytes = (long) (averageDictionaryEntrySizeInBytes * dictionaryIdsBuilder.size());
+        if (averageSizeInBytes >= maxSizeInBytes) {
+            return averageSizeInBytes;
+        }
+        int[] dictionaryIds = dictionaryIdsBuilder.getDictionaryIds();
+        long sizeInBytes = 0;
+        for (int i = 0; i < dictionaryIdsBuilder.size() && sizeInBytes < maxSizeInBytes; i++) {
+            sizeInBytes += dictionary.getRegionSizeInBytes(dictionaryIds[i], 1);
+        }
+        return sizeInBytes;
+    }
+
+    /**
+     * Flattens the dictionaries that appending positions from {@code source} would flatten, including those buffered by
+     * row field appenders.
+     */
+    public void flattenStaleDictionaries(Block source)
+    {
+        if (state == State.DICTIONARY && appendFlattensDictionary(source)) {
+            transitionToDirect();
+        }
+        if (state == State.DIRECT && delegate instanceof RowPositionsAppender rowAppender) {
+            rowAppender.flattenStaleDictionaries(source);
+        }
+    }
+
+    /**
+     * True when the buffered dictionary, or one buffered by a row field appender, has repeated ids, so flushing preserves
+     * its encoding.
+     */
     public boolean shouldForceFlushBeforeRelease()
     {
         if (state == State.DICTIONARY && dictionary != null) {
@@ -313,6 +375,9 @@ public final class UnnestingPositionsAppender
                     return true;
                 }
             }
+        }
+        if (state == State.DIRECT && delegate instanceof RowPositionsAppender rowAppender) {
+            return rowAppender.shouldForceFlushBeforeRelease();
         }
         return false;
     }

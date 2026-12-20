@@ -284,6 +284,79 @@ public final class RowPositionsAppender
         return sizeInBytes;
     }
 
+    /**
+     * True when appending positions from {@code source} flattens a dictionary buffered by a field appender.
+     */
+    boolean appendFlattensDictionary(Block source)
+    {
+        for (int i = 0; i < fieldAppenders.length; i++) {
+            if (fieldAppenders[i].appendFlattensDictionary(fieldSource(source, i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns the size of this appender once the field dictionaries that appending positions from {@code source} flattens
+     * are flattened, stopping once the size reaches {@code maxSizeInBytes}.
+     */
+    long computeFlattenedSizeInBytes(Block source, long maxSizeInBytes)
+    {
+        long size = (Integer.BYTES + Byte.BYTES) * (long) positionCount;
+        for (int i = 0; i < fieldAppenders.length && size < maxSizeInBytes; i++) {
+            size += fieldAppenders[i].computeFlattenedSizeInBytes(fieldSource(source, i), maxSizeInBytes - size);
+        }
+        return size;
+    }
+
+    /**
+     * Flattens the field dictionaries that appending positions from {@code source} would flatten.
+     */
+    void flattenStaleDictionaries(Block source)
+    {
+        for (int i = 0; i < fieldAppenders.length; i++) {
+            fieldAppenders[i].flattenStaleDictionaries(fieldSource(source, i));
+        }
+        resetSize();
+    }
+
+    /**
+     * True when a field appender buffers a dictionary with repeated ids.
+     */
+    boolean shouldForceFlushBeforeRelease()
+    {
+        for (UnnestingPositionsAppender field : fieldAppenders) {
+            if (field.shouldForceFlushBeforeRelease()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Flattens the dictionaries buffered by the field appenders.
+     */
+    void flattenPendingDictionary()
+    {
+        for (UnnestingPositionsAppender field : fieldAppenders) {
+            field.flattenPendingDictionary();
+        }
+        resetSize();
+    }
+
+    /**
+     * Returns the block whose positions a field appender receives when positions from {@code source} are appended. An RLE
+     * source is treated as flattening every field dictionary, as appending it through {@link #appendRle} does.
+     */
+    private static Block fieldSource(Block source, int field)
+    {
+        if (source instanceof RunLengthEncodedBlock) {
+            return source;
+        }
+        return ((RowBlock) source.getUnderlyingValueBlock()).getRawFieldBlocks()[field];
+    }
+
     @Override
     public void reset()
     {

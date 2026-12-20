@@ -148,7 +148,7 @@ public class PagePartitioner
         }
 
         int outputPositionCount = replicatesAnyRow && !hasAnyRowBeenReplicated ? page.getPositionCount() + positionsAppenders.length - 1 : page.getPositionCount();
-        long outputSizeInBytes = flushBeforeFlattening(page);
+        long outputSizeInBytes = flushOrFlattenStaleDictionaries(page);
         if (positionsAppenders.length == 1) {
             // single output partition, skip partition calculation
             checkState(partitionFunction.partitionCount() == 1, "partitionFunction must be single partition");
@@ -548,16 +548,22 @@ public class PagePartitioner
     }
 
     /**
-     * Enqueues output partitions which would flatten a buffered dictionary large enough to fill a page,
-     * keeping the dictionary encoding and avoiding the allocation that flattening it requires.
+     * Flushes or flattens each output partition before {@code page} is appended, so an output partition that receives no rows
+     * from it does not keep an earlier dictionary alive outside its memory reservation.
      */
-    private long flushBeforeFlattening(Page page)
+    private long flushOrFlattenStaleDictionaries(Page page)
     {
         long outputSizeInBytes = 0;
         for (int partition = 0; partition < positionsAppenders.length; partition++) {
             PositionsAppenderPageBuilder partitionPageBuilder = positionsAppenders[partition];
-            if (partitionPageBuilder != null && partitionPageBuilder.requiresFlushBeforeFlattening(page)) {
-                outputSizeInBytes += flushPartition(partition);
+            if (partitionPageBuilder == null) {
+                continue;
+            }
+            Optional<Page> flushedPage = partitionPageBuilder.flushOrFlattenStaleDictionaries(page);
+            if (flushedPage.isPresent()) {
+                Page pagePartition = flushedPage.get();
+                enqueuePage(pagePartition, partition);
+                outputSizeInBytes += adjustFlushedOutputSizeWithEagerlyReportedBytes(pagePartition.getSizeInBytes());
             }
         }
         return outputSizeInBytes;
