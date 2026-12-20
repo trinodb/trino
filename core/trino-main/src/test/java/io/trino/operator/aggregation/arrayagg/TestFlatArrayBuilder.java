@@ -99,6 +99,28 @@ public class TestFlatArrayBuilder
     }
 
     @Test
+    public void testCopyDoesNotShareNextIndexes()
+    {
+        FlatArrayBuilder original = new FlatArrayBuilder(BIGINT, valueReadFlat, valueWriteFlat, true);
+        ValueBlock valueBlock = new LongArrayBlock(1, Optional.empty(), new long[] {7});
+        for (int i = 0; i < 1024; i++) {
+            original.add(valueBlock, 0);
+        }
+        // adding the next record closes the first record group
+        original.add(valueBlock, 0);
+        original.setNextIndex(1, 2);
+
+        FlatArrayBuilder copy = original.copy();
+        long appendedIndex = copy.size();
+        copy.setNextIndex(0, appendedIndex);
+        copy.add(valueBlock, 0);
+
+        assertThat(original.write(0, new LongArrayBlockBuilder(null, 1))).isEqualTo(-1);
+        assertThat(copy.write(0, new LongArrayBlockBuilder(null, 1))).isEqualTo(appendedIndex);
+        assertThat(copy.write(1, new LongArrayBlockBuilder(null, 1))).isEqualTo(2);
+    }
+
+    @Test
     public void testCopyIsIndependent()
     {
         MethodHandle readFlat = TYPE_OPERATORS.getReadValueOperator(VARCHAR, simpleConvention(BLOCK_BUILDER, FLAT));
