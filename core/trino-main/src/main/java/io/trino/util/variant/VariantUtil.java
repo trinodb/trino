@@ -250,13 +250,15 @@ public final class VariantUtil
         return Variant.from(EMPTY_METADATA, data);
     }
 
-    // utility classes and functions for cast from VARIANT
+    // Utility functions for cast from VARIANT.
+    // The (Slice data, int offset) overloads below assume the caller has already validated
+    // that the encoded value at offset fits within its row bounds (e.g. via VariantDecoder.valueSize).
     public static Slice asVarchar(Variant variant)
     {
         return asVarchar(variant.data(), 0);
     }
 
-    private static Slice asVarchar(Slice data, int offset)
+    public static Slice asVarchar(Slice data, int offset)
     {
         byte header = data.getByte(offset);
         Header.BasicType basicType = Header.getBasicType(header);
@@ -310,7 +312,7 @@ public final class VariantUtil
         return asBoolean(variant.data(), 0);
     }
 
-    private static Boolean asBoolean(Slice data, int offset)
+    public static Boolean asBoolean(Slice data, int offset)
     {
         byte header = data.getByte(offset);
         Header.BasicType basicType = Header.getBasicType(header);
@@ -344,7 +346,7 @@ public final class VariantUtil
         return asTinyint(variant.data(), 0);
     }
 
-    private static Long asTinyint(Slice data, int offset)
+    public static Long asTinyint(Slice data, int offset)
     {
         byte header = data.getByte(offset);
         Header.BasicType basicType = Header.getBasicType(header);
@@ -386,7 +388,7 @@ public final class VariantUtil
         return asSmallint(variant.data(), 0);
     }
 
-    private static Long asSmallint(Slice data, int offset)
+    public static Long asSmallint(Slice data, int offset)
     {
         byte header = data.getByte(offset);
         Header.BasicType basicType = Header.getBasicType(header);
@@ -428,7 +430,7 @@ public final class VariantUtil
         return asInteger(variant.data(), 0);
     }
 
-    private static Long asInteger(Slice data, int offset)
+    public static Long asInteger(Slice data, int offset)
     {
         byte header = data.getByte(offset);
         Header.BasicType basicType = Header.getBasicType(header);
@@ -470,7 +472,7 @@ public final class VariantUtil
         return asBigint(variant.data(), 0);
     }
 
-    private static Long asBigint(Slice data, int offset)
+    public static Long asBigint(Slice data, int offset)
     {
         byte header = data.getByte(offset);
         Header.BasicType basicType = Header.getBasicType(header);
@@ -512,7 +514,7 @@ public final class VariantUtil
         return asReal(variant.data(), 0);
     }
 
-    private static Long asReal(Slice data, int offset)
+    public static Long asReal(Slice data, int offset)
     {
         byte header = data.getByte(offset);
         Header.BasicType basicType = Header.getBasicType(header);
@@ -546,7 +548,7 @@ public final class VariantUtil
         return asDouble(variant.data(), 0);
     }
 
-    private static Double asDouble(Slice data, int offset)
+    public static Double asDouble(Slice data, int offset)
     {
         byte header = data.getByte(offset);
         Header.BasicType basicType = Header.getBasicType(header);
@@ -651,7 +653,7 @@ public final class VariantUtil
         return asDate(variant.data(), 0);
     }
 
-    private static Long asDate(Slice data, int offset)
+    public static Long asDate(Slice data, int offset)
     {
         byte header = data.getByte(offset);
         Header.BasicType basicType = Header.getBasicType(header);
@@ -695,7 +697,7 @@ public final class VariantUtil
         return asTime(variant.data(), 0, precision);
     }
 
-    private static Long asTime(Slice data, int offset, int precision)
+    public static Long asTime(Slice data, int offset, int precision)
     {
         byte header = data.getByte(offset);
         Header.BasicType basicType = Header.getBasicType(header);
@@ -737,7 +739,7 @@ public final class VariantUtil
         return asShortTimestamp(variant.data(), 0, precision);
     }
 
-    private static Long asShortTimestamp(Slice data, int offset, int precision)
+    public static Long asShortTimestamp(Slice data, int offset, int precision)
     {
         if (precision < 0 || precision > TimestampType.MAX_SHORT_PRECISION) {
             throw new IllegalArgumentException("precision must be between 0 and " + TimestampType.MAX_SHORT_PRECISION);
@@ -784,7 +786,7 @@ public final class VariantUtil
         return asLongTimestamp(variant.data(), 0, precision);
     }
 
-    private static LongTimestamp asLongTimestamp(Slice data, int offset, int precision)
+    public static LongTimestamp asLongTimestamp(Slice data, int offset, int precision)
     {
         if (precision <= TimestampType.MAX_SHORT_PRECISION || precision > TimestampType.MAX_PRECISION) {
             throw new IllegalArgumentException("precision must be between %d and %d".formatted(TimestampType.MAX_SHORT_PRECISION, TimestampType.MAX_PRECISION));
@@ -828,7 +830,7 @@ public final class VariantUtil
         return asShortTimestampWithTimeZone(variant.data(), 0, precision);
     }
 
-    private static Long asShortTimestampWithTimeZone(Slice data, int offset, int precision)
+    public static Long asShortTimestampWithTimeZone(Slice data, int offset, int precision)
     {
         if (precision < 0 || precision > TimestampWithTimeZoneType.MAX_SHORT_PRECISION) {
             throw new IllegalArgumentException("precision must be between 0 and " + TimestampWithTimeZoneType.MAX_SHORT_PRECISION);
@@ -873,7 +875,7 @@ public final class VariantUtil
         return asLongTimestampWithTimeZone(variant.data(), 0, precision);
     }
 
-    private static LongTimestampWithTimeZone asLongTimestampWithTimeZone(Slice data, int offset, int precision)
+    public static LongTimestampWithTimeZone asLongTimestampWithTimeZone(Slice data, int offset, int precision)
     {
         if (precision <= TimestampWithTimeZoneType.MAX_SHORT_PRECISION || precision > TimestampWithTimeZoneType.MAX_PRECISION) {
             throw new IllegalArgumentException("precision must be between %d and %d".formatted(TimestampWithTimeZoneType.MAX_SHORT_PRECISION, TimestampWithTimeZoneType.MAX_PRECISION));
@@ -935,7 +937,7 @@ public final class VariantUtil
         return asUuid(variant.data(), 0);
     }
 
-    private static Slice asUuid(Slice data, int offset)
+    public static Slice asUuid(Slice data, int offset)
     {
         byte header = data.getByte(offset);
         Header.BasicType basicType = Header.getBasicType(header);
@@ -963,7 +965,7 @@ public final class VariantUtil
         return asVarbinary(variant.data(), 0);
     }
 
-    private static Slice asVarbinary(Slice data, int offset)
+    public static Slice asVarbinary(Slice data, int offset)
     {
         byte header = data.getByte(offset);
         Header.BasicType basicType = Header.getBasicType(header);
@@ -1748,7 +1750,7 @@ public final class VariantUtil
         return asJson(variant.metadata(), variant.data(), 0);
     }
 
-    private static Slice asJson(Metadata metadata, Slice data, int offset)
+    public static Slice asJson(Metadata metadata, Slice data, int offset)
     {
         try (SliceOutput output = new DynamicSliceOutput(40); JsonGenerator jsonGenerator = createJsonGenerator(JSON_MAPPER, output)) {
             toJsonValue(jsonGenerator, metadata, data, offset);

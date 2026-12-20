@@ -14,8 +14,12 @@
 package io.trino.type;
 
 import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.json.Json;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.VariantBlock;
+import io.trino.spi.function.BlockIndex;
+import io.trino.spi.function.BlockPosition;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarOperator;
@@ -25,18 +29,24 @@ import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.variant.Header;
+import io.trino.spi.variant.Metadata;
 import io.trino.spi.variant.Variant;
+import io.trino.spi.variant.VariantDecoder;
 import io.trino.util.variant.VariantUtil;
 import io.trino.util.variant.VariantWriter;
+
+import java.util.function.Consumer;
 
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.function.OperatorType.CAST;
 import static io.trino.spi.function.OperatorType.SUBSCRIPT;
 import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
+import static io.trino.spi.variant.Metadata.EMPTY_METADATA;
 import static java.lang.Float.intBitsToFloat;
 import static java.lang.Math.multiplyExact;
 import static java.lang.Math.toIntExact;
 import static java.util.Locale.ENGLISH;
+import static java.util.Objects.checkFromIndexSize;
 
 public final class VariantOperators
 {
@@ -51,6 +61,45 @@ public final class VariantOperators
         }
         checkArrayIndex(index, value.getArrayLength());
         return value.getArrayElement(toIntExact(index) - 1);
+    }
+
+    @ScalarOperator(SUBSCRIPT)
+    @SqlType(StandardTypes.VARIANT)
+    public static Variant dereference(
+            @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+            @BlockIndex int position,
+            @SqlType(StandardTypes.BIGINT) long index)
+    {
+        Slice valueSlice = block.getRawValueSlice();
+        int offset = block.getValueOffset(position);
+        int length = block.getValueLength(position);
+        checkFromIndexSize(0, 1, length);
+        byte header = valueSlice.getByte(offset);
+        if (Header.getBasicType(header) != Header.BasicType.ARRAY) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "VARIANT value is %s, not an array".formatted(variantTypeName(header)));
+        }
+        int headerPrefix = 1 + (Header.arrayIsLarge(header) ? 4 : 1);
+        checkFromIndexSize(0, headerPrefix, length);
+        checkArrayIndex(index, VariantDecoder.getArrayLength(valueSlice, offset));
+        // Validate the array header and total values size stay within this row
+        VariantDecoder.valueSize(valueSlice, offset, length);
+        VariantDecoder.ArrayLayout layout = VariantDecoder.decodeArray(valueSlice, offset);
+        int elementIndex = toIntExact(index) - 1;
+        int elementStart = layout.elementOffset(elementIndex);
+        int elementEnd = layout.elementEndOffset(elementIndex);
+        int valueEnd = offset + length;
+        if (elementStart >= valueEnd) {
+            throw new IndexOutOfBoundsException("Array element offset %d out of value range [%d, %d)".formatted(elementStart, layout.valuesStart(), valueEnd));
+        }
+        if (elementEnd < elementStart || elementEnd > valueEnd) {
+            throw new IndexOutOfBoundsException("Array element end offset %d out of value range [%d, %d]".formatted(elementEnd, elementStart, valueEnd));
+        }
+        // Bound the element slice by its slot (next element offset), matching Variant.getArrayElement
+        int slotLength = elementEnd - elementStart;
+        Metadata elementMetadata = slotLength > 0 && Header.getBasicType(valueSlice.getByte(elementStart)).isContainer()
+                ? block.getMetadata(position)
+                : EMPTY_METADATA;
+        return Variant.from(elementMetadata, valueSlice.slice(elementStart, slotLength));
     }
 
     private static void checkArrayIndex(long index, int arrayLength)
@@ -77,16 +126,121 @@ public final class VariantOperators
         return value.getObjectField(fieldName).orElse(null);
     }
 
+    @SqlNullable
+    @ScalarOperator(SUBSCRIPT)
+    @SqlType(StandardTypes.VARIANT)
+    public static Variant dereference(
+            @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+            @BlockIndex int position,
+            @SqlType(StandardTypes.VARCHAR) Slice fieldName)
+    {
+        Slice valueSlice = block.getRawValueSlice();
+        int offset = block.getValueOffset(position);
+        int length = block.getValueLength(position);
+        checkFromIndexSize(0, 1, length);
+        byte header = valueSlice.getByte(offset);
+        if (Header.getBasicType(header) != Header.BasicType.OBJECT) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "VARIANT value is %s, not an object".formatted(variantTypeName(header)));
+        }
+        int headerPrefix = 1 + (Header.objectIsLarge(header) ? 4 : 1);
+        checkFromIndexSize(0, headerPrefix, length);
+        if (VariantDecoder.getObjectFieldCount(valueSlice, offset) == 0) {
+            return null;
+        }
+        // Validate the object header and total values size stay within this row
+        VariantDecoder.valueSize(valueSlice, offset, length);
+        Metadata metadata = block.getMetadata(position);
+        int fieldStart = VariantDecoder.getObjectFieldOffset(metadata, valueSlice, offset, fieldName);
+        if (fieldStart < 0) {
+            return null;
+        }
+        int valueEnd = offset + length;
+        if (fieldStart < offset || fieldStart >= valueEnd) {
+            throw new IndexOutOfBoundsException("Object field offset %d out of value range [%d, %d)".formatted(fieldStart, offset, valueEnd));
+        }
+        int fieldSize = VariantDecoder.valueSize(valueSlice, fieldStart, valueEnd - fieldStart);
+        return Variant.from(metadata, valueSlice.slice(fieldStart, fieldSize));
+    }
+
     private static String variantTypeName(Variant value)
     {
-        if (value == null) {
-            return "null";
-        }
-        return switch (value.basicType()) {
-            case PRIMITIVE -> value.primitiveType().name().toLowerCase(ENGLISH);
+        return variantTypeName(value.data().getByte(0));
+    }
+
+    private static String variantTypeName(byte header)
+    {
+        Header.BasicType basicType = Header.getBasicType(header);
+        return switch (basicType) {
+            case PRIMITIVE -> Header.getPrimitiveType(header).name().toLowerCase(ENGLISH);
             case SHORT_STRING -> "string";
-            case OBJECT, ARRAY -> value.basicType().name().toLowerCase(ENGLISH);
+            case OBJECT, ARRAY -> basicType.name().toLowerCase(ENGLISH);
         };
+    }
+
+    @FunctionalInterface
+    private interface SliceCast
+    {
+        Object cast(Slice data, int offset);
+    }
+
+    @FunctionalInterface
+    private interface PrecisionSliceCast
+    {
+        Object cast(Slice data, int offset, int precision);
+    }
+
+    /**
+     * Validates that the variant value at {@code position} fits within this row before calling an
+     * unchecked {@link VariantUtil} cast overload. On a malformed value whose header type is not
+     * supported by the target cast, probes the header alone so the user gets the same
+     * {@code INVALID_CAST_ARGUMENT} error as the plain {@link Variant} overload.
+     */
+    private static int checkedValueOffset(VariantBlock block, int position, SliceCast headerProbe)
+    {
+        Slice valueSlice = block.getRawValueSlice();
+        int offset = block.getValueOffset(position);
+        int length = block.getValueLength(position);
+        try {
+            // Bounds-only check; result is intentionally unused
+            VariantDecoder.valueSize(valueSlice, offset, length);
+        }
+        catch (IndexOutOfBoundsException | IllegalStateException e) {
+            probeHeaderOrRethrow(valueSlice, offset, length, e, header -> headerProbe.cast(header, 0));
+        }
+        return offset;
+    }
+
+    private static int checkedValueOffset(VariantBlock block, int position, int precision, PrecisionSliceCast headerProbe)
+    {
+        Slice valueSlice = block.getRawValueSlice();
+        int offset = block.getValueOffset(position);
+        int length = block.getValueLength(position);
+        try {
+            // Bounds-only check; result is intentionally unused
+            VariantDecoder.valueSize(valueSlice, offset, length);
+        }
+        catch (IndexOutOfBoundsException | IllegalStateException e) {
+            probeHeaderOrRethrow(valueSlice, offset, length, e, header -> headerProbe.cast(header, 0, precision));
+        }
+        return offset;
+    }
+
+    private static void probeHeaderOrRethrow(
+            Slice valueSlice,
+            int offset,
+            int length,
+            RuntimeException failure,
+            Consumer<Slice> headerProbe)
+    {
+        if (length >= 1) {
+            try {
+                headerProbe.accept(Slices.wrappedBuffer(valueSlice.getByte(offset)));
+            }
+            catch (IndexOutOfBoundsException | IllegalStateException ignored) {
+                // Header type is supported by the cast; rethrow the original bounds failure
+            }
+        }
+        throw failure;
     }
 
     @SqlNullable
@@ -95,6 +249,16 @@ public final class VariantOperators
     public static Boolean castToBoolean(@SqlType(StandardTypes.VARIANT) Variant value)
     {
         return VariantUtil.asBoolean(value);
+    }
+
+    @SqlNullable
+    @ScalarOperator(CAST)
+    @SqlType(StandardTypes.BOOLEAN)
+    public static Boolean castToBoolean(
+            @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+            @BlockIndex int position)
+    {
+        return VariantUtil.asBoolean(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asBoolean));
     }
 
     @ScalarOperator(CAST)
@@ -112,6 +276,16 @@ public final class VariantOperators
         return VariantUtil.asTinyint(value);
     }
 
+    @SqlNullable
+    @ScalarOperator(CAST)
+    @SqlType(StandardTypes.TINYINT)
+    public static Long castToTinyint(
+            @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+            @BlockIndex int position)
+    {
+        return VariantUtil.asTinyint(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asTinyint));
+    }
+
     @ScalarOperator(CAST)
     @SqlType(StandardTypes.VARIANT)
     public static Variant castFromTinyint(@SqlType(StandardTypes.TINYINT) long value)
@@ -125,6 +299,16 @@ public final class VariantOperators
     public static Long castToSmallint(@SqlType(StandardTypes.VARIANT) Variant value)
     {
         return VariantUtil.asSmallint(value);
+    }
+
+    @SqlNullable
+    @ScalarOperator(CAST)
+    @SqlType(StandardTypes.SMALLINT)
+    public static Long castToSmallint(
+            @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+            @BlockIndex int position)
+    {
+        return VariantUtil.asSmallint(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asSmallint));
     }
 
     @ScalarOperator(CAST)
@@ -142,6 +326,16 @@ public final class VariantOperators
         return VariantUtil.asInteger(value);
     }
 
+    @SqlNullable
+    @ScalarOperator(CAST)
+    @SqlType(StandardTypes.INTEGER)
+    public static Long castToInteger(
+            @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+            @BlockIndex int position)
+    {
+        return VariantUtil.asInteger(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asInteger));
+    }
+
     @ScalarOperator(CAST)
     @SqlType(StandardTypes.VARIANT)
     public static Variant castFromInteger(@SqlType(StandardTypes.INTEGER) long value)
@@ -157,6 +351,16 @@ public final class VariantOperators
         return VariantUtil.asBigint(value);
     }
 
+    @SqlNullable
+    @ScalarOperator(CAST)
+    @SqlType(StandardTypes.BIGINT)
+    public static Long castToBigint(
+            @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+            @BlockIndex int position)
+    {
+        return VariantUtil.asBigint(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asBigint));
+    }
+
     @ScalarOperator(CAST)
     @SqlType(StandardTypes.VARIANT)
     public static Variant castFromBigint(@SqlType(StandardTypes.BIGINT) long value)
@@ -170,6 +374,16 @@ public final class VariantOperators
     public static Long castToReal(@SqlType(StandardTypes.VARIANT) Variant value)
     {
         return VariantUtil.asReal(value);
+    }
+
+    @SqlNullable
+    @ScalarOperator(CAST)
+    @SqlType(StandardTypes.REAL)
+    public static Long castToReal(
+            @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+            @BlockIndex int position)
+    {
+        return VariantUtil.asReal(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asReal));
     }
 
     @ScalarOperator(CAST)
@@ -188,6 +402,16 @@ public final class VariantOperators
         return VariantUtil.asDouble(value);
     }
 
+    @SqlNullable
+    @ScalarOperator(CAST)
+    @SqlType(StandardTypes.DOUBLE)
+    public static Double castToDouble(
+            @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+            @BlockIndex int position)
+    {
+        return VariantUtil.asDouble(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asDouble));
+    }
+
     @ScalarOperator(CAST)
     @SqlType(StandardTypes.VARIANT)
     public static Variant castFromDouble(@SqlType(StandardTypes.DOUBLE) double value)
@@ -201,6 +425,16 @@ public final class VariantOperators
     public static Slice castToVarchar(@SqlType(StandardTypes.VARIANT) Variant value)
     {
         return VariantUtil.asVarchar(value);
+    }
+
+    @SqlNullable
+    @ScalarOperator(CAST)
+    @SqlType(StandardTypes.VARCHAR)
+    public static Slice castToVarchar(
+            @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+            @BlockIndex int position)
+    {
+        return VariantUtil.asVarchar(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asVarchar));
     }
 
     @ScalarOperator(CAST)
@@ -219,6 +453,16 @@ public final class VariantOperators
         return VariantUtil.asVarbinary(value);
     }
 
+    @SqlNullable
+    @ScalarOperator(CAST)
+    @SqlType(StandardTypes.VARBINARY)
+    public static Slice castToVarbinary(
+            @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+            @BlockIndex int position)
+    {
+        return VariantUtil.asVarbinary(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asVarbinary));
+    }
+
     @ScalarOperator(CAST)
     @SqlType(StandardTypes.VARIANT)
     public static Variant castFromVarbinary(@SqlType(StandardTypes.VARBINARY) Slice value)
@@ -232,6 +476,16 @@ public final class VariantOperators
     public static Long castToDate(@SqlType(StandardTypes.VARIANT) Variant value)
     {
         return VariantUtil.asDate(value);
+    }
+
+    @SqlNullable
+    @ScalarOperator(CAST)
+    @SqlType(StandardTypes.DATE)
+    public static Long castToDate(
+            @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+            @BlockIndex int position)
+    {
+        return VariantUtil.asDate(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asDate));
     }
 
     @ScalarOperator(CAST)
@@ -249,6 +503,16 @@ public final class VariantOperators
         return VariantUtil.asUuid(value);
     }
 
+    @SqlNullable
+    @ScalarOperator(CAST)
+    @SqlType(StandardTypes.UUID)
+    public static Slice castToUuid(
+            @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+            @BlockIndex int position)
+    {
+        return VariantUtil.asUuid(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asUuid));
+    }
+
     @ScalarOperator(CAST)
     @SqlType(StandardTypes.VARIANT)
     public static Variant castFromUuid(@SqlType(StandardTypes.UUID) Slice value)
@@ -264,6 +528,26 @@ public final class VariantOperators
         // asJson renders the variant to canonical JSON text, so wrap it as raw text rather than
         // decoding it as the typed-item encoding.
         return Json.unchecked(VariantUtil.asJson(value));
+    }
+
+    @SqlNullable
+    @ScalarOperator(CAST)
+    @SqlType(StandardTypes.JSON)
+    public static Json castToJson(
+            @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+            @BlockIndex int position)
+    {
+        Slice valueSlice = block.getRawValueSlice();
+        int offset = block.getValueOffset(position);
+        int length = block.getValueLength(position);
+        // Validate top-level value fits in this row before decoding
+        VariantDecoder.valueSize(valueSlice, offset, length);
+        if (Header.getBasicType(valueSlice.getByte(offset)).isContainer()) {
+            // Slice containers to the row boundary so recursive child decoding cannot read into sibling rows
+            return Json.unchecked(VariantUtil.asJson(block.getMetadata(position), valueSlice.slice(offset, length), 0));
+        }
+        // Primitives are already fully bounded by valueSize above and do not recurse
+        return Json.unchecked(VariantUtil.asJson(EMPTY_METADATA, valueSlice, offset));
     }
 
     private static final VariantWriter JSON_VARIANT_WRITER = VariantWriter.create(JsonType.JSON);
@@ -286,6 +570,17 @@ public final class VariantOperators
         public static Long castToTime(@LiteralParameter("p") int precision, @SqlType(StandardTypes.VARIANT) Variant value)
         {
             return VariantUtil.asTime(value, precision);
+        }
+
+        @LiteralParameters("p")
+        @SqlNullable
+        @SqlType("time(p)")
+        public static Long castToTime(
+                @LiteralParameter("p") int precision,
+                @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+                @BlockIndex int position)
+        {
+            return VariantUtil.asTime(block.getRawValueSlice(), checkedValueOffset(block, position, precision, VariantUtil::asTime), precision);
         }
     }
 
@@ -318,9 +613,31 @@ public final class VariantOperators
         @LiteralParameters("p")
         @SqlNullable
         @SqlType("timestamp(p)")
+        public static Long castToShortTimestamp(
+                @LiteralParameter("p") int precision,
+                @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+                @BlockIndex int position)
+        {
+            return VariantUtil.asShortTimestamp(block.getRawValueSlice(), checkedValueOffset(block, position, precision, VariantUtil::asShortTimestamp), precision);
+        }
+
+        @LiteralParameters("p")
+        @SqlNullable
+        @SqlType("timestamp(p)")
         public static LongTimestamp castToLongTimestamp(@LiteralParameter("p") int precision, @SqlType(StandardTypes.VARIANT) Variant value)
         {
             return VariantUtil.asLongTimestamp(value, precision);
+        }
+
+        @LiteralParameters("p")
+        @SqlNullable
+        @SqlType("timestamp(p)")
+        public static LongTimestamp castToLongTimestamp(
+                @LiteralParameter("p") int precision,
+                @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+                @BlockIndex int position)
+        {
+            return VariantUtil.asLongTimestamp(block.getRawValueSlice(), checkedValueOffset(block, position, precision, VariantUtil::asLongTimestamp), precision);
         }
     }
 
@@ -360,9 +677,31 @@ public final class VariantOperators
         @LiteralParameters("p")
         @SqlNullable
         @SqlType("timestamp(p) with time zone")
+        public static Long castToShortTimestampWithTimeZone(
+                @LiteralParameter("p") int precision,
+                @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+                @BlockIndex int position)
+        {
+            return VariantUtil.asShortTimestampWithTimeZone(block.getRawValueSlice(), checkedValueOffset(block, position, precision, VariantUtil::asShortTimestampWithTimeZone), precision);
+        }
+
+        @LiteralParameters("p")
+        @SqlNullable
+        @SqlType("timestamp(p) with time zone")
         public static LongTimestampWithTimeZone castToLongTimestampWithTimeZone(@LiteralParameter("p") int precision, @SqlType(StandardTypes.VARIANT) Variant variant)
         {
             return VariantUtil.asLongTimestampWithTimeZone(variant, precision);
+        }
+
+        @LiteralParameters("p")
+        @SqlNullable
+        @SqlType("timestamp(p) with time zone")
+        public static LongTimestampWithTimeZone castToLongTimestampWithTimeZone(
+                @LiteralParameter("p") int precision,
+                @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
+                @BlockIndex int position)
+        {
+            return VariantUtil.asLongTimestampWithTimeZone(block.getRawValueSlice(), checkedValueOffset(block, position, precision, VariantUtil::asLongTimestampWithTimeZone), precision);
         }
     }
 
