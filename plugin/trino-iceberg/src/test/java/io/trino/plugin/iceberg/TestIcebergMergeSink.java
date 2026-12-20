@@ -39,6 +39,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
@@ -51,7 +52,9 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.util.concurrent.CompletableFuture.completedFuture;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class TestIcebergMergeSink
 {
@@ -126,6 +129,47 @@ final class TestIcebergMergeSink
         assertThat(reportedBytes.get()).isLessThan(page.getRetainedSizeInBytes() / 10);
     }
 
+    @Test
+    void testFinishChainsAsyncInsertFinishAndUpdatesWrittenBytes()
+            throws Exception
+    {
+        CompletableFuture<Collection<Slice>> insertFinishFuture = new CompletableFuture<>();
+        TestingInsertPageSink insertPageSink = new TestingInsertPageSink(0, insertFinishFuture);
+        IcebergMergeSink mergeSink = createMergeSink(2, insertPageSink, _ -> {});
+
+        mergeSink.storeMergedRows(deletionsPage("file-1", 10));
+        CompletableFuture<Collection<Slice>> finishFuture = mergeSink.finish();
+        assertThat(finishFuture.isDone()).isFalse();
+
+        Slice insertFragment = Slices.utf8Slice("insert-fragment");
+        insertPageSink.setCompletedBytes(500);
+        insertFinishFuture.complete(ImmutableList.of(insertFragment));
+
+        List<Slice> fragments = ImmutableList.copyOf(finishFuture.get(5, SECONDS));
+        assertThat(fragments).hasSize(2);
+        assertThat(fragments.getFirst()).isEqualTo(insertFragment);
+        CommitTaskData deleteTask = JsonCodec.jsonCodec(CommitTaskData.class).fromJson(fragments.get(1).getBytes());
+        assertThat(deleteTask.fileSizeInBytes()).isGreaterThan(0);
+        assertThat(mergeSink.getCompletedBytes()).isEqualTo(500 + deleteTask.fileSizeInBytes());
+    }
+
+    @Test
+    void testFinishPropagatesAsyncInsertFailure()
+    {
+        CompletableFuture<Collection<Slice>> insertFinishFuture = new CompletableFuture<>();
+        TestingInsertPageSink insertPageSink = new TestingInsertPageSink(0, insertFinishFuture);
+        IcebergMergeSink mergeSink = createMergeSink(3, insertPageSink, _ -> {});
+
+        CompletableFuture<Collection<Slice>> finishFuture = mergeSink.finish();
+        assertThat(finishFuture.isDone()).isFalse();
+        insertFinishFuture.completeExceptionally(new IllegalStateException("insert close failed"));
+
+        assertThatThrownBy(() -> finishFuture.get(5, SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("insert close failed");
+    }
+
     private static Map<String, List<Long>> deletedRowsByFile(IcebergMergeSink mergeSink)
     {
         JsonCodec<CommitTaskData> codec = JsonCodec.jsonCodec(CommitTaskData.class);
@@ -145,8 +189,13 @@ final class TestIcebergMergeSink
 
     private static IcebergMergeSink createMergeSink(ConnectorPageSink insertPageSink, MemoryContext memoryContext)
     {
+        return createMergeSink(3, insertPageSink, memoryContext);
+    }
+
+    private static IcebergMergeSink createMergeSink(int formatVersion, ConnectorPageSink insertPageSink, MemoryContext memoryContext)
+    {
         return new IcebergMergeSink(
-                3,
+                formatVersion,
                 LocationProviders.locationsFor("memory:///table", ImmutableMap.of()),
                 new DefaultIcebergFileNameProvider(),
                 new IcebergFileWriterFactory(TESTING_TYPE_MANAGER, new NodeVersion("test"), new FileFormatDataSourceStats(), new IcebergConfig(), new OrcReaderConfig(), new OrcWriterConfig(), new ParquetWriterConfig()),
@@ -221,16 +270,35 @@ final class TestIcebergMergeSink
     private static final class TestingInsertPageSink
             implements ConnectorPageSink
     {
+        private final CompletableFuture<Collection<Slice>> finishFuture;
         private long memoryUsage;
+        private long completedBytes;
 
         private TestingInsertPageSink(long memoryUsage)
+        {
+            this(memoryUsage, completedFuture(ImmutableList.of()));
+        }
+
+        private TestingInsertPageSink(long memoryUsage, CompletableFuture<Collection<Slice>> finishFuture)
+        {
+            this.memoryUsage = memoryUsage;
+            this.finishFuture = finishFuture;
+        }
+
+        void setMemoryUsage(long memoryUsage)
         {
             this.memoryUsage = memoryUsage;
         }
 
-        public void setMemoryUsage(long memoryUsage)
+        void setCompletedBytes(long completedBytes)
         {
-            this.memoryUsage = memoryUsage;
+            this.completedBytes = completedBytes;
+        }
+
+        @Override
+        public long getCompletedBytes()
+        {
+            return completedBytes;
         }
 
         @Override
@@ -248,7 +316,7 @@ final class TestIcebergMergeSink
         @Override
         public CompletableFuture<Collection<Slice>> finish()
         {
-            return completedFuture(ImmutableList.of());
+            return finishFuture;
         }
 
         @Override

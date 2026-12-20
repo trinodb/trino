@@ -486,9 +486,14 @@ public final class IcebergSessionProperties
         return session.getProperty(ORC_STRING_STATISTICS_LIMIT, DataSize.class);
     }
 
+    public static double getOrcWriterValidatePercentage(ConnectorSession session)
+    {
+        return session.getProperty(ORC_WRITER_VALIDATE_PERCENTAGE, Double.class);
+    }
+
     public static boolean isOrcWriterValidate(ConnectorSession session)
     {
-        double percentage = session.getProperty(ORC_WRITER_VALIDATE_PERCENTAGE, Double.class);
+        double percentage = getOrcWriterValidatePercentage(session);
         if (percentage == 0.0) {
             return false;
         }
