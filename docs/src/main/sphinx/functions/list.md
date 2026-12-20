@@ -91,7 +91,6 @@
 - {func}`char2hexint`
 - {func}`checksum`
 - {func}`chr`
-- {func}`classify`
 - [classifier](classifier-function)
 - [coalesce](coalesce-function)
 - {func}`codepoint`
@@ -144,7 +143,6 @@
 - {func}`element_at`
 - {func}`empty_approx_set`
 - {func}`ends_with`
-- `evaluate_classifier_predictions`
 - {func}`every`
 - {func}`exclude_columns`
 - {func}`extract`
@@ -152,7 +150,6 @@
 
 ## F
 
-- {func}`features`
 - {func}`filter`
 - [first](logical-navigation-functions)
 - {func}`first_value`
@@ -252,10 +249,6 @@
 - {func}`last_day_of_month`
 - {func}`last_value`
 - {func}`lead`
-- {func}`learn_classifier`
-- {func}`learn_libsvm_classifier`
-- {func}`learn_libsvm_regressor`
-- {func}`learn_regressor`
 - {func}`least`
 - {func}`length`
 - {func}`levenshtein_distance`
@@ -359,7 +352,6 @@
 - {func}`regexp_position`
 - {func}`regexp_replace`
 - {func}`regexp_split`
-- {func}`regress`
 - {func}`regr_intercept`
 - {func}`regr_slope`
 - {func}`render`

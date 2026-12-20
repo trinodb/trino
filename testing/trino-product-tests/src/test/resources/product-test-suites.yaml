@@ -27,7 +27,6 @@ smoke-only:
   - kafka-event-listener
   - lakehouse
   - ldap-group-provider
-  - ml
   - mongodb
   - mysql-event-listener
   - opa

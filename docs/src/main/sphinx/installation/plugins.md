@@ -225,9 +225,6 @@ included in the build and release process and the resulting the binary packages.
 * - memory
   - [](/connector/memory)
   - {download_gh}`memory`
-* - ml
-  - [](/functions/ml)
-  - {download_gh}`ml`
 * - mongodb
   - [](/connector/mongodb)
   - {download_gh}`mongodb`
