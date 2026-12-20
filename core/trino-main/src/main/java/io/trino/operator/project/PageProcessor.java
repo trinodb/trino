@@ -285,6 +285,7 @@ public class PageProcessor
                 implements ObjLongConsumer<Object>
         {
             private final ReferenceCountMap referenceCountMap = new ReferenceCountMap();
+            private final ReferenceCountMap blockReferenceCountMap = new ReferenceCountMap();
             private long retainedSizeInBytes;
 
             public long getRetainedSizeInBytes()
@@ -295,6 +296,17 @@ public class PageProcessor
             @Override
             public void accept(Object object, long size)
             {
+                if (object instanceof Block block) {
+                    // walk each block on its first report; the walk reports the block itself, which is counted
+                    int references = blockReferenceCountMap.incrementAndGet(block);
+                    if (references == 1) {
+                        block.retainedBytesForEachPart(this);
+                    }
+                    else if (references == 2) {
+                        retainedSizeInBytes += size;
+                    }
+                    return;
+                }
                 // increment the size only when it is the first reference
                 if (referenceCountMap.incrementAndGetWithExtraIdentity(object, size) == 1) {
                     retainedSizeInBytes += size;
