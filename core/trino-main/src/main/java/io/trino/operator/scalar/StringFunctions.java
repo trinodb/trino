@@ -23,7 +23,10 @@ import io.trino.operator.scalar.TrimBlockProjection.Trim;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.block.VariableWidthBlockBuilder;
+import io.trino.spi.function.BlockIndex;
+import io.trino.spi.function.BlockPosition;
 import io.trino.spi.function.ColumnarScalar;
 import io.trino.spi.function.Constraint;
 import io.trino.spi.function.Description;
@@ -128,6 +131,16 @@ public final class StringFunctions
     public static long length(@SqlType("varchar(x)") Slice slice)
     {
         return countCodePoints(slice);
+    }
+
+    @ScalarFunction("length")
+    @LiteralParameters("x")
+    @SqlType(StandardTypes.BIGINT)
+    public static long length(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock block,
+            @BlockIndex int position)
+    {
+        return countCodePoints(block.getRawSlice(), block.getRawSliceOffset(position), block.getSliceLength(position));
     }
 
     @Description("Count of code points of the given string")
@@ -278,6 +291,17 @@ public final class StringFunctions
         return stringPosition(string, 0, string.length(), substring, 1);
     }
 
+    @ScalarFunction("strpos")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.BIGINT)
+    public static long stringPosition(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock stringBlock,
+            @BlockIndex int position,
+            @SqlType("varchar(y)") Slice substring)
+    {
+        return stringPosition(stringBlock.getRawSlice(), stringBlock.getRawSliceOffset(position), stringBlock.getSliceLength(position), substring, 1);
+    }
+
     @Description("Returns index of n-th occurrence of a substring (or 0 if not found)")
     @ScalarFunction(value = "strpos", neverFails = false /* for instance==0 */)
     @LiteralParameters({"x", "y"})
@@ -285,6 +309,18 @@ public final class StringFunctions
     public static long stringPosition(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice substring, @SqlType(StandardTypes.BIGINT) long instance)
     {
         return stringPosition(string, 0, string.length(), substring, instance);
+    }
+
+    @ScalarFunction("strpos")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.BIGINT)
+    public static long stringPosition(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock stringBlock,
+            @BlockIndex int position,
+            @SqlType("varchar(y)") Slice substring,
+            @SqlType(StandardTypes.BIGINT) long instance)
+    {
+        return stringPosition(stringBlock.getRawSlice(), stringBlock.getRawSliceOffset(position), stringBlock.getSliceLength(position), substring, instance);
     }
 
     private static long stringPosition(Slice string, int stringOffset, int stringLength, Slice substring, long instance)
@@ -1304,6 +1340,17 @@ public final class StringFunctions
         return startsWith(source, 0, source.length(), prefix);
     }
 
+    @ScalarFunction("starts_with")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.BOOLEAN)
+    public static boolean startsWith(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock sourceBlock,
+            @BlockIndex int position,
+            @SqlType("varchar(y)") Slice prefix)
+    {
+        return startsWith(sourceBlock.getRawSlice(), sourceBlock.getRawSliceOffset(position), sourceBlock.getSliceLength(position), prefix);
+    }
+
     private static boolean startsWith(Slice source, int sourceOffset, int sourceLength, Slice prefix)
     {
         int prefixLength = prefix.length();
@@ -1317,6 +1364,17 @@ public final class StringFunctions
     public static boolean endsWith(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice suffix)
     {
         return endsWith(source, 0, source.length(), suffix);
+    }
+
+    @ScalarFunction("ends_with")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.BOOLEAN)
+    public static boolean endsWith(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock sourceBlock,
+            @BlockIndex int position,
+            @SqlType("varchar(y)") Slice suffix)
+    {
+        return endsWith(sourceBlock.getRawSlice(), sourceBlock.getRawSliceOffset(position), sourceBlock.getSliceLength(position), suffix);
     }
 
     private static boolean endsWith(Slice source, int sourceOffset, int sourceLength, Slice suffix)

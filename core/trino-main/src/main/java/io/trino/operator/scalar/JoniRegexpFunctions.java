@@ -27,6 +27,9 @@ import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.VariableWidthBlock;
+import io.trino.spi.function.BlockIndex;
+import io.trino.spi.function.BlockPosition;
 import io.trino.spi.function.Constraint;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
@@ -60,6 +63,21 @@ public final class JoniRegexpFunctions
     {
         Matcher matcher = matcher(source, pattern);
         return search(matcher, source, 0) != -1;
+    }
+
+    @ScalarFunction("regexp_like")
+    @LiteralParameters("x")
+    @SqlType(StandardTypes.BOOLEAN)
+    public static boolean regexpLike(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock block,
+            @BlockIndex int position,
+            @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
+    {
+        Slice rawSlice = block.getRawSlice();
+        int base = rawSlice.byteArrayOffset() + block.getRawSliceOffset(position);
+        int end = base + block.getSliceLength(position);
+        Matcher matcher = pattern.regex().matcher(rawSlice.byteArray(), base, end);
+        return getSearchingOffset(matcher, base, end) != -1;
     }
 
     static Matcher matcher(Slice source, JoniRegexp pattern)
