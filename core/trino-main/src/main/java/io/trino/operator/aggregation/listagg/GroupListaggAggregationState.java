@@ -74,7 +74,8 @@ public class GroupListaggAggregationState
         return super.getEstimatedSize() +
                 sizeOf(groupHeadPositions) +
                 sizeOf(groupTailPositions) +
-                sizeOf(groupSize);
+                sizeOf(groupSize) +
+                out.getRetainedSize();
     }
 
     @Override

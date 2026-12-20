@@ -13,6 +13,7 @@
  */
 package io.trino.operator.aggregation.listagg;
 
+import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.TrinoException;
@@ -226,6 +227,34 @@ public class TestListaggAggregationFunction
                 createBooleansBlock(false, false, false),
                 createStringsBlock("", "", ""),
                 createBooleansBlock(false, false, false));
+    }
+
+    @Test
+    public void testOutputBufferMemory()
+    {
+        String largeValue = "x".repeat(100_000);
+        var state = new GroupListaggAggregationState();
+        state.ensureCapacity(2);
+        state.initialize(utf8Slice(","), true, utf8Slice("..."), false);
+        state.setGroupId(0);
+        state.add(createStringsBlock(largeValue), 0);
+        state.setGroupId(1);
+        state.add(createStringsBlock("y"), 0);
+
+        // the buffer that assembles a group's result stays allocated for the next group
+        DynamicSliceOutput expectedBuffer = new DynamicSliceOutput(0);
+        long emptyBufferSize = expectedBuffer.getRetainedSize();
+        expectedBuffer.writeBytes(utf8Slice(largeValue));
+        long sizeBeforeOutput = state.getEstimatedSize();
+        state.setGroupId(0);
+        state.write(VARCHAR.createBlockBuilder(null, 1, largeValue.length()));
+        assertThat(state.getEstimatedSize()).isEqualTo(sizeBeforeOutput + expectedBuffer.getRetainedSize() - emptyBufferSize);
+
+        // a smaller result reuses the buffer, so it is charged once
+        long sizeAfterLargeOutput = state.getEstimatedSize();
+        state.setGroupId(1);
+        state.write(VARCHAR.createBlockBuilder(null, 1, 1));
+        assertThat(state.getEstimatedSize()).isEqualTo(sizeAfterLargeOutput);
     }
 
     private static String getOutputStateOnlyValue(SingleListaggAggregationState state, int maxOutputLengthInBytes)
