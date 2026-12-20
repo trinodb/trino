@@ -285,59 +285,6 @@ public class FlatGroupByHash
         return groupId;
     }
 
-    private static final class DictionaryLookBack
-    {
-        private static final int INSTANCE_SIZE = instanceSize(DictionaryLookBack.class);
-        private final Block dictionary;
-        private final int[] processed;
-
-        public DictionaryLookBack(Block dictionary)
-        {
-            this.dictionary = dictionary;
-            this.processed = new int[dictionary.getPositionCount()];
-            Arrays.fill(processed, -1);
-        }
-
-        private DictionaryLookBack(DictionaryLookBack other)
-        {
-            dictionary = other.dictionary;
-            processed = Arrays.copyOf(other.processed, other.processed.length);
-        }
-
-        public Block getDictionary()
-        {
-            return dictionary;
-        }
-
-        public int getGroupId(int position)
-        {
-            return processed[position];
-        }
-
-        public boolean isProcessed(int position)
-        {
-            return processed[position] != -1;
-        }
-
-        public void setProcessed(int position, int groupId)
-        {
-            processed[position] = groupId;
-        }
-
-        public long getRetainedSizeInBytes()
-        {
-            return sumExact(
-                    INSTANCE_SIZE,
-                    sizeOf(processed),
-                    dictionary.getRetainedSizeInBytes());
-        }
-
-        public DictionaryLookBack copy()
-        {
-            return new DictionaryLookBack(this);
-        }
-    }
-
     @VisibleForTesting
     class AddNonDictionaryPageWork
             implements Work<Void>

@@ -626,48 +626,4 @@ public class BigintGroupByHash
         }
         return true;
     }
-
-    private static final class DictionaryLookBack
-    {
-        private final Block dictionary;
-        private final int[] processed;
-
-        public DictionaryLookBack(Block dictionary)
-        {
-            this.dictionary = dictionary;
-            this.processed = new int[dictionary.getPositionCount()];
-            Arrays.fill(processed, -1);
-        }
-
-        private DictionaryLookBack(DictionaryLookBack other)
-        {
-            this.dictionary = other.dictionary;
-            this.processed = Arrays.copyOf(other.processed, other.processed.length);
-        }
-
-        public Block getDictionary()
-        {
-            return dictionary;
-        }
-
-        public int getGroupId(int position)
-        {
-            return processed[position];
-        }
-
-        public boolean isProcessed(int position)
-        {
-            return processed[position] != -1;
-        }
-
-        public void setProcessed(int position, int groupId)
-        {
-            processed[position] = groupId;
-        }
-
-        public DictionaryLookBack copy()
-        {
-            return new DictionaryLookBack(this);
-        }
-    }
 }
