@@ -126,9 +126,27 @@ public class GroupListaggAggregationState
     }
 
     @Override
+    protected boolean isEmpty()
+    {
+        return groupId >= groupSize.length || groupSize[groupId] == 0;
+    }
+
+    @Override
+    protected void writeAll(VariableWidthBlockBuilder valueBuilder)
+    {
+        long index = groupHeadPositions[groupId];
+        while (index != -1) {
+            byte[] records = getRecords(index);
+            int recordOffset = getRecordOffset(index);
+            writeValue(records, recordOffset, valueBuilder);
+            index = (long) LONG_HANDLE.get(records, recordOffset + recordNextIndexOffset);
+        }
+    }
+
+    @Override
     public void write(VariableWidthBlockBuilder blockBuilder)
     {
-        if (groupSize[groupId] == 0) {
+        if (isEmpty()) {
             blockBuilder.appendNull();
             return;
         }

@@ -188,7 +188,7 @@ public abstract class AbstractListaggAggregationState
     @Override
     public void serialize(RowBlockBuilder rowBlockBuilder)
     {
-        if (size == 0) {
+        if (isEmpty()) {
             rowBlockBuilder.appendNull();
             return;
         }
@@ -198,32 +198,21 @@ public abstract class AbstractListaggAggregationState
             VARCHAR.writeSlice(fieldBuilders.get(2), overflowFiller);
             BOOLEAN.writeBoolean(fieldBuilders.get(3), showOverflowEntryCount);
 
-            ((ArrayBlockBuilder) fieldBuilders.get(4)).buildEntry(elementBuilder -> {
-                VariableWidthBlockBuilder valueBuilder = (VariableWidthBlockBuilder) elementBuilder;
-                for (byte[] records : closedRecordGroups) {
-                    int recordOffset = 0;
-                    for (int recordIndex = 0; recordIndex < RECORDS_PER_GROUP; recordIndex++) {
-                        writeValue(records, recordOffset, valueBuilder);
-                        recordOffset += recordSize;
-                    }
-                }
-                int recordsInOpenGroup = openRecordGroupSize();
-                int recordOffset = 0;
-                for (int recordIndex = 0; recordIndex < recordsInOpenGroup; recordIndex++) {
-                    writeValue(openRecordGroup, recordOffset, valueBuilder);
-                    recordOffset += recordSize;
-                }
-            });
+            ((ArrayBlockBuilder) fieldBuilders.get(4)).buildEntry(elementBuilder -> writeAll((VariableWidthBlockBuilder) elementBuilder));
         });
     }
 
-    private void writeValue(byte[] records, int recordOffset, VariableWidthBlockBuilder elementBuilder)
+    protected abstract boolean isEmpty();
+
+    protected abstract void writeAll(VariableWidthBlockBuilder valueBuilder);
+
+    protected final void writeValue(byte[] records, int recordOffset, VariableWidthBlockBuilder valueBuilder)
     {
         byte[] variableWidthChunk = variableWidthData.getChunk(records, recordOffset);
         int valueOffset = getChunkOffset(records, recordOffset);
         int valueLength = VariableWidthData.getValueLength(records, recordOffset);
 
-        elementBuilder.writeEntry(variableWidthChunk, valueOffset, valueLength);
+        valueBuilder.writeEntry(variableWidthChunk, valueOffset, valueLength);
     }
 
     @Override

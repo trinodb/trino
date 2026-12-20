@@ -43,9 +43,33 @@ public class SingleListaggAggregationState
     }
 
     @Override
+    protected boolean isEmpty()
+    {
+        return size() == 0;
+    }
+
+    @Override
+    protected void writeAll(VariableWidthBlockBuilder valueBuilder)
+    {
+        for (byte[] records : closedRecordGroups) {
+            int recordOffset = 0;
+            for (int recordIndex = 0; recordIndex < RECORDS_PER_GROUP; recordIndex++) {
+                writeValue(records, recordOffset, valueBuilder);
+                recordOffset += recordSize;
+            }
+        }
+        int recordsInOpenGroup = openRecordGroupSize();
+        int recordOffset = 0;
+        for (int recordIndex = 0; recordIndex < recordsInOpenGroup; recordIndex++) {
+            writeValue(openRecordGroup, recordOffset, valueBuilder);
+            recordOffset += recordSize;
+        }
+    }
+
+    @Override
     public void write(VariableWidthBlockBuilder blockBuilder)
     {
-        if (size() == 0) {
+        if (isEmpty()) {
             blockBuilder.appendNull();
             return;
         }
