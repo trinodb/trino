@@ -368,18 +368,6 @@ For more details, see {doc}`lambda`
 - {func}`regexp_replace`
 - {func}`transform`
 
-## Machine learning
-
-For more details, see {doc}`ml`
-
-- {func}`classify`
-- {func}`features`
-- {func}`learn_classifier`
-- {func}`learn_libsvm_classifier`
-- {func}`learn_libsvm_regressor`
-- {func}`learn_regressor`
-- {func}`regress`
-
 ## Map
 
 For more details, see {doc}`map`

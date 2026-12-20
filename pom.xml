@@ -95,7 +95,6 @@
         <module>plugin/trino-loki</module>
         <module>plugin/trino-mariadb</module>
         <module>plugin/trino-memory</module>
-        <module>plugin/trino-ml</module>
         <module>plugin/trino-mongodb</module>
         <module>plugin/trino-mysql</module>
         <module>plugin/trino-mysql-event-listener</module>
@@ -387,12 +386,6 @@
                 <groupId>com.exasol</groupId>
                 <artifactId>exasol-jdbc</artifactId>
                 <version>26.2.11</version>
-            </dependency>
-
-            <dependency>
-                <groupId>com.facebook.thirdparty</groupId>
-                <artifactId>libsvm</artifactId>
-                <version>3.18.1</version>
             </dependency>
 
             <dependency>

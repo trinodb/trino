@@ -28,9 +28,8 @@ Note that the `ImmutableSet` class is a utility class from Guava.
 The `getFunctions()` method contains all of the classes for the functions
 that we will implement below in this tutorial.
 
-For a full example in the codebase, see either the `trino-ml` module for
-machine learning functions or the `trino-teradata-functions` module for
-Teradata-compatible functions, both in the `plugin` directory of the Trino
+For a full example in the codebase, see the `trino-teradata-functions` module
+for Teradata-compatible functions in the `plugin` directory of the Trino
 source.
 
 ## Scalar function implementation
