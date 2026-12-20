@@ -13,19 +13,23 @@
  */
 package io.trino.operator.aggregation.state;
 
-import io.airlift.slice.SizeOf;
+import com.google.common.collect.ImmutableList;
 import io.airlift.stats.TDigest;
 import io.trino.array.ObjectBigArray;
 import io.trino.spi.function.AccumulatorStateFactory;
 
 import java.util.List;
 
+import static io.airlift.slice.SizeOf.DOUBLE_INSTANCE_SIZE;
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static java.util.Objects.requireNonNull;
 
 public class TDigestAndPercentileArrayStateFactory
         implements AccumulatorStateFactory<TDigestAndPercentileArrayState>
 {
+    private static final int PERCENTILES_LIST_INSTANCE_SIZE = instanceSize(ImmutableList.class);
+
     @Override
     public TDigestAndPercentileArrayState createSingleState()
     {
@@ -75,7 +79,12 @@ public class TDigestAndPercentileArrayStateFactory
         @Override
         public void setPercentiles(List<Double> percentiles)
         {
-            percentilesArray.set(getGroupId(), requireNonNull(percentiles, "percentiles is null"));
+            requireNonNull(percentiles, "percentiles is null");
+            List<Double> previous = percentilesArray.getAndSet(getGroupId(), percentiles);
+            size += estimatedPercentilesSize(percentiles);
+            if (previous != null) {
+                size -= estimatedPercentilesSize(previous);
+            }
         }
 
         @Override
@@ -136,9 +145,15 @@ public class TDigestAndPercentileArrayStateFactory
                 estimatedSize += digest.estimatedInMemorySizeInBytes();
             }
             if (percentiles != null) {
-                estimatedSize += SizeOf.sizeOfDoubleArray(percentiles.size());
+                estimatedSize += estimatedPercentilesSize(percentiles);
             }
             return estimatedSize;
         }
+    }
+
+    // the percentiles are an immutable list of boxed doubles: the list, its element array, and a Double per percentile
+    private static long estimatedPercentilesSize(List<Double> percentiles)
+    {
+        return PERCENTILES_LIST_INSTANCE_SIZE + sizeOfObjectArray(percentiles.size()) + (long) DOUBLE_INSTANCE_SIZE * percentiles.size();
     }
 }
