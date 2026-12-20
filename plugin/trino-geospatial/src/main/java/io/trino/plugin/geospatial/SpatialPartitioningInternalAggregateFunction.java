@@ -67,6 +67,7 @@ public final class SpatialPartitioningInternalAggregateFunction
         List<Rectangle> samples = state.getSamples();
         if (samples.size() <= MAX_SAMPLE_COUNT) {
             samples.add(extent);
+            state.addMemoryUsage(extent.estimateMemorySize());
         }
         else {
             long sampleIndex = ThreadLocalRandom.current().nextLong(state.getCount());

@@ -38,4 +38,6 @@ public interface SpatialPartitioningState
     List<Rectangle> getSamples();
 
     void setSamples(List<Rectangle> samples);
+
+    void addMemoryUsage(long value);
 }
