@@ -1028,6 +1028,12 @@ public class TestNumberOperators
 
         assertThat(assertions.operator(MULTIPLY, "NUMBER 'NaN'", "NUMBER 'NaN'"))
                 .isEqualTo(number(NaN));
+
+        // result exceeds the representable range
+        assertTrinoExceptionThrownBy(assertions.operator(MULTIPLY, "NUMBER '1e10000'", "NUMBER '1e10000'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE);
+        assertTrinoExceptionThrownBy(assertions.operator(MULTIPLY, "NUMBER '1e-10000'", "NUMBER '1e-10000'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE);
     }
 
     @Test

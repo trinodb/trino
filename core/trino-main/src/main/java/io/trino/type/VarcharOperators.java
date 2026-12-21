@@ -179,7 +179,7 @@ public final class VarcharOperators
                 case String trimmed -> new TrinoNumber.BigDecimalValue(new BigDecimal(trimmed));
             });
         }
-        catch (IllegalArgumentException e) {
+        catch (IllegalArgumentException | TrinoException e) {
             throw new TrinoException(INVALID_CAST_ARGUMENT, format("Cannot cast '%s' to NUMBER", value), e);
         }
     }

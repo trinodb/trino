@@ -16,6 +16,7 @@ package io.trino.spi.type;
 import com.google.errorprone.annotations.CheckReturnValue;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.spi.TrinoException;
 import io.trino.spi.type.Verify.VerifyException;
 
 import java.math.BigDecimal;
@@ -24,6 +25,7 @@ import java.util.Comparator;
 import java.util.HexFormat;
 
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.DecimalType.checkArgument;
 import static io.trino.spi.type.Verify.verify;
 import static java.math.RoundingMode.HALF_UP;
@@ -170,6 +172,9 @@ public class TrinoNumber
                                     normalized.scale() - (normalized.precision() - maxDecimalPrecision),
                                     HALF_UP)
                             .stripTrailingZeros();
+                }
+                if (normalized.scale() < MIN_SCALE || normalized.scale() > MAX_SCALE) {
+                    throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "NUMBER value out of range: " + normalized);
                 }
                 BigInteger unscaledValue = normalized.unscaledValue();
                 boolean negated = unscaledValue.signum() < 0;
