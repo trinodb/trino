@@ -754,6 +754,355 @@ public class TestIcebergV3
     }
 
     @Test
+    void testV3NestedStructInitialDefault()
+    {
+        for (String format : List.of("PARQUET", "ORC", "AVRO")) {
+            String tableName = "v3_nested_defaults_" + format.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            assertUpdate("CREATE TABLE " + tableName + " (id INTEGER, meta ROW(k INTEGER)) WITH (format = '" + format + "')");
+            assertUpdate(
+                    "INSERT INTO " + tableName + " VALUES " +
+                            "(0, CAST(NULL AS ROW(k INTEGER))), " +
+                            "(1, ROW(10)), " +
+                            "(2, ROW(20))",
+                    3);
+
+            loadTable(tableName).updateSchema()
+                    .addColumn("def_col", Types.IntegerType.get(), Expressions.lit(42))
+                    .addColumn("meta", "extra", Types.IntegerType.get(), Expressions.lit(77))
+                    .commit();
+
+            assertUpdate(
+                    "INSERT INTO " + tableName + " VALUES " +
+                            "(3, CAST(ROW(30, 100) AS ROW(k INTEGER, extra INTEGER)), 100), " +
+                            "(4, CAST(ROW(40, NULL) AS ROW(k INTEGER, extra INTEGER)), NULL)",
+                    2);
+
+            for (boolean projectionPushdown : List.of(true, false)) {
+                Session session = Session.builder(getSession())
+                        .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "projection_pushdown_enabled", String.valueOf(projectionPushdown))
+                        .build();
+
+                assertQuery(
+                        session,
+                        "SELECT id, def_col, meta.extra FROM " + tableName + " ORDER BY id",
+                        "VALUES (0, 42, NULL), (1, 42, 77), (2, 42, 77), (3, 100, 100), (4, NULL, NULL)");
+                assertQuery(
+                        session,
+                        "SELECT id, meta.k, meta.extra FROM " + tableName + " ORDER BY id",
+                        "VALUES (0, NULL, NULL), (1, 10, 77), (2, 20, 77), (3, 30, 100), (4, 40, NULL)");
+                assertQuery(
+                        session,
+                        "SELECT id, meta.extra, meta.k FROM " + tableName + " ORDER BY id",
+                        "VALUES (0, NULL, NULL), (1, 77, 10), (2, 77, 20), (3, 100, 30), (4, NULL, 40)");
+                assertQuery(
+                        session,
+                        "SELECT id, meta.extra FROM " + tableName + " WHERE meta.extra = 77 ORDER BY id",
+                        "VALUES (1, 77), (2, 77)");
+                assertQuery(
+                        session,
+                        "SELECT id, meta.extra FROM " + tableName + " WHERE meta.extra IS NULL ORDER BY id",
+                        "VALUES (0, NULL), (4, NULL)");
+            }
+
+            assertUpdate("DROP TABLE " + tableName);
+        }
+    }
+
+    @Test
+    void testV3NestedStructMultipleBranchesInitialDefault()
+    {
+        for (String format : List.of("PARQUET", "ORC", "AVRO")) {
+            String tableName = "v3_nested_branches_" + format.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            try {
+                assertUpdate("CREATE TABLE " + tableName + " (id INTEGER, meta ROW(a ROW(k INTEGER), b ROW(k INTEGER))) WITH (format = '" + format + "')");
+                assertUpdate(
+                        "INSERT INTO " + tableName + " VALUES " +
+                                "(1, ROW(ROW(1), NULL)), " +
+                                "(2, ROW(NULL, ROW(2)))",
+                        2);
+
+                loadTable(tableName).updateSchema()
+                        .addColumn("meta.a", "x", Types.IntegerType.get(), Expressions.lit(77))
+                        .addColumn("meta.b", "y", Types.IntegerType.get(), Expressions.lit(88))
+                        .commit();
+
+                assertQuery(
+                        "SELECT id, meta.a.x, meta.b.y FROM " + tableName + " ORDER BY id",
+                        "VALUES (1, 77, NULL), (2, NULL, 88)");
+                assertQuery(
+                        "SELECT id, meta.b.y, meta.a.x FROM " + tableName + " ORDER BY id",
+                        "VALUES (1, NULL, 77), (2, 88, NULL)");
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            }
+        }
+    }
+
+    @Test
+    void testV3NestedStructDeletedFirstLeafInitialDefault()
+    {
+        for (String format : List.of("PARQUET", "ORC", "AVRO")) {
+            String tableName = "v3_nested_deleted_" + format.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            try {
+                assertUpdate("CREATE TABLE " + tableName + " (id INTEGER, meta ROW(old INTEGER, k INTEGER)) WITH (format = '" + format + "')");
+                assertUpdate("INSERT INTO " + tableName + " VALUES (1, ROW(1, 2))", 1);
+
+                loadTable(tableName).updateSchema()
+                        .deleteColumn("meta.old")
+                        .addColumn("meta", "x", Types.IntegerType.get(), Expressions.lit(77))
+                        .commit();
+
+                assertQuery("SELECT id, meta.x FROM " + tableName, "VALUES (1, 77)");
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            }
+        }
+    }
+
+    @Test
+    void testV3NestedStructAllOldLeavesDeletedInitialDefault()
+    {
+        for (String format : List.of("PARQUET", "ORC", "AVRO")) {
+            String tableName = "v3_nested_all_deleted_" + format.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            try {
+                assertUpdate("CREATE TABLE " + tableName + " (id INTEGER, meta ROW(old INTEGER)) WITH (format = '" + format + "')");
+                assertUpdate(
+                        "INSERT INTO " + tableName + " VALUES " +
+                                "(1, ROW(1)), " +
+                                "(2, NULL)",
+                        2);
+
+                loadTable(tableName).updateSchema()
+                        .addColumn("meta", "x", Types.IntegerType.get(), Expressions.lit(77))
+                        .deleteColumn("meta.old")
+                        .commit();
+
+                assertQuery(
+                        "SELECT id, meta.x FROM " + tableName + " ORDER BY id",
+                        "VALUES (1, 77), (2, NULL)");
+                for (boolean projectionPushdown : List.of(true, false)) {
+                    Session session = Session.builder(getSession())
+                            .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "projection_pushdown_enabled", String.valueOf(projectionPushdown))
+                            .build();
+                    assertQuery(
+                            session,
+                            "SELECT id, meta.x FROM " + tableName + " ORDER BY id",
+                            "VALUES (1, 77), (2, NULL)");
+                }
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            }
+        }
+    }
+
+    @Test
+    void testV3NestedStructOnlyListChildInitialDefault()
+    {
+        for (String format : List.of("PARQUET", "ORC", "AVRO")) {
+            String tableName = "v3_nested_only_list_" + format.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            try {
+                assertUpdate("CREATE TABLE " + tableName + " (id INTEGER, meta ROW(items ARRAY(INTEGER))) WITH (format = '" + format + "')");
+                assertUpdate(
+                        "INSERT INTO " + tableName + " VALUES " +
+                                "(1, ROW(ARRAY[1, 2])), " +
+                                "(2, ROW(CAST(ARRAY[] AS ARRAY(INTEGER)))), " +
+                                "(3, ROW(CAST(NULL AS ARRAY(INTEGER)))), " +
+                                "(4, CAST(NULL AS ROW(items ARRAY(INTEGER))))",
+                        4);
+
+                loadTable(tableName).updateSchema()
+                        .addColumn("meta", "x", Types.IntegerType.get(), Expressions.lit(77))
+                        .commit();
+
+                for (boolean projectionPushdown : List.of(true, false)) {
+                    Session session = Session.builder(getSession())
+                            .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "projection_pushdown_enabled", String.valueOf(projectionPushdown))
+                            .build();
+                    assertQuery(
+                            session,
+                            "SELECT id, meta.x FROM " + tableName + " ORDER BY id",
+                            "VALUES (1, 77), (2, 77), (3, 77), (4, NULL)");
+                }
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            }
+        }
+    }
+
+    @Test
+    void testV3NestedStructOnlyMapChildInitialDefault()
+    {
+        for (String format : List.of("PARQUET", "ORC", "AVRO")) {
+            String tableName = "v3_nested_only_map_" + format.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            try {
+                assertUpdate("CREATE TABLE " + tableName + " (id INTEGER, meta ROW(tags MAP(VARCHAR, INTEGER))) WITH (format = '" + format + "')");
+                assertUpdate(
+                        "INSERT INTO " + tableName + " VALUES " +
+                                "(1, ROW(MAP(ARRAY['a'], ARRAY[1]))), " +
+                                "(2, ROW(CAST(NULL AS MAP(VARCHAR, INTEGER)))), " +
+                                "(3, CAST(NULL AS ROW(tags MAP(VARCHAR, INTEGER))))",
+                        3);
+
+                loadTable(tableName).updateSchema()
+                        .addColumn("meta", "x", Types.IntegerType.get(), Expressions.lit(77))
+                        .commit();
+
+                for (boolean projectionPushdown : List.of(true, false)) {
+                    Session session = Session.builder(getSession())
+                            .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "projection_pushdown_enabled", String.valueOf(projectionPushdown))
+                            .build();
+                    assertQuery(
+                            session,
+                            "SELECT id, meta.x FROM " + tableName + " ORDER BY id",
+                            "VALUES (1, 77), (2, 77), (3, NULL)");
+                }
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            }
+        }
+    }
+
+    @Test
+    void testV3NestedStructOnlyDeletedListChildInitialDefault()
+    {
+        for (String format : List.of("PARQUET", "ORC", "AVRO")) {
+            String tableName = "v3_nested_only_deleted_list_" + format.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            try {
+                assertUpdate("CREATE TABLE " + tableName + " (id INTEGER, meta ROW(old ARRAY(INTEGER))) WITH (format = '" + format + "')");
+                assertUpdate(
+                        "INSERT INTO " + tableName + " VALUES " +
+                                "(1, ROW(ARRAY[1])), " +
+                                "(2, NULL)",
+                        2);
+
+                loadTable(tableName).updateSchema()
+                        .addColumn("meta", "x", Types.IntegerType.get(), Expressions.lit(77))
+                        .deleteColumn("meta.old")
+                        .commit();
+
+                for (boolean projectionPushdown : List.of(true, false)) {
+                    Session session = Session.builder(getSession())
+                            .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "projection_pushdown_enabled", String.valueOf(projectionPushdown))
+                            .build();
+                    assertQuery(
+                            session,
+                            "SELECT id, meta.x FROM " + tableName + " ORDER BY id",
+                            "VALUES (1, 77), (2, NULL)");
+                }
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            }
+        }
+    }
+
+    @Test
+    void testV3NestedStructOnlyDeletedMapChildInitialDefault()
+    {
+        for (String format : List.of("PARQUET", "ORC", "AVRO")) {
+            String tableName = "v3_nested_only_deleted_map_" + format.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            try {
+                assertUpdate("CREATE TABLE " + tableName + " (id INTEGER, meta ROW(old MAP(INTEGER, INTEGER))) WITH (format = '" + format + "')");
+                assertUpdate(
+                        "INSERT INTO " + tableName + " VALUES " +
+                                "(1, ROW(MAP(ARRAY[1], ARRAY[2]))), " +
+                                "(2, NULL)",
+                        2);
+
+                loadTable(tableName).updateSchema()
+                        .addColumn("meta", "x", Types.IntegerType.get(), Expressions.lit(77))
+                        .deleteColumn("meta.old")
+                        .commit();
+
+                for (boolean projectionPushdown : List.of(true, false)) {
+                    Session session = Session.builder(getSession())
+                            .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "projection_pushdown_enabled", String.valueOf(projectionPushdown))
+                            .build();
+                    assertQuery(
+                            session,
+                            "SELECT id, meta.x FROM " + tableName + " ORDER BY id",
+                            "VALUES (1, 77), (2, NULL)");
+                }
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            }
+        }
+    }
+
+    @Test
+    void testV3NestedStructComplexSiblingsInitialDefault()
+    {
+        for (String format : List.of("PARQUET", "ORC", "AVRO")) {
+            String tableName = "v3_nested_complex_siblings_" + format.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            try {
+                assertUpdate("CREATE TABLE " + tableName + " (id INTEGER, meta ROW(k INTEGER, items ARRAY(INTEGER), tags MAP(VARCHAR, INTEGER))) WITH (format = '" + format + "')");
+                assertUpdate(
+                        "INSERT INTO " + tableName + " VALUES " +
+                                "(1, ROW(1, ARRAY[2], MAP(ARRAY['a'], ARRAY[3]))), " +
+                                "(2, NULL)",
+                        2);
+
+                loadTable(tableName).updateSchema()
+                        .addColumn("meta", "x", Types.IntegerType.get(), Expressions.lit(77))
+                        .commit();
+
+                assertQuery(
+                        "SELECT id, meta.x, meta.items[1], meta.tags['a'] FROM " + tableName + " ORDER BY id",
+                        "VALUES (1, 77, 2, 3), (2, NULL, NULL, NULL)");
+                assertQuery(
+                        "SELECT id, meta.items[1], meta.x FROM " + tableName + " ORDER BY id",
+                        "VALUES (1, 2, 77), (2, NULL, NULL)");
+                assertQuery(
+                        "SELECT id, meta.tags['a'], meta.x FROM " + tableName + " ORDER BY id",
+                        "VALUES (1, 3, 77), (2, NULL, NULL)");
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            }
+        }
+    }
+
+    @Test
+    void testV3NestedStructMissingIntermediateAncestorInitialDefault()
+    {
+        for (String format : List.of("PARQUET", "ORC", "AVRO")) {
+            String tableName = "v3_nested_intermediate_" + format.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            try {
+                assertUpdate("CREATE TABLE " + tableName + " (id INTEGER, meta ROW(k INTEGER)) WITH (format = '" + format + "')");
+                assertUpdate("INSERT INTO " + tableName + " VALUES (1, ROW(10))", 1);
+
+                loadTable(tableName).updateSchema()
+                        .addColumn("meta", "details", Types.StructType.of(
+                                Types.NestedField.optional("extra")
+                                        .withId(100)
+                                        .ofType(Types.IntegerType.get())
+                                        .withInitialDefault(Expressions.lit(77))
+                                        .build()))
+                        .commit();
+
+                for (boolean projectionPushdown : List.of(true, false)) {
+                    Session session = Session.builder(getSession())
+                            .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "projection_pushdown_enabled", String.valueOf(projectionPushdown))
+                            .build();
+                    assertQuery(
+                            session,
+                            "SELECT id, meta.details.extra FROM " + tableName + " ORDER BY id",
+                            "VALUES (1, NULL)");
+                }
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            }
+        }
+    }
+
+    @Test
     void testV3WriteDefault()
     {
         // Create a data file with only 'id' column

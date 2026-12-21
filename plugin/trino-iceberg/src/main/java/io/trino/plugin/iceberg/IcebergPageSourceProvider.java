@@ -139,6 +139,7 @@ import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.MessageColumnIO;
 import org.apache.parquet.schema.GroupType;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 
@@ -147,7 +148,9 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -185,7 +188,12 @@ import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
 import static io.trino.parquet.predicate.PredicateUtils.buildPredicate;
 import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
 import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.createDataSource;
+import static io.trino.plugin.iceberg.ColumnIdentity.TypeCategory.ARRAY;
+import static io.trino.plugin.iceberg.ColumnIdentity.TypeCategory.MAP;
 import static io.trino.plugin.iceberg.ColumnIdentity.TypeCategory.PRIMITIVE;
+import static io.trino.plugin.iceberg.ColumnIdentity.TypeCategory.STRUCT;
+import static io.trino.plugin.iceberg.ColumnIdentity.createColumnIdentity;
+import static io.trino.plugin.iceberg.ColumnIdentity.primitiveColumnIdentity;
 import static io.trino.plugin.iceberg.GeoSpatialUtils.isGeospatialType;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_BAD_DATA;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_CANNOT_OPEN_SPLIT;
@@ -222,12 +230,16 @@ import static io.trino.plugin.iceberg.IcebergUtil.getPartitionRow;
 import static io.trino.plugin.iceberg.IcebergUtil.getPartitionValues;
 import static io.trino.plugin.iceberg.IcebergUtil.getProjectedColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.schemaFromHandles;
+import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
 import static io.trino.plugin.iceberg.util.OrcIcebergIds.fileColumnsByIcebergId;
 import static io.trino.plugin.iceberg.util.OrcTypeConverter.ORC_ICEBERG_ID_KEY;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.TypeUtils.containsType;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
@@ -768,7 +780,8 @@ public class IcebergPageSourceProvider
                     dataSequenceNumber,
                     fileFirstRowId,
                     memoryContext,
-                    parquetFileDecryptionProperties);
+                    parquetFileDecryptionProperties,
+                    typeManager);
             case AVRO -> createAvroPageSource(
                     inputFile,
                     start,
@@ -903,6 +916,8 @@ public class IcebergPageSourceProvider
             TransformConnectorPageSource.Builder transforms = TransformConnectorPageSource.builder();
             boolean appendRowNumberColumn = false;
 
+            Set<Integer> orcPresentFieldIds = collectOrcFieldIds(fileColumnsByIcebergId.values());
+
             for (IcebergColumnHandle column : columns) {
                 if (column.isIsDeletedColumn()) {
                     transforms.constantValue(writeNativeValue(BOOLEAN, false));
@@ -994,7 +1009,27 @@ public class IcebergPageSourceProvider
                                 new TrinoException(ICEBERG_BAD_DATA, "Cannot read $last_updated_sequence_number metadata column: Iceberg manifest is missing dataSequenceNumber")), ordinal));
                     }
                     else if (column.isBaseColumn()) {
-                        transforms.column(ordinal, getSridInjectionTransform(column, tableSchema));
+                        transforms.column(ordinal, composeTransforms(
+                                getSridInjectionTransform(column, tableSchema),
+                                getInitialDefaultTransform(column.getType(), column.getColumnIdentity(), tableSchema, orcPresentFieldIds)));
+                    }
+                    else if (!orcPresentFieldIds.contains(column.getId()) && getInitialDefault(tableSchema, column.getId()) != null) {
+                        Object initialDefault = getInitialDefault(tableSchema, column.getId());
+                        List<Integer> existingAncestors = findExistingAncestors(column, orcPresentFieldIds);
+                        if (hasMissingIntermediateAncestorWithoutDefault(column, existingAncestors, tableSchema)) {
+                            transforms.constantValue(writeNativeValue(column.getType(), null));
+                        }
+                        else {
+                            transforms.column(
+                                    ordinal,
+                                    Optional.of(block -> fillDefaultForPresentAncestors(
+                                            block,
+                                            baseColumn.getType(),
+                                            baseColumn.getColumnIdentity(),
+                                            existingAncestors,
+                                            column.getType(),
+                                            initialDefault)));
+                        }
                     }
                     else {
                         transforms.dereferenceField(
@@ -1002,7 +1037,9 @@ public class IcebergPageSourceProvider
                                         .add(ordinal)
                                         .addAll(applyProjection(column, baseColumn))
                                         .build(),
-                                getSridInjectionTransform(column, tableSchema));
+                                composeTransforms(
+                                        getSridInjectionTransform(column, tableSchema),
+                                        getInitialDefaultTransform(column.getType(), column.getColumnIdentity(), tableSchema, orcPresentFieldIds)));
                     }
                 }
             }
@@ -1206,7 +1243,8 @@ public class IcebergPageSourceProvider
             OptionalLong dataSequenceNumber,
             OptionalLong fileFirstRowId,
             AggregatedMemoryContext memoryContext,
-            Optional<FileDecryptionProperties> parquetFileDecryptionProperties)
+            Optional<FileDecryptionProperties> parquetFileDecryptionProperties,
+            TypeManager typeManager)
     {
         ParquetDataSource dataSource = null;
         try {
@@ -1222,6 +1260,7 @@ public class IcebergPageSourceProvider
             // Mapping from Iceberg field ID to Parquet fields.
             Map<Integer, org.apache.parquet.schema.Type> parquetIdToFieldName = createParquetIdToFieldMapping(fileSchema);
 
+            Map<IcebergColumnHandle, MissingNestedDefaultNullability> missingNestedDefaults = new HashMap<>();
             List<IcebergColumnHandle> columnsForRead = columns;
             if (columns.stream().anyMatch(IcebergColumnHandle::isMergeRowIdColumn) &&
                     columns.stream().noneMatch(IcebergColumnHandle::isRowIdColumn) &&
@@ -1230,6 +1269,82 @@ public class IcebergPageSourceProvider
                         .addAll(columns)
                         .add(IcebergColumnHandle.rowIdColumnHandle())
                         .build();
+            }
+            Map<Integer, List<List<Integer>>> requiredLeafPathsByBaseId = new LinkedHashMap<>();
+            Map<Integer, Map<Integer, Object>> missingBaseStructDefaults = new HashMap<>();
+            for (IcebergColumnHandle column : columns) {
+                if (!column.isRowIdColumn() &&
+                        !column.isLastUpdatedSequenceNumberColumn() &&
+                        !column.isMergeRowIdColumn() &&
+                        !column.isRowPositionColumn() &&
+                        !column.isIsDeletedColumn() &&
+                        parquetIdToFieldName.containsKey(column.getBaseColumn().getId())) {
+                    if (!column.isBaseColumn() &&
+                            !parquetIdToFieldName.containsKey(column.getId()) &&
+                            getInitialDefault(tableSchema, column.getId()) != null) {
+                        MissingNestedDefaultNullability nullability = createMissingNestedDefaultNullability(column, tableSchema, parquetIdToFieldName);
+                        if (nullability != null) {
+                            missingNestedDefaults.put(column, nullability);
+                            if (!nullability.alwaysNull()) {
+                                requiredLeafPathsByBaseId
+                                        .computeIfAbsent(column.getBaseColumn().getId(), _ -> new ArrayList<>())
+                                        .add(nullability.leafPathFromBase());
+                            }
+                        }
+                    }
+                    else if (column.isBaseColumn() &&
+                            column.getType() instanceof RowType rowType &&
+                            !hasAnyPresentChildField(column.getColumnIdentity(), parquetIdToFieldName.keySet())) {
+                        Map<Integer, Object> resolvedDefaults = new HashMap<>();
+                        collectMissingInitialDefaults(rowType, column.getColumnIdentity(), tableSchema, parquetIdToFieldName.keySet(), resolvedDefaults);
+                        if (!resolvedDefaults.isEmpty() && parquetIdToFieldName.get(column.getId()) instanceof GroupType baseGroup) {
+                            Optional<List<Integer>> leafIdPath = findNullabilityChildPath(baseGroup, tableSchema);
+                            if (leafIdPath.isPresent()) {
+                                missingBaseStructDefaults.put(column.getId(), resolvedDefaults);
+                                requiredLeafPathsByBaseId
+                                        .computeIfAbsent(column.getId(), _ -> new ArrayList<>())
+                                        .add(leafIdPath.get());
+                            }
+                        }
+                    }
+                }
+            }
+            Map<Integer, IcebergColumnHandle> mergedParquetBaseColumns = new HashMap<>();
+            if (!requiredLeafPathsByBaseId.isEmpty()) {
+                Map<Integer, IcebergColumnHandle> readableBaseColumns = new HashMap<>();
+                for (IcebergColumnHandle column : columns) {
+                    if (!missingNestedDefaults.containsKey(column) &&
+                            !missingBaseStructDefaults.containsKey(column.getId()) &&
+                            !column.isRowIdColumn() &&
+                            !column.isLastUpdatedSequenceNumberColumn() &&
+                            !column.isMergeRowIdColumn() &&
+                            !column.isRowPositionColumn() &&
+                            !column.isIsDeletedColumn() &&
+                            !partitionKeys.containsKey(column.getId()) &&
+                            !column.isPartitionColumn() &&
+                            !column.isPathColumn() &&
+                            !column.isFileModifiedTimeColumn() &&
+                            parquetIdToFieldName.containsKey(column.getBaseColumn().getId())) {
+                        readableBaseColumns.putIfAbsent(column.getBaseColumn().getId(), column.getBaseColumn());
+                    }
+                }
+                ImmutableList.Builder<IcebergColumnHandle> builder = ImmutableList.builderWithExpectedSize(columnsForRead.size() + requiredLeafPathsByBaseId.size());
+                builder.addAll(columnsForRead);
+                for (Entry<Integer, List<List<Integer>>> entry : requiredLeafPathsByBaseId.entrySet()) {
+                    int baseId = entry.getKey();
+                    IcebergColumnHandle mergedBase = buildMergedNullabilityBaseColumn(
+                            baseId,
+                            readableBaseColumns.get(baseId),
+                            entry.getValue(),
+                            tableSchema,
+                            parquetIdToFieldName,
+                            typeManager);
+                    if (mergedBase != null) {
+                        mergedParquetBaseColumns.put(baseId, mergedBase);
+                        builder.add(mergedBase);
+                    }
+                }
+                columnsForRead = builder.build();
             }
 
             MessageType requestedSchema = getMessageType(columnsForRead, fileSchema.getName(), parquetIdToFieldName);
@@ -1296,6 +1411,43 @@ public class IcebergPageSourceProvider
                     appendRowNumberColumn = true;
                     transforms.transform(new GetRowPositionFromSource());
                 }
+                else if (missingNestedDefaults.containsKey(column)) {
+                    MissingNestedDefaultNullability nullability = missingNestedDefaults.get(column);
+                    if (nullability.alwaysNull()) {
+                        transforms.constantValue(writeNativeValue(column.getType(), null));
+                        continue;
+                    }
+                    int baseId = column.getBaseColumn().getId();
+                    IcebergColumnHandle sourceBase = mergedParquetBaseColumns.get(baseId);
+                    if (sourceBase == null) {
+                        transforms.constantValue(writeNativeValue(column.getType(), null));
+                        continue;
+                    }
+                    Integer ordinal = baseColumnIdToOrdinal.get(baseId);
+                    if (ordinal == null) {
+                        String parquetFieldName = requireNonNull(parquetIdToFieldName.get(baseId)).getName();
+                        Optional<Field> field = IcebergParquetColumnIOConverter.constructField(
+                                new FieldContext(sourceBase.getType(), sourceBase.getColumnIdentity()),
+                                messageColumnIO.getChild(parquetFieldName));
+                        if (field.isEmpty()) {
+                            transforms.constantValue(writeNativeValue(column.getType(), null));
+                            continue;
+                        }
+                        ordinal = nextOrdinal;
+                        nextOrdinal++;
+                        baseColumnIdToOrdinal.put(baseId, ordinal);
+                        parquetColumnFieldsBuilder.add(new Column(parquetFieldName, field.get()));
+                    }
+                    transforms.column(
+                            ordinal,
+                            Optional.of(block -> fillDefaultForPresentAncestors(
+                                    block,
+                                    sourceBase.getType(),
+                                    sourceBase.getColumnIdentity(),
+                                    nullability.existingAncestors(),
+                                    column.getType(),
+                                    nullability.initialDefault())));
+                }
                 else if (!parquetIdToFieldName.containsKey(column.getBaseColumn().getId())) {
                     if (column.isRowIdColumn() && fileFirstRowId.isPresent()) {
                         appendRowNumberColumn = true;
@@ -1311,7 +1463,7 @@ public class IcebergPageSourceProvider
                     }
                 }
                 else {
-                    IcebergColumnHandle baseColumn = column.getBaseColumn();
+                    IcebergColumnHandle baseColumn = mergedParquetBaseColumns.getOrDefault(column.getBaseColumn().getId(), column.getBaseColumn());
                     Integer ordinal = baseColumnIdToOrdinal.get(baseColumn.getId());
                     if (ordinal == null) {
                         String parquetFieldName = requireNonNull(parquetIdToFieldName.get(baseColumn.getId())).getName();
@@ -1342,7 +1494,21 @@ public class IcebergPageSourceProvider
                                 new TrinoException(ICEBERG_BAD_DATA, "Cannot read $last_updated_sequence_number metadata column: Iceberg manifest is missing dataSequenceNumber")), ordinal));
                     }
                     else if (column.isBaseColumn()) {
-                        transforms.column(ordinal, getSridInjectionTransform(column, tableSchema));
+                        if (missingBaseStructDefaults.containsKey(column.getId())) {
+                            Map<Integer, Object> resolvedDefaults = missingBaseStructDefaults.get(column.getId());
+                            transforms.column(
+                                    ordinal,
+                                    Optional.of(block -> injectInitialDefaultsForMissingBaseChildren(
+                                            column.getType(),
+                                            column.getColumnIdentity(),
+                                            resolvedDefaults,
+                                            block)));
+                        }
+                        else {
+                            transforms.column(ordinal, composeTransforms(
+                                    getSridInjectionTransform(column, tableSchema),
+                                    getInitialDefaultTransform(column.getType(), column.getColumnIdentity(), tableSchema, parquetIdToFieldName.keySet())));
+                        }
                     }
                     else {
                         transforms.dereferenceField(
@@ -1350,7 +1516,9 @@ public class IcebergPageSourceProvider
                                         .add(ordinal)
                                         .addAll(applyProjection(column, baseColumn))
                                         .build(),
-                                getSridInjectionTransform(column, tableSchema));
+                                composeTransforms(
+                                        getSridInjectionTransform(column, tableSchema),
+                                        getInitialDefaultTransform(column.getType(), column.getColumnIdentity(), tableSchema, parquetIdToFieldName.keySet())));
                     }
                 }
             }
@@ -1537,6 +1705,7 @@ public class IcebergPageSourceProvider
                     .collect(toImmutableList());
 
             Map<Integer, org.apache.avro.Schema.Field> fileColumnsByIcebergId = mapIdsToAvroFields(fileFields);
+            Set<Integer> avroPresentFieldIds = collectAvroFieldIds(fileFields);
 
             ImmutableList.Builder<String> columnNames = ImmutableList.builder();
             ImmutableList.Builder<Type> columnTypes = ImmutableList.builder();
@@ -1624,7 +1793,27 @@ public class IcebergPageSourceProvider
                                 new TrinoException(ICEBERG_BAD_DATA, "Cannot read $last_updated_sequence_number metadata column: Iceberg manifest is missing dataSequenceNumber")), ordinal));
                     }
                     else if (column.isBaseColumn()) {
-                        transforms.column(ordinal, getSridInjectionTransform(column, fileSchema));
+                        transforms.column(ordinal, composeTransforms(
+                                getSridInjectionTransform(column, fileSchema),
+                                getInitialDefaultTransform(column.getType(), column.getColumnIdentity(), fileSchema, avroPresentFieldIds)));
+                    }
+                    else if (!avroPresentFieldIds.contains(column.getId()) && getInitialDefault(fileSchema, column.getId()) != null) {
+                        Object initialDefault = getInitialDefault(fileSchema, column.getId());
+                        List<Integer> existingAncestors = findExistingAncestors(column, avroPresentFieldIds);
+                        if (hasMissingIntermediateAncestorWithoutDefault(column, existingAncestors, fileSchema)) {
+                            transforms.constantValue(writeNativeValue(column.getType(), null));
+                        }
+                        else {
+                            transforms.column(
+                                    ordinal,
+                                    Optional.of(block -> fillDefaultForPresentAncestors(
+                                            block,
+                                            baseColumn.getType(),
+                                            baseColumn.getColumnIdentity(),
+                                            existingAncestors,
+                                            column.getType(),
+                                            initialDefault)));
+                        }
                     }
                     else {
                         transforms.dereferenceField(
@@ -1632,7 +1821,9 @@ public class IcebergPageSourceProvider
                                         .add(ordinal)
                                         .addAll(applyProjection(column, baseColumn))
                                         .build(),
-                                getSridInjectionTransform(column, fileSchema));
+                                composeTransforms(
+                                        getSridInjectionTransform(column, fileSchema),
+                                        getInitialDefaultTransform(column.getType(), column.getColumnIdentity(), fileSchema, avroPresentFieldIds)));
                     }
                 }
             }
@@ -1760,6 +1951,731 @@ public class IcebergPageSourceProvider
         }
         Object icebergValue = Conversions.fromByteBuffer(field.type(), buffer);
         return convertIcebergValueToTrino(field.type(), icebergValue);
+    }
+
+    private static Set<Integer> collectAvroFieldIds(List<org.apache.avro.Schema.Field> fields)
+    {
+        ImmutableSet.Builder<Integer> ids = ImmutableSet.builder();
+        for (org.apache.avro.Schema.Field field : fields) {
+            addAvroFieldIds(field, ids);
+        }
+        return ids.build();
+    }
+
+    private static void addAvroFieldIds(org.apache.avro.Schema.Field field, ImmutableSet.Builder<Integer> ids)
+    {
+        Object fieldId = field.getObjectProp("field-id");
+        if (fieldId instanceof Number number) {
+            ids.add(number.intValue());
+        }
+        addAvroSchemaFieldIds(field.schema(), ids);
+    }
+
+    private static void addAvroSchemaFieldIds(org.apache.avro.Schema schema, ImmutableSet.Builder<Integer> ids)
+    {
+        switch (schema.getType()) {
+            case RECORD -> {
+                for (org.apache.avro.Schema.Field child : schema.getFields()) {
+                    addAvroFieldIds(child, ids);
+                }
+            }
+            case UNION -> {
+                for (org.apache.avro.Schema branch : schema.getTypes()) {
+                    addAvroSchemaFieldIds(branch, ids);
+                }
+            }
+            case ARRAY -> {
+                Object elementId = schema.getObjectProp("element-id");
+                if (elementId instanceof Number number) {
+                    ids.add(number.intValue());
+                }
+                addAvroSchemaFieldIds(schema.getElementType(), ids);
+            }
+            case MAP -> {
+                Object keyId = schema.getObjectProp("key-id");
+                if (keyId instanceof Number number) {
+                    ids.add(number.intValue());
+                }
+                Object valueId = schema.getObjectProp("value-id");
+                if (valueId instanceof Number number) {
+                    ids.add(number.intValue());
+                }
+                addAvroSchemaFieldIds(schema.getValueType(), ids);
+            }
+            default -> {}
+        }
+    }
+
+    private static Set<Integer> collectOrcFieldIds(Collection<OrcColumn> columns)
+    {
+        ImmutableSet.Builder<Integer> ids = ImmutableSet.builder();
+        for (OrcColumn column : columns) {
+            addOrcFieldIds(column, ids);
+        }
+        return ids.build();
+    }
+
+    private static void addOrcFieldIds(OrcColumn column, ImmutableSet.Builder<Integer> ids)
+    {
+        String idAttribute = column.getAttributes().get("iceberg.id");
+        if (idAttribute != null) {
+            ids.add(Integer.parseInt(idAttribute));
+        }
+        for (OrcColumn child : column.getNestedColumns()) {
+            addOrcFieldIds(child, ids);
+        }
+    }
+
+    private static List<Integer> findExistingAncestors(IcebergColumnHandle column, Set<Integer> presentFieldIds)
+    {
+        ImmutableList.Builder<Integer> ancestors = ImmutableList.builder();
+        ancestors.add(column.getBaseColumnIdentity().getId());
+        for (int fieldId : column.getPath()) {
+            if (!presentFieldIds.contains(fieldId)) {
+                break;
+            }
+            ancestors.add(fieldId);
+        }
+        return ancestors.build();
+    }
+
+    private static boolean hasMissingIntermediateAncestorWithoutDefault(IcebergColumnHandle column, List<Integer> existingAncestors, Schema tableSchema)
+    {
+        int missingStartIndex = existingAncestors.size() - 1;
+        List<Integer> path = column.getPath();
+        if (missingStartIndex >= path.size() - 1) {
+            return false;
+        }
+        for (int i = missingStartIndex; i < path.size() - 1; i++) {
+            if (getInitialDefault(tableSchema, path.get(i)) == null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private record MissingNestedDefaultNullability(List<Integer> leafPathFromBase, Object initialDefault, List<Integer> existingAncestors, boolean alwaysNull) {}
+
+    @Nullable
+    private static MissingNestedDefaultNullability createMissingNestedDefaultNullability(
+            IcebergColumnHandle column,
+            Schema tableSchema,
+            Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
+    {
+        Object initialDefault = getInitialDefault(tableSchema, column.getId());
+        if (initialDefault == null) {
+            return null;
+        }
+
+        ColumnIdentity baseIdentity = column.getBaseColumnIdentity();
+        List<Integer> existingAncestors = new ArrayList<>();
+        existingAncestors.add(baseIdentity.getId());
+        for (int fieldId : column.getPath()) {
+            if (!parquetIdToField.containsKey(fieldId)) {
+                break;
+            }
+            org.apache.parquet.schema.Type parquetType = parquetIdToField.get(fieldId);
+            if (!(parquetType instanceof GroupType)) {
+                break;
+            }
+            existingAncestors.add(fieldId);
+        }
+
+        if (hasMissingIntermediateAncestorWithoutDefault(column, existingAncestors, tableSchema)) {
+            return new MissingNestedDefaultNullability(ImmutableList.of(), null, ImmutableList.copyOf(existingAncestors), true);
+        }
+
+        org.apache.parquet.schema.Type deepestGroup = parquetIdToField.get(existingAncestors.getLast());
+        if (!(deepestGroup instanceof GroupType groupType)) {
+            return null;
+        }
+
+        Optional<List<Integer>> leafIdPath = findNullabilityChildPath(groupType, tableSchema);
+        if (leafIdPath.isEmpty()) {
+            return null;
+        }
+
+        List<Integer> fullIdPath = ImmutableList.<Integer>builder()
+                .addAll(existingAncestors.subList(1, existingAncestors.size()))
+                .addAll(leafIdPath.get())
+                .build();
+
+        return new MissingNestedDefaultNullability(fullIdPath, initialDefault, ImmutableList.copyOf(existingAncestors), false);
+    }
+
+    private static boolean hasAnyPresentChildField(ColumnIdentity identity, Set<Integer> presentFieldIds)
+    {
+        for (ColumnIdentity child : identity.getChildren()) {
+            if (presentFieldIds.contains(child.getId())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Optional<List<Integer>> findNullabilityChildPath(GroupType groupType, Schema tableSchema)
+    {
+        Optional<List<Integer>> readable = findFirstReadablePrimitiveFieldIdPath(groupType, tableSchema);
+        if (readable.isPresent()) {
+            return readable;
+        }
+        Optional<List<Integer>> anyPrimitive = findFirstAnyPrimitiveFieldIdPath(groupType);
+        if (anyPrimitive.isPresent()) {
+            return anyPrimitive;
+        }
+        Optional<List<Integer>> readableNonStruct = findFirstReadableNonStructChildPath(groupType, tableSchema);
+        if (readableNonStruct.isPresent()) {
+            return readableNonStruct;
+        }
+        return findFirstAnyNonStructChildPath(groupType);
+    }
+
+    private static Optional<List<Integer>> findFirstAnyNonStructChildPath(GroupType groupType)
+    {
+        for (org.apache.parquet.schema.Type field : groupType.getFields()) {
+            if (field.getId() != null) {
+                return Optional.of(ImmutableList.of(field.getId().intValue()));
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static Optional<List<Integer>> findFirstReadableNonStructChildPath(GroupType groupType, Schema tableSchema)
+    {
+        for (org.apache.parquet.schema.Type field : groupType.getFields()) {
+            if (field.getId() == null) {
+                continue;
+            }
+            int fieldId = field.getId().intValue();
+            if (tableSchema.findField(fieldId) != null) {
+                return Optional.of(ImmutableList.of(fieldId));
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static Optional<List<Integer>> findFirstReadablePrimitiveFieldIdPath(GroupType groupType, Schema tableSchema)
+    {
+        for (org.apache.parquet.schema.Type field : groupType.getFields()) {
+            if (field.getId() == null) {
+                continue;
+            }
+            int fieldId = field.getId().intValue();
+            Types.NestedField schemaField = tableSchema.findField(fieldId);
+            if (schemaField == null) {
+                continue;
+            }
+            if (field instanceof PrimitiveType) {
+                if (schemaField.type().isPrimitiveType()) {
+                    return Optional.of(ImmutableList.of(fieldId));
+                }
+                continue;
+            }
+            if (field.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation
+                    || field.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation) {
+                continue;
+            }
+            if (field instanceof GroupType childGroup) {
+                Optional<List<Integer>> childPath = findFirstReadablePrimitiveFieldIdPath(childGroup, tableSchema);
+                if (childPath.isPresent()) {
+                    return Optional.of(ImmutableList.<Integer>builder()
+                            .add(fieldId)
+                            .addAll(childPath.get())
+                            .build());
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static Optional<List<Integer>> findFirstAnyPrimitiveFieldIdPath(GroupType groupType)
+    {
+        for (org.apache.parquet.schema.Type field : groupType.getFields()) {
+            if (field.getId() == null) {
+                continue;
+            }
+            int fieldId = field.getId().intValue();
+            if (field instanceof PrimitiveType) {
+                return Optional.of(ImmutableList.of(fieldId));
+            }
+            if (field.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation
+                    || field.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation) {
+                continue;
+            }
+            if (field instanceof GroupType childGroup) {
+                Optional<List<Integer>> childPath = findFirstAnyPrimitiveFieldIdPath(childGroup);
+                if (childPath.isPresent()) {
+                    return Optional.of(ImmutableList.<Integer>builder()
+                            .add(fieldId)
+                            .addAll(childPath.get())
+                            .build());
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static Block injectInitialDefaultsForMissingBaseChildren(
+            Type outputType,
+            ColumnIdentity outputIdentity,
+            Map<Integer, Object> resolvedDefaults,
+            Block nullabilityBlock)
+    {
+        int positionCount = nullabilityBlock.getPositionCount();
+        RowType outputRowType = (RowType) outputType;
+        List<ColumnIdentity> children = outputIdentity.getChildren();
+        BlockBuilder builder = outputRowType.createBlockBuilder(null, positionCount);
+        for (int position = 0; position < positionCount; position++) {
+            if (nullabilityBlock.isNull(position)) {
+                builder.appendNull();
+            }
+            else {
+                ((RowBlockBuilder) builder).buildEntry(fieldBuilders -> {
+                    for (int i = 0; i < outputRowType.getFields().size(); i++) {
+                        Type fieldType = outputRowType.getFields().get(i).getType();
+                        int childId = children.get(i).getId();
+                        writeNativeValue(fieldType, fieldBuilders.get(i), resolvedDefaults.get(childId));
+                    }
+                });
+            }
+        }
+        return builder.build();
+    }
+
+    @Nullable
+    private static Type toFallbackTrinoType(PrimitiveType primitiveType)
+    {
+        return switch (primitiveType.getPrimitiveTypeName()) {
+            case BOOLEAN -> BOOLEAN;
+            case INT32 -> INTEGER;
+            case INT64 -> BIGINT;
+            case FLOAT -> REAL;
+            case DOUBLE -> DOUBLE;
+            case BINARY, FIXED_LEN_BYTE_ARRAY, INT96 -> VARBINARY;
+        };
+    }
+
+    @Nullable
+    private static ColumnIdentity toFallbackColumnIdentity(org.apache.parquet.schema.Type type)
+    {
+        int id = type.getId() != null ? type.getId().intValue() : 0;
+        String name = type.getName();
+        if (type instanceof PrimitiveType) {
+            return primitiveColumnIdentity(id, name);
+        }
+        if (type instanceof GroupType groupType) {
+            if (groupType.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation && groupType.getFieldCount() == 1) {
+                org.apache.parquet.schema.Type repeated = groupType.getType(0);
+                org.apache.parquet.schema.Type element = repeated instanceof GroupType repeatedGroup && repeatedGroup.getFieldCount() == 1
+                        ? repeatedGroup.getType(0)
+                        : repeated;
+                ColumnIdentity elementIdentity = toFallbackColumnIdentity(element);
+                return elementIdentity == null ? null : new ColumnIdentity(id, name, ARRAY, ImmutableList.of(elementIdentity));
+            }
+            if (groupType.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation && groupType.getFieldCount() == 1) {
+                org.apache.parquet.schema.Type repeated = groupType.getType(0);
+                if (repeated instanceof GroupType keyValueGroup && keyValueGroup.getFieldCount() == 2) {
+                    ColumnIdentity keyIdentity = toFallbackColumnIdentity(keyValueGroup.getType(0));
+                    ColumnIdentity valueIdentity = toFallbackColumnIdentity(keyValueGroup.getType(1));
+                    if (keyIdentity != null && valueIdentity != null) {
+                        return new ColumnIdentity(id, name, MAP, ImmutableList.of(keyIdentity, valueIdentity));
+                    }
+                }
+                return null;
+            }
+            ImmutableList.Builder<ColumnIdentity> children = ImmutableList.builderWithExpectedSize(groupType.getFieldCount());
+            for (org.apache.parquet.schema.Type child : groupType.getFields()) {
+                ColumnIdentity childIdentity = toFallbackColumnIdentity(child);
+                if (childIdentity == null) {
+                    return null;
+                }
+                children.add(childIdentity);
+            }
+            return new ColumnIdentity(id, name, STRUCT, children.build());
+        }
+        return null;
+    }
+
+    @Nullable
+    private static Type toFallbackTrinoType(org.apache.parquet.schema.Type type, TypeManager typeManager)
+    {
+        if (type instanceof PrimitiveType primitiveType) {
+            return toFallbackTrinoType(primitiveType);
+        }
+        if (type instanceof GroupType groupType) {
+            if (groupType.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation && groupType.getFieldCount() == 1) {
+                org.apache.parquet.schema.Type repeated = groupType.getType(0);
+                org.apache.parquet.schema.Type element = repeated instanceof GroupType repeatedGroup && repeatedGroup.getFieldCount() == 1
+                        ? repeatedGroup.getType(0)
+                        : repeated;
+                Type elementType = toFallbackTrinoType(element, typeManager);
+                return elementType == null ? null : new ArrayType(elementType);
+            }
+            if (groupType.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation && groupType.getFieldCount() == 1) {
+                org.apache.parquet.schema.Type repeated = groupType.getType(0);
+                if (repeated instanceof GroupType keyValueGroup && keyValueGroup.getFieldCount() == 2) {
+                    Type keyType = toFallbackTrinoType(keyValueGroup.getType(0), typeManager);
+                    Type valueType = toFallbackTrinoType(keyValueGroup.getType(1), typeManager);
+                    if (keyType != null && valueType != null) {
+                        return new MapType(keyType, valueType, typeManager.getTypeOperators());
+                    }
+                }
+                return null;
+            }
+            ImmutableList.Builder<RowType.Field> fields = ImmutableList.builderWithExpectedSize(groupType.getFieldCount());
+            for (org.apache.parquet.schema.Type child : groupType.getFields()) {
+                Type childType = toFallbackTrinoType(child, typeManager);
+                if (childType == null) {
+                    return null;
+                }
+                fields.add(RowType.field(child.getName().toLowerCase(ENGLISH), childType));
+            }
+            return RowType.from(fields.build());
+        }
+        return null;
+    }
+
+    private static final class HelperTreeNode
+    {
+        private final int fieldId;
+        private final Map<Integer, HelperTreeNode> children = new LinkedHashMap<>();
+        @Nullable
+        private ColumnIdentity originalIdentity;
+        @Nullable
+        private Type originalType;
+
+        private HelperTreeNode(int fieldId)
+        {
+            this.fieldId = fieldId;
+        }
+
+        private void addPath(List<Integer> path, int offset)
+        {
+            if (offset >= path.size()) {
+                return;
+            }
+            int childId = path.get(offset);
+            children.computeIfAbsent(childId, HelperTreeNode::new).addPath(path, offset + 1);
+        }
+
+        private void addIdentity(ColumnIdentity identity, Type type)
+        {
+            if (identity.getTypeCategory() == STRUCT && type instanceof RowType rowType) {
+                List<ColumnIdentity> childIdentities = identity.getChildren();
+                for (int i = 0; i < childIdentities.size(); i++) {
+                    ColumnIdentity childIdentity = childIdentities.get(i);
+                    Type childType = rowType.getFields().get(i).getType();
+                    children.computeIfAbsent(childIdentity.getId(), HelperTreeNode::new).addIdentity(childIdentity, childType);
+                }
+                return;
+            }
+            originalIdentity = identity;
+            originalType = type;
+        }
+    }
+
+    @Nullable
+    private static IcebergColumnHandle buildMergedNullabilityBaseColumn(
+            int baseId,
+            @Nullable IcebergColumnHandle existingReadableBase,
+            List<List<Integer>> requiredLeafPaths,
+            Schema tableSchema,
+            Map<Integer, org.apache.parquet.schema.Type> parquetIdToField,
+            TypeManager typeManager)
+    {
+        HelperTreeNode root = new HelperTreeNode(baseId);
+        if (existingReadableBase != null) {
+            root.addIdentity(existingReadableBase.getColumnIdentity(), existingReadableBase.getType());
+        }
+        for (List<Integer> leafPath : requiredLeafPaths) {
+            root.addPath(leafPath, 0);
+        }
+
+        ColumnIdentity mergedIdentity = buildMergedIdentity(root, tableSchema, parquetIdToField);
+        if (mergedIdentity == null) {
+            return null;
+        }
+        Type mergedType = buildMergedType(root, tableSchema, parquetIdToField, typeManager);
+        if (mergedType == null) {
+            return null;
+        }
+        return IcebergColumnHandle.optional(mergedIdentity)
+                .columnType(mergedType)
+                .build();
+    }
+
+    @Nullable
+    private static ColumnIdentity buildMergedIdentity(HelperTreeNode node, Schema tableSchema, Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
+    {
+        if (node.originalIdentity != null) {
+            return node.originalIdentity;
+        }
+        String fieldName;
+        Types.NestedField field = tableSchema.findField(node.fieldId);
+        if (field != null) {
+            fieldName = field.name();
+        }
+        else {
+            org.apache.parquet.schema.Type parquetField = parquetIdToField.get(node.fieldId);
+            if (parquetField == null) {
+                return null;
+            }
+            fieldName = parquetField.getName();
+        }
+        if (node.children.isEmpty()) {
+            if (field != null && !field.type().isPrimitiveType()) {
+                return createColumnIdentity(field);
+            }
+            if (field == null) {
+                org.apache.parquet.schema.Type parquetField = parquetIdToField.get(node.fieldId);
+                if (parquetField instanceof GroupType groupType) {
+                    return toFallbackColumnIdentity(groupType);
+                }
+            }
+            return primitiveColumnIdentity(node.fieldId, fieldName);
+        }
+        ImmutableList.Builder<ColumnIdentity> childIdentities = ImmutableList.builderWithExpectedSize(node.children.size());
+        for (HelperTreeNode child : node.children.values()) {
+            ColumnIdentity childIdentity = buildMergedIdentity(child, tableSchema, parquetIdToField);
+            if (childIdentity == null) {
+                return null;
+            }
+            childIdentities.add(childIdentity);
+        }
+        return new ColumnIdentity(node.fieldId, fieldName, STRUCT, childIdentities.build());
+    }
+
+    @Nullable
+    private static Type buildMergedType(HelperTreeNode node, Schema tableSchema, Map<Integer, org.apache.parquet.schema.Type> parquetIdToField, TypeManager typeManager)
+    {
+        if (node.originalType != null) {
+            return node.originalType;
+        }
+        if (node.children.isEmpty()) {
+            Types.NestedField field = tableSchema.findField(node.fieldId);
+            if (field != null) {
+                return toTrinoType(field.type(), typeManager);
+            }
+            org.apache.parquet.schema.Type parquetField = parquetIdToField.get(node.fieldId);
+            if (parquetField instanceof PrimitiveType primitiveType) {
+                return toFallbackTrinoType(primitiveType);
+            }
+            if (parquetField instanceof GroupType groupType) {
+                return toFallbackTrinoType(groupType, typeManager);
+            }
+            return null;
+        }
+        ImmutableList.Builder<RowType.Field> rowFields = ImmutableList.builderWithExpectedSize(node.children.size());
+        for (HelperTreeNode child : node.children.values()) {
+            String childName;
+            Types.NestedField childField = tableSchema.findField(child.fieldId);
+            if (childField != null) {
+                childName = childField.name();
+            }
+            else {
+                org.apache.parquet.schema.Type parquetChild = parquetIdToField.get(child.fieldId);
+                if (parquetChild == null) {
+                    return null;
+                }
+                childName = parquetChild.getName();
+            }
+            Type childType = buildMergedType(child, tableSchema, parquetIdToField, typeManager);
+            if (childType == null) {
+                return null;
+            }
+            rowFields.add(RowType.field(childName.toLowerCase(ENGLISH), childType));
+        }
+        return RowType.from(rowFields.build());
+    }
+
+    private static Block fillDefaultForPresentAncestors(
+            Block block,
+            Type rootType,
+            ColumnIdentity rootIdentity,
+            List<Integer> existingAncestors,
+            Type outputType,
+            Object initialDefault)
+    {
+        int positionCount = block.getPositionCount();
+        BlockBuilder builder = outputType.createBlockBuilder(null, positionCount);
+        for (int position = 0; position < positionCount; position++) {
+            if (isAnyAncestorNull(block, rootType, rootIdentity, existingAncestors, 1, position)) {
+                builder.appendNull();
+            }
+            else {
+                writeNativeValue(outputType, builder, initialDefault);
+            }
+        }
+        return builder.build();
+    }
+
+    private static boolean isAnyAncestorNull(
+            Block block,
+            Type type,
+            ColumnIdentity identity,
+            List<Integer> existingAncestors,
+            int nextAncestorIndex,
+            int position)
+    {
+        if (block.isNull(position)) {
+            return true;
+        }
+        if (nextAncestorIndex >= existingAncestors.size()) {
+            return false;
+        }
+        RowType rowType = (RowType) type;
+        int targetFieldId = existingAncestors.get(nextAncestorIndex);
+        List<ColumnIdentity> children = identity.getChildren();
+        for (int i = 0; i < children.size(); i++) {
+            if (children.get(i).getId() == targetFieldId) {
+                SqlRow sqlRow = rowType.getObject(block, position);
+                return isAnyAncestorNull(
+                        sqlRow.getRawFieldBlock(i),
+                        rowType.getFields().get(i).getType(),
+                        children.get(i),
+                        existingAncestors,
+                        nextAncestorIndex + 1,
+                        sqlRow.getRawIndex());
+            }
+        }
+        return false;
+    }
+
+    private static Optional<Function<Block, Block>> composeTransforms(Optional<Function<Block, Block>> first, Optional<Function<Block, Block>> second)
+    {
+        if (first.isEmpty()) {
+            return second;
+        }
+        if (second.isEmpty()) {
+            return first;
+        }
+        Function<Block, Block> f = first.get();
+        Function<Block, Block> s = second.get();
+        return Optional.of(block -> s.apply(f.apply(block)));
+    }
+
+    private static Optional<Function<Block, Block>> getInitialDefaultTransform(
+            Type trinoType,
+            ColumnIdentity columnIdentity,
+            Schema tableSchema,
+            Set<Integer> presentFieldIds)
+    {
+        Map<Integer, Object> resolvedDefaults = new HashMap<>();
+        collectMissingInitialDefaults(trinoType, columnIdentity, tableSchema, presentFieldIds, resolvedDefaults);
+        if (resolvedDefaults.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(block -> injectInitialDefaults(trinoType, columnIdentity, presentFieldIds, resolvedDefaults, block));
+    }
+
+    private static void collectMissingInitialDefaults(
+            Type trinoType,
+            ColumnIdentity columnIdentity,
+            Schema tableSchema,
+            Set<Integer> presentFieldIds,
+            Map<Integer, Object> resolvedDefaults)
+    {
+        if (trinoType instanceof RowType rowType) {
+            List<ColumnIdentity> children = columnIdentity.getChildren();
+            for (int i = 0; i < rowType.getFields().size(); i++) {
+                ColumnIdentity childIdentity = children.get(i);
+                int childId = childIdentity.getId();
+                if (!presentFieldIds.contains(childId)) {
+                    Object initialDefault = getInitialDefault(tableSchema, childId);
+                    if (initialDefault != null) {
+                        resolvedDefaults.put(childId, initialDefault);
+                    }
+                }
+                else {
+                    collectMissingInitialDefaults(rowType.getFields().get(i).getType(), childIdentity, tableSchema, presentFieldIds, resolvedDefaults);
+                }
+            }
+        }
+        else if (trinoType instanceof ArrayType arrayType) {
+            collectMissingInitialDefaults(arrayType.getElementType(), columnIdentity.getChildren().getFirst(), tableSchema, presentFieldIds, resolvedDefaults);
+        }
+        else if (trinoType instanceof MapType mapType) {
+            collectMissingInitialDefaults(mapType.getKeyType(), columnIdentity.getChildren().get(0), tableSchema, presentFieldIds, resolvedDefaults);
+            collectMissingInitialDefaults(mapType.getValueType(), columnIdentity.getChildren().get(1), tableSchema, presentFieldIds, resolvedDefaults);
+        }
+    }
+
+    private static Block injectInitialDefaults(
+            Type trinoType,
+            ColumnIdentity columnIdentity,
+            Set<Integer> presentFieldIds,
+            Map<Integer, Object> resolvedDefaults,
+            Block block)
+    {
+        int positionCount = block.getPositionCount();
+        BlockBuilder builder = trinoType.createBlockBuilder(null, positionCount);
+        for (int position = 0; position < positionCount; position++) {
+            appendInitialDefaultValue(trinoType, columnIdentity, presentFieldIds, resolvedDefaults, block, position, builder);
+        }
+        return builder.build();
+    }
+
+    private static void appendInitialDefaultValue(
+            Type trinoType,
+            ColumnIdentity columnIdentity,
+            Set<Integer> presentFieldIds,
+            Map<Integer, Object> resolvedDefaults,
+            Block block,
+            int position,
+            BlockBuilder builder)
+    {
+        if (block.isNull(position)) {
+            builder.appendNull();
+            return;
+        }
+
+        if (trinoType instanceof RowType rowType) {
+            SqlRow sqlRow = rowType.getObject(block, position);
+            int rawIndex = sqlRow.getRawIndex();
+            List<ColumnIdentity> children = columnIdentity.getChildren();
+            ((RowBlockBuilder) builder).buildEntry(fieldBuilders -> {
+                for (int i = 0; i < rowType.getFields().size(); i++) {
+                    Type fieldType = rowType.getFields().get(i).getType();
+                    ColumnIdentity childIdentity = children.get(i);
+                    BlockBuilder fieldBuilder = fieldBuilders.get(i);
+                    if (!presentFieldIds.contains(childIdentity.getId())) {
+                        writeNativeValue(fieldType, fieldBuilder, resolvedDefaults.get(childIdentity.getId()));
+                    }
+                    else {
+                        appendInitialDefaultValue(fieldType, childIdentity, presentFieldIds, resolvedDefaults, sqlRow.getRawFieldBlock(i), rawIndex, fieldBuilder);
+                    }
+                }
+            });
+            return;
+        }
+
+        if (trinoType instanceof ArrayType arrayType) {
+            Block arrayBlock = arrayType.getObject(block, position);
+            ColumnIdentity elementIdentity = columnIdentity.getChildren().getFirst();
+            ((ArrayBlockBuilder) builder).buildEntry(elementBuilder -> {
+                for (int i = 0; i < arrayBlock.getPositionCount(); i++) {
+                    appendInitialDefaultValue(arrayType.getElementType(), elementIdentity, presentFieldIds, resolvedDefaults, arrayBlock, i, elementBuilder);
+                }
+            });
+            return;
+        }
+
+        if (trinoType instanceof MapType mapType) {
+            SqlMap sqlMap = mapType.getObject(block, position);
+            int rawOffset = sqlMap.getRawOffset();
+            ColumnIdentity keyIdentity = columnIdentity.getChildren().get(0);
+            ColumnIdentity valueIdentity = columnIdentity.getChildren().get(1);
+            ((MapBlockBuilder) builder).buildEntry((keyBuilder, valueBuilder) -> {
+                for (int i = 0; i < sqlMap.getSize(); i++) {
+                    int rawPosition = rawOffset + i;
+                    appendInitialDefaultValue(mapType.getKeyType(), keyIdentity, presentFieldIds, resolvedDefaults, sqlMap.getRawKeyBlock(), rawPosition, keyBuilder);
+                    appendInitialDefaultValue(mapType.getValueType(), valueIdentity, presentFieldIds, resolvedDefaults, sqlMap.getRawValueBlock(), rawPosition, valueBuilder);
+                }
+            });
+            return;
+        }
+
+        builder.append(block.getUnderlyingValueBlock(), block.getUnderlyingValuePosition(position));
     }
 
     private static class IcebergOrcProjectedLayout
