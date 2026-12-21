@@ -201,7 +201,7 @@ public class TestScalarStatsCalculator
     public void testCastDoubleToBigint()
     {
         PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
-                .addSymbolStatistics(new Symbol(BIGINT, "a"), SymbolStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(DOUBLE, "a"), SymbolStatsEstimate.builder()
                         .setNullsFraction(0.3)
                         .setLowValue(1.6)
                         .setHighValue(17.3)
@@ -211,7 +211,7 @@ public class TestScalarStatsCalculator
                 .build();
 
         assertCalculate(
-                new Cast(new Reference(BIGINT, "a"), BIGINT),
+                new Cast(new Reference(DOUBLE, "a"), BIGINT),
                 inputStatistics)
                 .lowValue(2.0)
                 .highValue(17.0)
@@ -224,7 +224,7 @@ public class TestScalarStatsCalculator
     public void testCastDoubleToShortRange()
     {
         PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
-                .addSymbolStatistics(new Symbol(BIGINT, "a"), SymbolStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(DOUBLE, "a"), SymbolStatsEstimate.builder()
                         .setNullsFraction(0.3)
                         .setLowValue(1.6)
                         .setHighValue(3.3)
@@ -234,7 +234,7 @@ public class TestScalarStatsCalculator
                 .build();
 
         assertCalculate(
-                new Cast(new Reference(BIGINT, "a"), BIGINT),
+                new Cast(new Reference(DOUBLE, "a"), BIGINT),
                 inputStatistics)
                 .lowValue(2.0)
                 .highValue(3.0)
@@ -247,7 +247,7 @@ public class TestScalarStatsCalculator
     public void testCastDoubleToShortRangeUnknownDistinctValuesCount()
     {
         PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
-                .addSymbolStatistics(new Symbol(BIGINT, "a"), SymbolStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(DOUBLE, "a"), SymbolStatsEstimate.builder()
                         .setNullsFraction(0.3)
                         .setLowValue(1.6)
                         .setHighValue(3.3)
@@ -256,7 +256,7 @@ public class TestScalarStatsCalculator
                 .build();
 
         assertCalculate(
-                new Cast(new Reference(BIGINT, "a"), BIGINT),
+                new Cast(new Reference(DOUBLE, "a"), BIGINT),
                 inputStatistics)
                 .lowValue(2.0)
                 .highValue(3.0)
@@ -269,7 +269,7 @@ public class TestScalarStatsCalculator
     public void testCastBigintToDouble()
     {
         PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
-                .addSymbolStatistics(new Symbol(DOUBLE, "a"), SymbolStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(BIGINT, "a"), SymbolStatsEstimate.builder()
                         .setNullsFraction(0.3)
                         .setLowValue(2.0)
                         .setHighValue(10.0)
@@ -279,7 +279,7 @@ public class TestScalarStatsCalculator
                 .build();
 
         assertCalculate(
-                new Cast(new Reference(DOUBLE, "a"), DOUBLE),
+                new Cast(new Reference(BIGINT, "a"), DOUBLE),
                 inputStatistics)
                 .lowValue(2.0)
                 .highValue(10.0)
