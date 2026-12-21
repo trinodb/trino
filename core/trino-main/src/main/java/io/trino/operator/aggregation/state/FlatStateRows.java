@@ -82,6 +82,7 @@ public final class FlatStateRows
     /**
      * Ensures there is a row for each group id below {@code groupCount}.
      */
+    @UsedByGeneratedCode
     public void ensureCapacity(int groupCount)
     {
         checkArgument(groupCount >= 0, "groupCount is negative: %s", groupCount);
