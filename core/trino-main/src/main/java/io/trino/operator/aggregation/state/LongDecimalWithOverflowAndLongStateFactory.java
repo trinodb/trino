@@ -18,10 +18,8 @@ import io.trino.spi.function.AccumulatorState;
 import io.trino.spi.function.AccumulatorStateFactory;
 import jakarta.annotation.Nullable;
 
-import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
 import static io.airlift.slice.SizeOf.instanceSize;
-import static io.airlift.slice.SizeOf.sizeOf;
-import static java.lang.System.arraycopy;
+import static io.trino.spi.type.Int128Math.addWithOverflow;
 
 public class LongDecimalWithOverflowAndLongStateFactory
         implements AccumulatorStateFactory<LongDecimalWithOverflowAndLongState>
@@ -80,15 +78,47 @@ public class LongDecimalWithOverflowAndLongStateFactory
         }
 
         @Override
-        public long[] getDecimalArray()
+        public long getDecimalHigh()
         {
-            return unscaledDecimals.getSegment(getGroupId() * 2L);
+            return unscaledDecimals.get(getGroupId() * 2L);
         }
 
         @Override
-        public int getDecimalArrayOffset()
+        public void setDecimalHigh(long high)
         {
-            return unscaledDecimals.getOffset(getGroupId() * 2L);
+            unscaledDecimals.set(getGroupId() * 2L, high);
+        }
+
+        @Override
+        public long getDecimalLow()
+        {
+            return unscaledDecimals.get(getGroupId() * 2L + 1);
+        }
+
+        @Override
+        public void setDecimalLow(long low)
+        {
+            unscaledDecimals.set(getGroupId() * 2L + 1, low);
+        }
+
+        @Override
+        public void setDecimal(long high, long low)
+        {
+            long index = getGroupId() * 2L;
+            long[] decimal = unscaledDecimals.getSegment(index);
+            int offset = unscaledDecimals.getOffset(index);
+            decimal[offset] = high;
+            decimal[offset + 1] = low;
+        }
+
+        @Override
+        public long addToDecimal(long high, long low)
+        {
+            // the pair is adjacent in one segment, so update it in place
+            long index = getGroupId() * 2L;
+            long[] decimal = unscaledDecimals.getSegment(index);
+            int offset = unscaledDecimals.getOffset(index);
+            return addWithOverflow(decimal[offset], decimal[offset + 1], high, low, decimal, offset);
         }
 
         @Override
@@ -139,19 +169,20 @@ public class LongDecimalWithOverflowAndLongStateFactory
             implements LongDecimalWithOverflowAndLongState
     {
         private static final int INSTANCE_SIZE = instanceSize(SingleLongDecimalWithOverflowAndLongState.class);
-        private static final int SIZE = (int) sizeOf(new long[2]) + SIZE_OF_LONG + SIZE_OF_LONG;
 
-        private final long[] unscaledDecimal = new long[2];
         private long longValue;
+        private long decimalHigh;
+        private long decimalLow;
         private long overflow;
 
         public SingleLongDecimalWithOverflowAndLongState() {}
 
         // for copying
-        private SingleLongDecimalWithOverflowAndLongState(long[] unscaledDecimal, long longValue, long overflow)
+        private SingleLongDecimalWithOverflowAndLongState(long longValue, long decimalHigh, long decimalLow, long overflow)
         {
-            arraycopy(unscaledDecimal, 0, this.unscaledDecimal, 0, 2);
             this.longValue = longValue;
+            this.decimalHigh = decimalHigh;
+            this.decimalLow = decimalLow;
             this.overflow = overflow;
         }
 
@@ -162,27 +193,33 @@ public class LongDecimalWithOverflowAndLongStateFactory
         }
 
         @Override
-        public void setLong(long longValue)
+        public void setLong(long value)
         {
-            this.longValue = longValue;
+            this.longValue = value;
         }
 
         @Override
-        public void addLong(long value)
+        public long getDecimalHigh()
         {
-            longValue += value;
+            return decimalHigh;
         }
 
         @Override
-        public long[] getDecimalArray()
+        public void setDecimalHigh(long high)
         {
-            return unscaledDecimal;
+            this.decimalHigh = high;
         }
 
         @Override
-        public int getDecimalArrayOffset()
+        public long getDecimalLow()
         {
-            return 0;
+            return decimalLow;
+        }
+
+        @Override
+        public void setDecimalLow(long low)
+        {
+            this.decimalLow = low;
         }
 
         @Override
@@ -198,21 +235,15 @@ public class LongDecimalWithOverflowAndLongStateFactory
         }
 
         @Override
-        public void addOverflow(long overflow)
-        {
-            this.overflow += overflow;
-        }
-
-        @Override
         public long getEstimatedSize()
         {
-            return INSTANCE_SIZE + SIZE;
+            return INSTANCE_SIZE;
         }
 
         @Override
         public AccumulatorState copy()
         {
-            return new SingleLongDecimalWithOverflowAndLongState(unscaledDecimal, longValue, overflow);
+            return new SingleLongDecimalWithOverflowAndLongState(longValue, decimalHigh, decimalLow, overflow);
         }
     }
 }

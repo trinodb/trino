@@ -262,9 +262,6 @@ public class TestDecimalAverageAggregation
 
     private Int128 getDecimal(LongDecimalWithOverflowAndLongState state)
     {
-        long[] decimal = state.getDecimalArray();
-        int offset = state.getDecimalArrayOffset();
-
-        return Int128.valueOf(decimal[offset], decimal[offset + 1]);
+        return Int128.valueOf(state.getDecimalHigh(), state.getDecimalLow());
     }
 }

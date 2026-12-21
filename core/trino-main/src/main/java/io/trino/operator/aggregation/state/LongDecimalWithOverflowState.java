@@ -16,21 +16,55 @@ package io.trino.operator.aggregation.state;
 import io.trino.spi.function.AccumulatorState;
 import io.trino.spi.function.AccumulatorStateMetadata;
 
+import static io.trino.operator.aggregation.state.LongDecimalStateMath.addHigh;
+import static io.trino.operator.aggregation.state.LongDecimalStateMath.overflow;
+
 @AccumulatorStateMetadata(stateFactoryClass = LongDecimalWithOverflowStateFactory.class, stateSerializerClass = LongDecimalWithOverflowStateSerializer.class)
 public interface LongDecimalWithOverflowState
         extends AccumulatorState
 {
     boolean isNotNull();
 
-    void setNotNull();
+    void setNotNull(boolean notNull);
 
-    long[] getDecimalArray();
+    long getDecimalHigh();
 
-    int getDecimalArrayOffset();
+    void setDecimalHigh(long high);
+
+    long getDecimalLow();
+
+    void setDecimalLow(long low);
+
+    default void setDecimal(long high, long low)
+    {
+        setDecimalHigh(high);
+        setDecimalLow(low);
+    }
+
+    /**
+     * Adds a 128-bit value to the decimal, wrapping around on overflow.
+     *
+     * @return 1 if the sum wrapped past the largest 128-bit value, -1 if past the smallest, otherwise 0
+     */
+    default long addToDecimal(long high, long low)
+    {
+        long leftHigh = getDecimalHigh();
+        long leftLow = getDecimalLow();
+        long sumHigh = addHigh(leftHigh, leftLow, high, low);
+        setDecimalHigh(sumHigh);
+        setDecimalLow(leftLow + low);
+        return overflow(leftHigh, high, sumHigh);
+    }
 
     long getOverflow();
 
     void setOverflow(long overflow);
 
-    void addOverflow(long overflow);
+    default void addOverflow(long overflow)
+    {
+        // a sum rarely overflows, so leave the overflow untouched when there is nothing to add
+        if (overflow != 0) {
+            setOverflow(getOverflow() + overflow);
+        }
+    }
 }

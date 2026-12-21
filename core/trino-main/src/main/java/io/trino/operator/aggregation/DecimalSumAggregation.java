@@ -50,21 +50,10 @@ public final class DecimalSumAggregation
             @AggregationState LongDecimalWithOverflowState state,
             @SqlType("decimal(p,s)") long rightLow)
     {
-        state.setNotNull();
+        state.setNotNull(true);
 
-        long[] decimal = state.getDecimalArray();
-        int offset = state.getDecimalArrayOffset();
-
-        long rightHigh = rightLow >> 63;
-
-        long overflow = addWithOverflow(
-                decimal[offset],
-                decimal[offset + 1],
-                rightHigh,
-                rightLow,
-                decimal,
-                offset);
-        state.setOverflow(Math.addExact(overflow, state.getOverflow()));
+        long overflow = state.addToDecimal(rightLow >> 63, rightLow);
+        state.addOverflow(overflow);
     }
 
     @InputFunction
@@ -74,48 +63,22 @@ public final class DecimalSumAggregation
             @BlockPosition @SqlType(value = "decimal(p,s)", nativeContainerType = Int128.class) Int128ArrayBlock block,
             @BlockIndex int position)
     {
-        state.setNotNull();
+        state.setNotNull(true);
 
-        long[] decimal = state.getDecimalArray();
-        int offset = state.getDecimalArrayOffset();
-
-        long rightHigh = block.getInt128High(position);
-        long rightLow = block.getInt128Low(position);
-
-        long overflow = addWithOverflow(
-                decimal[offset],
-                decimal[offset + 1],
-                rightHigh,
-                rightLow,
-                decimal,
-                offset);
-
+        long overflow = state.addToDecimal(block.getInt128High(position), block.getInt128Low(position));
         state.addOverflow(overflow);
     }
 
     @CombineFunction
     public static void combine(@AggregationState LongDecimalWithOverflowState state, @AggregationState LongDecimalWithOverflowState otherState)
     {
-        long[] decimal = state.getDecimalArray();
-        int offset = state.getDecimalArrayOffset();
-
-        long[] otherDecimal = otherState.getDecimalArray();
-        int otherOffset = otherState.getDecimalArrayOffset();
-
         if (state.isNotNull()) {
-            long overflow = addWithOverflow(
-                    decimal[offset],
-                    decimal[offset + 1],
-                    otherDecimal[otherOffset],
-                    otherDecimal[otherOffset + 1],
-                    decimal,
-                    offset);
+            long overflow = state.addToDecimal(otherState.getDecimalHigh(), otherState.getDecimalLow());
             state.addOverflow(Math.addExact(overflow, otherState.getOverflow()));
         }
         else {
-            state.setNotNull();
-            decimal[offset] = otherDecimal[otherOffset];
-            decimal[offset + 1] = otherDecimal[otherOffset + 1];
+            state.setNotNull(true);
+            state.setDecimal(otherState.getDecimalHigh(), otherState.getDecimalLow());
             state.setOverflow(otherState.getOverflow());
         }
     }
@@ -129,11 +92,8 @@ public final class DecimalSumAggregation
                 throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Decimal overflow");
             }
 
-            long[] decimal = state.getDecimalArray();
-            int offset = state.getDecimalArrayOffset();
-
-            long rawHigh = decimal[offset];
-            long rawLow = decimal[offset + 1];
+            long rawHigh = state.getDecimalHigh();
+            long rawLow = state.getDecimalLow();
             if (Decimals.overflows(rawHigh, rawLow)) {
                 throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Decimal overflow");
             }
