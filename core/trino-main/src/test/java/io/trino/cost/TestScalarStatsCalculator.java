@@ -48,14 +48,18 @@ import static io.trino.operator.scalar.CharacterStringCasts.varcharToCharCast;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.CharType.createCharType;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.HyperLogLogType.HYPER_LOG_LOG;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimestampType.createTimestampType;
+import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.ir.Cast.Kind.REINTERPRET;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.TransactionBuilder.transaction;
 import static java.lang.Double.NEGATIVE_INFINITY;
@@ -299,6 +303,101 @@ public class TestScalarStatsCalculator
                 .distinctValuesCountUnknown()
                 .nullsFractionUnknown()
                 .dataSizeUnknown();
+    }
+
+    @Test
+    public void testCastKeepsRangeForSameStatsRepresentation()
+    {
+        assertCastFromRange(new Cast(new Reference(INTEGER, "a"), DOUBLE), 10, 100)
+                .lowValue(10)
+                .highValue(100)
+                .distinctValuesCount(20)
+                .nullsFraction(0.3)
+                .averageRowSize(2.0);
+
+        assertCastFromRange(new Cast(new Reference(BOOLEAN, "a"), INTEGER), 0, 1)
+                .lowValue(0)
+                .highValue(1);
+
+        // epoch micros of 2019-01-01 and 2020-01-01
+        assertCastFromRange(new Cast(new Reference(createTimestampType(3), "a"), createTimestampType(6)), 1_546_300_800_000_000L, 1_577_836_800_000_000L)
+                .lowValue(1_546_300_800_000_000L)
+                .highValue(1_577_836_800_000_000L);
+
+        // epoch millis of 2019-01-01 and 2020-01-01
+        assertCastFromRange(new Cast(new Reference(createTimestampWithTimeZoneType(3), "a"), createTimestampWithTimeZoneType(6)), 1_546_300_800_000L, 1_577_836_800_000L)
+                .lowValue(1_546_300_800_000L)
+                .highValue(1_577_836_800_000L);
+
+        // epoch micros of 2019-01-01 and 2020-01-01
+        assertCastFromRange(new Cast(new Reference(createTimestampType(6), "a"), createTimestampType(3)), 1_546_300_800_000_000L, 1_577_836_800_000_000L)
+                .lowValue(1_546_300_800_000_000L)
+                .highValue(1_577_836_800_000_000L);
+
+        // epoch millis of 2019-01-01 and 2020-01-01
+        assertCastFromRange(new Cast(new Reference(createTimestampWithTimeZoneType(6), "a"), createTimestampWithTimeZoneType(3)), 1_546_300_800_000L, 1_577_836_800_000L)
+                .lowValue(1_546_300_800_000L)
+                .highValue(1_577_836_800_000L);
+
+        // REINTERPRET keeps the range even where a converting cast does not
+        assertCastFromRange(new Cast(new Reference(DATE, "a"), DATE, REINTERPRET), 17_897, 18_262)
+                .lowValue(17_897)
+                .highValue(18_262);
+    }
+
+    @Test
+    public void testCastDropsRangeForDifferentStatsRepresentation()
+    {
+        // epoch days of 2019-01-01 and 2020-01-01
+        assertCastFromRange(new Cast(new Reference(DATE, "a"), createTimestampType(6)), 17_897, 18_262)
+                .unknownRange()
+                .distinctValuesCount(20)
+                .nullsFraction(0.3)
+                .averageRowSize(2.0);
+
+        assertCastFromRange(new Cast(new Reference(createTimestampWithTimeZoneType(3), "a"), createTimestampType(3)), 1_546_300_800_000L, 1_577_836_800_000L)
+                .unknownRange()
+                .distinctValuesCount(20)
+                .nullsFraction(0.3)
+                .averageRowSize(2.0);
+
+        assertCastFromRange(new Cast(new Reference(DATE, "a"), VarcharType.VARCHAR), 17_897, 18_262)
+                .unknownRange()
+                .distinctValuesCount(20)
+                .nullsFraction(0.3)
+                .averageRowSize(2.0);
+
+        assertCastFromRange(new Cast(new Reference(INTEGER, "a"), BOOLEAN), 5, 10)
+                .unknownRange()
+                .distinctValuesCount(20)
+                .nullsFraction(0.3)
+                .averageRowSize(2.0);
+    }
+
+    @Test
+    public void testCastKeepsEmptyRangeForDifferentStatsRepresentation()
+    {
+        assertCalculate(
+                new Cast(new Reference(DATE, "a"), createTimestampType(6)),
+                PlanNodeStatsEstimate.builder()
+                        .addSymbolStatistics(new Symbol(DATE, "a"), SymbolStatsEstimate.zero())
+                        .build())
+                .empty();
+    }
+
+    private SymbolStatsAssertion assertCastFromRange(Cast cast, double lowValue, double highValue)
+    {
+        PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(cast.expression().type(), "a"), SymbolStatsEstimate.builder()
+                        .setNullsFraction(0.3)
+                        .setLowValue(lowValue)
+                        .setHighValue(highValue)
+                        .setDistinctValuesCount(20)
+                        .setAverageRowSize(2.0)
+                        .build())
+                .build();
+
+        return assertCalculate(cast, inputStatistics);
     }
 
     private SymbolStatsAssertion assertCalculate(Expression scalarExpression)

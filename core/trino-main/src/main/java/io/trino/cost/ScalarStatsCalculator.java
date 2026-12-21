@@ -22,6 +22,8 @@ import io.trino.spi.type.BigintType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.SmallintType;
+import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.TinyintType;
 import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
@@ -52,7 +54,10 @@ import static io.trino.spi.function.OperatorType.MULTIPLY;
 import static io.trino.spi.function.OperatorType.NEGATION;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.statistics.StatsUtil.toStatsRepresentation;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.sql.analyzer.ExpressionAnalyzer.isNumericType;
 import static io.trino.sql.analyzer.ExpressionAnalyzer.isStringType;
+import static io.trino.sql.ir.Cast.Kind.REINTERPRET;
 import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
 import static io.trino.util.MoreMath.max;
 import static io.trino.util.MoreMath.min;
@@ -166,33 +171,42 @@ public class ScalarStatsCalculator
 
             // todo - make this general postprocessing rule.
             double distinctValuesCount = sourceStats.getDistinctValuesCount();
-            double lowValue = sourceStats.getLowValue();
-            double highValue = sourceStats.getHighValue();
+            SymbolStatsEstimate.Builder result = SymbolStatsEstimate.builder()
+                    .setNullsFraction(sourceStats.getNullsFraction())
+                    // Source average row size is a reasonable approximation for CAST result
+                    .setAverageRowSize(sourceStats.getAverageRowSize());
 
-            if (isIntegralType(((Expression) node).type())) {
-                // todo handle low/high value changes if range gets narrower due to cast (e.g. BIGINT -> SMALLINT)
-                if (isFinite(lowValue)) {
-                    lowValue = Math.round(lowValue);
-                }
-                if (isFinite(highValue)) {
-                    highValue = Math.round(highValue);
-                }
-                if (isFinite(lowValue) && isFinite(highValue)) {
-                    double integersInRange = highValue - lowValue + 1;
-                    if (!isNaN(distinctValuesCount) && distinctValuesCount > integersInRange) {
-                        distinctValuesCount = integersInRange;
+            // Source low/high carry over only within one stats representation (e.g. DATE days are not TIMESTAMP micros)
+            if (node.kind() == REINTERPRET || isNaN(sourceStats.getLowValue()) || keepsSourceRange(node.expression().type(), node.type())) {
+                double lowValue = sourceStats.getLowValue();
+                double highValue = sourceStats.getHighValue();
+                if (isIntegralType(((Expression) node).type())) {
+                    // todo handle low/high value changes if range gets narrower due to cast (e.g. BIGINT -> SMALLINT)
+                    if (isFinite(lowValue)) {
+                        lowValue = Math.round(lowValue);
+                    }
+                    if (isFinite(highValue)) {
+                        highValue = Math.round(highValue);
+                    }
+                    if (isFinite(lowValue) && isFinite(highValue)) {
+                        double integersInRange = highValue - lowValue + 1;
+                        if (!isNaN(distinctValuesCount) && distinctValuesCount > integersInRange) {
+                            distinctValuesCount = integersInRange;
+                        }
                     }
                 }
+                result.setLowValue(lowValue)
+                        .setHighValue(highValue);
             }
 
-            return SymbolStatsEstimate.builder()
-                    .setNullsFraction(sourceStats.getNullsFraction())
-                    .setLowValue(lowValue)
-                    .setHighValue(highValue)
-                    .setDistinctValuesCount(distinctValuesCount)
-                    // Source average row size is a reasonable approximation for CAST result
-                    .setAverageRowSize(sourceStats.getAverageRowSize())
-                    .build();
+            return result.setDistinctValuesCount(distinctValuesCount).build();
+        }
+
+        private static boolean keepsSourceRange(Type source, Type target)
+        {
+            return ((source == BOOLEAN || isNumericType(source)) && isNumericType(target))
+                    || (source instanceof TimestampType && target instanceof TimestampType)
+                    || (source instanceof TimestampWithTimeZoneType && target instanceof TimestampWithTimeZoneType);
         }
 
         private boolean isIntegralType(Type type)

@@ -200,15 +200,19 @@ public class TestPredicatePushdown
                 "SELECT * FROM orders JOIN lineitem ON orders.orderkey = lineitem.orderkey AND cast(lineitem.linenumber AS varchar) = '2'",
                 anyTree(
                         join(INNER, builder -> builder
-                                .equiCriteria("LINEITEM_OK", "ORDERS_OK")
+                                .equiCriteria("ORDERS_OK", "LINEITEM_OK")
+                                .addDynamicFilter("DF", "LINEITEM_OK")
                                 .left(
                                         filter(
-                                                comparison(EQUAL, new Cast(new Reference(INTEGER, "LINEITEM_LINENUMBER"), VARCHAR), new Constant(VARCHAR, Slices.utf8Slice("2"))),
-                                                tableScan("lineitem", ImmutableMap.of(
-                                                        "LINEITEM_OK", "orderkey",
-                                                        "LINEITEM_LINENUMBER", "linenumber"))))
+                                                TRUE,
+                                                dynamicFilters -> dynamicFilters.addConsumer(consumer -> consumer.alias("DF").expression(BIGINT, "ORDERS_OK")),
+                                                tableScan("orders", ImmutableMap.of("ORDERS_OK", "orderkey"))))
                                 .right(
                                         anyTree(
-                                                tableScan("orders", ImmutableMap.of("ORDERS_OK", "orderkey")))))));
+                                                filter(
+                                                        comparison(EQUAL, new Cast(new Reference(INTEGER, "LINEITEM_LINENUMBER"), VARCHAR), new Constant(VARCHAR, Slices.utf8Slice("2"))),
+                                                        tableScan("lineitem", ImmutableMap.of(
+                                                                "LINEITEM_OK", "orderkey",
+                                                                "LINEITEM_LINENUMBER", "linenumber"))))))));
     }
 }
