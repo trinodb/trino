@@ -15,7 +15,6 @@ package io.trino.operator.aggregation.state;
 
 import io.trino.array.LongBigArray;
 import io.trino.spi.function.AccumulatorState;
-import io.trino.spi.function.AccumulatorStateFactory;
 import jakarta.annotation.Nullable;
 
 import static io.airlift.slice.SizeOf.instanceSize;
@@ -24,7 +23,7 @@ import static io.trino.operator.aggregation.state.LongDecimalStateMath.overflow;
 import static io.trino.spi.type.Int128Math.addWithOverflow;
 
 public class LongDecimalWithOverflowAndLongStateFactory
-        implements AccumulatorStateFactory<LongDecimalWithOverflowAndLongState>
+        implements FlattenableStateFactory<LongDecimalWithOverflowAndLongState>
 {
     @Override
     public LongDecimalWithOverflowAndLongState createSingleState()
