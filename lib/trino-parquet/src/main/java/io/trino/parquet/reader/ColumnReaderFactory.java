@@ -55,7 +55,6 @@ import static io.trino.parquet.reader.flat.BitColumnAdapter.BIT_ADAPTER;
 import static io.trino.parquet.reader.flat.ByteColumnAdapter.BYTE_ADAPTER;
 import static io.trino.parquet.reader.flat.DictionaryDecoder.getDictionaryDecoder;
 import static io.trino.parquet.reader.flat.Fixed12ColumnAdapter.FIXED12_ADAPTER;
-import static io.trino.parquet.reader.flat.FlatDefinitionLevelDecoder.getFlatDefinitionLevelDecoder;
 import static io.trino.parquet.reader.flat.Int128ColumnAdapter.INT128_ADAPTER;
 import static io.trino.parquet.reader.flat.IntColumnAdapter.INT_ADAPTER;
 import static io.trino.parquet.reader.flat.JsonColumnAdapter.JSON_ADAPTER;
@@ -105,7 +104,7 @@ public final class ColumnReaderFactory
         PrimitiveTypeName primitiveType = field.getDescriptor().getPrimitiveType().getPrimitiveTypeName();
         LogicalTypeAnnotation annotation = field.getDescriptor().getPrimitiveType().getLogicalTypeAnnotation();
         LocalMemoryContext memoryContext = aggregatedMemoryContext.newLocalMemoryContext(ColumnReader.class.getSimpleName());
-        ValueDecoders valueDecoders = new ValueDecoders(field, vectorizedDecodingEnabled);
+        ValueDecoders valueDecoders = new ValueDecoders(field);
         if (BOOLEAN.equals(type) && primitiveType == PrimitiveTypeName.BOOLEAN) {
             return createColumnReader(field, valueDecoders::getBooleanDecoder, BIT_ADAPTER, memoryContext);
         }
@@ -305,7 +304,6 @@ public final class ColumnReaderFactory
             return new FlatColumnReader<>(
                     field,
                     decodersProvider,
-                    maxDefinitionLevel -> getFlatDefinitionLevelDecoder(maxDefinitionLevel, vectorizedDecodingEnabled),
                     dictionaryDecoderProvider,
                     columnAdapter,
                     memoryContext);

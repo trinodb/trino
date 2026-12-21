@@ -17,7 +17,6 @@ import com.google.common.collect.ImmutableList;
 import io.trino.parquet.ParquetEncoding;
 import io.trino.parquet.PrimitiveField;
 import io.trino.parquet.reader.decoders.ApacheParquetValueDecoders.BooleanApacheParquetValueDecoder;
-import io.trino.parquet.reader.flat.BitBuffer;
 import io.trino.spi.type.BooleanType;
 import org.apache.parquet.column.values.ValuesWriter;
 
@@ -30,7 +29,6 @@ import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.parquet.ParquetEncoding.RLE;
 import static io.trino.parquet.reader.TestData.generateMixedData;
 import static io.trino.parquet.reader.flat.BitColumnAdapter.BIT_ADAPTER;
-import static io.trino.testing.DataProviders.concat;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BOOLEAN;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -42,30 +40,20 @@ public final class TestBooleanValueDecoders
     @Override
     protected Object[][] tests()
     {
-        return concat(
-                testArgs(
-                        createBooleanTestType(false),
-                        ENCODINGS,
-                        BooleanInputProvider.values()),
-                testArgs(
-                        createBooleanTestType(true),
-                        ENCODINGS,
-                        BooleanInputProvider.values()));
-    }
-
-    private static TestType<BitBuffer> createBooleanTestType(boolean vectorizedDecodingEnabled)
-    {
         PrimitiveField field = createField(BOOLEAN, OptionalInt.empty(), BooleanType.BOOLEAN);
-        ValueDecoders valueDecoders = new ValueDecoders(field, vectorizedDecodingEnabled);
-        return new TestType<>(
-                field,
-                valueDecoders::getBooleanDecoder,
-                BooleanApacheParquetValueDecoder::new,
-                BIT_ADAPTER,
-                (actual, expected) -> {
-                    assertThat(actual.getSize()).isEqualTo(expected.getSize());
-                    assertThat(actual.getValues()).isEqualTo(expected.getValues());
-                });
+        ValueDecoders valueDecoders = new ValueDecoders(field);
+        return testArgs(
+                new TestType<>(
+                        field,
+                        valueDecoders::getBooleanDecoder,
+                        BooleanApacheParquetValueDecoder::new,
+                        BIT_ADAPTER,
+                        (actual, expected) -> {
+                            assertThat(actual.getSize()).isEqualTo(expected.getSize());
+                            assertThat(actual.getValues()).isEqualTo(expected.getValues());
+                        }),
+                ENCODINGS,
+                BooleanInputProvider.values());
     }
 
     private enum BooleanInputProvider

@@ -32,9 +32,9 @@ public final class RleBitPackingHybridBooleanDecoder
 {
     private final FlatDefinitionLevelDecoder decoder;
 
-    public RleBitPackingHybridBooleanDecoder(boolean vectorizedDecodingEnabled)
+    public RleBitPackingHybridBooleanDecoder()
     {
-        this.decoder = createNullsDecoder(vectorizedDecodingEnabled);
+        this.decoder = createNullsDecoder();
     }
 
     @Override

@@ -26,7 +26,7 @@ public class BooleanPlainValueDecoders
 {
     private BooleanPlainValueDecoders() {}
 
-    public static ValueDecoder<BitBuffer> createBooleanPlainValueDecoder(boolean vectorizedDecodingEnabled)
+    public static ValueDecoder<BitBuffer> createBooleanPlainValueDecoder()
     {
         return new BooleanPlainValueDecoder();
     }
