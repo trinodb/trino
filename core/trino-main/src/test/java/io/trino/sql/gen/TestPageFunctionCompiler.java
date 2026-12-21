@@ -20,6 +20,7 @@ import io.airlift.bytecode.DynamicClassLoader;
 import io.airlift.bytecode.FieldDefinition;
 import io.airlift.bytecode.MethodDefinition;
 import io.airlift.bytecode.Parameter;
+import io.airlift.json.JsonCodec;
 import io.airlift.slice.Slice;
 import io.trino.json.JsonItems;
 import io.trino.metadata.InternalFunctionBundle;
@@ -149,6 +150,7 @@ import static io.trino.util.CompilerUtils.makeClassName;
 import static io.trino.util.Reflection.constructorMethodHandle;
 import static io.trino.util.Reflection.field;
 import static io.trino.util.Reflection.methodHandle;
+import static io.trino.util.StructuralTestUtil.arrayBlockOf;
 import static java.lang.invoke.MethodHandles.insertArguments;
 import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
@@ -1074,6 +1076,22 @@ public class TestPageFunctionCompiler
         cacheCompiler.compileProjection(call(leftTrim, input, new Constant(CODE_POINTS, castVarcharToCodePoints(utf8Slice("ac")))), layout, SQL_STANDARD, Optional.empty(), false);
         assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(9);
         assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(6);
+
+        // Structural constant round-tripped through JSON: cache hit; different literal: cache miss
+        ArrayType arrayType = new ArrayType(VARCHAR);
+        Map<Symbol, Integer> arrayLayout = ImmutableMap.of(new Symbol(arrayType, "a"), 0);
+        JsonCodec<Expression> expressionCodec = FUNCTION_RESOLUTION.getPlannerContext().getExpressionCodec();
+        Expression arrayProjection = new Coalesce(new Reference(arrayType, "a"), new Constant(arrayType, arrayBlockOf(VARCHAR, "x", "y")));
+        Expression arrayProjectionFromJson = expressionCodec.fromJson(expressionCodec.toJson(arrayProjection));
+        cacheCompiler.compileProjection(arrayProjection, arrayLayout, SQL_STANDARD, Optional.empty(), false);
+        cacheCompiler.compileProjection(arrayProjectionFromJson, arrayLayout, SQL_STANDARD, Optional.empty(), false);
+        assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(11);
+        assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(7);
+
+        Expression differentArrayProjection = new Coalesce(new Reference(arrayType, "a"), new Constant(arrayType, arrayBlockOf(VARCHAR, "x", "z")));
+        cacheCompiler.compileProjection(differentArrayProjection, arrayLayout, SQL_STANDARD, Optional.empty(), false);
+        assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(12);
+        assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(8);
     }
 
     @Test
