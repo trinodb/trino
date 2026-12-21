@@ -19,6 +19,8 @@ import io.airlift.slice.Slices;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.UpdateMemory;
 import io.trino.operator.aggregation.state.CompactableGroupedState;
+import io.trino.operator.aggregation.state.FlatAggregationStateLayout;
+import io.trino.operator.aggregation.state.FlatStateFactory;
 import io.trino.operator.aggregation.state.LongState;
 import io.trino.operator.aggregation.state.StateCompiler;
 import io.trino.operator.window.InternalWindowIndex;
@@ -37,6 +39,7 @@ import io.trino.spi.function.AccumulatorStateSerializer;
 import io.trino.spi.function.AggregationImplementation;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.FunctionNullability;
+import io.trino.spi.function.GroupedAccumulatorState;
 import io.trino.spi.function.WindowAccumulator;
 import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.LongTimestamp;
@@ -309,6 +312,40 @@ public class TestAccumulatorCompiler
         window.addInput(new BlockWindowIndex(block(5)), 0, 0);
         assertThat(evaluate(window)).isEqualTo(14);
         assertThat(evaluate(windowCopy)).isEqualTo(9);
+    }
+
+    @Test
+    public void testGroupedAccumulatorOverCallerStates()
+    {
+        for (boolean specializedLoops : new boolean[] {false, true}) {
+            // the states of two aggregations in one flat row, as hash aggregation lays them out
+            FlatAggregationStateLayout layout = FlatAggregationStateLayout.create(nCopies(3, (FlatStateFactory<?>) STATE_FACTORY)).orElseThrow();
+            List<GroupedAccumulatorState> states = layout.createStates(layout.createRows());
+            GroupedAccumulator twoStates = twoStateAggregation().compile(specializedLoops).createGroupedAccumulator(ImmutableList.of(), states.subList(0, 2));
+            GroupedAccumulator lambda = aggregationWithLambda().compile(specializedLoops)
+                    .createGroupedAccumulator(ImmutableList.of(() -> (LongUnaryOperator) value -> value * 5), states.subList(2, 3));
+            for (GroupedAccumulator grouped : ImmutableList.of(twoStates, lambda)) {
+                grouped.setGroupCount(2);
+                grouped.addInput(new int[] {0, 1, 0}, page(1, 1, 10, 2), AggregationMask.createSelectAll(3));
+            }
+            assertThat(evaluate(twoStates, 0)).isEqualTo(9);
+            assertThat(evaluate(twoStates, 1)).isEqualTo(30);
+            assertThat(evaluate(lambda, 0)).isEqualTo(15);
+            assertThat(evaluate(lambda, 1)).isEqualTo(50);
+        }
+    }
+
+    @Test
+    public void testGroupedAccumulatorRejectsMismatchedState()
+    {
+        // a state that does not implement its descriptor's interface fails when the accumulator is created
+        AccumulatorFactory factory = twoStateAggregation().compile(true);
+        List<GroupedAccumulatorState> mismatched = ImmutableList.of(
+                (GroupedAccumulatorState) STATE_FACTORY.createGroupedState(),
+                (GroupedAccumulatorState) new TrackingCompactableStateFactory(new ArrayList<>()).createGroupedState());
+        assertThatThrownBy(() -> factory.createGroupedAccumulator(ImmutableList.of(), mismatched))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith("State 1 is not a " + LongState.class.getName());
     }
 
     @Test
