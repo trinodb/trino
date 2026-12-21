@@ -85,6 +85,28 @@ public class TestBitUnpackers
         }
     }
 
+    @Test
+    public void testVector128UnpackersAtArrayEnd()
+    {
+        // The input ends 0 to 15 bytes before the end of its array
+        for (int bitWidth = 1; bitWidth <= 20; bitWidth++) {
+            for (int length : new int[] {8, 16, 24}) {
+                int size = bitWidth * length / Byte.SIZE;
+                for (int slack = 0; slack < 16; slack++) {
+                    byte[] buffer = new byte[size + slack];
+                    new Random(bitWidth).nextBytes(buffer);
+                    int[] expected = new int[length];
+                    getIntBitUnpacker(bitWidth).unpack(expected, 0, asSliceStream(buffer, 0, size), length);
+                    int[] actual = new int[length];
+                    getVector128IntBitUnpacker(bitWidth).unpack(actual, 0, asSliceStream(buffer, 0, size), length);
+                    assertThat(actual)
+                            .as("Bit width %d, length %d, slack %d", bitWidth, length, slack)
+                            .isEqualTo(expected);
+                }
+            }
+        }
+    }
+
     @ParameterizedTest
     @MethodSource("deltaLength")
     public void testIntDeltaUnpack(int length)
