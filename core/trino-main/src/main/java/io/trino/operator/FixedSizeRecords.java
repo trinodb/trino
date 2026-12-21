@@ -13,6 +13,8 @@
  */
 package io.trino.operator;
 
+import io.trino.annotation.UsedByGeneratedCode;
+
 import java.util.Arrays;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -32,13 +34,13 @@ import static java.lang.Math.multiplyExact;
  * 1.5x up to the full slab size, so a small store does not hold half a megabyte. It does no memory accounting:
  * its owner reports {@link #retainedSizeInBytes()}.
  */
-final class FixedSizeRecords
+public final class FixedSizeRecords
 {
     private static final int INSTANCE_SIZE = instanceSize(FixedSizeRecords.class);
 
     // with the 16 B array header, an array of at most this many bytes stays below G1's humongous threshold of half a
     // region, even with the smallest region size of 1 MiB
-    static final int MAX_SLAB_BYTES = 512 * 1024 - 64;
+    public static final int MAX_SLAB_BYTES = 512 * 1024 - 64;
     private static final int MIN_FIRST_SLAB_ROWS = 64;
     private static final byte[][] EMPTY_SLABS = new byte[0][];
 
@@ -72,6 +74,24 @@ final class FixedSizeRecords
     {
         checkArgument(recordSize > 0, "recordSize must be positive: %s", recordSize);
         return 31 - Integer.numberOfLeadingZeros(max(1, MAX_SLAB_BYTES / recordSize));
+    }
+
+    /**
+     * The shift that maps a row id to its slab, {@link #slabShift} of the record size.
+     */
+    @UsedByGeneratedCode
+    public int shift()
+    {
+        return shift;
+    }
+
+    /**
+     * The mask that maps a row id to its row within its slab.
+     */
+    @UsedByGeneratedCode
+    public int mask()
+    {
+        return mask;
     }
 
     /**
