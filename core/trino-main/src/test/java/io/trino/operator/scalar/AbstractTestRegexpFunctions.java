@@ -863,6 +863,12 @@ public abstract class AbstractTestRegexpFunctions
         assertThat(assertions.function("regexp_position", "'a1b2c3d'", "'\\d'", "5"))
                 .isEqualTo(6);
 
+        assertThat(assertions.function("regexp_position", "'scatter cat'", "'\\bcat'", "2"))
+                .isEqualTo(9);
+
+        assertThat(assertions.function("regexp_position", "'abc'", "'^b'", "2"))
+                .isEqualTo(-1);
+
         // match the n-th occurrence from from specified position
         assertThat(assertions.function("regexp_position", "'a1b2c3d4e'", "'\\d'", "4", "2"))
                 .isEqualTo(6);
