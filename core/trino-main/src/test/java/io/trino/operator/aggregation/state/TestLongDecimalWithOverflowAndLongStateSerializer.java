@@ -57,15 +57,14 @@ public class TestLongDecimalWithOverflowAndLongStateSerializer
     private void testSerde(long low, long high, long overflow, long count, int expectedLength, Function<Block, Block> serializedModification)
     {
         LongDecimalWithOverflowAndLongState state = STATE_FACTORY.createSingleState();
-        state.getDecimalArray()[0] = high;
-        state.getDecimalArray()[1] = low;
+        state.setDecimal(high, low);
         state.setOverflow(overflow);
         state.setLong(count);
 
         LongDecimalWithOverflowAndLongState outState = roundTrip(state, expectedLength, serializedModification);
 
-        assertThat(outState.getDecimalArray()[0]).isEqualTo(high);
-        assertThat(outState.getDecimalArray()[1]).isEqualTo(low);
+        assertThat(outState.getDecimalHigh()).isEqualTo(high);
+        assertThat(outState.getDecimalLow()).isEqualTo(low);
         assertThat(outState.getOverflow()).isEqualTo(overflow);
         assertThat(outState.getLong()).isEqualTo(count);
     }

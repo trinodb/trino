@@ -32,7 +32,6 @@ import io.trino.type.LongInterval;
 import java.math.BigInteger;
 
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
-import static io.trino.spi.type.Int128Math.addWithOverflow;
 import static io.trino.spi.type.IntervalField.DAY;
 import static io.trino.spi.type.IntervalField.SECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
@@ -74,9 +73,7 @@ public final class IntervalDayToSecondAverageAggregation
             productHigh++;
         }
 
-        long[] sum = state.getDecimalArray();
-        int offset = state.getDecimalArrayOffset();
-        long overflow = addWithOverflow(sum[offset], sum[offset + 1], productHigh, low, sum, offset);
+        long overflow = state.addToDecimal(productHigh, low);
         state.addOverflow(overflow);
         state.addLong(1);
     }
@@ -84,18 +81,12 @@ public final class IntervalDayToSecondAverageAggregation
     @CombineFunction
     public static void combine(@AggregationState LongDecimalWithOverflowAndLongState state, @AggregationState LongDecimalWithOverflowAndLongState otherState)
     {
-        long[] sum = state.getDecimalArray();
-        int offset = state.getDecimalArrayOffset();
-        long[] otherSum = otherState.getDecimalArray();
-        int otherOffset = otherState.getDecimalArrayOffset();
-
         if (state.getLong() > 0) {
-            long overflow = addWithOverflow(sum[offset], sum[offset + 1], otherSum[otherOffset], otherSum[otherOffset + 1], sum, offset);
+            long overflow = state.addToDecimal(otherState.getDecimalHigh(), otherState.getDecimalLow());
             state.addOverflow(Math.addExact(overflow, otherState.getOverflow()));
         }
         else {
-            sum[offset] = otherSum[otherOffset];
-            sum[offset + 1] = otherSum[otherOffset + 1];
+            state.setDecimal(otherState.getDecimalHigh(), otherState.getDecimalLow());
             state.setOverflow(otherState.getOverflow());
         }
         state.addLong(otherState.getLong());
@@ -110,9 +101,7 @@ public final class IntervalDayToSecondAverageAggregation
             return;
         }
 
-        long[] sum = state.getDecimalArray();
-        int offset = state.getDecimalArrayOffset();
-        BigInteger total = Int128.valueOf(sum[offset], sum[offset + 1]).toBigInteger();
+        BigInteger total = Int128.valueOf(state.getDecimalHigh(), state.getDecimalLow()).toBigInteger();
         if (state.getOverflow() != 0) {
             total = total.add(OVERFLOW_MULTIPLIER.multiply(BigInteger.valueOf(state.getOverflow())));
         }
