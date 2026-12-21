@@ -21,7 +21,6 @@ import static io.trino.parquet.ParquetReaderUtils.castToByteNegate;
 import static io.trino.parquet.ParquetReaderUtils.readUleb128Int;
 import static io.trino.parquet.reader.flat.BitPackingUtils.bitCount;
 import static io.trino.parquet.reader.flat.BitPackingUtils.unpack;
-import static io.trino.spi.block.Bitmap.orPackedBits;
 import static io.trino.spi.block.Bitmap.setBits;
 import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
@@ -133,9 +132,7 @@ public class NullsDecoders
                     int chunkSize = min(length, valuesLeftInGroup);
                     int leftToRead = chunkSize;
                     while (leftToRead >= Long.SIZE) {
-                        long value = input.readLong();
-                        nonNullCount += Long.bitCount(value);
-                        orPackedBits(values, 0, offset, value, Long.SIZE);
+                        nonNullCount += unpack(values, offset, input.readLong());
                         offset += Long.SIZE;
                         leftToRead -= Long.SIZE;
                     }
@@ -145,9 +142,7 @@ public class NullsDecoders
                     int inputOffset = input.getByteArrayOffset();
                     int inputBytesRead = 0;
                     while (leftToRead >= Byte.SIZE) {
-                        byte value = inputArray[inputOffset + inputBytesRead];
-                        nonNullCount += bitCount(value);
-                        orPackedBits(values, 0, offset, value & 0xFF, Byte.SIZE);
+                        nonNullCount += unpack(values, offset, inputArray[inputOffset + inputBytesRead]);
                         offset += Byte.SIZE;
                         leftToRead -= Byte.SIZE;
                         inputBytesRead++;
