@@ -133,7 +133,7 @@ public class FeaturesConfig
     private boolean columnarProjectionEnabled = true;
     // TODO measure the vectorized filter loops on Graviton3 and AMD AVX-512 before enabling them by default
     private boolean vectorizedExpressionsEnabled;
-    private boolean flatAggregationStateEnabled;
+    private boolean flatAggregationStateEnabled = true;
     private boolean adaptiveFilterReorderingEnabled = true;
     private boolean flatSortBufferEnabled = true;
 
