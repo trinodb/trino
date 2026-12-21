@@ -16,14 +16,13 @@ package io.trino.operator.aggregation.state;
 import io.trino.array.BooleanBigArray;
 import io.trino.array.LongBigArray;
 import io.trino.spi.function.AccumulatorState;
-import io.trino.spi.function.AccumulatorStateFactory;
 import jakarta.annotation.Nullable;
 
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.trino.spi.type.Int128Math.addWithOverflow;
 
 public class LongDecimalWithOverflowStateFactory
-        implements AccumulatorStateFactory<LongDecimalWithOverflowState>
+        implements FlattenableStateFactory<LongDecimalWithOverflowState>
 {
     @Override
     public LongDecimalWithOverflowState createSingleState()

@@ -31,7 +31,9 @@ import static java.util.Objects.requireNonNull;
  * instead of each padding its state to 8 bytes. Rows and parts are packed without padding, and
  * the row accessors allow unaligned offsets, so a group costs about the bytes of the states'
  * separate arrays, and flat state does not shrink how many groups a memory-limited partial
- * aggregation holds before it flushes.
+ * aggregation holds before it flushes. A field that is almost always zero, such as the overflow
+ * counter of a decimal sum, stays out of the row, as it stays out of the per-field state until
+ * it is first set to a non-zero value.
  */
 public final class FlatAggregationStateLayout
 {

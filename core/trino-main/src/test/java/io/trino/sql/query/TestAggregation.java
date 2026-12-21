@@ -26,6 +26,7 @@ import java.time.ZonedDateTime;
 import static io.trino.SystemSessionProperties.FLAT_AGGREGATION_STATE_ENABLED;
 import static io.trino.SystemSessionProperties.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN;
 import static io.trino.server.testing.TestingTrinoServer.SESSION_START_TIME_PROPERTY;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -52,16 +53,19 @@ public class TestAggregation
                 .setSystemProperty(FLAT_AGGREGATION_STATE_ENABLED, "false")
                 .build();
         // fixed-width states, such as sum, avg, count, min, max, min_by, max_by, bool_and, variance,
-        // and reduce_agg, share a flat row, while approx_distinct, array_agg, and max over varchar keep
-        // their own state
+        // reduce_agg, sum and avg over decimals, and avg over a day to second interval, share a flat row,
+        // while approx_distinct, array_agg, and max over varchar keep their own state
         @Language("SQL") String query =
                 """
-                WITH t(k, x, d, b) AS (
+                WITH t(k, x, d, b, c, w, i) AS (
                     SELECT
                         IF(n % 11 = 0, NULL, n % 7),
                         IF(n % 5 = 0, NULL, n),
                         IF(n % 3 = 0, NULL, n / 4e0),
-                        IF(n % 4 = 0, NULL, n % 2 = 0)
+                        IF(n % 4 = 0, NULL, n % 2 = 0),
+                        IF(n % 6 = 0, NULL, CAST(n / 8e0 AS decimal(12, 2))),
+                        IF(n % 9 = 0, NULL, CAST(n * 1e30 AS decimal(38, 2))),
+                        IF(n % 10 = 0, NULL, n * INTERVAL '1' SECOND)
                     FROM UNNEST(sequence(1, 3000)) u(n))
                 SELECT
                     k,
@@ -70,6 +74,7 @@ public class TestAggregation
                     round(variance(d), 6), round(stddev(x), 6),
                     sum(x) FILTER (WHERE b), count(*) FILTER (WHERE x > 100), max(d) FILTER (WHERE NOT b),
                     reduce_agg(x, BIGINT '0', (s, v) -> s + v, (s1, s2) -> s1 + s2), max(CAST(x AS real)),
+                    sum(c), avg(c), sum(w), avg(w), avg(i),
                     approx_distinct(x), array_sort(array_agg(x)), max(CAST(x AS varchar))
                 FROM t
                 GROUP BY k
@@ -103,6 +108,28 @@ public class TestAggregation
                     repeat(CAST(0 AS decimal(38,1)), 98))) t(x)
                 """))
                 .matches("VALUES CAST(DECIMAL '180000000000000000000000000000000000.0' AS decimal(38,1))");
+    }
+
+    @Test
+    public void testFlatDecimalSumOverflow()
+    {
+        Session flat = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(FLAT_AGGREGATION_STATE_ENABLED, "true")
+                .build();
+        // count(*) gives the sum a second fixed-width aggregation, so the sum's state shares a flat row;
+        // the sum wraps past the 128-bit range to a value within the decimal range, so only the
+        // overflow counter, kept outside the flat row, makes the query fail
+        assertThat(assertions.query(
+                flat,
+                """
+                SELECT k, sum(v), count(*)
+                FROM (VALUES
+                    (1, DECIMAL '99999999999999999999999999999999999999'),
+                    (1, DECIMAL '99999999999999999999999999999999999999'),
+                    (1, DECIMAL '99999999999999999999999999999999999999')) t(k, v)
+                GROUP BY k
+                """))
+                .failure().hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE);
     }
 
     @Test

@@ -61,6 +61,7 @@ public interface LongDecimalWithOverflowAndLongState
         return overflow(leftHigh, high, sumHigh);
     }
 
+    @RarelyNonZero
     long getOverflow();
 
     void setOverflow(long overflow);

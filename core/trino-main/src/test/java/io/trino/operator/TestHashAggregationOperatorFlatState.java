@@ -36,6 +36,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -60,6 +61,7 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.Decimals.MAX_UNSCALED_DECIMAL;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -92,7 +94,10 @@ public class TestHashAggregationOperatorFlatState
     private static final int ORACLE_VARCHAR = 4;
     private static final int ORACLE_DECIMAL = 5;
     private static final int ORACLE_OTHER_DOUBLE = 6;
-    private static final List<Type> ORACLE_VALUE_TYPES = ImmutableList.of(BIGINT, DOUBLE, BOOLEAN, DATE, VARCHAR, createDecimalType(38, 2), DOUBLE);
+    private static final int ORACLE_SHORT_DECIMAL = 7;
+    // near the largest decimal(38, 2), so the sum of two values with the same sign wraps past the 128-bit range
+    private static final int ORACLE_HUGE_DECIMAL = 8;
+    private static final List<Type> ORACLE_VALUE_TYPES = ImmutableList.of(BIGINT, DOUBLE, BOOLEAN, DATE, VARCHAR, createDecimalType(38, 2), DOUBLE, createDecimalType(12, 2), createDecimalType(38, 2));
 
     private final ExecutorService executor = newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-%s"));
     private final ScheduledExecutorService scheduledExecutor = newScheduledThreadPool(2, daemonThreadsNamed(getClass().getSimpleName() + "-scheduledExecutor-%s"));
@@ -233,14 +238,18 @@ public class TestHashAggregationOperatorFlatState
                 oracleAggregation("regr_slope", true, ORACLE_DOUBLE, ORACLE_OTHER_DOUBLE),
                 oracleAggregation("bitwise_and_agg", true, ORACLE_BIGINT),
                 oracleAggregation("checksum", true, ORACLE_BIGINT),
+                oracleAggregation("sum", true, ORACLE_DECIMAL),
+                oracleAggregation("avg", true, ORACLE_DECIMAL),
+                oracleAggregation("sum", true, ORACLE_SHORT_DECIMAL),
+                oracleAggregation("avg", true, ORACLE_SHORT_DECIMAL),
+                // the running sum overflows the 128-bit range and later returns into it, while the average of in-range values always fits
+                oracleAggregation("avg", true, ORACLE_HUGE_DECIMAL),
                 // some state is variable-width or comes from a custom factory, so these keep their own state
                 oracleAggregation("approx_distinct", false, ORACLE_BIGINT),
                 oracleAggregation("array_agg", false, ORACLE_BIGINT),
                 oracleAggregation("max", false, ORACLE_VARCHAR),
                 oracleAggregation("min_by", false, ORACLE_VARCHAR, ORACLE_BIGINT),
                 oracleAggregation("max_by", false, ORACLE_BIGINT, ORACLE_VARCHAR),
-                oracleAggregation("sum", false, ORACLE_DECIMAL),
-                oracleAggregation("avg", false, ORACLE_DECIMAL),
                 oracleAggregation("count", OracleAggregationKind.DISTINCT, false, ORACLE_BIGINT),
                 oracleAggregation("sum", OracleAggregationKind.DISTINCT, false, ORACLE_DOUBLE),
                 oracleAggregation("array_agg", OracleAggregationKind.ORDERED, false, ORACLE_BIGINT));
@@ -460,6 +469,11 @@ public class TestHashAggregationOperatorFlatState
                         case ORACLE_VARCHAR -> utf8Slice("value-" + random.nextInt(500));
                         case ORACLE_DECIMAL -> Int128.valueOf(random.nextLong());
                         case ORACLE_OTHER_DOUBLE -> random.nextGaussian() * 10;
+                        case ORACLE_SHORT_DECIMAL -> random.nextLong(-999_999_999_999L, 1_000_000_000_000L);
+                        case ORACLE_HUGE_DECIMAL -> {
+                            BigInteger magnitude = MAX_UNSCALED_DECIMAL.toBigInteger().subtract(BigInteger.valueOf(random.nextInt(1_000_000)));
+                            yield Int128.valueOf(random.nextBoolean() ? magnitude : magnitude.negate());
+                        }
                         default -> throw new IllegalArgumentException("Unknown value column: " + value);
                     };
                     boolean isNull = random.nextDouble() < valueNullRates.get(value);

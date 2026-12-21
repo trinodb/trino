@@ -13,6 +13,7 @@
  */
 package io.trino.operator.aggregation.state;
 
+import com.google.common.collect.ImmutableList;
 import io.airlift.classfile.BytecodeExpression;
 import io.airlift.classfile.ClassDefinition;
 import io.airlift.classfile.CodeBlock;
@@ -21,7 +22,9 @@ import io.airlift.classfile.IfStatement;
 import io.airlift.classfile.MethodDefinition;
 import io.airlift.classfile.Parameter;
 import io.airlift.classfile.Statement;
+import io.airlift.classfile.Variable;
 import io.airlift.slice.SizeOf;
+import io.trino.array.LongBigArray;
 import io.trino.operator.FixedSizeRecords;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -45,6 +48,7 @@ import static io.airlift.classfile.BytecodeExpressions.constantTrue;
 import static io.airlift.classfile.BytecodeExpressions.defaultValue;
 import static io.airlift.classfile.BytecodeExpressions.getStatic;
 import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
+import static io.airlift.classfile.BytecodeExpressions.newInstance;
 import static io.airlift.classfile.BytecodeExpressions.setStatic;
 import static io.airlift.classfile.Parameter.arg;
 import static io.trino.sql.gen.SqlTypeExpression.constantType;
@@ -69,13 +73,14 @@ final class FlatStateCompiler
 
     /**
      * Generates a flat implementation of a state interface whose getters and setters
-     * map one to one onto {@code fields}.
+     * map one to one onto {@code fields} in the row and the {@code long} fields named in
+     * {@code rarelyNonZeroFields}, which are kept outside the row.
      *
      * @return the constructor of the class, typed {@code (FlatStateRows, int, int)AccumulatorState}
      */
-    static MethodHandle generateFlatStateClass(Class<? extends AccumulatorState> stateInterface, List<FlatStateField> fields)
+    static MethodHandle generateFlatStateClass(Class<? extends AccumulatorState> stateInterface, List<FlatStateField> fields, List<String> rarelyNonZeroFields)
     {
-        FlatStateClass flatClass = new FlatStateClass("Flat" + stateInterface.getSimpleName(), stateInterface);
+        FlatStateClass flatClass = new FlatStateClass("Flat" + stateInterface.getSimpleName(), stateInterface, rarelyNonZeroFields);
         ClassDefinition definition = flatClass.definition();
         for (FlatStateField field : fields) {
             String getterName = field.getterName().orElseThrow();
@@ -110,7 +115,7 @@ final class FlatStateCompiler
         checkArgument(valueField.type() == javaType, "value field type %s does not match %s", valueField.type(), javaType);
         checkArgument(nullField.type() == boolean.class, "null field must be boolean: %s", nullField.type());
 
-        FlatStateClass flatClass = new FlatStateClass("FlatInOut" + javaType.getSimpleName(), InOut.class);
+        FlatStateClass flatClass = new FlatStateClass("FlatInOut" + javaType.getSimpleName(), InOut.class, ImmutableList.of());
         ClassDefinition definition = flatClass.definition().addInterface(InternalDataAccessor.class);
         SqlTypeExpression sqlType = constantType(type);
 
@@ -191,7 +196,9 @@ final class FlatStateCompiler
     /**
      * The members every flat state class shares: the rows and their records, the offsets of
      * the state's wide and narrow parts in a row, the row addressing constants copied from the
-     * records, and the current group.
+     * records, and the current group. A state with fields that are almost always zero also
+     * keeps one array per such field outside the row, created when the field is first set to a
+     * value other than zero.
      */
     private static final class FlatStateClass
     {
@@ -205,7 +212,7 @@ final class FlatStateCompiler
         private final FieldDefinition maskField;
         private final FieldDefinition groupIdField;
 
-        FlatStateClass(String name, Class<?> stateInterface)
+        FlatStateClass(String name, Class<?> stateInterface, List<String> rarelyNonZeroFields)
         {
             definition = ClassDefinition.define(makeClassDesc(name))
                     .access(PUBLIC, FINAL)
@@ -256,15 +263,78 @@ final class FlatStateCompiler
 
             Parameter size = arg("size", int.class);
             MethodDefinition ensureCapacity = definition.method("ensureCapacity", void.class, size).access(PUBLIC);
-            ensureCapacity.body()
-                    .append(ensureCapacity.thisVariable().getField(rowsField).invoke("ensureCapacity", void.class, size))
-                    .ret();
+            CodeBlock.Builder ensureCapacityBody = ensureCapacity.body().append(ensureCapacity.thisVariable().getField(rowsField).invoke("ensureCapacity", void.class, size));
 
-            // the rows are shared by several states, so their owner accounts for them
-            definition.method("getEstimatedSize", long.class)
-                    .access(PUBLIC)
-                    .body()
-                    .ret(getStatic(instanceSize));
+            // the rows are shared by several states, so the hash aggregation that creates them
+            // accounts for them; the arrays of fields kept outside the row belong to this state alone
+            MethodDefinition getEstimatedSize = definition.method("getEstimatedSize", long.class).access(PUBLIC);
+            CodeBlock.Builder getEstimatedSizeBody = getEstimatedSize.body();
+            Variable estimatedSize = getEstimatedSizeBody.declare("estimatedSize", getStatic(instanceSize));
+
+            if (!rarelyNonZeroFields.isEmpty()) {
+                // the capacity seen so far, so an array created later covers every group
+                FieldDefinition capacityField = definition.field("capacity", int.class).access(PRIVATE).build();
+                ensureCapacityBody.append(ensureCapacity.thisVariable().setField(
+                        capacityField,
+                        invokeStatic(Math.class, "max", int.class, ensureCapacity.thisVariable().getField(capacityField), size)));
+                for (String fieldName : rarelyNonZeroFields) {
+                    FieldDefinition valuesField = definition.field(UPPER_CAMEL.to(LOWER_CAMEL, fieldName) + "Values", LongBigArray.class).access(PRIVATE).build();
+                    generateRarelyNonZeroAccessors(fieldName, valuesField, capacityField);
+
+                    BytecodeExpression values = ensureCapacity.thisVariable().getField(valuesField);
+                    ensureCapacityBody.append(IfStatement.builder()
+                            .condition(values.isNotNull())
+                            .then(values.invoke("ensureCapacity", void.class, size.cast(long.class)))
+                            .build());
+
+                    BytecodeExpression sizedValues = getEstimatedSize.thisVariable().getField(valuesField);
+                    getEstimatedSizeBody.append(IfStatement.builder()
+                            .condition(sizedValues.isNotNull())
+                            .then(estimatedSize.set(estimatedSize.add(sizedValues.invoke("sizeOf", long.class))))
+                            .build());
+                }
+            }
+
+            ensureCapacityBody.ret();
+            getEstimatedSizeBody.ret(estimatedSize);
+        }
+
+        /**
+         * Generates the getter and setter of a {@code long} field that is almost always zero. The
+         * values live in an array created when the field is first set to a value other than zero,
+         * so until then the field costs nothing per group.
+         */
+        private void generateRarelyNonZeroAccessors(String fieldName, FieldDefinition valuesField, FieldDefinition capacityField)
+        {
+            MethodDefinition getter = definition.method("get" + fieldName, long.class).access(PUBLIC);
+            BytecodeExpression getterValues = getter.thisVariable().getField(valuesField);
+            getter.body()
+                    .append(IfStatement.builder()
+                            .condition(getterValues.isNull())
+                            .then(defaultValue(long.class).ret())
+                            .build())
+                    .ret(getterValues.invoke("get", long.class, getter.thisVariable().getField(groupIdField).cast(long.class)));
+
+            Parameter value = arg("value", long.class);
+            MethodDefinition setter = definition.method("set" + fieldName, void.class, value).access(PUBLIC);
+            BytecodeExpression thisVariable = setter.thisVariable();
+            BytecodeExpression values = thisVariable.getField(valuesField);
+            setter.body()
+                    .append(IfStatement.builder()
+                            .condition(values.isNull())
+                            .then(CodeBlock.blockBuilder()
+                                    .append(IfStatement.builder()
+                                            .condition(value.equal(defaultValue(long.class)))
+                                            .then(CodeBlock.blockBuilder().ret().build())
+                                            .build())
+                                    // the array reference is stored once, when the array is created,
+                                    // never on each setGroupId
+                                    .append(thisVariable.setField(valuesField, newInstance(LongBigArray.class)))
+                                    .append(values.invoke("ensureCapacity", void.class, thisVariable.getField(capacityField).cast(long.class)))
+                                    .build())
+                            .build())
+                    .append(values.invoke("set", void.class, thisVariable.getField(groupIdField).cast(long.class), value))
+                    .ret();
         }
 
         ClassDefinition definition()
