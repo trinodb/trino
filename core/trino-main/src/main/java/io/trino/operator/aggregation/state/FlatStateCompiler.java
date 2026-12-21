@@ -33,6 +33,7 @@ import io.trino.spi.function.GroupedAccumulatorState;
 import io.trino.spi.function.InOut;
 import io.trino.spi.function.InternalDataAccessor;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.SqlTypeExpression;
 
 import java.lang.invoke.MethodHandle;
@@ -41,25 +42,38 @@ import java.util.List;
 import static com.google.common.base.CaseFormat.LOWER_CAMEL;
 import static com.google.common.base.CaseFormat.UPPER_CAMEL;
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
 import static io.airlift.classfile.BytecodeExpressions.constantClass;
 import static io.airlift.classfile.BytecodeExpressions.constantFalse;
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.constantNull;
 import static io.airlift.classfile.BytecodeExpressions.constantTrue;
 import static io.airlift.classfile.BytecodeExpressions.defaultValue;
 import static io.airlift.classfile.BytecodeExpressions.getStatic;
+import static io.airlift.classfile.BytecodeExpressions.inlineIf;
 import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
 import static io.airlift.classfile.BytecodeExpressions.newInstance;
 import static io.airlift.classfile.BytecodeExpressions.setStatic;
 import static io.airlift.classfile.Parameter.arg;
+import static io.trino.operator.VariableWidthData.EMPTY_CHUNK;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FLAT;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.BLOCK_BUILDER;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FLAT_RETURN;
+import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.sql.gen.SqlTypeExpression.constantType;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
 import static io.trino.util.CompilerUtils.makeClassDesc;
 import static io.trino.util.Reflection.constructorMethodHandle;
+import static java.lang.invoke.MethodHandles.insertArguments;
 import static java.lang.invoke.MethodType.methodType;
 import static java.lang.reflect.AccessFlag.FINAL;
 import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.lang.reflect.AccessFlag.STATIC;
+import static java.util.Objects.requireNonNull;
 
 /**
  * Generates grouped state classes that keep their fields in each
@@ -115,17 +129,9 @@ final class FlatStateCompiler
         checkArgument(valueField.type() == javaType, "value field type %s does not match %s", valueField.type(), javaType);
         checkArgument(nullField.type() == boolean.class, "null field must be boolean: %s", nullField.type());
 
-        FlatStateClass flatClass = new FlatStateClass("FlatInOut" + javaType.getSimpleName(), InOut.class, ImmutableList.of());
-        ClassDefinition definition = flatClass.definition().addInterface(InternalDataAccessor.class);
+        FlatStateClass flatClass = inOutFlatStateClass(type, nullField);
+        ClassDefinition definition = flatClass.definition();
         SqlTypeExpression sqlType = constantType(type);
-
-        definition.method("getType", Type.class)
-                .access(PUBLIC)
-                .body()
-                .ret(sqlType.expression());
-
-        MethodDefinition isNull = definition.method("isNull", boolean.class).access(PUBLIC);
-        isNull.body().ret(flatClass.read(isNull.thisVariable(), nullField));
 
         String valueGetterName = StateCompiler.inOutGetterName(type);
         MethodDefinition valueGetter = definition.method(valueGetterName, javaType).access(PUBLIC);
@@ -169,6 +175,134 @@ final class FlatStateCompiler
 
         Class<?> stateClass = defineHiddenClass(definition.build(), InOut.class);
         return constructor(stateClass);
+    }
+
+    /**
+     * Generates a flat {@link InOut} for a type whose values have a fixed-size flat form,
+     * kept in the row from {@code valueField} on, with the null flag at {@code nullField}. The
+     * type's flat read and write operators copy values between the row and blocks or values.
+     *
+     * @return the constructor of the class, typed {@code (FlatStateRows, int, int)AccumulatorState}
+     */
+    static MethodHandle generateObjectInOutFlatStateClass(Type type, FlatValueOperators operators, FlatStateField valueField, FlatStateField nullField)
+    {
+        checkArgument(!type.isFlatVariableWidth(), "type is not fixed-width: %s", type);
+        checkArgument(nullField.type() == boolean.class, "null field must be boolean: %s", nullField.type());
+
+        FlatStateClass flatClass = inOutFlatStateClass(type, nullField);
+        ClassDefinition definition = flatClass.definition();
+
+        // for an IN_OUT argument of an operator; a value may be a view of the row's slab, so it
+        // holds only until the next write to the state or the next rows are added
+        MethodDefinition getObjectValue = definition.method("getObjectValue", Object.class).access(PUBLIC);
+        getObjectValue.body().ret(inlineIf(
+                flatClass.read(getObjectValue.thisVariable(), nullField),
+                constantNull(Object.class),
+                boundMethodHandle(operators.read()).invoke(
+                        flatClass.slab(getObjectValue.thisVariable()),
+                        flatClass.fieldOffset(getObjectValue.thisVariable(), valueField))));
+
+        Parameter blockBuilder = arg("blockBuilder", BlockBuilder.class);
+        MethodDefinition get = definition.method("get", void.class, blockBuilder).access(PUBLIC);
+        get.body()
+                .append(IfStatement.builder()
+                        .condition(flatClass.read(get.thisVariable(), nullField))
+                        .then(blockBuilder.invoke("appendNull", BlockBuilder.class).pop())
+                        .otherwise(boundMethodHandle(operators.readToBlock()).invoke(
+                                flatClass.slab(get.thisVariable()),
+                                flatClass.fieldOffset(get.thisVariable(), valueField),
+                                blockBuilder))
+                        .build())
+                .ret();
+
+        Parameter block = arg("block", Block.class);
+        Parameter position = arg("position", int.class);
+        MethodDefinition setFromBlock = definition.method("set", void.class, block, position).access(PUBLIC);
+        setFromBlock.body()
+                .append(IfStatement.builder()
+                        .condition(block.invoke("isNull", boolean.class, position))
+                        .then(flatClass.write(setFromBlock.thisVariable(), nullField, constantTrue()))
+                        .otherwise(CodeBlock.blockBuilder()
+                                .append(flatClass.write(setFromBlock.thisVariable(), nullField, constantFalse()))
+                                .append(boundMethodHandle(operators.writeFromBlock()).invoke(
+                                        block,
+                                        position,
+                                        flatClass.slab(setFromBlock.thisVariable()),
+                                        flatClass.fieldOffset(setFromBlock.thisVariable(), valueField)))
+                                .build())
+                        .build())
+                .ret();
+
+        Parameter otherState = arg("otherState", InOut.class);
+        MethodDefinition setFromState = definition.method("set", void.class, otherState).access(PUBLIC);
+        setFromState.body()
+                .append(IfStatement.builder()
+                        .condition(otherState.invoke("isNull", boolean.class))
+                        .then(flatClass.write(setFromState.thisVariable(), nullField, constantTrue()))
+                        .otherwise(CodeBlock.blockBuilder()
+                                .append(flatClass.write(setFromState.thisVariable(), nullField, constantFalse()))
+                                .append(boundMethodHandle(operators.write()).invoke(
+                                        otherState.cast(InternalDataAccessor.class).invoke("getObjectValue", Object.class),
+                                        flatClass.slab(setFromState.thisVariable()),
+                                        flatClass.fieldOffset(setFromState.thisVariable(), valueField)))
+                                .build())
+                        .build())
+                .ret();
+
+        Class<?> stateClass = defineHiddenClass(definition.build(), InOut.class);
+        return constructor(stateClass);
+    }
+
+    /**
+     * Starts a flat {@link InOut} class for {@code type}, with the null flag at {@code nullField}:
+     * the class and its {@code getType} and {@code isNull} methods.
+     */
+    private static FlatStateClass inOutFlatStateClass(Type type, FlatStateField nullField)
+    {
+        FlatStateClass flatClass = new FlatStateClass("FlatInOut" + type.getJavaType().getSimpleName(), InOut.class, ImmutableList.of());
+        ClassDefinition definition = flatClass.definition().addInterface(InternalDataAccessor.class);
+
+        definition.method("getType", Type.class)
+                .access(PUBLIC)
+                .body()
+                .ret(constantType(type).expression());
+
+        MethodDefinition isNull = definition.method("isNull", boolean.class).access(PUBLIC);
+        isNull.body().ret(flatClass.read(isNull.thisVariable(), nullField));
+        return flatClass;
+    }
+
+    /**
+     * The flat read and write operators of a type whose flat form is fixed-size, taking only the
+     * chunk and offset of that form: the variable-width chunk and offset are bound to an empty
+     * chunk, since such a value has nothing in it. {@code read} and {@code write} type the value
+     * as {@code Object}.
+     *
+     * @param readToBlock {@code (byte[], int, BlockBuilder)void}
+     * @param writeFromBlock {@code (Block, int, byte[], int)void}
+     * @param read {@code (byte[], int)Object}
+     * @param write {@code (Object, byte[], int)void}
+     */
+    record FlatValueOperators(MethodHandle readToBlock, MethodHandle writeFromBlock, MethodHandle read, MethodHandle write)
+    {
+        FlatValueOperators
+        {
+            requireNonNull(readToBlock, "readToBlock is null");
+            requireNonNull(writeFromBlock, "writeFromBlock is null");
+            requireNonNull(read, "read is null");
+            requireNonNull(write, "write is null");
+        }
+
+        static FlatValueOperators create(TypeOperators typeOperators, Type type)
+        {
+            return new FlatValueOperators(
+                    insertArguments(typeOperators.getReadValueOperator(type, simpleConvention(BLOCK_BUILDER, FLAT)), 2, EMPTY_CHUNK, 0),
+                    insertArguments(typeOperators.getReadValueOperator(type, simpleConvention(FLAT_RETURN, BLOCK_POSITION_NOT_NULL)), 4, EMPTY_CHUNK, 0),
+                    insertArguments(typeOperators.getReadValueOperator(type, simpleConvention(FAIL_ON_NULL, FLAT)), 2, EMPTY_CHUNK, 0)
+                            .asType(methodType(Object.class, byte[].class, int.class)),
+                    insertArguments(typeOperators.getReadValueOperator(type, simpleConvention(FLAT_RETURN, NEVER_NULL)), 3, EMPTY_CHUNK, 0)
+                            .asType(methodType(void.class, Object.class, byte[].class, int.class)));
+        }
     }
 
     private static Statement setNull(FlatStateClass flatClass, BytecodeExpression thisVariable, FlatStateField valueField, FlatStateField nullField)
@@ -359,14 +493,14 @@ final class FlatStateCompiler
         }
 
         // the slabs array is read on every access, since adding rows can replace it
-        private BytecodeExpression slab(BytecodeExpression thisVariable)
+        BytecodeExpression slab(BytecodeExpression thisVariable)
         {
             return thisVariable.getField(recordsField)
                     .invoke("slabs", byte[][].class)
                     .getElement(thisVariable.getField(groupIdField).shiftRightUnsigned(thisVariable.getField(shiftField)));
         }
 
-        private BytecodeExpression fieldOffset(BytecodeExpression thisVariable, FlatStateField field)
+        BytecodeExpression fieldOffset(BytecodeExpression thisVariable, FlatStateField field)
         {
             BytecodeExpression partOffset = thisVariable.getField(groupIdField).bitwiseAnd(thisVariable.getField(maskField))
                     .multiply(thisVariable.getField(rowSizeField))

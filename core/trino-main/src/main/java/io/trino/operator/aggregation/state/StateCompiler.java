@@ -43,7 +43,9 @@ import io.trino.array.SliceBigArray;
 import io.trino.array.SqlMapBigArray;
 import io.trino.array.SqlRowBigArray;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.operator.aggregation.state.FlatStateCompiler.FlatValueOperators;
 import io.trino.operator.aggregation.state.FlatStateField.UnplacedField;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
@@ -60,7 +62,9 @@ import io.trino.spi.function.InternalDataAccessor;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.SqlTypeExpression;
+import io.trino.type.TypeOperatorsCache;
 
 import java.lang.annotation.Annotation;
 import java.lang.constant.MethodTypeDesc;
@@ -104,7 +108,9 @@ import static io.airlift.classfile.CodeBlock.blockBuilder;
 import static io.airlift.classfile.DescriptorUtils.methodType;
 import static io.airlift.classfile.Parameter.arg;
 import static io.trino.operator.aggregation.state.FlatStateCompiler.generateFlatStateClass;
+import static io.trino.operator.aggregation.state.FlatStateCompiler.generateObjectInOutFlatStateClass;
 import static io.trino.operator.aggregation.state.FlatStateCompiler.generatePrimitiveInOutFlatStateClass;
+import static io.trino.spi.StandardErrorCode.FUNCTION_NOT_FOUND;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -120,16 +126,22 @@ import static io.trino.util.CompilerUtils.defineHiddenClass;
 import static io.trino.util.CompilerUtils.isClassDumpEnabled;
 import static io.trino.util.CompilerUtils.makeClassDesc;
 import static io.trino.util.Reflection.constructorMethodHandle;
+import static java.lang.Math.ceilDiv;
 import static java.lang.String.format;
 import static java.lang.constant.ConstantDescs.CD_void;
 import static java.lang.reflect.AccessFlag.FINAL;
 import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.lang.reflect.AccessFlag.STATIC;
+import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
 
 public final class StateCompiler
 {
+    // Flat operators resolve from the type's own declaration, so this instance behaves like the
+    // engine's, and declaring them as a dependency would fail for plugin types without them.
+    private static final TypeOperators TYPE_OPERATORS = new TypeOperators(new TypeOperatorsCache());
+
     private StateCompiler() {}
 
     private static boolean isCompactable(Class<?> bigArrayType)
@@ -438,13 +450,49 @@ public final class StateCompiler
 
         Class<?> javaType = type.getJavaType();
         if (javaType != long.class && javaType != double.class && javaType != boolean.class) {
-            return factory;
+            return flatInOutStateFactory(type, factory);
         }
         // layOut's sort is stable, so the value stays ahead of the null flag even when both are one byte
         List<FlatStateField> flatFields = FlatStateField.layOut(ImmutableList.of(
                 new UnplacedField(Optional.empty(), Optional.empty(), javaType, null),
                 new UnplacedField(Optional.empty(), Optional.empty(), boolean.class, true)));
         return new FlatStateFactory<>(factory, flatFields, Suppliers.memoize(() -> generatePrimitiveInOutFlatStateClass(type, flatFields.get(0), flatFields.get(1))));
+    }
+
+    /**
+     * Lets an {@link InOut} over object values live in a flat row when the type has a fixed-size
+     * flat form, by keeping that form in the row.
+     */
+    private static AccumulatorStateFactory<InOut> flatInOutStateFactory(Type type, AccumulatorStateFactory<InOut> factory)
+    {
+        // a row value read from its flat form is rebuilt on every access, which costs more than
+        // the flat row saves
+        if (type.isFlatVariableWidth() || type.getFlatFixedSize() == 0 || type instanceof RowType) {
+            return factory;
+        }
+        // a plugin type may declare a fixed-size flat form without flat read and write operators
+        FlatValueOperators operators;
+        try {
+            operators = FlatValueOperators.create(TYPE_OPERATORS, type);
+        }
+        catch (TrinoException e) {
+            if (!e.getErrorCode().equals(FUNCTION_NOT_FOUND.toErrorCode())) {
+                throw e;
+            }
+            return factory;
+        }
+        // the flat value takes whole 8-byte fields, which layOut's stable sort keeps in order and
+        // contiguous, so the value runs from the first field on
+        int valueFieldCount = ceilDiv(type.getFlatFixedSize(), Long.BYTES);
+        ImmutableList.Builder<UnplacedField> fields = ImmutableList.builder();
+        fields.addAll(nCopies(valueFieldCount, new UnplacedField(Optional.empty(), Optional.empty(), long.class, null)));
+        fields.add(new UnplacedField(Optional.empty(), Optional.empty(), boolean.class, true));
+        List<FlatStateField> flatFields = FlatStateField.layOut(fields.build());
+        return new FlatStateFactory<>(factory, flatFields, Suppliers.memoize(() -> generateObjectInOutFlatStateClass(
+                type,
+                operators,
+                flatFields.get(0),
+                flatFields.get(valueFieldCount))));
     }
 
     private static ClassDefinition generateInOutSingleStateClass(Type type)

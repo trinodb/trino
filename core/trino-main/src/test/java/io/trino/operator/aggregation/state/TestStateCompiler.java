@@ -26,6 +26,9 @@ import io.trino.array.LongBigArray;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.BlockBuilderStatus;
+import io.trino.spi.block.Int128ArrayBlock;
+import io.trino.spi.block.Int128ArrayBlockBuilder;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
@@ -35,10 +38,16 @@ import io.trino.spi.function.AccumulatorStateSerializer;
 import io.trino.spi.function.GroupedAccumulatorState;
 import io.trino.spi.function.InOut;
 import io.trino.spi.function.InternalDataAccessor;
+import io.trino.spi.type.AbstractType;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.FixedWidthType;
+import io.trino.spi.type.Int128;
 import io.trino.spi.type.LongTimestamp;
+import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeDescriptor;
+import io.trino.spi.type.UuidType;
 import io.trino.sql.gen.IsolatedClass;
 import org.junit.jupiter.api.Test;
 
@@ -48,6 +57,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.classfile.Parameter.arg;
@@ -61,9 +71,15 @@ import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregate
 import static io.trino.operator.FixedSizeRecords.MAX_SLAB_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static io.trino.spi.type.UuidType.javaUuidToTrinoUuid;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.type.UnknownType.UNKNOWN;
@@ -1009,11 +1025,15 @@ public class TestStateCompiler
     @Test
     public void testInOutFlatState()
     {
-        List<Type> types = ImmutableList.of(BIGINT, DOUBLE, BOOLEAN);
+        // values of the last three types are objects kept in their flat form
+        List<Type> types = ImmutableList.of(BIGINT, DOUBLE, BOOLEAN, createDecimalType(38, 2), TIMESTAMP_TZ_NANOS, UuidType.UUID);
         List<Block> values = ImmutableList.of(
                 createLongsBlock(null, 5L, -3L),
                 createDoublesBlock(null, 2.5, -0.5),
-                createBooleansBlock(null, true, false));
+                createBooleansBlock(null, true, false),
+                nativeValuesBlock(types.get(3), null, Int128.valueOf(5), Int128.valueOf("-1234567890123456789012345678901234567")),
+                nativeValuesBlock(types.get(4), null, LongTimestampWithTimeZone.fromEpochMillisAndFraction(1_000, 123_000, UTC_KEY), LongTimestampWithTimeZone.fromEpochMillisAndFraction(-5, 999_000, getTimeZoneKey("Asia/Kathmandu"))),
+                nativeValuesBlock(types.get(5), null, javaUuidToTrinoUuid(new UUID(1, 2)), javaUuidToTrinoUuid(new UUID(-3, 4))));
 
         List<AccumulatorStateFactory<InOut>> factories = types.stream()
                 .map(StateCompiler::generateInOutStateFactory)
@@ -1022,8 +1042,10 @@ public class TestStateCompiler
                 .map(factory -> (FlatStateFactory<?>) factory)
                 .collect(toImmutableList());
         FlatAggregationStateLayout layout = FlatAggregationStateLayout.create(flatFactories).orElseThrow();
-        // 8-byte bigint and double values, then the three null flags and the boolean value
-        assertThat(layout.rowSize()).isEqualTo(20);
+        // 8-byte bigint and double values, three 16-byte flat slots (one holds timestamp with time
+        // zone's 12-byte flat form), then the six null flags and the boolean value, with no unused
+        // bytes after them
+        assertThat(layout.rowSize()).isEqualTo(71);
         FlatStateRows rows = layout.createRows();
 
         List<InOut> flatStates = layout.createStates(rows).stream()
@@ -1084,6 +1106,9 @@ public class TestStateCompiler
         }
 
         assertThat(StateCompiler.generateInOutStateFactory(VARCHAR)).isNotInstanceOf(FlatStateFactory.class);
+        // a row is rebuilt from its flat form on every read, so it keeps its own state
+        assertThat(StateCompiler.generateInOutStateFactory(RowType.anonymousRow(BIGINT, DOUBLE))).isNotInstanceOf(FlatStateFactory.class);
+        assertThat(StateCompiler.generateInOutStateFactory(new FixedWidthTypeWithoutFlatOperators())).isNotInstanceOf(FlatStateFactory.class);
     }
 
     // the value through the typed getter that min, max, and copying from another state use
@@ -1100,7 +1125,16 @@ public class TestStateCompiler
         if (javaType == boolean.class) {
             return accessor.getBooleanValue();
         }
-        throw new IllegalArgumentException("unsupported InOut java type: " + javaType);
+        return accessor.getObjectValue();
+    }
+
+    private static Block nativeValuesBlock(Type type, Object... values)
+    {
+        BlockBuilder blockBuilder = type.createBlockBuilder(null, values.length);
+        for (Object value : values) {
+            writeNativeValue(type, blockBuilder, value);
+        }
+        return blockBuilder.build();
     }
 
     private static Slice toSlice(double... values)
@@ -1337,5 +1371,48 @@ public class TestStateCompiler
         double getMiddle();
 
         void setMiddle(double value);
+    }
+
+    /**
+     * A plugin type that declares a fixed-size flat form but no flat read and write operators.
+     */
+    private static final class FixedWidthTypeWithoutFlatOperators
+            extends AbstractType
+            implements FixedWidthType
+    {
+        private FixedWidthTypeWithoutFlatOperators()
+        {
+            super(new TypeDescriptor("fixed_width_without_flat_operators"), Object.class, Int128ArrayBlock.class);
+        }
+
+        @Override
+        public int getFixedSize()
+        {
+            return Int128.SIZE;
+        }
+
+        @Override
+        public int getFlatFixedSize()
+        {
+            return Int128.SIZE;
+        }
+
+        @Override
+        public BlockBuilder createBlockBuilder(BlockBuilderStatus blockBuilderStatus, int expectedEntries)
+        {
+            return new Int128ArrayBlockBuilder(blockBuilderStatus, expectedEntries);
+        }
+
+        @Override
+        public BlockBuilder createFixedSizeBlockBuilder(int positionCount)
+        {
+            return new Int128ArrayBlockBuilder(null, positionCount);
+        }
+
+        @Override
+        public Object getObjectValue(Block block, int position)
+        {
+            throw new UnsupportedOperationException();
+        }
     }
 }

@@ -28,8 +28,10 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import io.trino.spi.type.UuidType;
 import io.trino.spiller.SpillerFactory;
 import io.trino.sql.gen.JoinCompiler;
 import io.trino.sql.planner.plan.PlanNodeId;
@@ -53,6 +55,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Random;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.IntFunction;
@@ -71,7 +74,9 @@ import static io.trino.operator.BenchmarkHashAndStreamingAggregationOperators.Co
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static io.trino.spi.type.UuidType.javaUuidToTrinoUuid;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
@@ -95,7 +100,7 @@ public class BenchmarkHashAndStreamingAggregationOperators
     private static final Type LONG_DECIMAL = createDecimalType(38, 2);
     private static final Type SHORT_DECIMAL = createDecimalType(12, 2);
 
-    private static final List<String> AGGREGATION_MIXES = ImmutableList.of("count_sum", "mix4", "mix10", "decimal");
+    private static final List<String> AGGREGATION_MIXES = ImmutableList.of("count_sum", "mix4", "mix10", "decimal", "object_min_max");
 
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
     private static final TestingAggregationFunction LONG_SUM = FUNCTION_RESOLUTION.getAggregateFunction("sum", fromTypes(BIGINT));
@@ -107,6 +112,9 @@ public class BenchmarkHashAndStreamingAggregationOperators
     private static final TestingAggregationFunction LONG_DECIMAL_SUM = FUNCTION_RESOLUTION.getAggregateFunction("sum", fromTypes(LONG_DECIMAL));
     private static final TestingAggregationFunction SHORT_DECIMAL_SUM = FUNCTION_RESOLUTION.getAggregateFunction("sum", fromTypes(SHORT_DECIMAL));
     private static final TestingAggregationFunction SHORT_DECIMAL_AVERAGE = FUNCTION_RESOLUTION.getAggregateFunction("avg", fromTypes(SHORT_DECIMAL));
+    private static final TestingAggregationFunction LONG_DECIMAL_MAX = FUNCTION_RESOLUTION.getAggregateFunction("max", fromTypes(LONG_DECIMAL));
+    private static final TestingAggregationFunction TIMESTAMP_MIN = FUNCTION_RESOLUTION.getAggregateFunction("min", fromTypes(TIMESTAMP_NANOS));
+    private static final TestingAggregationFunction UUID_MAX = FUNCTION_RESOLUTION.getAggregateFunction("max", fromTypes(UuidType.UUID));
 
     // The defaults cover the cells where flat state matters, hash aggregation over many groups.
     // The key type mostly changes hashing cost, and at 1000 rows per group the states fit in cache;
@@ -135,7 +143,8 @@ public class BenchmarkHashAndStreamingAggregationOperators
         // mix4: sum(bigint), avg(double), min(bigint), max(bigint)
         // mix10: 4 x sum(bigint), 2 x avg(double), count(*), count(bigint), min(bigint), max(bigint)
         // decimal: sum(decimal(38,2)), avg(decimal(12,2)), sum(decimal(12,2))
-        @Param({"count_sum", "mix4", "mix10", "decimal"})
+        // object_min_max: max(decimal(38,2)), min(timestamp(9)), max(uuid), count(*)
+        @Param({"count_sum", "mix4", "mix10", "decimal", "object_min_max"})
         public String aggregations;
 
         @Param({"false", "true"})
@@ -186,12 +195,12 @@ public class BenchmarkHashAndStreamingAggregationOperators
             }
 
             // value columns: four bigint, the second with nulls, then two double, the second with nulls,
-            // then random decimal(38,2) with nulls and decimal(12,2)
+            // then random decimal(38,2) with nulls, decimal(12,2), timestamp(9) with nulls, and uuid
             RowPagesBuilder pagesBuilder = RowPagesBuilder.rowPagesBuilder(
                     ImmutableList.<Type>builder()
                             .addAll(hashTypes)
                             .add(BIGINT, BIGINT, BIGINT, BIGINT, DOUBLE, DOUBLE)
-                            .add(LONG_DECIMAL, SHORT_DECIMAL)
+                            .add(LONG_DECIMAL, SHORT_DECIMAL, TIMESTAMP_NANOS, UuidType.UUID)
                             .build());
             int totalPages = getTotalPages();
             long[] groupKeys = new long[totalPages * ROWS_PER_PAGE];
@@ -242,6 +251,10 @@ public class BenchmarkHashAndStreamingAggregationOperators
                                 .add(createBlock(DOUBLE, true, position -> (double) position))
                                 .add(createBlock(LONG_DECIMAL, true, _ -> Int128.valueOf(random.nextLong())))
                                 .add(createBlock(SHORT_DECIMAL, false, _ -> random.nextLong(-999_999_999_999L, 1_000_000_000_000L)))
+                                .add(createBlock(TIMESTAMP_NANOS, true, _ -> new LongTimestamp(
+                                        random.nextLong(-1_000_000_000_000_000L, 1_000_000_000_000_000L),
+                                        random.nextInt(1_000) * 1_000)))
+                                .add(createBlock(UuidType.UUID, false, _ -> javaUuidToTrinoUuid(new UUID(random.nextLong(), random.nextLong()))))
                                 .build());
             }
 
@@ -272,6 +285,8 @@ public class BenchmarkHashAndStreamingAggregationOperators
             int nullableDoubleChannel = valueChannel + 5;
             int nullableLongDecimalChannel = valueChannel + 6;
             int shortDecimalChannel = valueChannel + 7;
+            int nullableTimestampChannel = valueChannel + 8;
+            int uuidChannel = valueChannel + 9;
             return switch (aggregations) {
                 case "count_sum" -> ImmutableList.of(
                         createAggregatorFactory(COUNT, 0),
@@ -296,6 +311,11 @@ public class BenchmarkHashAndStreamingAggregationOperators
                         createAggregatorFactory(LONG_DECIMAL_SUM, nullableLongDecimalChannel),
                         createAggregatorFactory(SHORT_DECIMAL_AVERAGE, shortDecimalChannel),
                         createAggregatorFactory(SHORT_DECIMAL_SUM, shortDecimalChannel));
+                case "object_min_max" -> ImmutableList.of(
+                        createAggregatorFactory(LONG_DECIMAL_MAX, nullableLongDecimalChannel),
+                        createAggregatorFactory(TIMESTAMP_MIN, nullableTimestampChannel),
+                        createAggregatorFactory(UUID_MAX, uuidChannel),
+                        createAggregatorFactory(COUNT, 0));
                 default -> throw new IllegalStateException();
             };
         }

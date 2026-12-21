@@ -26,8 +26,11 @@ import io.trino.operator.aggregation.TestingAggregationFunction;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.LongTimestamp;
+import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import io.trino.spi.type.UuidType;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.TestingTaskContext;
@@ -42,6 +45,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Random;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.stream.IntStream;
@@ -63,7 +67,12 @@ import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.Decimals.MAX_UNSCALED_DECIMAL;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static io.trino.spi.type.UuidType.javaUuidToTrinoUuid;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
@@ -97,7 +106,11 @@ public class TestHashAggregationOperatorFlatState
     private static final int ORACLE_SHORT_DECIMAL = 7;
     // near the largest decimal(38, 2), so the sum of two values with the same sign wraps past the 128-bit range
     private static final int ORACLE_HUGE_DECIMAL = 8;
-    private static final List<Type> ORACLE_VALUE_TYPES = ImmutableList.of(BIGINT, DOUBLE, BOOLEAN, DATE, VARCHAR, createDecimalType(38, 2), DOUBLE, createDecimalType(12, 2), createDecimalType(38, 2));
+    private static final int ORACLE_TIMESTAMP = 9;
+    private static final int ORACLE_TIMESTAMP_TZ = 10;
+    private static final int ORACLE_UUID = 11;
+    private static final List<Type> ORACLE_VALUE_TYPES = ImmutableList.of(
+            BIGINT, DOUBLE, BOOLEAN, DATE, VARCHAR, createDecimalType(38, 2), DOUBLE, createDecimalType(12, 2), createDecimalType(38, 2), TIMESTAMP_NANOS, TIMESTAMP_TZ_NANOS, UuidType.UUID);
 
     private final ExecutorService executor = newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-%s"));
     private final ScheduledExecutorService scheduledExecutor = newScheduledThreadPool(2, daemonThreadsNamed(getClass().getSimpleName() + "-scheduledExecutor-%s"));
@@ -244,6 +257,12 @@ public class TestHashAggregationOperatorFlatState
                 oracleAggregation("avg", true, ORACLE_SHORT_DECIMAL),
                 // the running sum overflows the 128-bit range and later returns into it, while the average of in-range values always fits
                 oracleAggregation("avg", true, ORACLE_HUGE_DECIMAL),
+                // object values with a fixed-size flat form
+                oracleAggregation("max", true, ORACLE_DECIMAL),
+                oracleAggregation("min", true, ORACLE_TIMESTAMP),
+                oracleAggregation("max_by", true, ORACLE_UUID, ORACLE_BIGINT),
+                oracleAggregation("min_by", true, ORACLE_TIMESTAMP_TZ, ORACLE_HUGE_DECIMAL),
+                oracleAggregation("arbitrary", true, ORACLE_TIMESTAMP_TZ),
                 // some state is variable-width or comes from a custom factory, so these keep their own state
                 oracleAggregation("approx_distinct", false, ORACLE_BIGINT),
                 oracleAggregation("array_agg", false, ORACLE_BIGINT),
@@ -474,6 +493,12 @@ public class TestHashAggregationOperatorFlatState
                             BigInteger magnitude = MAX_UNSCALED_DECIMAL.toBigInteger().subtract(BigInteger.valueOf(random.nextInt(1_000_000)));
                             yield Int128.valueOf(random.nextBoolean() ? magnitude : magnitude.negate());
                         }
+                        case ORACLE_TIMESTAMP -> new LongTimestamp(random.nextLong(-1_000_000_000_000L, 1_000_000_000_000L), random.nextInt(1_000) * 1_000);
+                        case ORACLE_TIMESTAMP_TZ -> LongTimestampWithTimeZone.fromEpochMillisAndFraction(
+                                random.nextLong(-1_000_000_000_000L, 1_000_000_000_000L),
+                                random.nextInt(1_000_000) * 1_000,
+                                random.nextBoolean() ? UTC_KEY : getTimeZoneKey("Asia/Kathmandu"));
+                        case ORACLE_UUID -> javaUuidToTrinoUuid(new UUID(random.nextLong(), random.nextLong()));
                         default -> throw new IllegalArgumentException("Unknown value column: " + value);
                     };
                     boolean isNull = random.nextDouble() < valueNullRates.get(value);

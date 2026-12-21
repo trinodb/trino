@@ -33,7 +33,12 @@ import static java.util.Objects.requireNonNull;
  * separate arrays, and flat state does not shrink how many groups a memory-limited partial
  * aggregation holds before it flushes. A field that is almost always zero, such as the overflow
  * counter of a decimal sum, stays out of the row, as it stays out of the per-field state until
- * it is first set to a non-zero value.
+ * it is first set to a non-zero value. An {@code InOut} over a value kept as a Java object, such
+ * as a long decimal or long timestamp, holds the value's flat bytes in the row, where the
+ * per-field estimate counts only a reference and leaves uncounted the object it points to, so
+ * flat state raises the estimate for such a state while lowering its real memory. Those bytes
+ * are the one exception to packing without padding: they take whole 8-byte fields, so a 12-byte
+ * long timestamp takes 16 bytes.
  */
 public final class FlatAggregationStateLayout
 {

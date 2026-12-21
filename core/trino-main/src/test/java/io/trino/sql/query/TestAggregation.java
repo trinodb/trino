@@ -53,11 +53,12 @@ public class TestAggregation
                 .setSystemProperty(FLAT_AGGREGATION_STATE_ENABLED, "false")
                 .build();
         // fixed-width states, such as sum, avg, count, min, max, min_by, max_by, bool_and, variance,
-        // reduce_agg, sum and avg over decimals, and avg over a day to second interval, share a flat row,
-        // while approx_distinct, array_agg, and max over varchar keep their own state
+        // reduce_agg, sum and avg over decimals, avg over a day to second interval, and min, max, min_by,
+        // max_by, and arbitrary over values with a fixed-size flat form, share a flat row, while
+        // approx_distinct, array_agg, and max over varchar keep their own state
         @Language("SQL") String query =
                 """
-                WITH t(k, x, d, b, c, w, i) AS (
+                WITH t(k, x, d, b, c, w, i, ts, u) AS (
                     SELECT
                         IF(n % 11 = 0, NULL, n % 7),
                         IF(n % 5 = 0, NULL, n),
@@ -65,7 +66,9 @@ public class TestAggregation
                         IF(n % 4 = 0, NULL, n % 2 = 0),
                         IF(n % 6 = 0, NULL, CAST(n / 8e0 AS decimal(12, 2))),
                         IF(n % 9 = 0, NULL, CAST(n * 1e30 AS decimal(38, 2))),
-                        IF(n % 10 = 0, NULL, n * INTERVAL '1' SECOND)
+                        IF(n % 10 = 0, NULL, n * INTERVAL '1' SECOND),
+                        IF(n % 8 = 0, NULL, TIMESTAMP '2020-01-01 00:00:00.123456789' + n * INTERVAL '1' SECOND),
+                        IF(n % 10 = 0, NULL, CAST(format('%08d-0000-0000-0000-%012d', n % 97, n) AS uuid))
                     FROM UNNEST(sequence(1, 3000)) u(n))
                 SELECT
                     k,
@@ -75,6 +78,7 @@ public class TestAggregation
                     sum(x) FILTER (WHERE b), count(*) FILTER (WHERE x > 100), max(d) FILTER (WHERE NOT b),
                     reduce_agg(x, BIGINT '0', (s, v) -> s + v, (s1, s2) -> s1 + s2), max(CAST(x AS real)),
                     sum(c), avg(c), sum(w), avg(w), avg(i),
+                    max(w), min(ts), max_by(u, x), arbitrary(TIMESTAMP '2020-01-01 00:00:00.123456789 UTC' + k * INTERVAL '1' DAY),
                     approx_distinct(x), array_sort(array_agg(x)), max(CAST(x AS varchar))
                 FROM t
                 GROUP BY k
