@@ -293,11 +293,12 @@ public class DruidJdbcClient
             case Types.DOUBLE -> Optional.of(doubleColumnMapping());
             case Types.CHAR, Types.NCHAR -> Optional.of(defaultCharColumnMapping(typeHandle.requiredColumnSize(), false));
             case Types.VARCHAR -> {
-                int columnSize = typeHandle.requiredColumnSize();
-                if (columnSize == -1) {
+                // Avatica reports -1 for an unbounded VARCHAR, while the Druid JDBC driver reports no column size and a precision of 0
+                Optional<Integer> columnSize = typeHandle.columnSize();
+                if (columnSize.isEmpty() || columnSize.get() <= 0) {
                     yield Optional.of(varcharColumnMapping(createUnboundedVarcharType(), true));
                 }
-                yield Optional.of(defaultVarcharColumnMapping(columnSize, true));
+                yield Optional.of(defaultVarcharColumnMapping(columnSize.get(), true));
             }
             case Types.NVARCHAR, Types.LONGVARCHAR, Types.LONGNVARCHAR -> Optional.of(defaultVarcharColumnMapping(typeHandle.requiredColumnSize(), false));
             case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY -> Optional.of(varbinaryColumnMapping());
