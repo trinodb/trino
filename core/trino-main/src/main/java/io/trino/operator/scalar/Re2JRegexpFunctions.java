@@ -160,17 +160,17 @@ public final class Re2JRegexpFunctions
         }
 
         int startBytePosition = SliceUtf8.offsetOfCodePoint(source, (int) start - 1);
-        int length = source.length() - startBytePosition;
-        Matcher matcher = pattern.matcher(source.slice(startBytePosition, length));
-        long count = 0;
-        while (matcher.find()) {
-            if (++count == occurrence) {
-                // Plus 1 because position returned start from 1
-                return SliceUtf8.countCodePoints(source, 0, startBytePosition + matcher.start()) + 1;
+        Matcher matcher = pattern.matcher(source);
+        if (!matcher.find(startBytePosition)) {
+            return -1;
+        }
+        for (long count = 1; count < occurrence; count++) {
+            if (!matcher.find()) {
+                return -1;
             }
         }
 
-        return -1;
+        return SliceUtf8.countCodePoints(source, 0, matcher.start()) + 1;
     }
 
     @ScalarFunction
