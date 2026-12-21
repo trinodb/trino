@@ -34,7 +34,6 @@ import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
-import jdk.incubator.vector.VectorShape;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DateLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
@@ -50,6 +49,7 @@ import java.util.Optional;
 
 import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.parquet.reader.decoders.ValueDecoder.createLevelsDecoder;
+import static io.trino.parquet.reader.decoders.VectorizedDecodingSupport.isVectorizedDecodingSupported;
 import static io.trino.parquet.reader.flat.BinaryColumnAdapter.BINARY_ADAPTER;
 import static io.trino.parquet.reader.flat.BitColumnAdapter.BIT_ADAPTER;
 import static io.trino.parquet.reader.flat.ByteColumnAdapter.BYTE_ADAPTER;
@@ -87,8 +87,6 @@ import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96;
 
 public final class ColumnReaderFactory
 {
-    private static final int PREFERRED_BIT_WIDTH = VectorShape.preferredShape().vectorBitSize();
-
     private final DateTimeZone timeZone;
     private final boolean vectorizedDecodingEnabled;
 
@@ -370,12 +368,5 @@ public final class ColumnReaderFactory
     private static TrinoException unsupportedException(Type type, PrimitiveField field)
     {
         return new TrinoException(NOT_SUPPORTED, format("Unsupported Trino column type (%s) for Parquet column (%s)", type, field.getDescriptor()));
-    }
-
-    private static boolean isVectorizedDecodingSupported()
-    {
-        // Performance gains with vectorized decoding are validated only when the hardware platform provides at least 256 bit width registers
-        // Graviton 2 machines return false here, whereas x86 and Graviton 3 machines return true
-        return PREFERRED_BIT_WIDTH >= 256;
     }
 }
