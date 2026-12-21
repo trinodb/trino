@@ -29,7 +29,6 @@ import io.trino.parquet.reader.PageReader;
 import io.trino.parquet.reader.decoders.ValueDecoder;
 import io.trino.parquet.reader.decoders.ValueDecoder.ValueDecodersProvider;
 import io.trino.parquet.reader.flat.DictionaryDecoder.DictionaryDecoderProvider;
-import io.trino.parquet.reader.flat.FlatDefinitionLevelDecoder.DefinitionLevelDecoderProvider;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
@@ -42,6 +41,7 @@ import java.util.OptionalLong;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.parquet.ParquetEncoding.RLE;
+import static io.trino.parquet.reader.flat.FlatDefinitionLevelDecoder.getFlatDefinitionLevelDecoder;
 import static io.trino.parquet.reader.flat.RowRangesIterator.ALL_ROW_RANGES_ITERATOR;
 import static io.trino.spi.block.Bitmap.setBits;
 import static io.trino.spi.block.Bitmap.wordsForBits;
@@ -59,7 +59,6 @@ public class FlatColumnReader<BufferType>
     private static final int[] EMPTY_REPETITION_LEVELS = new int[0];
     private static final int MAX_PAGE_LOOKAHEAD = 8;
 
-    private final DefinitionLevelDecoderProvider definitionLevelDecoderProvider;
     private final LocalMemoryContext memoryContext;
 
     private int remainingPageValueCount;
@@ -76,13 +75,11 @@ public class FlatColumnReader<BufferType>
     public FlatColumnReader(
             PrimitiveField field,
             ValueDecodersProvider<BufferType> decodersProvider,
-            DefinitionLevelDecoderProvider definitionLevelDecoderProvider,
             DictionaryDecoderProvider<BufferType> dictionaryDecoderProvider,
             ColumnAdapter<BufferType> columnAdapter,
             LocalMemoryContext memoryContext)
     {
         super(field, decodersProvider, dictionaryDecoderProvider, columnAdapter);
-        this.definitionLevelDecoderProvider = requireNonNull(definitionLevelDecoderProvider, "definitionLevelDecoderProvider is null");
         this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
     }
 
@@ -592,7 +589,7 @@ public class FlatColumnReader<BufferType>
             // This can happen for non-null (required) fields or nullable fields where all values are null.
             // See org.apache.parquet.column.Encoding.RLE.getValuesReader for reference.
             int maxDefinitionLevel = field.getDescriptor().getMaxDefinitionLevel();
-            definitionLevelDecoder = definitionLevelDecoderProvider.create(maxDefinitionLevel);
+            definitionLevelDecoder = getFlatDefinitionLevelDecoder(maxDefinitionLevel);
             if (maxDefinitionLevel > 0) {
                 int bufferSize = buffer.getInt(0); //  We need to read the size even if nulls are absent
                 definitionLevelDecoder.init(buffer.slice(Integer.BYTES, bufferSize));
@@ -605,7 +602,7 @@ public class FlatColumnReader<BufferType>
 
     private void readFlatPageV2(DataPageV2 page)
     {
-        definitionLevelDecoder = definitionLevelDecoderProvider.create(field.getDescriptor().getMaxDefinitionLevel());
+        definitionLevelDecoder = getFlatDefinitionLevelDecoder(field.getDescriptor().getMaxDefinitionLevel());
         definitionLevelDecoder.init(page.getDefinitionLevels());
         valueDecoder = createValueDecoder(decodersProvider, page.getDataEncoding(), page.getSlice());
     }
