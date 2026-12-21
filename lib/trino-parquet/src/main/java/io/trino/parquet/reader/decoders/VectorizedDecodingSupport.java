@@ -33,8 +33,7 @@ public final class VectorizedDecodingSupport
     @VisibleForTesting
     static boolean isVectorizedDecodingSupported(int preferredBitWidth, boolean sve2Enabled)
     {
-        // 256-bit vectors (x86, Graviton 3) use the 256-bit unpackers. 128-bit SVE 2 vectors use the 128-bit unpackers,
-        // which beat scalar on Graviton 4 and 5. Other 128-bit hardware, such as Graviton 2, is not validated.
+        // The 128-bit unpackers are validated only on hardware with SVE 2
         return preferredBitWidth >= 256 || (preferredBitWidth == 128 && sve2Enabled);
     }
 
