@@ -21,6 +21,8 @@ import io.trino.plugin.deltalake.transactionlog.TransactionLogAccess;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
+import io.trino.spi.type.RowType;
+import io.trino.spi.type.Type;
 
 import java.util.List;
 import java.util.Map;
@@ -31,6 +33,7 @@ import static com.google.common.base.MoreObjects.toStringHelper;
 import static io.airlift.slice.SizeOf.estimatedSizeOf;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogAccess.toCanonicalNameKeyedMap;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static java.util.Objects.requireNonNull;
 
 public class DeltaLakeParquetFileStatistics
@@ -106,25 +109,25 @@ public class DeltaLakeParquetFileStatistics
     @Override
     public Optional<Object> getMaxColumnValue(DeltaLakeColumnHandle columnHandle)
     {
-        if (!columnHandle.isBaseColumn()) {
-            return Optional.empty();
-        }
-        return getStat(columnHandle.basePhysicalColumnName(), maxValues);
+        return getStat(columnHandle, maxValues);
     }
 
     @Override
     public Optional<Object> getMinColumnValue(DeltaLakeColumnHandle columnHandle)
     {
-        if (!columnHandle.isBaseColumn()) {
-            return Optional.empty();
-        }
-        return getStat(columnHandle.basePhysicalColumnName(), minValues);
+        return getStat(columnHandle, minValues);
     }
 
     @Override
     public Optional<Long> getNullCount(String columnName)
     {
         return getStat(columnName, nullCount).map(o -> Long.valueOf(o.toString()));
+    }
+
+    @Override
+    public Optional<Long> getNullCount(DeltaLakeColumnHandle columnHandle)
+    {
+        return getStat(columnHandle, nullCount, true).map(o -> Long.valueOf(o.toString()));
     }
 
     private Optional<Object> getStat(String columnName, Optional<Map<CanonicalColumnName, Object>> stats)
@@ -142,6 +145,37 @@ public class DeltaLakeParquetFileStatistics
             return Optional.empty();
         }
         return Optional.of(contents);
+    }
+
+    private Optional<Object> getStat(DeltaLakeColumnHandle columnHandle, Optional<Map<CanonicalColumnName, Object>> stats)
+    {
+        return getStat(columnHandle, stats, false);
+    }
+
+    private Optional<Object> getStat(
+            DeltaLakeColumnHandle columnHandle,
+            Optional<Map<CanonicalColumnName, Object>> stats,
+            boolean nullCountStats)
+    {
+        if (stats.isEmpty()) {
+            return Optional.empty();
+        }
+        Object contents = stats.get().get(new CanonicalColumnName(columnHandle.basePhysicalColumnName()));
+        return DeltaLakeFileStatistics.getNestedValue(
+                        contents,
+                        columnHandle,
+                        nullCountStats ? nullCountType(columnHandle.basePhysicalType()) : columnHandle.basePhysicalType())
+                .filter(value -> !(value instanceof List || value instanceof Map || value instanceof Block || value instanceof SqlMap || value instanceof SqlRow));
+    }
+
+    private static Type nullCountType(Type type)
+    {
+        if (!(type instanceof RowType rowType)) {
+            return BIGINT;
+        }
+        return RowType.from(rowType.getFields().stream()
+                .map(field -> new RowType.Field(field.getName(), nullCountType(field.getType())))
+                .toList());
     }
 
     @Override

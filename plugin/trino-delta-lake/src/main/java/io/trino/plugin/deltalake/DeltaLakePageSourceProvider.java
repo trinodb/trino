@@ -61,6 +61,7 @@ import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.TypeManager;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.Type;
@@ -389,7 +390,8 @@ public class DeltaLakePageSourceProvider
         effectivePredicate.getDomains().get().forEach((columnHandle, domain) -> {
             io.trino.spi.type.Type baseType = columnHandle.baseType();
             // skip looking up predicates for complex types as Parquet only stores stats for primitives
-            if (!isStructural(baseType)) {
+            if (!isStructural(baseType) ||
+                    (baseType instanceof RowType && !columnHandle.isBaseColumn() && !isStructural(columnHandle.type()))) {
                 Optional<HiveColumnHandle> hiveColumnHandle = toHiveColumnHandle(columnHandle, columnMapping, fieldIdToName);
                 hiveColumnHandle.ifPresent(column -> predicate.put(column, domain));
             }
