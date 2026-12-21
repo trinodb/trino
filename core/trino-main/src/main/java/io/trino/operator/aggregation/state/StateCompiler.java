@@ -14,6 +14,7 @@
 package io.trino.operator.aggregation.state;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Ordering;
@@ -42,6 +43,7 @@ import io.trino.array.SliceBigArray;
 import io.trino.array.SqlMapBigArray;
 import io.trino.array.SqlRowBigArray;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.operator.aggregation.state.FlatStateField.UnplacedField;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
@@ -100,6 +102,8 @@ import static io.airlift.classfile.BytecodeExpressions.setStatic;
 import static io.airlift.classfile.CodeBlock.blockBuilder;
 import static io.airlift.classfile.DescriptorUtils.methodType;
 import static io.airlift.classfile.Parameter.arg;
+import static io.trino.operator.aggregation.state.FlatStateCompiler.generateFlatStateClass;
+import static io.trino.operator.aggregation.state.FlatStateCompiler.generatePrimitiveInOutFlatStateClass;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -429,7 +433,17 @@ public final class StateCompiler
         Class<? extends InOut> singleStateClass = defineHiddenClass(generateInOutSingleStateClass(type).build(), InOut.class);
         Class<? extends InOut> groupedStateClass = defineHiddenClass(generateInOutGroupedStateClass(type).build(), InOut.class);
 
-        return generateStateFactory(InOut.class, singleStateClass, groupedStateClass);
+        AccumulatorStateFactory<InOut> factory = generateStateFactory(InOut.class, singleStateClass, groupedStateClass);
+
+        Class<?> javaType = type.getJavaType();
+        if (javaType != long.class && javaType != double.class && javaType != boolean.class) {
+            return factory;
+        }
+        // layOut's sort is stable, so the value stays ahead of the null flag even when both are one byte
+        List<FlatStateField> flatFields = FlatStateField.layOut(ImmutableList.of(
+                new UnplacedField(Optional.empty(), Optional.empty(), javaType, null),
+                new UnplacedField(Optional.empty(), Optional.empty(), boolean.class, true)));
+        return new FlatStateFactory<>(factory, flatFields, Suppliers.memoize(() -> generatePrimitiveInOutFlatStateClass(type, flatFields.get(0), flatFields.get(1))));
     }
 
     private static ClassDefinition generateInOutSingleStateClass(Type type)
@@ -785,7 +799,7 @@ public final class StateCompiler
         return Object.class;
     }
 
-    private static String inOutGetterName(Type type)
+    static String inOutGetterName(Type type)
     {
         Class<?> javaType = type.getJavaType();
         if (javaType.equals(boolean.class)) {
@@ -822,7 +836,16 @@ public final class StateCompiler
         Class<? extends T> singleStateClass = generateSingleStateClass(clazz, fieldTypes);
         Class<? extends T> groupedStateClass = generateGroupedStateClass(clazz, fieldTypes);
 
-        return generateStateFactory(clazz, singleStateClass, groupedStateClass);
+        AccumulatorStateFactory<T> factory = generateStateFactory(clazz, singleStateClass, groupedStateClass);
+
+        List<StateField> fields = enumerateFields(clazz, fieldTypes);
+        if (!fields.stream().allMatch(field -> FlatStateField.isFixedWidthType(field.getType()))) {
+            return factory;
+        }
+        List<FlatStateField> flatFields = FlatStateField.layOut(fields.stream()
+                .map(field -> new UnplacedField(Optional.of(field.getGetterName()), Optional.of(field.getSetterName()), field.getType(), field.initialValue))
+                .collect(toImmutableList()));
+        return new FlatStateFactory<>(factory, flatFields, Suppliers.memoize(() -> generateFlatStateClass(clazz, flatFields)));
     }
 
     private static <T extends AccumulatorState> AccumulatorStateFactory<T> generateStateFactory(

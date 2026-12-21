@@ -97,6 +97,7 @@ public final class FixedSizeRecords
     /**
      * Direct access to the slab array for hot loops; it is replaced when the store grows.
      */
+    @UsedByGeneratedCode
     public byte[][] slabs()
     {
         return slabs;
