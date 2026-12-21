@@ -15,10 +15,14 @@ package io.trino.operator.aggregation;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.operator.AggregationMetrics;
+import io.trino.operator.aggregation.state.FlatStateFactory;
+import io.trino.spi.function.AggregationImplementation.AccumulatorStateDescriptor;
+import io.trino.spi.function.GroupedAccumulatorState;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.function.Supplier;
 
@@ -78,26 +82,55 @@ public class AggregatorFactory
 
     public GroupedAggregator createGroupedAggregator(AggregationMetrics metrics)
     {
-        GroupedAccumulator accumulator;
-        if (step.isInputRaw()) {
-            accumulator = accumulatorFactory.createGroupedAccumulator(lambdaProviders);
-        }
-        else {
-            accumulator = accumulatorFactory.createGroupedIntermediateAccumulator(lambdaProviders);
-        }
+        return createGroupedAggregator(metrics, Optional.empty());
+    }
+
+    /**
+     * Creates a grouped aggregator whose accumulator uses the given states, or states from its
+     * state factories when empty.
+     */
+    public GroupedAggregator createGroupedAggregator(AggregationMetrics metrics, Optional<List<GroupedAccumulatorState>> states)
+    {
+        GroupedAccumulator accumulator = createGroupedAccumulator(step, states);
         return new GroupedAggregator(accumulator, step, intermediateType, finalType, inputChannels, maskChannel, accumulatorFactory.createAggregationMaskBuilder(), metrics);
     }
 
-    public GroupedAggregator createUnspillGroupedAggregator(Step step, int inputChannel, AggregationMetrics metrics)
+    public GroupedAggregator createUnspillGroupedAggregator(Step step, int inputChannel, AggregationMetrics metrics, Optional<List<GroupedAccumulatorState>> states)
     {
-        GroupedAccumulator accumulator;
-        if (step.isInputRaw()) {
-            accumulator = accumulatorFactory.createGroupedAccumulator(lambdaProviders);
-        }
-        else {
-            accumulator = accumulatorFactory.createGroupedIntermediateAccumulator(lambdaProviders);
-        }
+        GroupedAccumulator accumulator = createGroupedAccumulator(step, states);
         return new GroupedAggregator(accumulator, step, intermediateType, finalType, ImmutableList.of(inputChannel), maskChannel, accumulatorFactory.createAggregationMaskBuilder(), metrics);
+    }
+
+    private GroupedAccumulator createGroupedAccumulator(Step step, Optional<List<GroupedAccumulatorState>> states)
+    {
+        if (states.isPresent()) {
+            return accumulatorFactory.createGroupedAccumulator(lambdaProviders, states.get());
+        }
+        if (step.isInputRaw()) {
+            return accumulatorFactory.createGroupedAccumulator(lambdaProviders);
+        }
+        return accumulatorFactory.createGroupedIntermediateAccumulator(lambdaProviders);
+    }
+
+    /**
+     * Returns the flat factories of the accumulator's states, in the order the accumulator takes
+     * them, or empty if the accumulator does not accept states or any state cannot live in a
+     * flat row.
+     */
+    public Optional<List<FlatStateFactory<?>>> getFlatStateFactories()
+    {
+        Optional<List<AccumulatorStateDescriptor<?>>> descriptors = accumulatorFactory.getAccumulatorStateDescriptors();
+        if (descriptors.isEmpty() || descriptors.get().isEmpty()) {
+            return Optional.empty();
+        }
+        ImmutableList.Builder<FlatStateFactory<?>> factories = ImmutableList.builder();
+        for (AccumulatorStateDescriptor<?> descriptor : descriptors.get()) {
+            if (!(descriptor.getFactory() instanceof FlatStateFactory<?> flatStateFactory)) {
+                return Optional.empty();
+            }
+            factories.add(flatStateFactory);
+        }
+        return Optional.of(factories.build());
     }
 
     public boolean isSpillable()

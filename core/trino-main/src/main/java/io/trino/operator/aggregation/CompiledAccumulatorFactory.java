@@ -13,12 +13,17 @@
  */
 package io.trino.operator.aggregation;
 
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
+import io.trino.spi.function.AggregationImplementation.AccumulatorStateDescriptor;
+import io.trino.spi.function.GroupedAccumulatorState;
 
 import java.lang.reflect.Constructor;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Supplier;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
 
 public class CompiledAccumulatorFactory
@@ -26,17 +31,25 @@ public class CompiledAccumulatorFactory
 {
     private final Constructor<? extends Accumulator> accumulatorConstructor;
     private final Constructor<? extends GroupedAccumulator> groupedAccumulatorConstructor;
+    // generated on first use, as only hash aggregations that store their states flat need it
+    private final Supplier<Constructor<? extends GroupedAccumulator>> groupedAccumulatorWithStatesConstructor;
+    private final List<AccumulatorStateDescriptor<?>> stateDescriptors;
     private final List<Class<?>> lambdaInterfaces;
     private final Constructor<? extends AggregationMaskBuilder> maskBuilderConstructor;
 
     public CompiledAccumulatorFactory(
             Constructor<? extends Accumulator> accumulatorConstructor,
             Constructor<? extends GroupedAccumulator> groupedAccumulatorConstructor,
+            Supplier<Constructor<? extends GroupedAccumulator>> groupedAccumulatorWithStatesConstructor,
+            List<AccumulatorStateDescriptor<?>> stateDescriptors,
             List<Class<?>> lambdaInterfaces,
             Constructor<? extends AggregationMaskBuilder> maskBuilderConstructor)
     {
         this.accumulatorConstructor = requireNonNull(accumulatorConstructor, "accumulatorConstructor is null");
         this.groupedAccumulatorConstructor = requireNonNull(groupedAccumulatorConstructor, "groupedAccumulatorConstructor is null");
+        requireNonNull(groupedAccumulatorWithStatesConstructor, "groupedAccumulatorWithStatesConstructor is null");
+        this.groupedAccumulatorWithStatesConstructor = Suppliers.memoize(groupedAccumulatorWithStatesConstructor::get);
+        this.stateDescriptors = ImmutableList.copyOf(requireNonNull(stateDescriptors, "stateDescriptors is null"));
         this.lambdaInterfaces = ImmutableList.copyOf(requireNonNull(lambdaInterfaces, "lambdaInterfaces is null"));
         this.maskBuilderConstructor = requireNonNull(maskBuilderConstructor, "maskBuilderConstructor is null");
     }
@@ -85,6 +98,24 @@ public class CompiledAccumulatorFactory
     {
         try {
             return groupedAccumulatorConstructor.newInstance(lambdaProviders);
+        }
+        catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public Optional<List<AccumulatorStateDescriptor<?>>> getAccumulatorStateDescriptors()
+    {
+        return Optional.of(stateDescriptors);
+    }
+
+    @Override
+    public GroupedAccumulator createGroupedAccumulator(List<Supplier<Object>> lambdaProviders, List<GroupedAccumulatorState> states)
+    {
+        checkArgument(states.size() == stateDescriptors.size(), "Expected %s states, but got %s", stateDescriptors.size(), states.size());
+        try {
+            return groupedAccumulatorWithStatesConstructor.get().newInstance(lambdaProviders, states);
         }
         catch (ReflectiveOperationException e) {
             throw new RuntimeException(e);
