@@ -16,7 +16,6 @@ package io.trino.sql.gen;
 import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.primitives.Primitives;
 import io.airlift.bytecode.Access;
 import io.airlift.bytecode.BytecodeBlock;
@@ -44,9 +43,9 @@ import org.objectweb.asm.Type;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
@@ -68,6 +67,7 @@ import static io.trino.sql.gen.LambdaExpressionExtractor.extractLambdaExpression
 import static io.trino.util.CompilerUtils.defineHiddenClass;
 import static io.trino.util.CompilerUtils.makeClassName;
 import static io.trino.util.Failures.checkCondition;
+import static java.util.Collections.unmodifiableMap;
 import static java.util.Objects.requireNonNull;
 import static org.objectweb.asm.Type.getMethodType;
 import static org.objectweb.asm.Type.getType;
@@ -86,16 +86,20 @@ public final class LambdaBytecodeGenerator
             TypeManager typeManager,
             CharVarcharCoercion charVarcharCoercion)
     {
-        Set<Lambda> lambdaExpressions = ImmutableSet.copyOf(extractLambdaExpressions(expression));
-        ImmutableMap.Builder<Lambda, CompiledLambda> compiledLambdaMap = ImmutableMap.builder();
+        // Compile each lambda node once by identity so equal lambdas with distinct constant
+        // objects bind their own constants and remain safe for class template reuse
+        Map<Lambda, CompiledLambda> compiledLambdaMap = new IdentityHashMap<>();
 
         int counter = 0;
-        for (Lambda lambdaExpression : lambdaExpressions) {
+        for (Lambda lambdaExpression : extractLambdaExpressions(expression)) {
+            if (compiledLambdaMap.containsKey(lambdaExpression)) {
+                continue;
+            }
             CompiledLambda compiledLambda = preGenerateLambdaExpression(
                     lambdaExpression,
                     "lambda_" + counter,
                     containerClassDefinition,
-                    compiledLambdaMap.buildOrThrow(),
+                    unmodifiableMap(compiledLambdaMap),
                     callSiteBinder,
                     cachedInstanceBinder,
                     functionManager,
@@ -106,7 +110,7 @@ public final class LambdaBytecodeGenerator
             counter++;
         }
 
-        return compiledLambdaMap.buildOrThrow();
+        return unmodifiableMap(compiledLambdaMap);
     }
 
     /**
