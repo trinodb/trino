@@ -135,6 +135,7 @@ public class FeaturesConfig
     // TODO before enabling the vectorized filter loops by default, measure them on Graviton3, AMD AVX-512 and Intel AVX2 without AVX-512,
     //  and measure the first pages on AVX2, before the JIT has compiled the loops
     private boolean vectorizedExpressionsEnabled;
+    private boolean flatAggregationStateEnabled;
     private boolean adaptiveFilterReorderingEnabled = true;
     private boolean flatSortBufferEnabled = true;
 
@@ -596,6 +597,19 @@ public class FeaturesConfig
     public FeaturesConfig setVectorizedExpressionsEnabled(boolean vectorizedExpressionsEnabled)
     {
         this.vectorizedExpressionsEnabled = vectorizedExpressionsEnabled;
+        return this;
+    }
+
+    public boolean isFlatAggregationStateEnabled()
+    {
+        return flatAggregationStateEnabled;
+    }
+
+    @Config("experimental.flat-aggregation-state.enabled")
+    @ConfigDescription("Store the fixed-width state of hash aggregations with at least two fixed-width aggregations flat, in one row per group")
+    public FeaturesConfig setFlatAggregationStateEnabled(boolean flatAggregationStateEnabled)
+    {
+        this.flatAggregationStateEnabled = flatAggregationStateEnabled;
         return this;
     }
 

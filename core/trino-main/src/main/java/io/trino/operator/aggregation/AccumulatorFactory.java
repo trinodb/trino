@@ -13,7 +13,11 @@
  */
 package io.trino.operator.aggregation;
 
+import io.trino.spi.function.AggregationImplementation.AccumulatorStateDescriptor;
+import io.trino.spi.function.GroupedAccumulatorState;
+
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 public interface AccumulatorFactory
@@ -27,6 +31,26 @@ public interface AccumulatorFactory
     GroupedAccumulator createGroupedAccumulator(List<Supplier<Object>> lambdaProviders);
 
     GroupedAccumulator createGroupedIntermediateAccumulator(List<Supplier<Object>> lambdaProviders);
+
+    /**
+     * Returns the descriptors of the accumulator's states, in the order
+     * {@link #createGroupedAccumulator(List, List)} takes the states, or empty if the
+     * grouped accumulator cannot be created with caller-supplied states.
+     */
+    default Optional<List<AccumulatorStateDescriptor<?>>> getAccumulatorStateDescriptors()
+    {
+        return Optional.empty();
+    }
+
+    /**
+     * Creates a grouped accumulator over caller-supplied states instead of states from the state
+     * factories, for raw and intermediate input alike. Only supported when
+     * {@link #getAccumulatorStateDescriptors()} is present.
+     */
+    default GroupedAccumulator createGroupedAccumulator(List<Supplier<Object>> lambdaProviders, List<GroupedAccumulatorState> states)
+    {
+        throw new UnsupportedOperationException("Accumulator does not take its states from the caller");
+    }
 
     AggregationMaskBuilder createAggregationMaskBuilder();
 }

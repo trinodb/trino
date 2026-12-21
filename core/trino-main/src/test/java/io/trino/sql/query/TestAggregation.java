@@ -14,6 +14,7 @@
 package io.trino.sql.query;
 
 import io.trino.Session;
+import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -22,6 +23,7 @@ import org.junit.jupiter.api.parallel.Execution;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 
+import static io.trino.SystemSessionProperties.FLAT_AGGREGATION_STATE_ENABLED;
 import static io.trino.SystemSessionProperties.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN;
 import static io.trino.server.testing.TestingTrinoServer.SESSION_START_TIME_PROPERTY;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -38,6 +40,42 @@ public class TestAggregation
     public void teardown()
     {
         assertions.close();
+    }
+
+    @Test
+    public void testFlatAggregationStateMatchesPerField()
+    {
+        Session flat = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(FLAT_AGGREGATION_STATE_ENABLED, "true")
+                .build();
+        Session perField = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(FLAT_AGGREGATION_STATE_ENABLED, "false")
+                .build();
+        // fixed-width states, such as sum, avg, count, min, max, min_by, max_by, bool_and, variance,
+        // and reduce_agg, share a flat row, while approx_distinct, array_agg, and max over varchar keep
+        // their own state
+        @Language("SQL") String query =
+                """
+                WITH t(k, x, d, b) AS (
+                    SELECT
+                        IF(n % 11 = 0, NULL, n % 7),
+                        IF(n % 5 = 0, NULL, n),
+                        IF(n % 3 = 0, NULL, n / 4e0),
+                        IF(n % 4 = 0, NULL, n % 2 = 0)
+                    FROM UNNEST(sequence(1, 3000)) u(n))
+                SELECT
+                    k,
+                    sum(x), avg(x), avg(d), count(x), count(*), min(x), max(d),
+                    min_by(x, d), max_by(d, x), bool_and(b), bool_or(b),
+                    round(variance(d), 6), round(stddev(x), 6),
+                    sum(x) FILTER (WHERE b), count(*) FILTER (WHERE x > 100), max(d) FILTER (WHERE NOT b),
+                    reduce_agg(x, BIGINT '0', (s, v) -> s + v, (s1, s2) -> s1 + s2), max(CAST(x AS real)),
+                    approx_distinct(x), array_sort(array_agg(x)), max(CAST(x AS varchar))
+                FROM t
+                GROUP BY k
+                """;
+        assertThat(assertions.query(flat, query))
+                .matches(perField, query);
     }
 
     @Test

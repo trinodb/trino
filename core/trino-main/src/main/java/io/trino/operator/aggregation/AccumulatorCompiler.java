@@ -78,6 +78,7 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.classfile.BytecodeExpressions.boundConstant;
@@ -154,14 +155,30 @@ public final class AccumulatorCompiler
                 GroupedAccumulator.class,
                 implementation,
                 argumentNullable,
-                specializedLoops);
+                specializedLoops,
+                false);
+
+        // Accumulators over states from the caller get a class of their own, and with it their own
+        // input loop. The planner shares one factory per function, so with a single class the
+        // loop's state calls would see both the per-field and the flat state classes,
+        // become megamorphic, and stop inlining, slowing both kinds of accumulator down.
+        // Only hash aggregations that store their states flat need the class, so it is generated on first use.
+        AggregationImplementation normalizedImplementation = implementation;
+        Supplier<Constructor<? extends GroupedAccumulator>> groupedAccumulatorWithStatesConstructor = () -> generateAccumulatorClass(
+                boundSignature,
+                GroupedAccumulator.class,
+                normalizedImplementation,
+                argumentNullable,
+                specializedLoops,
+                true);
 
         Constructor<? extends Accumulator> accumulatorConstructor = generateAccumulatorClass(
                 boundSignature,
                 Accumulator.class,
                 implementation,
                 argumentNullable,
-                specializedLoops);
+                specializedLoops,
+                false);
 
         List<Integer> nonNullArguments = new ArrayList<>();
         for (int argumentIndex = 0; argumentIndex < argumentNullable.size(); argumentIndex++) {
@@ -175,6 +192,8 @@ public final class AccumulatorCompiler
         return new CompiledAccumulatorFactory(
                 accumulatorConstructor,
                 groupedAccumulatorConstructor,
+                groupedAccumulatorWithStatesConstructor,
+                implementation.getAccumulatorStateDescriptors(),
                 implementation.getLambdaInterfaces(),
                 maskBuilderConstructor);
     }
@@ -184,11 +203,13 @@ public final class AccumulatorCompiler
             Class<T> accumulatorInterface,
             AggregationImplementation implementation,
             List<Boolean> argumentNullable,
-            boolean specializedLoops)
+            boolean specializedLoops,
+            boolean statesFromCaller)
     {
         boolean grouped = accumulatorInterface == GroupedAccumulator.class;
+        checkArgument(grouped || !statesFromCaller, "only grouped accumulators take states from the caller");
 
-        ClassDefinition definition = ClassDefinition.define(makeClassDesc(boundSignature.getName().functionName() + accumulatorInterface.getSimpleName()))
+        ClassDefinition definition = ClassDefinition.define(makeClassDesc(boundSignature.getName().functionName() + accumulatorInterface.getSimpleName() + (statesFromCaller ? "WithStates" : "")))
                 .access(PUBLIC, FINAL)
                 .addInterface(accumulatorInterface);
 
@@ -198,7 +219,12 @@ public final class AccumulatorCompiler
                 .collect(toImmutableList());
         List<FieldDefinition> lambdaProviderFields = generateLambdaProviderFields(definition, implementation.getLambdaInterfaces().size());
 
-        generateConstructor(definition, states, lambdaProviderFields, grouped, true);
+        if (statesFromCaller) {
+            generateConstructorWithStates(definition, stateFields, lambdaProviderFields);
+        }
+        else {
+            generateConstructor(definition, states, lambdaProviderFields, grouped, true);
+        }
         if (!grouped) {
             generateCopy(definition, stateFields, lambdaProviderFields, Accumulator.class);
         }
@@ -238,6 +264,9 @@ public final class AccumulatorCompiler
 
         Class<? extends T> accumulatorClass = defineHiddenClass(definition.build(), accumulatorInterface);
         try {
+            if (statesFromCaller) {
+                return accumulatorClass.getConstructor(List.class, List.class);
+            }
             return accumulatorClass.getConstructor(List.class);
         }
         catch (NoSuchMethodException e) {
@@ -413,6 +442,46 @@ public final class AccumulatorCompiler
                     .append(generateRequireNonNull(thisVariable, stateField));
         }
 
+        appendSetLambdaProviderFields(body, thisVariable, lambdaProviderFields, lambdaProviders);
+        body.ret();
+    }
+
+    /**
+     * Generates a constructor taking the grouped states from the caller instead of creating them
+     * with the state factories, so the states of several accumulators can share storage.
+     */
+    private static void generateConstructorWithStates(
+            ClassDefinition definition,
+            List<FieldDefinition> stateFields,
+            List<FieldDefinition> lambdaProviderFields)
+    {
+        Parameter lambdaProviders = arg("lambdaProviders", List.class);
+        Parameter states = arg("states", List.class);
+        MethodDefinition constructor = definition.constructor(lambdaProviders, states).access(PUBLIC);
+        CodeBlock.Builder body = constructor.body();
+        Variable thisVariable = constructor.thisVariable();
+
+        body.invokeSuperConstructor();
+        body.append(generateRequireNonNull(lambdaProviders, "lambdaProviders is null"));
+        body.append(generateRequireNonNull(states, "states is null"));
+        for (int index = 0; index < stateFields.size(); index++) {
+            FieldDefinition stateField = stateFields.get(index);
+            body.append(thisVariable.setField(
+                            stateField,
+                            states.invoke("get", Object.class, constantInt(index)).cast(stateField.type())))
+                    .append(generateRequireNonNull(thisVariable, stateField));
+        }
+
+        appendSetLambdaProviderFields(body, thisVariable, lambdaProviderFields, lambdaProviders);
+        body.ret();
+    }
+
+    private static void appendSetLambdaProviderFields(
+            CodeBlock.Builder body,
+            Variable thisVariable,
+            List<FieldDefinition> lambdaProviderFields,
+            Parameter lambdaProviders)
+    {
         for (int index = 0; index < lambdaProviderFields.size(); index++) {
             FieldDefinition field = lambdaProviderFields.get(index);
             body.append(thisVariable.setField(
@@ -420,7 +489,6 @@ public final class AccumulatorCompiler
                             lambdaProviders.invoke("get", Object.class, constantInt(index)).cast(Supplier.class)))
                     .append(generateRequireNonNull(thisVariable, field));
         }
-        body.ret();
     }
 
     private static void generateCopy(
