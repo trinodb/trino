@@ -162,8 +162,8 @@ public class AdaptivePlanner
         currentAdaptivePlan.accept(exchangeSourceIdToSubPlanCollector, subPlans);
         Map<ExchangeSourceId, SubPlan> exchangeSourceIdToSubPlan = exchangeSourceIdToSubPlanCollector.getExchangeSourceIdToSubPlan();
 
-        // optimize the current plan
-        PlanNodeIdAllocator idAllocator = new PlanNodeIdAllocator(getMaxPlanId(currentPlan) + 1);
+        // optimize the current plan, allocating ids above those of fragments that are not part of it
+        PlanNodeIdAllocator idAllocator = new PlanNodeIdAllocator(getMaxPlanId(subPlans) + 1);
         AdaptivePlanOptimizer.Result optimizationResult = optimizePlan(currentPlan, symbolAllocator, runtimeInfoProvider, idAllocator);
 
         if (debugEnabled) {
@@ -335,6 +335,16 @@ public class AdaptivePlanner
                 .map(SubPlan::getFragment)
                 .map(PlanFragment::getId)
                 .mapToInt(fragmentId -> Integer.parseInt(fragmentId.toString()))
+                .max()
+                .orElseThrow();
+    }
+
+    private int getMaxPlanId(List<SubPlan> subPlans)
+    {
+        return subPlans.stream()
+                .map(SubPlan::getFragment)
+                .map(PlanFragment::getRoot)
+                .mapToInt(this::getMaxPlanId)
                 .max()
                 .orElseThrow();
     }
