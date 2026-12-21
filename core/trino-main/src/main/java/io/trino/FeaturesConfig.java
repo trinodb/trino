@@ -135,7 +135,7 @@ public class FeaturesConfig
     // TODO before enabling the vectorized filter loops by default, measure them on Graviton3, AMD AVX-512 and Intel AVX2 without AVX-512,
     //  and measure the first pages on AVX2, before the JIT has compiled the loops
     private boolean vectorizedExpressionsEnabled;
-    private boolean flatAggregationStateEnabled;
+    private boolean flatAggregationStateEnabled = true;
     private boolean adaptiveFilterReorderingEnabled = true;
     private boolean flatSortBufferEnabled = true;
 
