@@ -13,6 +13,7 @@
  */
 package io.trino.parquet.reader.decoders;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.airlift.slice.Slice;
 import io.trino.parquet.reader.SimpleSliceInputStream;
 import jdk.incubator.vector.VectorShape;
@@ -67,7 +68,7 @@ public final class RleBitPackingHybridDecoder
         checkArgument(bitWidth >= 0 && bitWidth <= 32, "bit width need to be between 0 and 32");
         this.bitWidth = bitWidth;
         this.byteWidth = byteWidth(bitWidth);
-        this.unpacker = createUnpacker(bitWidth, vectorizedDecodingEnabled);
+        this.unpacker = createUnpacker(bitWidth, vectorizedDecodingEnabled && isVectorizedDecodingSupported(), PREFERRED_BIT_WIDTH);
     }
 
     @Override
@@ -194,13 +195,14 @@ public final class RleBitPackingHybridDecoder
         return (header & 1) == 0 && (header >>> 1) >= valueCount && readFixedWidthInt(input, byteWidth) == value;
     }
 
-    private static IntBitUnpacker createUnpacker(int bitWidth, boolean vectorizedDecodingEnabled)
+    @VisibleForTesting
+    static IntBitUnpacker createUnpacker(int bitWidth, boolean vectorized, int preferredBitWidth)
     {
-        if (!vectorizedDecodingEnabled || !isVectorizedDecodingSupported()) {
+        if (!vectorized) {
             return getIntBitUnpacker(bitWidth);
         }
         // The 256-bit unpackers run as plain Java on 128-bit hardware, far slower than scalar
-        if (PREFERRED_BIT_WIDTH < 256) {
+        if (preferredBitWidth < 256) {
             return getVector128IntBitUnpacker(bitWidth);
         }
         return getVectorIntBitUnpacker(bitWidth);
