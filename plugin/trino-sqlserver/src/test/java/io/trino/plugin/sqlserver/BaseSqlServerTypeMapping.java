@@ -308,6 +308,15 @@ public abstract class BaseSqlServerTypeMapping
     }
 
     @Test
+    public void testSqlServerDecimalNegativeScale()
+    {
+        // SQL Server does not support decimal with negative scale
+        assertSqlServerQueryFails(
+                "CREATE TABLE verify_negative_scale_not_supported(a decimal(5, -2))",
+                "Specified scale -2 is invalid.");
+    }
+
+    @Test
     public void testChar()
     {
         SqlDataTypeTest.create()
