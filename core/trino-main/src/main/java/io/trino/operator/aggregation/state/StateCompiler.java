@@ -78,6 +78,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static com.google.common.base.CaseFormat.LOWER_CAMEL;
 import static com.google.common.base.CaseFormat.UPPER_CAMEL;
@@ -824,13 +825,15 @@ public final class StateCompiler
     {
         AccumulatorStateMetadata metadata = getMetadataAnnotation(clazz);
         if (metadata != null && metadata.stateFactoryClass() != AccumulatorStateFactory.class) {
+            AccumulatorStateFactory<T> factory;
             try {
                 //noinspection unchecked
-                return (AccumulatorStateFactory<T>) metadata.stateFactoryClass().getConstructor().newInstance();
+                factory = (AccumulatorStateFactory<T>) metadata.stateFactoryClass().getConstructor().newInstance();
             }
             catch (InstantiationException | IllegalAccessException | NoSuchMethodException | InvocationTargetException e) {
                 throw new RuntimeException(e);
             }
+            return withFlatStates(clazz, factory.getClass()).apply(factory);
         }
 
         Class<? extends T> singleStateClass = generateSingleStateClass(clazz, fieldTypes);
@@ -839,13 +842,77 @@ public final class StateCompiler
         AccumulatorStateFactory<T> factory = generateStateFactory(clazz, singleStateClass, groupedStateClass);
 
         List<StateField> fields = enumerateFields(clazz, fieldTypes);
-        if (!fields.stream().allMatch(field -> FlatStateField.isFixedWidthType(field.getType()))) {
+        if (!fields.stream().allMatch(StateCompiler::isFlatField)) {
             return factory;
         }
+        return flatStateFactories(clazz).apply(factory);
+    }
+
+    /**
+     * Returns a function that leaves the factories of a state factory class unchanged, or, for a
+     * {@link FlattenableStateFactory}, wraps each so its states can also live in a flat row. Every
+     * factory of the state interface shares one flat class, generated on first use.
+     */
+    public static <T extends AccumulatorState> Function<AccumulatorStateFactory<T>, AccumulatorStateFactory<T>> withFlatStates(Class<T> clazz, Class<?> factoryClass)
+    {
+        if (!FlattenableStateFactory.class.isAssignableFrom(factoryClass)) {
+            return Function.identity();
+        }
+        for (StateField field : enumerateFields(clazz, ImmutableMap.of())) {
+            checkArgument(isFlatField(field), "%s field %s is not fixed-width: %s", clazz.getName(), field.getName(), field.getType());
+        }
+        return flatStateFactories(clazz);
+    }
+
+    private static boolean isFlatField(StateField field)
+    {
+        return FlatStateField.isFixedWidthType(field.getType());
+    }
+
+    private static <T extends AccumulatorState> Function<AccumulatorStateFactory<T>, AccumulatorStateFactory<T>> flatStateFactories(Class<T> clazz)
+    {
+        FlatStateDefinition definition = FlatStateDefinition.BY_STATE_INTERFACE.get(clazz);
+        return factory -> new FlatStateFactory<>(factory, definition.fields(), definition.constructor());
+    }
+
+    private static FlatStateDefinition flatStateDefinition(Class<? extends AccumulatorState> clazz)
+    {
+        List<StateField> fields = enumerateFields(clazz, ImmutableMap.of());
         List<FlatStateField> flatFields = FlatStateField.layOut(fields.stream()
+                .filter(field -> !field.isRarelyNonZero())
                 .map(field -> new UnplacedField(Optional.of(field.getGetterName()), Optional.of(field.getSetterName()), field.getType(), field.initialValue))
                 .collect(toImmutableList()));
-        return new FlatStateFactory<>(factory, flatFields, Suppliers.memoize(() -> generateFlatStateClass(clazz, flatFields)));
+        // a field that is almost always zero stays out of the row, so the row is no wider than the per-field state
+        List<String> rarelyNonZeroFields = fields.stream()
+                .filter(StateField::isRarelyNonZero)
+                .map(StateField::getName)
+                .collect(toImmutableList());
+        return new FlatStateDefinition(flatFields, Suppliers.memoize(() -> generateFlatStateClass(clazz, flatFields, rarelyNonZeroFields)));
+    }
+
+    /**
+     * The flat fields of a state interface and the constructor of its flat class, shared by
+     * every factory of the interface.
+     */
+    private record FlatStateDefinition(List<FlatStateField> fields, Supplier<MethodHandle> constructor)
+    {
+        // Every aggregation over a state interface shares one flat class, so the interface's default
+        // methods see a single implementation. The flat fields depend only on the interface, and a
+        // ClassValue, unlike a static map, does not pin the class loader of a plugin's interface.
+        private static final ClassValue<FlatStateDefinition> BY_STATE_INTERFACE = new ClassValue<>()
+        {
+            @Override
+            protected FlatStateDefinition computeValue(Class<?> type)
+            {
+                return flatStateDefinition(type.asSubclass(AccumulatorState.class));
+            }
+        };
+
+        private FlatStateDefinition
+        {
+            fields = ImmutableList.copyOf(requireNonNull(fields, "fields is null"));
+            requireNonNull(constructor, "constructor is null");
+        }
     }
 
     private static <T extends AccumulatorState> AccumulatorStateFactory<T> generateStateFactory(
@@ -1114,13 +1181,13 @@ public final class StateCompiler
             if (method.getName().startsWith("get")) {
                 Class<?> type = method.getReturnType();
                 String name = method.getName().substring(3);
-                builder.add(new StateField(name, type, getInitialValue(method), method.getName(), Optional.ofNullable(fieldTypes.get(name))));
+                builder.add(new StateField(name, type, getInitialValue(method), isRarelyNonZero(method), method.getName(), Optional.ofNullable(fieldTypes.get(name))));
             }
             if (method.getName().startsWith("is")) {
                 Class<?> type = method.getReturnType();
                 checkArgument(type == boolean.class, "Only boolean is support for 'is' methods");
                 String name = method.getName().substring(2);
-                builder.add(new StateField(name, type, getInitialValue(method), method.getName(), Optional.of(BOOLEAN)));
+                builder.add(new StateField(name, type, getInitialValue(method), isRarelyNonZero(method), method.getName(), Optional.of(BOOLEAN)));
             }
         }
 
@@ -1164,6 +1231,16 @@ public final class StateCompiler
         }
 
         return value;
+    }
+
+    private static boolean isRarelyNonZero(Method method)
+    {
+        if (!method.isAnnotationPresent(RarelyNonZero.class)) {
+            return false;
+        }
+        checkArgument(method.getReturnType() == long.class, "%s does not return a long, but is annotated with @RarelyNonZero", method.getName());
+        checkArgument(getInitialValue(method) == null, "%s is annotated with @RarelyNonZero, so it cannot have an initial value", method.getName());
+        return true;
     }
 
     private static void checkInterface(Class<?> clazz, List<StateField> fields)
@@ -1224,6 +1301,7 @@ public final class StateCompiler
                         fieldTypes.get(name),
                         method.getParameterTypes()[0]);
                 checkArgument(getInitialValue(method) == null, "initial value annotation not allowed on setter");
+                checkArgument(!method.isAnnotationPresent(RarelyNonZero.class), "@RarelyNonZero not allowed on setter");
                 checkArgument(method.getReturnType().equals(void.class), "%s may not return a value", method.getName());
                 setters.add(name);
             }
@@ -1240,15 +1318,17 @@ public final class StateCompiler
         private final String getterName;
         private final Class<?> type;
         private final Object initialValue;
+        private final boolean rarelyNonZero;
         private final Optional<Type> sqlType;
 
-        private StateField(String name, Class<?> type, Object initialValue, String getterName, Optional<Type> sqlType)
+        private StateField(String name, Class<?> type, Object initialValue, boolean rarelyNonZero, String getterName, Optional<Type> sqlType)
         {
             this.name = requireNonNull(name, "name is null");
             checkArgument(!name.isEmpty(), "name is empty");
             this.type = requireNonNull(type, "type is null");
             this.getterName = requireNonNull(getterName, "getterName is null");
             this.initialValue = initialValue;
+            this.rarelyNonZero = rarelyNonZero;
             requireNonNull(sqlType, "sqlType is null");
             if (sqlType.isPresent()) {
                 checkArgument(
@@ -1309,6 +1389,14 @@ public final class StateCompiler
         public Class<?> getType()
         {
             return type;
+        }
+
+        /**
+         * Returns whether the field is almost always zero, so a flat state keeps it outside the row.
+         */
+        boolean isRarelyNonZero()
+        {
+            return rarelyNonZero;
         }
 
         Type getSqlType()

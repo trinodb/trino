@@ -916,17 +916,21 @@ public class TestStateCompiler
         AccumulatorStateFactory<TestFlatState> factory = StateCompiler.generateStateFactory(TestFlatState.class);
         assertThat(factory).isInstanceOf(FlatStateFactory.class);
         FlatStateFactory<?> flatFactory = (FlatStateFactory<?>) factory;
-        // long and double in the wide part; int, byte, and boolean in the narrow part
+        // long and double in the wide part; int, byte, and boolean in the narrow part; the rarely
+        // non-zero long outside the row
         assertThat(flatFactory.wideWidth()).isEqualTo(16);
         assertThat(flatFactory.narrowWidth()).isEqualTo(6);
 
-        // two placements of the same state in one row must not overlap
-        FlatAggregationStateLayout layout = FlatAggregationStateLayout.create(ImmutableList.of(flatFactory, flatFactory)).orElseThrow();
+        // two placements of the same state in one row must not overlap, and factories built
+        // separately for one state interface share one flat class
+        FlatStateFactory<?> otherFlatFactory = (FlatStateFactory<?>) StateCompiler.generateStateFactory(TestFlatState.class);
+        FlatAggregationStateLayout layout = FlatAggregationStateLayout.create(ImmutableList.of(flatFactory, otherFlatFactory)).orElseThrow();
         assertThat(layout.rowSize()).isEqualTo(44);
         FlatStateRows rows = layout.createRows();
         List<TestFlatState> flatStates = layout.createStates(rows).stream()
                 .map(TestFlatState.class::cast)
                 .collect(toImmutableList());
+        assertThat(flatStates.get(1).getClass()).isSameAs(flatStates.get(0).getClass());
         List<TestFlatState> bigArrayStates = ImmutableList.of(factory.createGroupedState(), factory.createGroupedState());
 
         // cross the first slab's growth steps and two slab boundaries, growing as groups appear
@@ -943,6 +947,17 @@ public class TestStateCompiler
                         groupedState.setFlag(groupId % 2 == state);
                         groupedState.setByte((byte) (groupId + state));
                         groupedState.setInt(-groupId - state);
+                        // only the first state sets the rarely non-zero field, once some groups
+                        // exist, and every other time sets it back to zero
+                        if (state == 0 && groupId % 1000 == 500) {
+                            groupedState.setRare(groupId);
+                            if (groupId % 2000 == 1500) {
+                                groupedState.setRare(0);
+                            }
+                        }
+                        else {
+                            groupedState.setRare(0);
+                        }
                     }
                 }
             }
@@ -959,6 +974,7 @@ public class TestStateCompiler
                 assertThat(flatState.isFlag()).isEqualTo(bigArrayState.isFlag());
                 assertThat(flatState.getByte()).isEqualTo(bigArrayState.getByte());
                 assertThat(flatState.getInt()).isEqualTo(bigArrayState.getInt());
+                assertThat(flatState.getRare()).isEqualTo(bigArrayState.getRare());
                 if (groupId % 3 == state) {
                     assertThat(flatState.getLong()).isEqualTo(7);
                     assertThat(flatState.getDouble()).isEqualTo(1.5);
@@ -967,8 +983,31 @@ public class TestStateCompiler
             }
         }
 
-        // the rows are accounted by their owner
-        assertThat(flatStates.get(0).getEstimatedSize()).isEqualTo(instanceSize(flatStates.get(0).getClass()));
+        // the rows are accounted by their owner, and the array of the rarely non-zero field by the
+        // state, which creates it only once the field is set to a value other than zero
+        LongBigArray rareValues = new LongBigArray();
+        rareValues.ensureCapacity(groupCount);
+        assertThat(flatStates.get(0).getEstimatedSize()).isEqualTo(instanceSize(flatStates.get(0).getClass()) + rareValues.sizeOf());
+        assertThat(flatStates.get(1).getEstimatedSize()).isEqualTo(instanceSize(flatStates.get(1).getClass()));
+
+        // a smaller capacity after a larger one does not shrink the array the rarely non-zero
+        // field creates on its first non-zero value
+        FlatAggregationStateLayout rareLayout = FlatAggregationStateLayout.create(ImmutableList.of(flatFactory)).orElseThrow();
+        GroupedAccumulatorState rareGroupedState = getOnlyElement(rareLayout.createStates(rareLayout.createRows()));
+        TestFlatState rareState = (TestFlatState) rareGroupedState;
+        rareGroupedState.ensureCapacity(5_000);
+        rareGroupedState.ensureCapacity(10);
+        rareGroupedState.setGroupId(4_999);
+        rareState.setRare(3);
+        assertThat(rareState.getRare()).isEqualTo(3);
+
+        // the overflow counters of decimal sum and average stay out of the row, so a group's row
+        // costs the bytes of their per-field states: a null flag and a 128-bit sum, and a count
+        // and a 128-bit sum
+        List<FlatStateFactory<?>> decimalFactories = ImmutableList.of(
+                (FlatStateFactory<?>) StateCompiler.generateStateFactory(LongDecimalWithOverflowState.class),
+                (FlatStateFactory<?>) StateCompiler.generateStateFactory(LongDecimalWithOverflowAndLongState.class));
+        assertThat(FlatAggregationStateLayout.create(decimalFactories).orElseThrow().rowSize()).isEqualTo(17 + 24);
 
         // a row larger than a slab would make every slab a humongous allocation, so the states stay per field
         int statesPastSlab = MAX_SLAB_BYTES / (flatFactory.wideWidth() + flatFactory.narrowWidth()) + 1;
@@ -979,6 +1018,20 @@ public class TestStateCompiler
         assertThat(emptyLayout.rowSize()).isEqualTo(1);
 
         assertThat(StateCompiler.generateStateFactory(TestComplexState.class)).isNotInstanceOf(FlatStateFactory.class);
+    }
+
+    @Test
+    public void testInvalidFlatStateDeclarations()
+    {
+        assertThatThrownBy(() -> StateCompiler.generateStateFactory(RarelyNonZeroDoubleState.class))
+                .hasMessage("getValue does not return a long, but is annotated with @RarelyNonZero");
+        assertThatThrownBy(() -> StateCompiler.generateStateFactory(RarelyNonZeroInitialValueState.class))
+                .hasMessage("getValue is annotated with @RarelyNonZero, so it cannot have an initial value");
+        assertThatThrownBy(() -> StateCompiler.generateStateFactory(RarelyNonZeroSetterState.class))
+                .hasMessage("@RarelyNonZero not allowed on setter");
+        // a hand-written factory can declare its states flattenable only if every field is fixed-width
+        assertThatThrownBy(() -> StateCompiler.withFlatStates(SliceState.class, FlattenableStateFactory.class))
+                .hasMessageContaining("field Slice is not fixed-width");
     }
 
     @Test
@@ -1125,6 +1178,39 @@ public class TestStateCompiler
         int getInt();
 
         void setInt(int value);
+
+        @RarelyNonZero
+        long getRare();
+
+        void setRare(long value);
+    }
+
+    public interface RarelyNonZeroDoubleState
+            extends AccumulatorState
+    {
+        @RarelyNonZero
+        double getValue();
+
+        void setValue(double value);
+    }
+
+    public interface RarelyNonZeroInitialValueState
+            extends AccumulatorState
+    {
+        @RarelyNonZero
+        @InitialLongValue(1)
+        long getValue();
+
+        void setValue(long value);
+    }
+
+    public interface RarelyNonZeroSetterState
+            extends AccumulatorState
+    {
+        long getValue();
+
+        @RarelyNonZero
+        void setValue(long value);
     }
 
     public interface TestComplexState
