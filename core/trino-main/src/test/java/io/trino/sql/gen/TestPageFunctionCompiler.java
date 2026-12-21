@@ -111,6 +111,7 @@ import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.block.BlockAssertions.createBooleansBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
+import static io.trino.block.BlockAssertions.createStringArraysBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.scalar.ArrayTransformFunction.ARRAY_TRANSFORM_NAME;
 import static io.trino.operator.scalar.JoniRegexpCasts.joniRegexp;
@@ -900,6 +901,71 @@ public class TestPageFunctionCompiler
         Block aliasedAgain = project(compileAdd(compiler, 9, 9), page, SelectedPositions.positionsRange(0, 1));
         assertThat(BIGINT.getLong(aliasedAgain, 0)).isEqualTo(19);
         assertThat(compiler.getProjectionTemplateCache().size()).isEqualTo(1);
+    }
+
+    @Test
+    public void testDuplicateLambdaDistinctLiteralsProjection()
+    {
+        PageFunctionCompiler compiler = FUNCTION_RESOLUTION.getPageFunctionCompiler(100);
+        ArrayType arrayType = new ArrayType(VARCHAR);
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                new Symbol(arrayType, "left"), 0,
+                new Symbol(arrayType, "right"), 1,
+                new Symbol(VARCHAR, "s"), 2);
+
+        Page page = new Page(
+                createStringArraysBlock(ImmutableList.of(ImmutableList.of("z"))),
+                createStringArraysBlock(ImmutableList.of(ImmutableList.of("b"))),
+                createStringsBlock("z"));
+
+        // equal lambdas with distinct literal objects must bind separate constants
+        Slice firstA = utf8Slice("a");
+        Slice secondA = utf8Slice("a");
+        assertThat(firstA).isNotSameAs(secondA);
+
+        PageProjection aaProjection = compiler.compileProjection(
+                duplicateStartsWithLambdaExpression(firstA, secondA),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        Block aaResult = project(aaProjection, page, SelectedPositions.positionsRange(0, 1));
+        assertBlockEquals(BOOLEAN, aaResult, createBooleansBlock(false));
+        assertThat(compiler.getProjectionTemplateCache().size()).isEqualTo(1);
+
+        PageProjection abProjection = compiler.compileProjection(
+                duplicateStartsWithLambdaExpression(utf8Slice("a"), utf8Slice("b")),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        Block abResult = project(abProjection, page, SelectedPositions.positionsRange(0, 1));
+        assertBlockEquals(BOOLEAN, abResult, createBooleansBlock(true));
+        assertThat(compiler.getProjectionTemplateCache().getRequestCount()).isEqualTo(2);
+        assertThat(compiler.getProjectionTemplateCache().getHitRate()).isEqualTo(0.5);
+        assertThat(compiler.getProjectionTemplateCache().size()).isEqualTo(1);
+    }
+
+    private static Expression duplicateStartsWithLambdaExpression(Slice leftPrefix, Slice rightPrefix)
+    {
+        ArrayType arrayType = new ArrayType(VARCHAR);
+        ResolvedFunction anyMatch = FUNCTION_RESOLUTION.resolveFunction("any_match", fromTypes(arrayType, new FunctionType(ImmutableList.of(VARCHAR), BOOLEAN)));
+        ResolvedFunction startsWith = FUNCTION_RESOLUTION.resolveFunction("starts_with", fromTypes(VARCHAR, VARCHAR));
+        Symbol element = new Symbol(VARCHAR, "x");
+        return new Logical(
+                Logical.Operator.OR,
+                ImmutableList.of(
+                        call(
+                                anyMatch,
+                                new Reference(arrayType, "left"),
+                                new Lambda(
+                                        ImmutableList.of(element),
+                                        call(startsWith, new Reference(VARCHAR, "x"), new Constant(VARCHAR, leftPrefix)))),
+                        call(
+                                anyMatch,
+                                new Reference(arrayType, "right"),
+                                new Lambda(
+                                        ImmutableList.of(element),
+                                        call(startsWith, new Reference(VARCHAR, "x"), new Constant(VARCHAR, rightPrefix)))),
+                        call(startsWith, new Reference(VARCHAR, "s"), new Constant(VARCHAR, rightPrefix))));
     }
 
     @Test
