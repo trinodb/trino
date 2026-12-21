@@ -124,7 +124,7 @@ public class TestAddExchangesPlans
                 .setSchema("tiny")
                 .build();
         PlanTester planTester = PlanTester.create(session);
-        planTester.createCatalog("tpch", new TpchConnectorFactory(1), ImmutableMap.of());
+        planTester.createCatalog("tpch", new TpchConnectorFactory(), ImmutableMap.of("tpch.splits-per-node", "1"));
         return planTester;
     }
 

@@ -95,8 +95,8 @@ public class TestIterativeOptimizer
         try (PlanTester planTester = PlanTester.create(sessionBuilder.build())) {
             planTester.createCatalog(
                     planTester.getDefaultSession().getCatalog().get(),
-                    new TpchConnectorFactory(1),
-                    ImmutableMap.of());
+                    new TpchConnectorFactory(),
+                    ImmutableMap.of("tpch.splits-per-node", "1"));
 
             PlanOptimizer optimizer = new IterativeOptimizer(
                     "TestTimeoutOnNonConvergingPlan",

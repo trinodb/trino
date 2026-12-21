@@ -89,7 +89,7 @@ public class TestAddExchangesScaledWriters
                 .setSchema("tiny")
                 .build();
         PlanTester planTester = PlanTester.create(session);
-        planTester.createCatalog("tpch", new TpchConnectorFactory(1), ImmutableMap.of());
+        planTester.createCatalog("tpch", new TpchConnectorFactory(), ImmutableMap.of("tpch.splits-per-node", "1"));
         planTester.createCatalog("catalog_with_scaled_writers", createConnectorFactory("catalog_with_scaled_writers", true), ImmutableMap.of());
         planTester.createCatalog("catalog_without_scaled_writers", createConnectorFactory("catalog_without_scaled_writers", false), ImmutableMap.of());
         planTester.createCatalog("mock_merge_and_insert", createMergeConnectorFactory(), ImmutableMap.of());

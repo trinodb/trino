@@ -99,8 +99,8 @@ public class BasePlanTest
 
         planTester.createCatalog(
                 planTester.getDefaultSession().getCatalog().get(),
-                new TpchConnectorFactory(1),
-                ImmutableMap.of());
+                new TpchConnectorFactory(),
+                ImmutableMap.of("tpch.splits-per-node", "1"));
         return planTester;
     }
 
