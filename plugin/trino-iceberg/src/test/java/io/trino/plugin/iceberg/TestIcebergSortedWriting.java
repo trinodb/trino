@@ -80,6 +80,28 @@ public class TestIcebergSortedWriting
         }
     }
 
+    @Test
+    public void testSortedWritingWithVariant()
+    {
+        try (TestTable table = new TestTable(
+                getQueryRunner()::execute,
+                "test_sorted_variant",
+                "(orderkey bigint, payload variant, linenumber integer) " +
+                        "WITH (format_version = 3, format = 'PARQUET', " +
+                        "sorted_by = ARRAY['orderkey'])")) {
+            // Make the payload large enough to exceed the sort buffer and force temporary files.
+            assertUpdate(
+                    "INSERT INTO " + table.getName() +
+                            " SELECT orderkey, CAST(rpad(comment, 256, 'x') AS variant), " +
+                            "linenumber FROM tpch.tiny.lineitem",
+                    60175);
+            assertQuery(
+                    "SELECT orderkey, CAST(payload AS varchar), linenumber FROM " +
+                            table.getName(),
+                    "SELECT orderkey, rpad(comment, 256, 'x'), linenumber FROM lineitem");
+        }
+    }
+
     private boolean isFileSorted(Location path, String sortColumnName, FileFormat format)
     {
         if (format == PARQUET) {

@@ -23,6 +23,7 @@ import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
+import io.trino.spi.type.VariantType;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -32,6 +33,7 @@ import java.util.function.Function;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.orc.reader.ColumnReaders.ICEBERG_VARIANT_TYPE_KIND;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -231,6 +233,21 @@ public class OrcType
         }
         if (type instanceof DecimalType decimalType) {
             return ImmutableList.of(new OrcType(OrcTypeKind.DECIMAL, decimalType.getPrecision(), decimalType.getScale()));
+        }
+        if (type instanceof VariantType) {
+            return ImmutableList.of(
+                    new OrcType(
+                            OrcTypeKind.STRUCT,
+                            ImmutableList.of(
+                                    new OrcColumnId(nextFieldTypeIndex + 1),
+                                    new OrcColumnId(nextFieldTypeIndex + 2)),
+                            ImmutableList.of("metadata", "value"),
+                            Optional.empty(),
+                            Optional.empty(),
+                            Optional.empty(),
+                            ImmutableMap.of(ICEBERG_VARIANT_TYPE_KIND, "true")),
+                    new OrcType(OrcTypeKind.BINARY),
+                    new OrcType(OrcTypeKind.BINARY));
         }
         if (type instanceof ArrayType arrayType) {
             return createOrcArrayType(nextFieldTypeIndex, arrayType.getElementType(), additionalTypeMapping);
