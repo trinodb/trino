@@ -31,7 +31,8 @@
     - plugin/trino-redis
     - plugin/trino-redshift
 - { modules: core/trino-main, profile: test-core }
-- { modules: core/trino-main, profile: test-operators-and-types }
+- { modules: core/trino-main, profile: test-operators }
+- { modules: core/trino-main, profile: test-aggregations-and-types }
 - { modules: lib/trino-filesystem-azure, profile: cloud-tests }
 - { modules: lib/trino-filesystem-gcs, profile: cloud-tests }
 - { modules: lib/trino-filesystem-s3, profile: cloud-tests }
