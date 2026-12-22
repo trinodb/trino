@@ -32,7 +32,9 @@ import static java.util.Objects.requireNonNull;
 
 public class PagesSerdeFactory
 {
-    private static final int SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES = 64 * 1024;
+    // each block is compressed and encrypted on its own, so large blocks amortize the compressor calls and the per-chunk nonce, tag and cipher setup
+    @VisibleForTesting
+    static final int SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES = 256 * 1024;
     private final BlockEncodingSerde blockEncodingSerde;
     private final CompressionCodec compressionCodec;
     private final int blockSizeInBytes;

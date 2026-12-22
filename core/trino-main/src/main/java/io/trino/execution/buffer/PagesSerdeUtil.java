@@ -23,6 +23,8 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockEncodingSerde;
 
+import javax.crypto.Cipher;
+
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -45,7 +47,11 @@ public final class PagesSerdeUtil
     static final int SERIALIZED_PAGE_UNCOMPRESSED_SIZE_OFFSET = SERIALIZED_PAGE_POSITION_COUNT_OFFSET + Integer.BYTES;
     static final int SERIALIZED_PAGE_COMPRESSED_SIZE_OFFSET = SERIALIZED_PAGE_UNCOMPRESSED_SIZE_OFFSET + Integer.BYTES;
     static final int SERIALIZED_PAGE_HEADER_SIZE = SERIALIZED_PAGE_COMPRESSED_SIZE_OFFSET + Integer.BYTES;
-    static final String SERIALIZED_PAGE_CIPHER_NAME = "AES/CBC/PKCS5Padding";
+    static final String SERIALIZED_PAGE_CIPHER_NAME = "AES/GCM/NoPadding";
+    static final int SERIALIZED_PAGE_CIPHER_NONCE_SIZE = Integer.BYTES + Long.BYTES;
+    static final int SERIALIZED_PAGE_CIPHER_TAG_SIZE = 16;
+    // row count, chunk index, page uncompressed size (on the last chunk), last chunk flag, as four ints
+    static final int SERIALIZED_PAGE_CIPHER_ASSOCIATED_DATA_SIZE = 4 * Integer.BYTES;
     static final int SERIALIZED_PAGE_COMPRESSED_BLOCK_MASK = 1 << (Integer.SIZE - 1);
     static final int ESTIMATED_AES_CIPHER_RETAINED_SIZE = 1024;
 
@@ -118,6 +124,21 @@ public final class PagesSerdeUtil
     public static int getSerializedPageUncompressedSizeInBytes(Slice serializedPage)
     {
         return serializedPage.getInt(SERIALIZED_PAGE_UNCOMPRESSED_SIZE_OFFSET);
+    }
+
+    /**
+     * Binds an encrypted chunk to the row count of its page and to its place in the page, so chunks cannot be
+     * reordered, dropped or appended, and the last chunk also binds the uncompressed size of the page.
+     * It does not bind the page to its stream: under one key, a page from another stream, partition or task of the query (exchange)
+     * or of the spiller (spill) still authenticates, and dropping, duplicating or reordering whole pages is not detected.
+     */
+    static void updateEncryptedChunkAssociatedData(Cipher cipher, Slice associatedData, int positionCount, int chunkIndex, boolean lastChunk, int uncompressedSize)
+    {
+        associatedData.setInt(0, positionCount);
+        associatedData.setInt(Integer.BYTES, chunkIndex);
+        associatedData.setInt(Integer.BYTES * 2, lastChunk ? uncompressedSize : 0);
+        associatedData.setInt(Integer.BYTES * 3, lastChunk ? 1 : 0);
+        cipher.updateAAD(associatedData.byteArray(), associatedData.byteArrayOffset(), associatedData.length());
     }
 
     private static class PageReader

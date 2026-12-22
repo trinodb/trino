@@ -27,12 +27,14 @@ import io.trino.spi.metrics.Metrics;
 
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.Charset;
 import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -41,11 +43,15 @@ import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfByteArray;
 import static io.trino.execution.buffer.PageSplitterUtil.estimateSerializedSizeInBytes;
 import static io.trino.execution.buffer.PagesSerdeUtil.ESTIMATED_AES_CIPHER_RETAINED_SIZE;
+import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_ASSOCIATED_DATA_SIZE;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_NAME;
+import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_NONCE_SIZE;
+import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_TAG_SIZE;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_COMPRESSED_BLOCK_MASK;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_COMPRESSED_SIZE_OFFSET;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_HEADER_SIZE;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_UNCOMPRESSED_SIZE_OFFSET;
+import static io.trino.execution.buffer.PagesSerdeUtil.updateEncryptedChunkAssociatedData;
 import static io.trino.execution.buffer.PagesSerdeUtil.writeRawPage;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.util.Ciphers.is256BitSecretKeySpec;
@@ -124,17 +130,24 @@ public class CompressingEncryptingPageSerializer
         private static final int MAX_INITIAL_BUFFER_SIZE = 16 * 1024 * 1024;
         // between pages the serializer keeps a page output buffer up to this size, which covers the 2 MB pages PageSplitterUtil targets
         private static final int MAX_RETAINED_PAGE_BUFFER_SIZE = 4 * 1024 * 1024;
+        private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
         private static final double MINIMUM_COMPRESSION_RATIO = 0.8;
 
         private final Optional<Compressor> compressor;
         private final Optional<SecretKey> encryptionKey;
         private final Optional<Cipher> cipher;
+        private final int noncePrefix;
+        private final Slice associatedData;
 
         private final WriteBuffer[] buffers;
         private final boolean hasBlockBuffer;
         private final int blockSizeInBytes;
+        private int positionCount;
         private int uncompressedSize;
+        private int chunkIndex;
+        // the nonce is the random prefix followed by this counter, which advances with every encrypted chunk
+        private long nonceCounter;
 
         private SerializedPageOutput(
                 Optional<Compressor> compressor,
@@ -162,9 +175,16 @@ public class CompressingEncryptingPageSerializer
                 catch (GeneralSecurityException e) {
                     throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to create cipher: " + e.getMessage(), e);
                 }
+                // Many serializers share a key: a spiller creates a new serializer for every spill under its own key,
+                // and all tasks of a query share its exchange key. A random prefix and counter start make overlapping nonces vanishingly unlikely.
+                noncePrefix = SECURE_RANDOM.nextInt();
+                nonceCounter = SECURE_RANDOM.nextLong();
+                associatedData = Slices.allocate(SERIALIZED_PAGE_CIPHER_ASSOCIATED_DATA_SIZE);
             }
             else {
                 cipher = Optional.empty();
+                noncePrefix = 0;
+                associatedData = Slices.EMPTY_SLICE;
             }
         }
 
@@ -173,7 +193,9 @@ public class CompressingEncryptingPageSerializer
             for (WriteBuffer buffer : buffers) {
                 buffer.reset();
             }
+            this.positionCount = positionCount;
             uncompressedSize = 0;
+            chunkIndex = 0;
 
             int initialSizeInBytes = (int) min(estimatedSizeInBytes, MAX_INITIAL_BUFFER_SIZE);
             WriteBuffer pageBuffer = buffers[buffers.length - 1];
@@ -359,7 +381,8 @@ public class CompressingEncryptingPageSerializer
         public SerializedPage closePage()
         {
             compress();
-            encrypt();
+            // the last block is the last chunk
+            encrypt(true);
 
             WriteBuffer pageBuffer = buffers[buffers.length - 1];
             int serializedPageSize = pageBuffer.getPosition();
@@ -401,7 +424,7 @@ public class CompressingEncryptingPageSerializer
             }
             // flush the full block into the page output buffer
             compress();
-            encrypt();
+            encrypt(false);
         }
 
         private void compress()
@@ -456,57 +479,55 @@ public class CompressingEncryptingPageSerializer
             return size;
         }
 
-        private void encrypt()
+        private void encrypt(boolean lastChunk)
         {
             if (encryptionKey.isEmpty()) {
                 return;
             }
-            Cipher cipher = initCipher(encryptionKey.get());
-            byte[] iv = cipher.getIV();
-
             WriteBuffer sourceBuffer = buffers[buffers.length - 2];
             WriteBuffer sinkBuffer = buffers[buffers.length - 1];
 
-            int maxEncryptedSize = cipher.getOutputSize(sourceBuffer.getPosition());
-            sinkBuffer.ensureCapacityFor(maxEncryptedSize
-                    // to store encrypted block length
-                    + Integer.BYTES
-                    // to store initialization vector
-                    + iv.length);
-            // reserve space for encrypted block length
+            sinkBuffer.ensureCapacityFor(Integer.BYTES + SERIALIZED_PAGE_CIPHER_NONCE_SIZE + sourceBuffer.getPosition() + SERIALIZED_PAGE_CIPHER_TAG_SIZE);
+            // reserve space for encrypted chunk length
+            int encryptedSizePosition = sinkBuffer.getPosition();
             sinkBuffer.skip(Integer.BYTES);
-            // write initialization vector
-            sinkBuffer.writeBytes(iv, 0, iv.length);
+            int noncePosition = sinkBuffer.getPosition();
+            sinkBuffer.writeInt(noncePrefix);
+            sinkBuffer.writeLong(nonceCounter++);
+            GCMParameterSpec parameterSpec = new GCMParameterSpec(
+                    SERIALIZED_PAGE_CIPHER_TAG_SIZE * Byte.SIZE,
+                    sinkBuffer.getSlice().byteArray(),
+                    sinkBuffer.getSlice().byteArrayOffset() + noncePosition,
+                    SERIALIZED_PAGE_CIPHER_NONCE_SIZE);
+            Cipher cipher = initCipher(encryptionKey.get(), parameterSpec);
+            updateEncryptedChunkAssociatedData(cipher, associatedData, positionCount, chunkIndex, lastChunk, uncompressedSize);
+            chunkIndex++;
 
             int encryptedSize;
             try {
-                // Do not refactor into single doFinal call, performance and allocation rate are significantly worse
-                // See https://github.com/trinodb/trino/pull/5557
-                encryptedSize = cipher.update(
+                // a single doFinal call encrypts straight into the page buffer; update would only hold back the trailing partial block
+                encryptedSize = cipher.doFinal(
                         sourceBuffer.getSlice().byteArray(),
                         sourceBuffer.getSlice().byteArrayOffset(),
                         sourceBuffer.getPosition(),
                         sinkBuffer.getSlice().byteArray(),
                         sinkBuffer.getSlice().byteArrayOffset() + sinkBuffer.getPosition());
-                encryptedSize += cipher.doFinal(
-                        sinkBuffer.getSlice().byteArray(),
-                        sinkBuffer.getSlice().byteArrayOffset() + sinkBuffer.getPosition() + encryptedSize);
             }
             catch (GeneralSecurityException e) {
                 throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to encrypt data: " + e.getMessage(), e);
             }
 
-            sinkBuffer.getSlice().setInt(sinkBuffer.getPosition() - Integer.BYTES - iv.length, encryptedSize);
+            sinkBuffer.getSlice().setInt(encryptedSizePosition, encryptedSize);
             sinkBuffer.skip(encryptedSize);
 
             sourceBuffer.reset();
         }
 
-        private Cipher initCipher(SecretKey key)
+        private Cipher initCipher(SecretKey key, GCMParameterSpec parameterSpec)
         {
             Cipher cipher = this.cipher.orElseThrow(() -> new VerifyException("cipher is expected to be present"));
             try {
-                cipher.init(ENCRYPT_MODE, key);
+                cipher.init(ENCRYPT_MODE, key, parameterSpec);
             }
             catch (GeneralSecurityException e) {
                 throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to init cipher: " + e.getMessage(), e);
@@ -521,7 +542,7 @@ public class CompressingEncryptingPageSerializer
             size += sizeOf(compressor, compressor -> instanceSize(compressor.getClass())
                     + compressor.getRetainedSizeInBytes(blockSizeInBytes));
             size += sizeOf(encryptionKey, _ -> ENCRYPTION_KEY_RETAINED_SIZE);
-            size += sizeOf(cipher, _ -> ESTIMATED_AES_CIPHER_RETAINED_SIZE);
+            size += sizeOf(cipher, _ -> ESTIMATED_AES_CIPHER_RETAINED_SIZE + associatedData.getRetainedSize());
             for (WriteBuffer buffer : buffers) {
                 size += buffer.getRetainedSizeInBytes();
             }

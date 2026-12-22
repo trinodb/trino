@@ -71,10 +71,12 @@ extra CPU load to compress and decompress spilled pages.
 
 When spill encryption is enabled (`spill-encryption-enabled` property in
 {doc}`properties-spilling`), spill contents are encrypted with a randomly generated
-(per spill file) secret key. Enabling this increases CPU load and reduces throughput
+(per spiller) secret key. Enabling this increases CPU load and reduces throughput
 of spilling to disk, but can protect spilled data from being recovered from spill files.
 Consider reducing the value of `memory-revoking-threshold` when spill
 encryption is enabled, to account for the increase in latency of spilling.
+A query fails when it reads an encrypted spilled page that was corrupted or
+altered.
 
 ## Supported operations
 
