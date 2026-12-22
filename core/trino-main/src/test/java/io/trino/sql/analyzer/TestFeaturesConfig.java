@@ -73,6 +73,7 @@ public class TestFeaturesConfig
                 .setColumnarFilterEvaluationEnabled(true)
                 .setColumnarProjectionEnabled(true)
                 .setAdaptiveFilterReorderingEnabled(true)
+                .setFlatSortBufferEnabled(true)
                 .setLegacyArithmeticDecimalOperators(false)
                 .setLegacyVarcharToCharCoercion(false)
                 .setExternalExchangeEncryptionEnabled(true));
@@ -112,6 +113,7 @@ public class TestFeaturesConfig
                 .put("experimental.columnar-filter-evaluation.enabled", "false")
                 .put("experimental.columnar-projection.enabled", "false")
                 .put("experimental.adaptive-filter-reordering.enabled", "false")
+                .put("experimental.flat-sort-buffer.enabled", "false")
                 .put("deprecated.legacy-arithmetic-decimal-operators", "true")
                 .put("deprecated.legacy-varchar-to-char-coercion", "true")
                 .put("external-exchange-encryption-enabled", "false")
@@ -148,6 +150,7 @@ public class TestFeaturesConfig
                 .setColumnarFilterEvaluationEnabled(false)
                 .setColumnarProjectionEnabled(false)
                 .setAdaptiveFilterReorderingEnabled(false)
+                .setFlatSortBufferEnabled(false)
                 .setLegacyArithmeticDecimalOperators(true)
                 .setLegacyVarcharToCharCoercion(true)
                 .setExternalExchangeEncryptionEnabled(false);

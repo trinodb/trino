@@ -61,6 +61,7 @@ import io.trino.operator.ExchangeOperator.ExchangeOperatorFactory;
 import io.trino.operator.ExplainAnalyzeOperator.ExplainAnalyzeOperatorFactory;
 import io.trino.operator.FilterAndProjectOperator;
 import io.trino.operator.FlatHashStrategyCompiler;
+import io.trino.operator.FlatSortCodecCompiler;
 import io.trino.operator.GroupIdOperator;
 import io.trino.operator.HashAggregationOperator.HashAggregationOperatorFactory;
 import io.trino.operator.HashSemiJoinOperator;
@@ -338,6 +339,7 @@ import static io.trino.SystemSessionProperties.isAdaptivePartialAggregationEnabl
 import static io.trino.SystemSessionProperties.isColumnarFilterEvaluationEnabled;
 import static io.trino.SystemSessionProperties.isColumnarProjectionEnabled;
 import static io.trino.SystemSessionProperties.isEnableDynamicRowFiltering;
+import static io.trino.SystemSessionProperties.isFlatSortBufferEnabled;
 import static io.trino.SystemSessionProperties.isForceSpillingOperator;
 import static io.trino.SystemSessionProperties.isJoinShortCircuitEnabled;
 import static io.trino.SystemSessionProperties.isSpillEnabled;
@@ -445,6 +447,7 @@ public class LocalExecutionPlanner
     private final JoinCompiler joinCompiler;
     private final FlatHashStrategyCompiler hashStrategyCompiler;
     private final OrderingCompiler orderingCompiler;
+    private final FlatSortCodecCompiler flatSortCodecCompiler;
     private final int maxDistinctValuesPerDriver;
     private final int partitionedMaxDistinctValuesPerDriver;
     private final DataSize maxSizePerDriver;
@@ -492,6 +495,7 @@ public class LocalExecutionPlanner
             JoinCompiler joinCompiler,
             FlatHashStrategyCompiler hashStrategyCompiler,
             OrderingCompiler orderingCompiler,
+            FlatSortCodecCompiler flatSortCodecCompiler,
             DynamicFilterConfig dynamicFilterConfig,
             BlockTypeOperators blockTypeOperators,
             TypeOperators typeOperators,
@@ -526,6 +530,7 @@ public class LocalExecutionPlanner
         this.joinCompiler = requireNonNull(joinCompiler, "joinCompiler is null");
         this.hashStrategyCompiler = requireNonNull(hashStrategyCompiler, "hashStrategyCompiler is null");
         this.orderingCompiler = requireNonNull(orderingCompiler, "orderingCompiler is null");
+        this.flatSortCodecCompiler = requireNonNull(flatSortCodecCompiler, "flatSortCodecCompiler is null");
         this.maxDistinctValuesPerDriver = dynamicFilterConfig.getMaxDistinctValuesPerDriver();
         this.maxSizePerDriver = dynamicFilterConfig.getMaxSizePerDriver();
         this.partitionedMaxSizePerDriver = dynamicFilterConfig.getPartitionedMaxSizePerDriver();
@@ -1914,7 +1919,9 @@ public class LocalExecutionPlanner
                     pagesIndexFactory,
                     spillEnabled,
                     Optional.of(spillerFactory),
-                    orderingCompiler);
+                    orderingCompiler,
+                    isFlatSortBufferEnabled(session),
+                    flatSortCodecCompiler);
 
             return new PhysicalOperation(operator, source.getLayout(), source);
         }

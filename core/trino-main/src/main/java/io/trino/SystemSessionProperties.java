@@ -228,6 +228,7 @@ public final class SystemSessionProperties
     public static final String COLUMNAR_FILTER_EVALUATION_ENABLED = "columnar_filter_evaluation_enabled";
     public static final String COLUMNAR_PROJECTION_ENABLED = "columnar_projection_enabled";
     public static final String ADAPTIVE_FILTER_REORDERING_ENABLED = "adaptive_filter_reordering_enabled";
+    public static final String FLAT_SORT_BUFFER_ENABLED = "flat_sort_buffer_enabled";
     public static final String SPOOLING_ENABLED = "spooling_enabled";
     public static final String DEBUG_ADAPTIVE_PLANNER = "debug_adaptive_planner";
     public static final String SOURCE_PAGES_VALIDATION_ENABLED = "output_pages_validation_enabled";
@@ -1168,6 +1169,11 @@ public final class SystemSessionProperties
                         ADAPTIVE_FILTER_REORDERING_ENABLED,
                         "Reorder conjunctive/disjunctive filter terms at runtime based on observed selectivity and performance",
                         featuresConfig.isAdaptiveFilterReorderingEnabled(),
+                        false),
+                booleanProperty(
+                        FLAT_SORT_BUFFER_ENABLED,
+                        "Use a flat sort buffer for ORDER BY",
+                        featuresConfig.isFlatSortBufferEnabled(),
                         false),
                 integerProperty(
                         PAGE_PARTITIONING_BUFFER_POOL_SIZE,
@@ -2116,6 +2122,11 @@ public final class SystemSessionProperties
     public static boolean isAdaptiveFilterReorderingEnabled(Session session)
     {
         return session.getSystemProperty(ADAPTIVE_FILTER_REORDERING_ENABLED, Boolean.class);
+    }
+
+    public static boolean isFlatSortBufferEnabled(Session session)
+    {
+        return session.getSystemProperty(FLAT_SORT_BUFFER_ENABLED, Boolean.class);
     }
 
     public static boolean isSpoolingEnabled(Session session)

@@ -125,6 +125,7 @@ import io.trino.operator.Driver;
 import io.trino.operator.DriverContext;
 import io.trino.operator.DriverFactory;
 import io.trino.operator.FlatHashStrategyCompiler;
+import io.trino.operator.FlatSortCodecCompiler;
 import io.trino.operator.GroupByHashPageIndexerFactory;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.OutputFactory;
@@ -828,6 +829,7 @@ public class PlanTester
                 joinCompiler,
                 hashStrategyCompiler,
                 new OrderingCompiler(plannerContext.getTypeOperators()),
+                new FlatSortCodecCompiler(plannerContext.getTypeOperators()),
                 new DynamicFilterConfig(),
                 blockTypeOperators,
                 typeOperators,
