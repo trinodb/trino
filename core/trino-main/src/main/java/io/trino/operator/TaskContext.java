@@ -441,6 +441,13 @@ public class TaskContext
 
     public void updateDomains(Map<DynamicFilterId, Domain> dynamicFilterDomains)
     {
+        // A terminating task can close its pipelines before reading all its input, so a domain completed by that
+        // cleanup can cover only part of the input. The coordinator keeps the first domain reported for each task
+        // partition, so a partial domain from a failed attempt would hide the complete domain of its retry.
+        // A successful task publishes all its domains before it finishes.
+        if (isTerminatingOrDone()) {
+            return;
+        }
         dynamicFiltersCollector.updateDomains(dynamicFilterDomains);
     }
 

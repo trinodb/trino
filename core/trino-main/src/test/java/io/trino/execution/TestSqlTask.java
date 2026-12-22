@@ -479,6 +479,30 @@ public class TestSqlTask
         assertThat(versionedDynamicFilters.getDynamicFilterDomains()).isEqualTo(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, Domain.none(BIGINT)));
     }
 
+    @Test
+    @Timeout(30)
+    public void testFailedTaskPublishesNoDynamicFilters()
+    {
+        SqlTask sqlTask = createInitialTask();
+        sqlTask.updateTask(
+                TEST_SESSION,
+                Span.getInvalid(),
+                Optional.of(PLAN_FRAGMENT_WITH_DYNAMIC_FILTER_SOURCE),
+                ImmutableMap.of(),
+                ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), false)),
+                PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
+                ImmutableMap.of(),
+                false);
+        // wait for the driver of the only split to add its values to the domain
+        assertEventually(new Duration(10, SECONDS), () -> assertThat(sqlTask.getTaskInfo().stats().completedDrivers()).isEqualTo(1));
+
+        // fail the task while it waits for more splits, so cleanup would complete a domain from only that split
+        sqlTask.failed(new Exception("test"));
+        assertEventually(new Duration(10, SECONDS), () -> assertThat(sqlTask.getTaskStatus().state()).isEqualTo(TaskState.FAILED));
+
+        assertThat(sqlTask.getTaskStatus().dynamicFiltersVersion()).isEqualTo(INITIAL_DYNAMIC_FILTERS_VERSION);
+    }
+
     private SqlTask createInitialTask()
     {
         return createInitialTask(taskNotificationExecutor);
