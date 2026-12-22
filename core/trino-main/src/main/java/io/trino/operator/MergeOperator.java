@@ -136,7 +136,7 @@ public class MergeOperator
 
     private final List<WorkProcessor<Page>> pageProducers = new ArrayList<>();
     private final Closer closer = Closer.create();
-    private final LocalMemoryContext memoryContext;
+    private final LocalMemoryContext deserializerMemoryContext;
 
     private WorkProcessor<Page> mergedPages;
     private boolean closed;
@@ -160,9 +160,9 @@ public class MergeOperator
         this.outputTypes = requireNonNull(outputTypes, "outputTypes is null");
         this.limit = requireNonNull(limit, "limit is null");
 
-        memoryContext = operatorContext.newLocalUserMemoryContext(MergeOperator.class.getSimpleName());
-        memoryContext.setBytes(deserializer.getRetainedSizeInBytes());
-        closer.register(memoryContext::close);
+        deserializerMemoryContext = operatorContext.newLocalUserMemoryContext(MergeOperator.class.getSimpleName());
+        deserializerMemoryContext.setBytes(deserializer.getRetainedSizeInBytes());
+        closer.register(deserializerMemoryContext::close);
     }
 
     @Override
@@ -179,11 +179,15 @@ public class MergeOperator
         checkState(!blockedOnSplits.isDone(), "noMoreSplits has been called already");
 
         TaskContext taskContext = operatorContext.getDriverContext().getPipelineContext().getTaskContext();
+        // Each client sets its context to its own buffer size, so each client needs a separate context.
+        // The context is registered before the client so the client closes first.
+        LocalMemoryContext clientMemoryContext = operatorContext.newLocalUserMemoryContext(MergeOperator.class.getSimpleName() + "-DirectExchangeClient");
+        closer.register(clientMemoryContext::close);
         DirectExchangeClient client = closer.register(directExchangeClientSupplier.get(
                 taskContext.getTaskId().queryId(),
                 new ExchangeId(format("direct-exchange-merge-%s-%s", taskContext.getTaskId().stageId().id(), sourceId)),
                 taskContext.getSession().getQuerySpan(),
-                operatorContext.localUserMemoryContext(),
+                clientMemoryContext,
                 taskContext::sourceTaskFailed,
                 RetryPolicy.NONE));
         RemoteSplit remoteSplit = (RemoteSplit) split.getConnectorSplit();
@@ -195,7 +199,7 @@ public class MergeOperator
         pageProducers.add(client.pages()
                 .map(serializedPage -> {
                     Page page = deserializer.deserialize(serializedPage);
-                    memoryContext.setBytes(deserializer.getRetainedSizeInBytes());
+                    deserializerMemoryContext.setBytes(deserializer.getRetainedSizeInBytes());
                     operatorContext.recordNetworkInput(serializedPage.length(), page.getPositionCount());
                     return page;
                 }));
