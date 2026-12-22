@@ -17,7 +17,6 @@ package io.trino.spi.block;
 import io.airlift.slice.SliceInput;
 import io.airlift.slice.SliceOutput;
 
-import java.util.List;
 import java.util.Optional;
 
 import static io.trino.spi.block.EncoderUtil.decodeValidityAsLongs;
@@ -47,10 +46,10 @@ public class RowBlockEncoding
 
         sliceOutput.appendInt(rowBlock.getPositionCount());
 
-        List<Block> fieldBlocks = rowBlock.getFieldBlocks();
-        sliceOutput.appendInt(fieldBlocks.size());
-        for (Block fieldBlock : fieldBlocks) {
-            blockEncodingSerde.writeBlock(sliceOutput, fieldBlock);
+        int fieldCount = rowBlock.getRawFieldBlocks().length;
+        sliceOutput.appendInt(fieldCount);
+        for (int fieldIndex = 0; fieldIndex < fieldCount; fieldIndex++) {
+            blockEncodingSerde.writeBlock(sliceOutput, rowBlock.getFieldBlock(fieldIndex));
         }
 
         encodeValidityAsLongs(sliceOutput, rowBlock.getRawValueIsValid(), rowBlock.getOffsetBase(), rowBlock.getPositionCount());
