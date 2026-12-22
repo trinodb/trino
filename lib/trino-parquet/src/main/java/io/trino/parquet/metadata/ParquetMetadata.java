@@ -36,6 +36,7 @@ import org.apache.parquet.format.SchemaElement;
 import org.apache.parquet.format.Util;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.schema.ColumnOrder;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
@@ -117,7 +118,7 @@ public class ParquetMetadata
         List<SchemaElement> schema = parquetMetadata.getSchema();
         validateParquet(!schema.isEmpty(), dataSourceId, "Schema is empty");
 
-        MessageType messageType = readParquetSchema(schema);
+        MessageType messageType = readParquetSchema(schema, parquetMetadata.getColumn_orders());
         List<BlockMetadata> blocks = new ArrayList<>();
         List<RowGroup> rowGroups = parquetMetadata.getRow_groups();
 
@@ -230,23 +231,23 @@ public class ParquetMetadata
         return column.getStartingPos();
     }
 
-    private static MessageType readParquetSchema(List<SchemaElement> schema)
+    private static MessageType readParquetSchema(List<SchemaElement> schema, List<org.apache.parquet.format.ColumnOrder> columnOrders)
     {
         Iterator<SchemaElement> schemaIterator = schema.iterator();
         SchemaElement rootSchema = schemaIterator.next();
         Types.MessageTypeBuilder builder = Types.buildMessage();
-        readTypeSchema(builder, schemaIterator, rootSchema.getNum_children());
+        readTypeSchema(builder, schemaIterator, rootSchema.getNum_children(), columnOrders == null ? null : columnOrders.iterator());
         return builder.named(rootSchema.name);
     }
 
-    private static void readTypeSchema(Types.GroupBuilder<?> builder, Iterator<SchemaElement> schemaIterator, int typeCount)
+    private static void readTypeSchema(Types.GroupBuilder<?> builder, Iterator<SchemaElement> schemaIterator, int typeCount, Iterator<org.apache.parquet.format.ColumnOrder> columnOrders)
     {
         for (int i = 0; i < typeCount; i++) {
             SchemaElement element = schemaIterator.next();
             Types.Builder<?, ?> typeBuilder;
             if (element.type == null) {
                 typeBuilder = builder.group(Type.Repetition.valueOf(element.repetition_type.name()));
-                readTypeSchema((Types.GroupBuilder<?>) typeBuilder, schemaIterator, element.num_children);
+                readTypeSchema((Types.GroupBuilder<?>) typeBuilder, schemaIterator, element.num_children, columnOrders);
             }
             else {
                 Types.PrimitiveBuilder<?> primitiveBuilder = builder.primitive(getPrimitive(element.type), Type.Repetition.valueOf(element.repetition_type.name()));
@@ -258,6 +259,11 @@ public class ParquetMetadata
                 }
                 if (element.isSetScale()) {
                     primitiveBuilder.scale(element.scale);
+                }
+                // FileMetaData.column_orders has one entry per leaf column, in schema order.
+                // A reader must ignore min/max statistics of a column whose order it does not know.
+                if (columnOrders != null && columnOrders.hasNext() && isUnknownColumnOrder(columnOrders.next())) {
+                    primitiveBuilder.columnOrder(ColumnOrder.undefined());
                 }
                 typeBuilder = primitiveBuilder;
             }
@@ -345,8 +351,14 @@ public class ParquetMetadata
         Iterator<SchemaElement> schemaIterator = schema.iterator();
         SchemaElement rootSchema = schemaIterator.next();
         Types.MessageTypeBuilder builder = Types.buildMessage();
-        readTypeSchema(builder, schemaIterator, rootSchema.getNum_children());
+        List<org.apache.parquet.format.ColumnOrder> columnOrders = parquetMetadata.getColumn_orders();
+        readTypeSchema(builder, schemaIterator, rootSchema.getNum_children(), columnOrders == null ? null : columnOrders.iterator());
         return builder.named(rootSchema.name);
+    }
+
+    private static boolean isUnknownColumnOrder(org.apache.parquet.format.ColumnOrder columnOrder)
+    {
+        return !columnOrder.isSetTYPE_ORDER() && !columnOrder.isSetIEEE_754_TOTAL_ORDER();
     }
 
     private static Map<String, String> keyValueMetaData(FileMetaData parquetMetadata)
