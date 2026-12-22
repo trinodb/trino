@@ -74,6 +74,7 @@ import io.trino.sql.ir.optimizer.rule.SimplifyRedundantCast;
 import io.trino.sql.ir.optimizer.rule.SimplifyRedundantTryCast;
 import io.trino.sql.ir.optimizer.rule.SimplifyStackedArithmeticNegation;
 import io.trino.sql.ir.optimizer.rule.SimplifyStackedNot;
+import io.trino.sql.ir.optimizer.rule.SpecializeCaseToMatch;
 import io.trino.sql.ir.optimizer.rule.SpecializeCastWithJsonParse;
 import io.trino.sql.ir.optimizer.rule.SpecializeTransformWithJsonParse;
 import io.trino.sql.ir.optimizer.rule.UnwrapMatchingCastsInComparison;
@@ -141,6 +142,9 @@ public class IrExpressionOptimizer
                 new DistributeComparisonOverCase(context),
                 new SimplifyRedundantCase(context),
                 new ExtractCommonConjunctFromCase(context),
+                // Run after SimplifyRedundantCase and ExtractCommonConjunctFromCase so boolean
+                // simplifications and common conjunct extraction see the searched Case first.
+                new SpecializeCaseToMatch(context),
                 new SpecializeCastWithJsonParse(context),
                 new SpecializeTransformWithJsonParse(context)));
     }

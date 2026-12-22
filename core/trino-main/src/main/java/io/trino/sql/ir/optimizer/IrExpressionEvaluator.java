@@ -48,6 +48,7 @@ import io.trino.sql.planner.Symbol;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -61,7 +62,6 @@ import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static java.lang.invoke.MethodType.methodType;
 import static java.util.Collections.singletonList;
-import static java.util.stream.Collectors.toList;
 
 public class IrExpressionEvaluator
 {
@@ -300,9 +300,17 @@ public class IrExpressionEvaluator
 
     private Object evaluateInternal(Call call, Session session, Map<String, Object> bindings)
     {
-        return functionInvoker.invoke(call.function(), session.toConnectorSession(), call.arguments().stream()
-                .map(argument -> evaluate(argument, session, bindings))
-                .collect(toList()));
+        ResolvedFunction function = call.function();
+        List<Expression> arguments = call.arguments();
+        List<Object> values = new ArrayList<>(arguments.size());
+        for (int i = 0; i < arguments.size(); i++) {
+            Object value = evaluate(arguments.get(i), session, bindings);
+            if (value == null && !function.functionNullability().isArgumentNullable(i)) {
+                return null;
+            }
+            values.add(value);
+        }
+        return functionInvoker.invoke(function, session.toConnectorSession(), values);
     }
 
     private MethodHandle makeLambdaInvoker(Session session, Lambda lambda)
