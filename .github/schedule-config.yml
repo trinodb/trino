@@ -57,10 +57,14 @@
 - { modules: plugin/trino-hive, profile: test-parquet }
 - { modules: plugin/trino-hudi }
 - { modules: plugin/trino-iceberg, profile: test-core }
-- { modules: plugin/trino-iceberg, profile: test-parquet }
-- { modules: plugin/trino-iceberg, profile: test-catalog }
-- { modules: plugin/trino-iceberg, profile: test-avro }
-- { modules: plugin/trino-iceberg, profile: test-orc }
+- { modules: plugin/trino-iceberg, profile: test-v2-parquet }
+- { modules: plugin/trino-iceberg, profile: test-v3-parquet }
+- { modules: plugin/trino-iceberg, profile: test-catalog-rest }
+- { modules: plugin/trino-iceberg, profile: test-catalog-metastore }
+- { modules: plugin/trino-iceberg, profile: test-v2-avro }
+- { modules: plugin/trino-iceberg, profile: test-v3-avro }
+- { modules: plugin/trino-iceberg, profile: test-v2-orc }
+- { modules: plugin/trino-iceberg, profile: test-v3-orc }
 - { modules: plugin/trino-iceberg, profile: cloud-tests }
 - { modules: plugin/trino-iceberg, profile: floci }
 - { modules: plugin/trino-iceberg, profile: fte-tests }
