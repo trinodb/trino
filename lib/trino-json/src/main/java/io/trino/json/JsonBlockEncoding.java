@@ -50,8 +50,9 @@ public final class JsonBlockEncoding
 
         int rawOffset = jsonBlock.getArrayOffset();
         long[] validity = jsonBlock.getRawValueIsValid();
-        sliceOutput.writeBoolean(validity != null);
-        if (validity != null) {
+        boolean hasNull = Bitmap.hasUnsetBit(validity, rawOffset, positionCount);
+        sliceOutput.writeBoolean(hasNull);
+        if (hasNull) {
             for (int position = 0; position < positionCount; position += Long.SIZE) {
                 sliceOutput.writeLong(Bitmap.getBits(validity, rawOffset, position, Math.min(Long.SIZE, positionCount - position)));
             }

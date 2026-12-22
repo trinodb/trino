@@ -72,7 +72,7 @@ public class ShortArrayBlockEncoding
         long[] valueIsValid = shortArrayBlock.getRawValueIsValid();
         short[] rawValues = shortArrayBlock.getRawValues();
 
-        encodeValidityAsLongs(sliceOutput, valueIsValid, rawOffset, positionCount);
+        valueIsValid = encodeValidityAsLongs(sliceOutput, valueIsValid, rawOffset, positionCount);
 
         if (valueIsValid == null) {
             sliceOutput.writeShorts(rawValues, rawOffset, positionCount);
