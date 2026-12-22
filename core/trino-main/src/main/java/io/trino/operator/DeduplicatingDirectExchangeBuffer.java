@@ -51,6 +51,7 @@ import io.trino.spi.exchange.ExchangeSourceOutputSelector;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -501,12 +502,15 @@ public class DeduplicatingDirectExchangeBuffer
                 return;
             }
 
-            long pagesRetainedSizeInBytes = getRetainedSizeInBytes(pages);
-            if (exchangeSink == null && pageBufferRetainedSizeInBytes + pagesRetainedSizeInBytes <= pageBufferCapacityInBytes) {
-                pageBuffer.putAll(taskId, pages);
-                pageBufferRetainedSizeInBytes += pagesRetainedSizeInBytes;
-                bufferedPageCount += pages.size();
-                return;
+            if (exchangeSink == null) {
+                List<Slice> compactedPages = compactPages(pages);
+                long pagesRetainedSizeInBytes = getRetainedSizeInBytes(compactedPages);
+                if (pageBufferRetainedSizeInBytes + pagesRetainedSizeInBytes <= pageBufferCapacityInBytes) {
+                    pageBuffer.putAll(taskId, compactedPages);
+                    pageBufferRetainedSizeInBytes += pagesRetainedSizeInBytes;
+                    bufferedPageCount += compactedPages.size();
+                    return;
+                }
             }
 
             if (exchangeSink == null) {
@@ -547,6 +551,23 @@ public class DeduplicatingDirectExchangeBuffer
 
             writeToSink(taskId, pages);
             bufferedPageCount += pages.size();
+        }
+
+        private static List<Slice> compactPages(List<Slice> pages)
+        {
+            // Local exchange slices can retain an oversized serializer backing array, whereas HTTP
+            // slices have exact-size arrays. Copy non-exact slices so in-memory capacity checks match HTTP.
+            List<Slice> compacted = null;
+            for (int i = 0; i < pages.size(); i++) {
+                Slice page = pages.get(i);
+                if (page.byteArray().length > page.length()) {
+                    if (compacted == null) {
+                        compacted = new ArrayList<>(pages);
+                    }
+                    compacted.set(i, page.copy());
+                }
+            }
+            return compacted != null ? compacted : pages;
         }
 
         private static long getRetainedSizeInBytes(List<Slice> pages)

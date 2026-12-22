@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import io.airlift.configuration.Config;
+import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.DefunctConfig;
 import io.airlift.http.client.HttpClientConfig;
 import io.airlift.units.DataSize;
@@ -38,6 +39,7 @@ public class DirectExchangeClientConfig
     private int pageBufferClientMaxCallbackThreads = 25;
     private boolean acknowledgePages = true;
     private DataSize deduplicationBufferSize = DataSize.of(32, Unit.MEGABYTE);
+    private boolean localBypassEnabled = true;
 
     @NotNull
     public DataSize getMaxBufferSize()
@@ -141,6 +143,19 @@ public class DirectExchangeClientConfig
     public DirectExchangeClientConfig setDeduplicationBufferSize(DataSize deduplicationBufferSize)
     {
         this.deduplicationBufferSize = deduplicationBufferSize;
+        return this;
+    }
+
+    public boolean isLocalBypassEnabled()
+    {
+        return localBypassEnabled;
+    }
+
+    @Config("exchange.local-bypass-enabled")
+    @ConfigDescription("Bypass HTTP transport for pipelined exchanges between tasks on the same node")
+    public DirectExchangeClientConfig setLocalBypassEnabled(boolean localBypassEnabled)
+    {
+        this.localBypassEnabled = localBypassEnabled;
         return this;
     }
 }

@@ -50,7 +50,6 @@ import jakarta.annotation.Nullable;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
-import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.URI;
@@ -106,28 +105,9 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 
 @ThreadSafe
 public final class HttpPageBufferClient
-        implements Closeable
+        implements PageBufferClient
 {
     private static final Logger log = Logger.get(HttpPageBufferClient.class);
-
-    /**
-     * For each request, the addPage method will be called zero or more times,
-     * followed by either requestComplete or clientFinished (if buffer complete).  If the client is
-     * closed, requestComplete or bufferFinished may never be called.
-     * <p>
-     * <b>NOTE:</b> Implementations of this interface are not allowed to perform
-     * blocking operations.
-     */
-    public interface ClientCallback
-    {
-        boolean addPages(HttpPageBufferClient client, List<Slice> pages);
-
-        void requestComplete(HttpPageBufferClient client);
-
-        void clientFinished(HttpPageBufferClient client);
-
-        void clientFailed(HttpPageBufferClient client, Throwable cause);
-    }
 
     private final String selfAddress;
     private final HttpClient httpClient;
@@ -241,6 +221,7 @@ public final class HttpPageBufferClient
         this.ticker = ticker;
     }
 
+    @Override
     public synchronized PageBufferClientStatus getStatus()
     {
         String state;
@@ -282,11 +263,13 @@ public final class HttpPageBufferClient
                 httpRequestState);
     }
 
+    @Override
     public TaskId getRemoteTaskId()
     {
         return remoteTaskId;
     }
 
+    @Override
     public long getAverageRequestSizeInBytes()
     {
         return averageRequestSizeInBytes;
@@ -322,6 +305,7 @@ public final class HttpPageBufferClient
         destroyTaskResults();
     }
 
+    @Override
     public synchronized void scheduleRequest()
     {
         if (closed || (future != null) || scheduled) {

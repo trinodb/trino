@@ -52,7 +52,13 @@ public interface FailureInjector
     {
         TASK_MANAGEMENT_REQUEST_FAILURE,
         TASK_MANAGEMENT_REQUEST_TIMEOUT,
+        /**
+         * Injected in {@code TaskResource}; same-node producers bypass HTTP unless {@code exchange.local-bypass-enabled=false}.
+         */
         TASK_GET_RESULTS_REQUEST_FAILURE,
+        /**
+         * Injected in {@code TaskResource}; same-node producers bypass HTTP unless {@code exchange.local-bypass-enabled=false}.
+         */
         TASK_GET_RESULTS_REQUEST_TIMEOUT,
         TASK_FAILURE,
     }

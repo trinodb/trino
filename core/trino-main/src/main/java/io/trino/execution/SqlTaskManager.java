@@ -606,12 +606,12 @@ public class SqlTaskManager
      * NOTE: this design assumes that only tasks and buffers that will
      * eventually exist are queried.
      */
-    public TaskInfo destroyTaskResults(TaskId taskId, PipelinedOutputBuffers.OutputBufferId bufferId)
+    public void destroyTaskResults(TaskId taskId, PipelinedOutputBuffers.OutputBufferId bufferId)
     {
         requireNonNull(taskId, "taskId is null");
         requireNonNull(bufferId, "bufferId is null");
 
-        return tasks.getUnchecked(taskId).destroyTaskResults(bufferId);
+        tasks.getUnchecked(taskId).destroyTaskResults(bufferId);
     }
 
     /**
