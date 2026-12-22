@@ -34,6 +34,11 @@ public final class Positions
         this.size = size;
     }
 
+    static Positions empty()
+    {
+        return EMPTY;
+    }
+
     static Positions range(int size)
     {
         return new Positions(false, EMPTY_POSITIONS, size);
@@ -59,6 +64,18 @@ public final class Positions
         return positions;
     }
 
+    int position(int index)
+    {
+        if (isList) {
+            return positions[index];
+        }
+        return index;
+    }
+
+    /**
+     * Tests the positions in ascending order, so a predicate may rely on seeing them in that order. A list of
+     * positions is filtered in place.
+     */
     Positions filter(IntPredicate shouldRetain)
     {
         if (isList) {

@@ -15,10 +15,18 @@ package io.trino.plugin.iceberg.delete;
 
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.spi.Page;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.connector.SourcePage;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -275,6 +283,64 @@ class TestDeletionVector
     }
 
     @Test
+    void testPageFilter()
+    {
+        long key1 = 1L << 32;
+
+        // no deleted row on the page, so its positions pass through untouched
+        Positions positions = Positions.range(8192);
+        assertThat(deletionVector(LongStream.of(100_000)).createPageFilter(0).filterPositions(page(range(0, 8192)), positions)).isSameAs(positions);
+        // every row on the page deleted
+        assertPageFilter(deletionVector(LongStream.range(0, 8192)), range(0, 8192));
+        // only the last row on the page deleted
+        assertPageFilter(deletionVector(LongStream.of(8191)), range(0, 8192));
+        // every row on the page deleted except the last
+        assertPageFilter(deletionVector(LongStream.range(0, 8191)), range(0, 8192));
+        // a few rows deleted
+        assertPageFilter(deletionVector(LongStream.of(3, 700, 8191, 9000)), range(0, 8192));
+        // many rows deleted, too many and too scattered for anything but a dense bitmap
+        assertPageFilter(deletionVector(LongStream.range(0, 30_000).filter(position -> position % 3 == 0)), range(8192, 16_384));
+        // a run of deleted rows that crosses from one page to the next, and from one bitmap container to the next
+        assertPageFilter(deletionVector(LongStream.range(65_000, 66_000)), range(57_344, 65_536), range(65_536, 73_728));
+        // gapped file positions, with deletes on rows of the page and on rows skipped between them
+        assertPageFilter(deletionVector(LongStream.of(1, 3, 4, 101, 102, 16_382)), range(0, 16_384, 2));
+        // gapped file positions, with deletes only on rows skipped between them
+        assertPageFilter(deletionVector(LongStream.of(1, 3, 101, 16_381)), range(0, 16_384, 2));
+        // file positions out of order
+        assertPageFilter(deletionVector(LongStream.of(0, 5, 6, 99)), new long[] {7, 5, 99, 0, 3, 100, 6});
+        // a page with positions selected by an earlier filter
+        assertPageFilter(deletionVector(LongStream.of(6, 50, 99)), range(0, 100), new int[] {0, 1, 5, 7, 50, 99});
+        // file positions that cross from one key to the next, deleted on both sides of the boundary
+        assertPageFilter(deletionVector(LongStream.of(key1 - 50, key1 + 50, (3L << 32) + 5)), range(key1 - 100, key1 + 100));
+        // file positions that cross from one key to the next, every row deleted
+        assertPageFilter(deletionVector(LongStream.range(key1 - 100, key1 + 100)), range(key1 - 100, key1 + 100));
+        // file positions that cross from one key to the next, deletes only after the crossing
+        assertPageFilter(deletionVector(LongStream.of(key1 + 50)), range(key1 - 100, key1 + 100));
+        // file positions that cross from one key to the next, every row before the crossing deleted and one after it
+        assertPageFilter(deletionVector(LongStream.concat(LongStream.range(key1 - 100, key1), LongStream.of(key1 + 50))), range(key1 - 100, key1 + 100));
+        // file positions that cross from one key to the next, deletes only outside the page, in keys 0 and 2
+        assertPageFilter(deletionVector(LongStream.of(5, (2L << 32) + 5)), range(key1 - 100, key1 + 100));
+        // file positions that cross past the last key of the vector, deletes only before the page
+        assertPageFilter(deletionVector(LongStream.of(5)), range(key1 - 100, key1 + 100));
+        // file positions that cross past the last key of the vector, every row before the crossing deleted
+        assertPageFilter(deletionVector(LongStream.range(key1 - 100, key1)), range(key1 - 100, key1 + 100));
+        // the largest file position, past the last deleted row
+        assertPageFilter(deletionVector(LongStream.of(0)), new long[] {0, 1, Long.MAX_VALUE});
+    }
+
+    @Test
+    void testPageFilterBlockLayouts()
+    {
+        DeletionVector deletionVector = deletionVector(LongStream.of(3, 100, 105));
+        Block filePositions = new LongArrayBlock(110, Optional.empty(), range(0, 110));
+
+        // a region that starts past the first value of its array
+        assertThat(retainedPositions(deletionVector, filePositions.getRegion(100, 10))).containsExactly(1, 2, 3, 4, 6, 7, 8, 9);
+        // a dictionary block
+        assertThat(retainedPositions(deletionVector, DictionaryBlock.create(4, filePositions, new int[] {100, 101, 105, 106}))).containsExactly(1, 3);
+    }
+
+    @Test
     void testRetainedSizeInBytes()
     {
         assertThat(DeletionVector.builder().add(1).build().orElseThrow().retainedSizeInBytes()).isEqualTo(64);
@@ -305,5 +371,68 @@ class TestDeletionVector
         assertThat(merged.isRowDeleted(2)).isTrue();
         assertThat(merged.isRowDeleted(3)).isTrue();
         assertThat(merged.isRowDeleted(4)).isTrue();
+    }
+
+    /**
+     * Filters each page with one filter, as a split does, and checks the rows it retains against checking each row.
+     */
+    private static void assertPageFilter(DeletionVector deletionVector, long[]... pages)
+    {
+        PageFilter pageFilter = deletionVector.createPageFilter(0);
+        for (long[] filePositions : pages) {
+            assertPageFilter(deletionVector, pageFilter, filePositions, Positions.range(filePositions.length));
+        }
+    }
+
+    private static void assertPageFilter(DeletionVector deletionVector, long[] filePositions, int[] selectedPositions)
+    {
+        assertPageFilter(deletionVector, deletionVector.createPageFilter(0), filePositions, Positions.list(selectedPositions.clone(), selectedPositions.length));
+    }
+
+    private static void assertPageFilter(DeletionVector deletionVector, PageFilter pageFilter, long[] filePositions, Positions positions)
+    {
+        List<Integer> expected = IntStream.range(0, positions.size())
+                .map(positions::position)
+                .filter(position -> !deletionVector.isRowDeleted(filePositions[position]))
+                .boxed()
+                .toList();
+
+        Positions retained = pageFilter.filterPositions(page(filePositions), positions);
+        assertThat(IntStream.range(0, retained.size()).map(retained::position).boxed().toList()).isEqualTo(expected);
+    }
+
+    /**
+     * Builds the vector deserialized from its serialized form, as a split reads it.
+     */
+    private static DeletionVector deletionVector(LongStream deletedRows)
+    {
+        DeletionVector.Builder builder = DeletionVector.builder();
+        deletedRows.forEach(builder::add);
+        return DeletionVector.builder()
+                .deserialize(builder.build().orElseThrow().serialize())
+                .build()
+                .orElseThrow();
+    }
+
+    private static int[] retainedPositions(DeletionVector deletionVector, Block filePositions)
+    {
+        Positions retained = deletionVector.createPageFilter(0)
+                .filterPositions(SourcePage.create(new Page(filePositions)), Positions.range(filePositions.getPositionCount()));
+        return IntStream.range(0, retained.size()).map(retained::position).toArray();
+    }
+
+    private static SourcePage page(long[] filePositions)
+    {
+        return SourcePage.create(new Page(new LongArrayBlock(filePositions.length, Optional.empty(), filePositions)));
+    }
+
+    private static long[] range(long start, long end)
+    {
+        return range(start, end, 1);
+    }
+
+    private static long[] range(long start, long end, long step)
+    {
+        return LongStream.iterate(start, position -> position < end, position -> position + step).toArray();
     }
 }

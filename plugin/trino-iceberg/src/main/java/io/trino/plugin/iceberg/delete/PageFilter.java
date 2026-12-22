@@ -18,8 +18,6 @@ import io.trino.spi.connector.SourcePage;
 import java.util.List;
 import java.util.Optional;
 
-import static java.util.Objects.requireNonNull;
-
 public interface PageFilter
 {
     Positions filterPositions(SourcePage page, Positions positions);
@@ -52,16 +50,5 @@ public interface PageFilter
             }
             return retained;
         });
-    }
-
-    static PageFilter of(PositionFilter positionFilter)
-    {
-        requireNonNull(positionFilter, "positionFilter is null");
-        return (page, positions) -> positions.filter(position -> positionFilter.test(page, position));
-    }
-
-    interface PositionFilter
-    {
-        boolean test(SourcePage page, int position);
     }
 }
