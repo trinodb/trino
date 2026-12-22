@@ -21,6 +21,7 @@ import io.airlift.units.DataSize;
 import io.trino.execution.buffer.OutputBuffer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.memory.context.AggregatedMemoryContext;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.DriverContext;
 import io.trino.operator.Operator;
 import io.trino.operator.OperatorContext;
@@ -37,6 +38,7 @@ import io.trino.sql.planner.plan.PlanNodeId;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -140,6 +142,8 @@ public class PartitionedOutputOperator
         private final AggregatedMemoryContext memoryContext;
         private final int pagePartitionerPoolSize;
         private final Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer;
+        private final PeakTrackingMemoryContext pagePartitionersMemoryContext;
+        private final Supplier<PartitionedOutputInfo> infoSupplier;
         private final PagePartitionerPool pagePartitionerPool;
 
         public PartitionedOutputOperatorFactory(
@@ -178,6 +182,8 @@ public class PartitionedOutputOperator
             this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
             this.pagePartitionerPoolSize = pagePartitionerPoolSize;
             this.skewedPartitionRebalancer = requireNonNull(skewedPartitionRebalancer, "skewedPartitionRebalancer is null");
+            this.pagePartitionersMemoryContext = new PeakTrackingMemoryContext(memoryContext);
+            this.infoSupplier = createInfoSupplier(outputBuffer, pagePartitionersMemoryContext);
             this.pagePartitionerPool = new PagePartitionerPool(
                     pagePartitionerPoolSize,
                     () -> {
@@ -201,7 +207,7 @@ public class PartitionedOutputOperator
                                 maxMemory,
                                 positionsAppenderFactory,
                                 exchangeEncryptionKey,
-                                memoryContext,
+                                pagePartitionersMemoryContext,
                                 partitionProcessRleAndDictionaryBlocks);
                     });
         }
@@ -210,6 +216,8 @@ public class PartitionedOutputOperator
         public Operator createOperator(DriverContext driverContext)
         {
             OperatorContext operatorContext = driverContext.addOperatorContext(operatorId, planNodeId, PartitionedOutputOperator.class.getSimpleName());
+            // all instances of this operator in the pipeline share the output buffer and the page partitioners, so their info is reported once for the pipeline
+            operatorContext.setPipelineOperatorInfoSupplier(infoSupplier);
             return new PartitionedOutputOperator(
                     operatorContext,
                     pagePreprocessor,
@@ -271,7 +279,6 @@ public class PartitionedOutputOperator
         this.outputBuffer = requireNonNull(outputBuffer, "outputBuffer is null");
         this.pagePartitioner = requireNonNull(pagePartitionerPool.poll(), "pagePartitioner is null");
         this.skewedPartitionRebalancer = requireNonNull(skewedPartitionRebalancer, "skewedPartitionRebalancer is null");
-        operatorContext.setInfoSupplier(new PartitionedOutputInfoSupplier(outputBuffer));
     }
 
     @Override
@@ -359,34 +366,32 @@ public class PartitionedOutputOperator
         return null;
     }
 
-    public static class PartitionedOutputInfoSupplier
-            implements Supplier<PartitionedOutputInfo>
+    private static Supplier<PartitionedOutputInfo> createInfoSupplier(OutputBuffer outputBuffer, PeakTrackingMemoryContext pagePartitionersMemoryContext)
     {
-        private final OutputBuffer outputBuffer;
-
-        PartitionedOutputInfoSupplier(OutputBuffer outputBuffer)
-        {
-            this.outputBuffer = requireNonNull(outputBuffer, "outputBuffer is null");
-        }
-
-        @Override
-        public PartitionedOutputInfo get()
-        {
-            // note that outputBuffer.getPeakMemoryUsage() will produce peak across many operators
-            // this is suboptimal but hard to fix properly
-            return new PartitionedOutputInfo(outputBuffer.getPeakMemoryUsage());
-        }
+        return () -> {
+            // an allocation raises the current memory before the peak, so the peak is reported as at least the current memory read before it
+            long pagePartitionersMemoryUsage = pagePartitionersMemoryContext.getBytes();
+            long pagePartitionersPeakMemoryUsage = Math.max(pagePartitionersMemoryContext.getPeakBytes(), pagePartitionersMemoryUsage);
+            return new PartitionedOutputInfo(outputBuffer.getPeakMemoryUsage(), pagePartitionersMemoryUsage, pagePartitionersPeakMemoryUsage);
+        };
     }
 
     public static class PartitionedOutputInfo
             implements Mergeable<PartitionedOutputInfo>, OperatorInfo
     {
         private final long outputBufferPeakMemoryUsage;
+        private final long pagePartitionersMemoryUsage;
+        private final long pagePartitionersPeakMemoryUsage;
 
         @JsonCreator
-        public PartitionedOutputInfo(@JsonProperty("outputBufferPeakMemoryUsage") long outputBufferPeakMemoryUsage)
+        public PartitionedOutputInfo(
+                @JsonProperty("outputBufferPeakMemoryUsage") long outputBufferPeakMemoryUsage,
+                @JsonProperty("pagePartitionersMemoryUsage") long pagePartitionersMemoryUsage,
+                @JsonProperty("pagePartitionersPeakMemoryUsage") long pagePartitionersPeakMemoryUsage)
         {
             this.outputBufferPeakMemoryUsage = outputBufferPeakMemoryUsage;
+            this.pagePartitionersMemoryUsage = pagePartitionersMemoryUsage;
+            this.pagePartitionersPeakMemoryUsage = pagePartitionersPeakMemoryUsage;
         }
 
         @JsonProperty
@@ -395,10 +400,30 @@ public class PartitionedOutputOperator
             return outputBufferPeakMemoryUsage;
         }
 
+        /**
+         * Memory in bytes of the page partitioners of the pipeline, in use or pooled. The task is charged for this memory, not the operators.
+         */
+        @JsonProperty
+        public long getPagePartitionersMemoryUsage()
+        {
+            return pagePartitionersMemoryUsage;
+        }
+
+        @JsonProperty
+        public long getPagePartitionersPeakMemoryUsage()
+        {
+            return pagePartitionersPeakMemoryUsage;
+        }
+
         @Override
         public PartitionedOutputInfo mergeWith(PartitionedOutputInfo other)
         {
-            return new PartitionedOutputInfo(Math.max(outputBufferPeakMemoryUsage, other.outputBufferPeakMemoryUsage));
+            // each task has its own output buffer and page partitioners: the current memory adds up because the tasks' partitioners
+            // are in use at the same time, but only the largest peak is known to have been reached
+            return new PartitionedOutputInfo(
+                    Math.max(outputBufferPeakMemoryUsage, other.outputBufferPeakMemoryUsage),
+                    pagePartitionersMemoryUsage + other.pagePartitionersMemoryUsage,
+                    Math.max(pagePartitionersPeakMemoryUsage, other.pagePartitionersPeakMemoryUsage));
         }
 
         @Override
@@ -412,7 +437,119 @@ public class PartitionedOutputOperator
         {
             return toStringHelper(this)
                     .add("outputBufferPeakMemoryUsage", outputBufferPeakMemoryUsage)
+                    .add("pagePartitionersMemoryUsage", pagePartitionersMemoryUsage)
+                    .add("pagePartitionersPeakMemoryUsage", pagePartitionersPeakMemoryUsage)
                     .toString();
+        }
+    }
+
+    /**
+     * Tracks the current and peak memory of the page partitioners of one pool. The peak rises when an allocation takes
+     * the memory above it, without a lock, since the partitioners allocate on every page.
+     */
+    private static class PeakTrackingMemoryContext
+            implements AggregatedMemoryContext
+    {
+        private final AggregatedMemoryContext parent;
+        private final AtomicLong totalBytes = new AtomicLong();
+        private final AtomicLong peakTotalBytes = new AtomicLong();
+
+        public PeakTrackingMemoryContext(AggregatedMemoryContext parent)
+        {
+            this.parent = requireNonNull(parent, "parent is null");
+        }
+
+        @Override
+        public AggregatedMemoryContext newAggregatedMemoryContext()
+        {
+            throw new UnsupportedOperationException("Page partitioners allocate only local memory contexts");
+        }
+
+        @Override
+        public LocalMemoryContext newLocalMemoryContext(String allocationTag)
+        {
+            return new PeakTrackingLocalMemoryContext(parent.newLocalMemoryContext(allocationTag));
+        }
+
+        @Override
+        public long getBytes()
+        {
+            return totalBytes.get();
+        }
+
+        public long getPeakBytes()
+        {
+            return peakTotalBytes.get();
+        }
+
+        @Override
+        public void close()
+        {
+            throw new UnsupportedOperationException("Page partitioners close only their local memory contexts");
+        }
+
+        private void recordChange(long delta)
+        {
+            if (delta == 0) {
+                return;
+            }
+            long total = totalBytes.addAndGet(delta);
+            if (delta > 0 && total > peakTotalBytes.get()) {
+                peakTotalBytes.accumulateAndGet(total, Math::max);
+            }
+        }
+
+        // each page partitioner owns its context, and the pool lends the partitioner to one driver at a time
+        private class PeakTrackingLocalMemoryContext
+                implements LocalMemoryContext
+        {
+            private final LocalMemoryContext delegate;
+            private long bytes;
+
+            public PeakTrackingLocalMemoryContext(LocalMemoryContext delegate)
+            {
+                this.delegate = requireNonNull(delegate, "delegate is null");
+            }
+
+            @Override
+            public long getBytes()
+            {
+                return bytes;
+            }
+
+            @Override
+            public ListenableFuture<Void> setBytes(long bytes)
+            {
+                ListenableFuture<Void> blocked = delegate.setBytes(bytes);
+                recordChange(bytes - this.bytes);
+                this.bytes = bytes;
+                return blocked;
+            }
+
+            @Override
+            public ListenableFuture<Void> addBytes(long delta)
+            {
+                return setBytes(bytes + delta);
+            }
+
+            @Override
+            public boolean trySetBytes(long bytes)
+            {
+                if (!delegate.trySetBytes(bytes)) {
+                    return false;
+                }
+                recordChange(bytes - this.bytes);
+                this.bytes = bytes;
+                return true;
+            }
+
+            @Override
+            public void close()
+            {
+                delegate.close();
+                recordChange(-bytes);
+                bytes = 0;
+            }
         }
     }
 }
