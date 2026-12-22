@@ -108,6 +108,8 @@ public class FileSingleStreamSpiller
         // This means we start accounting for the memory before the spiller thread allocates it, and we release the memory reservation
         // before/after the spiller thread allocates that memory -- -- whether before or after depends on whether writePages() is in the
         // middle of execution when close() is called (note that this applies to both readPages() and writePages() methods).
+        // getSpilledPages() adds the deserializer buffers to this reservation as it reads, on the driver thread,
+        // so the race does not apply to them.
         this.memoryContext.setBytes((long) SpillFile.BUFFER_SIZE * spillPaths.size());
         this.fileSystemErrorHandler = requireNonNull(fileSystemErrorHandler, "filesystemErrorHandler is null");
         try {
@@ -166,11 +168,13 @@ public class FileSingleStreamSpiller
                 {
                     Iterator<Page> iterator = iterators.get(fileIndex);
                     if (!iterator.hasNext()) {
+                        memoryContext.setBytes((long) SpillFile.BUFFER_SIZE * fileCount);
                         checkAllIteratorsExhausted(iterators);
                         return endOfData();
                     }
 
                     Page page = iterator.next();
+                    memoryContext.setBytes((long) SpillFile.BUFFER_SIZE * fileCount + deserializer.getRetainedSizeInBytes());
                     fileIndex = (fileIndex + 1) % fileCount;
                     return page;
                 }
