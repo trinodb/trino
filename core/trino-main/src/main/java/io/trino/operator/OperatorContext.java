@@ -264,6 +264,16 @@ public class OperatorContext
         getDriverContext().getPipelineContext().setPipelineOperatorMetrics(operatorId, metrics);
     }
 
+    /**
+     * Sets the supplier of the info of state shared by all instances of this operator in the pipeline. Only the first
+     * supplier registered for the operator in the pipeline is kept, and the info it supplies replaces the info merged
+     * from the drivers.
+     */
+    public void setPipelineOperatorInfoSupplier(Supplier<? extends OperatorInfo> infoSupplier)
+    {
+        driverContext.getPipelineContext().setPipelineOperatorInfoSupplier(operatorId, infoSupplier);
+    }
+
     public void recordWriterInputDataSize(long sizeInBytes)
     {
         writerInputDataSize.getAndAdd(sizeInBytes);

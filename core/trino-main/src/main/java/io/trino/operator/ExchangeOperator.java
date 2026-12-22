@@ -104,7 +104,7 @@ public class ExchangeOperator
                 // Postponing this decision until scheduling allows to dynamically change the exchange type as part of an adaptive query re-planning.
                 // LazyExchangeDataSource allows to choose an exchange source implementation based on the information received from a split.
                 TaskId taskId = taskContext.getTaskId();
-                exchangeDataSource = new LazyExchangeDataSource(
+                ExchangeDataSource dataSource = new LazyExchangeDataSource(
                         taskId.queryId(),
                         new ExchangeId(format("direct-exchange-%s-%s", taskId.stageId().id(), sourceId)),
                         taskContext.getSession().getQuerySpan(),
@@ -114,6 +114,9 @@ public class ExchangeOperator
                         retryPolicy,
                         exchangeManagerRegistry,
                         () -> taskContext.remoteSourceAbandoned(sourceId));
+                // all instances of this operator in the pipeline share the data source, so its info is reported once for the pipeline
+                operatorContext.setPipelineOperatorInfoSupplier(dataSource::getInfo);
+                exchangeDataSource = dataSource;
             }
             int operatorInstanceId = nextOperatorInstanceId;
             nextOperatorInstanceId++;
@@ -174,8 +177,6 @@ public class ExchangeOperator
         this.noMoreSplitsTracker = requireNonNull(noMoreSplitsTracker, "noMoreSplitsTracker is null");
         this.operatorInstanceId = operatorInstanceId;
         this.deserializerMemoryContext = operatorContext.newLocalUserMemoryContext(ExchangeOperator.class.getSimpleName());
-
-        operatorContext.setInfoSupplier(exchangeDataSource::getInfo);
     }
 
     @Override

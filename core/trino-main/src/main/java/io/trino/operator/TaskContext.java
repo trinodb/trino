@@ -254,6 +254,10 @@ public class TaskContext
             endNanos.compareAndSet(0, nanoTimeNow);
             endFullGcCount.compareAndSet(-1, majorGcCount);
             endFullGcTimeNanos.compareAndSet(-1, majorGcTime);
+
+            for (PipelineContext pipelineContext : pipelineContexts) {
+                pipelineContext.freezePipelineOperatorSuppliers();
+            }
         }
     }
 

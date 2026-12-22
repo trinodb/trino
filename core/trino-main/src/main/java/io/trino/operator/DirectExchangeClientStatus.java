@@ -35,7 +35,6 @@ public class DirectExchangeClientStatus
     private final int spilledPages;
     private final long spilledBytes;
     private final boolean noMoreLocations;
-    private final List<PageBufferClientStatus> pageBufferClientStatuses;
     private final TDigestHistogram requestDuration;
 
     @JsonCreator
@@ -48,7 +47,6 @@ public class DirectExchangeClientStatus
             @JsonProperty("spilledPages") int spilledPages,
             @JsonProperty("spilledBytes") long spilledBytes,
             @JsonProperty("noMoreLocations") boolean noMoreLocations,
-            @JsonProperty("pageBufferClientStatuses") List<PageBufferClientStatus> pageBufferClientStatuses,
             @JsonProperty("requestDuration") TDigestHistogram requestDuration)
     {
         this.bufferedBytes = bufferedBytes;
@@ -59,7 +57,6 @@ public class DirectExchangeClientStatus
         this.spilledPages = spilledPages;
         this.spilledBytes = spilledBytes;
         this.noMoreLocations = noMoreLocations;
-        this.pageBufferClientStatuses = ImmutableList.copyOf(requireNonNull(pageBufferClientStatuses, "pageBufferClientStatuses is null"));
         this.requestDuration = requireNonNull(requestDuration, "requestsDuration is null");
     }
 
@@ -112,12 +109,6 @@ public class DirectExchangeClientStatus
     }
 
     @JsonProperty
-    public List<PageBufferClientStatus> getPageBufferClientStatuses()
-    {
-        return pageBufferClientStatuses;
-    }
-
-    @JsonProperty
     public TDigestHistogram getRequestDuration()
     {
         return requestDuration;
@@ -141,7 +132,6 @@ public class DirectExchangeClientStatus
                 .add("spilledPages", spilledPages)
                 .add("spilledBytes", spilledBytes)
                 .add("noMoreLocations", noMoreLocations)
-                .add("pageBufferClientStatuses", pageBufferClientStatuses)
                 .add("requestDuration", requestDuration)
                 .toString();
     }
@@ -158,7 +148,6 @@ public class DirectExchangeClientStatus
                 spilledPages + other.spilledPages,
                 spilledBytes + other.spilledBytes,
                 noMoreLocations && other.noMoreLocations, // if at least one has some locations, mergee has some too
-                ImmutableList.of(), // pageBufferClientStatuses may be long, so we don't want to combine the lists
                 requestDuration.mergeWith(other.requestDuration)); // this is correct as long as all clients have the same shape of histogram
     }
 
@@ -199,7 +188,6 @@ public class DirectExchangeClientStatus
                 spilledPages,
                 spilledBytes,
                 noMoreLocations,
-                ImmutableList.of(), // pageBufferClientStatuses may be long, so we don't want to combine the lists
                 TDigestHistogram.merge(requestDurations.build()).orElseThrow()); // this is correct as long as all clients have the same shape of histogram
     }
 

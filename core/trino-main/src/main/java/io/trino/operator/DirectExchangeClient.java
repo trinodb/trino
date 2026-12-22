@@ -130,7 +130,22 @@ public class DirectExchangeClient
         this.taskFailureListener = requireNonNull(taskFailureListener, "taskFailureListener is null");
     }
 
-    public DirectExchangeClientStatus getStatus()
+    public synchronized DirectExchangeClientStatus getStatus()
+    {
+        return new DirectExchangeClientStatus(
+                buffer.getRetainedSizeInBytes(),
+                buffer.getMaxRetainedSizeInBytes(),
+                averageBytesPerRequest,
+                successfulRequests,
+                buffer.getBufferedPageCount(),
+                buffer.getSpilledPageCount(),
+                buffer.getSpilledBytes(),
+                noMoreLocations,
+                new TDigestHistogram(TDigest.copyOf(requestDuration)));
+    }
+
+    @VisibleForTesting
+    List<PageBufferClientStatus> getPageBufferClientStatuses()
     {
         // The stats created by this method is only for diagnostics.
         // It does not guarantee a consistent view between different exchange clients.
@@ -139,20 +154,7 @@ public class DirectExchangeClient
         for (HttpPageBufferClient client : allClients.values()) {
             pageBufferClientStatusBuilder.add(client.getStatus());
         }
-        List<PageBufferClientStatus> pageBufferClientStatus = pageBufferClientStatusBuilder.build();
-        synchronized (this) {
-            return new DirectExchangeClientStatus(
-                    buffer.getRetainedSizeInBytes(),
-                    buffer.getMaxRetainedSizeInBytes(),
-                    averageBytesPerRequest,
-                    successfulRequests,
-                    buffer.getBufferedPageCount(),
-                    buffer.getSpilledPageCount(),
-                    buffer.getSpilledBytes(),
-                    noMoreLocations,
-                    pageBufferClientStatus,
-                    new TDigestHistogram(TDigest.copyOf(requestDuration)));
-        }
+        return pageBufferClientStatusBuilder.build();
     }
 
     public synchronized void addLocation(TaskId taskId, URI location, String nodeInstanceId)

@@ -1664,7 +1664,7 @@ public class QueryStateMachine
                 queryStats.getDynamicFiltersStats(),
                 ImmutableMap.of(),
                 ImmutableMap.of(),
-                ImmutableList.of(), // Remove the operator summaries as OperatorInfo (especially DirectExchangeClientStatus) can hold onto a large amount of memory
+                ImmutableList.of(), // Remove the operator summaries as OperatorInfo can hold onto a large amount of memory
                 ImmutableList.of());
     }
 
