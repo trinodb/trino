@@ -83,7 +83,8 @@
 - { modules: plugin/trino-opensearch }
 - { modules: plugin/trino-oracle }
 - { modules: plugin/trino-pinot }
-- { modules: plugin/trino-postgresql }
+- { modules: plugin/trino-postgresql, profile: test-core }
+- { modules: plugin/trino-postgresql, profile: test-connector }
 - { modules: plugin/trino-redshift, profile: cloud-tests }
 - { modules: plugin/trino-redshift, profile: fte-tests }
 - { modules: plugin/trino-resource-group-managers }
