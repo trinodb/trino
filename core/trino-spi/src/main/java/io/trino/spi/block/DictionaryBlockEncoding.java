@@ -78,15 +78,12 @@ public class DictionaryBlockEncoding
     public Optional<Block> replacementBlockForWrite(Block block)
     {
         DictionaryBlock dictionaryBlock = (DictionaryBlock) block;
-        if (!dictionaryBlock.isCompact()) {
-            return Optional.of(dictionaryBlock.compact());
+        // compaction replaces a block with unreferenced entries by a compact one, and a block whose ids are the identity by
+        // its dictionary; it returns the block itself when there is nothing to replace
+        Block compactBlock = dictionaryBlock.compact();
+        if (compactBlock != dictionaryBlock) {
+            return Optional.of(compactBlock);
         }
-
-        if (dictionaryBlock.getUniqueIds() == dictionaryBlock.getPositionCount() && dictionaryBlock.isSequentialIds()) {
-            // ids mapping is identity
-            return Optional.of(dictionaryBlock.getDictionary());
-        }
-
         return Optional.empty();
     }
 }

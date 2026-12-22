@@ -20,6 +20,7 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.DictionaryId;
 import io.trino.spi.block.IntArrayBlock;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.block.VariableWidthBlock;
@@ -206,6 +207,48 @@ public class TestDictionaryBlock
     }
 
     @Test
+    public void testCompactReferencedPrefix()
+    {
+        Slice[] expectedValues = createExpectedValues(5);
+
+        // a region whose ids reference only the first entries of the dictionary, each new entry next in order, keeps its ids
+        DictionaryBlock prefixBlock = (DictionaryBlock) DictionaryBlock.create(6, createSlicesBlock(expectedValues), new int[] {4, 0, 1, 0, 2, 1}).getRegion(1, 5);
+        DictionaryBlock compactBlock = (DictionaryBlock) prefixBlock.compact();
+        assertBlock(compactBlock.getDictionary(), new Slice[] {expectedValues[0], expectedValues[1], expectedValues[2]});
+        assertDictionaryIds(compactBlock, 0, 1, 0, 2, 1);
+    }
+
+    @Test
+    public void testCompactRemapsSkippedEntries()
+    {
+        Slice[] expectedValues = createExpectedValues(5);
+
+        // a region whose ids skip an entry is remapped onto the entries it references
+        DictionaryBlock remappedBlock = (DictionaryBlock) DictionaryBlock.create(6, createSlicesBlock(expectedValues), new int[] {4, 0, 1, 3, 0, 3}).getRegion(1, 5);
+        DictionaryBlock compactBlock = (DictionaryBlock) remappedBlock.compact();
+        assertBlock(compactBlock.getDictionary(), new Slice[] {expectedValues[0], expectedValues[1], expectedValues[3]});
+        assertDictionaryIds(compactBlock, 0, 1, 2, 0, 2);
+
+        // a negative id fails compaction instead of being read as a repeated entry
+        DictionaryBlock negativeIdBlock = (DictionaryBlock) DictionaryBlock.create(2, createSlicesBlock(expectedValues), new int[] {0, -1});
+        assertThatThrownBy(negativeIdBlock::compact).isInstanceOf(ArrayIndexOutOfBoundsException.class);
+    }
+
+    @Test
+    public void testCompactRowDictionary()
+    {
+        Slice[] expectedValues = createExpectedValues(2);
+
+        // compacting a row dictionary copies positions even when the referenced rows are a prefix, so its dictionary encoded
+        // field is flattened and the serialized block does not change
+        Block field = DictionaryBlock.create(3, createSlicesBlock(expectedValues[0], expectedValues[1]), new int[] {1, 0, 1});
+        DictionaryBlock rowsBlock = (DictionaryBlock) DictionaryBlock.create(4, RowBlock.fromFieldBlocks(3, new Block[] {field}), new int[] {0, 1, 1, 0});
+        Block compactField = ((RowBlock) ((DictionaryBlock) rowsBlock.compact()).getDictionary()).getFieldBlock(0);
+        assertThat(compactField).isInstanceOf(VariableWidthBlock.class);
+        assertBlock(compactField, new Slice[] {expectedValues[1], expectedValues[0]});
+    }
+
+    @Test
     public void testCompactAllKeysReferenced()
     {
         Slice[] expectedValues = createExpectedValues(5);
@@ -214,6 +257,15 @@ public class TestDictionaryBlock
 
         // When there is nothing to compact, we return the same block
         assertThat(compactBlock).isSameAs(dictionaryBlock);
+
+        // out of order ids that reference every entry keep the block, also once the first compaction has counted them
+        DictionaryBlock reversedBlock = (DictionaryBlock) DictionaryBlock.create(5, createSlicesBlock(expectedValues), new int[] {4, 3, 2, 1, 0});
+        Slice[] reversedValues = {expectedValues[4], expectedValues[3], expectedValues[2], expectedValues[1], expectedValues[0]};
+        for (int compaction = 0; compaction < 2; compaction++) {
+            compactBlock = reversedBlock.compact();
+            assertThat(compactBlock).isSameAs(reversedBlock);
+            assertBlock(compactBlock, reversedValues);
+        }
     }
 
     @Test
@@ -257,6 +309,11 @@ public class TestDictionaryBlock
 
         assertThat(compactBlock).isInstanceOf(VariableWidthBlock.class);
         assertBlock(compactBlock, new Slice[] {expectedValues[1], expectedValues[3], expectedValues[5], expectedValues[7]});
+
+        // unique ids that reference the first entries of the dictionary in order compact to those entries
+        compactBlock = ((DictionaryBlock) DictionaryBlock.create(3, createSlicesBlock(expectedValues), new int[] {0, 1, 2})).compact();
+        assertThat(compactBlock).isInstanceOf(VariableWidthBlock.class);
+        assertBlock(compactBlock, new Slice[] {expectedValues[0], expectedValues[1], expectedValues[2]});
     }
 
     @Test
