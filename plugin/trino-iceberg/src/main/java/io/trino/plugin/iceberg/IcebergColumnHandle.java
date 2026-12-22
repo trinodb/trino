@@ -155,6 +155,12 @@ public class IcebergColumnHandle
         return id;
     }
 
+    @JsonIgnore
+    public int getBaseColumnId()
+    {
+        return baseColumnIdentity.getId();
+    }
+
     /**
      * For nested columns, this is the unqualified name of the last field in the path
      */

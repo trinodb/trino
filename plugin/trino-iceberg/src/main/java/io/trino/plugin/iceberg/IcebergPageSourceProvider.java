@@ -151,7 +151,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -884,7 +883,7 @@ public class IcebergPageSourceProvider
                 for (Entry<IcebergColumnHandle, Domain> domainEntry : effectivePredicateDomains.entrySet()) {
                     IcebergColumnHandle predicateColumn = domainEntry.getKey();
                     OrcColumn predicateOrcColumn = fileColumnsByIcebergId.get(predicateColumn.getId());
-                    if (predicateOrcColumn != null && column.getBaseColumnIdentity().equals(predicateColumn.getBaseColumnIdentity())) {
+                    if (predicateOrcColumn != null && column.getBaseColumnId() == predicateColumn.getBaseColumnId()) {
                         predicateBuilder.addColumn(predicateOrcColumn.getColumnId(), domainEntry.getValue());
                     }
                 }
@@ -892,7 +891,7 @@ public class IcebergPageSourceProvider
 
             Map<Integer, List<List<Integer>>> projectionsByFieldId = columns.stream()
                     .collect(groupingBy(
-                            column -> column.getBaseColumnIdentity().getId(),
+                            IcebergColumnHandle::getBaseColumnId,
                             mapping(IcebergColumnHandle::getPath, toUnmodifiableList())));
 
             List<IcebergColumnHandle> baseColumns = new ArrayList<>(columns.size());
@@ -955,7 +954,7 @@ public class IcebergPageSourceProvider
                     appendRowNumberColumn = true;
                     transforms.transform(new GetRowPositionFromSource());
                 }
-                else if (!fileColumnsByIcebergId.containsKey(column.getBaseColumnIdentity().getId())) {
+                else if (!fileColumnsByIcebergId.containsKey(column.getBaseColumnId())) {
                     if (column.isRowIdColumn() && fileFirstRowId.isPresent()) {
                         appendRowNumberColumn = true;
                         transforms.transform(new RowIdTransform(fileFirstRowId.orElseThrow(), -1));
@@ -965,7 +964,7 @@ public class IcebergPageSourceProvider
                                 new TrinoException(ICEBERG_BAD_DATA, "Cannot read $last_updated_sequence_number metadata column: Iceberg manifest is missing dataSequenceNumber"))));
                     }
                     else {
-                        Object initialDefault = getInitialDefault(tableSchema, column.getBaseColumnIdentity().getId());
+                        Object initialDefault = getInitialDefault(tableSchema, column.getBaseColumnId());
                         transforms.constantValue(writeNativeValue(column.getType(), initialDefault));
                     }
                 }
@@ -1296,7 +1295,7 @@ public class IcebergPageSourceProvider
                     appendRowNumberColumn = true;
                     transforms.transform(new GetRowPositionFromSource());
                 }
-                else if (!parquetIdToFieldName.containsKey(column.getBaseColumn().getId())) {
+                else if (!parquetIdToFieldName.containsKey(column.getBaseColumnId())) {
                     if (column.isRowIdColumn() && fileFirstRowId.isPresent()) {
                         appendRowNumberColumn = true;
                         transforms.transform(new RowIdTransform(fileFirstRowId.orElseThrow(), -1));
@@ -1306,7 +1305,7 @@ public class IcebergPageSourceProvider
                                 new TrinoException(ICEBERG_BAD_DATA, "Cannot read $last_updated_sequence_number metadata column: Iceberg manifest is missing dataSequenceNumber"))));
                     }
                     else {
-                        Object initialDefault = getInitialDefault(tableSchema, column.getBaseColumn().getId());
+                        Object initialDefault = getInitialDefault(tableSchema, column.getBaseColumnId());
                         transforms.constantValue(writeNativeValue(column.getType(), initialDefault));
                     }
                 }
@@ -1589,7 +1588,7 @@ public class IcebergPageSourceProvider
                     appendRowNumberColumn = true;
                     transforms.transform(new GetRowPositionFromSource());
                 }
-                else if (!fileColumnsByIcebergId.containsKey(column.getBaseColumn().getId())) {
+                else if (!fileColumnsByIcebergId.containsKey(column.getBaseColumnId())) {
                     if (column.isRowIdColumn() && fileFirstRowId.isPresent()) {
                         appendRowNumberColumn = true;
                         transforms.transform(new RowIdTransform(fileFirstRowId.orElseThrow(), -1));
@@ -1599,7 +1598,7 @@ public class IcebergPageSourceProvider
                                 new TrinoException(ICEBERG_BAD_DATA, "Cannot read $last_updated_sequence_number metadata column: Iceberg manifest is missing dataSequenceNumber"))));
                     }
                     else {
-                        Object initialDefault = getInitialDefault(fileSchema, column.getBaseColumn().getId());
+                        Object initialDefault = getInitialDefault(fileSchema, column.getBaseColumnId());
                         transforms.constantValue(writeNativeValue(column.getType(), initialDefault));
                     }
                 }
@@ -1816,7 +1815,7 @@ public class IcebergPageSourceProvider
         ImmutableBiMap.Builder<DereferenceChain, IcebergColumnHandle> dereferenceChainsBuilder = ImmutableBiMap.builder();
 
         for (IcebergColumnHandle column : columns) {
-            DereferenceChain dereferenceChain = new DereferenceChain(column.getBaseColumnIdentity(), column.getPath());
+            DereferenceChain dereferenceChain = new DereferenceChain(column.getBaseColumnId(), column.getPath());
             dereferenceChainsBuilder.put(dereferenceChain, column);
         }
 
@@ -1853,7 +1852,7 @@ public class IcebergPageSourceProvider
 
     private static Optional<org.apache.parquet.schema.Type> getColumnType(IcebergColumnHandle column, Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
     {
-        Optional<org.apache.parquet.schema.Type> baseColumnType = Optional.ofNullable(parquetIdToField.get(column.getBaseColumn().getId()));
+        Optional<org.apache.parquet.schema.Type> baseColumnType = Optional.ofNullable(parquetIdToField.get(column.getBaseColumnId()));
         if (baseColumnType.isEmpty() || column.getPath().isEmpty()) {
             return baseColumnType;
         }
@@ -2062,15 +2061,11 @@ public class IcebergPageSourceProvider
         }
     }
 
-    private static class DereferenceChain
+    private record DereferenceChain(int baseColumnId, List<Integer> path)
     {
-        private final ColumnIdentity baseColumnIdentity;
-        private final List<Integer> path;
-
-        public DereferenceChain(ColumnIdentity baseColumnIdentity, List<Integer> path)
+        private DereferenceChain
         {
-            this.baseColumnIdentity = requireNonNull(baseColumnIdentity, "baseColumnIdentity is null");
-            this.path = ImmutableList.copyOf(requireNonNull(path, "path is null"));
+            path = ImmutableList.copyOf(requireNonNull(path, "path is null"));
         }
 
         /**
@@ -2088,30 +2083,9 @@ public class IcebergPageSourceProvider
                     if (prefixLength > path.size()) {
                         return endOfData();
                     }
-                    return new DereferenceChain(baseColumnIdentity, path.subList(0, prefixLength++));
+                    return new DereferenceChain(baseColumnId, path.subList(0, prefixLength++));
                 }
             };
-        }
-
-        @Override
-        public boolean equals(Object o)
-        {
-            if (this == o) {
-                return true;
-            }
-            if (o == null || getClass() != o.getClass()) {
-                return false;
-            }
-
-            DereferenceChain that = (DereferenceChain) o;
-            return Objects.equals(baseColumnIdentity, that.baseColumnIdentity) &&
-                    Objects.equals(path, that.path);
-        }
-
-        @Override
-        public int hashCode()
-        {
-            return Objects.hash(baseColumnIdentity, path);
         }
     }
 
