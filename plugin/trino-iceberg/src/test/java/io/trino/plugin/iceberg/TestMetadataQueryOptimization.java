@@ -19,9 +19,15 @@ import io.trino.Session;
 import io.trino.metastore.Database;
 import io.trino.metastore.HiveMetastore;
 import io.trino.metastore.HiveMetastoreFactory;
+import io.trino.operator.OutputFactory;
+import io.trino.spi.Page;
 import io.trino.spi.security.PrincipalType;
+import io.trino.spi.type.Type;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.planner.assertions.BasePushdownPlanTest;
+import io.trino.testing.MaterializedResult;
+import io.trino.testing.MaterializedRow;
+import io.trino.testing.PageConsumerOperator.PageConsumerOutputFactory;
 import io.trino.testing.PlanTester;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
@@ -30,17 +36,22 @@ import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static io.trino.SystemSessionProperties.TASK_MAX_WRITER_COUNT;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.output;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.lang.String.format;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestMetadataQueryOptimization
         extends BasePushdownPlanTest
@@ -126,6 +137,52 @@ public class TestMetadataQueryOptimization
                 session,
                 anyTree(
                         values(ImmutableList.of("b", "c"), ImmutableList.of())));
+    }
+
+    @Test
+    public void testMinMaxConstantFolding()
+    {
+        String testTable = "test_metadata_min_max";
+        getPlanTester().executeStatement(format(
+                "CREATE TABLE %s (a, b) WITH (PARTITIONING = ARRAY['b']) AS VALUES (1, 2), (3, 4), (5, CAST(NULL AS INTEGER))",
+                testTable));
+
+        Session session = Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty("optimize_metadata_queries", "true")
+                .build();
+
+        assertPlan(
+                format("SELECT min(b), max(b) FROM %s", testTable),
+                session,
+                output(values(
+                        ImmutableList.of("min", "max"),
+                        ImmutableList.of(ImmutableList.of(new Constant(INTEGER, 2L), new Constant(INTEGER, 4L))))));
+        assertPlan(
+                format("SELECT min(b), max(b) FROM %s WHERE b > 2", testTable),
+                session,
+                output(values(
+                        ImmutableList.of("min", "max"),
+                        ImmutableList.of(ImmutableList.of(new Constant(INTEGER, 4L), new Constant(INTEGER, 4L))))));
+
+        // not only partition columns are used
+        assertPlan(
+                format("SELECT min(b), max(b) FROM %s WHERE a > 1", testTable),
+                session,
+                anyTree(tableScan(testTable)));
+        assertPlan(
+                format("SELECT min(a) FROM %s", testTable),
+                session,
+                anyTree(tableScan(testTable)));
+        assertPlan(
+                format("SELECT min(b), count(*) FROM %s", testTable),
+                session,
+                anyTree(tableScan(testTable)));
+
+        // optimization is disabled
+        assertPlan(
+                format("SELECT min(b), max(b) FROM %s", testTable),
+                Session.builder(session).setSystemProperty("optimize_metadata_queries", "false").build(),
+                anyTree(tableScan(testTable)));
     }
 
     @Test
@@ -249,6 +306,78 @@ public class TestMetadataQueryOptimization
                         ImmutableList.of("b", "c"),
                         ImmutableList.of(
                                 ImmutableList.of(new Constant(INTEGER, 9L), new Constant(INTEGER, 10L))))));
+    }
+
+    @Test
+    public void testMinMaxMatchesUnoptimizedResults()
+    {
+        getPlanTester().executeStatement(
+                """
+                CREATE TABLE test_metadata_min_max_types WITH (partitioning = ARRAY['p_real', 'p_double', 'p_varchar', 'p_decimal']) AS
+                SELECT * FROM (VALUES
+                    (1, REAL '-1.5', DOUBLE '-Infinity', 'b', DECIMAL '-3.25'),
+                    (2, REAL 'NaN', DOUBLE 'NaN', 'a', DECIMAL '7.50'),
+                    (3, REAL '7.0', DOUBLE '7.0', 'c', DECIMAL '0.00'),
+                    (4, CAST(NULL AS real), CAST(NULL AS double), CAST(NULL AS varchar), CAST(NULL AS decimal(10, 2))))
+                    AS t(a, p_real, p_double, p_varchar, p_decimal)
+                """);
+        getPlanTester().executeStatement("CREATE TABLE test_metadata_min_max_nulls WITH (partitioning = ARRAY['p']) AS SELECT 1 a, CAST(NULL AS bigint) p");
+        getPlanTester().executeStatement("CREATE TABLE test_metadata_min_max_empty WITH (partitioning = ARRAY['p']) AS SELECT CAST(1 AS bigint) a, CAST(1 AS bigint) p WHERE false");
+
+        for (String query : ImmutableList.of(
+                "SELECT min(p_real), max(p_real), min(p_double), max(p_double), min(p_varchar), max(p_varchar), min(p_decimal), max(p_decimal) FROM test_metadata_min_max_types",
+                "SELECT min(p_varchar), max(p_varchar) FROM test_metadata_min_max_types WHERE p_varchar <> 'b'",
+                "SELECT min(p), max(p) FROM test_metadata_min_max_nulls",
+                "SELECT min(p), max(p) FROM test_metadata_min_max_empty")) {
+            assertThat(execute(query, true))
+                    .describedAs(query)
+                    .isEqualTo(execute(query, false));
+        }
+
+        // NaN is not the maximum, and -Infinity is the minimum
+        assertThat(execute("SELECT min(p_double), max(p_double) FROM test_metadata_min_max_types", true))
+                .containsExactly(ImmutableList.of(Double.NEGATIVE_INFINITY, 7.0));
+    }
+
+    private List<List<Object>> execute(String sql, boolean optimizeMetadataQueries)
+    {
+        return getPlanTester().executePlan(
+                session -> getPlanTester().createPlan(
+                        session.withProperties(
+                                ImmutableMap.<String, String>builder()
+                                        .putAll(session.getSystemProperties())
+                                        .put("optimize_metadata_queries", String.valueOf(optimizeMetadataQueries))
+                                        .buildKeepingLast(),
+                                session.getCatalogProperties()),
+                        sql),
+                new MaterializingOutput());
+    }
+
+    private static class MaterializingOutput
+            implements PlanTester.Output<List<List<Object>>>
+    {
+        private final List<Page> pages = new ArrayList<>();
+        private List<Type> types = ImmutableList.of();
+
+        @Override
+        public OutputFactory outputFactory()
+        {
+            return new PageConsumerOutputFactory(types -> {
+                this.types = ImmutableList.copyOf(types);
+                return pages::add;
+            });
+        }
+
+        @Override
+        public List<List<Object>> result(List<String> columnNames)
+        {
+            return MaterializedResult.resultBuilder(types)
+                    .pages(pages)
+                    .build()
+                    .getMaterializedRows().stream()
+                    .map(MaterializedRow::getFields)
+                    .collect(toImmutableList());
+        }
     }
 
     @AfterAll
