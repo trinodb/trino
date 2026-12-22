@@ -72,7 +72,7 @@ public class IntArrayBlockEncoding
         long[] valueIsValid = intArrayBlock.getRawValueIsValid();
         int[] rawValues = intArrayBlock.getRawValues();
 
-        encodeValidityAsLongs(sliceOutput, valueIsValid, rawOffset, positionCount);
+        valueIsValid = encodeValidityAsLongs(sliceOutput, valueIsValid, rawOffset, positionCount);
 
         if (valueIsValid == null) {
             sliceOutput.writeInts(rawValues, rawOffset, positionCount);

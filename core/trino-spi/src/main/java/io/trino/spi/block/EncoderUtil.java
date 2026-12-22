@@ -18,6 +18,7 @@ import io.airlift.slice.SliceOutput;
 import jakarta.annotation.Nullable;
 
 import static io.trino.spi.block.Bitmap.getAlignedWord;
+import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.spi.block.Bitmap.lowBitsMask;
 import static io.trino.spi.block.Bitmap.wordsForBits;
 
@@ -25,19 +26,37 @@ final class EncoderUtil
 {
     private EncoderUtil() {}
 
-    public static void encodeValidityAsLongs(SliceOutput sliceOutput, @Nullable long[] validity, int offset, int positionCount)
+    /// Writes the validity presence flag and, only when the range has a null position, its bitmap.
+    ///
+    /// Returns the validity the values must be encoded against: `null` when the range has no null positions, in which
+    /// case every value in the range must be written, otherwise `validity`.
+    @Nullable
+    public static long[] encodeValidityAsLongs(SliceOutput sliceOutput, @Nullable long[] validity, int offset, int positionCount)
     {
-        sliceOutput.writeBoolean(validity != null);
-        if (validity == null) {
-            return;
+        if (!hasUnsetBit(validity, offset, positionCount)) {
+            sliceOutput.writeBoolean(false);
+            return null;
         }
 
+        sliceOutput.writeBoolean(true);
         encodeBitmapAsLongs(sliceOutput, validity, offset, positionCount);
+        return validity;
     }
 
     public static void encodeBitmapAsLongs(SliceOutput sliceOutput, long[] bitmap, int offset, int positionCount)
     {
         Bitmap.checkBitRange(bitmap, offset, positionCount);
+
+        if ((offset & 63) == 0) {
+            int wordOffset = offset >>> 6;
+            int fullWords = positionCount >>> 6;
+            sliceOutput.writeLongs(bitmap, wordOffset, fullWords);
+            int remaining = positionCount & 63;
+            if (remaining != 0) {
+                sliceOutput.writeLong(bitmap[wordOffset + fullWords] & lowBitsMask(remaining));
+            }
+            return;
+        }
 
         int wordCount = wordsForBits(positionCount);
         for (int wordIndex = 0; wordIndex < wordCount; wordIndex++) {

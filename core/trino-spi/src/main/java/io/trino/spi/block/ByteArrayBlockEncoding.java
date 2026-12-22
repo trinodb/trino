@@ -72,7 +72,7 @@ public class ByteArrayBlockEncoding
         long[] valueIsValid = byteArrayBlock.getRawValueIsValid();
         byte[] rawValues = byteArrayBlock.getRawValues();
 
-        encodeValidityAsLongs(sliceOutput, valueIsValid, rawOffset, positionCount);
+        valueIsValid = encodeValidityAsLongs(sliceOutput, valueIsValid, rawOffset, positionCount);
 
         if (valueIsValid == null) {
             sliceOutput.writeBytes(rawValues, rawOffset, positionCount);
