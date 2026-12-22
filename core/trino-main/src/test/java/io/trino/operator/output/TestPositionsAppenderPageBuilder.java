@@ -24,7 +24,6 @@ import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.type.BlockTypeOperators;
-import it.unimi.dsi.fastutil.ints.IntArrayList;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -58,19 +57,19 @@ public class TestPositionsAppenderPageBuilder
         RunLengthEncodedBlock rleBlock = (RunLengthEncodedBlock) RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice("test"), 10);
         Page inputPage = new Page(rleBlock);
 
-        IntArrayList positions = IntArrayList.wrap(new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+        int[] positions = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
         // Append 32760 positions, just less than MAX_POSITION_COUNT
         assertThat(PositionsAppenderPageBuilder.MAX_POSITION_COUNT)
                 .as("expected MAX_POSITION_COUNT to be 32768")
                 .isEqualTo(32768);
         for (int i = 0; i < 3276; i++) {
-            pageBuilder.appendToOutputPartition(inputPage, positions);
+            pageBuilder.appendToOutputPartition(inputPage, positions, 0, positions.length);
         }
         assertThat(pageBuilder.isFull())
                 .as("pageBuilder should still not be full")
                 .isFalse();
         // Append 10 more positions, crossing the threshold on position count
-        pageBuilder.appendToOutputPartition(inputPage, positions);
+        pageBuilder.appendToOutputPartition(inputPage, positions, 0, positions.length);
         assertThat(pageBuilder.isFull())
                 .as("pageBuilder should be full")
                 .isTrue();
@@ -103,8 +102,8 @@ public class TestPositionsAppenderPageBuilder
         RunLengthEncodedBlock rleBlock = (RunLengthEncodedBlock) RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice("test"), 10);
         Page inputPage = new Page(rleBlock);
 
-        IntArrayList positions = IntArrayList.wrap(new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
-        pageBuilder.appendToOutputPartition(inputPage, positions);
+        int[] positions = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        pageBuilder.appendToOutputPartition(inputPage, positions, 0, positions.length);
         // 10 positions inserted, size in bytes is still the same since we're in RLE mode but direct size is 10x
         sizeAccumulator = pageBuilder.computeAppenderSizes();
         assertThat(sizeAccumulator.getSizeInBytes()).isEqualTo(rleBlock.getValue().getSizeInBytes());
@@ -116,7 +115,7 @@ public class TestPositionsAppenderPageBuilder
 
         // Keep inserting until the direct size limit is reached
         while (pageBuilder.computeAppenderSizes().getDirectSizeInBytes() < maxDirectSize) {
-            pageBuilder.appendToOutputPartition(inputPage, positions);
+            pageBuilder.appendToOutputPartition(inputPage, positions, 0, positions.length);
         }
         // size in bytes is unchanged
         sizeAccumulator = pageBuilder.computeAppenderSizes();
@@ -155,8 +154,8 @@ public class TestPositionsAppenderPageBuilder
         Block dictionaryBlock = DictionaryBlock.create(10, valueBlock, new int[] {0, 1, 0, 1, 0, 1, 0, 1, 0, 1});
         Page inputPage = new Page(dictionaryBlock);
 
-        IntArrayList positions = IntArrayList.wrap(new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
-        pageBuilder.appendToOutputPartition(inputPage, positions);
+        int[] positions = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        pageBuilder.appendToOutputPartition(inputPage, positions, 0, positions.length);
         PositionsAppenderSizeAccumulator sizeAccumulator = pageBuilder.computeAppenderSizes();
         assertThat(sizeAccumulator.getSizeInBytes())
                 .as("dictionary mode reports the ids size only")
@@ -168,7 +167,7 @@ public class TestPositionsAppenderPageBuilder
 
         // Keep inserting until the direct size limit is reached
         while (pageBuilder.computeAppenderSizes().getDirectSizeInBytes() < maxDirectSize) {
-            pageBuilder.appendToOutputPartition(inputPage, positions);
+            pageBuilder.appendToOutputPartition(inputPage, positions, 0, positions.length);
         }
         assertThat(pageBuilder.isFull()).isTrue();
 
@@ -194,7 +193,7 @@ public class TestPositionsAppenderPageBuilder
 
         int[] ids = new int[] {0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
         Page inputPage = new Page(DictionaryBlock.create(10, createVarcharDictionary(), ids));
-        pageBuilder.appendToOutputPartition(inputPage, IntArrayList.wrap(new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+        pageBuilder.appendToOutputPartition(inputPage, new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, 0, 10);
 
         assertThat(pageBuilder.isFull()).isFalse();
         assertThat(pageBuilder.flushOrFlattenStaleDictionaries(inputPage))
@@ -227,7 +226,7 @@ public class TestPositionsAppenderPageBuilder
         int[] ids = new int[] {0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
         Block continuedDictionary = createVarcharDictionary();
         Page inputPage = new Page(DictionaryBlock.create(10, createVarcharDictionary(), ids), DictionaryBlock.create(10, continuedDictionary, ids));
-        pageBuilder.appendToOutputPartition(inputPage, IntArrayList.wrap(new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+        pageBuilder.appendToOutputPartition(inputPage, new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, 0, 10);
 
         // the next page continues only the second channel's dictionary
         Page pageWithOtherDictionary = new Page(DictionaryBlock.create(10, createVarcharDictionary(), ids), DictionaryBlock.create(10, continuedDictionary, ids));
@@ -261,7 +260,7 @@ public class TestPositionsAppenderPageBuilder
         // (245 bytes plus 5 bytes of offset and null flag), so together they reach exactly the 1000 byte page
         Block dictionary = createStringsBlock("", "a".repeat(245));
         int[] ids = new int[] {1, 1, 1, 1};
-        pageBuilder.appendToOutputPartition(new Page(DictionaryBlock.create(4, dictionary, ids)), IntArrayList.wrap(new int[] {0, 1, 2, 3}));
+        pageBuilder.appendToOutputPartition(new Page(DictionaryBlock.create(4, dictionary, ids)), new int[] {0, 1, 2, 3}, 0, 4);
         assertThat(pageBuilder.isFull()).isFalse();
 
         Page pageWithOtherDictionary = new Page(DictionaryBlock.create(4, createVarcharDictionary(), ids));
@@ -276,7 +275,7 @@ public class TestPositionsAppenderPageBuilder
                 List.of(VARCHAR),
                 new PositionsAppenderFactory(new BlockTypeOperators()));
         int[] smallEntryIds = new int[8];
-        pageBuilder.appendToOutputPartition(new Page(DictionaryBlock.create(8, dictionary, smallEntryIds)), IntArrayList.wrap(new int[] {0, 1, 2, 3, 4, 5, 6, 7}));
+        pageBuilder.appendToOutputPartition(new Page(DictionaryBlock.create(8, dictionary, smallEntryIds)), new int[] {0, 1, 2, 3, 4, 5, 6, 7}, 0, 8);
         assertThat(pageBuilder.isFull()).isFalse();
 
         Optional<Page> flushedPage = pageBuilder.flushOrFlattenStaleDictionaries(new Page(DictionaryBlock.create(8, createVarcharDictionary(), smallEntryIds)));
@@ -312,7 +311,7 @@ public class TestPositionsAppenderPageBuilder
         Block dictionaryBlock = DictionaryBlock.create(10, valueBlock, new int[] {0, 1, 0, 1, 0, 1, 0, 1, 0, 1});
         Page inputPage = new Page(dictionaryBlock);
 
-        pageBuilder.appendToOutputPartition(inputPage, IntArrayList.wrap(new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+        pageBuilder.appendToOutputPartition(inputPage, new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, 0, 10);
         // Dictionary mode appender should report the size of the ID's, but doesn't currently track
         // the per-position size at all because it would be inefficient
         assertThat(pageBuilder.getSizeInBytes()).isEqualTo(Integer.BYTES * 10);
@@ -327,7 +326,7 @@ public class TestPositionsAppenderPageBuilder
                 .isTrue();
 
         // Reusing the builder must not overwrite the ids in the flushed page.
-        pageBuilder.appendToOutputPartition(inputPage, IntArrayList.of(1, 1, 0));
+        pageBuilder.appendToOutputPartition(inputPage, new int[] {1, 1, 0}, 0, 3);
         assertBlockEquals(VARCHAR, pageBuilder.build().getBlock(0), createStringsBlock("second", "second", "first"));
         assertBlockEquals(VARCHAR, flushedPage.orElseThrow().getBlock(0), dictionaryBlock);
 
@@ -337,7 +336,7 @@ public class TestPositionsAppenderPageBuilder
                 maxDirectSize,
                 List.of(RowType.anonymous(List.of(VARCHAR))),
                 new PositionsAppenderFactory(new BlockTypeOperators()));
-        rowPageBuilder.appendToOutputPartition(new Page(RowBlock.fromFieldBlocks(10, new Block[] {dictionaryBlock})), IntArrayList.wrap(new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+        rowPageBuilder.appendToOutputPartition(new Page(RowBlock.fromFieldBlocks(10, new Block[] {dictionaryBlock})), new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, 0, 10);
         assertThat(rowPageBuilder.isFull()).isFalse();
 
         Block flushedField = ((RowBlock) rowPageBuilder.flushOrFlattenBeforeRelease().orElseThrow().getBlock(0)).getFieldBlock(0);
@@ -362,7 +361,7 @@ public class TestPositionsAppenderPageBuilder
                 List.of(VARCHAR),
                 new PositionsAppenderFactory(new BlockTypeOperators()));
 
-        pageBuilder.appendToOutputPartition(inputPage, IntArrayList.wrap(new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+        pageBuilder.appendToOutputPartition(inputPage, new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, 0, 10);
         assertThat(pageBuilder.getSizeInBytes()).isEqualTo(Integer.BYTES * 10);
         assertThat(pageBuilder.isFull()).isFalse();
 
@@ -384,7 +383,7 @@ public class TestPositionsAppenderPageBuilder
                 maxDirectSize,
                 List.of(RowType.anonymous(List.of(VARCHAR))),
                 new PositionsAppenderFactory(new BlockTypeOperators()));
-        rowPageBuilder.appendToOutputPartition(new Page(RowBlock.fromFieldBlocks(10, new Block[] {dictionaryBlock})), IntArrayList.wrap(new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+        rowPageBuilder.appendToOutputPartition(new Page(RowBlock.fromFieldBlocks(10, new Block[] {dictionaryBlock})), new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, 0, 10);
 
         assertThat(rowPageBuilder.flushOrFlattenBeforeRelease()).isEmpty();
         Block flattenedField = ((RowBlock) rowPageBuilder.build().getBlock(0)).getFieldBlock(0);

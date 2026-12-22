@@ -22,7 +22,6 @@ import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.Type;
-import it.unimi.dsi.fastutil.ints.IntArrayList;
 
 import java.util.List;
 import java.util.Optional;
@@ -87,13 +86,13 @@ public final class PositionsAppenderPageBuilder
         }
     }
 
-    public void appendToOutputPartition(Page page, IntArrayList positions)
+    public void appendToOutputPartition(Page page, int[] positions, int offset, int length)
     {
-        declarePositions(positions.size());
+        declarePositions(length);
 
         for (int channel = 0; channel < channelAppenders.length; channel++) {
             Block block = page.getBlock(channel);
-            channelAppenders[channel].append(positions, block);
+            channelAppenders[channel].append(positions, offset, length, block);
         }
     }
 

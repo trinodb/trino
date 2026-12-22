@@ -18,7 +18,6 @@ import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.RowType;
-import it.unimi.dsi.fastutil.ints.IntArrayList;
 import jakarta.annotation.Nullable;
 
 import java.util.Arrays;
@@ -81,14 +80,14 @@ public final class RowPositionsAppender
     }
 
     @Override
-    public void append(IntArrayList positions, ValueBlock block)
+    public void append(int[] positions, int offset, int length, ValueBlock block)
     {
         checkArgument(block instanceof RowBlock, "Block must be instance of %s", RowBlock.class);
 
-        if (positions.isEmpty()) {
+        if (length == 0) {
             return;
         }
-        ensureCapacity(positions.size());
+        ensureCapacity(length);
         RowBlock sourceRowBlock = (RowBlock) block;
         int startOffset = sourceRowBlock.getOffsetBase();
 
@@ -96,37 +95,35 @@ public final class RowPositionsAppender
 
         if (startOffset == 0) {
             for (int i = 0; i < fieldAppenders.length; i++) {
-                fieldAppenders[i].append(positions, rawFieldBlocks[i]);
+                fieldAppenders[i].append(positions, offset, length, rawFieldBlocks[i]);
             }
         }
         else {
-            int[] adjustedPositions = new int[positions.size()];
-            for (int i = 0; i < positions.size(); i++) {
-                adjustedPositions[i] = startOffset + positions.getInt(i);
+            int[] adjustedPositions = new int[length];
+            for (int i = 0; i < length; i++) {
+                adjustedPositions[i] = startOffset + positions[offset + i];
             }
-            IntArrayList adjustedPositionsList = IntArrayList.wrap(adjustedPositions);
 
             for (int i = 0; i < fieldAppenders.length; i++) {
-                fieldAppenders[i].append(adjustedPositionsList, rawFieldBlocks[i]);
+                fieldAppenders[i].append(adjustedPositions, 0, length, rawFieldBlocks[i]);
             }
         }
 
         long[] rawValueIsValid = sourceRowBlock.getRawValueIsValid();
-        int[] rawPositions = positions.elements();
-        if (rawValueIsValid == null || !hasUnsetBit(rawValueIsValid, startOffset, rawPositions, 0, positions.size())) {
+        if (rawValueIsValid == null || !hasUnsetBit(rawValueIsValid, startOffset, positions, offset, length)) {
             if (valueIsValid != null) {
-                setBits(valueIsValid, 0, positionCount, positions.size());
+                setBits(valueIsValid, 0, positionCount, length);
             }
             hasNonNullRow = true;
         }
         else {
             initializeValidityForFirstNull();
-            copyBits(rawValueIsValid, startOffset, rawPositions, 0, valueIsValid, positionCount, positions.size());
+            copyBits(rawValueIsValid, startOffset, positions, offset, valueIsValid, positionCount, length);
             hasNullRow = true;
-            hasNonNullRow |= hasSetBit(rawValueIsValid, startOffset, rawPositions, 0, positions.size());
+            hasNonNullRow |= hasSetBit(rawValueIsValid, startOffset, positions, offset, length);
         }
 
-        positionCount += positions.size();
+        positionCount += length;
         resetSize();
     }
 

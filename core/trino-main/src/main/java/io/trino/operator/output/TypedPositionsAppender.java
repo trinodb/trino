@@ -17,7 +17,6 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.Type;
-import it.unimi.dsi.fastutil.ints.IntArrayList;
 
 import static io.airlift.slice.SizeOf.instanceSize;
 
@@ -39,9 +38,9 @@ final class TypedPositionsAppender
     }
 
     @Override
-    public void append(IntArrayList positions, ValueBlock block)
+    public void append(int[] positions, int offset, int length, ValueBlock block)
     {
-        blockBuilder.appendPositions(block, positions.elements(), 0, positions.size());
+        blockBuilder.appendPositions(block, positions, offset, length);
     }
 
     @Override
