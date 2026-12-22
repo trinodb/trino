@@ -129,6 +129,7 @@ public class FeaturesConfig
     private boolean columnarFilterEvaluationEnabled = true;
     private boolean columnarProjectionEnabled = true;
     private boolean adaptiveFilterReorderingEnabled = true;
+    private boolean flatSortBufferEnabled = true;
 
     private boolean externalExchangeEncryptionEnabled = true;
 
@@ -563,6 +564,19 @@ public class FeaturesConfig
     public FeaturesConfig setAdaptiveFilterReorderingEnabled(boolean adaptiveFilterReorderingEnabled)
     {
         this.adaptiveFilterReorderingEnabled = adaptiveFilterReorderingEnabled;
+        return this;
+    }
+
+    public boolean isFlatSortBufferEnabled()
+    {
+        return flatSortBufferEnabled;
+    }
+
+    @Config("experimental.flat-sort-buffer.enabled")
+    @ConfigDescription("Use a flat sort buffer for ORDER BY")
+    public FeaturesConfig setFlatSortBufferEnabled(boolean flatSortBufferEnabled)
+    {
+        this.flatSortBufferEnabled = flatSortBufferEnabled;
         return this;
     }
 

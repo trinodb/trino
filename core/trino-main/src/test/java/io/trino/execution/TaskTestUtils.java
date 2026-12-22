@@ -27,6 +27,7 @@ import io.trino.execution.BaseTestSqlTaskManager.MockDirectExchangeClientSupplie
 import io.trino.execution.buffer.OutputBuffers;
 import io.trino.metadata.Split;
 import io.trino.operator.FlatHashStrategyCompiler;
+import io.trino.operator.FlatSortCodecCompiler;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.index.IndexJoinLookupStats;
@@ -183,6 +184,7 @@ public final class TaskTestUtils
                 new JoinCompiler(PLANNER_CONTEXT.getTypeOperators()),
                 new FlatHashStrategyCompiler(PLANNER_CONTEXT.getTypeOperators(), hashCompiler),
                 new OrderingCompiler(PLANNER_CONTEXT.getTypeOperators()),
+                new FlatSortCodecCompiler(PLANNER_CONTEXT.getTypeOperators()),
                 new DynamicFilterConfig(),
                 blockTypeOperators,
                 PLANNER_CONTEXT.getTypeOperators(),
