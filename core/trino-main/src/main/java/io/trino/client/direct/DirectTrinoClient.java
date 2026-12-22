@@ -130,6 +130,7 @@ public class DirectTrinoClient
             // The deserializer is created lazily because the encryption key depends on whether the exchange
             // uses external storage (spooling) or direct exchange, which is only known once the first input arrives.
             PageDeserializer pageDeserializer = null;
+            ListenableFuture<Void> exchangeDataSourceBlocked = null;
             for (QueryState state = queryManager.getQueryState(queryId);
                     (state != FAILED) &&
                             !exchangeDataSource.isFinished() &&
@@ -146,9 +147,18 @@ public class DirectTrinoClient
                     queryResultsListener.consumeOutputPage(page);
                 }
 
+                if (exchangeDataSource.isFinished()) {
+                    break;
+                }
+
+                // Cache the blocked future across query state transitions: a discarded future absorbs the
+                // wakeup on StreamingDirectExchangeBuffer, which can stall the client until the next state change.
+                if (exchangeDataSourceBlocked == null || exchangeDataSourceBlocked.isDone()) {
+                    exchangeDataSourceBlocked = exchangeDataSource.isBlocked();
+                }
                 ListenableFuture<Object> anyCompleteFuture = whenAnyComplete(ImmutableList.of(
                         queryManager.getStateChange(queryId, state),
-                        exchangeDataSource.isBlocked()));
+                        exchangeDataSourceBlocked));
                 getQueryFutureWithHeartbeats(anyCompleteFuture, dispatchQuery);
             }
         }
