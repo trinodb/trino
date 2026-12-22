@@ -464,8 +464,10 @@ jobs:
         id: tests
         run: |
           $MAVEN test -T 2 ${MAVEN_TEST} -pl '
+            !:trino-ai-functions,
             !:trino-base-jdbc,
             !:trino-bigquery,
+            !:trino-blackhole,
             !:trino-cassandra,
             !:trino-clickhouse,
             !:trino-delta-lake,
@@ -474,6 +476,7 @@ jobs:
             !:trino-duckdb,
             !:trino-elasticsearch,
             !:trino-exasol,
+            !:trino-exchange-filesystem,
             !:trino-faker,
             !:trino-faulttolerant-tests,
             !:trino-filesystem,
@@ -483,7 +486,9 @@ jobs:
             !:trino-filesystem-gcs,
             !:trino-filesystem-manager,
             !:trino-filesystem-s3,
+            !:trino-functions-python,
             !:trino-geospatial,
+            !:trino-geospatial-epsg,
             !:trino-google-sheets,
             !:trino-hdfs,
             !:trino-hive,
@@ -494,18 +499,24 @@ jobs:
             !:trino-jdbc,
             !:trino-kafka,
             !:trino-lakehouse,
+            !:trino-loki,
             !:trino-main,
             !:trino-mariadb,
             !:trino-memory,
             !:trino-mongodb,
             !:trino-mysql,
+            !:trino-opa,
             !:trino-openlineage,
             !:trino-opensearch,
             !:trino-oracle,
             !:trino-orc,
             !:trino-parquet,
+            !:trino-parser,
+            !:trino-password-authenticators,
             !:trino-pinot,
             !:trino-postgresql,
+            !:trino-prometheus,
+            !:trino-ranger,
             !:trino-redis,
             !:trino-redshift,
             !:trino-resource-group-managers,
@@ -518,6 +529,7 @@ jobs:
             !:trino-test-jdbc-compatibility-old-server,
             !:trino-tests,
             !:trino-thrift,
+            !:trino-tpcds,
             !:trino-web-ui'
       - name: Upload test results
         uses: $/.github/actions/process-test-results
@@ -709,7 +721,12 @@ jobs:
           && ! (contains(matrix.modules, 'trino-filesystem-azure') && contains(matrix.profile, 'cloud-tests'))
           && ! (contains(matrix.modules, 'trino-filesystem-gcs') && contains(matrix.profile, 'cloud-tests'))
           && ! (contains(matrix.modules, 'trino-filesystem-s3') && contains(matrix.profile, 'cloud-tests'))
-        run: $MAVEN test ${MAVEN_TEST} -pl "${MATRIX_MODULES}" ${MATRIX_PROFILE:+-P "${MATRIX_PROFILE}"}
+        run: |
+          MAVEN_THREADS=()
+          if [[ "${MATRIX_MODULES}" == *,* ]]; then
+            MAVEN_THREADS=(-T 2)
+          fi
+          $MAVEN test "${MAVEN_THREADS[@]}" ${MAVEN_TEST} -pl "${MATRIX_MODULES}" ${MATRIX_PROFILE:+-P "${MATRIX_PROFILE}"}
       # Additional tests for selected modules
       - name: HDFS file system cache isolated JVM tests
         id: tests-hdfs-isolated

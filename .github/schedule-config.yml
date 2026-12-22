@@ -10,7 +10,6 @@
     - plugin/trino-base-jdbc
     - plugin/trino-geospatial
     - plugin/trino-memory
-    - plugin/trino-thrift
 - modules:
     - lib/trino-orc
     - lib/trino-parquet
@@ -30,6 +29,20 @@
     - plugin/trino-openlineage
     - plugin/trino-redis
     - plugin/trino-redshift
+- modules:
+    - core/trino-parser
+    - lib/trino-geospatial-epsg
+    - plugin/trino-ai-functions
+    - plugin/trino-blackhole
+    - plugin/trino-exchange-filesystem
+    - plugin/trino-functions-python
+    - plugin/trino-loki
+    - plugin/trino-opa
+    - plugin/trino-password-authenticators
+    - plugin/trino-prometheus
+    - plugin/trino-ranger
+    - plugin/trino-thrift
+    - plugin/trino-tpcds
 - { modules: core/trino-main, profile: test-core }
 - { modules: core/trino-main, profile: test-operators }
 - { modules: core/trino-main, profile: test-aggregations-and-types }
