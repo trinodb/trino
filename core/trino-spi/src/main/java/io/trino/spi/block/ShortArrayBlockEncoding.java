@@ -21,8 +21,10 @@ import jdk.incubator.vector.ShortVector;
 import jdk.incubator.vector.VectorMask;
 import jdk.incubator.vector.VectorSpecies;
 
+import static io.trino.spi.block.Bitmap.firstUnsetBit;
 import static io.trino.spi.block.Bitmap.getBits;
 import static io.trino.spi.block.Bitmap.isSet;
+import static io.trino.spi.block.EncoderUtil.checkNonNullPositionCount;
 import static io.trino.spi.block.EncoderUtil.decodeValidityAsLongs;
 import static io.trino.spi.block.EncoderUtil.encodeValidityAsLongs;
 import static io.trino.spi.block.ValidityMasks.ShortLanes.SHORT_LANE_BITS;
@@ -30,6 +32,7 @@ import static io.trino.spi.block.ValidityMasks.ShortLanes.SHORT_LANE_WORD_ELEMEN
 import static io.trino.spi.block.ValidityMasks.USE_FROM_LONG;
 import static io.trino.spi.block.ValidityMasks.VALIDITY_WORD_SPECIES;
 import static java.lang.Long.bitCount;
+import static java.lang.Math.max;
 import static java.util.Objects.checkFromIndexSize;
 import static jdk.incubator.vector.VectorOperators.NE;
 
@@ -145,15 +148,19 @@ public class ShortArrayBlockEncoding
     {
         short[] values = new short[positionCount];
         int nonNullPositionCount = sliceInput.readInt();
-        short[] compacted = new short[nonNullPositionCount];
-        sliceInput.readShorts(compacted);
+        sliceInput.readShorts(values, 0, nonNullPositionCount);
 
-        int compactedIndex = 0;
-        for (int position = 0; position < positionCount; position++) {
-            if (isSet(valueIsValid, 0, position)) {
-                values[position] = compacted[compactedIndex++];
-            }
+        // move the values up to their positions from the end, stopping at the first null because every position before
+        // it already holds its value; null positions keep whatever value passes through them, and the branch-free body
+        // keeps the loop counted. Once every value is placed, compactedIndex drops to -1 and only null positions remain;
+        // clamping it to 0 keeps their read in bounds without a branch, and the value they receive is unspecified
+        int firstNull = firstUnsetBit(valueIsValid, positionCount);
+        int compactedIndex = nonNullPositionCount - 1;
+        for (int position = positionCount - 1; position >= firstNull; position--) {
+            values[position] = values[max(compactedIndex, 0)];
+            compactedIndex -= (int) ((valueIsValid[position >>> 6] >>> position) & 1);
         }
+        checkNonNullPositionCount(compactedIndex, firstNull, nonNullPositionCount);
         return new ShortArrayBlock(0, positionCount, valueIsValid, values);
     }
 

@@ -340,6 +340,19 @@ public final class Bitmap
         return Long.bitCount((bits ^ (bits >>> 1)) & lowBitsMask(bitCount - 1));
     }
 
+    /// Returns the position of the first unset bit at offset 0, or `bitCount` when every bit is set.
+    static int firstUnsetBit(long[] rawWords, int bitCount)
+    {
+        int wordCount = wordsForBits(bitCount);
+        for (int wordIndex = 0; wordIndex < wordCount; wordIndex++) {
+            long unsetBits = ~rawWords[wordIndex];
+            if (unsetBits != 0) {
+                return Math.min((wordIndex << ADDRESS_BITS_PER_WORD) + Long.numberOfTrailingZeros(unsetBits), bitCount);
+            }
+        }
+        return bitCount;
+    }
+
     /// Returns a word where bit 0 corresponds to logical `position`, bit 1 to `position + 1`, and so on.
     static long getAlignedWord(long[] rawWords, int rawBitOffset, int position)
     {

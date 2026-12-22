@@ -46,6 +46,7 @@ final class TestEncoderUtil
                 allNull(length),
                 alternatingValidity(length),
                 sparseValidity(length),
+                rareNullValidity(length),
                 randomValidity(length),
         };
     }
@@ -77,6 +78,17 @@ final class TestEncoderUtil
         // Pairs of valid positions, sparse enough to reach the vectorized sparse expansion loops
         for (int position = 0; position < length; position += 257) {
             Bitmap.setBits(validity, 0, position, Math.min(2, length - position));
+        }
+        return validity;
+    }
+
+    private static long[] rareNullValidity(int length)
+    {
+        long[] validity = new long[Bitmap.wordsForBits(length)];
+        Bitmap.setBits(validity, 0, 0, length);
+        // Null only at the last position of every second word, so after every test offset the first word is fully valid
+        for (int position = 127; position < length; position += 128) {
+            Bitmap.clear(validity, 0, position);
         }
         return validity;
     }
