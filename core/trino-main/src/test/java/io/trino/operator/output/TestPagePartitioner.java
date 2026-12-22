@@ -39,6 +39,7 @@ import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
 import io.trino.operator.OutputFactory;
 import io.trino.operator.PartitionFunction;
+import io.trino.operator.PipelineContext;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
@@ -71,6 +72,7 @@ import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
@@ -1426,7 +1428,15 @@ public class TestPagePartitioner
 
         public PartitionedOutputOperator buildPartitionedOutputOperator()
         {
-            DriverContext driverContext = driverContextBuilder.buildDriverContext();
+            return getOnlyElement(buildPartitionedOutputOperators(1));
+        }
+
+        /**
+         * Builds operators from one factory for drivers of one pipeline, so they share the page partitioner pool.
+         */
+        public List<PartitionedOutputOperator> buildPartitionedOutputOperators(int count)
+        {
+            PipelineContext pipelineContext = driverContextBuilder.buildPipelineContext();
 
             OutputFactory operatorFactory = new PartitionedOutputOperator.PartitionedOutputFactory(
                     partitionFunction,
@@ -1442,10 +1452,12 @@ public class TestPagePartitioner
                     1,
                     Optional.empty());
             OperatorFactory factory = operatorFactory.createOutputOperator(0, new PlanNodeId("plan-node-0"), types, Function.identity(), PAGES_SERDE_FACTORY);
-            PartitionedOutputOperator operator = (PartitionedOutputOperator) factory
-                    .createOperator(driverContext);
+            ImmutableList.Builder<PartitionedOutputOperator> operators = ImmutableList.builder();
+            for (int i = 0; i < count; i++) {
+                operators.add((PartitionedOutputOperator) factory.createOperator(pipelineContext.addDriverContext()));
+            }
             factory.noMoreOperators();
-            return operator;
+            return operators.build();
         }
 
         public PagePartitioner build()
@@ -1480,11 +1492,15 @@ public class TestPagePartitioner
 
         public DriverContext buildDriverContext()
         {
+            return buildPipelineContext().addDriverContext();
+        }
+
+        public PipelineContext buildPipelineContext()
+        {
             return TestingTaskContext.builder(executor, scheduledExecutor, TEST_SESSION)
                     .setMemoryPoolSize(MAX_MEMORY)
                     .build()
-                    .addPipelineContext(0, true, true, false)
-                    .addDriverContext();
+                    .addPipelineContext(0, true, true, false);
         }
     }
 

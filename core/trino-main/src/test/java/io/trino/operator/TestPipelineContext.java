@@ -134,7 +134,7 @@ final class TestPipelineContext
             sinkOperatorContext.recordBlocked(sinkBlocked);
             sinkBlocked.set(null);
             long peakBytes = 1024L * i;
-            sinkOperatorContext.setInfoSupplier(() -> new PartitionedOutputInfo(peakBytes));
+            sinkOperatorContext.setInfoSupplier(() -> new PartitionedOutputInfo(peakBytes, 0, 0));
 
             SettableFuture<Void> driverBlocked = SettableFuture.create();
             driverContext.recordBlocked(driverBlocked);
@@ -297,7 +297,7 @@ final class TestPipelineContext
             operatorContext.setLatestMetrics(new Metrics(ImmutableMap.of("custom", new LongCount(1))));
             operatorContext.setLatestConnectorMetrics(new Metrics(ImmutableMap.of("connector", new LongCount(2))));
             long peakBytes = 100L * i;
-            operatorContext.setInfoSupplier(() -> new PartitionedOutputInfo(peakBytes));
+            operatorContext.setInfoSupplier(() -> new PartitionedOutputInfo(peakBytes, 0, 0));
             OperationTimer timer = new OperationTimer(true, true);
             operatorContext.recordGetOutput(timer, null);
             driverContext.recordProcessed(timer);
