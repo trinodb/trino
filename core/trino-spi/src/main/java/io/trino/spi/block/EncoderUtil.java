@@ -70,6 +70,19 @@ final class EncoderUtil
         }
     }
 
+    /// Writes `positionCount + 1` offsets beginning at `offsetBase`, rebased so the first written offset is zero.
+    static void encodeOffsets(SliceOutput sliceOutput, int[] offsets, int offsetBase, int positionCount)
+    {
+        int startOffset = offsets[offsetBase];
+        if (startOffset == 0) {
+            sliceOutput.writeInts(offsets, offsetBase, positionCount + 1);
+            return;
+        }
+        for (int position = 0; position < positionCount + 1; position++) {
+            sliceOutput.writeInt(offsets[offsetBase + position] - startOffset);
+        }
+    }
+
     @Nullable
     public static long[] decodeValidityAsLongs(SliceInput sliceInput, int positionCount)
     {
