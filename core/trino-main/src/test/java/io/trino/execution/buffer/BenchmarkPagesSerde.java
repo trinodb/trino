@@ -41,7 +41,9 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Random;
+import java.util.stream.Stream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.execution.buffer.CompressionCodec.LZ4;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
@@ -84,14 +86,17 @@ public class BenchmarkPagesSerde
     @Test
     public void testBenchmarkData()
     {
-        BenchmarkData data = new BenchmarkData();
-        data.compressionCodec = LZ4;
-        data.initialize();
-        Slice[] serializedPages = data.serializedPages;
-        PageDeserializer deserializer = data.deserializer;
-        // Sanity test by deserializing and checking against the original pages
-        for (int i = 0; i < serializedPages.length; i++) {
-            assertPageEquals(BenchmarkData.TYPES, deserializer.deserialize(serializedPages[i]), data.dataPages[i]);
+        for (boolean lowCardinality : ImmutableList.of(false, true)) {
+            BenchmarkData data = new BenchmarkData();
+            data.compressionCodec = LZ4;
+            data.lowCardinality = lowCardinality;
+            data.initialize();
+            Slice[] serializedPages = data.serializedPages;
+            PageDeserializer deserializer = data.deserializer;
+            // Sanity test by deserializing and checking against the original pages
+            for (int i = 0; i < serializedPages.length; i++) {
+                assertPageEquals(BenchmarkData.TYPES, deserializer.deserialize(serializedPages[i]), data.dataPages[i]);
+            }
         }
     }
 
@@ -104,6 +109,9 @@ public class BenchmarkPagesSerde
         private boolean encrypted;
         @Param({"LZ4", "NONE"})
         private CompressionCodec compressionCodec = NONE;
+        // draw values from a small set, so pages compress well
+        @Param({"false", "true"})
+        private boolean lowCardinality;
         @Param("1000")
         private int randomSeed = 1000;
 
@@ -140,12 +148,16 @@ public class BenchmarkPagesSerde
         private Page[] createPages()
         {
             Random random = new Random(randomSeed);
+            List<String> values = ImmutableList.of();
+            if (lowCardinality) {
+                values = Stream.generate(() -> randomValue(random)).limit(16).collect(toImmutableList());
+            }
             List<Page> pages = new ArrayList<>();
             int remainingRows = ROW_COUNT;
             PageBuilder pageBuilder = new PageBuilder(TYPES);
             while (remainingRows > 0) {
                 int rows = 100 + random.nextInt(900); // 100 - 1000 rows per pass
-                List<Object>[] testRows = generateTestRows(random, TYPES, rows);
+                List<Object>[] testRows = generateTestRows(random, values, TYPES, rows);
                 remainingRows -= rows;
                 for (int i = 0; i < testRows.length; i++) {
                     writeRow(testRows[i], pageBuilder.getBlockBuilder(0));
@@ -172,7 +184,7 @@ public class BenchmarkPagesSerde
             }
         }
 
-        private List<Object>[] generateTestRows(Random random, List<Type> fieldTypes, int numRows)
+        private List<Object>[] generateTestRows(Random random, List<String> values, List<Type> fieldTypes, int numRows)
         {
             @SuppressWarnings("unchecked")
             List<Object>[] testRows = new List[numRows];
@@ -188,10 +200,11 @@ public class BenchmarkPagesSerde
                             // Repeat values to make compression more interesting
                             testRow.add(testRows[i - 1].get(j));
                         }
+                        else if (!values.isEmpty()) {
+                            testRow.add(values.get(random.nextInt(values.size())));
+                        }
                         else {
-                            byte[] data = new byte[random.nextInt(256)];
-                            random.nextBytes(data);
-                            testRow.add(new String(data, ISO_8859_1));
+                            testRow.add(randomValue(random));
                         }
                     }
                     else {
@@ -201,6 +214,13 @@ public class BenchmarkPagesSerde
                 testRows[i] = testRow;
             }
             return testRows;
+        }
+
+        private static String randomValue(Random random)
+        {
+            byte[] data = new byte[random.nextInt(256)];
+            random.nextBytes(data);
+            return new String(data, ISO_8859_1);
         }
     }
 
