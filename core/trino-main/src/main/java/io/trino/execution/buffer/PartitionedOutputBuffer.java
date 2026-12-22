@@ -139,7 +139,7 @@ public class PartitionedOutputBuffer
                 Optional.of(infos.build()),
                 Optional.of(new TDigestHistogram(memoryManager.getUtilizationHistogram())),
                 Optional.empty(),
-                Optional.empty());
+                Optional.of(memoryManager.getMetrics()));
     }
 
     @Override
