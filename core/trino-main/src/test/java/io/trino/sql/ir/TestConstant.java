@@ -362,18 +362,101 @@ class TestConstant
     @Test
     void testIdentityFallbackForNonExactLeafTypes()
     {
-        // NUMBER allocates a new identity-hashed TrinoNumber on every block read, so ARRAY<NUMBER>
-        // must fall back to identity to keep hashCode stable across calls
+        // NUMBER allocates a new identity-hashed TrinoNumber on every block read, so containers
+        // with NUMBER leaves must fall back to identity to keep hashCode stable across calls
         ArrayType numberArrayType = new ArrayType(NUMBER);
-        Constant numberArray = new Constant(numberArrayType, arrayBlockOf(NUMBER, TrinoNumber.from(BigDecimal.ONE), TrinoNumber.from(BigDecimal.TWO)));
+        Block numberArrayBlock = arrayBlockOf(NUMBER, TrinoNumber.from(BigDecimal.ONE), TrinoNumber.from(BigDecimal.TWO));
+        Constant numberArray = new Constant(numberArrayType, numberArrayBlock);
         assertThat(numberArray.hashCode()).isEqualTo(numberArray.hashCode());
         Set<Constant> set = new HashSet<>();
         set.add(numberArray);
-        assertThat(set).contains(numberArray);
+        assertThat(set.contains(new Constant(numberArrayType, numberArrayBlock))).isTrue();
 
         Constant distinctNumberArray = new Constant(numberArrayType, arrayBlockOf(NUMBER, TrinoNumber.from(BigDecimal.ONE), TrinoNumber.from(BigDecimal.TWO)));
         assertNotEqualConstants(numberArray, distinctNumberArray);
         assertEqualConstants(new Constant(numberArrayType, null), new Constant(numberArrayType, null));
+
+        RowType numberRowType = RowType.anonymous(ImmutableList.of(BIGINT, NUMBER));
+        SqlRow numberSqlRow = sqlRowOf(numberRowType, 1L, TrinoNumber.from(BigDecimal.ONE));
+        Constant numberRow = new Constant(numberRowType, numberSqlRow);
+        Constant sameNumberRow = new Constant(numberRowType, numberSqlRow);
+        Constant distinctNumberRow = new Constant(numberRowType, sqlRowOf(numberRowType, 1L, TrinoNumber.from(BigDecimal.ONE)));
+        assertEqualConstants(numberRow, sameNumberRow);
+        assertNotEqualConstants(numberRow, distinctNumberRow);
+
+        MapType numberMapType = mapType(BIGINT, NUMBER);
+        SqlMap numberSqlMap = sqlMapOf(BIGINT, NUMBER, ImmutableMap.of(1L, TrinoNumber.from(BigDecimal.ONE)));
+        Constant numberMap = new Constant(numberMapType, numberSqlMap);
+        Constant sameNumberMap = new Constant(numberMapType, numberSqlMap);
+        Constant distinctNumberMap = new Constant(numberMapType, sqlMapOf(BIGINT, NUMBER, ImmutableMap.of(1L, TrinoNumber.from(BigDecimal.ONE))));
+        assertEqualConstants(numberMap, sameNumberMap);
+        assertNotEqualConstants(numberMap, distinctNumberMap);
+    }
+
+    @Test
+    void testPluginTypeEqualityAndHashCode()
+    {
+        TestPluginType pluginType = new TestPluginType();
+
+        // Top-level plugin constants delegate to the value's equals/hashCode
+        TestPluginValue firstValue = new TestPluginValue("alpha");
+        TestPluginValue secondValue = new TestPluginValue("alpha");
+        assertThat(firstValue).isNotSameAs(secondValue);
+
+        Constant firstConstant = new Constant(pluginType, firstValue);
+        Constant secondConstant = new Constant(pluginType, secondValue);
+        Constant differentConstant = new Constant(pluginType, new TestPluginValue("beta"));
+        assertEqualConstants(firstConstant, secondConstant);
+        assertNotEqualConstants(firstConstant, differentConstant);
+        assertNotEqualConstants(firstConstant, new Constant(pluginType, null));
+        assertEqualConstants(new Constant(pluginType, null), new Constant(pluginType, null));
+
+        // By contrast, top-level NUMBER compares by identity because TrinoNumber inherits Object.equals/hashCode
+        TrinoNumber numberOne = TrinoNumber.from(BigDecimal.ONE);
+        Constant topLevelNumber = new Constant(NUMBER, numberOne);
+        assertEqualConstants(topLevelNumber, new Constant(NUMBER, numberOne));
+        assertNotEqualConstants(topLevelNumber, new Constant(NUMBER, TrinoNumber.from(BigDecimal.ONE)));
+
+        // Containers of unknown plugin types still fall back to identity equality
+        ArrayType pluginArrayType = new ArrayType(pluginType);
+        Block sharedBlock = arrayBlockOf(pluginType, firstValue);
+        Constant pluginArray = new Constant(pluginArrayType, sharedBlock);
+        Constant distinctPluginArray = new Constant(pluginArrayType, arrayBlockOf(pluginType, secondValue));
+        assertEqualConstants(pluginArray, new Constant(pluginArrayType, sharedBlock));
+        assertNotEqualConstants(pluginArray, distinctPluginArray);
+    }
+
+    private record TestPluginValue(String value) {}
+
+    private static final class TestPluginType
+            extends AbstractVariableWidthType
+    {
+        private TestPluginType()
+        {
+            super(new TypeDescriptor("test_plugin"), TestPluginValue.class);
+        }
+
+        @Override
+        public Object getObjectValue(Block block, int position)
+        {
+            if (block.isNull(position)) {
+                return null;
+            }
+            return getObject(block, position).toString();
+        }
+
+        @Override
+        public Object getObject(Block block, int position)
+        {
+            VariableWidthBlock valueBlock = (VariableWidthBlock) block.getUnderlyingValueBlock();
+            return new TestPluginValue(valueBlock.getSlice(block.getUnderlyingValuePosition(position)).toStringUtf8());
+        }
+
+        @Override
+        public void writeObject(BlockBuilder blockBuilder, Object value)
+        {
+            ((VariableWidthBlockBuilder) blockBuilder).writeEntry(utf8Slice(((TestPluginValue) value).value()));
+        }
     }
 
     private static Point createPoint(GeometryFactory geometryFactory, double x, double y, double z, int srid)
