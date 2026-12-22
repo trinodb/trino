@@ -61,8 +61,13 @@ public final class JsonBlockEncoding
         // The values are already contiguous bytes: write the offsets, then the buffer.
         int[] offsets = jsonBlock.getRawOffsets();
         int start = offsets[rawOffset];
-        for (int i = 0; i < positionCount; i++) {
-            sliceOutput.writeInt(offsets[rawOffset + i + 1] - start);
+        if (start == 0) {
+            sliceOutput.writeInts(offsets, rawOffset + 1, positionCount);
+        }
+        else {
+            for (int i = 0; i < positionCount; i++) {
+                sliceOutput.writeInt(offsets[rawOffset + i + 1] - start);
+            }
         }
         int end = offsets[rawOffset + positionCount];
         sliceOutput.writeInt(end - start);
@@ -79,9 +84,7 @@ public final class JsonBlockEncoding
             sliceInput.readLongs(valueIsValid);
         }
         int[] offsets = new int[positionCount + 1];
-        for (int i = 0; i < positionCount; i++) {
-            offsets[i + 1] = sliceInput.readInt();
-        }
+        sliceInput.readInts(offsets, 1, positionCount);
         int length = sliceInput.readInt();
         Slice slice = sliceInput.readSlice(length);
         return new JsonBlock(0, positionCount, valueIsValid, offsets, slice);

@@ -21,6 +21,7 @@ import io.trino.spi.type.MapType;
 import java.util.Optional;
 
 import static io.trino.spi.block.EncoderUtil.decodeValidityAsLongs;
+import static io.trino.spi.block.EncoderUtil.encodeOffsets;
 import static io.trino.spi.block.EncoderUtil.encodeValidityAsLongs;
 import static io.trino.spi.block.MapBlock.createMapBlockInternal;
 import static io.trino.spi.block.MapHashTables.HASH_MULTIPLIER;
@@ -74,9 +75,7 @@ public class MapBlockEncoding
         }
 
         sliceOutput.appendInt(positionCount);
-        for (int position = 0; position < positionCount + 1; position++) {
-            sliceOutput.writeInt(offsets[offsetBase + position] - entriesStartOffset);
-        }
+        encodeOffsets(sliceOutput, offsets, offsetBase, positionCount);
 
         encodeValidityAsLongs(sliceOutput, mapBlock.getRawValueIsValid(), offsetBase, positionCount);
     }
