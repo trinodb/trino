@@ -89,11 +89,7 @@ public final class TestingValuesWriters
             };
         }
         if (encoding.equals(DELTA_BINARY_PACKED)) {
-            return switch (typeName) {
-                case INT32 -> new DeltaBinaryPackingValuesWriterForInteger(MAX_DATA_SIZE, MAX_DATA_SIZE, HeapByteBufferAllocator.getInstance());
-                case INT64 -> new DeltaBinaryPackingValuesWriterForLong(MAX_DATA_SIZE, MAX_DATA_SIZE, HeapByteBufferAllocator.getInstance());
-                default -> throw new IllegalArgumentException("Delta binary packing encoding writer is not supported for type " + typeName);
-            };
+            return getDeltaBinaryPackingValuesWriter(typeName, 128, 4);
         }
         if (encoding.equals(DELTA_LENGTH_BYTE_ARRAY)) {
             if (typeName.equals(BINARY)) {
@@ -118,5 +114,14 @@ public final class TestingValuesWriters
             };
         }
         throw new UnsupportedOperationException(format("Encoding %s is not supported", encoding));
+    }
+
+    public static ValuesWriter getDeltaBinaryPackingValuesWriter(PrimitiveTypeName typeName, int blockSize, int miniBlockCount)
+    {
+        return switch (typeName) {
+            case INT32 -> new DeltaBinaryPackingValuesWriterForInteger(blockSize, miniBlockCount, MAX_DATA_SIZE, MAX_DATA_SIZE, HeapByteBufferAllocator.getInstance());
+            case INT64 -> new DeltaBinaryPackingValuesWriterForLong(blockSize, miniBlockCount, MAX_DATA_SIZE, MAX_DATA_SIZE, HeapByteBufferAllocator.getInstance());
+            default -> throw new IllegalArgumentException("Delta binary packing encoding writer is not supported for type " + typeName);
+        };
     }
 }

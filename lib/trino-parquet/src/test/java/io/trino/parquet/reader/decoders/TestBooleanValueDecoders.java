@@ -41,7 +41,7 @@ public final class TestBooleanValueDecoders
     protected Object[][] tests()
     {
         PrimitiveField field = createField(BOOLEAN, OptionalInt.empty(), BooleanType.BOOLEAN);
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, false);
         return testArgs(
                 new TestType<>(
                         field,

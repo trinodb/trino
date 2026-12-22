@@ -161,7 +161,7 @@ public abstract class AbstractColumnReaderRowRangesTest
 
     protected static ValueDecoder.ValueDecodersProvider<int[]> getIntDecodersProvider(PrimitiveField field)
     {
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, false);
         return valueDecoders::getIntDecoder;
     }
 

@@ -39,7 +39,7 @@ public final class TestFloatValueDecoders
     protected Object[][] tests()
     {
         PrimitiveField field = createField(FLOAT, OptionalInt.empty(), REAL);
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, false);
         return testArgs(
                 new TestType<>(
                         field,

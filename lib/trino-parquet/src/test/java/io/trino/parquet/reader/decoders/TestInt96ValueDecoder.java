@@ -45,7 +45,7 @@ public final class TestInt96ValueDecoder
     protected Object[][] tests()
     {
         PrimitiveField field = createField(INT96, OptionalInt.empty(), TIMESTAMP_NANOS);
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, false);
         return testArgs(
                 new TestType<>(
                         field,

@@ -39,7 +39,7 @@ public final class TestDoubleValueDecoders
     protected Object[][] tests()
     {
         PrimitiveField field = createField(DOUBLE, OptionalInt.empty(), DoubleType.DOUBLE);
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, false);
         return testArgs(
                 new TestType<>(
                         field,
