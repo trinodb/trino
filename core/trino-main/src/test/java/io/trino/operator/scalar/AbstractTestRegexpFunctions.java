@@ -14,14 +14,30 @@
 package io.trino.operator.scalar;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.Session;
 import io.trino.metadata.InternalFunctionBundle;
+import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.scalar.PartialEvaluationAssertions.Typed;
+import io.trino.spi.Page;
+import io.trino.spi.block.Block;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.StandardTypes;
+import io.trino.spi.type.Type;
 import io.trino.sql.analyzer.RegexLibrary;
+import io.trino.sql.gen.PageFunctionCompiler;
+import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Cast;
+import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.optimizer.IrExpressionOptimizer;
+import io.trino.sql.planner.Symbol;
 import io.trino.sql.query.QueryAssertions;
 import io.trino.testing.StandaloneQueryRunner;
 import org.junit.jupiter.api.AfterAll;
@@ -31,11 +47,27 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.MERGE_PROJECT_WITH_VALUES;
+import static io.trino.operator.scalar.PartialEvaluationAssertions.project;
+import static io.trino.operator.scalar.PartialEvaluationAssertions.varchar;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.CharType.createCharType;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
+import static io.trino.testing.TestingSession.testSession;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -47,7 +79,7 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 public abstract class AbstractTestRegexpFunctions
 {
     private final RegexLibrary regexLibrary;
-    private QueryAssertions assertions;
+    protected QueryAssertions assertions;
 
     protected AbstractTestRegexpFunctions(RegexLibrary regexLibrary)
     {
@@ -80,6 +112,17 @@ public abstract class AbstractTestRegexpFunctions
                 (byte) 0x41, 0x41, (byte) 0xED, (byte) 0xA0, (byte) 0x80, 0x41, 0x41,
                 0x41, 0x41, (byte) 0xED, (byte) 0xBF, (byte) 0xBF, 0x41, 0x41, 0x41,
         });
+    }
+
+    @Test
+    public void testLambdaReplaceWithConstantPattern()
+    {
+        assertThat(assertions.expression("regexp_replace(a, '(.*)', x -> upper(x[1]))")
+                .binding("a", "'value'"))
+                .hasType(createUnboundedVarcharType())
+                .isEqualTo("VALUE");
+        assertThat(assertions.query("SELECT regexp_replace(a, '([a-z]+)', x -> upper(x[1])) FROM (VALUES CAST('value' AS varchar(5))) t(a)"))
+                .matches("VALUES VARCHAR 'VALUE'");
     }
 
     @Test
@@ -119,11 +162,11 @@ public abstract class AbstractTestRegexpFunctions
         assertThat(assertions.function("regexp_like", "'test'", "'test\\b'"))
                 .isEqualTo(true);
 
-        // invalid pattern -- exercises fallibility of varchar(x) -> regexp cast
+        // invalid varchar pattern fails on evaluation
         assertTrinoExceptionThrownBy(assertions.function("regexp_like", "'abc'", "'[invalid'")::evaluate)
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
 
-        // invalid pattern from CHAR -- exercises fallibility of char(x) -> regexp cast
+        // invalid char(x) pattern fails on evaluation
         assertTrinoExceptionThrownBy(assertions.function("regexp_like", "'abc'", "CAST('[invalid' AS char(8))")::evaluate)
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
     }
@@ -958,5 +1001,122 @@ public abstract class AbstractTestRegexpFunctions
 
         assertThat(assertions.function("regexp_position", "'natasha, 9102, miss you'", "'\\s'", "10", "2"))
                 .isEqualTo(20);
+    }
+
+    @Test
+    public void testConstantPatternParity()
+    {
+        PartialEvaluationAssertions parity = new PartialEvaluationAssertions(new TestingFunctionResolution(assertions.getQueryRunner()));
+        // Include 3-space separators so the char(12)-padded pattern "(\\d)(\\d)?   " also matches
+        Typed source = varchar("ab12   cd345   ef6   ");
+        for (Typed pattern : new Typed[] {varchar("(\\d)(\\d)?"), new Typed(createCharType(12), utf8Slice("(\\d)(\\d)?"))}) {
+            parity.assertParity("regexp_like", Set.of(1), source, pattern);
+            parity.assertParity("regexp_count", Set.of(1), source, pattern);
+            parity.assertParity("regexp_split", Set.of(1), source, pattern);
+            parity.assertParity("regexp_extract", Set.of(1), source, pattern);
+            parity.assertParity("regexp_extract", Set.of(1), source, pattern, new Typed(BIGINT, 1L));
+            parity.assertParity("regexp_extract_all", Set.of(1), source, pattern);
+            parity.assertParity("regexp_extract_all", Set.of(1), source, pattern, new Typed(BIGINT, 2L));
+            parity.assertParity("regexp_position", Set.of(1), source, pattern);
+            parity.assertParity("regexp_position", Set.of(1), source, pattern, new Typed(INTEGER, 4L));
+            parity.assertParity("regexp_position", Set.of(1), source, pattern, new Typed(INTEGER, 1L), new Typed(INTEGER, 2L));
+            parity.assertParity("regexp_replace", Set.of(1), source, pattern);
+            parity.assertParity("regexp_replace", Set.of(1), source, pattern, varchar("<$1>"));
+        }
+
+        // Explicit char(p) trailing-space assertions (padding matters: 'a' padded to char(2) is 'a ')
+        assertThat(assertions.expression("regexp_like('ab', CAST('a' AS char(2)))")).isEqualTo(false);
+        assertThat(assertions.expression("regexp_like('a ', CAST('a' AS char(2)))")).isEqualTo(true);
+
+        // NULL pattern resolves cleanly across varchar and char(p) overloads
+        assertThat(assertions.expression("regexp_like('abc', NULL)")).isNull(BOOLEAN);
+        assertThat(assertions.expression("regexp_count('abc', NULL)")).isNull(BIGINT);
+        assertThat(assertions.expression("regexp_extract('abc', NULL)")).isNull(createVarcharType(3));
+        assertThat(assertions.expression("regexp_replace('abc', NULL)")).isNull(createVarcharType(3));
+
+        // Invalid constant pattern falls back to row evaluation and fails with INVALID_FUNCTION_ARGUMENT
+        assertTrinoExceptionThrownBy(assertions.expression("regexp_count('abc', '[')")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+        assertTrinoExceptionThrownBy(assertions.expression("regexp_extract('abc', '[')")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+        assertTrinoExceptionThrownBy(assertions.expression("regexp_replace('abc', '[')")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+    }
+
+    @Test
+    public void testConstantPatternsShareTemplateAndIsolateDeclinedPatterns()
+    {
+        TestingFunctionResolution functions = new TestingFunctionResolution(assertions.getQueryRunner());
+        IrExpressionOptimizer optimizer = IrExpressionOptimizer.newOptimizer(functions.getPlannerContext());
+        PageFunctionCompiler compiler = functions.getPageFunctionCompiler(100);
+
+        Reference source = new Reference(VARCHAR, "s");
+        Map<Symbol, Integer> layout = Map.of(new Symbol(VARCHAR, "s"), 0);
+        Block input = writeNativeValue(VARCHAR, utf8Slice("abcde"));
+
+        // Invalid pattern declines partial evaluation and caches the unspecialized template
+        Call invalidCall = regexpLikeCall(functions, source, "[");
+        Expression optimizedInvalid = optimizer.process(invalidCall, testSession(), emptySymbolAllocator(), ImmutableMap.of()).orElse(invalidCall);
+        assertThat(optimizedInvalid).isInstanceOfSatisfying(Call.class, call ->
+                assertThat(call.function().partialApplication()).isEmpty());
+        assertTrinoExceptionThrownBy(() -> project(compiler, optimizedInvalid, layout, new Page(input)))
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+        assertThat(compiler.getProjectionTemplateCache().size()).isEqualTo(1);
+
+        // Valid patterns of different lengths must NOT hit the unspecialized template and MUST share 1 specialized template
+        for (String pattern : List.of("a.*", "abcd.*", "z.*")) {
+            Call validCall = regexpLikeCall(functions, source, pattern);
+            Expression optimized = optimizer.process(validCall, testSession(), emptySymbolAllocator(), ImmutableMap.of()).orElseThrow();
+            assertThat(optimized).isInstanceOfSatisfying(Call.class, call ->
+                    assertThat(call.function().partialApplication())
+                            .hasValueSatisfying(partial -> assertThat(partial.boundArguments().keySet()).containsExactly(1)));
+            Block result = project(compiler, optimized, layout, new Page(input));
+            assertThat(BOOLEAN.getBoolean(result, 0)).isEqualTo(!pattern.startsWith("z"));
+        }
+
+        // 1 unspecialized template + 1 shared specialized template across all 3 valid patterns
+        assertThat(compiler.getProjectionTemplateCache().size()).isEqualTo(2);
+        assertThat(compiler.getProjectionTemplateCache().getRequestCount()).isEqualTo(4);
+        assertThat(compiler.getProjectionTemplateCache().getHitRate()).isEqualTo(0.5);
+    }
+
+    private static Call regexpLikeCall(TestingFunctionResolution functions, Reference source, String pattern)
+    {
+        Type patternType = createVarcharType(pattern.length());
+        ResolvedFunction regexpLike = functions.resolveFunction("regexp_like", fromTypes(VARCHAR, patternType));
+        Type formalPatternType = regexpLike.signature().getArgumentType(1);
+        Expression patternArgument = new Constant(patternType, utf8Slice(pattern));
+        if (!patternType.equals(formalPatternType)) {
+            patternArgument = new Cast(patternArgument, formalPatternType);
+        }
+        return new Call(regexpLike, List.of(source, patternArgument));
+    }
+
+    @Test
+    public void testDynamicLambdaReplaceMultipleRows()
+    {
+        Session session = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(MERGE_PROJECT_WITH_VALUES, "false")
+                .build();
+        assertThat(assertions.query(
+                session,
+                "SELECT regexp_replace(s, p, x -> upper(x[1])) " +
+                        "FROM (VALUES ('a1b2', '([a-z])'), ('c3d4', '([c-d])'), ('e5f6', '([0-9])')) t(s, p)"))
+                .matches("VALUES VARCHAR 'A1B2', VARCHAR 'C3D4', VARCHAR 'e5f6'");
+    }
+
+    @Test
+    public void testSqlRoutinesWithDistinctConstantPatterns()
+    {
+        assertThat(assertions.query(
+                """
+                WITH
+                  FUNCTION fa(x varchar) RETURNS boolean RETURN regexp_like(x, '^a'),
+                  FUNCTION fb(x varchar) RETURNS boolean RETURN regexp_like(x, '^b')
+                SELECT s, fa(s), fb(s)
+                FROM (VALUES 'apple', 'banana') t(s)
+                WHERE rand() >= 0
+                """))
+                .matches("VALUES ('apple', true, false), ('banana', false, true)");
     }
 }

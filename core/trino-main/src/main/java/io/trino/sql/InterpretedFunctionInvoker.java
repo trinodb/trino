@@ -29,6 +29,8 @@ import java.lang.invoke.MethodHandle;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BOXED_NULLABLE;
@@ -48,6 +50,24 @@ public class InterpretedFunctionInvoker
         this.functionManager = requireNonNull(functionManager, "functionManager is null");
     }
 
+    public record PreparedInvocation(ScalarFunctionImplementation implementation, Optional<Object> receiver)
+    {
+        public PreparedInvocation
+        {
+            requireNonNull(implementation, "implementation is null");
+            requireNonNull(receiver, "receiver is null");
+        }
+    }
+
+    public PreparedInvocation prepare(ResolvedFunction function)
+    {
+        ScalarFunctionImplementation implementation = functionManager.getScalarFunctionImplementation(
+                function,
+                getInvocationConvention(function.signature(), function.functionNullability()));
+        Optional<Object> receiver = resolveReceiver(function, implementation);
+        return new PreparedInvocation(implementation, receiver);
+    }
+
     public Object invoke(ResolvedFunction function, ConnectorSession session, Object... arguments)
     {
         return invoke(function, session, Arrays.asList(arguments));
@@ -60,20 +80,24 @@ public class InterpretedFunctionInvoker
      */
     public Object invoke(ResolvedFunction function, ConnectorSession session, List<Object> arguments)
     {
-        ScalarFunctionImplementation implementation = functionManager.getScalarFunctionImplementation(function, getInvocationConvention(function.signature(), function.functionNullability()));
+        return invoke(function, session, arguments, () -> prepare(function));
+    }
+
+    public Object invoke(ResolvedFunction function, ConnectorSession session, List<Object> arguments, Supplier<PreparedInvocation> preparedSupplier)
+    {
+        for (int i = 0; i < arguments.size(); i++) {
+            // if argument is null and function does not handle nulls, result is null
+            if (arguments.get(i) == null && !function.functionNullability().isArgumentNullable(i)) {
+                return null;
+            }
+        }
+
+        PreparedInvocation prepared = preparedSupplier.get();
+        ScalarFunctionImplementation implementation = prepared.implementation();
         MethodHandle method = implementation.getMethodHandle();
 
         List<Object> actualArguments = new ArrayList<>();
-
-        // handle function on instance method, to allow use of fields
-        if (implementation.getInstanceFactory().isPresent()) {
-            try {
-                actualArguments.add(implementation.getInstanceFactory().get().invoke());
-            }
-            catch (Throwable throwable) {
-                throw propagate(throwable);
-            }
-        }
+        prepared.receiver().ifPresent(actualArguments::add);
 
         // add session
         if (method.type().parameterCount() > actualArguments.size() && method.type().parameterType(actualArguments.size()) == ConnectorSession.class) {
@@ -83,13 +107,7 @@ public class InterpretedFunctionInvoker
         int lambdaArgumentIndex = 0;
         for (int i = 0; i < arguments.size(); i++) {
             Object argument = arguments.get(i);
-
-            // if argument is null and function does not handle nulls, result is null
-            if (argument == null && !function.functionNullability().isArgumentNullable(i)) {
-                return null;
-            }
-
-            if (function.signature().getArgumentTypes().get(i) instanceof FunctionType) {
+            if (function.signature().getArgumentType(i) instanceof FunctionType) {
                 argument = asInterfaceInstance(implementation.getLambdaInterfaces().get(lambdaArgumentIndex), (MethodHandle) argument);
                 lambdaArgumentIndex++;
             }
@@ -105,11 +123,36 @@ public class InterpretedFunctionInvoker
         }
     }
 
+    private Optional<Object> resolveReceiver(ResolvedFunction function, ScalarFunctionImplementation implementation)
+    {
+        if (function.partialApplication().isPresent()) {
+            Object state = functionManager.requirePartialEvaluationState(function);
+            if (implementation.getInstanceFactory().isPresent()) {
+                try {
+                    return Optional.of(implementation.getInstanceFactory().orElseThrow().invoke(state));
+                }
+                catch (Throwable throwable) {
+                    throw propagate(throwable);
+                }
+            }
+            return Optional.of(state);
+        }
+        if (implementation.getInstanceFactory().isPresent()) {
+            try {
+                return Optional.of(implementation.getInstanceFactory().orElseThrow().invoke());
+            }
+            catch (Throwable throwable) {
+                throw propagate(throwable);
+            }
+        }
+        return Optional.empty();
+    }
+
     private static InvocationConvention getInvocationConvention(BoundSignature signature, FunctionNullability functionNullability)
     {
         ImmutableList.Builder<InvocationArgumentConvention> argumentConventions = ImmutableList.builder();
-        for (int i = 0; i < signature.getArgumentTypes().size(); i++) {
-            Type type = signature.getArgumentTypes().get(i);
+        for (int i = 0; i < signature.getArity(); i++) {
+            Type type = signature.getArgumentType(i);
             if (type instanceof FunctionType) {
                 argumentConventions.add(FUNCTION);
             }

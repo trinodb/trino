@@ -20,7 +20,7 @@ import io.trino.Session;
 import io.trino.json.Json;
 import io.trino.json.JsonItems;
 import io.trino.operator.scalar.BitwiseFunctions;
-import io.trino.operator.scalar.JoniRegexpFunctions;
+import io.trino.operator.scalar.JoniRegexp;
 import io.trino.operator.scalar.JsonFunctions;
 import io.trino.operator.scalar.JsonPath;
 import io.trino.operator.scalar.MathFunctions;
@@ -63,8 +63,8 @@ import java.util.Objects;
 import java.util.function.BiPredicate;
 import java.util.stream.LongStream;
 
+import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
-import static io.trino.operator.scalar.JoniRegexpCasts.joniRegexp;
 import static io.trino.server.testing.TestingTrinoServer.SESSION_START_TIME_PROPERTY;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -2465,15 +2465,15 @@ public class TestExpressionCompiler
             for (String pattern : stringRights) {
                 assertThat(assertions.function("regexp_like", toLiteral(value), toLiteral(pattern)))
                         .hasType(BOOLEAN)
-                        .isEqualTo((value == null || pattern == null) ? null : JoniRegexpFunctions.regexpLike(utf8Slice(value), joniRegexp(utf8Slice(pattern))));
+                        .isEqualTo((value == null || pattern == null) ? null : JoniRegexp.compile(utf8Slice(pattern)).like(utf8Slice(value)));
 
                 assertThat(assertions.function("regexp_replace", toLiteral(value), toLiteral(pattern)))
                         .hasType(value == null ? VARCHAR : createVarcharType(value.length()))
-                        .isEqualTo(value == null || pattern == null ? null : JoniRegexpFunctions.regexpReplace(utf8Slice(value), joniRegexp(utf8Slice(pattern))).toStringUtf8());
+                        .isEqualTo(value == null || pattern == null ? null : JoniRegexp.compile(utf8Slice(pattern)).replace(utf8Slice(value), EMPTY_SLICE).toStringUtf8());
 
                 assertThat(assertions.function("regexp_extract", toLiteral(value), toLiteral(pattern)))
                         .hasType(value == null ? VARCHAR : createVarcharType(value.length()))
-                        .isEqualTo(value == null || pattern == null ? null : toString(JoniRegexpFunctions.regexpExtract(utf8Slice(value), joniRegexp(utf8Slice(pattern)))));
+                        .isEqualTo(value == null || pattern == null ? null : toString(JoniRegexp.compile(utf8Slice(pattern)).extract(utf8Slice(value), 0)));
             }
         }
     }

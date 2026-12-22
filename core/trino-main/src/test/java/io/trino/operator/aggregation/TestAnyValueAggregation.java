@@ -14,7 +14,6 @@
 package io.trino.operator.aggregation;
 
 import com.google.common.collect.ImmutableList;
-import io.trino.FeaturesConfig;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.metadata.TypeRegistry;
 import io.trino.spi.type.ArrayType;
@@ -47,7 +46,7 @@ public class TestAnyValueAggregation
     @Test
     public void testAllRegistered()
     {
-        Collection<Type> standardTypes = new TypeRegistry(new TypeOperators(), new FeaturesConfig()).getTypes();
+        Collection<Type> standardTypes = new TypeRegistry(new TypeOperators()).getTypes();
         for (Type valueType : standardTypes) {
             assertThat(FUNCTION_RESOLUTION.getAggregateFunction("any_value", fromTypes(valueType))).isNotNull();
         }

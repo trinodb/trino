@@ -13,6 +13,7 @@
  */
 package io.trino.sql.planner;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
 import io.trino.FullConnectorSession;
 import io.trino.Session;
@@ -73,12 +74,15 @@ public class InternalConnectorExpressionEvaluator
                             // otherwise it has duplicate element issue
                             (existing, _) -> existing));
 
+            SymbolAllocator symbolAllocator = new SymbolAllocator(variableMappings.values());
             // $engine_expression calls are translated by deserializing their payload, so the
             // resulting IR contains the wrapped predicate inlined
-            irExpression = ConnectorExpressionTranslator.translate(
-                    session, connectorExpression, plannerContext, variableMappings, new SymbolAllocator(variableMappings.values()));
+            Expression translated = ConnectorExpressionTranslator.translate(
+                    session, connectorExpression, plannerContext, variableMappings, symbolAllocator);
+            irExpression = optimizer.process(translated, session, symbolAllocator, ImmutableMap.of())
+                    .orElse(translated);
 
-            columnSymbols = SymbolsExtractor.extractUnique(irExpression);
+            columnSymbols = SymbolsExtractor.extractUnique(translated);
         }
 
         @Override

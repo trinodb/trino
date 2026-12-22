@@ -15,8 +15,10 @@ package io.trino.operator.scalar.timetz;
 
 import io.airlift.slice.Slice;
 import io.trino.operator.scalar.TimeField;
+import io.trino.spi.function.ConstantArgument;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
+import io.trino.spi.function.PartialEvaluation;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimeWithTimeZone;
@@ -38,15 +40,30 @@ public final class DateDiff
 {
     private DateDiff() {}
 
-    @LiteralParameters({"x", "p"})
+    @LiteralParameters("p")
     @SqlType(StandardTypes.BIGINT)
     public static long diff(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType(StandardTypes.VARCHAR) Slice unit,
             @SqlType("time(p) with time zone") long left,
             @SqlType("time(p) with time zone") long right)
     {
+        return diff(TimeField.match(unit), left, right);
+    }
+
+    @LiteralParameters("p")
+    @SqlType(StandardTypes.BIGINT)
+    public static long diff(
+            @SqlType(StandardTypes.VARCHAR) Slice unit,
+            @SqlType("time(p) with time zone") LongTimeWithTimeZone left,
+            @SqlType("time(p) with time zone") LongTimeWithTimeZone right)
+    {
+        return diff(TimeField.match(unit), left, right);
+    }
+
+    private static long diff(TimeField field, long left, long right)
+    {
         long nanos = normalize(right) - normalize(left);
-        return switch (TimeField.match(unit)) {
+        return switch (field) {
             case MILLISECOND -> nanos / NANOSECONDS_PER_MILLISECOND;
             case SECOND -> nanos / NANOSECONDS_PER_SECOND;
             case MINUTE -> nanos / NANOSECONDS_PER_MINUTE;
@@ -54,19 +71,41 @@ public final class DateDiff
         };
     }
 
-    @LiteralParameters({"x", "p"})
-    @SqlType(StandardTypes.BIGINT)
-    public static long diff(
-            @SqlType("varchar(x)") Slice unit,
-            @SqlType("time(p) with time zone") LongTimeWithTimeZone left,
-            @SqlType("time(p) with time zone") LongTimeWithTimeZone right)
+    private static long diff(TimeField field, LongTimeWithTimeZone left, LongTimeWithTimeZone right)
     {
         long picos = normalize(right) - normalize(left);
-        return switch (TimeField.match(unit)) {
+        return switch (field) {
             case MILLISECOND -> picos / PICOSECONDS_PER_MILLISECOND;
             case SECOND -> picos / PICOSECONDS_PER_SECOND;
             case MINUTE -> picos / PICOSECONDS_PER_MINUTE;
             case HOUR -> picos / PICOSECONDS_PER_HOUR;
         };
+    }
+
+    @PartialEvaluation(neverFails = true)
+    public record ConstantUnit(TimeField field)
+    {
+        public ConstantUnit(@ConstantArgument(0) Slice unit)
+        {
+            this(TimeField.match(unit));
+        }
+
+        @LiteralParameters("p")
+        @SqlType(StandardTypes.BIGINT)
+        public long diff(
+                @SqlType("time(p) with time zone") long left,
+                @SqlType("time(p) with time zone") long right)
+        {
+            return DateDiff.diff(field, left, right);
+        }
+
+        @LiteralParameters("p")
+        @SqlType(StandardTypes.BIGINT)
+        public long diff(
+                @SqlType("time(p) with time zone") LongTimeWithTimeZone left,
+                @SqlType("time(p) with time zone") LongTimeWithTimeZone right)
+        {
+            return DateDiff.diff(field, left, right);
+        }
     }
 }

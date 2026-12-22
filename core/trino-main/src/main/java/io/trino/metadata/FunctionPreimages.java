@@ -16,6 +16,7 @@ package io.trino.metadata;
 import io.trino.Session;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.DomainPreimage.Context;
 import io.trino.spi.function.DomainProjection;
 import io.trino.spi.function.InvocationConvention;
@@ -84,14 +85,15 @@ public final class FunctionPreimages
     /// An empty result means that the function is nondeterministic or has no registered provider.
     public Optional<BoundPreimage> bind(Session session, ResolvedFunction function, int argument, List<Optional<NullableValue>> constants, Exactness exactness)
     {
+        BoundSignature originalSignature = function.originalSignature();
         // Function-typed arguments cannot be constants, so such a call has no projectable shape.
-        if (!function.deterministic() || function.signature().getArgumentTypes().stream().anyMatch(FunctionType.class::isInstance)) {
+        if (!function.deterministic() || originalSignature.getArgumentTypes().stream().anyMatch(FunctionType.class::isInstance)) {
             return Optional.empty();
         }
         return projection(session, function).map(projection -> {
             ConnectorSession connectorSession = session.toConnectorSession(function.catalogHandle());
             CharVarcharCoercion charVarcharCoercion = getCharVarcharCoercion(session);
-            return new BoundPreimage(projection, new Context(connectorSession, function.signature(), argument, constants, exactness, new PreimageFunctionDependencies()
+            return new BoundPreimage(projection, new Context(connectorSession, originalSignature, argument, constants, exactness, new PreimageFunctionDependencies()
             {
                 @Override
                 public Object invoke(List<Object> values)
@@ -170,8 +172,8 @@ public final class FunctionPreimages
     private Invoker createInvoker(ResolvedFunction function)
     {
         // Preimage functions never accept nulls and never return null for non-null arguments.
-        int arity = function.signature().getArgumentTypes().size();
-        ScalarFunctionImplementation implementation = functionManager.getScalarFunctionImplementation(
+        int arity = function.originalSignature().getArity();
+        ScalarFunctionImplementation implementation = functionManager.getOriginalScalarFunctionImplementation(
                 function,
                 new InvocationConvention(nCopies(arity, NEVER_NULL), FAIL_ON_NULL, true, true));
         MethodHandle method = implementation.getMethodHandle();

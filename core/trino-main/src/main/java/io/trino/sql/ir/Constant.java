@@ -40,7 +40,6 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.VariantType;
 import io.trino.spi.variant.Variant;
 import io.trino.type.CodePoints;
-import io.trino.type.JoniRegexp;
 import io.trino.type.JsonType;
 import io.trino.type.LikePattern;
 import io.trino.type.LongInterval;
@@ -93,19 +92,28 @@ public record Constant(Type type, @JsonIgnore Object value)
         if (!(other instanceof Constant that) || !type.equals(that.type)) {
             return false;
         }
-        if (!hasExactValueEquality(type)) {
-            return value == that.value;
-        }
-        return valuesEqual(type, value, that.value);
+        return constantValuesEqual(type, value, that.value);
     }
 
     @Override
     public int hashCode()
     {
-        int valueHash = hasExactValueEquality(type)
+        return 31 * type.hashCode() + constantValueHashCode(type, value);
+    }
+
+    public static boolean constantValuesEqual(Type type, Object left, Object right)
+    {
+        if (!hasExactValueEquality(type)) {
+            return left == right;
+        }
+        return valuesEqual(type, left, right);
+    }
+
+    public static int constantValueHashCode(Type type, Object value)
+    {
+        return hasExactValueEquality(type)
                 ? valueHashCode(type, value)
                 : System.identityHashCode(value);
-        return 31 * type.hashCode() + valueHash;
     }
 
     // Only recurse or compare by value when every leaf type has stable, representation-exact
@@ -137,7 +145,6 @@ public record Constant(Type type, @JsonIgnore Object value)
                         javaType == LongInterval.class ||
                         javaType == Geometry.class ||
                         javaType == CodePoints.class ||
-                        javaType == JoniRegexp.class ||
                         javaType == JsonPath.class ||
                         javaType == LikePattern.class ||
                         javaType == IrJsonPath.class ||

@@ -32,6 +32,7 @@ import java.lang.invoke.MethodHandle;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -135,7 +136,8 @@ public class BytecodeGeneratorContext
                 .map(this::argumentCompiler)
                 .collect(toImmutableList());
 
-        Function<MethodHandle, BytecodeNode> instance = instanceFactory -> scope.getThis().getField(cachedInstanceBinder.getCachedInstance(instanceFactory));
+        BiFunction<MethodHandle, Optional<Binding>, BytecodeNode> instance = (instanceFactory, stateBinding) ->
+                scope.getThis().getField(cachedInstanceBinder.getCachedInstance(instanceFactory, stateBinding));
 
         return generateFullInvocation(scope, resolvedFunction, functionManager, instance, argumentCompilers, callSiteBinder);
     }

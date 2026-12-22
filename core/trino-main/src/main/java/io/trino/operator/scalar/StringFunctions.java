@@ -27,12 +27,17 @@ import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.block.VariableWidthBlockBuilder;
 import io.trino.spi.function.BlockIndex;
 import io.trino.spi.function.BlockPosition;
+import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.ColumnarScalar;
+import io.trino.spi.function.ConstantArgument;
 import io.trino.spi.function.Constraint;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.OperatorType;
+import io.trino.spi.function.PartialEvaluation;
+import io.trino.spi.function.PartialEvaluationResult;
+import io.trino.spi.function.PartialEvaluator;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.ScalarOperator;
 import io.trino.spi.function.SelectedPositions;
@@ -46,9 +51,12 @@ import io.trino.type.CodePoints;
 import io.trino.type.CodePointsType;
 import io.trino.util.Soundex;
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
+import jakarta.annotation.Nullable;
 
 import java.text.Normalizer;
+import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.function.IntUnaryOperator;
 
 import static com.google.common.math.LongMath.saturatedAdd;
 import static io.airlift.slice.SliceUtf8.countCodePoints;
@@ -1179,21 +1187,20 @@ public final class StringFunctions
 
     @ColumnarScalar
     @ScalarFunction("normalize")
-    @LiteralParameters({"x", "y"})
+    @LiteralParameters("x")
     @SqlType(StandardTypes.VARCHAR)
-    public static Block normalizeColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType("varchar(y)") Block form)
+    public static Block normalizeColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType(StandardTypes.VARCHAR) Block form)
     {
         return NormalizeBlockProjection.project(selectedPositions, column, form);
     }
 
     @Description("Transforms the string to normalized form")
     @ScalarFunction
-    @LiteralParameters({"x", "y"})
+    @LiteralParameters("x")
     @SqlType(StandardTypes.VARCHAR)
-    public static Slice normalize(@SqlType("varchar(x)") Slice slice, @SqlType("varchar(y)") Slice form)
+    public static Slice normalize(@SqlType("varchar(x)") Slice slice, @SqlType(StandardTypes.VARCHAR) Slice form)
     {
-        Normalizer.Form targetForm = parseNormalizationForm(form);
-        return utf8Slice(Normalizer.normalize(slice.toStringUtf8(), targetForm));
+        return normalize(slice, parseNormalizationForm(form));
     }
 
     static Normalizer.Form parseNormalizationForm(Slice form)
@@ -1203,6 +1210,28 @@ public final class StringFunctions
         }
         catch (IllegalArgumentException e) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Normalization form must be one of [NFD, NFC, NFKD, NFKC]");
+        }
+    }
+
+    private static Slice normalize(Slice slice, Normalizer.Form form)
+    {
+        return utf8Slice(Normalizer.normalize(slice.toStringUtf8(), form));
+    }
+
+    @ScalarFunction("normalize")
+    @PartialEvaluation(neverFails = true)
+    public record ConstantNormalize(Normalizer.Form form)
+    {
+        public ConstantNormalize(@ConstantArgument(1) Slice form)
+        {
+            this(parseNormalizationForm(form));
+        }
+
+        @LiteralParameters("x")
+        @SqlType(StandardTypes.VARCHAR)
+        public Slice normalize(@SqlType("varchar(x)") Slice slice)
+        {
+            return StringFunctions.normalize(slice, form);
         }
     }
 
@@ -1265,6 +1294,22 @@ public final class StringFunctions
         return OptionalInt.empty();
     }
 
+    @ScalarFunction("from_utf8")
+    @PartialEvaluation(neverFails = true)
+    public record ConstantFromUtf8WithReplacement(OptionalInt replacementCodePoint)
+    {
+        public ConstantFromUtf8WithReplacement(@ConstantArgument(1) Slice replacementCharacter)
+        {
+            this(parseFromUtf8StringReplacement(replacementCharacter));
+        }
+
+        @SqlType(StandardTypes.VARCHAR)
+        public Slice fromUtf8(@SqlType(StandardTypes.VARBINARY) Slice slice)
+        {
+            return SliceUtf8.fixInvalidUtf8(slice, replacementCodePoint);
+        }
+    }
+
     @Description("Decodes the UTF-8 encoded string")
     @ScalarFunction
     @SqlType(StandardTypes.VARCHAR)
@@ -1279,6 +1324,22 @@ public final class StringFunctions
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid replacement character");
         }
         return OptionalInt.of((int) replacementCodePoint);
+    }
+
+    @ScalarFunction("from_utf8")
+    @PartialEvaluation(neverFails = true)
+    public record ConstantFromUtf8WithCodePoint(OptionalInt replacementCodePoint)
+    {
+        public ConstantFromUtf8WithCodePoint(@ConstantArgument(1) long replacementCodePoint)
+        {
+            this(parseFromUtf8CodePointReplacement(replacementCodePoint));
+        }
+
+        @SqlType(StandardTypes.VARCHAR)
+        public Slice fromUtf8(@SqlType(StandardTypes.VARBINARY) Slice slice)
+        {
+            return SliceUtf8.fixInvalidUtf8(slice, replacementCodePoint);
+        }
     }
 
     @ColumnarScalar
@@ -1385,27 +1446,35 @@ public final class StringFunctions
 
     @ColumnarScalar
     @ScalarFunction("translate")
-    @LiteralParameters({"x", "y", "z"})
+    @LiteralParameters("x")
     @SqlType(StandardTypes.VARCHAR)
     public static Block translateColumnar(
             SelectedPositions selectedPositions,
             @SqlType("varchar(x)") Block source,
-            @SqlType("varchar(y)") Block from,
-            @SqlType("varchar(z)") Block to)
+            @SqlType(StandardTypes.VARCHAR) Block from,
+            @SqlType(StandardTypes.VARCHAR) Block to)
     {
         return TranslateBlockProjection.project(selectedPositions, source, from, to);
     }
 
     @Description("Translate characters from the source string based on original and translations strings")
     @ScalarFunction
-    @LiteralParameters({"x", "y", "z"})
+    @LiteralParameters("x")
     @SqlType(StandardTypes.VARCHAR)
-    public static Slice translate(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice from, @SqlType("varchar(z)") Slice to)
+    public static Slice translate(@SqlType("varchar(x)") Slice source, @SqlType(StandardTypes.VARCHAR) Slice from, @SqlType(StandardTypes.VARCHAR) Slice to)
     {
+        if (from.length() == 0) {
+            return source;
+        }
         if (isAscii(from) && isAscii(to) && isAscii(source)) {
-            return translateAscii(source, from, to);
+            return translateAscii(source, asciiTranslationTable(from, to));
         }
 
+        return translateWithMap(source, translationMap(from, to));
+    }
+
+    private static Int2IntOpenHashMap translationMap(Slice from, Slice to)
+    {
         int[] fromCodePoints = castToCodePoints(from);
         int[] toCodePoints = castToCodePoints(to);
 
@@ -1415,8 +1484,7 @@ public final class StringFunctions
             int fromCodePoint = fromCodePoints[index];
             map.putIfAbsent(fromCodePoint, index < toCodePoints.length ? toCodePoints[index] : TRANSLATE_DELETED);
         }
-
-        return translateWithMap(source, map);
+        return map;
     }
 
     static final int TRANSLATE_UNCHANGED = -2;
@@ -1424,21 +1492,33 @@ public final class StringFunctions
 
     static Slice translateWithMap(Slice source, Int2IntOpenHashMap map)
     {
+        return translateCodePoints(source, codePoint -> {
+            int translatedCodePoint = map.get(codePoint);
+            if (translatedCodePoint == TRANSLATE_UNCHANGED) {
+                return codePoint;
+            }
+            return translatedCodePoint;
+        });
+    }
+
+    private static Slice translateWithAsciiTable(Slice source, byte[] translations)
+    {
+        return translateCodePoints(source, codePoint -> codePoint < 128 ? translations[codePoint] : codePoint);
+    }
+
+    private static Slice translateCodePoints(Slice source, IntUnaryOperator translator)
+    {
         int[] sourceCodePoints = castToCodePoints(source);
         int[] targetCodePoints = new int[sourceCodePoints.length];
         int targetPositions = 0;
         int targetBytes = 0;
-        for (int index = 0; index < sourceCodePoints.length; index++) {
-            int codePoint = sourceCodePoints[index];
-            int translatedCodePoint = map.get(codePoint);
+        for (int codePoint : sourceCodePoints) {
+            int translatedCodePoint = translator.applyAsInt(codePoint);
             if (translatedCodePoint == TRANSLATE_DELETED) {
                 continue;
             }
-            if (translatedCodePoint != TRANSLATE_UNCHANGED) {
-                codePoint = translatedCodePoint;
-            }
-            targetCodePoints[targetPositions++] = codePoint;
-            targetBytes += lengthOfCodePoint(codePoint);
+            targetCodePoints[targetPositions++] = translatedCodePoint;
+            targetBytes += lengthOfCodePoint(translatedCodePoint);
         }
 
         Slice target = Slices.allocate(targetBytes);
@@ -1450,7 +1530,7 @@ public final class StringFunctions
         return target;
     }
 
-    private static Slice translateAscii(Slice source, Slice from, Slice to)
+    private static byte[] asciiTranslationTable(Slice from, Slice to)
     {
         // the translation of each ASCII character, or -1 to delete it
         byte[] translations = ASCII_IDENTITY.clone();
@@ -1458,7 +1538,11 @@ public final class StringFunctions
         for (int index = from.length() - 1; index >= 0; index--) {
             translations[from.getByte(index)] = index < to.length() ? to.getByte(index) : -1;
         }
+        return translations;
+    }
 
+    private static Slice translateAscii(Slice source, byte[] translations)
+    {
         byte[] sourceBytes = source.byteArray();
         int sourceOffset = source.byteArrayOffset();
         byte[] target = new byte[source.length()];
@@ -1470,6 +1554,60 @@ public final class StringFunctions
             }
         }
         return Slices.wrappedBuffer(target, 0, targetLength);
+    }
+
+    @ScalarFunction("translate")
+    @PartialEvaluation
+    public static final class ConstantTranslate
+    {
+        @Nullable
+        private final byte[] asciiTranslations;
+        @Nullable
+        private final Int2IntOpenHashMap map;
+
+        public ConstantTranslate(@ConstantArgument(1) Slice from, @ConstantArgument(2) Slice to)
+        {
+            if (from.length() == 0) {
+                this.asciiTranslations = null;
+                this.map = null;
+            }
+            else if (isAscii(from) && isAscii(to)) {
+                this.asciiTranslations = asciiTranslationTable(from, to);
+                this.map = null;
+            }
+            else {
+                this.asciiTranslations = null;
+                this.map = translationMap(from, to);
+            }
+        }
+
+        @PartialEvaluator
+        public static Optional<PartialEvaluationResult.Identity> partiallyEvaluate(
+                BoundSignature boundSignature,
+                @ConstantArgument(1) Slice from,
+                @ConstantArgument(2) Slice to)
+        {
+            if (from.length() == 0 && boundSignature.getArgumentType(0).equals(boundSignature.getReturnType())) {
+                return Optional.of(new PartialEvaluationResult.Identity(0));
+            }
+            return Optional.empty();
+        }
+
+        @LiteralParameters("x")
+        @SqlType(StandardTypes.VARCHAR)
+        public Slice translate(@SqlType("varchar(x)") Slice source)
+        {
+            if (asciiTranslations != null) {
+                if (isAscii(source)) {
+                    return translateAscii(source, asciiTranslations);
+                }
+                return translateWithAsciiTable(source, asciiTranslations);
+            }
+            if (map != null) {
+                return translateWithMap(source, map);
+            }
+            return source;
+        }
     }
 
     @Description("Encodes a string into a Soundex value")

@@ -27,7 +27,6 @@ import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
-import io.trino.spi.type.VarcharType;
 import io.trino.sql.InterpretedFunctionInvoker;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
@@ -37,9 +36,9 @@ import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.ExpressionTreeRewriter;
 import io.trino.sql.ir.IrExpressions.Comparison;
 import io.trino.sql.ir.IsNull;
-import io.trino.sql.ir.optimizer.IrExpressionEvaluator;
 import io.trino.sql.ir.optimizer.IrExpressionOptimizer;
 import io.trino.sql.planner.SymbolAllocator;
+import io.trino.sql.planner.iterative.rule.RemoveRedundantDateTrunc.DateTruncCall;
 
 import java.lang.invoke.MethodHandle;
 import java.time.LocalDate;
@@ -51,7 +50,6 @@ import java.util.Optional;
 import static com.google.common.base.Verify.verify;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.isFunctionPreimagesEnabled;
-import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
@@ -72,6 +70,7 @@ import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.IrUtils.or;
 import static io.trino.sql.ir.Logical.and;
+import static io.trino.sql.planner.iterative.rule.RemoveRedundantDateTrunc.matchDateTrunc;
 import static io.trino.sql.planner.iterative.rule.UnwrapCastInComparison.falseIfNotNull;
 import static io.trino.type.DateTimes.scaleFactor;
 import static java.lang.Math.floorDiv;
@@ -129,7 +128,6 @@ public class UnwrapDateTruncInComparison
         private final Session session;
         private final SymbolAllocator symbolAllocator;
         private final InterpretedFunctionInvoker functionInvoker;
-        private final IrExpressionEvaluator evaluator;
         private final IrExpressionOptimizer optimizer;
 
         public Visitor(PlannerContext plannerContext, Session session, SymbolAllocator symbolAllocator)
@@ -138,7 +136,6 @@ public class UnwrapDateTruncInComparison
             this.session = requireNonNull(session, "session is null");
             this.symbolAllocator = requireNonNull(symbolAllocator, "symbolAllocator is null");
             this.functionInvoker = new InterpretedFunctionInvoker(plannerContext.getFunctionManager());
-            evaluator = plannerContext.getExpressionEvaluator();
             optimizer = plannerContext.getExpressionOptimizer();
         }
 
@@ -151,43 +148,28 @@ public class UnwrapDateTruncInComparison
             }
             // The unwrap logic expects date_trunc(...) on the left. Try the flipped form when the call is on the
             // right, but preserve the original comparison when it cannot be unwrapped.
-            if (isDateTruncCall(comparison.right())) {
-                return tryUnwrapDateTrunc(comparison.operator().flip(), comparison.right(), comparison.left())
+            Optional<DateTruncCall> rightDateTrunc = matchDateTrunc(comparison.right());
+            if (rightDateTrunc.isPresent()) {
+                return tryUnwrapDateTrunc(comparison.operator().flip(), rightDateTrunc.get(), comparison.left())
                         .orElse(expression);
             }
-            return tryUnwrapDateTrunc(comparison.operator(), comparison.left(), comparison.right())
+            return matchDateTrunc(comparison.left())
+                    .flatMap(leftDateTrunc -> tryUnwrapDateTrunc(comparison.operator(), leftDateTrunc, comparison.right()))
                     .orElse(expression);
         }
 
-        private static boolean isDateTruncCall(Expression expression)
-        {
-            return expression instanceof Call call &&
-                    call.function().name().equals(builtinFunctionName("date_trunc")) &&
-                    call.arguments().size() == 2;
-        }
-
         // Simplify `date_trunc(unit, d) ? value`
-        private Optional<Expression> tryUnwrapDateTrunc(ComparisonOperator operator, Expression left, Expression originalRight)
+        private Optional<Expression> tryUnwrapDateTrunc(ComparisonOperator operator, DateTruncCall dateTrunc, Expression originalRight)
         {
             // Expect date_trunc on the left side and value on the right side of the comparison.
             // This is provided by CanonicalizeExpressionRewriter.
+            Slice unitName = dateTrunc.unit();
+            Expression argument = dateTrunc.argument();
+            ResolvedFunction resolvedFunction = dateTrunc.call().function();
+            boolean unitBound = resolvedFunction.partialApplication()
+                    .map(partial -> partial.boundArguments().containsKey(0))
+                    .orElse(false);
 
-            if (!(left instanceof Call call) ||
-                    !call.function().name().equals(builtinFunctionName("date_trunc")) ||
-                    call.arguments().size() != 2) {
-                return Optional.empty();
-            }
-
-            Expression unitExpression = call.arguments().get(0);
-            if (!(unitExpression.type() instanceof VarcharType) || !(unitExpression instanceof Constant)) {
-                return Optional.empty();
-            }
-            Slice unitName = (Slice) evaluator.evaluate(unitExpression, session, ImmutableMap.of());
-            if (unitName == null) {
-                return Optional.empty();
-            }
-
-            Expression argument = call.arguments().get(1);
             Expression right = optimizer.process(originalRight, session, symbolAllocator, ImmutableMap.of()).orElse(originalRight);
 
             if (right instanceof Constant constant && constant.value() == null) {
@@ -206,8 +188,6 @@ public class UnwrapDateTruncInComparison
                 return Optional.empty();
             }
 
-            ResolvedFunction resolvedFunction = call.function();
-
             Optional<SupportedUnit> unitIfSupported = Enums.getIfPresent(SupportedUnit.class, unitName.toStringUtf8().toUpperCase(Locale.ENGLISH)).toJavaUtil();
             if (unitIfSupported.isEmpty()) {
                 return Optional.empty();
@@ -218,7 +198,10 @@ public class UnwrapDateTruncInComparison
                 return Optional.empty();
             }
 
-            Object rangeLow = functionInvoker.invoke(resolvedFunction, session.toConnectorSession(), ImmutableList.of(unitName, rightValue));
+            Object rangeLow = functionInvoker.invoke(
+                    resolvedFunction,
+                    session.toConnectorSession(),
+                    unitBound ? ImmutableList.of(rightValue) : ImmutableList.of(unitName, rightValue));
             int compare = compare(rightType, rangeLow, rightValue);
             verify(compare <= 0, "Truncation of %s value %s resulted in a bigger value %s", rightType, rightValue, rangeLow);
             boolean rightValueAtRangeLow = compare == 0;

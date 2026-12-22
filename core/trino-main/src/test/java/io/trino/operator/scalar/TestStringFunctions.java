@@ -20,6 +20,7 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.metadata.InternalFunctionBundle;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.scalar.PartialEvaluationAssertions.Typed;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
@@ -34,8 +35,11 @@ import io.trino.spi.type.SqlVarbinary;
 import io.trino.spi.type.StandardTypes;
 import io.trino.sql.gen.ColumnarProjectionAssertions;
 import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
+import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.optimizer.IrExpressionOptimizer;
 import io.trino.sql.query.QueryAssertions;
 import io.trino.type.CodePointsType;
 import org.junit.jupiter.api.AfterAll;
@@ -45,10 +49,14 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
 
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.trino.operator.scalar.PartialEvaluationAssertions.varchar;
 import static io.trino.spi.StandardErrorCode.FUNCTION_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.TOO_MANY_ARGUMENTS;
@@ -61,10 +69,13 @@ import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.dictionaryOverRegion;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.sliceBlock;
+import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
+import static io.trino.testing.TestingSession.testSession;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.util.StructuralTestUtil.mapType;
 import static java.util.Collections.nCopies;
@@ -3461,5 +3472,45 @@ public class TestStringFunctions
                 new Input("replacement", VARCHAR, varcharBlock(position -> position % 11 == 5, position -> "R" + position)),
                 new Input("start", BIGINT, longBlock(POSITION_COUNT, position -> position % 13 == 6, position -> INVALID.test(position) ? 0L : (position % 4) + 1)),
                 new Input("length", BIGINT, longBlock(POSITION_COUNT, position -> position % 5)));
+    }
+
+    @Test
+    public void testPartialEvaluationParity()
+    {
+        PartialEvaluationAssertions parity = new PartialEvaluationAssertions(new TestingFunctionResolution(assertions.getQueryRunner()));
+        parity.assertParity("translate", Set.of(1, 2), varchar("abcda"), varchar("a"), varchar("z"));
+        parity.assertParity("translate", Set.of(1, 2), varchar("abcd"), varchar("aac"), varchar("zq"));
+        parity.assertParity("translate", Set.of(1, 2), varchar("abcd"), varchar(""), varchar("z"));
+        parity.assertParity("translate", Set.of(1, 2), varchar("São Paulo"), varchar("aS"), varchar("Ax"));
+        parity.assertParity("translate", Set.of(1, 2), varchar("café"), varchar("éa"), varchar("e"));
+        parity.assertParity("normalize", Set.of(1), varchar("cafe\u0301"), varchar("NFC"));
+        parity.assertParity("from_utf8", Set.of(1), new Typed(VARBINARY, wrappedBuffer((byte) 0x58, (byte) 0xBF)), varchar("#"));
+        parity.assertParity("from_utf8", Set.of(1), new Typed(VARBINARY, wrappedBuffer((byte) 0x58, (byte) 0xBF)), new Typed(BIGINT, 35L));
+
+        assertTrinoExceptionThrownBy(assertions.expression("from_utf8(from_hex('C3A9'), -1)")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid replacement character");
+        assertTrinoExceptionThrownBy(assertions.expression("from_utf8(to_utf8('hello'), -1)")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid replacement character");
+    }
+
+    @Test
+    public void testTranslateEmptyFromReducesToIdentity()
+    {
+        TestingFunctionResolution functions = new TestingFunctionResolution(assertions.getQueryRunner());
+        IrExpressionOptimizer optimizer = IrExpressionOptimizer.newOptimizer(functions.getPlannerContext());
+        Reference source = new Reference(VARCHAR, "x");
+        Call call = new Call(
+                functions.resolveFunction("translate", fromTypes(VARCHAR, VARCHAR, VARCHAR)),
+                List.of(source, new Constant(VARCHAR, utf8Slice("")), new Constant(VARCHAR, utf8Slice("abc"))));
+
+        Optional<Expression> optimized = optimizer.process(call, testSession(), emptySymbolAllocator(), ImmutableMap.of());
+        assertThat(optimized).contains(source);
+
+        // Empty 'from' returns invalid UTF-8 input unchanged on both columnar and row paths
+        Slice invalidUtf8 = wrappedBuffer((byte) 0xFF, (byte) 0xFE);
+        PartialEvaluationAssertions parity = new PartialEvaluationAssertions(functions);
+        parity.assertParity("translate", Set.of(1, 2), new Typed(createVarcharType(2), invalidUtf8), varchar(""), varchar("x"));
     }
 }

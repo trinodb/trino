@@ -14,7 +14,7 @@
 package io.trino.sql.planner.iterative.rule;
 
 import io.airlift.slice.Slice;
-import io.trino.spi.function.CatalogSchemaFunctionName;
+import io.trino.spi.function.BoundSignature;
 import io.trino.spi.type.DateType;
 import io.trino.spi.type.TimeType;
 import io.trino.spi.type.TimeWithTimeZoneType;
@@ -28,7 +28,9 @@ import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.ExpressionTreeRewriter;
 import io.trino.sql.ir.Reference;
 
+import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 
 import static com.google.common.base.Verify.verify;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
@@ -50,28 +52,44 @@ public class RemoveRedundantDateTrunc
         return ExpressionTreeRewriter.rewriteWith(new Visitor(), expression);
     }
 
+    static Optional<DateTruncCall> matchDateTrunc(Expression expression)
+    {
+        if (!(expression instanceof Call call)) {
+            return Optional.empty();
+        }
+        BoundSignature originalSignature = call.function().originalSignature();
+        if (!originalSignature.getName().equals(builtinFunctionName("date_trunc")) || originalSignature.getArity() != 2) {
+            return Optional.empty();
+        }
+        List<Expression> arguments = call.function().interleaveArguments(
+                call.arguments(),
+                constant -> new Constant(constant.getType(), constant.getValue()));
+        Expression unitExpression = arguments.get(0);
+        if (unitExpression.type() instanceof VarcharType && unitExpression instanceof Constant constant && constant.value() != null) {
+            return Optional.of(new DateTruncCall(call, (Slice) constant.value(), arguments.get(1)));
+        }
+        return Optional.empty();
+    }
+
+    record DateTruncCall(Call call, Slice unit, Expression argument) {}
+
     private static class Visitor
             extends io.trino.sql.ir.ExpressionRewriter<Void>
     {
         @Override
         public Expression rewriteCall(Call node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
         {
-            CatalogSchemaFunctionName functionName = node.function().name();
-            if (functionName.equals(builtinFunctionName("date_trunc")) && node.arguments().size() == 2) {
-                Expression unitExpression = node.arguments().get(0);
-                Expression argument = node.arguments().get(1);
-                if (unitExpression.type() instanceof VarcharType &&
-                        unitExpression instanceof Constant constant &&
-                        constant.value() != null) {
-                    Slice unitSlice = (Slice) constant.value();
-                    String unitString = unitSlice.toStringUtf8();
-                    if (isNoOp(unitString.toLowerCase(Locale.ENGLISH), argument.type())) {
-                        verify(isKnownValidUnit(argument.type(), unitSlice),
-                                "Unit %s is incorrectly recognized as a no-op while being invalid for type %s",
-                                unitString,
-                                argument.type());
-                        return treeRewriter.rewrite(argument, context);
-                    }
+            Optional<DateTruncCall> dateTrunc = matchDateTrunc(node);
+            if (dateTrunc.isPresent()) {
+                Slice unitSlice = dateTrunc.get().unit();
+                Expression argument = dateTrunc.get().argument();
+                String unitString = unitSlice.toStringUtf8();
+                if (isNoOp(unitString.toLowerCase(Locale.ENGLISH), argument.type())) {
+                    verify(isKnownValidUnit(argument.type(), unitSlice),
+                            "Unit %s is incorrectly recognized as a no-op while being invalid for type %s",
+                            unitString,
+                            argument.type());
+                    return treeRewriter.rewrite(argument, context);
                 }
             }
 

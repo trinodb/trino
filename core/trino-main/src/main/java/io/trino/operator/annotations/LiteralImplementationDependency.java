@@ -34,6 +34,11 @@ public final class LiteralImplementationDependency
         checkArgument(type == long.class || type == int.class, "Literal parameter %s must be long or int, but is %s", literalName, type);
     }
 
+    public String getLiteralName()
+    {
+        return literalName;
+    }
+
     @Override
     public void declareDependencies(FunctionDependencyDeclarationBuilder builder) {}
 

@@ -114,7 +114,6 @@ import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
 import static io.trino.block.BlockAssertions.createStringArraysBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.scalar.ArrayTransformFunction.ARRAY_TRANSFORM_NAME;
-import static io.trino.operator.scalar.JoniRegexpCasts.joniRegexp;
 import static io.trino.operator.scalar.StringFunctions.castVarcharToCodePoints;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
@@ -143,7 +142,6 @@ import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExcept
 import static io.trino.transaction.InMemoryTransactionManager.createTestTransactionManager;
 import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 import static io.trino.type.CodePointsType.CODE_POINTS;
-import static io.trino.type.JoniRegexpType.JONI_REGEXP;
 import static io.trino.type.JsonPathType.JSON_PATH;
 import static io.trino.type.JsonType.JSON;
 import static io.trino.type.UnknownType.UNKNOWN;
@@ -1104,7 +1102,7 @@ public class TestPageFunctionCompiler
     {
         PageFunctionCompiler cacheCompiler = FUNCTION_RESOLUTION.getPageFunctionCompiler(100);
         ResolvedFunction jsonExtractScalar = FUNCTION_RESOLUTION.resolveFunction("json_extract_scalar", fromTypes(VARCHAR, JSON_PATH));
-        ResolvedFunction joniRegexpLike = FUNCTION_RESOLUTION.resolveFunction("regexp_like", fromTypes(VARCHAR, JONI_REGEXP));
+        ResolvedFunction regexpLike = FUNCTION_RESOLUTION.resolveFunction("regexp_like", fromTypes(VARCHAR, VARCHAR));
         ResolvedFunction leftTrim = FUNCTION_RESOLUTION.resolveFunction("ltrim", fromTypes(VARCHAR, CODE_POINTS));
         Reference input = new Reference(VARCHAR, "c");
         Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(VARCHAR, "c"), 0);
@@ -1121,14 +1119,14 @@ public class TestPageFunctionCompiler
         assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(3);
         assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(2);
 
-        // Separately created Joni regexps with the same pattern: cache hit
-        cacheCompiler.compileProjection(call(joniRegexpLike, input, new Constant(JONI_REGEXP, joniRegexp(utf8Slice("a.*")))), layout, SQL_STANDARD, Optional.empty(), false);
-        cacheCompiler.compileProjection(call(joniRegexpLike, input, new Constant(JONI_REGEXP, joniRegexp(utf8Slice("a.*")))), layout, SQL_STANDARD, Optional.empty(), false);
+        // Separately created varchar slices with the same content: cache hit
+        cacheCompiler.compileProjection(call(regexpLike, input, new Constant(VARCHAR, utf8Slice("a.*"))), layout, SQL_STANDARD, Optional.empty(), false);
+        cacheCompiler.compileProjection(call(regexpLike, input, new Constant(VARCHAR, utf8Slice("a.*"))), layout, SQL_STANDARD, Optional.empty(), false);
         assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(5);
         assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(3);
 
-        // Different Joni regexp: cache miss
-        cacheCompiler.compileProjection(call(joniRegexpLike, input, new Constant(JONI_REGEXP, joniRegexp(utf8Slice("b.*")))), layout, SQL_STANDARD, Optional.empty(), false);
+        // Different varchar slice: cache miss
+        cacheCompiler.compileProjection(call(regexpLike, input, new Constant(VARCHAR, utf8Slice("b.*"))), layout, SQL_STANDARD, Optional.empty(), false);
         assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(6);
         assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(4);
 

@@ -37,6 +37,8 @@ import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.FunctionProvider;
 import io.trino.spi.function.InvocationConvention;
 import io.trino.spi.function.OperatorType;
+import io.trino.spi.function.PartialEvaluationContext;
+import io.trino.spi.function.PartialEvaluationResult;
 import io.trino.spi.function.ScalarFunctionImplementation;
 import io.trino.spi.function.Signature;
 import io.trino.spi.function.WindowFunctionSupplier;
@@ -50,6 +52,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -197,6 +200,38 @@ public class GlobalFunctionCatalog
             InvocationConvention invocationConvention)
     {
         return functions.getFunctionBundle(functionId).getScalarFunctionImplementation(functionId, boundSignature, functionDependencies, invocationConvention);
+    }
+
+    @Override
+    public boolean supportsPartialEvaluation(FunctionId functionId)
+    {
+        return functions.getFunctionBundle(functionId).supportsPartialEvaluation(functionId);
+    }
+
+    @Override
+    public Optional<PartialEvaluationResult> partiallyEvaluate(
+            FunctionId functionId,
+            BoundSignature boundSignature,
+            FunctionDependencies functionDependencies,
+            PartialEvaluationContext context)
+    {
+        return functions.getFunctionBundle(functionId).partiallyEvaluate(functionId, boundSignature, functionDependencies, context);
+    }
+
+    @Override
+    public ScalarFunctionImplementation getPartiallyEvaluatedScalarFunctionImplementation(
+            FunctionId functionId,
+            BoundSignature boundSignature,
+            FunctionDependencies functionDependencies,
+            Set<Integer> constantPositions,
+            InvocationConvention invocationConvention)
+    {
+        return functions.getFunctionBundle(functionId).getPartiallyEvaluatedScalarFunctionImplementation(
+                functionId,
+                boundSignature,
+                functionDependencies,
+                constantPositions,
+                invocationConvention);
     }
 
     @Override

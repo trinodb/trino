@@ -18,6 +18,7 @@ import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
 import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.ResolvedFunction.PartialApplication;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.BlockEncodingSerde;
@@ -209,32 +210,7 @@ public final class SqlRoutineHash
                     hasher.putInt(call.arguments().size());
                     call.arguments().forEach(this::hashExpression);
                 }
-                case Constant constant -> {
-                    Object value = constant.value();
-                    hasher.putBoolean(value == null);
-                    switch (value) {
-                        case null -> {}
-                        case Boolean booleanValue -> hasher.putBoolean(booleanValue);
-                        case Byte byteValue -> hasher.putByte(byteValue);
-                        case Short shortValue -> hasher.putShort(shortValue);
-                        case Integer intValue -> hasher.putInt(intValue);
-                        case Long longValue -> hasher.putLong(longValue);
-                        case Float floatValue -> hasher.putFloat(floatValue);
-                        case Double doubleValue -> hasher.putDouble(doubleValue);
-                        case byte[] byteArrayValue -> hasher.putBytes(byteArrayValue);
-                        case String stringValue -> hasher.putString(stringValue, UTF_8);
-                        case Slice sliceValue -> hasher.putBytes(sliceValue.getBytes());
-                        default -> {
-                            // For complex types (e.g., Block-backed arrays/rows/maps), serialize canonically
-                            BlockBuilder blockBuilder = constant.type().createBlockBuilder(null, 1);
-                            writeNativeValue(constant.type(), blockBuilder, value);
-                            Block block = blockBuilder.build();
-                            SliceOutput output = new DynamicSliceOutput(toIntExact(blockEncodingSerde.estimatedWriteSize(block)));
-                            blockEncodingSerde.writeBlock(output, block);
-                            hasher.putBytes(output.slice().getBytes());
-                        }
-                    }
-                }
+                case Constant constant -> hashConstant(constant.type(), constant.value());
                 case Logical logical -> {
                     hashString(logical.operator().name());
                     hasher.putInt(logical.terms().size());
@@ -307,6 +283,49 @@ public final class SqlRoutineHash
 
             hasher.putInt(function.functionDependencies().size());
             function.functionDependencies().forEach(this::hashResolvedFunction);
+
+            hasher.putBoolean(function.partialApplication().isPresent());
+            if (function.partialApplication().isPresent()) {
+                PartialApplication partial = function.partialApplication().orElseThrow();
+                BoundSignature originalSignature = partial.originalSignature();
+                hashString(originalSignature.getName().toString());
+                hashType(originalSignature.getReturnType());
+                hasher.putInt(originalSignature.getArity());
+                originalSignature.getArgumentTypes().forEach(this::hashType);
+                hasher.putInt(partial.boundArguments().size());
+                partial.boundArguments().forEach((position, constant) -> {
+                    hasher.putInt(position);
+                    hashType(constant.getType());
+                    hashConstant(constant.getType(), constant.getValue());
+                });
+            }
+        }
+
+        private void hashConstant(Type type, Object value)
+        {
+            hasher.putBoolean(value == null);
+            switch (value) {
+                case null -> {}
+                case Boolean booleanValue -> hasher.putBoolean(booleanValue);
+                case Byte byteValue -> hasher.putByte(byteValue);
+                case Short shortValue -> hasher.putShort(shortValue);
+                case Integer intValue -> hasher.putInt(intValue);
+                case Long longValue -> hasher.putLong(longValue);
+                case Float floatValue -> hasher.putFloat(floatValue);
+                case Double doubleValue -> hasher.putDouble(doubleValue);
+                case byte[] byteArrayValue -> hasher.putBytes(byteArrayValue);
+                case String stringValue -> hasher.putString(stringValue, UTF_8);
+                case Slice sliceValue -> hasher.putBytes(sliceValue.getBytes());
+                default -> {
+                    // For complex types (e.g., Block-backed arrays/rows/maps), serialize canonically
+                    BlockBuilder blockBuilder = type.createBlockBuilder(null, 1);
+                    writeNativeValue(type, blockBuilder, value);
+                    Block block = blockBuilder.build();
+                    SliceOutput output = new DynamicSliceOutput(toIntExact(blockEncodingSerde.estimatedWriteSize(block)));
+                    blockEncodingSerde.writeBlock(output, block);
+                    hasher.putBytes(output.slice().getBytes());
+                }
+            }
         }
 
         private void hashString(String string)

@@ -135,7 +135,7 @@ public final class TestingPlannerContext
                     ? DefaultSystemFunctionsHolder.TYPE_OPERATORS
                     : new TypeOperators();
 
-            TypeRegistry typeRegistry = new TypeRegistry(typeOperators, featuresConfig);
+            TypeRegistry typeRegistry = new TypeRegistry(typeOperators);
             TypeManager typeManager = new InternalTypeManager(typeRegistry);
             types.forEach(typeRegistry::addType);
             parametricTypes.forEach(typeRegistry::addParametricType);

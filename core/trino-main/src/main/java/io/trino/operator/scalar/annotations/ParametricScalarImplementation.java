@@ -20,10 +20,13 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.primitives.Primitives;
 import io.trino.metadata.FunctionBinding;
 import io.trino.operator.ParametricImplementation;
+import io.trino.operator.ParametricImplementationsGroup;
 import io.trino.operator.annotations.FunctionsParserHelper;
 import io.trino.operator.annotations.ImplementationDependency;
 import io.trino.operator.scalar.ChoicesSpecializedSqlScalarFunction;
 import io.trino.operator.scalar.ChoicesSpecializedSqlScalarFunction.ScalarImplementationChoice;
+import io.trino.operator.scalar.PartiallyEvaluatedSqlScalarFunction.Choice;
+import io.trino.operator.scalar.PartiallyEvaluatedSqlScalarFunction.Specialization;
 import io.trino.operator.scalar.SpecializedSqlScalarFunction;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.ValueBlock;
@@ -31,7 +34,9 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.function.BlockIndex;
 import io.trino.spi.function.BlockPosition;
 import io.trino.spi.function.BoundSignature;
+import io.trino.spi.function.ConstantArgument;
 import io.trino.spi.function.FunctionDependencies;
+import io.trino.spi.function.FunctionDependencyDeclaration.FunctionDependencyDeclarationBuilder;
 import io.trino.spi.function.FunctionNullability;
 import io.trino.spi.function.InOut;
 import io.trino.spi.function.InvocationConvention.InvocationArgumentConvention;
@@ -53,6 +58,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -66,6 +72,7 @@ import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.ImmutableSortedSet.toImmutableSortedSet;
+import static com.google.common.primitives.Primitives.wrap;
 import static io.trino.operator.ParametricFunctionHelpers.bindDependencies;
 import static io.trino.operator.annotations.FunctionsParserHelper.containsImplementationDependencyAnnotation;
 import static io.trino.operator.annotations.FunctionsParserHelper.containsLegacyNullable;
@@ -74,7 +81,6 @@ import static io.trino.operator.annotations.FunctionsParserHelper.getDeclaredSpe
 import static io.trino.operator.annotations.FunctionsParserHelper.parseLiteralParameters;
 import static io.trino.operator.annotations.FunctionsParserHelper.parseNumericVariableConstraints;
 import static io.trino.operator.annotations.ImplementationDependency.Factory.createDependency;
-import static io.trino.operator.annotations.ImplementationDependency.checkTypeParameters;
 import static io.trino.operator.annotations.ImplementationDependency.getImplementationDependencyAnnotation;
 import static io.trino.operator.annotations.ImplementationDependency.validateImplementationDependencyAnnotation;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
@@ -160,39 +166,65 @@ public class ParametricScalarImplementation
         return functionNullability;
     }
 
-    public Optional<SpecializedSqlScalarFunction> specialize(FunctionBinding functionBinding, FunctionDependencies functionDependencies)
+    public static Stream<ParametricScalarImplementation> allImplementations(ParametricImplementationsGroup<ParametricScalarImplementation> implementations)
     {
-        List<ScalarImplementationChoice> implementationChoices = new ArrayList<>();
-        for (Entry<String, Class<?>> entry : specializedTypeParameters.entrySet()) {
-            if (!entry.getValue().isAssignableFrom(functionBinding.variables().getTypeVariable(entry.getKey()).getJavaType())) {
-                return Optional.empty();
+        return Stream.of(
+                        implementations.getExactImplementations().values(),
+                        implementations.getSpecializedImplementations(),
+                        implementations.getGenericImplementations())
+                .flatMap(Collection::stream);
+    }
+
+    public static void declareDependencies(FunctionDependencyDeclarationBuilder builder, ParametricImplementationsGroup<ParametricScalarImplementation> implementations)
+    {
+        for (ParametricScalarImplementation implementation : allImplementations(implementations).toList()) {
+            for (ParametricScalarImplementationChoice choice : implementation.getChoices()) {
+                for (ImplementationDependency dependency : choice.getDependencies()) {
+                    dependency.declareDependencies(builder);
+                }
+                for (ImplementationDependency dependency : choice.getConstructorDependencies()) {
+                    dependency.declareDependencies(builder);
+                }
             }
         }
+    }
 
-        BoundSignature boundSignature = functionBinding.getBoundSignature();
+    private boolean matches(FunctionBinding functionBinding, BoundSignature boundSignature)
+    {
+        for (Entry<String, Class<?>> entry : specializedTypeParameters.entrySet()) {
+            if (!entry.getValue().isAssignableFrom(functionBinding.variables().getTypeVariable(entry.getKey()).getJavaType())) {
+                return false;
+            }
+        }
         if (returnNativeContainerType != Object.class && returnNativeContainerType != boundSignature.getReturnType().getJavaType()) {
+            return false;
+        }
+        if (argumentNativeContainerTypes.size() != boundSignature.getArity()) {
+            return false;
+        }
+        for (int index = 0; index < boundSignature.getArity(); index++) {
+            Type argumentType = boundSignature.getArgumentType(index);
+            Optional<Class<?>> nativeContainerType = argumentNativeContainerTypes.get(index);
+            if (argumentType instanceof FunctionType) {
+                if (nativeContainerType.isPresent()) {
+                    return false;
+                }
+            }
+            else if (nativeContainerType.isEmpty() || (nativeContainerType.get() != Object.class && nativeContainerType.get() != argumentType.getJavaType())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public Optional<SpecializedSqlScalarFunction> specialize(FunctionBinding functionBinding, FunctionDependencies functionDependencies)
+    {
+        BoundSignature boundSignature = functionBinding.getBoundSignature();
+        if (!matches(functionBinding, boundSignature)) {
             return Optional.empty();
         }
 
-        for (int i = 0; i < boundSignature.getArgumentTypes().size(); i++) {
-            if (boundSignature.getArgumentTypes().get(i) instanceof FunctionType) {
-                if (argumentNativeContainerTypes.get(i).isPresent()) {
-                    return Optional.empty();
-                }
-            }
-            else {
-                if (argumentNativeContainerTypes.get(i).isEmpty()) {
-                    return Optional.empty();
-                }
-
-                Class<?> argumentType = boundSignature.getArgumentTypes().get(i).getJavaType();
-                Class<?> argumentNativeContainerType = argumentNativeContainerTypes.get(i).get();
-                if (argumentNativeContainerType != Object.class && argumentNativeContainerType != argumentType) {
-                    return Optional.empty();
-                }
-            }
-        }
-
+        List<ScalarImplementationChoice> implementationChoices = new ArrayList<>();
         for (ParametricScalarImplementationChoice choice : choices) {
             MethodHandle boundMethodHandle = bindDependencies(choice.getMethodHandle(), choice.getDependencies(), functionBinding, functionDependencies);
             if (!hasCompatibleValueBlockParameters(boundMethodHandle, choice, boundSignature)) {
@@ -219,6 +251,72 @@ public class ParametricScalarImplementation
             return Optional.empty();
         }
         return Optional.of(new ChoicesSpecializedSqlScalarFunction(boundSignature, implementationChoices));
+    }
+
+    public Optional<Specialization> specializePartialEvaluation(
+            Set<Integer> constantPositions,
+            boolean perInstance,
+            boolean neverFails,
+            FunctionNullability canonicalNullability,
+            FunctionBinding functionBinding,
+            FunctionDependencies functionDependencies,
+            BoundSignature remainingSignature)
+    {
+        if (!matches(functionBinding, remainingSignature)) {
+            return Optional.empty();
+        }
+
+        BoundSignature boundSignature = functionBinding.getBoundSignature();
+        ParametricScalarImplementationChoice firstChoice = choices.getFirst();
+        List<Integer> constructorConstantPositions = firstChoice.getConstructorConstantPositions();
+        MethodHandle boundConstructor = bindDependencies(
+                firstChoice.getConstructor().orElseThrow(),
+                firstChoice.getConstructorDependencies(),
+                functionBinding,
+                functionDependencies);
+        for (int index = 0; index < constructorConstantPositions.size(); index++) {
+            int argument = constructorConstantPositions.get(index);
+            Class<?> expectedType = boundSignature.getArgumentType(argument).getJavaType();
+            if (canonicalNullability.isArgumentNullable(argument)) {
+                expectedType = wrap(expectedType);
+            }
+            Class<?> parameterType = boundConstructor.type().parameterType(index);
+            checkCondition(
+                    parameterType.isAssignableFrom(expectedType) || wrap(parameterType).isAssignableFrom(wrap(expectedType)),
+                    FUNCTION_IMPLEMENTATION_ERROR,
+                    "@ConstantArgument(%s) constructor parameter must accept %s, but is %s. Signature: %s",
+                    argument,
+                    expectedType.getName(),
+                    parameterType.getName(),
+                    boundSignature);
+        }
+
+        List<Choice> implementationChoices = new ArrayList<>(choices.size());
+        for (ParametricScalarImplementationChoice choice : choices) {
+            MethodHandle boundMethodHandle = bindDependencies(choice.getMethodHandle(), choice.getDependencies(), functionBinding, functionDependencies);
+            implementationChoices.add(new Choice(
+                    choice.getReturnConvention(),
+                    choice.getArgumentConventions(),
+                    choice.getLambdaInterfaces(),
+                    boundMethodHandle.asType(javaMethodType(choice, remainingSignature))));
+        }
+        List<Boolean> constructorConstantNullable = constructorConstantPositions.stream()
+                .map(canonicalNullability::isArgumentNullable)
+                .collect(toImmutableList());
+        return Optional.of(Specialization.create(
+                constantPositions,
+                perInstance,
+                neverFails,
+                remainingSignature,
+                implementationChoices,
+                constructorConstantPositions,
+                constructorConstantNullable,
+                boundConstructor));
+    }
+
+    List<Optional<Class<?>>> getArgumentNativeContainerTypes()
+    {
+        return argumentNativeContainerTypes;
     }
 
     @Override
@@ -382,6 +480,7 @@ public class ParametricScalarImplementation
         private final Optional<MethodHandle> constructor;
         private final List<ImplementationDependency> dependencies;
         private final List<ImplementationDependency> constructorDependencies;
+        private final List<Integer> constructorConstantPositions;
         private final int numberOfBlockPositionArguments;
         private final int numberOfGenericBlockPositionArguments;
         private final boolean hasConnectorSession;
@@ -394,7 +493,8 @@ public class ParametricScalarImplementation
                 MethodHandle methodHandle,
                 Optional<MethodHandle> constructor,
                 List<ImplementationDependency> dependencies,
-                List<ImplementationDependency> constructorDependencies)
+                List<ImplementationDependency> constructorDependencies,
+                List<Integer> constructorConstantPositions)
         {
             this.returnConvention = requireNonNull(returnConvention, "returnConvention is null");
             this.hasConnectorSession = hasConnectorSession;
@@ -404,6 +504,7 @@ public class ParametricScalarImplementation
             this.constructor = requireNonNull(constructor, "constructor is null");
             this.dependencies = ImmutableList.copyOf(requireNonNull(dependencies, "dependencies is null"));
             this.constructorDependencies = ImmutableList.copyOf(requireNonNull(constructorDependencies, "constructorDependencies is null"));
+            this.constructorConstantPositions = ImmutableList.copyOf(requireNonNull(constructorConstantPositions, "constructorConstantPositions is null"));
 
             this.numberOfBlockPositionArguments = (int) argumentConventions.stream()
                     .filter(ParametricScalarImplementation::isBlockPositionConvention)
@@ -453,6 +554,11 @@ public class ParametricScalarImplementation
         public Optional<MethodHandle> getConstructor()
         {
             return constructor;
+        }
+
+        public List<Integer> getConstructorConstantPositions()
+        {
+            return constructorConstantPositions;
         }
 
         @Override
@@ -534,7 +640,7 @@ public class ParametricScalarImplementation
 
         private final ParametricScalarImplementationChoice choice;
 
-        Parser(Method method, Optional<Constructor<?>> constructor)
+        Parser(Method method, Optional<Constructor<?>> constructor, boolean partialEvaluation)
         {
             Signature.Builder signatureBuilder = Signature.builder();
             boolean nullable = method.getAnnotation(SqlNullable.class) != null;
@@ -579,7 +685,8 @@ public class ParametricScalarImplementation
             parseArguments(method, signatureBuilder, dependencies);
 
             List<ImplementationDependency> constructorDependencies = new ArrayList<>();
-            Optional<MethodHandle> constructorMethodHandle = getConstructor(method, constructor, constructorDependencies);
+            List<Integer> constructorConstantPositions = new ArrayList<>();
+            Optional<MethodHandle> constructorMethodHandle = getConstructor(method, constructor, constructorDependencies, constructorConstantPositions, partialEvaluation);
 
             this.methodHandle = getMethodHandle(method, dependencies);
 
@@ -591,7 +698,8 @@ public class ParametricScalarImplementation
                     methodHandle,
                     constructorMethodHandle,
                     dependencies,
-                    constructorDependencies);
+                    constructorDependencies,
+                    constructorConstantPositions);
 
             createTypeVariableConstraints(typeParameters, dependencies)
                     .forEach(signatureBuilder::typeVariableConstraint);
@@ -739,7 +847,12 @@ public class ParametricScalarImplementation
         }
 
         // Find matching constructor, if this is an instance method, and populate constructorDependencies
-        private Optional<MethodHandle> getConstructor(Method method, Optional<Constructor<?>> optionalConstructor, List<ImplementationDependency> constructorDependencies)
+        private Optional<MethodHandle> getConstructor(
+                Method method,
+                Optional<Constructor<?>> optionalConstructor,
+                List<ImplementationDependency> constructorDependencies,
+                List<Integer> constructorConstantPositions,
+                boolean partialEvaluation)
         {
             if (isStatic(method.getModifiers())) {
                 return Optional.empty();
@@ -759,12 +872,17 @@ public class ParametricScalarImplementation
 
             for (int i = 0; i < constructor.getParameterCount(); i++) {
                 Annotation[] annotations = constructor.getParameterAnnotations()[i];
-                checkArgument(containsImplementationDependencyAnnotation(annotations), "Constructors may only have meta parameters [%s]", constructor);
-                checkArgument(annotations.length == 1, "Meta parameters may only have a single annotation [%s]", constructor);
+                checkArgument(annotations.length == 1, "Constructor parameters must have exactly one annotation [%s]", constructor);
                 Annotation annotation = annotations[0];
-                if (annotation instanceof TypeParameter typeParameter) {
-                    checkTypeParameters(parseTypeTemplate(typeParameter.value(), constructorTypeParameterNames, literalParameters), constructorTypeParameterNames, method);
+                if (annotation instanceof ConstantArgument constantArgument) {
+                    checkArgument(partialEvaluation, "@ConstantArgument is only valid in a @PartialEvaluation class [%s]", constructor);
+                    checkArgument(constantArgument.value() >= 0, "@ConstantArgument position is negative [%s]", constructor);
+                    constructorConstantPositions.add(constantArgument.value());
+                    continue;
                 }
+                checkArgument(containsImplementationDependencyAnnotation(annotations), "Constructors may only have dependency or constant parameters [%s]", constructor);
+                checkArgument(constructorConstantPositions.isEmpty(), "Constructor dependencies must precede @ConstantArgument parameters [%s]", constructor);
+                validateImplementationDependencyAnnotation(method, annotation, constructorTypeParameterNames, literalParameters);
                 constructorDependencies.add(createDependency(annotation, constructorTypeParameterNames, literalParameters, constructor.getParameterTypes()[i]));
             }
             MethodHandle result = constructorMethodHandle(FUNCTION_IMPLEMENTATION_ERROR, constructor);
