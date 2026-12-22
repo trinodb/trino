@@ -48,6 +48,7 @@ import org.locationtech.jts.geom.Geometry;
 
 import java.util.List;
 
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 
@@ -93,7 +94,7 @@ public record Constant(Type type, @JsonIgnore Object value)
         if (!(other instanceof Constant that) || !type.equals(that.type)) {
             return false;
         }
-        if (!hasExactValueEquality(type)) {
+        if (comparesByIdentity(type)) {
             return value == that.value;
         }
         return valuesEqual(type, value, that.value);
@@ -102,16 +103,23 @@ public record Constant(Type type, @JsonIgnore Object value)
     @Override
     public int hashCode()
     {
-        int valueHash = hasExactValueEquality(type)
-                ? valueHashCode(type, value)
-                : System.identityHashCode(value);
+        int valueHash = comparesByIdentity(type) ? System.identityHashCode(value) : valueHashCode(type, value);
         return 31 * type.hashCode() + valueHash;
     }
 
-    // Only recurse or compare by value when every leaf type has stable, representation-exact
-    // equality. Types that allocate identity-hashed objects on block read (such as NUMBER,
-    // TDIGEST, or RE2J_REGEXP) or unknown plugin types fall back to identity so hashes stay
-    // stable and caches never merge distinct literals.
+    // Only structural containers fall back to identity: a top-level value is held directly
+    // on the record, so its own equals and hashCode are stable even when identity-hashed
+    // (and plugin value classes with equals/hashCode work at the top level), whereas
+    // container leaves are rebuilt by readNativeValue on every read.
+    private static boolean comparesByIdentity(Type type)
+    {
+        return isStructural(type) && !hasExactValueEquality(type);
+    }
+
+    // Guards recursive container traversal: only traverse containers when every leaf type has
+    // stable, representation-exact equality. Types that allocate identity-hashed objects on
+    // block read (such as NUMBER, TDIGEST, or RE2J_REGEXP) or unknown plugin types fall back
+    // to container identity so hashes stay stable and caches never merge distinct literals.
     private static boolean hasExactValueEquality(Type type)
     {
         return switch (type) {
