@@ -57,6 +57,8 @@ import static io.trino.execution.buffer.BufferTestUtils.createPage;
 import static io.trino.execution.buffer.BufferTestUtils.getFuture;
 import static io.trino.execution.buffer.BufferTestUtils.serializePage;
 import static io.trino.execution.buffer.BufferTestUtils.sizeOfPages;
+import static io.trino.execution.buffer.OutputBufferInfo.BUFFER_FULL_TIME_METRIC_NAME;
+import static io.trino.execution.buffer.OutputBufferInfo.MEMORY_BLOCKED_TIME_METRIC_NAME;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BROADCAST_PARTITION_ID;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.ARBITRARY;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
@@ -299,6 +301,9 @@ public class TestArbitraryOutputBuffer
 
         // third page is blocked
         enqueuePage(buffer, createPage(3));
+
+        // the blocked time metrics are reported with the buffer info
+        assertThat(buffer.getInfo().metrics().orElseThrow().getMetrics()).containsOnlyKeys(BUFFER_FULL_TIME_METRIC_NAME, MEMORY_BLOCKED_TIME_METRIC_NAME);
     }
 
     @Test

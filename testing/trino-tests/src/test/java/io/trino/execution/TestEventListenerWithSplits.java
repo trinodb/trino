@@ -167,6 +167,7 @@ public class TestEventListenerWithSplits
         assertThat(statistics.getCpuTimeDistribution().size() > 0).isTrue();
         assertThat(statistics.getOperatorSummaries().size() > 0).isTrue();
         assertThat(statistics.getOutputBufferUtilization().size() > 0).isTrue();
+        assertThat(statistics.getOutputBufferMetrics()).isNotEmpty().allSatisfy(stage -> assertThat(stage.metrics().getMetrics()).containsKeys("outputBufferFullTime", "outputBufferMemoryBlockedTime"));
     }
 
     @Test

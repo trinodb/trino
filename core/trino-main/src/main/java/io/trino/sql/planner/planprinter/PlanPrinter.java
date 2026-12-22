@@ -41,6 +41,7 @@ import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TableHandle;
 import io.trino.plugin.base.metrics.DistributionSnapshot;
+import io.trino.plugin.base.metrics.DurationTiming;
 import io.trino.server.DynamicFilterService.DynamicFilterDomainStats;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.connector.ColumnHandle;
@@ -160,6 +161,8 @@ import static io.airlift.json.JsonCodec.mapJsonCodec;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.airlift.units.Duration.succinctNanos;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.execution.buffer.OutputBufferInfo.BUFFER_FULL_TIME_METRIC_NAME;
+import static io.trino.execution.buffer.OutputBufferInfo.MEMORY_BLOCKED_TIME_METRIC_NAME;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
 import static io.trino.metadata.LanguageFunctionManager.isInlineFunction;
@@ -509,10 +512,13 @@ public class PlanPrinter
                             maxPeakTaskMemoryUsage.succinct()));
             Optional<DistributionSnapshot> outputBufferUtilization = stageInfo.get().stageStats().getOutputBufferUtilization();
             if (verbose && outputBufferUtilization.isPresent()) {
+                Metrics outputBufferMetrics = stageInfo.get().stageStats().getOutputBufferMetrics();
                 builder.append(indentString(1))
                         .append(format(
-                                "Output buffer active time: %s, buffer utilization distribution (%%): {p01=%s, p05=%s, p10=%s, p25=%s, p50=%s, p75=%s, p90=%s, p95=%s, p99=%s, min=%s, max=%s}\n",
+                                "Output buffer active time: %s, %s%sbuffer utilization distribution (%%): {p01=%s, p05=%s, p10=%s, p25=%s, p50=%s, p75=%s, p90=%s, p95=%s, p99=%s, min=%s, max=%s}\n",
                                 succinctNanos(outputBufferUtilization.get().total()),
+                                formatOutputBufferTime("buffer full time", outputBufferMetrics, BUFFER_FULL_TIME_METRIC_NAME),
+                                formatOutputBufferTime("memory blocked time", outputBufferMetrics, MEMORY_BLOCKED_TIME_METRIC_NAME),
                                 // scale ratio to percentages
                                 formatDouble(outputBufferUtilization.get().p01() * 100),
                                 formatDouble(outputBufferUtilization.get().p05() * 100),
@@ -601,6 +607,14 @@ public class PlanPrinter
                 .append("\n");
 
         return builder.toString();
+    }
+
+    private static String formatOutputBufferTime(String label, Metrics outputBufferMetrics, String metricName)
+    {
+        if (outputBufferMetrics.getMetrics().get(metricName) instanceof DurationTiming time) {
+            return format("%s: %s, ", label, time.getAirliftDuration().convertToMostSuccinctTimeUnit());
+        }
+        return "";
     }
 
     private static String formatSizeDistribution(TDigest digest)
