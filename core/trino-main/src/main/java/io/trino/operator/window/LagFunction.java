@@ -35,12 +35,24 @@ public class LagFunction
     private final int defaultChannel;
     private final boolean ignoreNulls;
 
+    // with IGNORE NULLS, the number of non-null values before recordedPosition, up to recordedOffset, and the position of the oldest one
+    private long recordedOffset;
+    private int recordedPosition;
+    private long recordedNonNullCount;
+    private int recordedOldestNonNullPosition;
+
     public LagFunction(List<Integer> argumentChannels, boolean ignoreNulls)
     {
         this.valueChannel = argumentChannels.get(0);
         this.offsetChannel = (argumentChannels.size() > 1) ? argumentChannels.get(1) : -1;
         this.defaultChannel = (argumentChannels.size() > 2) ? argumentChannels.get(2) : -1;
         this.ignoreNulls = ignoreNulls;
+    }
+
+    @Override
+    public void reset()
+    {
+        recordedOffset = 0;
     }
 
     @SqlNullable
@@ -56,17 +68,44 @@ public class LagFunction
         long valuePosition;
 
         if (ignoreNulls && (offset > 0)) {
-            long count = 0;
-            valuePosition = currentPosition - 1;
-            while (withinPartition(valuePosition, currentPosition)) {
-                if (!windowIndex.isNull(valueChannel, toIntExact(valuePosition))) {
-                    count++;
-                    if (count == offset) {
-                        break;
+            if (offset == recordedOffset) {
+                for (int position = recordedPosition; position < currentPosition; position++) {
+                    if (!windowIndex.isNull(valueChannel, position)) {
+                        if (recordedNonNullCount < offset) {
+                            if (recordedNonNullCount == 0) {
+                                recordedOldestNonNullPosition = position;
+                            }
+                            recordedNonNullCount++;
+                        }
+                        else if (offset == 1) {
+                            // this value replaces the only one within the offset
+                            recordedOldestNonNullPosition = position;
+                        }
+                        else {
+                            // the oldest value is now beyond the offset
+                            do {
+                                recordedOldestNonNullPosition++;
+                            }
+                            while (windowIndex.isNull(valueChannel, recordedOldestNonNullPosition));
+                        }
                     }
                 }
-                valuePosition--;
             }
+            else {
+                long nonNullCount = 0;
+                int oldestNonNullPosition = -1;
+                for (int position = currentPosition - 1; position >= 0 && nonNullCount < offset; position--) {
+                    if (!windowIndex.isNull(valueChannel, position)) {
+                        nonNullCount++;
+                        oldestNonNullPosition = position;
+                    }
+                }
+                recordedOffset = offset;
+                recordedNonNullCount = nonNullCount;
+                recordedOldestNonNullPosition = oldestNonNullPosition;
+            }
+            recordedPosition = currentPosition;
+            valuePosition = (recordedNonNullCount == offset) ? recordedOldestNonNullPosition : -1;
         }
         else {
             valuePosition = currentPosition - offset;
