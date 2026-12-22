@@ -296,6 +296,10 @@ public class TestColumnarFilterCompiler
         assertThat(compiler.getFilterTemplateCache().getRequestCount()).isEqualTo(2);
         assertThat(compiler.getFilterTemplateCache().size()).isEqualTo(1);
         assertThat(compiler.getFilterTemplateCache().getHitRate()).isEqualTo(0.5);
+
+        // the negation of the same comparison compiles its own template
+        assertThat(filterPositions(compiler, layout, IrExpressions.not(FUNCTION_RESOLUTION.getMetadata(), CHAR_VARCHAR_COERCION, FILTER))).isEqualTo(3);
+        assertThat(compiler.getFilterTemplateCache().size()).isEqualTo(2);
     }
 
     @Test

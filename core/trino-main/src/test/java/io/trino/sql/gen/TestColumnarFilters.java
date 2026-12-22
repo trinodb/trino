@@ -199,29 +199,6 @@ public class TestColumnarFilters
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution(FUNCTION_BUNDLE);
     private static final ColumnarFilterCompiler COMPILER = FUNCTION_RESOLUTION.getColumnarFilterCompiler();
 
-    @Test
-    public void testIsDistinctFrom()
-    {
-        List<Page> inputPages = createInputPages(NullsProvider.RANDOM_NULLS, false);
-        // col IS DISTINCT FROM constant
-        Expression isDistinctFromFilter = createNotExpression(comparison(
-                ComparisonOperator.IDENTICAL,
-                new Constant(INTEGER, CONSTANT),
-                new Reference(INTEGER, COL_INT_A)));
-        // IS DISTINCT is not supported in columnar evaluation yet
-        assertThatColumnarFilterEvaluationIsNotSupported(isDistinctFromFilter);
-        verifyFilter(inputPages, isDistinctFromFilter);
-
-        // colA IS DISTINCT FROM colB
-        isDistinctFromFilter = createNotExpression(comparison(
-                ComparisonOperator.IDENTICAL,
-                new Reference(INTEGER, COL_INT_B),
-                new Reference(INTEGER, COL_INT_A)));
-        // IS DISTINCT is not supported in columnar evaluation yet
-        assertThatColumnarFilterEvaluationIsNotSupported(isDistinctFromFilter);
-        verifyFilter(inputPages, isDistinctFromFilter);
-    }
-
     @ParameterizedTest
     @MethodSource("inputProviders")
     public void testIsNull(NullsProvider nullsProvider, boolean dictionaryEncoded)
@@ -241,15 +218,14 @@ public class TestColumnarFilters
     public void testNullableReturnFunction(NullsProvider nullsProvider, boolean dictionaryEncoded)
     {
         List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
-        // custom_is_null(col, NULL)
+        // custom_is_even(col) returns true, false or null
         Expression customNullableReturnFilter = call(
-                FUNCTION_RESOLUTION.functionCallBuilder("custom_is_null")
+                FUNCTION_RESOLUTION.functionCallBuilder("custom_is_even")
                         .addArgument(VARCHAR, new Reference(VARCHAR, "symbol"))
                         .build()
                         .function(),
                 new Reference(VARCHAR, COL_STRING));
-        assertThatColumnarFilterEvaluationIsSupported(customNullableReturnFilter);
-        verifyFilter(inputPages, customNullableReturnFilter);
+        verifySupportedFilterAndNegation(inputPages, customNullableReturnFilter);
     }
 
     @ParameterizedTest
@@ -287,19 +263,13 @@ public class TestColumnarFilters
     {
         List<Page> inputPages = createInputPages(NullsProvider.RANDOM_NULLS, false);
         // WHERE true
-        Expression trueFilter = new Constant(BOOLEAN, true);
-        assertThatColumnarFilterEvaluationIsSupported(trueFilter);
-        verifyFilter(inputPages, trueFilter);
+        verifySupportedFilterAndNegation(inputPages, new Constant(BOOLEAN, true));
 
         // WHERE false
-        Expression falseFilter = new Constant(BOOLEAN, false);
-        assertThatColumnarFilterEvaluationIsSupported(falseFilter);
-        verifyFilter(inputPages, falseFilter);
+        verifySupportedFilterAndNegation(inputPages, new Constant(BOOLEAN, false));
 
         // WHERE NULL
-        Expression nullFilter = constantNull(BOOLEAN);
-        assertThatColumnarFilterEvaluationIsSupported(nullFilter);
-        verifyFilter(inputPages, nullFilter);
+        verifySupportedFilterAndNegation(inputPages, constantNull(BOOLEAN));
     }
 
     @ParameterizedTest
@@ -336,19 +306,6 @@ public class TestColumnarFilters
         verifyFilter(inputPages, isNotNullUnknownFilter);
     }
 
-    @Test
-    public void testNotEqual()
-    {
-        List<Page> inputPages = createInputPages(NullsProvider.RANDOM_NULLS, false);
-        Expression notEqualFilter = comparison(
-                ComparisonOperator.NOT_EQUAL,
-                new Constant(INTEGER, CONSTANT),
-                new Reference(INTEGER, COL_INT_A));
-        // NOT_EQUAL is not supported in columnar evaluation yet
-        assertThatColumnarFilterEvaluationIsNotSupported(notEqualFilter);
-        verifyFilter(inputPages, notEqualFilter);
-    }
-
     @ParameterizedTest
     @MethodSource("inputProviders")
     public void testLike(NullsProvider nullsProvider, boolean dictionaryEncoded)
@@ -358,8 +315,7 @@ public class TestColumnarFilters
                 FUNCTION_RESOLUTION.resolveFunction("$like", fromTypes(VARCHAR, LIKE_PATTERN)),
                 new Reference(VARCHAR, COL_STRING),
                 new Constant(LIKE_PATTERN, LikePattern.compile(Long.toString(CONSTANT), Optional.empty())));
-        assertThatColumnarFilterEvaluationIsSupported(likeFilter);
-        verifyFilter(inputPages, likeFilter);
+        verifySupportedFilterAndNegation(inputPages, likeFilter);
     }
 
     @ParameterizedTest
@@ -379,24 +335,21 @@ public class TestColumnarFilters
                     operator,
                     new Constant(INTEGER, CONSTANT),
                     new Reference(INTEGER, COL_INT_A));
-            assertThatColumnarFilterEvaluationIsSupported(filter);
-            verifyFilter(inputPages, filter);
+            verifySupportedFilterAndNegation(inputPages, filter);
 
             // col OP constant
             filter = comparison(
                     operator,
                     new Reference(DOUBLE, COL_DOUBLE),
                     new Constant(DOUBLE, (double) CONSTANT));
-            assertThatColumnarFilterEvaluationIsSupported(filter);
-            verifyFilter(inputPages, filter);
+            verifySupportedFilterAndNegation(inputPages, filter);
 
             // colA OP colB
             filter = comparison(
                     operator,
                     new Reference(INTEGER, COL_INT_C),
                     new Reference(INTEGER, COL_INT_A));
-            assertThatColumnarFilterEvaluationIsSupported(filter);
-            verifyFilter(inputPages, filter);
+            verifySupportedFilterAndNegation(inputPages, filter);
         }
 
         // colA IS NOT DISTINCT FROM NULL — only IDENTICAL meaningfully compares against NULL
@@ -474,6 +427,11 @@ public class TestColumnarFilters
         assertSelectedPositions(
                 page,
                 layout,
+                createNotExpression(comparison(LESS_THAN, new Reference(DOUBLE, doubleColumn), new Constant(DOUBLE, 0.0))),
+                position -> !doubles.isNull(position) && !(DOUBLE.getDouble(doubles, position) < 0.0));
+        assertSelectedPositions(
+                page,
+                layout,
                 comparison(EQUAL, new Reference(VARCHAR, varcharColumn), new Constant(VARCHAR, Slices.utf8Slice("3"))),
                 position -> !varchar.isNull(position) && VARCHAR.getSlice(varchar, position).equals(Slices.utf8Slice("3")));
         assertSelectedPositions(
@@ -493,6 +451,11 @@ public class TestColumnarFilters
                 layout,
                 comparison(LESS_THAN, new Reference(INTEGER, rleColumn), new Reference(INTEGER, dictionaryColumn)),
                 position -> !dictionary.isNull(position) && INTEGER.getInt(rle, position) < INTEGER.getInt(dictionary, position));
+        assertSelectedPositions(
+                page,
+                layout,
+                createNotExpression(comparison(LESS_THAN, new Reference(INTEGER, rleColumn), new Reference(INTEGER, dictionaryColumn))),
+                position -> !dictionary.isNull(position) && INTEGER.getInt(rle, position) >= INTEGER.getInt(dictionary, position));
         ResolvedFunction customIsDistinctFrom = FUNCTION_RESOLUTION.resolveFunction("custom_is_distinct_from", fromTypes(INTEGER, INTEGER));
         assertSelectedPositions(
                 page,
@@ -508,6 +471,11 @@ public class TestColumnarFilters
                 page,
                 layout,
                 comparison(LESS_THAN, new Reference(INTEGER, nullRleColumn), new Reference(INTEGER, dictionaryColumn)),
+                _ -> false);
+        assertSelectedPositions(
+                page,
+                layout,
+                createNotExpression(comparison(LESS_THAN, new Reference(INTEGER, nullRleColumn), new Reference(INTEGER, dictionaryColumn))),
                 _ -> false);
         assertSelectedPositions(
                 page,
@@ -687,11 +655,24 @@ public class TestColumnarFilters
                 new Constant(INTEGER, CONSTANT + 5));
         for (Logical.Operator operator : List.of(Logical.Operator.AND, Logical.Operator.OR)) {
             Expression filter = new Logical(operator, ImmutableList.of(range, constantNull(BOOLEAN)));
-            assertThatColumnarFilterEvaluationIsSupported(filter);
-            verifyFilter(inputPages, filter);
+            verifySupportedFilterAndNegation(inputPages, filter);
+        }
+    }
 
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testNotLogical(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        Expression first = comparison(LESS_THAN, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT));
+        Expression second = comparison(GREATER_THAN, new Reference(INTEGER, COL_INT_B), new Constant(INTEGER, CONSTANT));
+        Expression third = comparison(LESS_THAN, new Reference(DOUBLE, COL_DOUBLE), new Constant(DOUBLE, (double) CONSTANT));
+        Expression and = new Logical(Logical.Operator.AND, ImmutableList.of(first, second));
+        Expression or = new Logical(Logical.Operator.OR, ImmutableList.of(first, second));
+        Expression nested = new Logical(Logical.Operator.OR, ImmutableList.of(and, createNotExpression(createNotExpression(third))));
+        for (Expression filter : ImmutableList.of(and, or, nested)) {
             Expression notFilter = createNotExpression(filter);
-            assertThatColumnarFilterEvaluationIsNotSupported(notFilter);
+            assertThatColumnarFilterEvaluationIsSupported(notFilter);
             verifyFilter(inputPages, notFilter);
         }
     }
@@ -866,6 +847,42 @@ public class TestColumnarFilters
         inFilter = new In(new Reference(VARCHAR, COL_STRING), valueList);
         assertThatColumnarFilterEvaluationIsSupported(inFilter);
         verifyFilter(inputPages, inFilter);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testNotIn(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        for (In inFilter : ImmutableList.of(
+                // Uses switch case
+                new In(new Reference(INTEGER, COL_INT_A), buildConstantsList(INTEGER, 3)),
+                // Uses LongBitSetFilter
+                new In(new Reference(INTEGER, COL_INT_A), buildConstantsList(INTEGER, 100)),
+                // Uses LongOpenCustomHashSet
+                new In(new Reference(REAL, COL_REAL), buildConstantsList(REAL, 100)),
+                // NaN is not equal to itself, so it is never in the list
+                new In(new Reference(DOUBLE, COL_DOUBLE), ImmutableList.of(new Constant(DOUBLE, Double.NaN), new Constant(DOUBLE, (double) CONSTANT))),
+                new In(new Reference(VARCHAR, COL_STRING), ImmutableList.of(
+                        new Constant(VARCHAR, Slices.utf8Slice(Long.toString(CONSTANT))),
+                        new Constant(VARCHAR, Slices.utf8Slice(Long.toString(CONSTANT + 1))))))) {
+            Expression notInFilter = createNotExpression(inFilter);
+            assertThatColumnarFilterEvaluationIsSupported(notInFilter);
+            verifyFilter(inputPages, notInFilter);
+        }
+
+        // NOT IN is never true when the list contains a NULL
+        Expression notInWithNullFilter = createNotExpression(new In(
+                new Reference(INTEGER, COL_INT_A),
+                ImmutableList.of(constantNull(INTEGER), new Constant(INTEGER, CONSTANT))));
+        assertThatColumnarFilterEvaluationIsSupported(notInWithNullFilter);
+        assertThat(processFilter(inputPages, true, false, notInWithNullFilter)).isEmpty();
+        verifyFilter(inputPages, notInWithNullFilter);
+
+        Expression notInWithNullAndReferenceFilter = createNotExpression(new In(
+                new Reference(INTEGER, COL_INT_A),
+                ImmutableList.of(constantNull(INTEGER), new Reference(INTEGER, COL_INT_B))));
+        assertThatColumnarFilterEvaluationIsNotSupported(notInWithNullAndReferenceFilter);
     }
 
     @ParameterizedTest
@@ -1093,7 +1110,7 @@ public class TestColumnarFilters
             int dictionarySize = nonNullDictionarySize + (containsNulls ? 1 : 0); // last element in dictionary denotes null
             long[] dictionaryValues = new long[dictionarySize];
             for (int i = 0; i < nonNullDictionarySize; i++) {
-                dictionaryValues[i] = doubleToLongBits(CONSTANT - 100 + i);
+                dictionaryValues[i] = doubleToLongBits(i % 20 == 1 ? Double.NaN : CONSTANT - 100 + i);
             }
             Optional<long[]> dictionaryValidity = getDictionaryValidity(nullsProvider, dictionarySize);
             Block dictionary = new LongArrayBlock(dictionarySize, dictionaryValidity, dictionaryValues);
@@ -1105,7 +1122,7 @@ public class TestColumnarFilters
         long[] values = new long[positionsCount];
         for (int i = 0; i < positionsCount; i++) {
             if (validity.isEmpty() || isSet(validity.get(), 0, i)) {
-                values[i] = doubleToLongBits(RANDOM.nextDouble(CONSTANT - 100, CONSTANT + 100));
+                values[i] = doubleToLongBits(RANDOM.nextInt(20) == 0 ? Double.NaN : RANDOM.nextDouble(CONSTANT - 100, CONSTANT + 100));
             }
         }
         return new LongArrayBlock(positionsCount, validity, values);
@@ -1392,6 +1409,14 @@ public class TestColumnarFilters
         return builder.build();
     }
 
+    private static void verifySupportedFilterAndNegation(List<Page> inputPages, Expression filter)
+    {
+        for (Expression expression : ImmutableList.of(filter, createNotExpression(filter))) {
+            assertThatColumnarFilterEvaluationIsSupported(expression);
+            verifyFilter(inputPages, expression);
+        }
+    }
+
     private static void verifyFilter(List<Page> inputPages, Expression filter)
     {
         // Tests the ColumnarFilter#filterPositionsRange implementation
@@ -1486,7 +1511,7 @@ public class TestColumnarFilters
         }
     }
 
-    @ScalarFunction("custom_is_null")
+    @ScalarFunction("custom_is_even")
     public static final class NullableReturnFunction
     {
         private NullableReturnFunction() {}
@@ -1494,9 +1519,12 @@ public class TestColumnarFilters
         @LiteralParameters("x")
         @SqlType(StandardTypes.BOOLEAN)
         @SqlNullable
-        public static Boolean customIsNullVarchar(@SqlNullable @SqlType("varchar(x)") Slice slice)
+        public static Boolean customIsEven(@SqlNullable @SqlType("varchar(x)") Slice slice)
         {
-            return slice == null ? null : false;
+            if (slice == null) {
+                return null;
+            }
+            return slice.getByte(slice.length() - 1) % 2 == 0;
         }
     }
 

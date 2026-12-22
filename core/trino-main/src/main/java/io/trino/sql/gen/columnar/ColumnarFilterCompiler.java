@@ -234,24 +234,14 @@ public class ColumnarFilterCompiler
     private Optional<Class<? extends ColumnarFilter>> generateFilterInternal(CharVarcharCoercion charVarcharCoercion, Expression filter, Map<Symbol, Integer> layout)
     {
         try {
-            return switch (filter) {
-                case Call call -> {
-                    if (isNotExpression(call)) {
-                        // "not(is_null(reference))" is handled explicitly as it is easy.
-                        // more generic cases like "not(equal(reference, constant))" are not handled yet
-                        if (call.arguments().getFirst() instanceof IsNull isNull) {
-                            yield Optional.of(createIsNotNullColumnarFilter(isNull));
-                        }
-                        if (call.arguments().getFirst() instanceof Reference reference && reference.type().equals(BOOLEAN)) {
-                            yield Optional.of(BooleanColumnarFilter.Negated.class);
-                        }
-                        yield Optional.empty();
-                    }
-                    yield Optional.of(new CallColumnarFilterGenerator(call.function(), call.arguments(), layout, functionManager).generateColumnarFilter(filterTemplates, call));
-                }
-                case IsNull isNull -> Optional.of(createIsNullColumnarFilter(isNull));
-                case In in -> Optional.of(new InColumnarFilterGenerator(in, layout, metadata, charVarcharCoercion, functionManager, plannerContext.getTypeOperators()).generateColumnarFilter(filterTemplates, in));
-                case Reference reference when reference.type().equals(BOOLEAN) -> Optional.of(BooleanColumnarFilter.class);
+            boolean negated = filter instanceof Call call && isNotExpression(call);
+            Expression expression = negated ? ((Call) filter).arguments().getFirst() : filter;
+            // Generators receive the whole filter as the template key, so a negated filter never shares a template with its argument
+            return switch (expression) {
+                case Call call when !isNotExpression(call) -> Optional.of(new CallColumnarFilterGenerator(call.function(), call.arguments(), negated, layout, functionManager).generateColumnarFilter(filterTemplates, filter));
+                case IsNull isNull -> Optional.of(negated ? createIsNotNullColumnarFilter(isNull) : createIsNullColumnarFilter(isNull));
+                case In in -> Optional.of(new InColumnarFilterGenerator(in, negated, layout, metadata, charVarcharCoercion, functionManager, plannerContext.getTypeOperators()).generateColumnarFilter(filterTemplates, filter));
+                case Reference reference when reference.type().equals(BOOLEAN) -> Optional.of(negated ? BooleanColumnarFilter.Negated.class : BooleanColumnarFilter.class);
                 default -> Optional.empty();
             };
         }

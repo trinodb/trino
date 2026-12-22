@@ -64,6 +64,7 @@ import static io.airlift.bytecode.control.SwitchStatement.switchBuilder;
 import static io.airlift.bytecode.expression.BytecodeExpressions.constantFalse;
 import static io.airlift.bytecode.expression.BytecodeExpressions.constantTrue;
 import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
+import static io.airlift.bytecode.expression.BytecodeExpressions.not;
 import static io.airlift.bytecode.instruction.JumpInstruction.jump;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
@@ -94,6 +95,7 @@ public class InColumnarFilterGenerator
     static final int MAX_SWITCH_CASE_VALUES = 8;
 
     private final Reference valueReference;
+    private final boolean negated;
     private final Map<Symbol, Integer> layout;
     private final TypeOperators typeOperators;
     private final boolean useSwitchCase;
@@ -102,21 +104,26 @@ public class InColumnarFilterGenerator
     private final MethodHandle equalsMethodHandle;
     private final MethodHandle hashCodeMethodHandle;
 
-    public InColumnarFilterGenerator(In in, Map<Symbol, Integer> layout, Metadata metadata, CharVarcharCoercion charVarcharCoercion, FunctionManager functionManager, TypeOperators typeOperators)
+    // A negated filter selects the rows where the value is NOT IN the list
+    public InColumnarFilterGenerator(In in, boolean negated, Map<Symbol, Integer> layout, Metadata metadata, CharVarcharCoercion charVarcharCoercion, FunctionManager functionManager, TypeOperators typeOperators)
     {
         checkArgument(!in.valueList().isEmpty(), "At least one value is required in IN list");
         if (!(in.value() instanceof Reference)) {
             throw new UnsupportedOperationException("IN clause columnar evaluation is supported only on input references");
         }
         valueReference = (Reference) in.value();
+        this.negated = negated;
         this.layout = requireNonNull(layout, "layout is null");
         this.typeOperators = requireNonNull(typeOperators, "typeOperators is null");
         List<Expression> expressions = in.valueList();
-        expressions.forEach(expression -> {
-            if (!(expression instanceof Constant)) {
+        for (Expression expression : expressions) {
+            if (!(expression instanceof Constant constant)) {
                 throw new UnsupportedOperationException("IN clause columnar evaluation is supported only on input reference against constants");
             }
-        });
+            if (negated && constant.value() == null) {
+                throw new UnsupportedOperationException("NOT IN columnar evaluation is not supported for a list with a null constant");
+            }
+        }
         List<Constant> testExpressions = expressions.stream()
                 .map(Constant.class::cast)
                 .collect(toImmutableList());
@@ -168,7 +175,13 @@ public class InColumnarFilterGenerator
                 typeOperators,
                 valueReference,
                 layout,
-                (scope, value, result) -> generateSetContainsCall(scope, constantValuesSet, constant, value, result));
+                (scope, value, result) -> {
+                    BytecodeBlock block = generateSetContainsCall(scope, constantValuesSet, constant, value, result);
+                    if (negated) {
+                        block.append(result.set(not(result)));
+                    }
+                    return block;
+                });
 
         return classDefinition;
     }
@@ -244,8 +257,7 @@ public class InColumnarFilterGenerator
             return false;
         }
         Object value = constantExpression.value();
-        // NULL constants are skipped as they do not satisfy IN filter
-        // NULL positions will need to be handled differently to allow IN filters to be composed (e.g. NOT IN)
+        // A NULL constant never matches IN
         if (value == null) {
             return false;
         }
@@ -282,8 +294,7 @@ public class InColumnarFilterGenerator
                 throw new UnsupportedOperationException("IN clause columnar evaluation is supported only on input reference against constants");
             }
             Object constant = constantExpression.value();
-            // NULL constants are skipped as they do not satisfy IN filter
-            // NULL positions will need to be handled differently to allow IN filters to be composed (e.g. NOT IN)
+            // NULL constants are never switch cases
             if (constant == null) {
                 continue;
             }
@@ -305,7 +316,7 @@ public class InColumnarFilterGenerator
     // Generates filterPositionsRange and filterPositionsList for a single-column IN filter.
     static void generateInFilterMethods(ClassDefinition classDefinition, CallSiteBinder callSiteBinder, TypeOperators typeOperators, Reference valueReference, Map<Symbol, Integer> layout, ContainsCallGenerator containsCall)
     {
-        // A null input never matches IN, so it is skipped before the value is read
+        // A null input satisfies neither IN nor NOT IN, so it is skipped before the value is read
         InputChannel channel = inputChannel(valueReference, layout, true, callSiteBinder);
         int field = channel.field();
         Type type = channel.type();

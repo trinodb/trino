@@ -164,6 +164,16 @@ public class BenchmarkColumnarFilter
                         new Reference(type, COL_1));
             }
         },
+        NOT_EQUAL {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return comparison(
+                        ComparisonOperator.NOT_EQUAL,
+                        new Reference(type, COL_0),
+                        constant(type, CONSTANT));
+            }
+        },
         IDENTICAL_TWO_COLUMNS {
             @Override
             Expression getExpression(Type type)
@@ -182,6 +192,15 @@ public class BenchmarkColumnarFilter
                         .<Expression>mapToObj(index -> constant(type, CONSTANT - 10 + index * 2))
                         .collect(toImmutableList());
                 return new In(new Reference(type, COL_0), values);
+            }
+        },
+        NOT_IN {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return call(
+                        FUNCTION_RESOLUTION.resolveFunction("$not", fromTypes(BOOLEAN)),
+                        IN.getExpression(type));
             }
         },
         IS_NULL {
