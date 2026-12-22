@@ -259,9 +259,14 @@ public class OperatorContext
         this.connectorMetrics.set(metrics);
     }
 
-    public void setPipelineOperatorMetrics(Metrics metrics)
+    /**
+     * Sets the supplier of the metrics of state shared by all instances of this operator in the pipeline. Only the
+     * first supplier registered for the operator in the pipeline is kept. The pipeline pulls the metrics whenever its
+     * stats are collected, so they are visible while the operators run.
+     */
+    public void setPipelineOperatorMetricsSupplier(Supplier<Metrics> metricsSupplier)
     {
-        getDriverContext().getPipelineContext().setPipelineOperatorMetrics(operatorId, metrics);
+        driverContext.getPipelineContext().setPipelineOperatorMetricsSupplier(operatorId, metricsSupplier);
     }
 
     /**

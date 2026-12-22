@@ -31,8 +31,10 @@ import io.trino.memory.context.MemoryTrackingContext;
 import io.trino.spi.metrics.Metrics;
 
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Map.Entry;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
@@ -110,8 +112,8 @@ public class PipelineContext
     private final AtomicLong inlinedSize = new AtomicLong();
 
     private final ConcurrentMap<Integer, OperatorStatsSummary> operatorSummaries = new ConcurrentHashMap<>();
-    // pre-merged metrics which are shared among instances of given operator within pipeline
-    private final ConcurrentMap<Integer, Metrics> pipelineOperatorMetrics = new ConcurrentHashMap<>();
+    // metrics of the state shared by all instances of an operator in the pipeline
+    private final ConcurrentMap<Integer, Supplier<Metrics>> pipelineOperatorMetricsSuppliers = new ConcurrentHashMap<>();
     // info of the state shared by all instances of an operator in the pipeline, reported once rather than per driver
     private final ConcurrentMap<Integer, Supplier<? extends OperatorInfo>> pipelineOperatorInfoSuppliers = new ConcurrentHashMap<>();
     // once the task is done the suppliers are replaced with their final values, so they no longer keep the state they read reachable
@@ -192,9 +194,9 @@ public class PipelineContext
         }
     }
 
-    public void setPipelineOperatorMetrics(int operatorId, Metrics metrics)
+    public void setPipelineOperatorMetricsSupplier(int operatorId, Supplier<Metrics> metricsSupplier)
     {
-        pipelineOperatorMetrics.put(operatorId, metrics);
+        pipelineOperatorMetricsSuppliers.putIfAbsent(operatorId, metricsSupplier);
     }
 
     public void setPipelineOperatorInfoSupplier(int operatorId, Supplier<? extends OperatorInfo> infoSupplier)
@@ -212,6 +214,7 @@ public class PipelineContext
         if (pipelineOperatorSuppliersFrozen) {
             return;
         }
+        pipelineOperatorMetricsSuppliers.replaceAll((_, supplier) -> Suppliers.ofInstance(supplier.get()));
         pipelineOperatorInfoSuppliers.replaceAll((_, supplier) -> Suppliers.ofInstance(supplier.get()));
         pipelineOperatorSuppliersFrozen = true;
     }
@@ -471,6 +474,10 @@ public class PipelineContext
         boolean hasUnfinishedDrivers = false;
         boolean unfinishedDriversFullyBlocked = true;
 
+        Map<Integer, Metrics> pipelineOperatorMetrics = new HashMap<>();
+        for (Entry<Integer, Supplier<Metrics>> entry : pipelineOperatorMetricsSuppliers.entrySet()) {
+            pipelineOperatorMetrics.put(entry.getKey(), entry.getValue().get());
+        }
         TreeMap<Integer, OperatorStats> operatorSummaries = new TreeMap<>();
         for (Entry<Integer, OperatorStatsSummary> entry : this.operatorSummaries.entrySet()) {
             int operatorId = entry.getKey();

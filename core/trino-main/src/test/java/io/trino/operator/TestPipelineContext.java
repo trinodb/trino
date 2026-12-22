@@ -91,7 +91,7 @@ final class TestPipelineContext
         PlanNodeId sinkNode = new PlanNodeId("sink");
 
         Metrics sourcePipelineMetrics = new Metrics(ImmutableMap.of("pipelineMetric", new LongCount(7)));
-        pipelineContext.setPipelineOperatorMetrics(0, sourcePipelineMetrics);
+        pipelineContext.setPipelineOperatorMetricsSupplier(0, () -> sourcePipelineMetrics);
 
         int driverCount = 10;
         List<OperatorStats> sourceDriverStats = new ArrayList<>(driverCount);
@@ -418,17 +418,20 @@ final class TestPipelineContext
     private static DriverContext addPipelineOperator(PipelineContext pipelineContext)
     {
         AtomicInteger infoCalls = new AtomicInteger();
+        AtomicInteger metricsCalls = new AtomicInteger();
         DriverContext driverContext = pipelineContext.addDriverContext();
         OperatorContext operatorContext = driverContext.addOperatorContext(1, new PlanNodeId("shared"), "SharedSourceOperator");
         operatorContext.setPipelineOperatorInfoSupplier(() -> new CountingInfo(infoCalls.incrementAndGet()));
+        operatorContext.setPipelineOperatorMetricsSupplier(() -> new Metrics(ImmutableMap.of("calls", new LongCount(metricsCalls.incrementAndGet()))));
         return driverContext;
     }
 
-    // the reported info records how many times its supplier had been called when it was created
+    // the reported info and metrics record how many times their suppliers had been called when they were created
     private static void assertReportedCalls(PipelineContext pipelineContext, int expectedCalls)
     {
         OperatorStats summary = getOnlyElement(pipelineContext.getPipelineStats().getOperatorSummaries());
         assertThat(summary.getInfo()).isEqualTo(new CountingInfo(expectedCalls));
+        assertThat(summary.getPipelineMetrics().getMetrics()).containsEntry("calls", new LongCount(expectedCalls));
     }
 
     private record CountingInfo(int calls)

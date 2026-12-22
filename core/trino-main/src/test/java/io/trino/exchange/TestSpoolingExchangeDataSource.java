@@ -13,26 +13,61 @@
  */
 package io.trino.exchange;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import io.airlift.configuration.secrets.SecretsResolver;
 import io.airlift.slice.Slice;
+import io.airlift.tracing.Tracing;
+import io.opentelemetry.api.OpenTelemetry;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.metadata.Split;
+import io.trino.operator.ExchangeOperator.ExchangeOperatorFactory;
+import io.trino.operator.OperatorStats;
+import io.trino.operator.PipelineContext;
+import io.trino.operator.RetryPolicy;
+import io.trino.operator.SourceOperator;
+import io.trino.plugin.base.metrics.LongCount;
+import io.trino.spi.exchange.Exchange;
+import io.trino.spi.exchange.ExchangeContext;
+import io.trino.spi.exchange.ExchangeManager;
+import io.trino.spi.exchange.ExchangeManagerContext;
+import io.trino.spi.exchange.ExchangeManagerFactory;
+import io.trino.spi.exchange.ExchangeSink;
+import io.trino.spi.exchange.ExchangeSinkInstanceHandle;
 import io.trino.spi.exchange.ExchangeSource;
 import io.trino.spi.exchange.ExchangeSourceHandle;
 import io.trino.spi.exchange.ExchangeSourceOutputSelector;
+import io.trino.spi.metrics.Metrics;
+import io.trino.split.RemoteSplit;
+import io.trino.sql.planner.plan.PlanNodeId;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.operator.ExchangeOperator.REMOTE_CATALOG_HANDLE;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.testing.TestingTaskContext.createTaskContext;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestSpoolingExchangeDataSource
 {
     private static final Slice PAGE = utf8Slice("page");
+    private static final Metrics METRICS = new Metrics(ImmutableMap.of("filesTotal", new LongCount(1)));
 
     @Test
     public void testPollPageUpdatesMemoryUsage()
@@ -45,6 +80,17 @@ public class TestSpoolingExchangeDataSource
 
         dataSource.close();
         assertThat(memoryContext.getBytes()).isEqualTo(0);
+    }
+
+    @Test
+    public void testMetricsKeptAfterClose()
+    {
+        TestingExchangeSource exchangeSource = new TestingExchangeSource(PAGE, 123, () -> {});
+        SpoolingExchangeDataSource dataSource = new SpoolingExchangeDataSource(exchangeSource, newSimpleAggregatedMemoryContext().newLocalMemoryContext("test"));
+
+        dataSource.close();
+        assertThat(exchangeSource.closed).isTrue();
+        assertThat(dataSource.getMetrics()).contains(METRICS);
     }
 
     @Test
@@ -65,12 +111,78 @@ public class TestSpoolingExchangeDataSource
         assertThat(memoryContext.getBytes()).isEqualTo(0);
     }
 
+    @Test
+    public void testExchangeOperatorReportsMetricsWhileRunning()
+    {
+        ExchangeManagerRegistry exchangeManagerRegistry = new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig());
+        exchangeManagerRegistry.addExchangeManagerFactory(new ExchangeManagerFactory()
+        {
+            @Override
+            public String getName()
+            {
+                return "testing";
+            }
+
+            @Override
+            public ExchangeManager create(Map<String, String> config, ExchangeManagerContext context)
+            {
+                return new ExchangeManager()
+                {
+                    @Override
+                    public Exchange createExchange(ExchangeContext context, int outputPartitionCount, boolean preserveOrderWithinPartition)
+                    {
+                        throw new UnsupportedOperationException();
+                    }
+
+                    @Override
+                    public ExchangeSink createSink(ExchangeSinkInstanceHandle handle)
+                    {
+                        throw new UnsupportedOperationException();
+                    }
+
+                    @Override
+                    public ExchangeSource createSource()
+                    {
+                        return new TestingExchangeSource(PAGE, 123, () -> {});
+                    }
+
+                    @Override
+                    public boolean supportsConcurrentReadAndWrite()
+                    {
+                        return false;
+                    }
+                };
+            }
+        });
+        exchangeManagerRegistry.loadExchangeManager("testing", ImmutableMap.of());
+        ExchangeOperatorFactory operatorFactory = new ExchangeOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                (_, _, _, _, _, _) -> {
+                    throw new UnsupportedOperationException();
+                },
+                createTestingPagesSerdeFactory(),
+                RetryPolicy.TASK,
+                exchangeManagerRegistry,
+                ImmutableList.of(VARCHAR));
+
+        try (ScheduledExecutorService scheduledExecutor = newSingleThreadScheduledExecutor()) {
+            PipelineContext pipelineContext = createTaskContext(directExecutor(), scheduledExecutor, TEST_SESSION).addPipelineContext(0, true, true, false);
+            SourceOperator operator = operatorFactory.createOperator(pipelineContext.addDriverContext());
+            operator.addSplit(new Split(REMOTE_CATALOG_HANDLE, new RemoteSplit(new SpoolingExchangeInput(ImmutableList.of(), Optional.empty()))));
+
+            OperatorStats summary = getOnlyElement(pipelineContext.getPipelineStats().getOperatorSummaries());
+            assertThat(summary.getPipelineMetrics()).isEqualTo(METRICS);
+        }
+    }
+
     private static class TestingExchangeSource
             implements ExchangeSource
     {
         private final Slice data;
         private final long memoryUsage;
         private final Runnable onRead;
+        private boolean closed;
 
         public TestingExchangeSource(Slice data, long memoryUsage, Runnable onRead)
         {
@@ -114,6 +226,16 @@ public class TestSpoolingExchangeDataSource
         }
 
         @Override
-        public void close() {}
+        public Optional<Metrics> getMetrics()
+        {
+            checkState(!closed, "metrics read after close");
+            return Optional.of(METRICS);
+        }
+
+        @Override
+        public void close()
+        {
+            closed = true;
+        }
     }
 }

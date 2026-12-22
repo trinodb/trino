@@ -35,16 +35,17 @@ public class SpoolingExchangeDataSource
 
     // This field is not final to allow releasing the memory retained by the ExchangeSource instance.
     // It is modified (assigned to null) when the ExchangeOperator is closed.
-    // It doesn't have to be declared as volatile as the nullification of this variable doesn't have to be immediately visible to other threads.
-    // However since close can be called at any moment this variable has to be accessed in a safe way (avoiding "check-then-use").
-    private ExchangeSource exchangeSource;
+    // It is volatile so a thread that sees it cleared also sees the closed metrics assigned before clearing it.
+    // Since close can be called at any moment this variable has to be accessed in a safe way (avoiding "check-then-use").
+    private volatile ExchangeSource exchangeSource;
+    // metrics of the closed exchange source, assigned before exchangeSource is cleared
+    private Optional<Metrics> closedMetrics = Optional.empty();
     private final LocalMemoryContext memoryContext;
     @GuardedBy("this")
     private boolean closed;
 
     public SpoolingExchangeDataSource(ExchangeSource exchangeSource, LocalMemoryContext memoryContext)
     {
-        // this assignment is expected to be followed by an assignment of a final field to ensure safe publication
         this.exchangeSource = requireNonNull(exchangeSource, "exchangeSource is null");
         this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
     }
@@ -132,7 +133,7 @@ public class SpoolingExchangeDataSource
     {
         ExchangeSource exchangeSource = this.exchangeSource;
         if (exchangeSource == null) {
-            return Optional.empty();
+            return closedMetrics;
         }
         return exchangeSource.getMetrics();
     }
@@ -144,14 +145,21 @@ public class SpoolingExchangeDataSource
             return;
         }
         closed = true;
+        ExchangeSource exchangeSource = this.exchangeSource;
         try {
+            try {
+                closedMetrics = exchangeSource.getMetrics();
+            }
+            catch (RuntimeException e) {
+                log.warn(e, "error getting exchange source metrics");
+            }
             exchangeSource.close();
         }
         catch (RuntimeException e) {
             log.warn(e, "error closing exchange source");
         }
         finally {
-            exchangeSource = null;
+            this.exchangeSource = null;
             memoryContext.setBytes(0);
         }
     }
